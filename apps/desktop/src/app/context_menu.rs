@@ -19,7 +19,8 @@ fn context_menu_size(target: &ContextMenuTarget, editor_count: usize) -> (f32, f
         }
         ContextMenuTarget::EditorTab(_) => (210.0, 360.0),
         ContextMenuTarget::Tab(_) => (210.0, 210.0),
-        ContextMenuTarget::Workspace { .. } => (198.0, 182.0),
+        ContextMenuTarget::Workspace { .. } => (220.0, 220.0),
+        ContextMenuTarget::Session { .. } => (198.0, 62.0),
         ContextMenuTarget::WorkspaceArea => (198.0, 108.0),
         ContextMenuTarget::Host(_) => (210.0, 200.0),
         ContextMenuTarget::AgentStatusLegend => (210.0, 160.0),
@@ -70,7 +71,11 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| TextField::new(current, "name", false, cx));
+        let placeholder = match &target {
+            RenameTarget::WorkspaceTag { .. } => "tag",
+            RenameTarget::Tab(_) | RenameTarget::Pane(_) => "name",
+        };
+        let input = cx.new(|cx| TextField::new(current, placeholder, false, cx));
         input.read(cx).focus(window);
         self.rename = Some(RenameState { target, input });
         cx.notify();
@@ -204,20 +209,18 @@ impl CobDeckApp {
         let mut items = Vec::new();
         match &menu.target {
             ContextMenuTarget::Workspace { host, id } => {
-                let show_terminals = match host {
+                let workspace = match host {
                     Some(host) if self.active_host_id().as_deref() != Some(host.as_str()) => self
                         .hosts
                         .get(host)
-                        .and_then(|slot| slot.state.workspaces.get(id))
-                        .map(|workspace| workspace.show_terminals),
-                    _ => self
-                        .workspaces
-                        .get(id)
-                        .map(|workspace| workspace.show_terminals),
+                        .and_then(|slot| slot.state.workspaces.get(id)),
+                    _ => self.workspaces.get(id),
                 };
-                let Some(show_terminals) = show_terminals else {
+                let Some(workspace) = workspace else {
                     return div().into_any_element();
                 };
+                let show_terminals = workspace.show_terminals;
+                let tag = workspace.tag().map(str::to_string);
                 let host_for_toggle = host.clone();
                 let id_for_toggle = id.clone();
                 let label = if show_terminals {
@@ -238,6 +241,48 @@ impl CobDeckApp {
                     },
                     cx,
                 ));
+                let host_for_tag = host.clone();
+                let id_for_tag = id.clone();
+                let current_tag = tag.clone().unwrap_or_default();
+                items.push(self.context_item(
+                    "ctx-workspace-tag",
+                    if tag.is_some() {
+                        self.tr("Change tag…", "修改标签…")
+                    } else {
+                        self.tr("Set tag…", "设置标签…")
+                    },
+                    false,
+                    move |this, window, cx| {
+                        this.begin_rename(
+                            RenameTarget::WorkspaceTag {
+                                host: host_for_tag.clone(),
+                                id: id_for_tag.clone(),
+                            },
+                            &current_tag,
+                            window,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                if tag.is_some() {
+                    let host_for_clear = host.clone();
+                    let id_for_clear = id.clone();
+                    items.push(self.context_item(
+                        "ctx-workspace-clear-tag",
+                        self.tr("Clear tag", "清除标签"),
+                        false,
+                        move |this, _window, cx| {
+                            this.set_workspace_tag(
+                                host_for_clear.as_deref(),
+                                &id_for_clear,
+                                None,
+                                cx,
+                            );
+                        },
+                        cx,
+                    ));
+                }
                 items.push(
                     div()
                         .mx_2()
@@ -254,6 +299,25 @@ impl CobDeckApp {
                     true,
                     move |this, _window, cx| {
                         this.request_remove_workspace(host_for_close.clone(), &id_for_close, cx);
+                    },
+                    cx,
+                ));
+            }
+            ContextMenuTarget::Session { tab_id, pane_id } => {
+                let exists = self
+                    .layout
+                    .tab(tab_id)
+                    .is_some_and(|tab| tab.leaves().contains(&pane_id.as_str()));
+                if !exists {
+                    return div().into_any_element();
+                }
+                let pane_for_close = pane_id.clone();
+                items.push(self.context_item(
+                    "ctx-session-close",
+                    self.tr("Close session", "关闭会话"),
+                    true,
+                    move |this, _window, cx| {
+                        this.close_pane(&pane_for_close, cx);
                     },
                     cx,
                 ));
@@ -1210,14 +1274,18 @@ impl CobDeckApp {
         match &state.target {
             RenameTarget::Tab(tab_id) => {
                 self.layout.rename_tab(tab_id, value);
+                self.persist_layouts(cx);
             }
             RenameTarget::Pane(pane_id) => {
                 if let Some(pane) = self.panes.get_mut(pane_id) {
                     pane.title = value;
                 }
+                self.persist_layouts(cx);
+            }
+            RenameTarget::WorkspaceTag { host, id } => {
+                self.set_workspace_tag(host.as_deref(), id, Some(value), cx);
             }
         }
-        self.persist_layouts(cx);
         cx.notify();
     }
 }

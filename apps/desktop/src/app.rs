@@ -1258,6 +1258,11 @@ struct StartupRemote {
 enum RenameTarget {
     Tab(String),
     Pane(String),
+    /// `host` is `None` in a local window and `Some` for a host workspace.
+    WorkspaceTag {
+        host: Option<String>,
+        id: String,
+    },
 }
 
 struct RenameState {
@@ -1273,6 +1278,11 @@ enum ContextMenuTarget {
     Workspace {
         host: Option<String>,
         id: String,
+    },
+    /// Right click on a session row in the active workspace.
+    Session {
+        tab_id: String,
+        pane_id: String,
     },
     /// Right click on the empty part of the workspace list (or its header
     /// `+`): new window, workspace and SSH entries.

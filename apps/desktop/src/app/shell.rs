@@ -382,6 +382,7 @@ impl CobDeckApp {
             None => summary.id.clone(),
         };
         let workspace_name = workspace.name.clone();
+        let workspace_tag = workspace.tag().map(str::to_string);
         let drop_target = self
             .sidebar_drop_target
             .as_ref()
@@ -399,7 +400,10 @@ impl CobDeckApp {
         let drag = SidebarDragItem::Workspace {
             host: host_id.clone(),
             id: workspace_id.clone(),
-            label: SharedString::from(workspace_name.clone()),
+            label: SharedString::from(match workspace_tag.as_deref() {
+                Some(tag) => format!("{workspace_name} · {tag}"),
+                None => workspace_name.clone(),
+            }),
         };
         let drag_theme = self.theme.clone();
         let drag_entity = cx.entity().downgrade();
@@ -508,6 +512,21 @@ impl CobDeckApp {
                 .text_color(rgba(name_colour))
                 .child(workspace_name),
         )
+        .when_some(workspace_tag, |this, tag| {
+            this.child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(72.0))
+                    .overflow_hidden()
+                    .truncate()
+                    .px_1()
+                    .rounded(px(self.theme.metrics().radius_sm))
+                    .bg(rgba(self.theme.accent_bg_dim))
+                    .text_xs()
+                    .text_color(rgba(self.theme.accent))
+                    .child(tag),
+            )
+        })
         .child(
             div()
                 .w(px(18.0))
@@ -520,20 +539,7 @@ impl CobDeckApp {
         .when_some(drop_after, |this, after_target| {
             this.child(self.sidebar_insertion_line(after_target))
         });
-        if !enabled {
-            // A disconnected host keeps its rows visible but inert; it has no
-            // sessions to switch to until it reconnects.
-            return row.into_any_element();
-        }
-        row.on_click(
-            cx.listener(move |this, _event, window, cx| match &host_id_for_click {
-                Some(host_id) => {
-                    this.open_workspace_on_host(host_id, &workspace_id_for_click, window, cx)
-                }
-                None => this.switch_workspace(&workspace_id_for_click, window, cx),
-            }),
-        )
-        .on_mouse_down(
+        let row = row.on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 cx.stop_propagation();
@@ -547,6 +553,20 @@ impl CobDeckApp {
                     window,
                     cx,
                 );
+            }),
+        );
+        if !enabled {
+            // A disconnected host keeps its rows non-navigable, but the tag
+            // menu remains available so duplicate folders can be identified
+            // before the host reconnects.
+            return row.into_any_element();
+        }
+        row.on_click(
+            cx.listener(move |this, _event, window, cx| match &host_id_for_click {
+                Some(host_id) => {
+                    this.open_workspace_on_host(host_id, &workspace_id_for_click, window, cx)
+                }
+                None => this.switch_workspace(&workspace_id_for_click, window, cx),
             }),
         )
         .into_any_element()
@@ -797,11 +817,15 @@ impl CobDeckApp {
             for summary in self.workspace_summaries() {
                 let workspace_id = summary.id.clone();
                 let workspace_id_for_click = workspace_id.clone();
+                let workspace_id_for_menu = workspace_id.clone();
                 let is_active = active_workspace_id.as_deref() == Some(workspace_id.as_str());
                 let name = self
                     .workspaces
                     .get(&workspace_id)
-                    .map(|workspace| workspace.name.clone())
+                    .map(|workspace| match workspace.tag() {
+                        Some(tag) => format!("{} · {tag}", workspace.name),
+                        None => workspace.name.clone(),
+                    })
                     .unwrap_or_else(|| workspace_id.clone());
                 let theme = self.theme.clone();
                 workspace_signals.push(
@@ -824,6 +848,22 @@ impl CobDeckApp {
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.switch_workspace(&workspace_id_for_click, window, cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_context_menu(
+                                ContextMenuTarget::Workspace {
+                                    host: None,
+                                    id: workspace_id_for_menu.clone(),
+                                },
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .child(self.workspace_status_indicator(summary.tone))
                     .into_any_element(),
                 );
@@ -836,6 +876,8 @@ impl CobDeckApp {
                     let workspace_id = summary.id.clone();
                     let host_id_for_click = host_id.clone();
                     let workspace_id_for_click = workspace_id.clone();
+                    let host_id_for_menu = host_id.clone();
+                    let workspace_id_for_menu = workspace_id.clone();
                     let is_active = host.active
                         && active_workspace_id.as_deref() == Some(workspace_id.as_str());
                     let key = if multi_host {
@@ -844,14 +886,34 @@ impl CobDeckApp {
                         workspace_id.clone()
                     };
                     let name = if active_host_id.as_deref() == Some(host_id.as_str()) {
-                        self.workspaces.get(&workspace_id).map(|workspace| {
-                            format!("{} · {}", host.identity.address(), workspace.name)
-                        })
+                        self.workspaces
+                            .get(&workspace_id)
+                            .map(|workspace| match workspace.tag() {
+                                Some(tag) => {
+                                    format!(
+                                        "{} · {} · {tag}",
+                                        host.identity.address(),
+                                        workspace.name
+                                    )
+                                }
+                                None => {
+                                    format!("{} · {}", host.identity.address(), workspace.name)
+                                }
+                            })
                     } else {
                         self.hosts.get(&host_id).and_then(|slot| {
-                            slot.state.workspaces.get(&workspace_id).map(|workspace| {
-                                format!("{} · {}", host.identity.address(), workspace.name)
-                            })
+                            slot.state.workspaces.get(&workspace_id).map(
+                                |workspace| match workspace.tag() {
+                                    Some(tag) => format!(
+                                        "{} · {} · {tag}",
+                                        host.identity.address(),
+                                        workspace.name
+                                    ),
+                                    None => {
+                                        format!("{} · {}", host.identity.address(), workspace.name)
+                                    }
+                                },
+                            )
                         })
                     }
                     .unwrap_or_else(|| host.identity.address());
@@ -878,6 +940,22 @@ impl CobDeckApp {
                             cx.new(|_| TextTooltip::new(theme.clone(), vec![name.clone()]))
                                 .into()
                         })
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_context_menu(
+                                    ContextMenuTarget::Workspace {
+                                        host: Some(host_id_for_menu.clone()),
+                                        id: workspace_id_for_menu.clone(),
+                                    },
+                                    f32::from(event.position.x),
+                                    f32::from(event.position.y),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
                         .when(enabled, |button| {
                             button.on_click(cx.listener(move |this, _event, window, cx| {
                                 this.open_workspace_on_host(
@@ -905,6 +983,8 @@ impl CobDeckApp {
             let workspace_id = session.workspace_id.clone();
             let tab_id = session.tab_id.clone();
             let pane_id = session.pane_id.clone();
+            let menu_tab_id = tab_id.clone();
+            let menu_pane_id = pane_id.clone();
             let pane_id_for_click = pane_id.clone();
             let status = session.status;
             let finished_unread = session.finished_unread;
@@ -936,6 +1016,22 @@ impl CobDeckApp {
                         this.activate_pane(&tab_id, &pane_id_for_click, window, cx);
                     }
                 }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_context_menu(
+                            ContextMenuTarget::Session {
+                                tab_id: menu_tab_id.clone(),
+                                pane_id: menu_pane_id.clone(),
+                            },
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .child(self.session_status_indicator(status, finished_unread, &pane_id))
                 .into_any_element(),
             );
@@ -1490,6 +1586,8 @@ impl CobDeckApp {
             let workspace_id = session.workspace_id.clone();
             let tab_id = session.tab_id.clone();
             let pane_id = session.pane_id.clone();
+            let menu_tab_id = tab_id.clone();
+            let menu_pane_id = pane_id.clone();
             let active = session.active;
             let status = session.status;
             let finished_unread = session.finished_unread;
@@ -1627,6 +1725,22 @@ impl CobDeckApp {
                         this.activate_pane(&tab_id, &pane_id, window, cx);
                     }
                 }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_context_menu(
+                            ContextMenuTarget::Session {
+                                tab_id: menu_tab_id.clone(),
+                                pane_id: menu_pane_id.clone(),
+                            },
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .child(self.session_status_indicator(status, finished_unread, &session.pane_id))
                 .child(
                     div()

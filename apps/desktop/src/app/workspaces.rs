@@ -41,6 +41,45 @@ impl CobDeckApp {
         cx.notify();
     }
 
+    /// Set or clear a workspace tag on any host. The active host uses the
+    /// window's live set; a background host writes through its own state path
+    /// so a later host switch sees the same label.
+    pub(super) fn set_workspace_tag(
+        &mut self,
+        host_id: Option<&str>,
+        id: &str,
+        tag: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let background = host_id
+            .filter(|host| self.active_host_id().as_deref() != Some(*host))
+            .and_then(|host| self.hosts.get_mut(host));
+        if let Some(slot) = background {
+            if !slot.state.workspaces.set_tag(id, tag) {
+                return;
+            }
+            match slot
+                .state
+                .workspaces
+                .save_merging(&slot.state.state_path, &slot.state.workspaces_baseline)
+            {
+                Ok(()) => slot.state.workspaces_baseline = slot.state.workspaces.clone(),
+                Err(error) => {
+                    self.error = Some(format!(
+                        "{}: {error}",
+                        self.tr("cannot save workspace tag", "无法保存工作区标签")
+                    ));
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if self.workspaces.set_tag(id, tag) {
+            self.persist_state();
+            cx.notify();
+        }
+    }
+
     /// Record the live layouts in memory and schedule a debounced write.
     ///
     /// `layouts.json` is a full read + serialize + `fsync` write (2.3-3.6 ms

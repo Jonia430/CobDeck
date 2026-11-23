@@ -21,6 +21,11 @@ fn is_remote_root(root: &Path) -> bool {
 pub struct Workspace {
     pub id: String,
     pub name: String,
+    /// Optional user-facing label shown next to the workspace name. Unlike
+    /// `name`, which comes from the folder, the tag is chosen by the user and
+    /// makes two workspaces with the same folder name distinguishable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag: Option<String>,
     /// The root path. Private because its meaning depends on `remote`: a local
     /// root is an `OS` path, a remote root is a POSIX string. Use
     /// [`Workspace::local_root`] or [`Workspace::remote_root`] instead of
@@ -57,6 +62,7 @@ impl Workspace {
         Self {
             id: id.into(),
             name,
+            tag: None,
             root,
             remote: false,
             created_at: now_secs(),
@@ -79,6 +85,7 @@ impl Workspace {
         Self {
             id: id.into(),
             name,
+            tag: None,
             root: PathBuf::from(root),
             remote: true,
             created_at: now_secs(),
@@ -109,6 +116,11 @@ impl Workspace {
 
     pub fn is_remote(&self) -> bool {
         self.remote
+    }
+
+    /// Optional label chosen by the user to distinguish same-named roots.
+    pub fn tag(&self) -> Option<&str> {
+        self.tag.as_deref()
     }
 
     /// Stable pane ids in the order the session sidebar should paint them.
@@ -337,6 +349,22 @@ impl WorkspaceSet {
         } else {
             false
         }
+    }
+
+    /// Set or clear the user-facing workspace tag. Tags are trimmed, capped
+    /// and persisted, while an empty value clears the tag.
+    pub fn set_tag(&mut self, id: &str, tag: Option<String>) -> bool {
+        let Some(workspace) = self
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == id)
+        else {
+            return false;
+        };
+        workspace.tag = tag
+            .map(|tag| tag.trim().chars().take(40).collect::<String>())
+            .filter(|tag| !tag.is_empty());
+        true
     }
 
     pub fn rename(&mut self, id: &str, name: impl Into<String>) -> bool {
@@ -856,6 +884,31 @@ mod tests {
         assert!(!loaded.set_show_terminals("missing", true));
 
         let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn workspace_tags_persist_and_can_be_cleared() {
+        let state_dir = temp_dir("workspace-tag");
+        let path = state_dir.join("state.json");
+        let mut set = WorkspaceSet::default();
+        let first = set.add_remote("/srv/app").unwrap();
+        let second = set.add_remote("/srv/other/app").unwrap();
+
+        assert!(set.set_tag(&first.id, Some("  api  ".to_string())));
+        assert!(set.set_tag(&second.id, Some("web".to_string())));
+        assert_eq!(set.get(&first.id).unwrap().tag(), Some("api"));
+        assert_eq!(set.get(&second.id).unwrap().tag(), Some("web"));
+        set.save(&path).unwrap();
+
+        let mut loaded = WorkspaceSet::load(&path).unwrap();
+        assert_eq!(loaded.get(&first.id).unwrap().tag(), Some("api"));
+        assert_eq!(loaded.get(&second.id).unwrap().tag(), Some("web"));
+
+        assert!(loaded.set_tag(&first.id, Some("   ".to_string())));
+        assert_eq!(loaded.get(&first.id).unwrap().tag(), None);
+        assert!(!loaded.set_tag("missing", Some("x".to_string())));
+
         let _ = fs::remove_dir_all(state_dir);
     }
 

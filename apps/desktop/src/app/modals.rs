@@ -532,6 +532,17 @@ impl CobDeckApp {
             return div().into_any_element();
         };
         let input = state.input.clone();
+        let workspace_tag = matches!(&state.target, RenameTarget::WorkspaceTag { .. });
+        let title = if workspace_tag {
+            self.tr("Workspace tag", "工作区标签")
+        } else {
+            self.tr("Rename", "重命名")
+        };
+        let field = if workspace_tag {
+            self.tr("TAG", "标签")
+        } else {
+            self.tr("NAME", "名称")
+        };
         kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
             .child(kit::fade_body(
                 div()
@@ -548,9 +559,9 @@ impl CobDeckApp {
                         div()
                             .text_lg()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .child(self.tr("Rename", "重命名")),
+                            .child(title),
                     )
-                    .child(field_label_string(&self.theme, self.tr("NAME", "名称")))
+                    .child(field_label_string(&self.theme, field))
                     .child(input)
                     .child(
                         div()
