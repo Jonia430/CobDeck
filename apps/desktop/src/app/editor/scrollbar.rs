@@ -10,6 +10,7 @@ const SCROLLBAR_MARK_WIDTH: f32 = 5.0;
 const SCROLLBAR_MIN_THUMB_HEIGHT: f32 = 24.0;
 const SCROLLBAR_MIN_MARK_HEIGHT: f32 = 3.0;
 const MAX_SCROLLBAR_MARKS: usize = 384;
+const SCROLLBAR_ACTIVITY_HOLD: Duration = Duration::from_millis(650);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ScrollbarMarkKind {
@@ -253,6 +254,84 @@ fn marker_color(theme: &theme::ThemeSnapshot, kind: ScrollbarMarkKind) -> u32 {
 }
 
 impl CobDeckApp {
+    /// Reveal the thumb for an axis whenever that axis's real offset changes.
+    /// Observing the offsets here covers every input path, including wheel
+    /// scrolling, scrollbar drags, navigation, and horizontal text-selection
+    /// autoscroll, without each caller having to remember to reveal the bar.
+    pub(in crate::app) fn sync_editor_scrollbar_activity(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.active_file().map(|file| {
+            if file.diff.is_some() {
+                EditorScrollbarTarget::Diff
+            } else {
+                EditorScrollbarTarget::Editor
+            }
+        }) else {
+            self.editor_scrollbar_observed = None;
+            return;
+        };
+        let handle = self.scrollbar_handle(target);
+        let state = handle.0.borrow();
+        let offset = state.base_handle.offset();
+        let vertical = f32::from(offset.y);
+        drop(state);
+        let horizontal = if target == EditorScrollbarTarget::Diff {
+            self.active_file()
+                .and_then(|file| file.diff.as_ref())
+                .map_or(0.0, |view| view.borrow().h_scroll)
+        } else {
+            f32::from(offset.x)
+        };
+        let next = (target, horizontal, vertical);
+        let previous = self.editor_scrollbar_observed.replace(next);
+        let Some((previous_target, previous_horizontal, previous_vertical)) = previous else {
+            return;
+        };
+        if previous_target != target {
+            return;
+        }
+        if horizontal != previous_horizontal {
+            self.reveal_editor_scrollbar_activity(EditorScrollbarAxis::Horizontal, cx);
+        }
+        if vertical != previous_vertical {
+            self.reveal_editor_scrollbar_activity(EditorScrollbarAxis::Vertical, cx);
+        }
+    }
+
+    fn reveal_editor_scrollbar_activity(
+        &mut self,
+        axis: EditorScrollbarAxis,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = match axis {
+            EditorScrollbarAxis::Vertical => {
+                self.editor_scrollbar_vertical_generation =
+                    self.editor_scrollbar_vertical_generation.wrapping_add(1);
+                self.editor_scrollbar_vertical_generation
+            }
+            EditorScrollbarAxis::Horizontal => {
+                self.editor_scrollbar_horizontal_generation =
+                    self.editor_scrollbar_horizontal_generation.wrapping_add(1);
+                self.editor_scrollbar_horizontal_generation
+            }
+        };
+        self.scrollbar_base_mut(axis).set_active(true);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(SCROLLBAR_ACTIVITY_HOLD)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let current = match axis {
+                    EditorScrollbarAxis::Vertical => this.editor_scrollbar_vertical_generation,
+                    EditorScrollbarAxis::Horizontal => this.editor_scrollbar_horizontal_generation,
+                };
+                if current == generation && this.scrollbar_base_mut(axis).set_active(false) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     fn scrollbar_handle(&self, target: EditorScrollbarTarget) -> &UniformListScrollHandle {
         match target {
             EditorScrollbarTarget::Editor => &self.editor_lines_scroll,

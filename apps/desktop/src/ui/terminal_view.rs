@@ -983,6 +983,14 @@ impl TerminalView {
         if self.ime_composing() {
             return;
         }
+        // The shell echoes a forwarded key in its next frame, and that frame
+        // repaints the pane. Remember the only visible state the key can
+        // change before the echo (the selection and the suggestion menu), so
+        // the notify at the end of the write path only pays for a second
+        // full-window pass when it really changed something. Under software
+        // rasterization one such pass costs 100+ ms.
+        let completion_before = self.completion.clone();
+        let had_selection = self.selection.is_some();
         let keystroke = &event.keystroke;
         let mods = Modifiers {
             shift: keystroke.modifiers.shift,
@@ -1034,7 +1042,9 @@ impl TerminalView {
         }
 
         // The completion menu owns its navigation keys. Any other key closes
-        // it; the edit that follows re-opens it for the new prefix.
+        // it; the edit that follows re-opens it for the new prefix. Printable
+        // keys leave the closing to the WM_CHAR handler below, which rebuilds
+        // the list for the new prefix and repaints once if it changed.
         if self.completion.is_some() {
             let selected = self
                 .completion
@@ -1078,19 +1088,21 @@ impl TerminalView {
             // must not own Up/Down: the key falls through to the shell, which
             // recalls its own history line by line. Close the popup so it does
             // not follow the recalled line.
-            self.completion = None;
+            //
+            // A printable key is the exception: its WM_CHAR rebuilds the list
+            // for the new prefix, and that handler compares before/after. If
+            // this closed the menu without a repaint and the new prefix had no
+            // matches, the stale popup would stay on screen until the shell
+            // echoed (longer than a tick over SSH).
+            if !is_plain_text_key(keystroke, &mods) {
+                self.completion = None;
+            }
         }
 
         // Printable text is delivered through WM_CHAR and the input handler so
         // IME commits and plain typing follow the same path.
-        if !mods.ctrl && !mods.alt && !mods.meta {
-            if let Some(text) = &keystroke.key_char {
-                if text.chars().count() == 1
-                    && text.chars().next().is_some_and(|ch| !ch.is_control())
-                {
-                    return;
-                }
-            }
+        if is_plain_text_key(keystroke, &mods) {
+            return;
         }
 
         // While the viewport is scrolled into the scrollback, the navigation
@@ -1155,7 +1167,7 @@ impl TerminalView {
             }
             self.track_input_edit(key, mods);
             self.session.write(bytes);
-            let had_selection = self.selection.take().is_some();
+            self.selection = None;
             // An edit may have changed the prefix; keep the suggestion list in
             // step with it. Up/Down hand the line back to the shell's own
             // history recall, and the frame still shows the text from before
@@ -1165,10 +1177,10 @@ impl TerminalView {
             if key != Key::Enter && !recalls_shell_history(key, mods) {
                 self.refresh_suggestions();
             }
-            // The shell's echo repaints the edit and any suggestion change.
-            // The one thing it cannot repaint is a selection highlight the key
-            // just dropped, so only that needs a frame of its own.
-            if had_selection {
+            // Everything else the key changed is internal; the echo frame
+            // paints the grid. Repainting here as well would double the cost
+            // of every Backspace, arrow or Enter.
+            if had_selection || self.completion != completion_before {
                 cx.notify();
             }
         }
@@ -1220,6 +1232,11 @@ impl TerminalView {
         let Some(bytes) = encode_key(key, mods, modes) else {
             return;
         };
+        // Same rule as `on_key_down`: the shell echoes the sequence into its
+        // next frame, which repaints the pane. Only pixels this call changes
+        // itself need a repaint before the echo.
+        let completion_before = self.completion.clone();
+        let had_selection = self.selection.is_some();
         if self
             .frame
             .as_ref()
@@ -1227,17 +1244,15 @@ impl TerminalView {
         {
             self.session.scroll_to_bottom();
         }
-        let had_completion = self.completion.take().is_some();
+        self.completion = None;
         self.note_input_start();
         self.track_input_edit(key, mods);
         self.session.write(bytes);
-        let had_selection = self.selection.take().is_some();
+        self.selection = None;
         if !recalls_shell_history(key, mods) {
             self.refresh_suggestions();
         }
-        // Same as `on_key_down`: the echo paints the edit; only dropping a
-        // visible selection or suggestion popup needs its own frame.
-        if had_selection || had_completion {
+        if had_selection || self.completion != completion_before {
             cx.notify();
         }
     }
@@ -2093,11 +2108,11 @@ impl EntityInputHandler for TerminalView {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        // Only a visible preedit changes the picture; an empty composition is
-        // state the platform reads, not something this view paints.
-        let preedit_visible = !self.ime_preedit.is_empty();
+        // Ending a composition with no inline text removes no pixel; the
+        // repaint it used to force was a full extra window pass per keystroke.
+        let drawn = !self.ime_preedit.is_empty();
         self.clear_ime_composition();
-        if preedit_visible {
+        if drawn {
             cx.notify();
         }
     }
@@ -2109,6 +2124,14 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The shell echoes committed text in its next frame, and that frame
+        // repaints the pane. Only the pixels this call changes by itself need
+        // a notify before the echo: the inline preedit going away, or the
+        // suggestion menu changing. Notifying regardless painted the
+        // unchanged grid once more on every typed key (100+ ms per extra
+        // pass under software rasterization).
+        let preedit_drawn = !self.ime_preedit.is_empty();
+        let completion_before = self.completion.clone();
         if !text.is_empty() {
             // Text that reaches the terminal always belongs to the shell: when
             // the search field has focus, its own input handler is the one
@@ -2139,14 +2162,8 @@ impl EntityInputHandler for TerminalView {
                 self.refresh_suggestions();
             }
         }
-        // Plain typed text and an IME commit are painted by the echo frame the
-        // shell produces. A notify here would schedule a second whole-window
-        // repaint of the same picture, which is as expensive as the useful one
-        // on a software renderer. `write_paste` already relies on the echo.
-        // Clearing a visible inline preedit is a real change, so it repaints.
-        let preedit_visible = !self.ime_preedit.is_empty();
         self.clear_ime_composition();
-        if preedit_visible {
+        if preedit_drawn || self.completion != completion_before {
             cx.notify();
         }
     }
@@ -2159,6 +2176,12 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A composition that draws no inline preedit changes no pixel. Sogou
+        // and similar IMEs can keep the pinyin in their own popup for every
+        // keystroke; repainting the whole pane each time they update the empty
+        // composition was pure overhead (100+ ms under software rendering).
+        let preedit_before = self.ime_preedit.clone();
+        let completion_before = self.completion.clone();
         if self
             .frame
             .as_ref()
@@ -2170,8 +2193,13 @@ impl EntityInputHandler for TerminalView {
         // similar IMEs can keep the pinyin in their own popup, leaving this
         // text empty while they still own Backspace, Enter and Escape.
         self.ime_composition_active = true;
-        let previous_preedit = std::mem::take(&mut self.ime_preedit);
-        let dismissed_completion = previous_preedit.is_empty() && self.completion.take().is_some();
+        if self.ime_preedit.is_empty() {
+            // A completion list left open before the IME started would cover
+            // the new inline preedit and point at a prefix the user is about
+            // to replace.
+            self.completion = None;
+        }
+        self.ime_preedit.clear();
         self.ime_preedit.push_str(new_text);
         self.ime_preedit_selection =
             new_selected_range
@@ -2180,11 +2208,7 @@ impl EntityInputHandler for TerminalView {
                     let len = self.ime_preedit.encode_utf16().count();
                     range.start.min(len)..range.end.min(len)
                 });
-        // Sogou reports one composition update per keystroke while it draws
-        // the pinyin in its own popup, with the application preedit staying
-        // empty. Repainting the whole window for each of those letters is what
-        // made composed input feel slower than the text appearing.
-        if composition_changes_picture(&previous_preedit, new_text, dismissed_completion) {
+        if preedit_before != self.ime_preedit || self.completion != completion_before {
             cx.notify();
         }
     }
@@ -2673,17 +2697,6 @@ fn ime_marked_range(composing: bool, preedit: &str) -> Option<Range<usize>> {
     composing.then(|| 0..preedit.encode_utf16().count())
 }
 
-/// Whether an IME composition update changes what the pane paints.
-///
-/// Only the inline preedit text (and a suggestion popup the composition
-/// dismisses) is drawn; the composition-active flag and the selection inside
-/// the preedit are read by the platform. Some Windows IMEs, including Sogou in
-/// its own candidate-window mode, report an empty preedit on every keystroke,
-/// and each of those updates used to request a full-window repaint.
-fn composition_changes_picture(previous: &str, new_text: &str, dismissed_completion: bool) -> bool {
-    previous != new_text || dismissed_completion
-}
-
 /// Convert a UTF-16 offset from the platform input handler to a UTF-8 byte
 /// boundary. An offset inside a surrogate pair is invalid rather than silently
 /// rounding to a nearby character.
@@ -3146,6 +3159,21 @@ enum CompletionAction {
     Cancel,
 }
 
+/// Whether the key carries printable text, which reaches the pane through
+/// WM_CHAR instead of the key handler. `key_char` is GPUI's one-character text
+/// for the key; control characters (Enter, Tab, Backspace) must not count or
+/// the pane would never forward them. Modified chords belong to the shell or
+/// the app, not to text input.
+fn is_plain_text_key(keystroke: &gpui::Keystroke, mods: &Modifiers) -> bool {
+    if mods.ctrl || mods.alt || mods.meta {
+        return false;
+    }
+    keystroke.key_char.as_deref().is_some_and(|text| {
+        let mut chars = text.chars();
+        matches!((chars.next(), chars.next()), (Some(ch), None) if !ch.is_control())
+    })
+}
+
 /// Navigation a key means inside the completion menu.
 ///
 /// `selected` says whether a row is already highlighted. A list that only
@@ -3451,20 +3479,6 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_composition_update_does_not_request_a_repaint() {
-        // Sogou keeps the pinyin in its own popup and reports an empty
-        // application preedit for every keystroke. Repainting the whole window
-        // for each one is the per-key cost this fix removes.
-        assert!(!composition_changes_picture("", "", false));
-        // A real preedit change still paints.
-        assert!(composition_changes_picture("", "s", false));
-        assert!(composition_changes_picture("shi", "shij", false));
-        assert!(composition_changes_picture("shi", "", false));
-        // Dismissing the suggestion popup is a visible change on its own.
-        assert!(composition_changes_picture("", "", true));
-    }
-
-    #[test]
     fn an_empty_ime_composition_keeps_editing_and_commit_keys_marked() {
         // Sogou can own the pinyin in its own popup and leave the application
         // preedit empty. Reporting no marked range here sends Backspace to the
@@ -3474,6 +3488,37 @@ mod tests {
         assert_eq!(ime_marked_range(true, "shijie"), Some(0..6));
         assert_eq!(ime_marked_range(false, ""), None);
         assert_eq!(ime_marked_range(false, "shijie"), None);
+    }
+
+    /// Printable keys are the ones GPUI turns into WM_CHAR; everything else
+    /// (Enter, Tab, Backspace, modified chords) must keep the key path. The
+    /// completion menu now leaves printable keys to the input handler, so the
+    /// two paths must agree on what "printable" means.
+    #[test]
+    fn a_key_with_printable_text_is_left_to_the_input_handler() {
+        fn key(key: &str, key_char: Option<&str>) -> gpui::Keystroke {
+            gpui::Keystroke {
+                modifiers: gpui::Modifiers::default(),
+                key: key.to_string(),
+                key_char: key_char.map(str::to_string),
+            }
+        }
+        let plain = Modifiers::default();
+        assert!(is_plain_text_key(&key("a", Some("a")), &plain));
+        assert!(is_plain_text_key(&key("space", Some(" ")), &plain));
+        assert!(!is_plain_text_key(&key("enter", Some("\r")), &plain));
+        assert!(
+            !is_plain_text_key(&key("a", None), &plain),
+            "a key without text (Backspace, arrows) is forwarded by the key path"
+        );
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert!(
+            !is_plain_text_key(&key("a", Some("a")), &ctrl),
+            "a modified chord belongs to the shell or an app shortcut"
+        );
     }
 
     /// P4-5: the style splits into "push the palette" and "invalidate the

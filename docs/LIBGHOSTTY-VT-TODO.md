@@ -20,7 +20,8 @@
 - [ ] 真实键盘回归矩阵：死键、AltGr、IME 提交、`Ctrl+Enter`、左右修饰键、中文弯引号、鼠标与粘贴。
   - [ ] **Windows 11 + 搜狗输入法待验证（2026-11-23）**：终端/agent 输入区先提交“你好”，再输入 `shijie`（应用预编辑为空，搜狗在独立弹窗显示拼音）；按 `Backspace` 必须只编辑拼音，“你好”不能被删除。
   - [ ] **Windows 11 + 搜狗输入法待验证（2026-11-23）**：同一组合态下按 `Enter` 必须由搜狗提交当前字母，不能发送 agent prompt；commit 完成后再按 `Enter` 才发送输入。同时回归微软拼音和英文键盘，确认组合态不会卡住。
-  - [ ] **Windows 虚拟机 + 搜狗输入法逐键输入延迟待定位和优化（2026-11-23）**：用户报告 CobDeck 输入明显卡顿，而同机 VS Code 流畅。2026-11-24 代码复查修了两处应用层问题（软渲染适配器判定取最后一行、空的 IME 组合更新不再整窗重绘），理由与限制见 [PERF-NO-GPU-2026-11-12.md](PERF-NO-GPU-2026-11-12.md) §5；真机复现、采样与验收项见 [PERF-VERIFY.md](PERF-VERIFY.md) 的「Windows VM + 搜狗输入法逐键延迟」。
+    - 2026-11-24 已定位阻塞原因：GPUI 0.2.2 的 Windows 按键路径把 `VK_PROCESSKEY` 还原后交给应用，off-the-spot 的搜狗在组合态下收不到 Backspace/Enter（也不会发送 marked text）；在升级或补丁 gpui 之前，上面两项必然失败。根因、临时规避和上游修复见 [LIMITATIONS.md](LIMITATIONS.md) 的同名条目。
+  - [ ] **Windows 虚拟机 + 搜狗输入法逐键输入延迟待定位和优化（2026-11-23）**：用户报告 CobDeck 输入明显卡顿，而同机 VS Code 流畅。2026-11-24 代码复查修了两处应用层问题（软渲染适配器判定、输入路径的冗余整窗重绘），并在本 VM 做了逐键采样与帧成本测量；理由与限制见 [PERF-NO-GPU-2026-11-12.md](PERF-NO-GPU-2026-11-12.md) §5，复现、采样与验收项见 [PERF-VERIFY.md](PERF-VERIFY.md) 的「Windows VM + 搜狗输入法逐键延迟」。
 - [ ] 按键 release/repeat：目前只发 press，`REPORT_EVENTS` 程序收不到抬起事件；需要 UI 补事件或把编码路由进 actor。
 - [ ] DEC 66 / modifyOtherKeys 未进 `Modes`，encoder 这两项保持库默认。
 - [x] 设置页快捷键与两段式前缀不受影响：`capture_key` 挂在窗口根 `capture_key_down`，先于终端焦点路径并 `stop_propagation`（已写入 `LIBGHOSTTY-VT.md` §7.6）。

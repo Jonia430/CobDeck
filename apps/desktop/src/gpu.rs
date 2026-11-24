@@ -1,45 +1,47 @@
 //! Which renderer GPUI selected, and the low-power policy that follows from it.
 //!
-//! GPUI 0.2.2 on Windows creates a Direct3D 11 device and logs the adapter it
-//! picked. On a VM or an office PC without a display driver that adapter is
-//! WARP (`Microsoft Basic Render Driver`): every pixel is rasterized on the
-//! CPU. A full-window redraw can then take tens or hundreds of milliseconds,
-//! so publishing up to 125 terminal frames per second only wastes CPU on
-//! snapshots the window cannot show. The adapter name is only available from
-//! GPUI's log record, so the logger installed at startup captures it and the
-//! app reads the result when it configures new sessions.
+//! GPUI 0.2.2 on Windows creates a Direct3D 11 device and exposes information
+//! about the selected adapter through [`gpui::Window::gpu_specs`]. Its Windows
+//! implementation reads `DXGI_ADAPTER_DESC1::Flags`, so
+//! [`gpui::GpuSpecs::is_software_emulated`] is the authoritative
+//! `DXGI_ADAPTER_FLAG_SOFTWARE` result for the renderer that is actually in
+//! use. On a VM or an office PC without a display driver that adapter is WARP
+//! (`Microsoft Basic Render Driver`): every pixel is rasterized on the CPU.
+//! A full-window redraw can then take tens or hundreds of milliseconds, so
+//! publishing up to 125 terminal frames per second only wastes CPU on
+//! snapshots the window cannot show.
 //!
-//! GPUI logs one `Using GPU:` line per DXGI adapter it *tries*, in enumeration
-//! order, and keeps the first one that can create a Direct3D 11 device. The
-//! **last** line is therefore the adapter in use: a virtual display adapter
-//! such as `Microsoft Hyper-V Video` is enumerated first and fails, and WARP
-//! (`Microsoft Basic Render Driver`) follows. Capturing only the first line
-//! classified those VMs as hardware, which re-enabled the acrylic window, the
-//! motion animations and the 8 ms terminal cadence on a CPU rasterizer.
+//! GPUI also logs each `Using GPU:` candidate. A virtual display adapter such
+//! as `Microsoft Hyper-V Video` may be rejected before WARP creates the device,
+//! so the last line wins. Those names remain a fallback for platforms where
+//! `gpu_specs()` is unavailable; virtual adapters that Direct3D can use are
+//! still classified by name.
 //!
-//! A machine that *has* a GPU never reports those adapter names, so the policy
+//! A machine that *has* a GPU never reports that adapter name, so the policy
 //! can also be forced with [`cob_brand::SOFTWARE_RENDER_ENV`]. That is the only
 //! way to exercise the software cadence (and the opaque-window switch) on a
 //! normal workstation.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// The one log record that names the Direct3D adapter GPUI picked.
 const ADAPTER_TARGET: &str = "gpui::platform::windows::directx_devices";
 
-/// No adapter line seen yet.
+/// No renderer information seen yet.
 const UNKNOWN: u8 = 0;
 const HARDWARE: u8 = 1;
 const SOFTWARE: u8 = 2;
 
-/// The adapter GPUI logged last, which is the one it kept.
+/// The selected adapter, first from GPUI's log and then from the renderer's
+/// exact diagnostic when the window exists.
 static GPU_NAME: Mutex<Option<String>> = Mutex::new(None);
 
 /// Classification of [`GPU_NAME`] as a byte, so [`is_software`] stays a single
 /// relaxed load on the per-frame paths that call it.
 static ADAPTER_KIND: AtomicU8 = AtomicU8::new(UNKNOWN);
+static WINDOW_OBSERVED: AtomicBool = AtomicBool::new(false);
 
 /// The adapter line GPUI emits once, when it creates the renderer.
 fn is_adapter_line(level: log::Level, target: &str) -> bool {
@@ -94,26 +96,40 @@ impl log::Log for GpuLogger {
     }
 }
 
-/// Remember one `Using GPU:` line. Every line overwrites the previous one
-/// because the last adapter GPUI logs is the one it selected; an adapter it
-/// rejects is logged before the next candidate is tried.
+/// Remember one `Using GPU:` candidate. Every line overwrites the previous one
+/// because GPUI keeps the first adapter that can create a Direct3D 11 device;
+/// rejected candidates are logged before the next one is tried.
 fn record_adapter(name: &str) {
-    let kind = if is_software_adapter(name) {
-        SOFTWARE
-    } else {
-        HARDWARE
+    record_classification(name, is_software_adapter(name));
+}
+
+/// Read the renderer's own adapter information. GPUI's Windows backend computes
+/// `is_software_emulated` from the selected adapter's DXGI flags, avoiding a
+/// second enumeration and localized-description matching. This runs while the
+/// root app is constructed, before its first session or material decision.
+pub(crate) fn observe_window(window: &gpui::Window) {
+    if WINDOW_OBSERVED.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(specs) = window.gpu_specs() else {
+        return;
     };
-    ADAPTER_KIND.store(kind, Ordering::Relaxed);
+    let software = is_software_renderer(&specs);
+    record_classification(&specs.device_name, software);
+    WINDOW_OBSERVED.store(true, Ordering::Relaxed);
+}
+
+fn record_classification(name: &str, software: bool) {
+    ADAPTER_KIND.store(
+        if software { SOFTWARE } else { HARDWARE },
+        Ordering::Relaxed,
+    );
     if let Ok(mut slot) = GPU_NAME.lock() {
         *slot = Some(name.to_string());
     }
 }
 
 /// Adapter GPUI selected, once its renderer has been created.
-///
-/// Returned by value: the name is only written while GPUI enumerates adapters
-/// at startup and is read once for the startup log, so keeping a lock alive
-/// for a borrowed string would buy nothing.
 pub(crate) fn name() -> Option<String> {
     GPU_NAME.lock().ok().and_then(|slot| slot.clone())
 }
@@ -124,16 +140,17 @@ pub(crate) fn is_software() -> bool {
     if let Some(forced) = forced_software() {
         return forced;
     }
-    // Until the renderer logs an adapter, report the hardware path. Sessions
-    // created after that read the real answer; GPUI enumerates adapters while
-    // the platform is created, before the application state exists.
+    // Until GPUI reports a renderer, report the hardware path. The window and
+    // its renderer exist before `CobDeckApp::build` reads this value.
     ADAPTER_KIND.load(Ordering::Relaxed) == SOFTWARE
 }
 
-/// The adapters that mean "no hardware rasterizer is in use" through
-/// Direct3D 11. They are matched case-insensitively on the DXGI description;
-/// a description localized by the display driver would miss here, and the
-/// startup log's `renderer: adapter is …` line is what to extend for it.
+fn is_software_renderer(specs: &gpui::GpuSpecs) -> bool {
+    specs.is_software_emulated || is_software_adapter(&specs.device_name)
+}
+
+/// Virtual adapter names that indicate CPU rendering even when their DXGI
+/// software flag is absent. The exact selected-adapter flag remains primary.
 fn is_software_adapter(adapter: &str) -> bool {
     let adapter = adapter.to_ascii_lowercase();
     [
@@ -146,9 +163,8 @@ fn is_software_adapter(adapter: &str) -> bool {
     .any(|name| adapter.contains(name))
 }
 
-/// The adapter GPUI kept after a sequence of `Using GPU:` lines: only the last
-/// candidate can have created the device, because an adapter that fails is
-/// logged before the next one is tried.
+/// The adapter GPUI kept after a sequence of `Using GPU:` lines. Only the last
+/// candidate can have created the device.
 #[cfg(test)]
 fn classify_sequence(names: &[&str]) -> bool {
     names.last().is_some_and(|name| is_software_adapter(name))
@@ -202,17 +218,28 @@ mod tests {
         assert!(!is_software_adapter(""));
     }
 
-    /// GPUI logs every adapter it tries and keeps the last one it can create a
-    /// device on. A Hyper-V guest enumerates its display adapter first and
-    /// falls back to WARP, so the first line is the wrong answer.
     #[test]
-    fn the_last_adapter_line_wins() {
+    fn renderer_dxgi_flag_is_authoritative_for_warp() {
+        let warp = gpui::GpuSpecs {
+            is_software_emulated: true,
+            device_name: "Localized Microsoft Software Adapter".to_string(),
+            ..gpui::GpuSpecs::default()
+        };
+        let hardware = gpui::GpuSpecs {
+            is_software_emulated: false,
+            device_name: "NVIDIA GeForce RTX 4060".to_string(),
+            ..gpui::GpuSpecs::default()
+        };
+        assert!(is_software_renderer(&warp));
+        assert!(!is_software_renderer(&hardware));
+    }
+
+    #[test]
+    fn virtual_adapter_names_remain_a_fallback() {
         assert!(classify_sequence(&[
             "Microsoft Hyper-V Video",
             "Microsoft Basic Render Driver"
         ]));
-        assert!(classify_sequence(&["Microsoft Basic Render Driver"]));
-        // A failing WARP candidate followed by a real card is hardware.
         assert!(!classify_sequence(&[
             "Microsoft Basic Render Driver",
             "NVIDIA GeForce RTX 4060"

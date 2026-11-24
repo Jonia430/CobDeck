@@ -434,6 +434,82 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    /// The shared icon cell used by both the FILES and GIT trees. Directories
+    /// pass `is_dir`; every other row is classified from its basename.
+    pub(super) fn file_tree_entry_icon(
+        &self,
+        name: &str,
+        is_dir: bool,
+        expanded: bool,
+        ignored: bool,
+    ) -> AnyElement {
+        if is_dir {
+            let color = if ignored {
+                self.ignored_icon_color()
+            } else {
+                self.folder_icon_color()
+            };
+            return svg_path_icon(
+                if expanded {
+                    FILES_FOLDER_OPEN_ICON
+                } else {
+                    FILES_FOLDER_CLOSED_ICON
+                },
+                color,
+                14.0,
+            )
+            .into_any_element();
+        }
+        self.file_icon_element(file_icon_kind(name), ignored)
+    }
+
+    /// The status marker shared by FILES and GIT rows. The caller chooses a
+    /// unique element id; `ignored` only changes the marker to the same neutral
+    /// tone used by the rest of an ignored FILES row.
+    pub(super) fn file_badge_element(
+        &self,
+        badge: &FileBadge,
+        id: SharedString,
+        ignored: bool,
+    ) -> AnyElement {
+        // The tooltip text is split only when the tooltip is actually built
+        // (on hover); doing it here would cost a `String` per visible badge.
+        let tooltip_text = badge.tooltip.clone();
+        let mut color = if ignored {
+            self.ignored_text_color()
+        } else {
+            self.theme.tone(badge.tone)
+        };
+        if badge.inherited && !ignored {
+            // An aggregated directory status is dimmed toward the panel so it
+            // reads as inherited rather than tracked for the directory itself.
+            color = theme::blend(color, self.theme.panel, 0.35);
+        }
+        let element = div()
+            .id(id)
+            .w(px(10.0))
+            .text_xs()
+            .text_color(rgba(color))
+            .child(badge.label.clone());
+        if tooltip_text.as_deref().is_none_or(str::is_empty) {
+            element.into_any_element()
+        } else {
+            let tooltip_theme = self.theme.clone();
+            element
+                .tooltip(move |_window, cx| {
+                    let lines: Vec<String> = tooltip_text
+                        .as_deref()
+                        .unwrap_or_default()
+                        .lines()
+                        .map(str::to_string)
+                        .collect();
+                    cx.new(|_| TextTooltip::new(tooltip_theme.clone(), lines))
+                        .into()
+                })
+                .into_any_element()
+        }
+    }
+
     pub(super) fn apply_explorer_settings(&mut self) {
         let sort = self.explorer_sort();
         let show_hidden = self.settings.explorer.show_hidden;
@@ -2741,32 +2817,12 @@ impl CobDeckApp {
         } else {
             FILES_CHEVRON_RIGHT_ICON
         };
-        let folder_color = if ignored {
-            self.ignored_icon_color()
+        let icon_name = if kind == ExplorerKind::Symlink {
+            ""
         } else {
-            self.folder_icon_color()
+            name.as_str()
         };
-        let entry_icon = if is_dir {
-            svg_path_icon(
-                if expanded {
-                    FILES_FOLDER_OPEN_ICON
-                } else {
-                    FILES_FOLDER_CLOSED_ICON
-                },
-                folder_color,
-                14.0,
-            )
-            .into_any_element()
-        } else {
-            self.file_icon_element(
-                if kind == ExplorerKind::Symlink {
-                    FileIconKind::Other
-                } else {
-                    file_icon_kind(&name)
-                },
-                ignored,
-            )
-        };
+        let entry_icon = self.file_tree_entry_icon(icon_name, is_dir, expanded, ignored);
         let editing_input = editing
             .then(|| {
                 self.inline_file_edit
@@ -2803,46 +2859,12 @@ impl CobDeckApp {
         // ids are built only for the rows that paint them; deriving them here
         // cost two `format!` per visible row, badge or not.
         let child_id_prefix = row_id.clone();
-        let badge_element: Option<AnyElement> = badge.as_ref().map(|badge| {
-            // The tooltip text is split only when the tooltip is actually
-            // built (on hover); doing it here cost one `String` per line of
-            // every visible badge row on every frame.
-            let tooltip_text = badge.tooltip.clone();
-            // The row model carries a tone, not a colour: resolve it here so a
-            // theme switch repaints the cached rows as-is.
-            let mut color = if ignored {
-                self.ignored_text_color()
-            } else {
-                self.theme.tone(badge.tone)
-            };
-            if badge.inherited && !ignored {
-                // An aggregated directory status is dimmed toward the panel so
-                // it reads as inherited rather than tracked for the directory.
-                color = theme::blend(color, self.theme.panel, 0.35);
-            }
-            let element = div()
-                .id(SharedString::from(format!("{child_id_prefix}-badge")))
-                .w(px(10.0))
-                .text_xs()
-                .text_color(rgba(color))
-                .child(badge.label.clone());
-            if tooltip_text.as_deref().is_none_or(str::is_empty) {
-                element.into_any_element()
-            } else {
-                let tooltip_theme = self.theme.clone();
-                element
-                    .tooltip(move |_window, cx| {
-                        let lines: Vec<String> = tooltip_text
-                            .as_deref()
-                            .unwrap_or_default()
-                            .lines()
-                            .map(str::to_string)
-                            .collect();
-                        cx.new(|_| TextTooltip::new(tooltip_theme.clone(), lines))
-                            .into()
-                    })
-                    .into_any_element()
-            }
+        let badge_element = badge.as_ref().map(|badge| {
+            self.file_badge_element(
+                badge,
+                SharedString::from(format!("{child_id_prefix}-badge")),
+                ignored,
+            )
         });
         let drag_theme = self.theme.clone();
         let props = kit::RowProps {

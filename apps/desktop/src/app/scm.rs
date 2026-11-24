@@ -5,6 +5,7 @@
 //! defined in the parent module. Cross-module calls are `pub(super)`; this
 //! split does not change behavior.
 
+use super::pane_icons::{FILES_CHEVRON_DOWN_ICON, FILES_CHEVRON_RIGHT_ICON, svg_path_icon};
 use super::*;
 
 use cob_gitcmd::{GitCommand, PathPlatform};
@@ -45,12 +46,6 @@ impl LocalGitWorker {
 /// for the row under the pointer, but the space is always reserved so the name
 /// column does not shift as the pointer moves between rows.
 const GIT_ACTION_SLOT: f32 = 54.0;
-
-/// Tree indentation. The section chevron starts at the list row's normal
-/// padding; a top-level folder starts one visual step farther right so group
-/// headers and directory tree levels read as a hierarchy.
-const GIT_TREE_INDENT_STEP: f32 = 14.0;
-const GIT_TREE_TOP_LEVEL_INDENT: f32 = 18.0;
 
 /// Input for one background refresh in [`CobDeckApp::sync_git_async`]: reuse
 /// an open repository or open one from the workspace root.
@@ -312,11 +307,13 @@ impl CobDeckApp {
                 depth,
                 name,
                 file,
+                badge,
                 ids,
                 ordered,
                 drag,
             } => self.git_file_row(
                 file.as_ref(),
+                badge,
                 *section,
                 *depth,
                 name,
@@ -421,6 +418,7 @@ impl CobDeckApp {
     fn git_file_row(
         &self,
         file: &GitFile,
+        badge: &FileBadge,
         kind: ScmSectionKind,
         depth: usize,
         name: &str,
@@ -438,8 +436,9 @@ impl CobDeckApp {
         let context_path = ids.path.clone();
         // Shared with the whole section instead of copied per row.
         let ordered_for_click = ordered;
-        let label = file.label.clone();
         let display = name.to_string();
+        let icon_name = name.rsplit('/').next().unwrap_or(name);
+        let entry_icon = self.file_tree_entry_icon(icon_name, false, false, false);
         let staged = kind == ScmSectionKind::Staged;
         let drag_theme = self.theme.clone();
         let selected = self.scm.is_selected(kind, &ids.path);
@@ -451,9 +450,10 @@ impl CobDeckApp {
             div().id(ids.row.clone()).w_full(),
             &self.theme,
             kit::RowProps {
-                depth,
-                indent_step: GIT_TREE_INDENT_STEP,
-                ..kit::RowProps::list().selected(selected)
+                padding_left: 6.0,
+                ..kit::RowProps::tree(depth)
+                    .selected(selected)
+                    .text(kit::RowText::Small)
             },
         )
         .on_drag((*drag).clone(), move |drag, _, _, cx| {
@@ -510,6 +510,19 @@ impl CobDeckApp {
                 );
             }),
         )
+        // A blank disclosure gutter keeps files aligned with their parent
+        // folders, exactly like the FILES tree. GIT-only actions and the status
+        // marker are added after this shared prefix.
+        .child(div().w(px(12.0)).flex_shrink_0())
+        .child(
+            div()
+                .w(px(14.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(entry_icon),
+        )
         .child(
             div()
                 .flex_1()
@@ -517,8 +530,8 @@ impl CobDeckApp {
                 .overflow_hidden()
                 .line_clamp(1)
                 .text_ellipsis()
-                .text_xs()
-                .text_color(rgba(self.theme.text))
+                .text_sm()
+                .text_color(rgba(self.theme.text_secondary))
                 .child(display),
         );
         // The action buttons exist only for the row under the pointer: a
@@ -663,17 +676,10 @@ impl CobDeckApp {
                 .justify_end()
                 .children(actions),
         )
-        // Keep the compact Git status column at the far right, while hover
-        // actions stay immediately before it. The name still owns the flexible
-        // space, so long paths elide without moving the status badge.
-        .child(
-            div()
-                .w(px(12.0))
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(rgba(self.theme.tone(git_tone(&label))))
-                .child(label),
-        )
+        // Keep the compact Git status marker at the far right, while hover
+        // actions stay immediately before it. The marker uses the FILES badge
+        // and tooltip, so both trees describe the same status the same way.
+        .child(self.file_badge_element(badge, ids.badge.clone(), false))
         .into_any_element()
     }
 
@@ -691,6 +697,12 @@ impl CobDeckApp {
     ) -> AnyElement {
         let key_for_click = key.to_string();
         let display = name.to_string();
+        let disclosure_icon = if collapsed {
+            FILES_CHEVRON_RIGHT_ICON
+        } else {
+            FILES_CHEVRON_DOWN_ICON
+        };
+        let entry_icon = self.file_tree_entry_icon(name, true, !collapsed, false);
         let stage_prefix = path_prefix.to_string();
         let stage_ordered = ordered;
         let stage_action = (section != ScmSectionKind::Staged).then(|| {
@@ -714,10 +726,8 @@ impl CobDeckApp {
                 .w_full(),
             &self.theme,
             kit::RowProps {
-                depth,
-                indent_step: GIT_TREE_INDENT_STEP,
-                padding_left: GIT_TREE_TOP_LEVEL_INDENT,
-                ..kit::RowProps::list()
+                padding_left: 6.0,
+                ..kit::RowProps::tree(depth).text(kit::RowText::Small)
             },
         )
         .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -730,9 +740,20 @@ impl CobDeckApp {
         .child(
             div()
                 .w(px(12.0))
-                .text_xs()
-                .text_color(rgba(self.theme.muted))
-                .child(if collapsed { "▸" } else { "▾" }),
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(svg_path_icon(disclosure_icon, self.theme.faint, 10.0)),
+        )
+        .child(
+            div()
+                .w(px(14.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(entry_icon),
         )
         .child(
             div()
@@ -741,7 +762,7 @@ impl CobDeckApp {
                 .overflow_hidden()
                 .line_clamp(1)
                 .text_ellipsis()
-                .text_xs()
+                .text_sm()
                 .text_color(rgba(self.theme.text_secondary))
                 .child(display),
         )
@@ -1281,6 +1302,7 @@ impl CobDeckApp {
                                         name,
                                         ids: GitRowIds::new(kind, &file.path),
                                         file: Rc::new(file.clone()),
+                                        badge: self.file_badge(file),
                                         ordered: ordered.clone(),
                                         drag,
                                     })
@@ -1296,6 +1318,7 @@ impl CobDeckApp {
                                 name: file.path.clone(),
                                 ids: GitRowIds::new(kind, &file.path),
                                 file: Rc::new(file.clone()),
+                                badge: self.file_badge(file),
                                 ordered: ordered.clone(),
                                 drag,
                             });
