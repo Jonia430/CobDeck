@@ -1155,7 +1155,7 @@ impl TerminalView {
             }
             self.track_input_edit(key, mods);
             self.session.write(bytes);
-            self.selection = None;
+            let had_selection = self.selection.take().is_some();
             // An edit may have changed the prefix; keep the suggestion list in
             // step with it. Up/Down hand the line back to the shell's own
             // history recall, and the frame still shows the text from before
@@ -1165,7 +1165,12 @@ impl TerminalView {
             if key != Key::Enter && !recalls_shell_history(key, mods) {
                 self.refresh_suggestions();
             }
-            cx.notify();
+            // The shell's echo repaints the edit and any suggestion change.
+            // The one thing it cannot repaint is a selection highlight the key
+            // just dropped, so only that needs a frame of its own.
+            if had_selection {
+                cx.notify();
+            }
         }
         cx.stop_propagation();
     }
@@ -1222,15 +1227,19 @@ impl TerminalView {
         {
             self.session.scroll_to_bottom();
         }
-        self.completion = None;
+        let had_completion = self.completion.take().is_some();
         self.note_input_start();
         self.track_input_edit(key, mods);
         self.session.write(bytes);
-        self.selection = None;
+        let had_selection = self.selection.take().is_some();
         if !recalls_shell_history(key, mods) {
             self.refresh_suggestions();
         }
-        cx.notify();
+        // Same as `on_key_down`: the echo paints the edit; only dropping a
+        // visible selection or suggestion popup needs its own frame.
+        if had_selection || had_completion {
+            cx.notify();
+        }
     }
 
     fn copy_visible(&mut self, cx: &mut Context<Self>) {
@@ -2084,8 +2093,13 @@ impl EntityInputHandler for TerminalView {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // Only a visible preedit changes the picture; an empty composition is
+        // state the platform reads, not something this view paints.
+        let preedit_visible = !self.ime_preedit.is_empty();
         self.clear_ime_composition();
-        cx.notify();
+        if preedit_visible {
+            cx.notify();
+        }
     }
 
     fn replace_text_in_range(
@@ -2125,8 +2139,16 @@ impl EntityInputHandler for TerminalView {
                 self.refresh_suggestions();
             }
         }
+        // Plain typed text and an IME commit are painted by the echo frame the
+        // shell produces. A notify here would schedule a second whole-window
+        // repaint of the same picture, which is as expensive as the useful one
+        // on a software renderer. `write_paste` already relies on the echo.
+        // Clearing a visible inline preedit is a real change, so it repaints.
+        let preedit_visible = !self.ime_preedit.is_empty();
         self.clear_ime_composition();
-        cx.notify();
+        if preedit_visible {
+            cx.notify();
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -2148,13 +2170,8 @@ impl EntityInputHandler for TerminalView {
         // similar IMEs can keep the pinyin in their own popup, leaving this
         // text empty while they still own Backspace, Enter and Escape.
         self.ime_composition_active = true;
-        if self.ime_preedit.is_empty() {
-            // A completion list left open before the IME started would cover
-            // the new inline preedit and point at a prefix the user is about
-            // to replace.
-            self.completion = None;
-        }
-        self.ime_preedit.clear();
+        let previous_preedit = std::mem::take(&mut self.ime_preedit);
+        let dismissed_completion = previous_preedit.is_empty() && self.completion.take().is_some();
         self.ime_preedit.push_str(new_text);
         self.ime_preedit_selection =
             new_selected_range
@@ -2163,7 +2180,13 @@ impl EntityInputHandler for TerminalView {
                     let len = self.ime_preedit.encode_utf16().count();
                     range.start.min(len)..range.end.min(len)
                 });
-        cx.notify();
+        // Sogou reports one composition update per keystroke while it draws
+        // the pinyin in its own popup, with the application preedit staying
+        // empty. Repainting the whole window for each of those letters is what
+        // made composed input feel slower than the text appearing.
+        if composition_changes_picture(&previous_preedit, new_text, dismissed_completion) {
+            cx.notify();
+        }
     }
 
     fn bounds_for_range(
@@ -2648,6 +2671,17 @@ fn translate_mouse_button(button: gpui::MouseButton) -> Option<cob_term::MouseBu
 /// when its preedit is empty, so Windows keeps editing keys in the IME.
 fn ime_marked_range(composing: bool, preedit: &str) -> Option<Range<usize>> {
     composing.then(|| 0..preedit.encode_utf16().count())
+}
+
+/// Whether an IME composition update changes what the pane paints.
+///
+/// Only the inline preedit text (and a suggestion popup the composition
+/// dismisses) is drawn; the composition-active flag and the selection inside
+/// the preedit are read by the platform. Some Windows IMEs, including Sogou in
+/// its own candidate-window mode, report an empty preedit on every keystroke,
+/// and each of those updates used to request a full-window repaint.
+fn composition_changes_picture(previous: &str, new_text: &str, dismissed_completion: bool) -> bool {
+    previous != new_text || dismissed_completion
 }
 
 /// Convert a UTF-16 offset from the platform input handler to a UTF-8 byte
@@ -3414,6 +3448,20 @@ mod tests {
         assert_eq!(utf16_to_byte(text, 5), Some(text.len()));
         assert_eq!(utf16_to_byte(text, 4), None, "inside a surrogate pair");
         assert_eq!(utf16_to_byte(text, 6), None, "past the preedit");
+    }
+
+    #[test]
+    fn an_empty_composition_update_does_not_request_a_repaint() {
+        // Sogou keeps the pinyin in its own popup and reports an empty
+        // application preedit for every keystroke. Repainting the whole window
+        // for each one is the per-key cost this fix removes.
+        assert!(!composition_changes_picture("", "", false));
+        // A real preedit change still paints.
+        assert!(composition_changes_picture("", "s", false));
+        assert!(composition_changes_picture("shi", "shij", false));
+        assert!(composition_changes_picture("shi", "", false));
+        // Dismissing the suggestion popup is a visible change on its own.
+        assert!(composition_changes_picture("", "", true));
     }
 
     #[test]
