@@ -7,6 +7,10 @@
 3. **拖动窗口不重复/不串行**：终端状态只有一个写者；resize 与输出严格有序；UI 只画快照。
 4. **可演进**：终端、会话、SSH、UI 分开，后续加 Agent 状态、文件树、Git 不碰终端正确性。
 
+## 框架版本
+
+GUI 框架使用 `gpui-fast` 0.1.19（`gpui-fast` / `gpui-fast-platform`，Longbridge 维护的 Zed GPUI fork），入口为 `gpui_platform::application()`，依赖精确锁定 `=0.1.19`。采用原因、验证状态、官方版本的备份分支（`backup/gpui-official`，tag `archive/gpui-official-2026-11-25`）与回滚步骤见 [`GPUI-FAST.md`](GPUI-FAST.md)。
+
 ##  crate 边界
 
 ```text

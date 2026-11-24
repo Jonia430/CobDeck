@@ -180,6 +180,7 @@ Agent attribution is **process-only** — typed commands never create an agent. 
 - `README.md` — project overview, quick start and links to the detailed docs.
 - `docs/USAGE.md` — complete feature list and keyboard/mouse behavior.
 - `docs/BUILD.md` — Windows/Linux/macOS prerequisites, scripts, tests, signing and release caveats.
+- `docs/GPUI-FAST.md` — why master runs on gpui-fast 0.1.19 instead of the official GPUI, what was verified, the API adaptation, the `backup/gpui-official` rollback branch and its `archive/gpui-official-2026-11-25` tag, and how to roll back.
 - `docs/LIMITATIONS.md` — the full list of known limitations and unimplemented items.
 - `docs/PRD.md` — the original product requirements (copied verbatim).
 - `docs/PRODUCT.md` — confirmed product intent, the native+SSH architecture decision, PRD mapping and the guardrails future refactors must preserve.

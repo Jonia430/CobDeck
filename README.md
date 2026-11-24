@@ -45,7 +45,7 @@ CobDeck/
 └── Cargo.toml      # workspace
 ```
 
-crate 之间的职责边界见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+crate 之间的职责边界见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。GUI 框架使用 `gpui-fast`（0.1.19）：采用原因、验证状态、官方版本的备份分支与回滚步骤见 [docs/GPUI-FAST.md](docs/GPUI-FAST.md)。
 
 ## 构建与运行
 
