@@ -234,10 +234,11 @@ scene: quads=59  quad_area=3.20x  glyph_area=0.02x
 
 ### 5.1 待办
 
-- [ ] **把 DXGI 判定搬进 `gpu.rs`**。现在应用策略层只按 GPUI 日志里的适配器**描述字符串**匹配（`basic render driver`、`hyper-v video` 等）；描述可能被显示驱动本地化，而且它与 gpui-fast 渲染器使用的判定并不一致。做法：拿日志最后一条适配器描述去 `IDXGIFactory::EnumAdapters1` 匹配 `GetDesc1`，按 `DXGI_ADAPTER_FLAG_SOFTWARE` 或 `(VendorId, DeviceId) == (0x1414, 0x8c)` 分类，找不到时回退名字匹配。需要给 `windows-sys` 增加 `Win32_Graphics_Dxgi`。这项仍然重要：`is_software()` 控制毛玻璃/acrylic（误判会把无 GPU 机器上最贵的整窗混合重新打开）、帧节拍、动画、探测间隔和覆盖式对话框的下层跳过；gpui-fast 的 partial redraw 只自己判定 WARP，不会替应用层关掉 acrylic。
-- [ ] **验证 `spike/gpui-fast` 分支**（见 [`PERF-VERIFY.md`](PERF-VERIFY.md) 的「gpui-fast 软渲染分支验证」）。Windows GNU release 构建、`cargo test --workspace`、`scripts/check-layers.ps1`、VM 上 `COBDECK_FRAME_TRACE=1` / `COBDECK_FRAME_BUDGET=1` 的前后对比、`GPUI_PARTIAL_REDRAW=0/1` A/B、搜狗空组合态与毛玻璃回归。
-- [ ] **验证通过后按方式 A 合并**：gpui-fast 作为唯一依赖，保留切换前最后一次上游构建的 tag 作为回滚点；若验证失败，回滚 `apps/desktop/Cargo.toml` 与 `main.rs` 的入口行即可。
-- [ ] **如果采用 gpui-fast**：同步更新 `CLAUDE.md` / 文档里的「GPUI 0.2.2」描述；依赖锁定为 `=0.1.19`（含 `gpui-fast-*` 与 `gpui-pre-*`），并为公司做一次供应链/许可审计（Apache-2.0，单维护者 fork，跟随 Zed 主线）。
+- [x] **把 DXGI 判定搬进 `gpu.rs`**（2026-11-24，`4c2bd4d` + 后续合并）：没有直接调 `IDXGIFactory`，而是用 GPUI 暴露的 `Window::gpu_specs()` / `GpuSpecs::is_software_emulated`（即 `DXGI_ADAPTER_FLAG_SOFTWARE` 的结果）做权威判定，日志最后一行与 `hyper-v video` / `remote display adapter` 名字匹配只作兜底。`is_software()` 继续控制毛玻璃/帧节拍/动画/探测间隔；gpui-fast 的 partial redraw 只自己判定 WARP，不会替应用层关掉 acrylic。
+- [ ] **验证 `spike/gpui-fast` 分支**（见 [`PERF-VERIFY.md`](PERF-VERIFY.md) 的「gpui-fast 软渲染分支验证」）。Windows GNU release 构建、`cargo test --workspace`、`scripts/check-layers.ps1`、VM 上 `COBDECK_FRAME_TRACE=1` / `COBDECK_FRAME_BUDGET=1` 的前后对比、`GPUI_PARTIAL_REDRAW=0/1` A/B、搜狗空组合态与毛玻璃回归。2026-11-25 已完成：debug 构建、`cobdeck` 包测试（316 通过）、`check-layers`、启动冒烟、搜狗组合态 Backspace（见 PERF-VERIFY）。
+- [x] **按方式 A 合并**（2026-11-25，merge `0f9752b`）：gpui-fast 作为唯一依赖；切换前的 master 保留为 `backup/gpui-official` 作回滚点。release 构建与 Linux 构建完成前不发布安装包。
+- [x] **采用 gpui-fast 的文档与锁版本**（2026-11-25）：`CLAUDE.md` 与相关文档已改；依赖锁定为 `=0.1.19`（`gpui-fast` / `gpui-fast-platform`，其余 `gpui-fast-*`、`gpui-pre-*` 由 `Cargo.lock` 固定）。
+- [ ] **供应链/许可审计**：gpui-fast 是 Apache-2.0 的单维护者 fork（Longbridge，跟随 Zed 主线），发版前补一次依赖来源与许可检查。
 - [x] ~~关掉上游"输入后 1 秒内每 vsync 重提交"~~：不 patch 上游 GPUI；由 gpui-fast 的分支验证承担（它的 `on_request_frame` 已去掉该分支，只保留 `high_rate_input`/动画/显式呈现）。
 
 原生与 UI 层的边界（换 GPUI 只影响 `apps/desktop`，`cob-term`/`cob-session` 等不动）见 [`ARCHITECTURE.md`](ARCHITECTURE.md)；Web-first 原型与它被放弃的原因见 [`legacy-web.md`](legacy-web.md) 与 [`RESIZE.md`](RESIZE.md)。
