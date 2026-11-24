@@ -2936,10 +2936,16 @@ impl CobDeckApp {
             (window_width * scale).round() as i32,
             (window_height * scale).round() as i32,
         );
+        crate::gpu::observe_window(window);
         if crate::gpu::is_software() {
             log::warn!(
                 "renderer: software rendering ({}); terminal frames are capped at 30 fps and animations are off",
-                crate::gpu::name().unwrap_or("WARP")
+                crate::gpu::name().unwrap_or_else(|| "WARP".to_string())
+            );
+        } else {
+            log::info!(
+                "renderer: hardware rendering ({})",
+                crate::gpu::name().unwrap_or_else(|| "unknown adapter".to_string())
             );
         }
         let active_connection = if remote.is_some() {
