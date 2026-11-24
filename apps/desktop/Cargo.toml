@@ -75,6 +75,9 @@ windows-sys = { workspace = true, features = [
     "Win32_System_SystemInformation",
     "Win32_UI_Controls",
     "Wdk_System_SystemServices",
+    # GetModuleHandleA/GetProcAddress for the legacy acrylic
+    # (`SetWindowCompositionAttribute`), which gpui-fast no longer exposes.
+    "Win32_System_LibraryLoader",
 ] }
 gpui-platform = { package = "gpui-fast-platform", version = "=0.1.19", default-features = false }
 # `gpui::Window` hands out its native handle through this trait, so the DWM

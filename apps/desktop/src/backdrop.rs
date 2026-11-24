@@ -14,6 +14,14 @@
 //! - macOS: GPUI's `NSVisualEffectView` vibrancy.
 //! - Anything else: the window stays opaque.
 //!
+//! The backdrop is painted behind the window, so it only shows through where
+//! the frame is transparent. gpui-fast derives the renderer's clear colour from
+//! `WindowBackgroundAppearance` (`Opaque` clears to white, anything else to
+//! transparent) and re-pointed `Blurred` at the DWM system backdrop, so every
+//! translucent mode must leave the appearance non-`Opaque` — otherwise the
+//! white clear covers the material — and the untinted legacy acrylic has to be
+//! applied here instead of being requested through GPUI.
+//!
 //! [`apply`] reports whether the window is translucent afterwards, so the
 //! chrome can fall back to opaque planes when the platform says no.
 //!
@@ -99,26 +107,54 @@ fn platform_apply(window: &Window, on: bool, clear: bool) -> bool {
     }
     match backend() {
         Backdrop::SystemBackdrop => {
-            // Clear whichever acrylic was in use before: the two paths stack
-            // otherwise, and a leftover accent policy would tint the DWM
-            // backdrop.
-            clear_backdrops(window);
             if clear {
+                // The system backdrop is always tinted; the legacy accent
+                // policy at a 1/255 tint is the clearer material. A transparent
+                // appearance both clears the frame to transparent and drops the
+                // accent policy, then the DWM backdrop goes back to none (it
+                // also restores the frame margin) before the accent is applied
+                // here — gpui-fast's `Blurred` now means the tinted system
+                // backdrop, so it cannot request the old acrylic.
+                window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+                windows::system_backdrop(window, false);
+                if windows::legacy_acrylic(window) {
+                    log::info!("backdrop: legacy acrylic (clear) on");
+                    return true;
+                }
+                log::warn!(
+                    "backdrop: the legacy acrylic is unavailable; using the system backdrop"
+                );
                 window.set_background_appearance(gpui::WindowBackgroundAppearance::Blurred);
-                log::info!("backdrop: legacy acrylic (clear) on");
-                return true;
+                let applied = windows::system_backdrop(window, true);
+                log::info!(
+                    "backdrop: DWM system backdrop {}",
+                    if applied { "on" } else { "rejected" }
+                );
+                return applied;
             }
+            // `Blurred` is what applies the DWM acrylic on the gpui side, and
+            // any non-`Opaque` appearance keeps the frame's clear colour
+            // transparent. `Opaque` would clear the frame to white and cover
+            // the backdrop, which is exactly what the DWM attribute alone did.
+            window.set_background_appearance(gpui::WindowBackgroundAppearance::Blurred);
             if windows::system_backdrop(window, true) {
                 log::info!("backdrop: DWM system backdrop on");
                 return true;
             }
             // A DWM call can still be rejected (remote session, composition
-            // disabled); the accent policy below is the safe fallback.
+            // disabled); the accent policy below is the safe fallback. Clear
+            // the backdrop first so a half-applied one cannot stack with it.
             log::warn!("backdrop: DWM rejected the system backdrop; using the accent policy");
-            window.set_background_appearance(gpui::WindowBackgroundAppearance::Blurred);
-            true
+            windows::system_backdrop(window, false);
+            let applied = windows::legacy_acrylic(window);
+            if !applied {
+                log::warn!("backdrop: no Windows material is available");
+            }
+            applied
         }
         Backdrop::LegacyAccent => {
+            // Below Windows 11 22H2 gpui-fast's `Blurred` is the accent policy
+            // itself, and it also clears the frame to transparent.
             window.set_background_appearance(gpui::WindowBackgroundAppearance::Blurred);
             log::info!("backdrop: legacy accent policy on");
             true
@@ -169,8 +205,10 @@ mod windows {
     use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
     use windows_sys::Win32::Foundation::{HWND, NTSTATUS};
     use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
     use windows_sys::Win32::UI::Controls::MARGINS;
+    use windows_sys::core::PCSTR;
 
     /// Dark window frame (titlebar border, caption text); we draw our own
     /// titlebar, but DWM still paints the 1px outer border.
@@ -250,6 +288,78 @@ mod windows {
         unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
         set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
         true
+    }
+
+    /// The legacy acrylic (`ACCENT_ENABLE_ACRYLICBLURBEHIND`, an undocumented
+    /// `user32` API) that the pre-gpui-fast build got from
+    /// `WindowBackgroundAppearance::Blurred`. gpui-fast now maps `Blurred` to
+    /// the tinted DWM system backdrop, so the clear variant — a 1/255 black
+    /// tint, i.e. frost without colour — is applied directly. Returns `false`
+    /// when the call is unavailable or rejected.
+    pub(super) fn legacy_acrylic(window: &Window) -> bool {
+        const WCA_ACCENT_POLICY: u32 = 0x13;
+        const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+        /// `(a << 24) | (b << 16) | (g << 8) | r`: black at 1/255 alpha. A
+        /// zero alpha would make DWM drop the acrylic entirely.
+        const CLEAR_TINT: u32 = 1 << 24;
+
+        #[repr(C)]
+        struct AccentPolicy {
+            accent_state: u32,
+            accent_flags: u32,
+            gradient_color: u32,
+            animation_id: u32,
+        }
+        #[repr(C)]
+        struct WindowCompositionAttribData {
+            attrib: u32,
+            data: *mut c_void,
+            size: usize,
+        }
+        type SetWindowCompositionAttribute =
+            unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+
+        let Some(hwnd) = hwnd(window) else {
+            return false;
+        };
+        // SAFETY: user32 is loaded in every GUI process. The procedure name
+        // exists since Windows 7; a missing export is handled as unavailable.
+        let procedure = unsafe {
+            let user32 = GetModuleHandleA(c"user32.dll".as_ptr() as PCSTR);
+            if user32.is_null() {
+                None
+            } else {
+                GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr() as PCSTR)
+            }
+        };
+        let Some(procedure) = procedure else {
+            log::warn!("backdrop: SetWindowCompositionAttribute is unavailable");
+            return false;
+        };
+        // SAFETY: the address resolved from that exact name on user32, and the
+        // declared signature is the one the API takes.
+        let set: SetWindowCompositionAttribute = unsafe { std::mem::transmute(procedure) };
+
+        let accent = AccentPolicy {
+            accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+            // No flags, like the old GPUI implementation: the frost must not
+            // be tied to window activation.
+            accent_flags: 0,
+            gradient_color: CLEAR_TINT,
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: WCA_ACCENT_POLICY,
+            data: &accent as *const AccentPolicy as *mut c_void,
+            size: std::mem::size_of::<AccentPolicy>(),
+        };
+        // SAFETY: `hwnd` belongs to this window and `data` points at a live
+        // `AccentPolicy` for the duration of the call.
+        let applied = unsafe { set(hwnd, &mut data) } != 0;
+        if !applied {
+            log::warn!("backdrop: the accent policy was rejected");
+        }
+        applied
     }
 }
 

@@ -41,9 +41,10 @@
 - `cargo test -p cobdeck`：316 通过 / 0 失败 / 3 忽略；
 - `scripts/check-layers.ps1` 通过；
 - debug 二进制启动冒烟正常（WARP、界面/终端渲染正常）；
-- `scripts/dev.ps1` 下搜狗组合态 `Backspace` 正常，输入法跟随正常。
+- `scripts/dev.ps1` 下搜狗组合态 `Backspace` 正常，输入法跟随正常；
+- 毛玻璃适配并真窗口验证：gpui-fast 的渲染器按 `WindowBackgroundAppearance` 决定清屏色（`Opaque` 清成白色，官方 0.2.2 恒清透明），且 `Blurred` 已改指 DWM system backdrop。原实现只调 `DwmSetWindowAttribute`、外观仍是 `Opaque`，导致关闭 **清透 Acrylic** 后整窗全白；`backdrop.rs` 已改为半透明模式一律先设非 `Opaque` 外观、清透模式自行调 `SetWindowCompositionAttribute`（细节见 [`THEMING.md`](THEMING.md) 2026-11-25 条）。隔离状态目录实拍：system backdrop 与清透 Acrylic 两种模式的侧栏都透出模糊背景、不再是白色，关闭材质后恢复实心。
 
-待办：`scripts/build.ps1 -Release`、`cargo test --workspace`、VM 上切换前后帧数与 `GPUI_PARTIAL_REDRAW=0/1` A/B、视觉/交互回归（候选窗跟随、毛玻璃、选区/滚动条/字形、SSH pane、agent 状态）、Linux/macOS 构建、供应链/许可审计。逐项清单在 [`PERF-VERIFY.md`](PERF-VERIFY.md)。
+待办：`scripts/build.ps1 -Release`、`cargo test --workspace`、VM 上切换前后帧数与 `GPUI_PARTIAL_REDRAW=0/1` A/B、视觉/交互回归（候选窗跟随、选区/滚动条/字形、SSH pane、agent 状态）、Linux/macOS 构建、供应链/许可审计。逐项清单在 [`PERF-VERIFY.md`](PERF-VERIFY.md)。
 
 ## 回滚
 

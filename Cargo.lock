@@ -998,7 +998,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "cob-agent"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "cob-brand",
  "dirs 6.0.0",
@@ -1012,11 +1012,11 @@ dependencies = [
 
 [[package]]
 name = "cob-brand"
-version = "0.1.11"
+version = "0.1.12"
 
 [[package]]
 name = "cob-config"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "cob-agent",
  "cob-persist",
@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "cob-connections"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "cob-persist",
  "cob-secret",
@@ -1039,11 +1039,11 @@ dependencies = [
 
 [[package]]
 name = "cob-explorer"
-version = "0.1.11"
+version = "0.1.12"
 
 [[package]]
 name = "cob-fs"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "cob-brand",
  "cob-fsops",
@@ -1055,29 +1055,29 @@ dependencies = [
 
 [[package]]
 name = "cob-fsops"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "cob-brand",
 ]
 
 [[package]]
 name = "cob-git"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "cob-gitcmd",
 ]
 
 [[package]]
 name = "cob-gitcmd"
-version = "0.1.11"
+version = "0.1.12"
 
 [[package]]
 name = "cob-history"
-version = "0.1.11"
+version = "0.1.12"
 
 [[package]]
 name = "cob-layout"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "serde",
  "serde_json",
@@ -1085,11 +1085,11 @@ dependencies = [
 
 [[package]]
 name = "cob-persist"
-version = "0.1.11"
+version = "0.1.12"
 
 [[package]]
 name = "cob-remote"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "cob-brand",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "cob-scm"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "cob-git",
  "serde",
@@ -1115,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "cob-search"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "cob-brand",
  "cob-fs",
@@ -1125,7 +1125,7 @@ dependencies = [
 
 [[package]]
 name = "cob-secret"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "cob-brand",
  "serde",
@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "cob-session"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1150,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "cob-ssh"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "cob-agent",
@@ -1167,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "cob-term"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "alacritty_terminal",
  "cob-brand",
@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "cob-theme"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "cob-brand",
  "cob-term",
@@ -1187,7 +1187,7 @@ dependencies = [
 
 [[package]]
 name = "cob-workspace"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "cob-persist",
  "log",
@@ -1197,7 +1197,7 @@ dependencies = [
 
 [[package]]
 name = "cobdeck"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "async-channel",
  "cob-agent",
