@@ -74,6 +74,8 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1 -Phases preview,big
 
 分支 `spike/gpui-fast`（未合并）把依赖从 `gpui 0.2.2` 换成 `gpui-fast 0.1.19` + `gpui-fast-platform`，入口从 `gpui::Application::new()` 改为 `gpui_platform::application()`。背景：gpui-fast 在 Windows 软渲染适配器上做 partial redraw（按图元签名只重画 damage 矩形、滚动时搬运像素），并且 `on_request_frame` 没有"输入后 1 秒内每个 vsync 重提交"的分支；其自测（1440×900、双核）滚动帧约 100 ms → 19 ms。Linux 开发机拉不到 crates.io 依赖，**本次未编译验证**；`Cargo.lock` 需要在 Windows 上首次构建时生成并提交。
 
+静态检查（2026-11-24，从 crates.io 解包 0.1.19 源码，**未编译**）：`gpui-fast-platform` 提供 `gpui_platform::application()`；`Window::gpu_specs` / `GpuSpecs::is_software_emulated` 仍在，master 的 `gpu.rs` 应可直接编译；`GPUI_PARTIAL_REDRAW` 开关与 `fast/partial.rs` 存在，帧调度是 demand-driven。`gpui-fast-windows` 的按键路径不再像 0.2.2 那样用 `ImmGetVirtualKey` 还原 `VK_PROCESSKEY`（`gpui-0.2.2/src/platform/windows/events.rs:1345` 有、gpui-fast 没有），即已包含上游 zed#41259 的修复形式——切换后搜狗的 off-the-spot 组合态 `Backspace`/`Enter` 限制可能一并解决，验证时把 `LIMITATIONS.md` 的两条一起回归。master 已合并进该分支（只保留分支的 gpui-fast 依赖、`main.rs` 入口、dock 颜色修复与文档）。
+
 - [ ] `scripts/build.ps1 -Release` 通过（Windows GNU），记录需要修的 API 差异。
 - [ ] `cargo test --workspace` + `scripts/check-layers.ps1` 全绿。
 - [ ] 无 GPU VM 上对比切换前后：连续输入英文/拼音、滚动、悬停时的 `COBDECK_FRAME_TRACE=1` 帧数与 `frame budget` 的 frame interval / ui cpu；期望"每次按键约一帧"而不是输入后约 1 秒内持续出帧。
