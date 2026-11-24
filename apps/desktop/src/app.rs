@@ -1569,6 +1569,8 @@ enum GitPanelRow {
         /// The file itself, so painting a row never rescans the whole status
         /// list (that was O(rows × files) every frame).
         file: Rc<GitFile>,
+        /// Status marker resolved with the row model, including its tooltip.
+        badge: FileBadge,
         /// Path and element ids of the row and its inline actions, formatted
         /// with the row model instead of on every repaint.
         ids: GitRowIds,
@@ -1592,6 +1594,9 @@ struct GitRowIds {
     /// closure.
     path: SharedString,
     row: SharedString,
+    /// The file's status marker; separate from the row id so its tooltip can
+    /// target the marker without duplicating the row's element id.
+    badge: SharedString,
     /// `stage` for an unstaged row, `unstage` for a staged one.
     primary: SharedString,
     hunks: SharedString,
@@ -1621,6 +1626,7 @@ impl GitRowIds {
         Self {
             path: SharedString::new(path),
             row: SharedString::new(format!("git-{section}-{path}")),
+            badge: SharedString::new(format!("git-status-{section}-{path}")),
             primary: SharedString::new(primary),
             hunks: SharedString::new(hunks),
             discard: SharedString::new(discard),
@@ -2348,6 +2354,12 @@ pub struct CobDeckApp {
     /// Shared hover/drag visibility state for the active editor list.
     editor_scrollbar_vertical: ScrollbarBase,
     editor_scrollbar_horizontal: ScrollbarBase,
+    /// Last vertical/horizontal offsets observed for the active editor list.
+    /// A change reveals only the axis that moved, then a timer hides it again
+    /// unless the pointer is still hovering the scrollbar or dragging it.
+    editor_scrollbar_observed: Option<(EditorScrollbarTarget, f32, f32)>,
+    editor_scrollbar_vertical_generation: u64,
+    editor_scrollbar_horizontal_generation: u64,
     /// Scroll state of the virtualized SEARCH result list.
     search_scroll: UniformListScrollHandle,
     /// Virtualized Markdown preview: one item per top-level block. GPUI's
@@ -3079,6 +3091,9 @@ impl CobDeckApp {
             editor_scrollbar_drag: None,
             editor_scrollbar_vertical: ScrollbarBase::default(),
             editor_scrollbar_horizontal: ScrollbarBase::default(),
+            editor_scrollbar_observed: None,
+            editor_scrollbar_vertical_generation: 0,
+            editor_scrollbar_horizontal_generation: 0,
             search_scroll,
             preview_list,
             preview_list_len: std::cell::Cell::new(0),
@@ -3873,6 +3888,7 @@ impl Render for CobDeckApp {
         self.sync_window_material(window);
         self.handle_window_autosave(window, cx);
         self.refresh_editor_metrics(window);
+        self.sync_editor_scrollbar_activity(cx);
         if self.startup_remote.is_some() && !self.startup_started {
             self.startup_started = true;
             self.start_remote_restore(window, cx);
@@ -5054,14 +5070,17 @@ mod tests {
         let mut ids = vec![
             changes.path.as_ref(),
             changes.row.as_ref(),
+            changes.badge.as_ref(),
             changes.primary.as_ref(),
             changes.hunks.as_ref(),
             changes.discard.as_ref(),
             staged.row.as_ref(),
+            staged.badge.as_ref(),
             staged.primary.as_ref(),
             staged.hunks.as_ref(),
             staged.discard.as_ref(),
             merge.row.as_ref(),
+            merge.badge.as_ref(),
             merge.primary.as_ref(),
         ];
         ids.push(merge.ours.as_deref().expect("merge rows resolve conflicts"));
@@ -5082,6 +5101,10 @@ mod tests {
         assert_eq!(
             staged.primary.as_ref(),
             "git-unstage-crates/cob-term/src/grid.rs"
+        );
+        assert_eq!(
+            changes.badge.as_ref(),
+            "git-status-workingTree-crates/cob-term/src/grid.rs"
         );
         assert!(changes.ours.is_none() && staged.ours.is_none());
         let mut seen = std::collections::HashSet::new();
