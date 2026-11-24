@@ -258,7 +258,7 @@ impl CobDeckApp {
     /// Observing the offsets here covers every input path, including wheel
     /// scrolling, scrollbar drags, navigation, and horizontal text-selection
     /// autoscroll, without each caller having to remember to reveal the bar.
-    pub(super) fn sync_editor_scrollbar_activity(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn sync_editor_scrollbar_activity(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.active_file().map(|file| {
             if file.diff.is_some() {
                 EditorScrollbarTarget::Diff
