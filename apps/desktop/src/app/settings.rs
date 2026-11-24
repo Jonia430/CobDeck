@@ -156,7 +156,8 @@ impl CobDeckApp {
         let name = cx.new(|cx| TextField::new("", "display name", false, cx));
         let bin = cx.new(|cx| TextField::new("", "executable on PATH", false, cx));
         let args = cx.new(|cx| TextField::new("", "extra args (optional)", false, cx));
-        name.read(cx).focus(window);
+        let focus = name.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
         self.custom_agent_form = Some(CustomAgentForm {
             id,
             name,
@@ -427,7 +428,7 @@ impl CobDeckApp {
                             this.font_search_query.clear();
                             this.font_search.update(cx, |field, cx| {
                                 field.set_value("", cx);
-                                field.focus(window);
+                                window.focus(field.focus_handle(), cx);
                             });
                         }
                         this.settings_dropdown = opening.then_some(kind);

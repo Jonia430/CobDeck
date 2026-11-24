@@ -49,7 +49,8 @@ impl CobDeckApp {
         self.palette_generation += 1;
         self.palette_input.update(cx, |field, cx| field.clear(cx));
         let input = self.palette_input.clone();
-        input.read(cx).focus(window);
+        let focus = input.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
         cx.notify();
     }
 

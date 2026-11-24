@@ -35,14 +35,6 @@ pub fn dialog<E: IntoElement>(child: E) -> RemScope<E::Element> {
     }
 }
 
-impl<E: Element> IntoElement for RemScope<E> {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl<E: Element> Element for RemScope<E> {
     type RequestLayoutState = E::RequestLayoutState;
     type PrepaintState = E::PrepaintState;

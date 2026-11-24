@@ -319,7 +319,8 @@ impl CobDeckApp {
         let default_name = self.next_tab_name();
         let input =
             cx.new(|cx| TextField::new(default_name, "tab name", false, cx).select_all_on_type());
-        input.read(cx).focus(window);
+        let focus = input.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
         self.new_tab_input = Some(input);
         cx.notify();
     }
@@ -394,7 +395,8 @@ impl CobDeckApp {
         let handle = Arc::new(spawn_local(config).map_err(|error| format!("{error:#}"))?);
         let pane_id = self.install_local_pane(cx, handle, cwd, program, args);
         if let Some(pane) = self.panes.get(&pane_id) {
-            pane.view.read(cx).focus(window);
+            let focus = pane.view.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
         }
         Ok(pane_id)
     }
@@ -951,7 +953,8 @@ impl CobDeckApp {
         if let Some(window) = focus
             && let Some(pane) = self.panes.get(pane_id)
         {
-            pane.view.read(cx).focus(window);
+            let focus = pane.view.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
         }
         if unchanged {
             return true;
@@ -1007,7 +1010,8 @@ impl CobDeckApp {
     pub(super) fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((_, pane_id)) = self.active_ids() {
             if let Some(pane) = self.panes.get(&pane_id) {
-                pane.view.read(cx).focus(window);
+                let focus = pane.view.read(cx).focus_handle().clone();
+                window.focus(&focus, cx);
             }
             self.focus_pending = None;
         }
@@ -1163,7 +1167,8 @@ impl CobDeckApp {
         }
         self.layout.set_active_pane(&drag.tab_id, &drag.pane_id);
         if let Some(pane) = self.panes.get(&drag.pane_id) {
-            pane.view.read(cx).focus(window);
+            let focus = pane.view.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
         }
         log::debug!("pane swap: {} <-> {}", drag.pane_id, target);
         self.persist_layouts(cx);

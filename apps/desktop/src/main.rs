@@ -165,7 +165,7 @@ fn main() {
             );
         }
         let bounds = Bounds::centered(None, size(px(fitted.width), px(fitted.height)), cx);
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();
             }

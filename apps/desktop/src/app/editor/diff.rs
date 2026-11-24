@@ -1742,13 +1742,13 @@ impl CobDeckApp {
                     .track_focus(&self.editor_focus)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _event, window, _cx| {
-                            window.focus(&this.editor_focus);
+                        cx.listener(|this, _event, window, cx| {
+                            window.focus(&this.editor_focus, cx);
                             this.focus_editor_pending = false;
                         }),
                     )
                     .on_key_down(cx.listener(Self::editor_key))
-                    .on_scroll_wheel(cx.listener(Self::diff_horizontal_mouse_wheel))
+                    .on_scroll(cx.listener(Self::diff_horizontal_mouse_wheel))
                     .font(crate::fonts::code_font(self.terminal_font.clone()))
                     .child(
                         div()
@@ -1757,7 +1757,7 @@ impl CobDeckApp {
                             .child(
                                 uniform_list("diff-rows", row_count, processor)
                                     .size_full()
-                                    .track_scroll(self.diff_scroll.clone()),
+                                    .track_scroll(&self.diff_scroll),
                             )
                             .child(overview_scrollbar)
                             .child(horizontal_scrollbar),
@@ -1996,7 +1996,7 @@ impl CobDeckApp {
                             .unwrap_or(0);
                         file.cursor =
                             line_column_offset(&file.text, line - 1, column.min(line_chars));
-                        window.focus(&this.editor_focus);
+                        window.focus(&this.editor_focus, cx);
                         this.focus_editor_pending = false;
                         cx.stop_propagation();
                         cx.notify();

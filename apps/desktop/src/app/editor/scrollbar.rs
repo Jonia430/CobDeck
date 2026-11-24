@@ -156,7 +156,7 @@ fn scrollbar_offset_for_pointer(
     ((pointer_y - track_top - grab) / travel * max_offset).clamp(0.0, max_offset)
 }
 
-fn wheel_scroll_delta(event: &gpui::ScrollWheelEvent, line_height: Pixels) -> (f32, f32) {
+fn wheel_scroll_delta(event: &gpui::ScrollEvent, line_height: Pixels) -> (f32, f32) {
     let delta = event.delta.pixel_delta(line_height);
     if event.modifiers.shift {
         (f32::from(delta.x) + f32::from(delta.y), 0.0)
@@ -502,12 +502,12 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         let Some((bounds, metrics)) = self.scrollbar_metrics_for(target, axis) else {
-            window.focus(&self.editor_focus);
+            window.focus(&self.editor_focus, cx);
             self.focus_editor_pending = false;
             cx.stop_propagation();
             return;
         };
-        window.focus(&self.editor_focus);
+        window.focus(&self.editor_focus, cx);
         self.focus_editor_pending = false;
         cx.stop_propagation();
         if !metrics.scrollable {
@@ -566,11 +566,7 @@ impl CobDeckApp {
         cx.notify();
     }
 
-    pub(super) fn editor_mouse_wheel(
-        &mut self,
-        event: &gpui::ScrollWheelEvent,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn editor_mouse_wheel(&mut self, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
         let (delta_x, delta_y) = wheel_scroll_delta(event, px(self.editor_line_height));
         if delta_x == 0.0 && delta_y == 0.0 {
             return;
@@ -580,8 +576,8 @@ impl CobDeckApp {
         let current = state.base_handle.offset();
         let max = state.base_handle.max_offset();
         let next = Point {
-            x: px((f32::from(current.x) + delta_x).clamp(-f32::from(max.width), 0.0)),
-            y: px((f32::from(current.y) + delta_y).clamp(-f32::from(max.height), 0.0)),
+            x: px((f32::from(current.x) + delta_x).clamp(-f32::from(max.x), 0.0)),
+            y: px((f32::from(current.y) + delta_y).clamp(-f32::from(max.y), 0.0)),
         };
         let changed = next != current;
         if changed {
@@ -594,11 +590,7 @@ impl CobDeckApp {
         cx.stop_propagation();
     }
 
-    pub(super) fn diff_mouse_wheel(
-        &mut self,
-        event: &gpui::ScrollWheelEvent,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn diff_mouse_wheel(&mut self, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(self.editor_line_height));
         let delta_x = f32::from(delta.x);
         let delta_y = f32::from(delta.y);
@@ -613,7 +605,7 @@ impl CobDeckApp {
             let state = handle.0.borrow();
             let current = state.base_handle.offset();
             let max = state.base_handle.max_offset();
-            let next = px((f32::from(current.y) + delta_y).clamp(-f32::from(max.height), 0.0));
+            let next = px((f32::from(current.y) + delta_y).clamp(-f32::from(max.y), 0.0));
             if next != current.y {
                 state.base_handle.set_offset(Point {
                     x: current.x,
@@ -628,7 +620,7 @@ impl CobDeckApp {
 
     pub(super) fn diff_horizontal_mouse_wheel(
         &mut self,
-        event: &gpui::ScrollWheelEvent,
+        event: &gpui::ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -644,7 +636,7 @@ impl CobDeckApp {
 
     fn scroll_diff_horizontally(
         &mut self,
-        event: &gpui::ScrollWheelEvent,
+        event: &gpui::ScrollEvent,
         delta_x: f32,
         delta_y: f32,
         cx: &mut Context<Self>,
@@ -902,14 +894,12 @@ impl CobDeckApp {
                 cx.notify();
             }
         }))
-        .on_scroll_wheel(
-            cx.listener(
-                move |this, event: &gpui::ScrollWheelEvent, _window, cx| match target {
-                    EditorScrollbarTarget::Editor => this.editor_mouse_wheel(event, cx),
-                    EditorScrollbarTarget::Diff => this.diff_mouse_wheel(event, cx),
-                },
-            ),
-        )
+        .on_scroll(cx.listener(
+            move |this, event: &gpui::ScrollEvent, _window, cx| match target {
+                EditorScrollbarTarget::Editor => this.editor_mouse_wheel(event, cx),
+                EditorScrollbarTarget::Diff => this.diff_mouse_wheel(event, cx),
+            },
+        ))
         .child(canvas)
         .into_any_element()
     }
@@ -967,7 +957,7 @@ mod tests {
 
     #[test]
     fn shifted_wheel_maps_to_horizontal_scrolling() {
-        let event = gpui::ScrollWheelEvent {
+        let event = gpui::ScrollEvent {
             delta: ScrollDelta::Pixels(Point {
                 x: px(7.0),
                 y: px(-11.0),

@@ -89,7 +89,9 @@ impl CobDeckApp {
             let generation = self.editor_drawer_close_generation;
             let duration = u64::from(self.theme.motion().duration_ms.max(1));
             cx.spawn(async move |this, cx| {
-                gpui::Timer::after(Duration::from_millis(duration)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(duration))
+                    .await;
                 let _ = this.update(cx, |this, cx| {
                     if this.editor_drawer_close_generation == generation && !this.editor_drawer_open
                     {
@@ -172,8 +174,8 @@ impl CobDeckApp {
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _event, window, _cx| {
-                    window.focus(&this.editor_focus);
+                cx.listener(|this, _event, window, cx| {
+                    window.focus(&this.editor_focus, cx);
                     this.focus_editor_pending = false;
                 }),
             )

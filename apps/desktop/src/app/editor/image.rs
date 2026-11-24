@@ -234,11 +234,13 @@ impl CobDeckApp {
                     + (f32::from(bounds.size.height) - height) * 0.5
                     + frame_metrics.pan_y;
                 let frame = image_frame_index(&animation, &source_path, &data, window);
+                let image_bounds = Bounds::new(
+                    Point { x: px(x), y: px(y) },
+                    Size::new(px(width), px(height)),
+                );
                 let _ = window.paint_image(
-                    Bounds::new(
-                        Point { x: px(x), y: px(y) },
-                        Size::new(px(width), px(height)),
-                    ),
+                    image_bounds,
+                    image_bounds,
                     Corners::default(),
                     data,
                     frame,
@@ -263,7 +265,7 @@ impl CobDeckApp {
             } else {
                 CursorStyle::OpenHand
             })
-            .on_scroll_wheel(cx.listener(move |this, event, _window, cx| {
+            .on_scroll(cx.listener(move |this, event, _window, cx| {
                 this.image_on_wheel(event, &metrics_wheel, cx);
             }))
             .on_mouse_down(
@@ -309,7 +311,7 @@ impl CobDeckApp {
     /// Ctrl+wheel zooms around the pointer; a plain wheel pans a zoomed image.
     pub(in crate::app) fn image_on_wheel(
         &mut self,
-        event: &gpui::ScrollWheelEvent,
+        event: &gpui::ScrollEvent,
         metrics: &Rc<Cell<ImageViewerMetrics>>,
         cx: &mut Context<Self>,
     ) {

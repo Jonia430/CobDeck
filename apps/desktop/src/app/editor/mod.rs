@@ -897,7 +897,7 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.editor_focus);
+        window.focus(&self.editor_focus, cx);
         self.focus_editor_pending = false;
         // The plain editor scrolls through the virtualized list's base handle;
         // the diff view tracks `editor_scroll` directly.
@@ -1644,8 +1644,8 @@ impl CobDeckApp {
             .bg(fullscreen_bg)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _event, window, _cx| {
-                    window.focus(&this.editor_focus);
+                cx.listener(|this, _event, window, cx| {
+                    window.focus(&this.editor_focus, cx);
                     this.focus_editor_pending = false;
                 }),
             )
@@ -1704,8 +1704,8 @@ impl CobDeckApp {
                     .bg(self.editor_surface_bg(self.theme.editor_bg))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _event, window, _cx| {
-                            window.focus(&this.editor_focus);
+                        cx.listener(|this, _event, window, cx| {
+                            window.focus(&this.editor_focus, cx);
                             this.focus_editor_pending = false;
                         }),
                     )
@@ -1868,25 +1868,22 @@ impl CobDeckApp {
                     .items_center()
                     .overflow_x_scroll()
                     .track_scroll(&self.editor_tabs_scroll)
-                    .on_scroll_wheel(cx.listener(
-                        |this, event: &gpui::ScrollWheelEvent, _window, cx| {
-                            // A vertical wheel over the tab strip scrolls it
-                            // sideways, like VS Code; horizontal deltas work too.
-                            let delta = event.delta.pixel_delta(px(20.0));
-                            let handle = &this.editor_tabs_scroll;
-                            let offset = handle.offset();
-                            let max_x = f32::from(handle.max_offset().width);
-                            let next =
-                                (f32::from(offset.x) + f32::from(delta.x) + f32::from(delta.y))
-                                    .clamp(-max_x, 0.0);
-                            handle.set_offset(Point {
-                                x: px(next),
-                                y: px(0.0),
-                            });
-                            cx.stop_propagation();
-                            cx.notify();
-                        },
-                    ))
+                    .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _window, cx| {
+                        // A vertical wheel over the tab strip scrolls it
+                        // sideways, like VS Code; horizontal deltas work too.
+                        let delta = event.delta.pixel_delta(px(20.0));
+                        let handle = &this.editor_tabs_scroll;
+                        let offset = handle.offset();
+                        let max_x = f32::from(handle.max_offset().x);
+                        let next = (f32::from(offset.x) + f32::from(delta.x) + f32::from(delta.y))
+                            .clamp(-max_x, 0.0);
+                        handle.set_offset(Point {
+                            x: px(next),
+                            y: px(0.0),
+                        });
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
                     .children(editor_tabs),
             )
             .child(
@@ -2182,7 +2179,7 @@ impl CobDeckApp {
                                 .with_horizontal_sizing_behavior(
                                     ListHorizontalSizingBehavior::Unconstrained,
                                 )
-                                .track_scroll(self.editor_lines_scroll.clone()),
+                                .track_scroll(&self.editor_lines_scroll),
                         )
                         .child(overview_scrollbar)
                         .child(horizontal_scrollbar),
@@ -2592,7 +2589,7 @@ impl CobDeckApp {
         };
         let view = handle.bounds();
         let offset = handle.offset();
-        let max_x = f32::from(handle.max_offset().width);
+        let max_x = f32::from(handle.max_offset().x);
         let left = f32::from(item.left()) + f32::from(offset.x);
         let right = f32::from(item.right()) + f32::from(offset.x);
         let view_left = f32::from(view.left());

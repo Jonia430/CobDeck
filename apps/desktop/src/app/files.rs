@@ -1662,7 +1662,8 @@ impl CobDeckApp {
             self.tr("file name", "文件名")
         };
         let input = cx.new(|cx| TextField::new("", placeholder, false, cx).compact());
-        input.read(cx).focus(window);
+        let focus = input.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
         self.inline_file_generation = self.inline_file_generation.wrapping_add(1);
         self.inline_file_edit = Some(InlineFileEdit {
             generation: self.inline_file_generation,
@@ -1711,7 +1712,8 @@ impl CobDeckApp {
                 .compact()
                 .select_range_on_type(0..selection_end)
         });
-        input.read(cx).focus(window);
+        let focus = input.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
         self.inline_file_generation = self.inline_file_generation.wrapping_add(1);
         self.inline_file_edit = Some(InlineFileEdit {
             generation: self.inline_file_generation,
@@ -2442,7 +2444,8 @@ impl CobDeckApp {
 
         self.activate_pane(tab_id, pane_id, window, cx);
         if let Some(pane) = self.panes.get(pane_id) {
-            pane.view.read(cx).focus(window);
+            let focus = pane.view.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
         }
         session.write_text(line);
         cx.notify();
@@ -2623,7 +2626,7 @@ impl CobDeckApp {
                     processor,
                 )
                 .size_full()
-                .track_scroll(scroll),
+                .track_scroll(&scroll),
             )
             .into_any_element()
     }
@@ -2909,7 +2912,7 @@ impl CobDeckApp {
                     if !this.finish_inline_file_edit(window, cx) {
                         return;
                     }
-                    window.focus(&this.files_focus);
+                    window.focus(&this.files_focus, cx);
                     if !this.explorer_for(remote).is_selected(&path_for_menu) {
                         this.explorer_mut(remote).select_only(&path_for_menu);
                     }
@@ -2932,13 +2935,14 @@ impl CobDeckApp {
                 if !this.finish_inline_file_edit(window, cx) {
                     return;
                 }
-                window.focus(&this.files_focus);
+                window.focus(&this.files_focus, cx);
                 let (ctrl, shift) = match event {
                     ClickEvent::Mouse(event) => (
                         event.down.modifiers.control || event.down.modifiers.platform,
                         event.down.modifiers.shift,
                     ),
                     ClickEvent::Keyboard(_) => (false, false),
+                    ClickEvent::Touch(_) => (false, false),
                 };
                 if shift {
                     let anchor = this

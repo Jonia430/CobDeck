@@ -584,8 +584,8 @@ impl TerminalView {
         self.ime_preedit_selection = None;
     }
 
-    pub fn focus(&self, window: &mut Window) {
-        window.focus(&self.focus_handle);
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
     }
 
     /// Record the painted bounds and hand a changed cell grid to the session
@@ -1341,7 +1341,8 @@ impl TerminalView {
         self.completion = None;
         let placeholder = self.search_placeholder.clone();
         let field = cx.new(|cx| TextField::new("", placeholder, false, cx));
-        field.read(cx).focus(window);
+        let focus = field.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
         // The field owns the text; mirror it into the query so matches and
         // the count follow every keystroke, paste and IME commit.
         cx.observe(&field, |this, field, cx| {
@@ -1365,7 +1366,8 @@ impl TerminalView {
 
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(field) = &self.search_field {
-            field.read(cx).focus(window);
+            let focus = field.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
             cx.notify();
         } else {
             self.open_search(window, cx);
@@ -1383,7 +1385,7 @@ impl TerminalView {
         if let Ok(mut bounds) = self.search_bounds.lock() {
             *bounds = None;
         }
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -1559,7 +1561,7 @@ impl TerminalView {
             return;
         }
         self.suppress_click_move = !self.focus_handle.is_focused(window);
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         // The focus listener (`FocusWatch`) reports the transition to the
         // program as DECSET 1004 focus-in; a click into an already focused
         // pane is not a transition and stays silent.
@@ -1870,7 +1872,7 @@ impl TerminalView {
         {
             return;
         }
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         // Focus-in is reported by the `FocusWatch` listeners, not here.
         let modes = self
             .frame
@@ -1969,7 +1971,7 @@ impl TerminalView {
 
     fn on_wheel(
         &mut self,
-        event: &gpui::ScrollWheelEvent,
+        event: &gpui::ScrollEvent,
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
@@ -2455,7 +2457,7 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_right_mouse_up))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_mouse_down))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_middle_mouse_up))
-            .on_scroll_wheel(cx.listener(Self::on_wheel))
+            .on_scroll(cx.listener(Self::on_wheel))
             .child(element)
             .children(bell.then(|| {
                 // Visual bell: a short accent border, drawn as an overlay so

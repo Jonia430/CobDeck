@@ -14,8 +14,8 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler,
     EntityInputHandler, FocusHandle, Font, Hsla, KeyDownEvent, MouseButton, PathBuilder, Pixels,
-    Point, Render, ShapedLine, SharedString, TextRun, UTF16Selection, Window, canvas, div, fill,
-    point, px, size,
+    Point, Render, ShapedLine, SharedString, TextAlign, TextRun, UTF16Selection, Window, canvas,
+    div, fill, point, px, size,
 };
 
 use super::material;
@@ -339,8 +339,8 @@ impl TextField {
         cx.notify();
     }
 
-    pub fn focus(&self, window: &mut Window) {
-        window.focus(&self.focus);
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus
     }
 
     pub fn is_focused(&self, window: &Window) -> bool {
@@ -1068,7 +1068,7 @@ impl TextField {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     let index = Self::multiline_index_for_position(
                         event.position,
                         this.bounds.get(),
@@ -1160,8 +1160,14 @@ impl TextField {
                                 }
                             }
                             if let Some(shaped) = shaped {
-                                let _ =
-                                    shaped.paint(point(origin.x, y), px(line_height), window, cx);
+                                let _ = shaped.paint(
+                                    point(origin.x, y),
+                                    px(line_height),
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
                             }
                             let ends_at_line_break =
                                 end == value.len() || value[end..].starts_with('\n');
@@ -1198,6 +1204,8 @@ impl TextField {
                             let _ = shaped.paint(
                                 point(origin.x, origin.y),
                                 px(line_height),
+                                TextAlign::Left,
+                                None,
                                 window,
                                 cx,
                             );
@@ -1490,7 +1498,7 @@ impl Render for TextField {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     let masked = this.masked;
                     let index = this.index_for_position(event.position, masked, window);
                     this.selecting = true;

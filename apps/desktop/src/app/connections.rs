@@ -509,7 +509,7 @@ impl CobDeckApp {
         self.ssh.password.update(cx, |field, cx| field.clear(cx));
     }
 
-    pub(crate) fn focus_ssh_secret(&self, window: &mut Window, cx: &Context<Self>) {
+    pub(crate) fn focus_ssh_secret(&self, window: &mut Window, cx: &mut Context<Self>) {
         // A OneKey owns its account and secret, so there is no editable secret
         // field to focus until the form switches back to password auth.
         let field = if self.ssh.use_one_key {
@@ -519,7 +519,8 @@ impl CobDeckApp {
         } else {
             self.ssh.password.clone()
         };
-        field.read(cx).focus(window);
+        let focus = field.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
     }
 
     pub(crate) fn close_ssh(&mut self, cx: &mut Context<Self>) {
