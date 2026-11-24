@@ -1403,7 +1403,8 @@ impl CobDeckApp {
             format!("{base}/")
         };
         let input = cx.new(|cx| TextField::new(initial, "/home/user/project", false, cx));
-        input.read(cx).focus(window);
+        let focus = input.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
         self.workspace_input = Some(input);
         self.workspace_error = None;
         self.reset_remote_picker();
@@ -1529,7 +1530,8 @@ impl CobDeckApp {
         self.remote_picker.query = String::new();
         self.remote_picker.generation = self.remote_picker.generation.wrapping_add(1);
         self.sync_remote_workspace_picker(cx);
-        input.read(cx).focus(window);
+        let focus = input.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
         cx.notify();
     }
 

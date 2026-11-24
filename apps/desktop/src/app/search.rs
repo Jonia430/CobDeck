@@ -955,7 +955,9 @@ impl CobDeckApp {
                         .on_click(cx.listener(|this, _event, window, cx| {
                             this.file_search.replace_open = !this.file_search.replace_open;
                             if this.file_search.replace_open {
-                                this.file_search.replace.read(cx).focus(window);
+                                let focus =
+                                    this.file_search.replace.read(cx).focus_handle().clone();
+                                window.focus(&focus, cx);
                             }
                             cx.notify();
                         }))
@@ -1265,7 +1267,7 @@ impl CobDeckApp {
                         this.child(
                             uniform_list("search-rows", row_count, processor)
                                 .size_full()
-                                .track_scroll(self.search_scroll.clone()),
+                                .track_scroll(&self.search_scroll),
                         )
                     }),
             )
@@ -1343,7 +1345,7 @@ impl CobDeckApp {
         let path_for_click = path.clone();
         kit::row(div().id(id.clone()), &self.theme, kit::RowProps::compact())
             .on_click(cx.listener(move |this, _event, window, cx| {
-                window.focus(&this.search_focus);
+                window.focus(&this.search_focus, cx);
                 let path = path_for_click.as_str();
                 if !this.file_search.collapsed_files.remove(path) {
                     this.file_search.collapsed_files.insert(path.to_string());
@@ -1393,7 +1395,7 @@ impl CobDeckApp {
             },
         )
         .on_click(cx.listener(move |this, _event, window, cx| {
-            window.focus(&this.search_focus);
+            window.focus(&this.search_focus, cx);
             this.file_search.index = index;
             this.open_file_search_hit(index, window, cx);
         }))
@@ -1426,7 +1428,7 @@ impl CobDeckApp {
             },
         )
         .on_click(cx.listener(move |this, _event, window, cx| {
-            window.focus(&this.search_focus);
+            window.focus(&this.search_focus, cx);
             this.file_search.index = index;
             this.open_file_search_hit(index, window, cx);
         }))
@@ -1479,7 +1481,7 @@ impl CobDeckApp {
             },
         )
         .on_click(cx.listener(move |this, _event, window, cx| {
-            window.focus(&this.search_focus);
+            window.focus(&this.search_focus, cx);
             this.file_search.index = index;
             this.open_file_search_hit(index, window, cx);
         }))

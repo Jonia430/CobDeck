@@ -76,7 +76,8 @@ impl CobDeckApp {
             RenameTarget::Tab(_) | RenameTarget::Pane(_) => "name",
         };
         let input = cx.new(|cx| TextField::new(current, placeholder, false, cx));
-        input.read(cx).focus(window);
+        let focus = input.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
         self.rename = Some(RenameState { target, input });
         cx.notify();
     }
@@ -1223,21 +1224,19 @@ impl CobDeckApp {
             .flex_col()
             .overflow_y_scroll()
             .track_scroll(&self.context_menu_scroll)
-            .on_scroll_wheel(
-                cx.listener(|this, event: &gpui::ScrollWheelEvent, _window, cx| {
-                    let delta = event.delta.pixel_delta(px(20.0));
-                    let handle = &this.context_menu_scroll;
-                    let offset = handle.offset();
-                    let max_y = f32::from(handle.max_offset().height);
-                    let next = (f32::from(offset.y) + f32::from(delta.y)).clamp(-max_y, 0.0);
-                    handle.set_offset(Point {
-                        x: px(0.0),
-                        y: px(next),
-                    });
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _window, cx| {
+                let delta = event.delta.pixel_delta(px(20.0));
+                let handle = &this.context_menu_scroll;
+                let offset = handle.offset();
+                let max_y = f32::from(handle.max_offset().y);
+                let next = (f32::from(offset.y) + f32::from(delta.y)).clamp(-max_y, 0.0);
+                handle.set_offset(Point {
+                    x: px(0.0),
+                    y: px(next),
+                });
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(items);
         // Fade only: the panel is absolutely positioned at the click point, so

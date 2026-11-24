@@ -99,7 +99,8 @@ impl CobDeckApp {
             field.set_masked(true, cx);
         });
         let host = self.ssh.host.clone();
-        host.read(cx).focus(window);
+        let focus = host.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -122,7 +123,8 @@ impl CobDeckApp {
         self.ssh.error = None;
         // Edits usually change the secret, so start there. The passphrase field
         // is rendered for key profiles too.
-        self.ssh.password.read(cx).focus(window);
+        let focus = self.ssh.password.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -1237,7 +1239,7 @@ impl CobDeckApp {
                 .rounded(px(self.theme.metrics().radius_md))
                 .gap_3()
                 .on_click(cx.listener(move |this, _event, window, cx| {
-                    window.focus(&this.ssh_picker_focus);
+                    window.focus(&this.ssh_picker_focus, cx);
                     this.ssh_picker_index = Some(index);
                     this.connect_saved_session(
                         sessions_for_connect[index].session.clone(),

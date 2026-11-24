@@ -465,13 +465,14 @@ impl CobDeckApp {
         .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
             // The list owns the keyboard while a row has focus, so the
             // shared arrow/Enter semantics apply right after a click.
-            window.focus(&this.git_focus);
+            window.focus(&this.git_focus, cx);
             let (ctrl, shift) = match event {
                 ClickEvent::Mouse(event) => (
                     event.down.modifiers.control || event.down.modifiers.platform,
                     event.down.modifiers.shift,
                 ),
                 ClickEvent::Keyboard(_) => (false, false),
+                ClickEvent::Touch(_) => (false, false),
             };
             if shift {
                 let anchor = this
@@ -1742,7 +1743,7 @@ impl CobDeckApp {
                     .child(
                         uniform_list("git-rows", row_count, processor)
                             .size_full()
-                            .track_scroll(self.git_scroll.clone()),
+                            .track_scroll(&self.git_scroll),
                     ),
             )
             .when(pinned, |this| this.child(graph_header))
@@ -3313,7 +3314,8 @@ impl CobDeckApp {
 
     pub(super) fn start_new_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| TextField::new("", "new branch name", false, cx));
-        input.read(cx).focus(window);
+        let focus = input.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
         self.branch_input = Some(input);
         self.branch_error = None;
         cx.notify();

@@ -339,7 +339,7 @@ impl CobDeckApp {
                         git_change_count,
                     )))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xffffff))
+                    .text_color(rgba(self.theme.text))
                     .child(git_change_count.to_string()),
             )
         });

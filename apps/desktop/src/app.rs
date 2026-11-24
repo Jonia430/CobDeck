@@ -1892,8 +1892,8 @@ impl Render for PaneDragGhost {
             )
             .child(
                 div()
-                    .flex_grow()
-                    .flex_shrink()
+                    .flex_grow_1()
+                    .flex_shrink_1()
                     .flex_basis(px(0.0))
                     .flex()
                     .items_center()
@@ -3908,7 +3908,8 @@ impl Render for CobDeckApp {
         let (root_width, root_height) = logical_window_size(window);
         if let Some(pane_id) = self.focus_pending.take() {
             if let Some(pane) = self.panes.get(&pane_id) {
-                pane.view.read(cx).focus(window);
+                let focus = pane.view.read(cx).focus_handle().clone();
+                window.focus(&focus, cx);
             }
         }
         if self.focus_editor_pending {
@@ -3921,7 +3922,7 @@ impl Render for CobDeckApp {
                 // waking the window forever.
                 self.focus_editor_attempts += 1;
                 let focus = self.editor_focus.clone();
-                window.on_next_frame(move |window, _cx| window.focus(&focus));
+                window.on_next_frame(move |window, cx| window.focus(&focus, cx));
             } else {
                 self.focus_editor_pending = false;
                 self.focus_editor_attempts = 0;
@@ -4167,8 +4168,8 @@ impl Render for CobDeckApp {
                     .child(
                         div()
                             .relative()
-                            .flex_grow()
-                            .flex_shrink()
+                            .flex_grow_1()
+                            .flex_shrink_1()
                             .flex_basis(px(0.0))
                             .min_w(px(0.0))
                             .min_h(px(0.0))
@@ -4183,8 +4184,8 @@ impl Render for CobDeckApp {
                                 // a darker seam; otherwise it stays the opaque
                                 // window background.
                                 div()
-                                    .flex_grow()
-                                    .flex_shrink()
+                                    .flex_grow_1()
+                                    .flex_shrink_1()
                                     .flex_basis(px(0.0))
                                     .min_h(px(0.0))
                                     .relative()

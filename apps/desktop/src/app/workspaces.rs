@@ -413,7 +413,8 @@ impl CobDeckApp {
         self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
         if let Some(pane_id) = self.focus_pending.clone() {
             if let Some(pane) = self.panes.get(&pane_id) {
-                pane.view.read(cx).focus(window);
+                let focus = pane.view.read(cx).focus_handle().clone();
+                window.focus(&focus, cx);
             }
         }
         true
@@ -787,7 +788,8 @@ impl CobDeckApp {
             return;
         }
         let input = cx.new(|cx| TextField::new("", "D:\\src or ~/src", false, cx));
-        input.read(cx).focus(window);
+        let focus = input.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
         self.workspace_input = Some(input);
         self.workspace_error = None;
         cx.notify();

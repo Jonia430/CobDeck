@@ -690,7 +690,8 @@ impl CobDeckApp {
         if let Some(pane_id) = self.focus_pending.clone()
             && let Some(pane) = self.panes.get(&pane_id)
         {
-            pane.view.read(cx).focus(window);
+            let focus = pane.view.read(cx).focus_handle().clone();
+            window.focus(&focus, cx);
         }
         self.apply_font_size(cx);
         self.sync_workspace_fs(cx);

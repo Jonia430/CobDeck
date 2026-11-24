@@ -35,7 +35,8 @@ impl CobDeckApp {
         self.focus_editor_pending = false;
         self.sync_find(cx);
         let input = self.find.query.clone();
-        input.read(cx).focus(window);
+        let focus = input.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -45,7 +46,7 @@ impl CobDeckApp {
         self.find.error = None;
         self.find.index = None;
         self.find.signature = None;
-        window.focus(&self.editor_focus);
+        window.focus(&self.editor_focus, cx);
         self.focus_editor_pending = false;
         cx.notify();
     }

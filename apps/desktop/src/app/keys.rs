@@ -259,13 +259,13 @@ impl CobDeckApp {
                 if key == "escape" {
                     self.clear_inline_file_error();
                     self.inline_file_edit = None;
-                    window.focus(&self.files_focus);
+                    window.focus(&self.files_focus, cx);
                     cx.stop_propagation();
                     cx.notify();
                 } else if key == "enter" {
                     self.commit_inline_file_edit(window, cx);
                     if self.inline_file_edit.is_none() {
-                        window.focus(&self.files_focus);
+                        window.focus(&self.files_focus, cx);
                     }
                     cx.stop_propagation();
                 }
@@ -740,7 +740,8 @@ impl CobDeckApp {
                     self.file_search
                         .replace
                         .update(cx, |input, cx| input.clear(cx));
-                    self.file_search.input.read(cx).focus(window);
+                    let focus = self.file_search.input.read(cx).focus_handle().clone();
+                    window.focus(&focus, cx);
                     true
                 }
                 "enter" => {

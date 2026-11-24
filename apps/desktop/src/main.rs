@@ -128,7 +128,7 @@ fn main() {
     // still be showing so the directory does not grow forever.
     image_cache::prune(&image_cache::dir(), image_cache::MAX_AGE);
 
-    gpui::Application::new().run(|cx| {
+    gpui_platform::application().run(|cx| {
         fonts::install(cx);
         let state_path = app::default_state_path();
         let detection_dir = std::env::var_os(cob_brand::AGENT_DETECTION_DIR_ENV)
@@ -165,7 +165,7 @@ fn main() {
             );
         }
         let bounds = Bounds::centered(None, size(px(fitted.width), px(fitted.height)), cx);
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();
             }

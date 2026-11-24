@@ -37,9 +37,15 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1 -Phases preview,big
 
 ## 待验证
 
-### Windows VM + 搜狗输入法逐键延迟（2026-11-23）
+### Windows VM + 搜狗输入法逐键延迟（2026-11-23，2026-11-24 复查）
 
-用户报告：在 Windows 虚拟机中使用搜狗输入法时，CobDeck 连普通输入都明显卡顿；同一虚拟机里的 VS Code 输入流畅。当前尚未定位到 GPUI 重绘、终端 paint、输入法回调、ConPTY 或虚拟机渲染中的哪一层，先记录复现与优化验收，不能视为已修复。
+用户报告：在 Windows 虚拟机中使用搜狗输入法时，CobDeck 连普通输入都明显卡顿；同一虚拟机里的 VS Code 输入流畅。
+
+2026-11-24 代码复查的结论（待真机验证）：
+
+1. **软渲染判定此前可能没生效（已修；合并后以 `GpuSpecs` 为准）**。GPUI 对枚举到的每个 DXGI 适配器都打一行 `Using GPU:`，只用最后一个能建 D3D11 设备的。旧 `gpu.rs` 只记第一行：虚拟机先枚举虚拟显卡（不能建 D3D11），随后回退 WARP，于是策略误判为“硬件”，窗口保留 acrylic 毛玻璃、动画和 8 ms 帧节拍——正好是 CPU 光栅化最贵的组合。master 侧改为读取 `Window::gpu_specs()` 的 `DXGI_ADAPTER_FLAG_SOFTWARE`（4c2bd4d）；名字匹配只作兜底并取最后一行，`hyper-v video` / `remote display adapter` 也归为软渲染。
+2. **GPUI 0.2.2 自身的输入后重绘**。`window.rs` 的 `on_request_frame` 在窗口 active 且**最后一次输入后 1 秒内**，每个 vsync 都重新提交一次缓存的整窗场景（`present()`）。VSync 线程无条件 invalidate 所有窗口，所以持续打字/移动鼠标期间，整窗在 CPU 上按 vsync 节拍反复光栅化。这是上游行为，应用层只能在每次 `present` 的**像素成本**上做减法（见 PERF-NO-GPU §5），无法直接关掉；`spike/gpui-fast` 的 `on_request_frame` 去掉了这个分支。
+3. **输入路径的额外重绘（已修）**。空的 IME 组合更新（搜狗把拼音画在自己的候选窗里，应用 preedit 为空）和普通 WM_CHAR 文本原来都会 `cx.notify()`；终端本身要等 shell 回显帧才更新画面，这次 notify 只多触发一次“同画面”整窗重绘。现在只有可见 preedit 变化、补全菜单变化、或选区被键位清掉时才请求新帧（`b20c927`，带单测）。
 
 **2026-11-24 虚拟机内实测记录（复现用，不是修复结论）：**
 
@@ -56,11 +62,26 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1 -Phases preview,big
 - 可行方向：VM 开启 3D 加速 / 更新 VMware Tools，让 D3D11 走虚拟 GPU；软渲染下减小窗口或把缩放降到 100%（像素减半以上）；应用侧做局部重绘或降分辨率渲染（GPUI 0.2.2 当前整窗重绘，成本高）。
 - 已实现（2026-11-24，尚未编译/复测）：`TerminalView` 的输入路径不再为“回显前画面没变”的按键额外 `cx.notify()`——终端写入路径、IME commit / `unmark_text` / 空组合串更新都只在自身改变了可见像素（选区、补全菜单、内联 preedit）时才重绘；普通按键由“输入帧 + 回显帧”两次整窗重绘降为回显帧一次，搜狗把拼音放在自己的候选窗（应用内 preedit 为空）时组合串更新完全不触发重绘。预期逐键延迟约减半，仍需在能编译的机器上跑 `cargo test -p cobdeck`，再回到本 VM 用同一基准复测。
 
+- [ ] 查看启动日志：应出现多行 `renderer: adapter is …`（最后一个才是实际适配器），随后是 `renderer: software rendering (…)` 或 `renderer: hardware rendering (…)`；确认与 VM 实际显卡一致。
 - [ ] 记录环境：宿主与 VM 软件/版本、Windows 版本、vCPU/内存、虚拟显卡模式、窗口尺寸与缩放比例、搜狗版本及候选窗口模式。
 - [ ] 在同一 VM、同一窗口尺寸下对比 CobDeck 与 VS Code：分别输入英文、搜狗中文组合拼音（例如连续输入 `shijie`）、候选切换、`Backspace` 和 `Enter` commit；记录可感知延迟、丢键、乱序以及候选窗口跟随延迟。
-- [ ] 开启 `RUST_LOG=cobdeck=debug`、`COBDECK_FRAME_BUDGET=1`、`COBDECK_FRAME_TRACE=1`，记录 `renderer`、frame interval、render/UI CPU、terminal paint，以及一次按键触发多少帧。
-- [ ] 分别关闭/开启窗口毛玻璃与候选窗口，并在能用硬件渲染时对比软渲染，确认卡顿是否来自整窗合成、终端重绘或输入法组合回调。
-- [ ] 验收：连续输入几十个拼音字符时无肉眼停顿，候选窗口紧跟文本光标，按键顺序不丢不乱；frame trace 不应显示每个输入字符触发额外的整窗重绘风暴。定位后补对应回归测试或可重复基准。
+- [ ] 用 `COBDECK_FORCE_SOFTWARE=1` 与本机自动判定分别跑一次：若两者观感明显不同，说明判定路径（第 1 条）仍在误判。
+- [ ] 开启 `RUST_LOG=cobdeck=debug`、`COBDECK_FRAME_BUDGET=1`、`COBDECK_FRAME_TRACE=1`，记录 `renderer`、frame interval、render/UI CPU、terminal paint，以及一次按键触发多少帧（第 2 条的 vsync 重提交会体现为输入后约 1 秒内持续出帧）。
+- [ ] 验收：连续输入几十个拼音字符时无肉眼停顿，候选窗口紧跟文本光标，按键顺序不丢不乱；frame trace 不应显示每个输入字符触发额外的整窗重绘风暴。
+- [ ] 老问题回归：搜狗空组合态下 `Backspace` 只删拼音、`Enter` 由输入法提交，不误删已上屏文本（`a0bce3a`）。
+
+### gpui-fast 软渲染分支验证（2026-11-24）
+
+分支 `spike/gpui-fast`（未合并）把依赖从 `gpui 0.2.2` 换成 `gpui-fast 0.1.19` + `gpui-fast-platform`，入口从 `gpui::Application::new()` 改为 `gpui_platform::application()`。背景：gpui-fast 在 Windows 软渲染适配器上做 partial redraw（按图元签名只重画 damage 矩形、滚动时搬运像素），并且 `on_request_frame` 没有"输入后 1 秒内每个 vsync 重提交"的分支；其自测（1440×900、双核）滚动帧约 100 ms → 19 ms。Linux 开发机拉不到 crates.io 依赖，**本次未编译验证**；`Cargo.lock` 需要在 Windows 上首次构建时生成并提交。
+
+静态检查（2026-11-24，从 crates.io 解包 0.1.19 源码，**未编译**）：`gpui-fast-platform` 提供 `gpui_platform::application()`；`Window::gpu_specs` / `GpuSpecs::is_software_emulated` 仍在，master 的 `gpu.rs` 应可直接编译；`GPUI_PARTIAL_REDRAW` 开关与 `fast/partial.rs` 存在，帧调度是 demand-driven。`gpui-fast-windows` 的按键路径不再像 0.2.2 那样用 `ImmGetVirtualKey` 还原 `VK_PROCESSKEY`（`gpui-0.2.2/src/platform/windows/events.rs:1345` 有、gpui-fast 没有），即已包含上游 zed#41259 的修复形式——切换后搜狗的 off-the-spot 组合态 `Backspace`/`Enter` 限制可能一并解决，验证时把 `LIMITATIONS.md` 的两条一起回归。master 已合并进该分支（只保留分支的 gpui-fast 依赖、`main.rs` 入口、dock 颜色修复与文档）。
+
+- [ ] `scripts/build.ps1 -Release` 通过（Windows GNU），记录需要修的 API 差异。
+- [ ] `cargo test --workspace` + `scripts/check-layers.ps1` 全绿。
+- [ ] 无 GPU VM 上对比切换前后：连续输入英文/拼音、滚动、悬停时的 `COBDECK_FRAME_TRACE=1` 帧数与 `frame budget` 的 frame interval / ui cpu；期望"每次按键约一帧"而不是输入后约 1 秒内持续出帧。
+- [ ] `GPUI_PARTIAL_REDRAW=0` 与 `=1` 各跑一次，确认打字/滚动收益来自 partial redraw；拖动分割线仍慢（damage 超过 60% 会退回整帧绘制），不应当作回归。
+- [ ] 回归：搜狗空组合态 `Backspace`/`Enter`、候选窗口跟随、毛玻璃开关与 `backdrop:` 日志、终端选区/滚动条/字形、SSH pane 与 agent 状态。
+- [ ] 决策：通过则采用方式 A（单版本，保留切换前最后一次上游构建 tag）；不通过则回滚依赖行与入口行，`gpu.rs` 的 DXGI 判定项继续单独推进。
 
 ### 动图播放（P0-03）
 

@@ -10,7 +10,7 @@ use std::time::Instant;
 use cob_term::{Frame, FrameCell, Palette, Rgb};
 use gpui::{
     Bounds, Element, Font, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Point,
-    ShapedLine, SharedString, Style, TextRun, UnderlineStyle, Window, point, px, size,
+    ShapedLine, SharedString, Style, TextAlign, TextRun, UnderlineStyle, Window, point, px, size,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,14 +228,6 @@ pub struct Prepaint {
     rows: u16,
 }
 
-impl gpui::IntoElement for TerminalElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for TerminalElement {
     type RequestLayoutState = ();
     type PrepaintState = Prepaint;
@@ -377,6 +369,8 @@ impl Element for TerminalElement {
                 let _ = segment.line.paint(
                     point(origin.x + cell_w * segment.col as f32, y),
                     line_h,
+                    TextAlign::Left,
+                    None,
                     window,
                     cx,
                 );
@@ -421,7 +415,7 @@ impl Element for TerminalElement {
                     Bounds::new(preedit_origin, size(width, line_h)),
                     to_hsla(self.palette.background),
                 ));
-                let _ = line.paint(preedit_origin, line_h, window, cx);
+                let _ = line.paint(preedit_origin, line_h, TextAlign::Left, None, window, cx);
 
                 // The composition caret belongs after the pinyin, not at the
                 // shell cursor under its first character.

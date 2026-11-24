@@ -1900,7 +1900,7 @@ impl CobDeckApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event, window, cx| {
-                            this.workspace_focus.focus(window);
+                            this.workspace_focus.focus(window, cx);
                             cx.notify();
                         }),
                     )
@@ -2243,25 +2243,22 @@ impl CobDeckApp {
                     .items_center()
                     .overflow_x_scroll()
                     .track_scroll(&self.pane_tabs_scroll)
-                    .on_scroll_wheel(cx.listener(
-                        |this, event: &gpui::ScrollWheelEvent, _window, cx| {
-                            let delta = event.delta.pixel_delta(px(20.0));
-                            let handle = &this.pane_tabs_scroll;
-                            let offset = handle.offset();
-                            let max_x = f32::from(handle.max_offset().width);
-                            let next =
-                                (f32::from(offset.x) + f32::from(delta.x) + f32::from(delta.y))
-                                    .clamp(-max_x, 0.0);
-                            if px(next) != offset.x {
-                                handle.set_offset(Point {
-                                    x: px(next),
-                                    y: px(0.0),
-                                });
-                                cx.notify();
-                            }
-                            cx.stop_propagation();
-                        },
-                    ))
+                    .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _window, cx| {
+                        let delta = event.delta.pixel_delta(px(20.0));
+                        let handle = &this.pane_tabs_scroll;
+                        let offset = handle.offset();
+                        let max_x = f32::from(handle.max_offset().x);
+                        let next = (f32::from(offset.x) + f32::from(delta.x) + f32::from(delta.y))
+                            .clamp(-max_x, 0.0);
+                        if px(next) != offset.x {
+                            handle.set_offset(Point {
+                                x: px(next),
+                                y: px(0.0),
+                            });
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }))
                     .children(tabs),
             )
             .child(
@@ -2530,8 +2527,8 @@ impl CobDeckApp {
                     )
                     .child(
                         div()
-                            .flex_grow()
-                            .flex_shrink()
+                            .flex_grow_1()
+                            .flex_shrink_1()
                             .flex_basis(px(0.0))
                             .flex()
                             .items_center()
@@ -2930,8 +2927,8 @@ impl CobDeckApp {
             .child(header)
             .child(
                 div()
-                    .flex_grow()
-                    .flex_shrink()
+                    .flex_grow_1()
+                    .flex_shrink_1()
                     .flex_basis(px(0.0))
                     .overflow_hidden()
                     .child(view),

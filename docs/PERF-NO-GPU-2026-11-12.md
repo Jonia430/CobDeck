@@ -220,7 +220,31 @@ scene: quads=59  quad_area=3.20x  glyph_area=0.02x
 
 ---
 
-## 5. 复现
+## 5. 复查：适配器判定与输入重绘（2026-11-24）
+
+用户报告"无 GPU 虚拟机里终端打字卡，同机 VS Code 流畅"。这一轮没有真机采样，只做了代码复查，找到两处应用层问题，都已修：
+
+1. **软渲染判定取错了适配器行**。GPUI 的 `get_adapter` 对枚举到的每个 DXGI 适配器都打 `Using GPU: …`，然后尝试建 D3D11 设备，成功即返回。也就是说**最后一行**才是实际使用的适配器；第一行可能是一个失败候选（Hyper-V 客人机的 `Microsoft Hyper-V Video`）。`gpu.rs` 以前只记第一行、并缓存分类，于是这类 VM 被判成硬件路径：窗口保留 acrylic（DWM 每帧整窗模糊/混合）、动画开着、终端 8 ms 帧节拍，全部叠在 CPU 光栅化上。
+   现在每次 `Using GPU:` 都覆盖记录（`ADAPTER_KIND` 是 relaxed 原子读，帧内路径仍无锁），并把 `hyper-v video`、`remote display adapter` 也归为软渲染。启动日志会打印 `renderer: software rendering (…)` 或 `renderer: hardware rendering (…)`，以便核对。
+2. **输入路径的"同画面"重绘**。GPUI 0.2.2 的 `on_request_frame` 在窗口 active 且最后一次输入后 1 秒内，每个 vsync 都重新提交缓存的整窗场景（`present()`）；VSync 线程无条件 `RedrawWindow(… RDW_INVALIDATE)`。所以持续打字时整窗一直在 CPU 上重画，这是上游行为，应用层只能降低每帧成本。能省掉的是**每次按键额外请求的帧**：普通 WM_CHAR 文本、IME 提交和空 preedit 的组合更新（搜狗把拼音画在自家候选窗）原来都会 `cx.notify()`，而终端画面本来要等 shell 回显帧才更新。现在只有可见 preedit 变化、组合态关闭候选列表、或选区被清掉时才请求新帧（`composition_changes_picture` 有单测）。
+
+未做/不可做（与 §4.2 结论一致）：减少 notify 数量换不来拖动期吞吐（§4.7 已实测）；关掉"输入后 1 秒内每 vsync 重提交"需要 patch GPUI，与"不 vendor GPUI"的取舍冲突。真机上的首要杠杆仍是**每帧像素数**（缩放 100%、窗口别开满）或一块真显卡；其次才是这轮的判定修复。
+
+真机验证步骤见 [`PERF-VERIFY.md`](PERF-VERIFY.md) 的「Windows VM + 搜狗输入法逐键延迟」。
+
+### 5.1 待办
+
+- [ ] **把 DXGI 判定搬进 `gpu.rs`**。现在应用策略层只按 GPUI 日志里的适配器**描述字符串**匹配（`basic render driver`、`hyper-v video` 等）；描述可能被显示驱动本地化，而且它与 gpui-fast 渲染器使用的判定并不一致。做法：拿日志最后一条适配器描述去 `IDXGIFactory::EnumAdapters1` 匹配 `GetDesc1`，按 `DXGI_ADAPTER_FLAG_SOFTWARE` 或 `(VendorId, DeviceId) == (0x1414, 0x8c)` 分类，找不到时回退名字匹配。需要给 `windows-sys` 增加 `Win32_Graphics_Dxgi`。这项仍然重要：`is_software()` 控制毛玻璃/acrylic（误判会把无 GPU 机器上最贵的整窗混合重新打开）、帧节拍、动画、探测间隔和覆盖式对话框的下层跳过；gpui-fast 的 partial redraw 只自己判定 WARP，不会替应用层关掉 acrylic。
+- [ ] **验证 `spike/gpui-fast` 分支**（见 [`PERF-VERIFY.md`](PERF-VERIFY.md) 的「gpui-fast 软渲染分支验证」）。Windows GNU release 构建、`cargo test --workspace`、`scripts/check-layers.ps1`、VM 上 `COBDECK_FRAME_TRACE=1` / `COBDECK_FRAME_BUDGET=1` 的前后对比、`GPUI_PARTIAL_REDRAW=0/1` A/B、搜狗空组合态与毛玻璃回归。
+- [ ] **验证通过后按方式 A 合并**：gpui-fast 作为唯一依赖，保留切换前最后一次上游构建的 tag 作为回滚点；若验证失败，回滚 `apps/desktop/Cargo.toml` 与 `main.rs` 的入口行即可。
+- [ ] **如果采用 gpui-fast**：同步更新 `CLAUDE.md` / 文档里的「GPUI 0.2.2」描述；依赖锁定为 `=0.1.19`（含 `gpui-fast-*` 与 `gpui-pre-*`），并为公司做一次供应链/许可审计（Apache-2.0，单维护者 fork，跟随 Zed 主线）。
+- [x] ~~关掉上游"输入后 1 秒内每 vsync 重提交"~~：不 patch 上游 GPUI；由 gpui-fast 的分支验证承担（它的 `on_request_frame` 已去掉该分支，只保留 `high_rate_input`/动画/显式呈现）。
+
+原生与 UI 层的边界（换 GPUI 只影响 `apps/desktop`，`cob-term`/`cob-session` 等不动）见 [`ARCHITECTURE.md`](ARCHITECTURE.md)；Web-first 原型与它被放弃的原因见 [`legacy-web.md`](legacy-web.md) 与 [`RESIZE.md`](RESIZE.md)。
+
+---
+
+## 6. 复现
 
 ```powershell
 # 1) 构建（本机专用入口，内部调用 scripts/build.ps1）

@@ -43,6 +43,7 @@ fn drawer_shadow_for(theme: &ThemeSnapshot, software: bool) -> Vec<BoxShadow> {
             offset: point(px(-4.0), px(0.0)),
             blur_radius: px(8.0),
             spread_radius: px(0.0),
+            inset: false,
         }];
     }
     vec![
@@ -51,12 +52,14 @@ fn drawer_shadow_for(theme: &ThemeSnapshot, software: bool) -> Vec<BoxShadow> {
             offset: point(px(-10.0), px(0.0)),
             blur_radius: px(28.0),
             spread_radius: px(0.0),
+            inset: false,
         },
         BoxShadow {
             color: theme.shadow(0x30).into(),
             offset: point(px(-1.0), px(0.0)),
             blur_radius: px(6.0),
             spread_radius: px(0.0),
+            inset: false,
         },
     ]
 }
@@ -76,6 +79,7 @@ fn elevation_for(theme: &ThemeSnapshot, level: Elevation, software: bool) -> Vec
             offset: point(px(0.0), px(offset / 2.0)),
             blur_radius: px(blur),
             spread_radius: px(0.0),
+            inset: false,
         }];
     }
     vec![
@@ -84,12 +88,14 @@ fn elevation_for(theme: &ThemeSnapshot, level: Elevation, software: bool) -> Vec
             offset: point(px(0.0), px(offset)),
             blur_radius: px(ambient),
             spread_radius: px(0.0),
+            inset: false,
         },
         BoxShadow {
             color: theme.shadow(alpha / 2).into(),
             offset: point(px(0.0), px(1.0)),
             blur_radius: px(contact),
             spread_radius: px(0.0),
+            inset: false,
         },
     ]
 }
@@ -133,6 +139,7 @@ fn focus_ring_for(theme: &ThemeSnapshot, software: bool) -> Vec<BoxShadow> {
         // still helps on a software renderer without losing the affordance.
         blur_radius: px(if software { 2.0 } else { 4.0 }),
         spread_radius: px(1.0),
+        inset: false,
     }]
 }
 
