@@ -41,6 +41,21 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1 -Phases preview,big
 
 用户报告：在 Windows 虚拟机中使用搜狗输入法时，CobDeck 连普通输入都明显卡顿；同一虚拟机里的 VS Code 输入流畅。当前尚未定位到 GPUI 重绘、终端 paint、输入法回调、ConPTY 或虚拟机渲染中的哪一层，先记录复现与优化验收，不能视为已修复。
 
+**2026-11-24 虚拟机内实测记录（复现用，不是修复结论）：**
+
+- 环境：VMware 虚拟机（`VMware20,1`），2 vCPU / 2 GB 内存；Windows Server 2019 Standard（17763）；桌面 3391×1956、缩放 150%（144 DPI）；虚拟显卡 VMware SVGA 3D（256 MB），Direct3D 11 实际选中的是 `Microsoft Basic Render Driver`（WARP）。宿主侧版本与候选窗口模式在虚拟机内不可见/未记录。
+- 渲染：`cobdeck.log` 出现 `renderer: adapter is Microsoft Basic Render Driver` 与 `renderer: software rendering (...); terminal frames are capped at 30 fps`，4c2bd4d 的 WARP 检测在本机生效；窗口实际不透明。
+- 输入法：搜狗输入法 16.10.0；CobDeck 与记事本进程都加载了 `Sogou_TSF_UI`，可作同机对照。
+- 窗口：日常配置 1600×913 逻辑 @1.5x（2400×1370 设备像素）；对照用 `COBDECK_COMPACT_WINDOW=1`（960×600 逻辑 = 1440×900 设备像素）。测试实例都用独立 `COBDECK_STATE_DIR`，不改动日常配置。
+- 逐键等待（`SendKeys.SendWait`，同一 VM、同一输入法）：记事本 31–98 ms/键；CobDeck 终端 28–2200 ms/键（多数 200–1100 ms），终端搜索框 600–1600 ms/键。文本都能正确落到终端，不是丢键或路由错误，只是每次按键要等。
+- 与逐键延迟无关的另一处缺陷（2026-11-24 定位）：搜狗组合态下 Backspace/Enter 到不了 IME，是 GPUI 0.2.2 的 `VK_PROCESSKEY` 处理问题，见 [LIMITATIONS.md](LIMITATIONS.md) 的同名条目。在升级/补丁 gpui 之前，下方 `Backspace` / `Enter` 对比项只记录现象，不据此判断延迟。
+- `frame trace`（`COBDECK_FRAME_BUDGET=1` + `COBDECK_FRAME_TRACE=1`）：每帧元素构建 0.1–0.5 ms，UI 线程 CPU 多为 0 ns，两次帧起始间隔 150–350 ms —— UI 线程在等，CPU 花在别的线程。
+- 连续输出 `while($true){Write-Output x; Start-Sleep -Milliseconds 5}` 时 5 s 采样：大窗口 6.0 s CPU / 29 帧（≈5.8 fps，≈208 ms CPU/帧）；紧凑窗口 4.5 s CPU / 53 帧（≈10.6 fps，≈84 ms CPU/帧）。每帧 CPU 与像素数成正比（2.48× 对 2.54×）——整窗 WARP 光栅化是主成本，2 vCPU 被打满。
+- 空闲 5 s：0.125 s CPU / 1 帧 —— 无输入无输出时不出帧，卡顿只在重绘时出现。
+- 初步判断：每次按键原本触发两次整窗重绘（输入路径 `cx.notify()` 一次、shell 回显帧再一次），IME 组合串每次更新也各触发一次；本机每帧 84–208 ms，逐键延迟由此累积，不是搜狗单独的问题。同机 VS Code 对照未做（本 VM 未安装 VS Code），下方第 2 项保持未勾选。
+- 可行方向：VM 开启 3D 加速 / 更新 VMware Tools，让 D3D11 走虚拟 GPU；软渲染下减小窗口或把缩放降到 100%（像素减半以上）；应用侧做局部重绘或降分辨率渲染（GPUI 0.2.2 当前整窗重绘，成本高）。
+- 已实现（2026-11-24，尚未编译/复测）：`TerminalView` 的输入路径不再为“回显前画面没变”的按键额外 `cx.notify()`——终端写入路径、IME commit / `unmark_text` / 空组合串更新都只在自身改变了可见像素（选区、补全菜单、内联 preedit）时才重绘；普通按键由“输入帧 + 回显帧”两次整窗重绘降为回显帧一次，搜狗把拼音放在自己的候选窗（应用内 preedit 为空）时组合串更新完全不触发重绘。预期逐键延迟约减半，仍需在能编译的机器上跑 `cargo test -p cobdeck`，再回到本 VM 用同一基准复测。
+
 - [ ] 记录环境：宿主与 VM 软件/版本、Windows 版本、vCPU/内存、虚拟显卡模式、窗口尺寸与缩放比例、搜狗版本及候选窗口模式。
 - [ ] 在同一 VM、同一窗口尺寸下对比 CobDeck 与 VS Code：分别输入英文、搜狗中文组合拼音（例如连续输入 `shijie`）、候选切换、`Backspace` 和 `Enter` commit；记录可感知延迟、丢键、乱序以及候选窗口跟随延迟。
 - [ ] 开启 `RUST_LOG=cobdeck=debug`、`COBDECK_FRAME_BUDGET=1`、`COBDECK_FRAME_TRACE=1`，记录 `renderer`、frame interval、render/UI CPU、terminal paint，以及一次按键触发多少帧。
