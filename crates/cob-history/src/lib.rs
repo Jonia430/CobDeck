@@ -145,6 +145,17 @@ impl CommandSuggestion {
         &self.command
     }
 
+    /// The part of the command not already present on the input line.
+    pub fn suffix(&self) -> &str {
+        let chars = self.original.chars().count();
+        let byte = self
+            .command
+            .char_indices()
+            .nth(chars)
+            .map_or(self.command.len(), |(byte, _)| byte);
+        &self.command[byte..]
+    }
+
     /// The input line this suggestion was built from.
     pub fn original(&self) -> &str {
         &self.original
@@ -262,7 +273,10 @@ mod tests {
     fn a_suggestion_keeps_the_line_it_was_built_from() {
         let suggestion = CommandSuggestion::new("git status".to_string(), "git s").unwrap();
         assert_eq!(suggestion.command(), "git status");
+        assert_eq!(suggestion.suffix(), "tatus");
         assert_eq!(suggestion.original(), "git s");
+        let different_case = CommandSuggestion::new("GIT status".to_string(), "git s").unwrap();
+        assert_eq!(different_case.suffix(), "tatus");
         assert!(CommandSuggestion::new(String::new(), "git s").is_none());
         assert!(CommandSuggestion::new("git s".to_string(), "git s").is_none());
     }

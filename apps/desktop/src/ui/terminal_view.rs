@@ -2233,68 +2233,11 @@ impl Render for TerminalView {
             behind: self.style.behind,
             cache: self.paint_cache.clone(),
             ime_preedit: (!self.ime_preedit.is_empty()).then(|| self.ime_preedit.clone()),
+            suggestion: self
+                .suggestion
+                .as_ref()
+                .map(|suggestion| suggestion.suffix().to_string()),
         };
-
-        // The single history reminder hangs below the shell's caret and flips
-        // above it near the bottom edge, so it never covers the input line.
-        let popup = self
-            .suggestion
-            .as_ref()
-            .filter(|_| {
-                !frame.modes.alternate_screen
-                    && !frame.modes.mouse_reporting()
-                    && frame.display_offset == 0
-            })
-            .and_then(|state| {
-                let bounds = self.bounds?;
-                let cell_w = f32::from(cell_width);
-                let line_h = f32::from(line_height);
-                let pane_w = f32::from(bounds.size.width);
-                let pane_h = f32::from(bounds.size.height);
-                let width = (cell_w * state.command().chars().count() as f32 + 24.0)
-                    .clamp(160.0, 640.0)
-                    .min(pane_w - 8.0)
-                    .max(1.0);
-                let row_height = 22.0;
-                let height = row_height + 8.0;
-                // The caret is in grid space; the reminder is positioned in
-                // pane space, so the theme's inset is added here too.
-                let inset = f32::from(padding);
-                let x = (inset + frame.cursor.col as f32 * cell_w)
-                    .min((pane_w - width).max(0.0))
-                    .max(0.0);
-                let mut y = inset + (frame.cursor.row as f32 + 1.0) * line_h;
-                if y + height > pane_h {
-                    y = (inset + frame.cursor.row as f32 * line_h - height).max(0.0);
-                }
-                Some(
-                    div()
-                        .absolute()
-                        .left(px(x))
-                        .top(px(y))
-                        .w(px(width))
-                        .py_1()
-                        .rounded(px(theme.metrics().radius_md))
-                        .bg(gpui::rgb(theme.panel_alt))
-                        .border_1()
-                        .border_color(gpui::rgb(theme.border_strong))
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .px_2()
-                                .h(px(row_height))
-                                .flex()
-                                .items_center()
-                                .truncate()
-                                .text_xs()
-                                .text_color(gpui::rgb(theme.text))
-                                .bg(gpui::rgb(theme.selected))
-                                .child(state.command().to_string()),
-                        ),
-                )
-            });
 
         // A thin scrollback thumb on the right edge. Full-screen programs and
         // mouse-reporting apps have no scrollback of their own, so they keep
@@ -2497,7 +2440,6 @@ impl Render for TerminalView {
                 .size_full(),
             )
             .when_some(scrollbar, |this, bar| this.child(bar))
-            .children(popup)
             .when(self.search_open, |this| match search_field {
                 Some(field) => {
                     let count = if self.search_matches.is_empty() {

@@ -104,6 +104,10 @@ pub struct TerminalElement {
     /// IME composition text. It is client-side state and deliberately absent
     /// from `frame`: intermediate pinyin must never be written to the PTY.
     pub ime_preedit: Option<String>,
+    /// The unmatched suffix of a passive history suggestion. It is painted
+    /// after the shell cursor as dim placeholder text and never enters the
+    /// frame or the PTY.
+    pub suggestion: Option<String>,
 }
 
 /// Per-row shaped text kept between frames.
@@ -374,6 +378,55 @@ impl Element for TerminalElement {
                     window,
                     cx,
                 );
+            }
+        }
+        if let Some(suggestion) = self
+            .suggestion
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .filter(|_| self.ime_preedit.as_deref().is_none_or(str::is_empty))
+            .filter(|_| frame.display_offset == 0 && frame.cursor.visible)
+        {
+            let row = frame.cursor.row as usize;
+            let col = frame.cursor.col as usize;
+            if row < rows && col < cols {
+                let suggestion_origin = point(
+                    origin.x + cell_w * col as f32,
+                    origin.y + line_h * row as f32,
+                );
+                let foreground = self.palette.foreground;
+                let color = Hsla::from(gpui::Rgba {
+                    r: foreground.r as f32 / 255.0,
+                    g: foreground.g as f32 / 255.0,
+                    b: foreground.b as f32 / 255.0,
+                    a: 0.42,
+                });
+                let run = TextRun {
+                    len: suggestion.len(),
+                    font: self.font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(
+                    SharedString::from(suggestion.to_string()),
+                    self.font_size,
+                    std::slice::from_ref(&run),
+                    None,
+                );
+                let available = cell_w * (cols - col) as f32;
+                if available > px(0.0) {
+                    let width = line.width.min(available);
+                    let _ = line.paint(
+                        suggestion_origin,
+                        line_h,
+                        TextAlign::Left,
+                        Some(width),
+                        window,
+                        cx,
+                    );
+                }
             }
         }
         if let Some(preedit) = self
