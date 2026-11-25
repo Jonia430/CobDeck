@@ -207,6 +207,8 @@ self.settings.window_material
 
 **已落地（2026-11-10，`240589d`）**：`glass_active()` 已加 `!gpu::is_software()`，软渲染窗口保持不透明；`sync_window_material` 未改。
 
+**已撤销（2026-11-25）**：这条门控把"性能代价"当成了"环境不支持"，虚拟机上的 `Microsoft Basic Render Driver` 因此永远开不了毛玻璃（ELYTerminal 在同类环境可以）。模糊由 DWM 合成，不经过 GPUI 光栅化，gpui-fast 的 DirectComposition swapchain 也是 premultiplied alpha，所以能力上没有问题。`glass_active()` 与 `backdrop::material_support()` 都已去掉软件渲染判定；软件渲染下每帧整窗模糊/混合的成本仍在，改由用户关掉 **毛玻璃窗口** 开关（该开关本来就是这个用途）。本项从"默认禁用"降级为"默认开启 + 用户逃生口"。
+
 ### P0-05 模态打开时背景仍被完整栅格化，再叠一层全窗 scrim
 
 **位置**：`apps/desktop/src/app.rs:2627`（先构建 `content`）→ 全窗 `0xcc` 遮罩 `apps/desktop/src/ui/kit/overlay.rs:35`；调用点 `settings.rs:1423`、`palette.rs:350`、`modals.rs:784`、`ssh.rs:871`、`remote.rs:1417`

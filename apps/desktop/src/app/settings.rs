@@ -505,7 +505,7 @@ impl CobDeckApp {
         option: SettingsToggle,
         cx: &mut Context<Self>,
     ) {
-        // A machine that cannot show the backdrop has these rows disabled; a
+        // A platform that cannot show the backdrop has these rows disabled; a
         // stale click (focus still on the row when the window changed) must
         // not record an inert preference.
         let material_supported = crate::backdrop::material_support();
@@ -1673,10 +1673,11 @@ impl CobDeckApp {
                 .into_any_element(),
         );
 
-        // A machine that can never show the backdrop (no compositor blur, or
-        // WARP software rendering) gets the switch disabled and a short
-        // notice: flipping it would only record a preference that cannot take
-        // effect.
+        // A platform with no compositor backdrop (Linux today) gets the switch
+        // disabled and a short notice: flipping it would only record a
+        // preference that cannot take effect. A software renderer is not such a
+        // case — DWM still composites the acrylic on WARP, so the switch stays
+        // available there.
         let material_available = crate::backdrop::material_support();
         let material_on = material_available && self.settings.window_material;
         let material_hint = (!material_available).then(|| {

@@ -3481,15 +3481,14 @@ impl CobDeckApp {
     /// regardless, and a platform without a backdrop effect (Linux today)
     /// never reports active.
     ///
-    /// A software rasterizer keeps the window opaque even when the theme asks
-    /// for `[material]`: on Windows the material becomes acrylic, so DWM blurs
-    /// and alpha-blends the whole window on every submitted frame while the
-    /// window loses the opaque flip path. That is the most expensive thing a
-    /// CPU-composited desktop can do, and it would be paid on every frame.
+    /// A software rasterizer keeps the material: DWM or the window server
+    /// composites it, not GPUI, so a WARP machine shows the same acrylic. That
+    /// costs a full-window blur/composite on every frame there, which is what
+    /// the switch is for — turning it off is the user's choice, not a policy
+    /// this function enforces.
     pub(super) fn glass_active(&self) -> bool {
         self.settings.window_material
             && self.material_alpha().is_some_and(|alpha| alpha < 255)
-            && !crate::gpu::is_software()
             && self.backdrop_active
     }
 
@@ -3645,10 +3644,10 @@ impl CobDeckApp {
     fn sync_window_material(&mut self, window: &Window) {
         // At 100% the planes are opaque, so the platform backdrop would be
         // invisible work (and on Windows keeps the acrylic path off the fast
-        // flip model). Matching ELY: full opacity means no blur. A machine
-        // that cannot show a translucent window (no compositor blur, or WARP
-        // software rendering) is reported by `material_support`, which is also
-        // what Settings reads to disable the switch.
+        // flip model). Matching ELY: full opacity means no blur. A platform
+        // without a backdrop (`material_support`, also what Settings reads to
+        // disable the switch) never gets here with `on` set, but the renderer
+        // does not matter: the material is composited by DWM, so WARP shows it.
         let on = self.settings.window_material
             && self.material_alpha().is_some_and(|alpha| alpha < 255)
             && crate::backdrop::material_support();
