@@ -230,6 +230,11 @@ Claude Code 的 classic（内联）渲染器收到 `SIGWINCH` 后，按自己记
 - agent pane 的 PTY 宽度变化会写一行 `info` 日志（带 agent 名），便于把一份重复输出
   报告与触发它的那次 resize 对上。
 
+更长期的持久会话方案会把 agent PTY 与权威 VT 移入 session/server，使 client viewport
+resize 只改变显示层而不改变 agent 的逻辑尺寸。该方案能消除 resize 触发的 replay，
+但要求 client 不再维护第二份会 reflow 原始 ANSI 的终端；边界、协议和验收条件见
+[SESSION-SERVER.md](SESSION-SERVER.md)。
+
 ## 测试证据
 
 `crates/cob-term/src/terminal.rs`：
