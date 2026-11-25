@@ -6,8 +6,8 @@
 use super::pane_icons::{
     FILES_ARCHIVE_SYMBOL, FILES_CHEVRON_DOWN_ICON, FILES_CHEVRON_RIGHT_ICON, FILES_CODE_SYMBOL,
     FILES_CONFIG_SYMBOL, FILES_DOCUMENT_SYMBOL, FILES_FILE_SHEET_ICON, FILES_FOLDER_CLOSED_ICON,
-    FILES_FOLDER_OPEN_ICON, FILES_GIT_SYMBOL, FILES_IMAGE_SYMBOL, FILES_LOCK_SYMBOL,
-    FILES_MEDIA_SYMBOL, SvgPathCommand, svg_path_icon,
+    FILES_FOLDER_OPEN_ICON, FILES_GIT_SYMBOL, FILES_IMAGE_SYMBOL, FILES_LOCATE_ICON,
+    FILES_LOCK_SYMBOL, FILES_MEDIA_SYMBOL, SvgPathCommand, svg_path_icon,
 };
 use super::*;
 
@@ -807,8 +807,33 @@ impl CobDeckApp {
     /// backend answers synchronously; SFTP listings are awaited on the
     /// existing pending-reply channel, so the frame is never blocked.
     pub(super) fn reveal_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.reveal_path_inner(path, false, cx);
+    }
+
+    /// Select and scroll to `path`, loading ancestors first. An explicit locate
+    /// action needs the row on screen; automatic reveal after opening a tab
+    /// leaves the user's current scroll position alone.
+    fn reveal_path_and_scroll(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.reveal_path_inner(path, true, cx);
+    }
+
+    /// Reveal the active editor tab's real file in the FILES tree.
+    pub(super) fn locate_active_file(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.active_file().map(|file| file.path.clone()) else {
+            return;
+        };
+        let Some((relative, _)) = self.editor_tab_paths(&path) else {
+            return;
+        };
+        self.reveal_path_and_scroll(&relative, cx);
+    }
+
+    fn reveal_path_inner(&mut self, path: &str, scroll: bool, cx: &mut Context<Self>) {
         if self.active_remote().is_none() {
             self.reveal_local_path(path);
+            if scroll {
+                self.scroll_to_tree_path(path, cx);
+            }
             cx.notify();
             return;
         }
@@ -835,7 +860,11 @@ impl CobDeckApp {
             }
         }
         if missing.is_empty() {
-            if !self.tree.explorer.reveal(path) {
+            if self.tree.explorer.reveal(path) {
+                if scroll {
+                    self.scroll_to_tree_path(path, cx);
+                }
+            } else {
                 self.reload_tree(cx);
             }
             cx.notify();
@@ -877,7 +906,11 @@ impl CobDeckApp {
                 if this.tree.generation != generation {
                     return;
                 }
-                if !this.tree.explorer.reveal(&target) {
+                if this.tree.explorer.reveal(&target) {
+                    if scroll {
+                        this.scroll_to_tree_path(&target, cx);
+                    }
+                } else {
                     this.reload_tree(cx);
                 }
                 cx.notify();
@@ -885,6 +918,21 @@ impl CobDeckApp {
         })
         .detach();
         cx.notify();
+    }
+
+    fn scroll_to_tree_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .tree
+            .explorer
+            .visible_rows()
+            .iter()
+            .position(|row| row.path == path)
+        else {
+            return;
+        };
+        let _ = self.columns.files.update(cx, |files, _| {
+            files.scroll_to_item(index, ScrollStrategy::Center);
+        });
     }
 
     /// Expand or collapse the nested group of a file row. Nesting-disabled
@@ -3176,8 +3224,8 @@ impl CobDeckApp {
     }
 
     /// Header row shared by the local and remote FILES panels: the workspace
-    /// root (elided in the middle when the dock is narrow) and a refresh
-    /// button, so refreshing does not need the context menu.
+    /// root (elided in the middle when the dock is narrow), a button that
+    /// reveals the active file, and a refresh button.
     pub(super) fn files_header(
         &self,
         remote: bool,
@@ -3189,6 +3237,7 @@ impl CobDeckApp {
         let budget = path_char_budget(width).saturating_sub(prefix.chars().count());
         let label = format!("{prefix}{}", elide_path(root, budget));
         let tooltip_text = root.to_string();
+        let locate_label = self.tr("Locate current file", "定位当前文件").to_string();
         let copy_hint = self.tr("Right-click to copy", "右键复制").to_string();
         let refresh_label = self.tr("Refresh", "刷新").to_string();
         div()
@@ -3246,6 +3295,39 @@ impl CobDeckApp {
                         }),
                     )
                     .child(label),
+            )
+            .child(
+                kit::icon_button(
+                    div()
+                        .id(if remote {
+                            "remote-files-locate"
+                        } else {
+                            "files-locate"
+                        })
+                        .flex_shrink_0()
+                        .w(px(20.0))
+                        .h(px(18.0))
+                        .rounded(px(self.theme.metrics().radius_sm))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgba(self.theme.faint)),
+                    &self.theme,
+                )
+                .tooltip({
+                    let theme = self.theme.clone();
+                    move |_window, cx| {
+                        let lines = vec![locate_label.clone()];
+                        cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
+                    }
+                })
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    if !this.finish_inline_file_edit(window, cx) {
+                        return;
+                    }
+                    this.locate_active_file(cx);
+                }))
+                .child(svg_path_icon(FILES_LOCATE_ICON, self.theme.faint, 14.0)),
             )
             .child(
                 kit::icon_button(
@@ -3545,8 +3627,8 @@ fn paths_text(root: &str, remote: bool, paths: &[String], relative: bool) -> Str
 /// `text_xs` averages about 6.5 px per glyph; the header element also
 /// truncates, so an overestimate only costs one more visible segment.
 fn path_char_budget(width: f32) -> usize {
-    // px_2 padding on both sides, the gap and the 20 px refresh button.
-    let text_width = (width - 52.0).max(64.0);
+    // px_2 padding on both sides, two 8 px gaps and two 20 px buttons.
+    let text_width = (width - 80.0).max(64.0);
     (text_width / 6.5).floor() as usize
 }
 

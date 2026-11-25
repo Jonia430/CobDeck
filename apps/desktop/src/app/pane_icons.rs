@@ -1173,6 +1173,60 @@ pub(super) const FILES_CHEVRON_DOWN_ICON: &[SvgPathCommand] = &[
     SvgPathCommand::Close,
 ];
 
+pub(super) const FILES_LOCATE_ICON: &[SvgPathCommand] = &[
+    // Circle and inner cut-out from the supplied 1024x1024 target icon.
+    SvgPathCommand::Move(0.499414, 0.938770),
+    SvgPathCommand::Cubic(0.257813, 0.938770, 0.061133, 0.742090, 0.061133, 0.500488),
+    SvgPathCommand::Cubic(0.061133, 0.258789, 0.257813, 0.062109, 0.499414, 0.062109),
+    SvgPathCommand::Cubic(0.741016, 0.062109, 0.937793, 0.258789, 0.937793, 0.500488),
+    SvgPathCommand::Cubic(0.937793, 0.742090, 0.741016, 0.938770, 0.499414, 0.938770),
+    SvgPathCommand::Close,
+    // Reverse winding cuts the centre out instead of painting a solid disc.
+    SvgPathCommand::Move(0.499414, 0.898828),
+    SvgPathCommand::Cubic(0.719141, 0.898828, 0.897852, 0.720117, 0.897852, 0.500391),
+    SvgPathCommand::Cubic(0.897852, 0.280664, 0.719141, 0.101953, 0.499414, 0.101953),
+    SvgPathCommand::Cubic(0.279688, 0.101953, 0.100977, 0.280664, 0.100977, 0.500391),
+    SvgPathCommand::Cubic(0.100977, 0.720117, 0.279688, 0.898828, 0.499414, 0.898828),
+    SvgPathCommand::Close,
+    SvgPathCommand::PathEnd,
+    // Top crosshair arm.
+    SvgPathCommand::Move(0.500293, 0.281348),
+    SvgPathCommand::Cubic(0.489258, 0.281348, 0.472461, 0.272461, 0.464355, 0.261426),
+    SvgPathCommand::Line(0.464355, 0.082031),
+    SvgPathCommand::Cubic(0.464355, 0.070996, 0.471387, 0.062109, 0.482324, 0.062109),
+    SvgPathCommand::Cubic(0.493359, 0.062109, 0.500293, 0.070996, 0.500293, 0.082031),
+    SvgPathCommand::Line(0.500293, 0.261328),
+    SvgPathCommand::Cubic(0.500293, 0.272363, 0.493262, 0.281348, 0.482324, 0.281348),
+    SvgPathCommand::Close,
+    // Bottom crosshair arm.
+    SvgPathCommand::Move(0.500293, 0.938770),
+    SvgPathCommand::Cubic(0.489258, 0.938770, 0.472461, 0.929883, 0.464355, 0.918848),
+    SvgPathCommand::Line(0.464355, 0.739551),
+    SvgPathCommand::Cubic(0.464355, 0.728516, 0.471387, 0.719629, 0.482324, 0.719629),
+    SvgPathCommand::Cubic(0.493359, 0.719629, 0.500293, 0.728516, 0.500293, 0.739551),
+    SvgPathCommand::Line(0.500293, 0.918848),
+    SvgPathCommand::Cubic(0.500293, 0.929883, 0.493262, 0.938770, 0.482324, 0.938770),
+    SvgPathCommand::Close,
+    // Right crosshair arm.
+    SvgPathCommand::Move(0.917871, 0.518848),
+    SvgPathCommand::Line(0.738477, 0.518848),
+    SvgPathCommand::Cubic(0.727441, 0.518848, 0.718555, 0.511816, 0.718555, 0.500879),
+    SvgPathCommand::Cubic(0.718555, 0.489844, 0.727441, 0.482910, 0.738477, 0.482910),
+    SvgPathCommand::Line(0.917773, 0.482910),
+    SvgPathCommand::Cubic(0.928809, 0.482910, 0.937793, 0.489941, 0.937793, 0.500879),
+    SvgPathCommand::Cubic(0.937891, 0.511914, 0.928809, 0.518848, 0.917871, 0.518848),
+    SvgPathCommand::Close,
+    // Left crosshair arm.
+    SvgPathCommand::Move(0.260352, 0.518848),
+    SvgPathCommand::Line(0.081055, 0.518848),
+    SvgPathCommand::Cubic(0.070020, 0.518848, 0.061133, 0.511816, 0.061133, 0.500879),
+    SvgPathCommand::Cubic(0.061133, 0.489844, 0.070020, 0.482910, 0.081055, 0.482910),
+    SvgPathCommand::Line(0.260352, 0.482910),
+    SvgPathCommand::Cubic(0.271387, 0.482910, 0.280273, 0.489941, 0.280273, 0.500879),
+    SvgPathCommand::Cubic(0.280273, 0.511914, 0.271387, 0.518848, 0.260352, 0.518848),
+    SvgPathCommand::Close,
+];
+
 pub(super) const FILES_FOLDER_CLOSED_ICON: &[SvgPathCommand] = &[
     SvgPathCommand::Move(0.10, 0.20),
     SvgPathCommand::Quad(0.10, 0.12, 0.19, 0.12),
