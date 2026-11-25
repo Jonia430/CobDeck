@@ -4552,14 +4552,14 @@ fn terminal_shortcut_applies(action: &str, keystroke: &gpui::Keystroke) -> bool 
 }
 
 /// Where a fresh local shell starts: the active workspace, then the directory
-/// the pane was created with, then the process directory. Kept separate from
+/// the pane was created with, then home. Kept separate from
 /// [`CobDeckApp::shell_cwd`] so the precedence can be tested without a window.
 fn preferred_shell_cwd(
     workspace_root: Option<PathBuf>,
     pane_cwd: Option<PathBuf>,
-    process_cwd: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
 ) -> Option<PathBuf> {
-    workspace_root.or(pane_cwd).or(process_cwd)
+    workspace_root.or(pane_cwd).or(home_dir)
 }
 
 fn chord_matches(chord: &str, keystroke: &gpui::Keystroke) -> bool {
@@ -5608,19 +5608,19 @@ mod tests {
     }
 
     #[test]
-    fn shells_prefer_the_workspace_root_over_a_stale_pane_directory() {
+    fn shells_prefer_workspace_then_pane_then_home() {
         let root = Some(PathBuf::from(r"D:\"));
         let stale = Some(PathBuf::from(r"D:\workspace\cobdeck"));
-        let process = Some(PathBuf::from(r"C:\Users"));
+        let home = Some(PathBuf::from(r"C:\Users\20407"));
         assert_eq!(
-            preferred_shell_cwd(root.clone(), stale.clone(), process.clone()),
+            preferred_shell_cwd(root.clone(), stale.clone(), home.clone()),
             root
         );
         assert_eq!(
-            preferred_shell_cwd(None, stale.clone(), process.clone()),
+            preferred_shell_cwd(None, stale.clone(), home.clone()),
             stale
         );
-        assert_eq!(preferred_shell_cwd(None, None, process.clone()), process);
+        assert_eq!(preferred_shell_cwd(None, None, home.clone()), home);
         assert_eq!(preferred_shell_cwd(None, None, None), None);
     }
 

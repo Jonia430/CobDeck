@@ -1219,10 +1219,6 @@ impl CobDeckApp {
 
     pub(super) fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_workspace_id = self.workspaces.active_id().map(str::to_string);
-        let active_workspace_name = self
-            .workspaces
-            .active()
-            .map(|workspace| workspace.name.clone());
         let show_terminals = self
             .workspaces
             .active()
@@ -1451,18 +1447,6 @@ impl CobDeckApp {
                         .text_color(rgba(self.theme.dim))
                         .child(self.tr("no workspace", "没有工作区")),
                 )
-                .child(
-                    kit::button(
-                        div().id("open-workspace-empty"),
-                        &self.theme,
-                        kit::ButtonKind::Ghost,
-                        kit::ButtonSize::Compact,
-                    )
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.open_workspace_modal(window, cx);
-                    }))
-                    .child(self.tr("Open Folder…", "打开目录…")),
-                )
                 .into_any_element()
         });
 
@@ -1535,18 +1519,7 @@ impl CobDeckApp {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgba(self.theme.faint))
                             .child(self.tr("SESSIONS", "会话")),
-                    )
-                    .when_some(active_workspace_name.clone(), |this, name| {
-                        this.child(
-                            div()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .truncate()
-                                .text_size(crate::ui::ui_size(11.0))
-                                .text_color(rgba(self.theme.dim))
-                                .child(format!("· {name}")),
-                        )
-                    }),
+                    ),
             )
             .child(
                 kit::text_action(
@@ -1783,30 +1756,7 @@ impl CobDeckApp {
                     .into_any_element(),
             )
         } else if sessions.is_empty() && !show_terminals && has_panes {
-            Some(
-                div()
-                    .px_4()
-                    .py_3()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(self.theme.dim))
-                            .child(self.tr("no Agent sessions", "没有 Agent 会话")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(self.theme.faint))
-                            .child(self.tr(
-                                "Right-click the workspace to show plain terminals.",
-                                "右键工作区可显示普通终端。",
-                            )),
-                    )
-                    .into_any_element(),
-            )
+            None
         } else if sessions.is_empty() {
             Some(
                 div()

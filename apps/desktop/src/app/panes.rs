@@ -246,13 +246,13 @@ impl CobDeckApp {
     /// even when the pane a split starts from was launched elsewhere. Saved
     /// layouts used to keep whatever directory the app happened to run in, so
     /// preferring the pane's own directory would keep resurrecting that stale
-    /// path. The pane directory and the process directory only matter for
-    /// layouts restored without a workspace.
+    /// path. Without an active workspace, use the pane directory when a
+    /// restored layout has one, otherwise start a new shell in home.
     pub(super) fn shell_cwd(&self, pane_cwd: Option<PathBuf>) -> Option<PathBuf> {
         preferred_shell_cwd(
             self.workspaces.active_local_root().map(Path::to_path_buf),
             pane_cwd,
-            std::env::current_dir().ok(),
+            dirs::home_dir().or_else(|| std::env::current_dir().ok()),
         )
     }
 
