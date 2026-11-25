@@ -1392,10 +1392,9 @@ impl CobDeckApp {
     /// Confirmation for removing a saved SSH profile. The encrypted
     /// password/passphrase is deleted with it; the key file is untouched.
     pub(super) fn ssh_delete_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(session) = &self.pending_ssh_delete else {
+        if self.pending_ssh_delete.is_none() {
             return div().into_any_element();
-        };
-        let label = session.display_label();
+        }
         self.confirm_dialog(
             cx,
             460.0,
@@ -1405,14 +1404,6 @@ impl CobDeckApp {
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(rgba(self.theme.text))
                     .child(self.tr("Delete SSH session", "删除 SSH 会话"))
-                    .into_any_element(),
-                div()
-                    .text_sm()
-                    .text_color(rgba(self.theme.text_secondary))
-                    .child(match self.settings.language {
-                        Language::En => format!("Remove \"{label}\"?"),
-                        Language::Zh => format!("要删除“{label}”吗？"),
-                    })
                     .into_any_element(),
                 div()
                     .text_xs()

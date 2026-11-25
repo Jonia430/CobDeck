@@ -774,26 +774,26 @@ impl CobDeckApp {
         let Some(pending) = self.pending_terminal_close.as_ref() else {
             return div().into_any_element();
         };
-        let closing = match (&pending.target, self.settings.language) {
+        let title = match (&pending.target, self.settings.language) {
             (TerminalCloseTarget::Tab(_), Language::En) => {
-                format!("Close tab \"{}\"?", pending.title)
+                format!("Close tab \"{}\"", pending.title)
             }
             (TerminalCloseTarget::Tab(_), Language::Zh) => {
-                format!("要关闭标签页“{}”吗？", pending.title)
+                format!("关闭标签页“{}”", pending.title)
             }
             (TerminalCloseTarget::Tabs { tab_ids, .. }, Language::En) => format!(
-                "Close {} tab{}?",
+                "Close {} tab{}",
                 tab_ids.len(),
                 if tab_ids.len() == 1 { "" } else { "s" }
             ),
             (TerminalCloseTarget::Tabs { tab_ids, .. }, Language::Zh) => {
-                format!("要关闭 {} 个标签页吗？", tab_ids.len())
+                format!("关闭 {} 个标签页", tab_ids.len())
             }
             (TerminalCloseTarget::Pane(_), Language::En) => {
-                format!("Close this pane in \"{}\"?", pending.title)
+                format!("Close this pane in \"{}\"", pending.title)
             }
             (TerminalCloseTarget::Pane(_), Language::Zh) => {
-                format!("要关闭“{}”中的这个窗格吗？", pending.title)
+                format!("关闭“{}”中的这个窗格", pending.title)
             }
         };
         let warning = match self.settings.language {
@@ -824,12 +824,7 @@ impl CobDeckApp {
             div()
                 .text_lg()
                 .font_weight(gpui::FontWeight::BOLD)
-                .child(self.tr("Processes are still running", "仍有程序正在运行"))
-                .into_any_element(),
-            div()
-                .text_sm()
-                .text_color(rgba(self.theme.text_secondary))
-                .child(closing)
+                .child(title)
                 .into_any_element(),
             div()
                 .text_xs()

@@ -847,22 +847,9 @@ impl CobDeckApp {
     }
 
     pub(super) fn close_workspace_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(pending) = self.pending_workspace_close.clone() else {
+        if self.pending_workspace_close.is_none() {
             return div().into_any_element();
-        };
-        let name = self
-            .workspaces
-            .get(&pending.id)
-            .map(|workspace| workspace.name.clone())
-            .or_else(|| {
-                pending.host.as_deref().and_then(|host| {
-                    self.hosts
-                        .get(host)
-                        .and_then(|slot| slot.state.workspaces.get(&pending.id))
-                        .map(|workspace| workspace.name.clone())
-                })
-            })
-            .unwrap_or_else(|| self.tr("this workspace", "此工作区").to_string());
+        }
         self.confirm_dialog(
             cx,
             460.0,
@@ -871,14 +858,6 @@ impl CobDeckApp {
                     .text_lg()
                     .font_weight(gpui::FontWeight::BOLD)
                     .child(self.tr("Close workspace", "关闭工作区"))
-                    .into_any_element(),
-                div()
-                    .text_sm()
-                    .text_color(rgba(self.theme.text_secondary))
-                    .child(match self.settings.language {
-                        Language::En => format!("Close \"{name}\"?"),
-                        Language::Zh => format!("要关闭“{name}”吗？"),
-                    })
                     .into_any_element(),
                 div()
                     .text_xs()
