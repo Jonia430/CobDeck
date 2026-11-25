@@ -1,220 +1,461 @@
-# Agent 状态检测（Herdr 对齐）
+# Agent 状态监控协议
 
-更新于 2026-10-31。实现位置：`crates/cob-agent/src/detect.rs`、`crates/cob-agent/src/process.rs`（进程树归属与 `ps` 解析）、`crates/cob-agent/src/status.rs`、`crates/cob-session/src/process.rs`（本地平台枚举与监听线程）、`crates/cob-session/src/actor.rs`、`crates/cob-session/tests/agent_ui_capture.rs`（S1 真实 UI 采集器）、`crates/cob-ssh/src/lib.rs`（远端探测）、`apps/desktop/src/app.rs`（远端监听循环）。执行顺序见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P7；其余 Agent UI 核对的逐项清单只在本文 P3 维护。
+- 协议版本：`1.0`
+- 文档状态：当前实现契约；与 Herdr 状态语义对齐
+- 实现快照：2026-11-25
+- 代码入口：`crates/cob-agent/src/status.rs`、`crates/cob-agent/src/detect.rs`、`crates/cob-agent/src/process.rs`、`crates/cob-session/src/process.rs`、`crates/cob-session/src/actor.rs`
+- 相关规范：[Agent 屏幕清单](AGENT-MANIFESTS.md)、[OSC 7501 rev 0.4 实施计划](AGENT-OSC7501.md)
 
-参考实现：Herdr v0.9.5（Apache-2.0）的 `src/detect/manifest.rs`、`src/detect/mod.rs`、`src/pane/agent_detection.rs`、`src/detect/manifests/*.toml`。本项目的规则是按这些清单重写的子集，不是原样复制；语义（大小写、门结构、优先级、回退）已按源码对齐。
+本文定义 CobDeck 如何识别 Agent、合并多路状态证据、发布单一会话状态，以及如何解释和验证该状态。文中“必须”“不得”“应”“可”是规范用语；标注为“计划”的内容不是当前已实现能力。
 
-## 已确认的产品取舍
+## 1. 范围
 
-- **不做 token 消耗、工具调用历史**。
-- **终端就是 Agent 交互区**：不做专用 composer/chat pane。
-- **状态只在终端 pane 上展示**，不新增独立 Agent 状态面板。
-- 文件路径拖拽的落点就是终端 pane（P7 已完成）。
+协议覆盖：
 
-## 数据流
+- 本地 pane 与 SSH pane 中的 Agent 身份归属；
+- 进程、终端控制序列、可见屏幕和版本化清单元数据的合并；
+- `Starting / Unknown / Working / Thinking / Waiting / Blocked / Idle / Exited / Error` 状态生命周期；
+- 状态证据的新鲜度、失败退化、诊断和验收条件。
+
+协议不覆盖：
+
+- token 消耗、工具调用明细或 Agent 对话历史；
+- 独立 composer/chat pane，或第二份 VT；
+- 仅凭用户输入的命令判断 Agent；
+- 在持久化存储中保留临时状态证据。
+
+规范化后的核心目标：
+
+| 目标 | 约束 |
+| --- | --- |
+| 身份可信 | 只有真实 Agent 进程能产生 Agent 徽标，用户输入不能伪造归属 |
+| 判定确定 | 相同证据必须得到相同状态；来源优先级固定且可解释 |
+| 退化安全 | 探测失败不得误报 Idle、泄露别的 pane 的 Agent 或清除可信的临时身份 |
+| 状态及时 | 工作、阻塞、完成能够及时反映，同时抑制短暂 UI 重绘造成的状态抖动 |
+| 可诊断 | 每个状态都能回答“来自哪一层、命中了什么证据、为何没有更高优先级来源” |
+
+## 2. 术语与不变量
+
+| 术语 | 定义 |
+| --- | --- |
+| Agent 身份 | `AgentRef`，由已注册 Agent 定义匹配真实进程得到 |
+| Agent 归属 | 将 `AgentRef` 绑定到 pane 当前会话；当前唯一合法来源是进程探测 |
+| 状态证据 | 足以影响一次状态判定的输入，例如在线上报、屏幕规则命中或输出节奏 |
+| 权威来源 | 当前优先级最高的新鲜证据 |
+| 新鲜 | 证据仍在自身 TTL 或生命周期内 |
+| 明确无 Agent | 进程探测器读到完整快照，并确认 pane 子树中没有 Agent |
+| 探测不可用 | 超时、缺依赖、快照截断或布局不受支持；不等于“没有 Agent” |
+| 呈现状态 | `SessionMeta.status`，每个 pane 同时只有一个 |
+| 完成未读 | `SessionMeta.finished_unread`，表示一轮工作结束后用户尚未看到结果 |
+
+以下不变量是协议的一部分：
+
+1. 一个 pane 最多归属一个 Agent；不能把另一个 pane 或另一个 SSH 会话的进程算到当前 pane。
+2. Agent 归属只认进程。终端输入、`OSC 7501`、标题和屏幕文本都不能写入 `agent` 或 `agent_source`。
+3. 结构化上报只能改变状态、任务或诊断证据，不能独自创建 Agent 徽标。
+4. 每个 pane 的状态由 `StatusTracker` 统一持有；输入、生命周期和探测只更新 tracker，UI 不得自行推断状态。
+5. 明确无 Agent 时必须清除归属；探测不可用时应保留已知归属，等待下一次成功探测。
+6. 没有适用清单不能伪装成 `Idle`，必须是 `Unknown`；已有新鲜结构化上报时可由该上报覆盖 `Unknown`。
+7. 状态证据必须记录采集原因；诊断字段不得反过来改变状态。
+8. 状态协议只读终端当前可见屏幕，不复制网格、不重放 ANSI，也不改变 PTY 字节流或 resize 契约。
+9. 完成未读只存在于内存；新一轮工作、Agent 变化或 pane 退出必须清除它。
+10. 所有时间和 TTL 使用同一单调时钟基准，保证纯逻辑可测试。
+
+## 3. 数据流
 
 ```text
-Terminal (actor 线程，唯一 VT)
-  ├── OSC 7501 / OSC 133 ──┐
-  ├── visible_lines() 100ms（软渲染 ~200ms）│（仅对带屏幕清单的 agent）
-  └── 标题 ────────────────┤
-                           ▼
-                 StatusTracker（cob-agent，纯逻辑）
-                           ▲
-本地进程监听 750ms ────────┤
-  └── 枚举 shell 后代 → identify_agent → Feed::Agent
-SSH exec 探测 2s（软渲染 5s；空闲 15s）───┘
-  └── echo $$ + ps → identify_agent_from_ps → set_agent_from_process
-                           ▼
-              SessionMeta → SessionEvent → UI
+PTY bytes
+  ├─ OSC 7501 / OSC 133 / title ──┐
+  ├─ output activity ─────────────┤
+  └─ visible screen (按需采样) ───┤
+                                  ▼
+                         StatusTracker
+                                  ▲
+local process watcher 750ms ──────┤
+  └─ shell descendants → identify_agent → set_agent
+SSH exec probe 2s ────────────────┤
+  └─ ps snapshot → identify_agent_from_ps → set_agent
+versioned manifest / hot reload ─┘
+                                  ▼
+                    SessionMeta / SessionEvent
+                                  ▼
+                         pane tabs and workspace UI
 ```
 
-- 屏幕采样：actor 每 `SCREEN_POLL = 100ms` 读取一次可见屏幕；`tracks_screen()` 为 false 的会话（普通 shell、无清单 agent）不读屏。
-- 不复制网格、不解析 ANSI 重放；`visible_lines` 只读**当前可见**的行，忽略 scrollback 视口偏移。
-- 屏幕清单是 UI 语义检测，不改变终端字节流，也不影响 resize/DEC 2026 契约。
-- 完成锁存（2026-11-20）：Agent 从 `Working/Thinking/Waiting/Blocked` 回到 `Idle` 时，`StatusTracker` 置 `SessionMeta.finished_unread`，工作区行据此显示绿色的“已结束”数量，会话行也只在锁存有效时显示绿灯；只有 agent 已归属且确实工作过才置位（`Starting → Idle` 不算）。pane 在屏幕上可见时 `sync_pane_visibility` 发送 `Command::MarkSeen`（`SessionHandle::mark_seen`）清除锁存；新的一轮工作、切换/退出 agent 或 pane 退出也会清除。清除后会话行回到中性灰，闪烁黄色始终只表示当前确实在 `Working`。锁存只存在于内存，随 `MetaChange.finished` 唤醒界面。
+`Terminal actor` 是唯一 VT 所有者。屏幕采样只读取当前可见行；`tracks_screen()` 为 false 的普通 shell 或无清单 Agent 不执行读屏。
 
-## Agent 归属（进程树，P1 已完成）
+## 4. 数据模型
 
-Windows ConPTY 没有 Unix 的“前台进程组”（Herdr 的 Windows beta 也把它列为不支持），所以本地 pane 采用与 Herdr 相同的替代方案：**扫描 pane shell 的后代进程**，而不是查询前台进程组。**进程是唯一的 Agent 归属来源，输入的命令不参与归属**：
+`SessionMeta` 是状态协议的对外快照：
 
-1. **进程树**（`cob-session` 的监听线程，每 `PROCESS_POLL = 750ms`）：枚举 shell 的后代，交给 `cob-agent::identify_agent`。匹配顺序是：可执行文件本身是已注册 agent → 脚本宿主（`node`/`bun`/`python`）的命令行指向 agent 包或脚本（`AgentDefinition.packages` 的路径片段，例如 `@earendil-works/pi-coding-agent`，覆盖入口是通用 `dist/bundle/cli.js` 的 npm 包）→ shell（`sh -c`/`cmd /c`/`powershell -Command`）的命令行是 agent 命令。最深的匹配胜出（最接近当前实际运行的进程），同深度取创建顺序更晚者。shell 根进程本身也参与匹配，覆盖 `exec` 替换 shell 或以 agent 作为 pane 程序的场景。
-2. **用户输入的启动命令不产生 Agent**：终端里输入 `claude` 不会显示徽标，只有扫描到真实的 `claude` 进程才会。没装 CLI 的服务器、拼错命令或手动 `ssh` 到另一台机器后再启动 Agent，都不会留下假会话。因此 `cob-agent` 不再解析输入行，`LineEditor` / `is_agent_exit` 已删除；`recognize_command` 只用于识别**进程命令行**里的 shell 包装（`sh -c claude` 等）。
-3. 进程确认后来源为 `process`；进程消失（扫描/探测明确看到没有 agent）时徽标立即清除。远端探测的 `Snapshot(None)` 同样清除；`Unavailable`（缺 `sh`/`ps`、超时、布局异常）不改变现有徽标，但**也不再回退到输入命令**——该 pane 暂时没有 Agent 归属，等探测恢复后由下一个真实进程结果决定。
-4. 每次扫描都会重新上报匹配结果（actor 对相同 id 无操作）。这样同 shell 下另一个 agent 进程的归属变化会在下一次扫描纠正。
-
-平台实现：
-
-- Windows：`CreateToolhelp32Snapshot` 枚举 PID/PPID/可执行名，对脚本宿主和 shell 用 `NtQueryInformationProcess(ProcessCommandLineInformation)` 读取完整命令行（只对需要分类的进程调用）。
-- Linux：读取 `/proc/<pid>/stat` 与 `/proc/<pid>/cmdline`。
-- macOS：暂不枚举本地进程（`platform::SUPPORTED = false`）。本地 pane 因此不显示 Agent 徽标（不会退回输入命令识别）；SSH pane 仍由远端探测归属。
-- 监听线程独立于 actor，扫描失败不会阻塞终端输出或 resize；首个快照可能看不到刚创建的 shell，因此**只有 shell 连续 3 次（约 2.25s）不在进程表中**才停止监听。"树里没有 agent" 是另一种结果，监听线程会持续按 750ms 轮询并继续上报空结果，供 actor 判断输入提示是否应当过期。2026-11-05 修复：此前 `scan` 用同一个 `Ok(None)` 表示“shell 不存在”和“没有 agent”，监听线程在 pane 打开约 2.25s 后就会退出，用户随后才启动的 `claude` 永远不会被发现；`ScanOutcome::{ShellMissing, Agents}` 把两种结果分开。
-- 根视图刷新（2026-11-05）：`SessionEvent::Meta` 由 `TerminalView` 消费，而侧栏 Agent 列表、标签与状态点由根视图绘制。`TerminalView` 现在只在 "agent / 状态 / 标题" 这组可见字段变化时发出 `TerminalViewEvent::MetaChanged`，应用订阅后 `cx.notify()`；否则 agent 启动或退出后界面会一直停留在上一次无关交互时的状态（Agent 已退出仍显示徽标）。
-- 快照共享（2026-11-02）：整张进程表在所有 pane 之间按 `SNAPSHOT_TTL = 1s` 共享，命令行按 `COMMAND_TTL = 2s` 缓存（`cob-session/src/process.rs`）。此前每个 pane 每 750ms 各自枚举全表并为全部后代读命令行，pane 越多开销越大；现在 N 个 pane 约等于每秒一次快照。每个 pane 只复制并分类自己的子树（shell + 后代），归属延迟最坏增加约一个轮询周期。新建 pane 会立即让共享快照失效，避免刚启动的 shell 被旧表判成“不存在”。
-- 快照失败的计数与“shell 消失”分开：连续 40 次（约 30s）快照失败才停止监听，短暂的枚举错误不会再让该 pane 永久失去归属。
-
-`probe_version`（Settings → Agents 的刷新）会读完 `--version` 的输出（只保留前 64 KiB，其余排空丢弃，避免子进程写满管道阻塞），并且**以退出码判定**：非零退出视为探测失败，不再把首行输出当成版本号。
-
-验证：
-
-- `cob-agent::process` 纯逻辑单测覆盖直接匹配、npm/Node 包路径、`cmd /c`、`sh -lc`、`echo claude` 误报、最深匹配、树外进程、根进程即 agent，以及 npm 包入口为通用 `cli.js` 的 Pi（`node_wrapper_matches_the_pi_package_entry_point`）。
-- 真实 Pi（`@earendil-works/pi-coding-agent`，npm 全局安装）：实测 Windows 进程命令行为 `node "<...>\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js"`，与本仓库的 `packages` 规则一致（2026-11-06 核对；真实窗口里的徽标验证仍需人工跑一次）。
-- `cob-session` 集成测试用改名为 `claude.exe` 的 `cmd.exe` 验证 Toolhelp/命令行枚举、监听线程的启动与退出上报；`watcher_keeps_polling_until_an_agent_starts_later` 让 shell 先空转超过 3 个轮询周期再启动 agent，断言监听线程仍然存活并完成归属；actor 测试验证本地 PowerShell 会话中按路径启动的 agent 能被归属、进程退出后徽标清除。
-- actor 测试 `a_typed_agent_command_does_not_create_an_agent`（输入 `claude` 不产生徽标）与 `the_process_probe_is_the_only_attribution_source`（SSH 探测结果设置/清除 Agent，来源必须是 `process`）。
-
-## SSH 远端归属（P2 已完成）
-
-远端没有本地进程表，但 SSH 通道的父子关系足够定位 pane：sshd 为每条会话通道（交互 shell 和 exec 命令）各 fork 一个子进程，因此**交互 shell 与 exec shell 是兄弟进程**。探测命令在 exec 通道执行：
-
-```sh
-sh -c 'echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps -A -o pid,ppid,args'
-```
-
-- 命令体放在 `sh -c` 里执行，**不依赖登录 shell 的语法**：fish 没有 `$$`（它用 `$fish_pid`），但 `sh -c '…'` 在 fish / bash / zsh / csh 下都成立；Unix 主机只要运行 Agent CLI，就一定有 `sh`。
-- `$$` 给出探测 shell（通常是内层 `sh`）的 PID。解析时从它向上最多走 4 层，找到第一个“除探测分支外还有交互 shell 子进程”的祖先，也就是本次连接的 sshd。这样同时覆盖：
-  - login shell 把命令 `exec` 成 `sh`（探测 shell 直接挂在 sshd 下）；
-  - fish/bash 保留一层 login shell，再 fork `sh`（探测 shell 挂在 login shell 下）。
-- 根节点识别有两条路：优先看祖先进程名是否为 `sshd` / `sshd-session` / `dropbear`，并要求它还有其他子进程（防止截断快照误报“没有 agent”）；名称被改（容器/自定义服务端）时，退回“除探测分支外还有交互 shell 子进程”的判断。**最近的 sshd 命名祖先就是根，不再继续向上爬到监听器**：容器里 `sshd -D` 常是 PID 1，监听器的其他子进程属于别的会话，爬上去会把别人的 agent 算到本 pane；找不到可信根时返回 `Unavailable`。交互 shell 用进程名识别（`-bash`、`-fish`、`-zsh`、`dash`、`ksh`、BusyBox 的 `busybox sh` / `ash` / `hush` 等），所以登录 shell 是 `tmux`/`screen` 这类非 shell 程序时也能找到根；`sftp-server`、`busybox httpd` 之类的非 shell 兄弟不会被误当成交互会话。
-- `ps` 依次尝试 procps/BSD（`-ww -axo`）、BusyBox/兼容（`-w -A -o`）、BusyBox 默认全进程（`-w -o`）、无宽输出（`-A -o`）。所有形式都要求宽输出：exec 通道没有 TTY，procps 与 BusyBox 默认按 80 列截断 `args`，长脚本路径会被切掉；`-e` 不使用，因为 BusyBox 的 `-e` 是“显示环境变量”，会把 `KEY=value` 混进命令行。解析在 `cob-agent::identify_agent_from_ps`，与本地共用 `identify_agent` 的匹配规则（直接可执行名、node/bun/python 包装、`sh -c` 包装、最深匹配）。
-- 结果包装成 `ProcessProbe`：`Snapshot(Some)` / `Snapshot(None)` / `Unavailable`。以下情况都是 `Unavailable`，**不会清除**现有徽标：`ps` 缺失、`sh` 缺失、超时、输出截断、找不到探测 shell 或祖先、没有可识别的交互 shell 兄弟（说明不是预期的 sshd 布局）。
-- `apps/desktop/src/app.rs` 每 2 秒探测一次，每次都重新上报匹配结果（actor 对相同 id 无操作）。`Snapshot(None)` 也会上报并立即清除现有徽标；`Unavailable` 不清除，也不回退到输入命令。任务持有 `Weak<SessionHandle>` 并在每轮检查，pane 关闭后自动停止，不会拖住 SSH 连接。
-- `SshControl::probe_agent` 复用现有 exec 通道；每次探测是一次独立 channel，受连接上 6 个通道的信号量约束。
-
-真实主机验证（2026-10-29）：
-
-- 主机：Alibaba Cloud Linux 8（kernel 5.10），OpenSSH，`procps-ng 3.3.15`。
-- 无 agent 时返回 `Snapshot(None)`，证实“exec shell 的父进程即连接 sshd、交互 shell 是其兄弟”的布局在真实 sshd 上成立。
-- 把一个改名的 `sleep` 放到 `/tmp/cobdeck-probe/claude` 并后台启动后，探测返回 `Direct` 归属（pid 正确）；`pkill` 后回到 `Snapshot(None)`。
-- 该流程固化为 opt-in 测试 `crates/cob-ssh/tests/remote_probe_e2e.rs`，缺少 `COBDECK_TEST_SSH_*` 环境变量时自动忽略；凭据只从环境变量读取，不写入仓库或日志，测试结束会清理临时文件。
-- 2026-11-01 起探测命令改为 `sh -c` 包装并向上寻找 sshd 根；上面的真实主机验证是旧命令的结果。包装后的路径由合成快照覆盖（含 fish、exec 优化、非 shell 兄弟），尚未在真实主机重跑；可用同一 opt-in 测试复核。
-
-已知限制：
-
-- 远端登录 shell 本身不再要求 POSIX 语法（fish 通过 `sh -c` 正常工作）；但主机必须提供 `sh` 和可用的 `ps`。两者都缺失时该 pane 暂时没有 Agent 归属（不回退到输入命令）。
-- 依赖 OpenSSH/Dropbear 的“每通道 fork 子进程、父进程是连接 sshd”布局；容器或异常的 sshd 包装会让兄弟检查失败，从而返回 `Unavailable`（安全退化，但不归属）。
-- 真实主机只验证了 procps-ng 分支；BusyBox `ps`、容器内 sshd 仍是**合成输入**覆盖（2026-11-06），尚未在真实 BusyBox/容器主机上实测。fish 登录 shell 用合成的 `fish -c sh -c …` 快照覆盖（2026-11-01），未在真实 fish 主机上实测；非 shell 登录程序（如 tmux）也有合成覆盖。其他合成测试覆盖典型布局、exec 优化、无匹配、缺 `ps`、缺兄弟会话和其他登录会话隔离。
-- 2026-11-06 S4 合成覆盖：BusyBox 头行与 `-ash` 登录 shell、`busybox sh` applet、非 shell applet（`busybox httpd`）不锚定根、无 PPID 的默认 `ps` 输出判为 `Unavailable`；容器里 `sshd -D` 为 PID 1 时根仍取连接进程、`sshd-session` 命名、被改名的根通过 shell 兄弟识别、PID 命名空间边界缺失父进程判为 `Unavailable`；以及“连接进程无可见兄弟时不向监听器上爬，避免串到其他会话的 agent”。
-
-## 判定顺序
-
-1. **集成上报（OSC 7501）**：8 秒内有效，作为权威状态。
-2. **可见审批覆盖**：屏幕清单匹配到 `visible_blocker` 的 blocked UI 时，覆盖非 blocked 的集成上报；集成已经报 blocked 则保持。
-3. **版本化清单选择**：先按运行中客户端版本选择精确版本、semver 范围或无版本条件的通用清单；版本专用清单不匹配时不能套用。
-4. **屏幕清单**：按优先级取最高匹配规则；同优先级先定义者胜。规则支持 `contains`（大小写不敏感、全部命中）、`regex`（全部命中）、`line_regex`（每个模式至少命中一行）、`any`/`all`/`not` 门，以及 `visible_idle`/`visible_blocker`/`visible_working`。
-5. **无匹配**：有适用清单但屏幕规则没命中时回退 `Idle`；没有适用 manifest 时状态为 `Unknown`，不能伪装成空闲。
-6. **Working → 普通 idle 防抖**：没有可见 idle chrome 时，需要 3 次观察（上限 700ms）才发布 Idle；显式 prompt 或 blocker 立即发布。
-7. **无清单 agent / 普通 shell**：沿用输出节奏 + 等待关键词的启发式。
-
-状态映射：Herdr 的 `working/blocked/idle/unknown` → CobDeck 的 `Working/Blocked/Idle`；`skip_state_update` 规则（transcript viewer、model picker）不改变当前状态。CobDeck 额外的 `Waiting/Thinking` 仍可由 OSC 7501 或通用启发式产生。
-
-## 覆盖矩阵
-
-| Agent | 清单 | working | blocked | idle | 备注 |
-| --- | --- | --- | --- | --- | --- |
-| Claude Code | ✅ | ✅ | ✅ | ✅ | 2.1.316 实测（S1）；含 MCP elicitation、dynamic workflow、/btw overlay |
-| Codex | ✅ | ✅ | ✅ | ✅ | 含 trust directory、startup update、弱 blocker |
-| Gemini | ✅ | ✅ | ✅ | 回退 | 规则来自 Herdr v0.9.5 |
-| OpenCode | ✅ | ✅ | ✅ | 回退 | 含进度条 working |
-| Cursor Agent | ✅ | ✅ | ✅ | 回退 | 含 write/command approval、spinner |
-| Amp | ✅ | ✅ | ✅ | ✅ | 标题规则 + approval footer |
-| Pi | ❌ | 启发式 | 启发式 | 启发式 | npm 包 `@earendil-works/pi-coding-agent` 已能归属（2026-11-06 核对真实进程命令行）；屏幕清单待真实 UI 采集 |
-| aider / crush / goose 等 | ❌ | 启发式 | 启发式 | 启发式 | 后续补清单 |
-
-## 状态诊断（P3，诊断入口已完成）
-
-`SessionMeta.diagnostics: AgentDiagnostics` 是只读、不持久化的证据快照，随每次 `evaluate` 更新：
-
-| 字段 | 含义 |
+| 字段 | 语义 |
 | --- | --- |
-| `has_manifest` | 当前 agent 是否有屏幕清单 |
-| `screen_rule` | 最近一次屏幕检测命中的规则 id（如 `permission_prompt`） |
-| `visible_idle/blocker/working` | 命中的规则是否代表实时可见的 UI |
-| `integration` / `integration_age_ms` | 8 秒 TTL 内的 OSC 7501 状态与年龄 |
-| `reason` | 当前状态的判定层：`starting` / `integration` / `visible_blocker` / `screen_manifest` / `idle_fallback` / `pending_idle` / `heuristic` / `exited` |
+| `agent` / `agent_source` | 进程匹配出的 Agent 与归属来源；当前只应为 `process` |
+| `status` / `status_since_ms` | 当前展示状态及进入该状态的时间 |
+| `task` | 可选任务摘要；不能作为身份或状态权威 |
+| `last_output_ms` / `last_input_ms` | 最近输出、输入时间，用于无清单 Agent 的退化判定 |
+| `finished_unread` | 工作结束后尚未被 UI 看到的完成标记 |
+| `diagnostics` | 当前判定的只读证据快照，不持久化 |
 
-命令面板（`Ctrl+Shift+P` / `Ctrl+P`）新增 **Explain agent state**：只读弹窗展示 agent（来源只可能是 `process`）、状态、判定层、屏幕清单与否、命中规则、可见证据和集成上报。Esc 或 Close 关闭，不改变终端或编辑器状态。这对应 Herdr 的 `agent explain`，但只暴露证据，不暴露规则表。
+`AgentDiagnostics` 用于命令面板 **Explain agent state**：
 
-两条证据生命周期规则（2026-11-01）：
+| 字段 | 语义 |
+| --- | --- |
+| `has_manifest` | 当前 Agent 是否选中了可执行屏幕清单 |
+| `manifest` | 选中的 manifest id、来源、revision、匹配方式 |
+| `manifest_issue` | 没有版本兼容清单时的原因 |
+| `screen_rule` | 最近一次屏幕检测命中的规则 id |
+| `visible_idle` / `visible_blocker` / `visible_working` | 命中规则是否代表当前可见的真实 UI |
+| `integration` / `integration_age_ms` | 当前 TTL 内在线上报的状态与年龄；当前为 JSON 方言 |
+| `reason` | 最终状态由哪一层产生 |
 
-- 进程探测每次都会把「同一个 agent」重新上报；`set_agent` 在 agent 未变化时**不再清空**屏幕规则和可见证据，否则阻塞中的审批框会在每个探测周期闪回 idle。
-- `StatusTracker::exit` 会清空 `screen_rule` 与 `visible_idle/blocker/working`：进程已经结束，再显示「正在工作时被阻塞」的证据只会误导排查。
+诊断比较不包含会持续增长的 `integration_age_ms`，避免年龄变化无意义地唤醒 UI。
 
-测试：`diagnostics_explain_a_screen_rule`、`diagnostics_explain_the_visible_blocker_override`、`diagnostics_explain_the_generic_heuristic`、`exit_clears_the_screen_evidence`、`repeating_the_same_agent_keeps_the_screen_state`。
+## 5. 状态字典
 
-## 真实 Claude Code UI 验证（S1，2026-10-31）
+`SessionStatus` 是会话层状态；只有 `agent != None` 时，UI 才把它作为 Agent 状态徽标展示。
 
-方法：新增 opt-in 采集器 `crates/cob-session/tests/agent_ui_capture.rs`，用 `spawn_local` 在 ConPTY 里启动 PowerShell，再按用户方式输入 `claude`；按场景驱动键盘（Enter、Esc、Ctrl+O、resize、`/exit`），记录每一幕的可见屏幕、`SessionMeta` 判定层和 `detect()` 结果，写到 `crates/cob-session/target/agent-ui/<stamp>/`（构建产物，不入库）。默认 ignored，且需显式开启：
+| 状态 | 语义 | 典型来源 |
+| --- | --- | --- |
+| `Starting` | 尚无足够输出或 UI 证据；启动宽限期不超过 2.5 秒 | 会话启动、没有清单规则 |
+| `Unknown` | 已归属 Agent，但没有版本兼容清单且没有更高优先级上报 | manifest 选择失败 |
+| `Working` | Agent 正在生成、执行、接收输入或显示进度 | 在线上报、屏幕 working、通用节奏 |
+| `Thinking` | 无清单场景中 Agent 仍活跃，但暂时没有输出 | 通用启发式 |
+| `Waiting` | 检测到等待提示，但尚未达到阻塞阈值 | 等待关键词、在线上报 |
+| `Blocked` | 需要用户处理，例如审批、信任目录、认证或问题 | 可见 blocker、在线上报 |
+| `Idle` | Agent 已就绪，或一轮工作已经结束 | 明确 idle UI、清单回退、在线上报 |
+| `Exited` | pane 正常结束或被终止 | PTY 生命周期 |
+| `Error` | pane 以异常退出码结束 | PTY 生命周期 |
+
+`Skip` 不是 `SessionStatus`，而是清单规则的内部控制值：已知 overlay/viewer 不改变当前状态。例如 transcript viewer、model picker 和 `/btw` 覆盖层。
+
+状态色语义必须保持一致：
+
+- 黄色表示 `Working` 或 `Thinking`，其中只有 `Working` 闪烁；
+- 红色表示需要处理或异常：`Waiting`、`Blocked`、`Error`；
+- 绿色只表示存在尚未查看的完成结果，不表示普通的 `Idle`；
+- `Starting`、`Unknown`、普通 `Idle` 和 `Exited` 使用中性色。
+
+## 6. 判定算法
+
+一次判定必须按以下顺序执行：
+
+1. **终态锁定**：pane 已结束则保持 `Exited`/`Error`，后续输入不再改变状态。
+2. **新鲜在线上报**：若存在当前 TTL 内的 `OSC 7501` 状态，将其作为权威状态。
+3. **可见审批覆盖**：上报不是 `Blocked`，但屏幕清单命中了 `visible_blocker` 时，发布 `Blocked`，原因为 `visible_blocker`。
+4. **清单不可用**：已归属 Agent、但没有适用清单且没有新鲜上报时，发布 `Unknown`，不得回退为 `Idle`。
+5. **启动宽限**：会话尚无输出且启动不足 2.5 秒时，发布 `Starting`。
+6. **屏幕清单**：将 `Working / Blocked / Idle` 直接映射；`Skip` 保持上一个状态。
+7. **空闲防抖**：`Working →` 无显式 idle chrome 的普通空闲时，需要连续 3 次观察或最多 700ms；显式 prompt/blocker 可立即发布。
+8. **无清单回退**：已归属且适用清单没有规则命中时，启动 3 秒后回退 `Idle`，原因为 `idle_fallback`。
+9. **通用启发式**：无清单 Agent 或普通 shell 使用输出节奏和等待关键词；该启发式永远不能创建 Agent 身份。
+
+等价伪代码：
+
+```text
+if ended:
+    Exited / Error
+else if live_integration:
+    visible_blocker and integration != Blocked ? Blocked : integration
+else if no_applicable_manifest:
+    Unknown
+else if no_output and session_age < 2500ms:
+    Starting
+else if has_manifest:
+    map screen rule; unresolved plain idle is debounced; otherwise Idle fallback
+else:
+    heuristic from output, wait pattern and elapsed time
+```
+
+优先级规则：
+
+| 优先级 | 来源 | 约束 |
+| --- | --- | --- |
+| P0 | pane 生命周期 | 终态不可被其他来源覆盖 |
+| P1 | `OSC 7501` | 必须新鲜；只改变状态/任务，不改变 Agent 身份 |
+| P2 | `visible_blocker` | 只覆盖非 blocked 的在线上报，或作为清单规则证据 |
+| P3 | 版本化屏幕清单 | 必须有适用 manifest；冲突不得随机选择 |
+| P4 | 清单无命中回退 | 有清单无命中才回退 `Idle` |
+| P5 | 通用启发式 | 仅用于无清单场景，不能制造归属 |
+
+## 7. 来源契约
+
+### 7.1 Agent 归属
+
+本地 pane：
+
+- 每 750ms 枚举 pane shell 的后代进程；
+- 匹配顺序为：可执行文件本身是已注册 Agent → `node`/`bun`/`python` 脚本宿主的包路径或脚本名 → `sh -c`/`cmd /c`/`powershell -Command` 包装命令；
+- 最接近当前运行实体的最深匹配胜出；同深度取创建顺序更晚者；
+- 整个进程表按 1 秒 TTL 在 pane 间共享，命令行按 2 秒 TTL 缓存；
+- 新 pane 必须立即让共享快照失效，避免刚创建的 shell 被旧表判定为不存在。
+
+SSH pane：
+
+- 通过独立 exec channel 执行 `sh -c 'echo $$; ps …'`，由探测 shell 的父进程定位连接级 sshd；
+- 解析进程表后复用本地 Agent 匹配规则；
+- 返回 `Snapshot(Some)`、`Snapshot(None)` 或 `Unavailable`；
+- `Snapshot(None)` 明确清除归属；`Unavailable` 保留已有归属，并等待下一次成功探测；
+- 不得向上爬到监听器，把其他 SSH 会话的 Agent 串到当前 pane。
+
+平台边界：
+
+- Windows 使用 Toolhelp 与完整命令行探测；
+- Linux 读取 `/proc/<pid>/stat` 和 `cmdline`；
+- macOS 当前不枚举本地进程，本地 pane 无 Agent 归属；SSH pane 不受影响。
+
+### 7.2 `OSC 7501` 在线上报
+
+当前实现只支持 CobDeck JSON 方言：
+
+```text
+OSC 7501 ; {"state":"working","task":"..."} ST
+OSC 7501 ; {"status":"blocked","label":"..."} BEL
+```
+
+当前字段和映射：
+
+| 输入 | 行为 |
+| --- | --- |
+| `state` 或 `status` | 接受 `working/running/busy`、`thinking`、`waiting`、`blocked`、`idle/done`、`unknown`、`error` |
+| `task` 或 `label` | 更新可选任务摘要 |
+| 非 JSON 文本 | 仅作为任务文本，不改变状态 |
+| 超过 8 秒 | 证据过期，退回清单或启发式 |
+
+`OSC 133` 作为 shell 生命周期提示使用：`A` 清除等待提示，`C` 标记命令开始，`D` 标记命令结束。它随后仍要经过统一判定，不是最终权威状态。
+
+兼容性声明：
+
+- 当前实现**不符合** Program Status Protocol revision 0.4；
+- rev 0.4 的 `key=value`、记录树、`clear/query`、blocked 类型、progress、OSC 9;4 兜底和查询应答尚未实现；
+- 真实生态的规范格式上报当前收不到，实际状态由进程归属、屏幕清单和启发式承担；
+- 规范化实施必须保留 JSON 方言兼容，避免 `cobdeck-demo` 和已有集成回归；
+- 目标、阶段和测试见 [AGENT-OSC7501.md](AGENT-OSC7501.md)。
+
+### 7.3 版本化屏幕清单
+
+清单规则是数据而不是代码，支持通用、精确版本和 semver 范围三种适用条件。
+
+选择顺序：
+
+1. 精确 `agent_versions`；
+2. `applies_to` 版本范围；
+3. 无版本条件的通用清单；
+4. 同层按 `selection_priority`，再按规则 revision；
+5. 完全相同的候选视为冲突，不得随机选择。
+
+状态映射：
+
+| 清单状态 | 发布状态 |
+| --- | --- |
+| `working` | `Working` |
+| `blocked` | `Blocked` |
+| `idle` | `Idle` |
+| `skip` | 保持当前状态 |
+
+无匹配规则时：
+
+- 有适用清单：回退 `Idle`；
+- 没有适用清单：`Unknown`；
+- 客户端版本未知：只能使用通用清单；
+- 版本专用清单不匹配：不得套用“最新版本”或猜测结果。
+
+`visible_idle`、`visible_blocker`、`visible_working` 必须只来自当前屏幕证据；`skip` 规则不得声明这些字段。
+
+### 7.4 通用启发式
+
+无清单场景使用以下保守规则：
+
+- 最近 2.2 秒内有输出：`Working`；
+- 5 分钟内出现等待关键词：45 秒内 `Waiting`，之后 `Blocked`；
+- 近 45 秒内无输出：`Thinking`；
+- 超过 45 秒无输出：`Idle`；
+- 用户输入可作为活动信号，但永远不能产生 Agent 归属。
+
+启发式只用于“没有更权威来源”的情况。若后续获得清单、在线上报或可见 blocker，必须立即重新判定。
+
+## 8. 证据新鲜度与失败处理
+
+| 事件 | 必须行为 |
+| --- | --- |
+| 本地快照明确无 Agent | 清除 Agent 归属和相关完成标记 |
+| 本地快照枚举失败 | 不当作无 Agent；短暂失败继续监听，连续约 30 秒失败后停止 watcher |
+| SSH `Snapshot(None)` | 清除该 pane 的 Agent |
+| SSH `Unavailable` | 保留上次可信归属；不得回退到输入命令 |
+| `OSC 7501` 超过 8 秒 | 丢弃该证据并重新走低优先级判定 |
+| 在线上报格式非法 | 不得改变状态；应产生可观察的诊断告警（当前尚未单列告警） |
+| manifest 文件非法 | 忽略该文件并回退到仍有效的通用或内置清单 |
+| manifest 热重载 | 约 1 秒内生效，并强制重新评估当前可见屏幕 |
+| pane 退出 | 清除屏幕证据、集成证据和完成未读；终态不再改变 |
+
+“明确没有 Agent”和“无法探测”必须是不同结果。把二者混为同一结果会造成启动后永不归属，或短暂枚举错误后永久丢失徽标。
+
+## 9. 状态迁移与完成未读
+
+主要迁移：
+
+| 事件 | 结果 |
+| --- | --- |
+| 新会话 | `Starting` |
+| 收到输入或明确 working 证据 | `Working` |
+| 清单或上报给出 blocked | `Blocked` |
+| 工作后出现明确 idle | `Idle`，并可能置位 `finished_unread` |
+| Agent 变化或消失 | 清除归属、完成未读和旧屏幕证据 |
+| PTY 正常退出或被终止 | `Exited` |
+| PTY 异常退出码 | `Error` |
+
+`finished_unread` 的规范：
+
+- 只有已归属 Agent 从 `Working / Thinking / Waiting / Blocked` 进入 `Idle` 时才置位；
+- `Starting → Idle` 不算完成；
+- 新一轮活动、Agent 变化、pane 退出和 `MarkSeen` 清除；
+- UI 在 pane 可见或访问其 workspace 时调用 `MarkSeen`；
+- 不得持久化，也不得因进程 watcher 重复报告同一 Agent 而闪烁。
+
+## 10. 诊断协议
+
+`reason` 必须使用固定枚举：
+
+| `reason` | 含义 |
+| --- | --- |
+| `starting` | 启动宽限期 |
+| `integration` | 新鲜 `OSC 7501` 上报 |
+| `no_applicable_manifest` | 已归属但没有适用清单 |
+| `visible_blocker` | 可见审批 UI 覆盖在线上报 |
+| `screen_manifest` | 屏幕清单规则命中 |
+| `idle_fallback` | 有清单但无规则命中 |
+| `pending_idle` | 工作到普通空闲的防抖等待 |
+| `heuristic` | 无清单的输出/等待启发式 |
+| `exited` | pane 已结束 |
+
+诊断必须满足：
+
+- `Explain agent state` 只读，不改变终端、编辑器或会话状态；
+- 同一 Agent 被重复上报时，不清空仍然有效的屏幕规则和可见证据；
+- Agent 变化或 pane 退出时，清除已失效的规则、可见证据和在线上报；
+- 诊断只暴露解释所需证据，不公开完整规则表、token 或对话内容。
+
+## 11. 安全与隐私
+
+- Agent 身份与状态分离：任何程序都可以发控制序列，但只有真实进程归属才能出现 Agent 徽标。
+- 用户输入只作为会话活动，不参与身份推断，防止拼写错误、命令回显或脚本输出伪造 Agent。
+- 屏幕检测只读取当前可见行，不读取 scrollback，也不复制终端网格。
+- 不采集 token、工具调用明细或对话历史。
+- manifest 是受限数据：只做声明式匹配，不执行代码；非法、超限或重复规则被拒绝。
+- 诊断和日志不得记录凭据、完整终端输出或不必要的文件内容。
+
+## 12. 性能约束
+
+当前实现预算：
+
+| 项目 | 约束 |
+| --- | --- |
+| 本地进程轮询 | 750ms；共享快照 1s；命令行缓存 2s |
+| 屏幕采样 | 100–250ms，只在 Agent 有适用清单时执行 |
+| manifest 热重载检查 | 最多每秒一次 |
+| SSH Agent 探测 | 桌面端通常每 2 秒一次；软渲染和长时间无 Agent 时允许退避 |
+| 状态纯逻辑 | 不阻塞 actor、不影响 PTY 输出或 resize |
+
+性能优化不得改变状态来源优先级或失败语义。降低读屏频率时，显式 blocker 的发现延迟必须纳入 UI 验收。
+
+## 13. 覆盖矩阵
+
+| Agent | 屏幕清单 | working | blocked | idle | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| Claude Code | 是 | 是 | 是 | 是 | 2.1.316 已做真实 UI 采集 |
+| Codex | 是 | 是 | 是 | 是 | 含 trust directory、startup update |
+| Gemini | 是 | 是 | 是 | 回退 | 规则来自 Herdr v0.9.5 |
+| OpenCode | 是 | 是 | 是 | 回退 | 含进度条 working |
+| Cursor Agent | 是 | 是 | 是 | 回退 | 含 write/command approval、spinner |
+| Amp | 是 | 是 | 是 | 是 | 标题规则与 approval footer |
+| Pi | 否 | 启发式 | 启发式 | 启发式 | npm 包路径可归属；待真实 UI 规则 |
+| aider / crush / goose 等 | 否 | 启发式 | 启发式 | 启发式 | 继续使用通用启发式 |
+
+Agent 屏幕清单范围冻结在 Herdr 内置的 6 个；其他 Agent 仍可由进程识别并使用通用启发式。
+
+## 14. 当前一致性矩阵
+
+| 能力 | 当前状态 | 说明 |
+| --- | --- | --- |
+| 本地进程归属 | 已实现 | Windows/Linux；macOS 本地暂不支持 |
+| SSH 远端归属 | 已实现 | 区分快照与不可用，失败不误清徽标 |
+| 版本化 manifest | 已实现 | 精确/范围/通用选择、热重载、无匹配 `Unknown` |
+| 可见 blocker 覆盖 | 已实现 | 覆盖非 blocked 的新鲜在线上报 |
+| 通用启发式 | 已实现 | 不参与 Agent 身份 |
+| `finished_unread` | 已实现 | 内存锁存，pane 可见时清除 |
+| JSON `OSC 7501` 方言 | 已实现 | 8 秒 TTL |
+| Program Status Protocol rev 0.4 | 未实现 | 计划见 [AGENT-OSC7501.md](AGENT-OSC7501.md) |
+| `OSC 7501` 查询应答 | 未实现 | 目标协议的一部分 |
+| 记录树、progress、blocked kind | 未实现 | 当前只有 pane 级单状态 |
+| OSC 9;4 兜底 | 未实现 | 目标协议的一部分 |
+| 非法在线上报诊断 | 未实现 | 当前只保证不改变状态，不单独上报解析错误 |
+| 远端 manifest 分发 | 未实现 | 当前使用本地/内置清单 |
+
+任何改变状态枚举、来源优先级、TTL 或失败退化的修改，都必须同步更新本矩阵和验收用例。
+
+## 15. 验收与测试
+
+协议最低验收条件：
+
+- 在普通 shell 输入 `claude` 不产生 Agent；真实启动 Agent 进程后产生归属，进程退出后清除。
+- 同一 Agent 每次进程轮询重复上报时，不闪烁、不清空屏幕证据。
+- 新鲜 `OSC 7501` 覆盖清单；可见 blocker 覆盖非 blocked 上报；上报本身不能创建 Agent。
+- 上报过期或格式非法后，状态回退到下一层，而不是永久停留。
+- 没有适用 manifest 时为 `Unknown`，有清单但无规则命中时才为 `Idle`。
+- `Skip` 规则保持上一状态，不把 `/btw`、transcript viewer 等覆盖层钉死或提前清空。
+- `Working → Idle` 的普通屏幕需要 3 次观察/最多 700ms；显式 blocker 立即发布。
+- `finished_unread` 只由已归属 Agent 的活动后结束置位，`MarkSeen` 和下一轮工作清除。
+- SSH `Unavailable` 不清除归属；`Snapshot(None)` 清除归属；不得跨会话命中 Agent。
+- Explain 面板能显示归属、状态、判定层、manifest、命中的屏幕规则和在线上报年龄。
+
+必须运行的相关测试：
+
+```text
+cargo test -p cob-agent
+cargo test -p cob-session
+cargo test -p cobdeck
+```
+
+真实 UI 采集：
 
 ```text
 COBDECK_AGENT_UI_CAPTURE=1 cargo test -p cob-session --test agent_ui_capture -- --ignored --nocapture
 ```
 
-环境：Claude Code 2.1.316（Windows 11、ConPTY、100×32，窄屏 40×32）。审批框用 `--permission-mode manual` 加会话级 `permissions.ask` 强制显示（用户自己的 allow 规则会直接放行）；采集器会清除嵌套会话标记 `CLAUDECODE` / `CLAUDE_CODE_CHILD_SESSION`。
+采集产物写入 `crates/cob-session/target/agent-ui/<stamp>/`，不进入版本库。
 
-| 场景 | 真实屏幕证据 | 修正前判定 | 现在判定 |
-| --- | --- | --- | --- |
-| 首次进入目录 | “Quick safety check: …” + 编号选项 + Enter/Esc | `blocked_form` | `workspace_trust`（Blocked） |
-| 空闲输入框 | `❯` + 分隔线 + 模式页脚 | `prompt_idle`（正确） | 不变 |
-| 生成中 | 标题 `◐ Claude Code` + “· Processing…” + “esc to interrupt” | `osc_title_working`（正确） | 不变 |
-| 写入审批 | “Do you want to create …?” + `1. Yes` / `3. No` | 仅靠 `amend_hint`（“Tab to amend”）兜底 | `permission_prompt`（Blocked） |
-| Esc 取消审批 | “User rejected write …” | `prompt_idle`（正确） | 不变 |
-| Ctrl+O transcript | “Showing detailed transcript … ctrl+o to toggle” | `transcript_viewer`（Skip） | 不变 |
-| `/btw` 覆盖层（短/长答案） | `/btw …` + “Esc to close” | 短答案卡在 Working；长答案提前回到 Idle | `btw_overlay`（Skip） |
-| 窄屏 40 列 | 输入框与页脚换行 | `prompt_idle`（正确） | 不变 |
-| `/exit` | 回到 PowerShell 提示符 | 徽标清除（正确） | 不变 |
+## 16. 实现映射与验证记录
 
-修正：
+| 位置 | 职责 |
+| --- | --- |
+| `crates/cob-agent/src/status.rs` | 状态机、OSC 解析、TTL、启发式、诊断和完成锁存 |
+| `crates/cob-agent/src/detect.rs` | 屏幕规则执行、manifest 选择与匹配 |
+| `crates/cob-agent/src/process.rs` | 本地/远端进程快照匹配 |
+| `crates/cob-session/src/process.rs` | 本地平台枚举、共享快照和 watcher |
+| `crates/cob-session/src/actor.rs` | 终端字节输入、屏幕采样、状态评估 |
+| `crates/cob-ssh/src/lib.rs` | SSH exec 探测与远程进程快照 |
+| `apps/desktop/src/app/ssh.rs` | SSH 探测循环与远端客户端版本探测 |
+| `apps/desktop/src/app.rs` | 状态快照消费、完成标记和命令面板 |
+| `apps/desktop/src/app/shell.rs` | 工作区、tab 与 session 状态指示器 |
 
-- `permission_prompt`：2.1 按工具措辞提问（“Do you want to create/run …?”），旧规则只认 “Do you want to proceed?”，真实审批框实际是被 `amend_hint` 判成 Blocked 的。现在匹配任意 “Do you want to …?” 问句（允许窄屏换行）+ 编号 Yes/No + “Esc to cancel”。
-- `workspace_trust`：首次进入目录的信任对话框原本落到通用 `blocked_form`；新增专用规则（Blocked），诊断里能直接看到是哪种阻塞。
-- `/btw` 覆盖层：原 `btw_overlay_working` 用 `Bottom(5)`，只在答案很短时命中——短答案答完后一直报 Working，长答案流式输出时 `/btw` 行滚出底部区域又错误回到 Idle。现在整屏匹配 `/btw` + “Esc to close”，状态为 `Skip`（保持上一状态）；覆盖层开着时不再把徽标钉在 Working。
-- 合成测试固化：`claude_blocked_permission_prompt_names_the_tool`、`claude_permission_prompt_survives_wrapping`、`claude_workspace_trust_prompt`、`claude_btw_overlay_keeps_the_previous_state`。
+已完成的真实验证：
 
-未覆盖：Codex / Gemini / OpenCode / Cursor / Amp 未安装，未实测；MCP elicitation 与 dynamic workflow 弹窗无法在本地稳定触发，仍只有合成测试。采集环境里 Claude 写 `%LOCALAPPDATA%\Temp\claude` 被拒绝（沙箱/权限），只影响工具执行，不影响审批框、状态栏等 UI 判定。
+- Claude Code 2.1.316（Windows 11、ConPTY）核对了 workspace trust、permission prompt、生成中、transcript viewer、`/btw`、窄屏换行和 `/exit`；
+- 真实 SSH 主机（Alibaba Cloud Linux 8、OpenSSH、procps-ng）验证了 `Snapshot(None)` 和直接 Agent 归属；
+- 合成快照覆盖 fish、BusyBox、容器内 `sshd -D`、PID 命名空间边界和跨会话隔离。
 
-## 已知缺口（按优先级）
+尚未完成：
 
-1. **真实 Agent UI 验证**：Claude Code 2.1.316 已实测（见上）；Codex / Gemini / OpenCode / Cursor / Amp 仍未实测。远端 `ps` 探测已在真实主机上验证（见 P2）；fish 登录 shell 已用合成快照覆盖（`sh -c` 包装），BusyBox `ps`、容器内 sshd 已有合成输入覆盖（2026-11-06），但还没有在真实 BusyBox/容器主机上跑过。
-2. **缺失区域**：`osc_progress`（OSC 9;4）、`prompt_box_body`、`after_last_prompt_marker` / `before_current_prompt_marker`、`last_non_empty_above_prompt_box` 未实现；相关规则目前用 `whole_recent` / `bottom_non_empty_lines` 近似。**2026-11-06 决定不实现**：Agent 范围冻结在 Herdr 内置的 6 个，且没有真实误判证据支持这套区域；实现需要 `cob-term` 帧快照额外暴露 OSC 9;4 进度与提示符行范围，收益不成比例。出现真实误判时先在 `detect.rs` 补合成用例再评估。
-3. **清单分发**：规则已迁移到版本化 TOML，并支持多候选、精确/范围客户端版本条件、本地 override、严格校验、内容哈希去重和约 1 秒热重载；内置通用清单仍在二进制中作为离线 fallback。远端目录、稳定/预览通道和远端规则版本回滚保护尚未实现，详见 [AGENT-MANIFESTS.md](AGENT-MANIFESTS.md)。
-4. **非 Windows 本地归属**：Linux 已按 `/proc` 实现；macOS 暂不枚举本地进程，本地 pane 没有 Agent 归属（SSH pane 不受影响）。
-5. **进程树归属的固有限制**：没有前台进程组时，后代扫描无法区分“当前前台”和“同 shell 下仍在运行的旧 agent 进程”。Herdr 的 Windows 版有同样限制。另外，在本地 pane 里手动 `ssh` / `wsl` / `docker exec` 进入另一层环境后启动的 Agent 不在宿主进程树里，输入命令也不再兜底，因此不会显示 Agent；远程场景应使用 CobDeck 的 SSH pane（远端 `ps` 探测）。
-6. **远端 shell 覆盖**：探测命令包在 `sh -c` 里，因此 fish 等非 POSIX 登录 shell 已可用；仍需主机提供 `sh`/`ps`，且 sshd 采用每通道 fork 的常见布局。不满足时该 pane 暂时没有 Agent 归属。
+- Codex、Gemini、OpenCode、Cursor、Amp 的真实 UI 采集；
+- 真实 BusyBox、容器主机和 fish 登录环境的运行验证；
+- Program Status Protocol rev 0.4、查询应答、记录树、progress 和 OSC 9;4；
+- 远端 manifest 分发、稳定/预览通道和远端规则回滚；
+- macOS 本地进程枚举。
 
-## 下一步计划
+## 17. 演进规则
 
-> 2026-10-31 阶段二启动：P3 真实 Agent UI 验证优先，其余顺序见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) 的 S1–S7。Claude Code 的 UI 核对已完成（见上文“真实 Claude Code UI 验证”），其余 agent 待安装后沿用同一采集器。
-
-### P1 本地 ConPTY 进程归属（已完成，2026-10-29）
-
-- 已从 `portable-pty` 取得 shell 子进程 PID，由独立监听线程每 750ms 扫描后代；Windows 用 Toolhelp + `ProcessCommandLineInformation`，Linux 用 `/proc`。
-- 匹配规则在 `cob-agent::process`：直接可执行名、`node`/`bun`/`python` 脚本宿主（包路径/脚本名）、`sh -c`/`cmd /c`/`powershell -Command` 包装；`recognize_command` 只用于解析这些进程命令行，不再解析用户输入。
-- 验收证据见上文“验证”：改名 `claude.exe` 集成测试、本地 PowerShell 按路径启动 agent 的 actor 测试。
-
-### P2 SSH 远端归属（已完成，2026-10-29）
-
-- 未采用按 TTY/`tpgid` 匹配的初始方案：exec 通道没有 TTY，TTY 也无法直接对应到 pane。改为利用 sshd 的父子关系——exec shell 的父进程即连接 sshd，交互 shell 是其另一个子进程。
-- `cob-ssh::SshControl::probe_agent` 执行 `echo $$; ps …`，`cob-agent::identify_agent_from_ps` 解析并复用本地匹配规则；结果区分 `Snapshot` 与 `Unavailable`，探测失败不清除徽标。
-- 桌面端每个 SSH pane 每 2 秒探测一次，只清除自己发布过的 agent；pane 关闭后任务因 `Weak` 失效自动退出。
-- 证据：`cob-agent` 的远端快照单测（典型布局、无匹配、缺 `ps`、缺兄弟会话、其他登录会话隔离）；`cob-ssh` e2e 验证 `probe_agent` 在无进程信息的服务器上返回 `Unavailable`。真实远端主机验证并入 P3。
-
-### P3 诊断与真实 UI 验证（Claude Code 已验证，其余 agent 待做）
-
-- [x] `SessionMeta.diagnostics`（`AgentDiagnostics` / `StatusReason`）+ 命令面板 **Explain agent state** 只读弹窗，见上文“状态诊断”。
-- [x] 用真实 Claude Code 2.1.316 核对审批框、transcript viewer、窄窗口换行、`/btw`、启动与退出清徽标（2026-10-31，见上）。采集器直接读取 `SessionMeta` 的判定层与命中规则，等价于诊断弹窗的证据。
-- [ ] Codex / Gemini / OpenCode / Cursor / Amp 的同类核对；这些 CLI 在当前开发机上未安装。**这项核对的复选框只在本节维护**；[VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) 的 P7 与「当前剩余待办」只做索引，不重复记录。
-- [x] 在真实 SSH 主机上核对 P2 的 `ps` 探测（Alibaba Cloud Linux 8 + procps-ng，见 P2 的“真实主机验证”）；fish 登录 shell 已通过 `sh -c` 包装与合成快照覆盖。
-- [x] BusyBox `ps` 与容器内 sshd 的合成输入覆盖（2026-11-06）：宽输出命令链（去掉 BusyBox 语义不同的 `-e`）、BusyBox applet 登录 shell、默认 `ps` 无 PPID 时安全退化、`sshd -D` 为 PID 1 / `sshd-session` / 改名根 / PID 命名空间边界，以及不向监听器上爬的串会话防护。真实 BusyBox/容器主机验证仍未做（没有环境）。
-- [x] 把 Claude Code 的误报/漏报固化为合成屏幕测试（`detect.rs` 的 4 个新测试）。
-
-### P4 清单扩展（2026-11-06 收口：不扩展）
-
-- Agent 范围冻结在 Herdr 内置的 6 个（Claude Code / Codex / Gemini / OpenCode / Cursor / Amp）。不再为 aider/crush/goose 采集屏幕或新增规则，这些 CLI 继续走通用启发式。
-- 不再实现缺失区域（`prompt_box_body`、prompt marker、`osc_progress`）；现有近似只在出现真实误判时用合成用例定位并修规则（见“已知缺口”2）。
-- TOML 清单加载仍不做；没有新的清单要加载。
-
-## 非目标
-
-- 不采集 token、工具调用明细、Agent 对话历史。
-- 不新增独立 Agent 输入 pane/聊天面板。
-- 不在服务端再维护第二份 VT；状态检测只读本地 `Terminal` 的可见行。
+1. 先扩展证据，再改变优先级；新增来源必须在本文定义 TTL、失败语义和 `reason`。
+2. 外部协议升级必须保持旧方言兼容，并在一致性矩阵中明确“已实现/计划/未实现”。
+3. 任何误报或漏报都应先固化为合成测试，再用真实 UI 采集验证。
+4. 状态诊断中新增字段必须遵循“只读、可解释、不持久化”的边界。
+5. UI 仍只显示一个 pane 级主状态；多记录或进度展示只能在 Explain/悬浮证据层扩展，除非产品另行决定。

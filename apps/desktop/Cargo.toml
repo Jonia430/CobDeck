@@ -91,6 +91,9 @@ raw-window-handle = "0.6"
 gpui = { package = "gpui-fast", version = "=0.1.19", default-features = false, features = ["x11", "wayland"] }
 gpui-platform = { package = "gpui-fast-platform", version = "=0.1.19", default-features = false, features = ["x11", "wayland"] }
 
+[dev-dependencies]
+gpui = { package = "gpui-fast", version = "=0.1.19", default-features = false, features = ["test-support"] }
+
 [build-dependencies]
 cob-brand.workspace = true
 embed-resource = "3.0"

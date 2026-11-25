@@ -521,10 +521,20 @@ impl CobDeckApp {
                     self.apply_terminal_style(cx);
                 }
             }
+            SettingsToggle::WindowBlur => {
+                // A machine that cannot show the material has no use for the
+                // blur switch either, so a stale click must not record it.
+                if self.settings.window_material && material_supported {
+                    self.settings.window_blur = !self.settings.window_blur;
+                }
+            }
             SettingsToggle::ClearAcrylic => {
                 // Windows 11 only; the row is hidden elsewhere. The backdrop
-                // is pushed from `render`, so only the choice is recorded.
-                if self.settings.window_material && material_supported {
+                // is pushed from `render`, so only the choice is recorded. It
+                // is disabled while the backdrop does not blur, so a stale
+                // click must not toggle it.
+                if self.settings.window_material && material_supported && self.settings.window_blur
+                {
                     self.settings.clear_acrylic = !self.settings.clear_acrylic;
                 }
             }
@@ -1693,16 +1703,29 @@ impl CobDeckApp {
                 .child(hint)
                 .into_any_element()
         });
+        // Blur off is clear glass: the window stays see-through and the opacity
+        // slider alone decides what shows, as ELYTerminal's blur switch does.
+        let blur_row = self.settings_toggle_row(
+            "window-blur",
+            self.tr("Background blur", "背景模糊"),
+            !material_on,
+            material_on && self.settings.window_blur,
+            SettingsToggle::WindowBlur,
+            cx,
+        );
         // The legacy accent acrylic exists only where DWM also offers the
         // system backdrop (Windows 11 22H2+). Windows 10 has just the legacy
         // path, and macOS/Linux have neither, so the row stays hidden there.
+        // It is meaningless while the backdrop does not blur.
         let clear_acrylic_row = (cfg!(target_os = "windows")
             && crate::backdrop::backend() == crate::backdrop::Backdrop::SystemBackdrop)
             .then(|| {
                 self.settings_toggle_row(
                     "clear-acrylic",
                     self.tr("Clear acrylic (legacy)", "清透 Acrylic（legacy）"),
-                    !material_on,
+                    !material_on || !self.settings.window_blur,
+                    // Show the stored choice even while blur hides it: the
+                    // legacy acrylic is suppressed then and resumes unchanged.
                     material_on && self.settings.clear_acrylic,
                     SettingsToggle::ClearAcrylic,
                     cx,
@@ -1897,6 +1920,7 @@ impl CobDeckApp {
         rows.push(ui_font_row);
         rows.push(window_row);
         rows.extend(window_hint);
+        rows.push(blur_row);
         rows.extend(clear_acrylic_row);
         rows.push(opacity_row);
         rows.push(panes_row);

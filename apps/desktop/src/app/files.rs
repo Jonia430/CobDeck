@@ -568,7 +568,7 @@ impl CobDeckApp {
         self.apply_explorer_settings();
         self.tree.explorer.clear_selection();
         self.file_dialog = None;
-        self.inline_file_edit = None;
+        self.files_ui_state(cx).inline_file_edit.borrow_mut().take();
         self.file_undo.clear();
         self.file_error = None;
         if self.is_remote() {
@@ -908,7 +908,10 @@ impl CobDeckApp {
         // Reuse the row model painted this frame: its shared `ordered` list is
         // already the visible order, so an arrow key no longer re-flattens the
         // tree or clones every path.
-        let rows = self.file_rows(remote);
+        let rows = {
+            let ui_state = self.files_ui_state(cx);
+            self.file_rows(remote, ui_state.inline_file_edit.borrow().as_ref())
+        };
         let Some(ordered) = rows.iter().find_map(|row| match row {
             FileListRow::Tree { ordered, .. } => Some(ordered.clone()),
             FileListRow::InlineNew { .. } => None,
@@ -939,8 +942,9 @@ impl CobDeckApp {
                 } else {
                     self.explorer_mut(remote).select_only(&paths[next]);
                 }
-                self.tree_scroll
-                    .scroll_to_item(next, ScrollStrategy::Center);
+                let _ = self.columns.files.update(cx, |files, _| {
+                    files.scroll_to_item(next, ScrollStrategy::Center);
+                });
                 cx.notify();
             }
             kit::RowTransition::Activate(index) => {
@@ -980,8 +984,9 @@ impl CobDeckApp {
                 {
                     // Move to the enclosing folder, like VS Code's Left.
                     self.explorer_mut(remote).select_only(&paths[parent]);
-                    self.tree_scroll
-                        .scroll_to_item(parent, ScrollStrategy::Center);
+                    let _ = self.columns.files.update(cx, |files, _| {
+                        files.scroll_to_item(parent, ScrollStrategy::Center);
+                    });
                 }
                 cx.notify();
             }
@@ -1664,9 +1669,11 @@ impl CobDeckApp {
         let input = cx.new(|cx| TextField::new("", placeholder, false, cx).compact());
         let focus = input.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
-        self.inline_file_generation = self.inline_file_generation.wrapping_add(1);
-        self.inline_file_edit = Some(InlineFileEdit {
-            generation: self.inline_file_generation,
+        let files_ui = self.files_ui_state(cx);
+        let generation = files_ui.inline_file_generation.get().wrapping_add(1);
+        files_ui.inline_file_generation.set(generation);
+        *files_ui.inline_file_edit.borrow_mut() = Some(InlineFileEdit {
+            generation,
             action: if directory {
                 InlineFileAction::NewDir
             } else {
@@ -1714,9 +1721,11 @@ impl CobDeckApp {
         });
         let focus = input.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
-        self.inline_file_generation = self.inline_file_generation.wrapping_add(1);
-        self.inline_file_edit = Some(InlineFileEdit {
-            generation: self.inline_file_generation,
+        let files_ui = self.files_ui_state(cx);
+        let generation = files_ui.inline_file_generation.get().wrapping_add(1);
+        files_ui.inline_file_generation.set(generation);
+        *files_ui.inline_file_edit.borrow_mut() = Some(InlineFileEdit {
+            generation,
             action: InlineFileAction::Rename { path: path.clone() },
             input,
             remote,
@@ -1757,14 +1766,14 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         let message: String = message.into();
-        let remote = self
-            .inline_file_edit
-            .as_ref()
-            .is_some_and(|edit| edit.remote);
-        if let Some(edit) = self.inline_file_edit.as_mut() {
+        let files_ui = self.files_ui_state(cx);
+        let mut inline = files_ui.inline_file_edit.borrow_mut();
+        let remote = inline.as_ref().is_some_and(|edit| edit.remote);
+        if let Some(edit) = inline.as_mut() {
             edit.error = Some(message.clone());
             edit.busy = false;
         }
+        drop(inline);
         if remote {
             self.tree.error = Some(message);
         } else {
@@ -1779,13 +1788,15 @@ impl CobDeckApp {
     /// Returns true when the editor was cancelled, so the caller can carry on
     /// with the click that moved focus away.
     pub(super) fn cancel_empty_inline_edit(&mut self, cx: &mut Context<Self>) -> bool {
-        let empty = self
+        let files_ui = self.files_ui_state(cx);
+        let empty = files_ui
             .inline_file_edit
+            .borrow()
             .as_ref()
             .is_some_and(|edit| edit.input.read(cx).value().trim().is_empty());
         if empty {
             self.clear_inline_file_error();
-            self.inline_file_edit = None;
+            files_ui.inline_file_edit.borrow_mut().take();
             cx.notify();
         }
         empty
@@ -1795,8 +1806,10 @@ impl CobDeckApp {
     /// handlers already resolve the FILES cases; this covers clicks into the
     /// editor or a terminal, so no dangling row survives until the next key.
     pub(super) fn sync_inline_file_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let files_ui = self.files_ui_state(cx);
         let state = {
-            let Some(edit) = self.inline_file_edit.as_ref() else {
+            let inline = files_ui.inline_file_edit.borrow();
+            let Some(edit) = inline.as_ref() else {
                 return;
             };
             if edit.busy {
@@ -1811,28 +1824,29 @@ impl CobDeckApp {
         };
         if state.0 || state.1 {
             // Focus is back in the field; a later blur may try again.
-            if let Some(edit) = self.inline_file_edit.as_mut() {
+            if let Some(edit) = files_ui.inline_file_edit.borrow_mut().as_mut() {
                 edit.auto_commit_attempted = false;
             }
             return;
         }
         if state.2 {
             self.clear_inline_file_error();
-            self.inline_file_edit = None;
+            files_ui.inline_file_edit.borrow_mut().take();
             cx.notify();
             return;
         }
         // VS Code creates the entry as soon as the field loses focus with a
         // name in it. Only the first blur tries, so an invalid name shows its
         // error once instead of being retried on every frame.
-        if self
+        if files_ui
             .inline_file_edit
+            .borrow()
             .as_ref()
             .is_some_and(|edit| edit.auto_commit_attempted)
         {
             return;
         }
-        if let Some(edit) = self.inline_file_edit.as_mut() {
+        if let Some(edit) = files_ui.inline_file_edit.borrow_mut().as_mut() {
             edit.auto_commit_attempted = true;
         }
         self.commit_inline_file_edit(window, cx);
@@ -1846,37 +1860,39 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.inline_file_edit.is_none() || self.cancel_empty_inline_edit(cx) {
+        let files_ui = self.files_ui_state(cx);
+        if files_ui.inline_file_edit.borrow().is_none() {
+            return true;
+        }
+        if self.cancel_empty_inline_edit(cx) {
             return true;
         }
         self.commit_inline_file_edit(window, cx);
-        self.inline_file_edit.is_none()
+        files_ui.inline_file_edit.borrow().is_none()
     }
 
     pub(super) fn clear_inline_file_error(&mut self) {
-        if self
-            .inline_file_edit
-            .as_ref()
-            .is_some_and(|edit| edit.remote)
-        {
-            self.tree.error = None;
-        } else {
-            self.tree.error = None;
-        }
+        self.tree.error = None;
     }
 
     pub(super) fn commit_inline_file_edit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(edit) = self.inline_file_edit.as_ref() else {
-            return;
+        let files_ui = self.files_ui_state(cx);
+        let (remote, generation, action, parent, value) = {
+            let inline = files_ui.inline_file_edit.borrow();
+            let Some(edit) = inline.as_ref() else {
+                return;
+            };
+            if edit.busy {
+                return;
+            }
+            (
+                edit.remote,
+                edit.generation,
+                edit.action.clone(),
+                edit.parent.clone(),
+                edit.input.read(cx).value().trim().to_string(),
+            )
         };
-        if edit.busy {
-            return;
-        }
-        let remote = edit.remote;
-        let generation = edit.generation;
-        let action = edit.action.clone();
-        let parent = edit.parent.clone();
-        let value = edit.input.read(cx).value().trim().to_string();
         if value.is_empty() {
             self.set_inline_file_error(self.tr("Enter a name.", "请输入名称。"), cx);
             return;
@@ -1894,12 +1910,12 @@ impl CobDeckApp {
         let path = cob_fs::join_rel(&parent, &value);
         if matches!(&action, InlineFileAction::Rename { path: from } if *from == path) {
             self.clear_inline_file_error();
-            self.inline_file_edit = None;
+            files_ui.inline_file_edit.borrow_mut().take();
             cx.notify();
             return;
         }
 
-        if let Some(edit) = self.inline_file_edit.as_mut() {
+        if let Some(edit) = files_ui.inline_file_edit.borrow_mut().as_mut() {
             edit.error = None;
             edit.busy = true;
         }
@@ -1949,18 +1965,23 @@ impl CobDeckApp {
         result: Result<(), FsError>,
         cx: &mut Context<Self>,
     ) {
-        let matches_edit = self.inline_file_edit.as_ref().is_some_and(|edit| {
-            edit.generation == generation
-                && edit.remote == remote
-                && edit.action == action
-                && edit.parent == parent
-        });
+        let files_ui = self.files_ui_state(cx);
+        let matches_edit = files_ui
+            .inline_file_edit
+            .borrow()
+            .as_ref()
+            .is_some_and(|edit| {
+                edit.generation == generation
+                    && edit.remote == remote
+                    && edit.action == action
+                    && edit.parent == parent
+            });
         if !matches_edit {
             return;
         }
         match result {
             Ok(()) => {
-                self.inline_file_edit = None;
+                files_ui.inline_file_edit.borrow_mut().take();
                 self.tree.error = None;
                 if !remote {
                     self.file_undo.push(match &action {
@@ -2060,10 +2081,10 @@ impl CobDeckApp {
     /// A pending move, clipboard paths, file undo and the diff-revert patch
     /// all name paths relative to the old root; applying any of them after a
     /// switch would touch the wrong files.
-    pub(super) fn reset_file_operation_state(&mut self) {
+    pub(super) fn reset_file_operation_state(&mut self, cx: &gpui::App) {
         self.file_clipboard = None;
         self.pending_move_conflict = None;
-        self.inline_file_edit = None;
+        self.files_ui_state(cx).inline_file_edit.borrow_mut().take();
         self.file_undo = UndoStack::default();
         self.diff_revert_undo = None;
     }
@@ -2457,7 +2478,11 @@ impl CobDeckApp {
     /// on every `cx.notify()` (each keystroke in the editor, every git
     /// refresh), so the model is cached against everything
     /// [`Self::build_file_rows`] reads.
-    fn file_rows(&self, remote: bool) -> Rc<Vec<FileListRow>> {
+    fn file_rows(
+        &self,
+        remote: bool,
+        inline_edit: Option<&InlineFileEdit>,
+    ) -> Rc<Vec<FileListRow>> {
         let key = FileRowsKey {
             remote,
             root: self.tree.root.clone().unwrap_or_default(),
@@ -2466,7 +2491,7 @@ impl CobDeckApp {
             language: self.settings.language,
             // Deliberately no theme input: the rows hold tones, so a theme
             // switch repaints them and must not invalidate the model.
-            inline: self.inline_file_edit.as_ref().map(|edit| InlineRowsKey {
+            inline: inline_edit.map(|edit| InlineRowsKey {
                 remote: edit.remote,
                 parent: edit.parent.clone(),
                 anchor: edit.anchor.clone(),
@@ -2487,12 +2512,16 @@ impl CobDeckApp {
         {
             return rows.clone();
         }
-        let rows = Rc::new(self.build_file_rows(remote));
+        let rows = Rc::new(self.build_file_rows(remote, inline_edit));
         *cache = Some((key, rows.clone()));
         rows
     }
 
-    pub(super) fn build_file_rows(&self, remote: bool) -> Vec<FileListRow> {
+    pub(super) fn build_file_rows(
+        &self,
+        remote: bool,
+        inline_edit: Option<&InlineFileEdit>,
+    ) -> Vec<FileListRow> {
         let mut rows = Vec::new();
         let visible = self.explorer_for(remote).visible_rows();
         let ordered = Rc::new(
@@ -2501,10 +2530,7 @@ impl CobDeckApp {
                 .map(|row| row.path.clone())
                 .collect::<Vec<_>>(),
         );
-        let inline = self
-            .inline_file_edit
-            .as_ref()
-            .filter(|edit| edit.remote == remote);
+        let inline = inline_edit.filter(|edit| edit.remote == remote);
         let rename_path = inline.and_then(|edit| match &edit.action {
             InlineFileAction::Rename { path } => Some(path.as_str()),
             _ => None,
@@ -2591,15 +2617,28 @@ impl CobDeckApp {
         rows
     }
 
-    pub(super) fn file_list_view(&self, remote: bool, cx: &mut Context<Self>) -> AnyElement {
-        let rows = self.file_rows(remote);
+    pub(super) fn file_list_view(
+        &self,
+        remote: bool,
+        ui_state: &FilesUiState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rows = self.file_rows(remote, ui_state.inline_file_edit.borrow().as_ref());
         let count = rows.len();
-        let scroll = self.tree_scroll.clone();
+        let scroll = ui_state.tree_scroll.clone();
+        let selection = self.files_selection_for(ui_state, remote);
+        let row_ui_state = ui_state.clone();
         let processor = cx.processor(move |this, range: Range<usize>, _window, cx| {
             let mut items = Vec::with_capacity(range.len());
             for index in range {
                 if let Some(row) = rows.get(index) {
-                    items.push(this.file_list_row_element(row, remote, cx));
+                    items.push(this.file_list_row_element(
+                        row,
+                        remote,
+                        &selection,
+                        &row_ui_state,
+                        cx,
+                    ));
                 } else {
                     items.push(div().h(px(LIST_ROW_HEIGHT)).into_any_element());
                 }
@@ -2633,8 +2672,14 @@ impl CobDeckApp {
 
     /// The drag payload for one row. Selected rows share the frame's selection
     /// snapshot, which is why the row model no longer carries it.
-    fn file_drag_for(&self, remote: bool, path: &str, name: &str, selected: bool) -> Rc<FileDrag> {
-        let selection = self.files_selection_for(remote);
+    fn file_drag_for(
+        &self,
+        remote: bool,
+        path: &str,
+        name: &str,
+        selected: bool,
+        selection: &FilesSelection,
+    ) -> Rc<FileDrag> {
         if selected && !selection.paths.is_empty() {
             Rc::new(FileDrag {
                 remote,
@@ -2654,10 +2699,10 @@ impl CobDeckApp {
 
     /// The selection snapshot for the current frame, rebuilt only when the
     /// selection, the backend or the tree root changes.
-    fn files_selection_for(&self, remote: bool) -> std::cell::Ref<'_, FilesSelection> {
+    fn files_selection_for(&self, ui_state: &FilesUiState, remote: bool) -> Rc<FilesSelection> {
         let revision = self.explorer_for(remote).selection_revision();
         let root = self.files_drag_root(remote);
-        let stale = match self.files_selection.borrow().as_ref() {
+        let stale = match ui_state.files_selection.borrow().as_ref() {
             Some(entry) => {
                 entry.remote != remote || entry.revision != revision || *entry.root != *root
             }
@@ -2667,7 +2712,7 @@ impl CobDeckApp {
             let paths = self.explorer_for(remote).selected_paths();
             let label =
                 (paths.len() > 1).then(|| format!("{} {}", paths.len(), self.tr("items", "项")));
-            *self.files_selection.borrow_mut() = Some(FilesSelection {
+            *ui_state.files_selection.borrow_mut() = Some(FilesSelection {
                 remote,
                 revision,
                 root: Rc::new(root.into_owned()),
@@ -2675,9 +2720,14 @@ impl CobDeckApp {
                 label,
             });
         }
-        std::cell::Ref::map(self.files_selection.borrow(), |entry| {
-            entry.as_ref().expect("the snapshot was just filled")
-        })
+        Rc::new(
+            ui_state
+                .files_selection
+                .borrow()
+                .as_ref()
+                .expect("the snapshot was just filled")
+                .clone(),
+        )
     }
 
     /// Root the FILES drag payload is relative to.
@@ -2696,6 +2746,8 @@ impl CobDeckApp {
         &self,
         row: &FileListRow,
         remote: bool,
+        selection: &FilesSelection,
+        ui_state: &FilesUiState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match row {
@@ -2703,7 +2755,7 @@ impl CobDeckApp {
                 parent,
                 directory,
                 ignored,
-            } => self.inline_new_element(parent, *directory, *ignored, cx),
+            } => self.inline_new_element(parent, *directory, *ignored, ui_state, cx),
             FileListRow::Tree {
                 path,
                 name,
@@ -2718,7 +2770,7 @@ impl CobDeckApp {
                 ordered,
             } => {
                 let selected = self.explorer_for(remote).is_selected(path);
-                let drag = self.file_drag_for(remote, path, name, selected);
+                let drag = self.file_drag_for(remote, path, name, selected, selection);
                 self.tree_row_element(
                     path,
                     name,
@@ -2734,6 +2786,7 @@ impl CobDeckApp {
                     ordered.clone(),
                     drag,
                     remote,
+                    ui_state,
                     cx,
                 )
             }
@@ -2745,9 +2798,11 @@ impl CobDeckApp {
         parent: &str,
         directory: bool,
         ignored: bool,
+        ui_state: &FilesUiState,
         _cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(edit) = self.inline_file_edit.as_ref() else {
+        let inline = ui_state.inline_file_edit.borrow();
+        let Some(edit) = inline.as_ref() else {
             return div().h(px(LIST_ROW_HEIGHT)).into_any_element();
         };
         let depth = inline_parent_depth(parent);
@@ -2804,8 +2859,10 @@ impl CobDeckApp {
         ordered: Rc<Vec<String>>,
         drag: Rc<FileDrag>,
         remote: bool,
+        ui_state: &FilesUiState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let ui_state = ui_state.clone();
         // Every clone below is a refcount bump: the path is shared with the
         // row model instead of being copied into each listener's closure.
         let path = path.clone();
@@ -2828,7 +2885,9 @@ impl CobDeckApp {
         let entry_icon = self.file_tree_entry_icon(icon_name, is_dir, expanded, ignored);
         let editing_input = editing
             .then(|| {
-                self.inline_file_edit
+                ui_state
+                    .inline_file_edit
+                    .borrow()
                     .as_ref()
                     .filter(|edit| edit.remote == remote)
                     .map(|edit| edit.input.clone())
@@ -2912,7 +2971,7 @@ impl CobDeckApp {
                     if !this.finish_inline_file_edit(window, cx) {
                         return;
                     }
-                    window.focus(&this.files_focus, cx);
+                    window.focus(&this.files_ui_state(cx).files_focus, cx);
                     if !this.explorer_for(remote).is_selected(&path_for_menu) {
                         this.explorer_mut(remote).select_only(&path_for_menu);
                     }
@@ -2929,13 +2988,13 @@ impl CobDeckApp {
                 }),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if this.inline_file_edit.is_some() && editing {
+                if this.files_ui_state(cx).inline_file_edit.borrow().is_some() && editing {
                     return;
                 }
                 if !this.finish_inline_file_edit(window, cx) {
                     return;
                 }
-                window.focus(&this.files_focus, cx);
+                window.focus(&this.files_ui_state(cx).files_focus, cx);
                 let (ctrl, shift) = match event {
                     ClickEvent::Mouse(event) => (
                         event.down.modifiers.control || event.down.modifiers.platform,
@@ -3228,7 +3287,12 @@ impl CobDeckApp {
 
     /// The FILES dock body. One render path for local and SSH; the rows come
     /// from the shared tree and only the header labels the backend.
-    pub(super) fn render_files(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_files(
+        &self,
+        width: f32,
+        ui_state: &FilesUiState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(service) = self.files_service_ref() else {
             let message = if self.is_remote() {
                 self.tr("remote workspace is connecting…", "远程工作区连接中…")
@@ -3259,7 +3323,7 @@ impl CobDeckApp {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .track_focus(&self.files_focus)
+                    .track_focus(&ui_state.files_focus)
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -3279,7 +3343,7 @@ impl CobDeckApp {
                             );
                         }),
                     )
-                    .child(self.file_list_view(remote, cx))
+                    .child(self.file_list_view(remote, ui_state, cx))
                     .when(self.tree.loading, |this| {
                         this.child(
                             div()

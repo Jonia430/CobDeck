@@ -242,13 +242,13 @@ impl CobDeckApp {
     /// scroll offset and the fixed row height. That replaces one hover listener
     /// per row: a repaint happens whenever the hovered row changes, and the
     /// index then points at the new row.
-    fn git_hovered_row(&self, window: &Window) -> Option<usize> {
+    fn git_hovered_row(&self, scroll: &UniformListScrollHandle, window: &Window) -> Option<usize> {
         let bounds = self.git_list_bounds.get()?;
         let mouse = window.mouse_position();
         if !bounds.contains(&mouse) {
             return None;
         }
-        let offset = self.git_scroll.0.borrow().base_handle.offset();
+        let offset = scroll.0.borrow().base_handle.offset();
         let y = f32::from(mouse.y - bounds.origin.y) - f32::from(offset.y);
         if y < 0.0 {
             return None;
@@ -862,7 +862,9 @@ impl CobDeckApp {
                     self.scm.select_only(kind, &file.path);
                 }
                 self.git_rows_revision = self.git_rows_revision.wrapping_add(1);
-                self.git_scroll.scroll_to_item(next, ScrollStrategy::Center);
+                let _ = self.columns.git.update(cx, |git, _| {
+                    git.scroll_to_item(next, ScrollStrategy::Center);
+                });
                 cx.notify();
             }
             kit::RowTransition::Activate(index) => {
@@ -889,7 +891,12 @@ impl CobDeckApp {
     }
 
     /// Render the body of the GIT dock tab.
-    pub(super) fn render_git(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_git(
+        &self,
+        scroll: &UniformListScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let scroll = scroll.clone();
         let Some(status) = self.git_status.as_ref() else {
             return div()
                 .flex_1()
@@ -1332,12 +1339,13 @@ impl CobDeckApp {
             }
         };
         let row_count = rows.len();
+        let processor_scroll = scroll.clone();
         let processor = cx.processor(move |this, range: Range<usize>, window, cx| {
             let mut items = Vec::with_capacity(range.len());
             // Derived from the pointer, not from per-row listeners: only the
             // row under it builds its action buttons.
             let hover = this
-                .git_hovered_row(window)
+                .git_hovered_row(&processor_scroll, window)
                 .filter(|index| *index < row_count);
             for index in range {
                 if let Some(row) = rows.get(index) {
@@ -1743,7 +1751,7 @@ impl CobDeckApp {
                     .child(
                         uniform_list("git-rows", row_count, processor)
                             .size_full()
-                            .track_scroll(&self.git_scroll),
+                            .track_scroll(&scroll),
                     ),
             )
             .when(pinned, |this| this.child(graph_header))

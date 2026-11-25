@@ -11,8 +11,17 @@
 //!   no tint, so it is clearer, at the cost of leaving the flip path.
 //! - Windows 10 1809+ (build 17763+): the legacy accent policy GPUI
 //!   implements (`ACCENT_ENABLE_ACRYLICBLURBEHIND`), the only option there.
+//!   That DWM re-samples an acrylic window's blur at every step of a move or
+//!   resize, so the window trails the pointer; the window procedure is
+//!   subclassed to draw clear while `WM_ENTERSIZEMOVE` is in force and restore
+//!   the acrylic when the move ends — the same fix ELYTerminal carries.
 //! - macOS: GPUI's `NSVisualEffectView` vibrancy.
 //! - Anything else: the window stays opaque.
+//!
+//! `blur` separates the two translucent looks ELYTerminal exposes: on keeps the
+//! platform's blur material, off leaves clear glass where only the opacity
+//! slider decides what shows through. The window is translucent either way;
+//! only the compositor material differs.
 //!
 //! The backdrop is painted behind the window, so it only shows through where
 //! the frame is transparent. gpui-fast derives the renderer's clear colour from
@@ -27,7 +36,8 @@
 //!
 //! [`material_support`] answers the same question before a window exists, so
 //! Settings can disable the switch on a machine that can never show the
-//! frost instead of letting the user flip a switch that does nothing.
+//! translucent window instead of letting the user flip a switch that does
+//! nothing.
 
 use gpui::Window;
 
@@ -49,14 +59,16 @@ pub(crate) enum Backdrop {
     Solid,
 }
 
-/// Turn the translucent backdrop on or off. `clear` selects the legacy
-/// acrylic on Windows 11 (no tint, clearer) instead of the DWM system
-/// backdrop; it is ignored on Windows 10 and on other platforms. Returns
-/// whether the window is translucent afterwards; a `false` result means the
-/// chrome must paint opaque planes. The path actually taken is logged once per
-/// change.
-pub(crate) fn apply(window: &Window, on: bool, clear: bool) -> bool {
-    platform_apply(window, on, clear)
+/// Turn the translucent window on or off. `blur` keeps the platform's blur
+/// material; off leaves clear translucency with no compositor blur (the
+/// opacity slider alone decides what shows through). `clear` selects the
+/// legacy acrylic on Windows 11 (no tint, clearer) instead of the DWM system
+/// backdrop; it is ignored on Windows 10, on other platforms, and while `blur`
+/// is off. Returns whether the window is translucent afterwards; a `false`
+/// result means the chrome must paint opaque planes. The path actually taken is
+/// logged once per change.
+pub(crate) fn apply(window: &Window, on: bool, clear: bool, blur: bool) -> bool {
+    platform_apply(window, on, clear, blur)
 }
 
 /// The backend this platform uses.
@@ -83,11 +95,12 @@ pub(crate) fn backend() -> Backdrop {
     }
 }
 
-/// Whether this machine can show the frosted window.
+/// Whether this machine can show the translucent window (blurred or clear).
 ///
 /// `false` is a lasting condition of this machine (no compositor blur, or WARP
-/// software rendering), so Settings disables the switch there instead of
-/// letting the user flip a setting that cannot do anything.
+/// software rendering, where even a translucent window leaves the opaque flip
+/// path and DWM composites it on every frame), so Settings disables the switch
+/// there instead of letting the user flip a setting that cannot do anything.
 pub(crate) fn material_support() -> bool {
     support_for(backend(), crate::gpu::is_software())
 }
@@ -99,11 +112,35 @@ fn support_for(backend: Backdrop, software: bool) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn platform_apply(window: &Window, on: bool, clear: bool) -> bool {
+fn platform_apply(window: &Window, on: bool, clear: bool, blur: bool) -> bool {
+    let applied = apply_material(window, on, clear, blur);
+    // Windows 10 re-samples an acrylic window's blur at each step of a move or
+    // resize and the window trails the pointer; `set_blurred` lets the window
+    // procedure fall back to clear glass while `WM_ENTERSIZEMOVE` is in force.
+    // It is a no-op on Windows 11, where moving is fast, and when `blur` is off.
+    windows::set_blurred(window, applied && on && blur);
+    applied
+}
+
+#[cfg(target_os = "windows")]
+fn apply_material(window: &Window, on: bool, clear: bool, blur: bool) -> bool {
     if !on {
         clear_backdrops(window);
         log::info!("backdrop: solid");
         return false;
+    }
+    if !blur {
+        // Clear glass: no DWM backdrop and no accent blur. A transparent
+        // appearance keeps the frame's clear colour transparent, so the alpha
+        // planes show the desktop at the opacity the user chose. On Windows 11
+        // the system backdrop has to be dropped first; `Transparent` already
+        // clears any accent policy on the gpui side.
+        window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+        if windows::build() >= 22_621 {
+            windows::system_backdrop(window, false);
+        }
+        log::info!("backdrop: clear (no blur) on");
+        return true;
     }
     match backend() {
         Backdrop::SystemBackdrop => {
@@ -178,18 +215,25 @@ fn clear_backdrops(window: &Window) {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_apply(window: &Window, on: bool, _clear: bool) -> bool {
-    window.set_background_appearance(if on {
-        gpui::WindowBackgroundAppearance::Blurred
-    } else {
-        gpui::WindowBackgroundAppearance::Opaque
+fn platform_apply(window: &Window, on: bool, _clear: bool, blur: bool) -> bool {
+    window.set_background_appearance(match (on, blur) {
+        (false, _) => gpui::WindowBackgroundAppearance::Opaque,
+        (true, true) => gpui::WindowBackgroundAppearance::Blurred,
+        (true, false) => gpui::WindowBackgroundAppearance::Transparent,
     });
-    log::info!("backdrop: vibrancy {}", if on { "on" } else { "solid" });
+    log::info!(
+        "backdrop: {}",
+        match (on, blur) {
+            (false, _) => "solid",
+            (true, true) => "vibrancy on",
+            (true, false) => "clear (no blur) on",
+        }
+    );
     on
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn platform_apply(_window: &Window, on: bool, _clear: bool) -> bool {
+fn platform_apply(_window: &Window, on: bool, _clear: bool, _blur: bool) -> bool {
     if on {
         log::info!("backdrop: this platform has no backdrop; the window stays solid");
     }
@@ -198,17 +242,23 @@ fn platform_apply(_window: &Window, on: bool, _clear: bool) -> bool {
 
 #[cfg(target_os = "windows")]
 mod windows {
-    use std::ffi::c_void;
+    use std::{collections::HashMap, ffi::c_void, sync::Mutex};
 
     use gpui::Window;
     use raw_window_handle::RawWindowHandle;
     use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
-    use windows_sys::Win32::Foundation::{HWND, NTSTATUS};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, NTSTATUS, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
     use windows_sys::Win32::UI::Controls::MARGINS;
-    use windows_sys::core::PCSTR;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetPropW, RemovePropW, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetPropW, SetWindowLongPtrW,
+        SetWindowPos, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_NCDESTROY, WNDPROC,
+    };
+    use windows_sys::core::{PCSTR, PCWSTR};
+    use windows_sys::w;
 
     /// Dark window frame (titlebar border, caption text); we draw our own
     /// titlebar, but DWM still paints the 1px outer border.
@@ -220,6 +270,27 @@ mod windows {
     /// only and disappears on an occluded window.
     const DWMSBT_TRANSIENTWINDOW: i32 = 3;
 
+    /// Windows 11's first build, whose DWM moves an acrylic window as fast as a
+    /// clear one. Windows 10 re-samples the blur at every step of a move and
+    /// trails the pointer, so only older builds need the move handling.
+    const ELEVEN: u32 = 22_000;
+
+    /// gpui's window procedure for each window we subclassed, which our
+    /// procedure passes every other message on to. Keyed by `HWND` because
+    /// every window has its own.
+    static GPUI: Mutex<Option<HashMap<isize, WNDPROC>>> = Mutex::new(None);
+
+    /// A window's property while it is blurred, which its moves read. These
+    /// are arbitrary per-process markers, so they carry no product name.
+    const BLURRED: PCWSTR = w!("BackdropBlurred");
+    /// A window's property while it moves or sizes, which a blur change reads.
+    const MOVING: PCWSTR = w!("BackdropMoving");
+
+    /// The legacy accent policies: acrylic for a blurred window, clear glass
+    /// while it moves (a clear window's DWM move is fast).
+    const ACRYLIC: u32 = 4;
+    const CLEAR: u32 = 2;
+
     /// The Windows build number, or `0` when it cannot be read. Read once;
     /// the value cannot change while the process runs.
     pub(super) fn build() -> u32 {
@@ -230,6 +301,126 @@ mod windows {
             let status: NTSTATUS = unsafe { RtlGetVersion(&mut info) };
             if status == 0 { info.dwBuildNumber } else { 0 }
         })
+    }
+
+    /// Note whether the window is blurred, so its moves can fall back to clear
+    /// glass while it moves. Windows 11 and later need nothing; the window
+    /// procedure is installed on the older builds only, where acrylic moves
+    /// slowly.
+    pub(super) fn set_blurred(window: &Window, on: bool) {
+        let build = build();
+        if build == 0 || build >= ELEVEN {
+            return;
+        }
+        let Some(hwnd) = hwnd(window) else {
+            return;
+        };
+        install(hwnd);
+        if !on {
+            // SAFETY: the window belongs to this process and the property name
+            // is one we set.
+            unsafe { RemovePropW(hwnd, BLURRED) };
+            return;
+        }
+        // SAFETY: as above; `1` is a non-null marker, not an owned pointer.
+        if unsafe { SetPropW(hwnd, BLURRED, 1 as _) } == 0 {
+            log::error!("backdrop: the window's blurred mark does not set");
+        }
+        // Blur turned on mid-move: `moving` already chose clear glass for this
+        // move, and the acrylic comes back when it ends.
+        if !unsafe { GetPropW(hwnd, MOVING) }.is_null() {
+            accent(hwnd, CLEAR);
+        }
+    }
+
+    /// Subclass `hwnd` once, remembering gpui's procedure to chain to.
+    fn install(hwnd: HWND) {
+        let mut gpui = GPUI.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let procedures = gpui.get_or_insert_with(HashMap::new);
+        if procedures.contains_key(&(hwnd as isize)) {
+            return;
+        }
+        // SAFETY: the window belongs to this process; the return value is the
+        // procedure that was installed, which `moving` calls back into.
+        let previous =
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, moving as *const () as isize) };
+        if previous == 0 {
+            log::error!("backdrop: the window's procedure does not read");
+            return;
+        }
+        // SAFETY: `SetWindowLongPtrW` returns the previous `GWLP_WNDPROC` value,
+        // which is a window procedure by contract.
+        procedures.insert(hwnd as isize, unsafe {
+            std::mem::transmute::<isize, WNDPROC>(previous)
+        });
+        log::info!("backdrop: Windows 10 clears the acrylic while the window moves");
+    }
+
+    /// The window's procedure on Windows 10: a blurred window clears its
+    /// acrylic while it moves or sizes; every other message is gpui's.
+    ///
+    /// SAFETY: called by the window manager with the window's own `HWND`.
+    unsafe extern "system" fn moving(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let original = GPUI
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_mut()
+            .and_then(|procedures| procedures.get(&(hwnd as isize)).copied());
+        let Some(original) = original else {
+            // SAFETY: nothing to chain to, so the default procedure answers.
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+        };
+        // SAFETY: the property name is one we set and the window is live.
+        let blurred = !unsafe { GetPropW(hwnd, BLURRED) }.is_null();
+        match message {
+            WM_ENTERSIZEMOVE => {
+                // SAFETY: as above; `1` is only a marker.
+                if unsafe { SetPropW(hwnd, MOVING, 1 as _) } == 0 {
+                    log::error!("backdrop: the window's moving mark does not set");
+                }
+                if blurred {
+                    accent(hwnd, CLEAR);
+                }
+            }
+            WM_EXITSIZEMOVE => {
+                // SAFETY: the moving mark is one we set.
+                unsafe { RemovePropW(hwnd, MOVING) };
+                if blurred {
+                    accent(hwnd, ACRYLIC);
+                    // DWM keeps the clear frame until it hears of a new one.
+                    let flags =
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+                    // SAFETY: the window is live; the size and position are
+                    // untouched, only the frame change is requested.
+                    if unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, flags) } == 0 {
+                        log::error!("backdrop: DWM hears of no new frame after the move");
+                    }
+                }
+            }
+            WM_NCDESTROY => {
+                // SAFETY: the properties are ours and the window is going away.
+                unsafe {
+                    RemovePropW(hwnd, BLURRED);
+                    RemovePropW(hwnd, MOVING);
+                }
+                if let Some(procedures) = GPUI
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_mut()
+                {
+                    procedures.remove(&(hwnd as isize));
+                }
+            }
+            _ => {}
+        }
+        // SAFETY: `original` is gpui's procedure for this window; the arguments
+        // are the ones the window manager passed in.
+        unsafe { CallWindowProcW(original, hwnd, message, wparam, lparam) }
     }
 
     fn hwnd(window: &Window) -> Option<HWND> {
@@ -297,8 +488,17 @@ mod windows {
     /// tint, i.e. frost without colour — is applied directly. Returns `false`
     /// when the call is unavailable or rejected.
     pub(super) fn legacy_acrylic(window: &Window) -> bool {
+        let Some(hwnd) = hwnd(window) else {
+            return false;
+        };
+        accent(hwnd, ACRYLIC)
+    }
+
+    /// Set the legacy accent policy on `hwnd`; `false` when unavailable or
+    /// rejected. `ACRYLIC` frosts what is behind the window at a 1/255 tint;
+    /// `CLEAR` drops the blur, which is what a Windows 10 move falls back to.
+    fn accent(hwnd: HWND, state: u32) -> bool {
         const WCA_ACCENT_POLICY: u32 = 0x13;
-        const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
         /// `(a << 24) | (b << 16) | (g << 8) | r`: black at 1/255 alpha. A
         /// zero alpha would make DWM drop the acrylic entirely.
         const CLEAR_TINT: u32 = 1 << 24;
@@ -319,9 +519,6 @@ mod windows {
         type SetWindowCompositionAttribute =
             unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
 
-        let Some(hwnd) = hwnd(window) else {
-            return false;
-        };
         // SAFETY: user32 is loaded in every GUI process. The procedure name
         // exists since Windows 7; a missing export is handled as unavailable.
         let procedure = unsafe {
@@ -340,24 +537,26 @@ mod windows {
         // declared signature is the one the API takes.
         let set: SetWindowCompositionAttribute = unsafe { std::mem::transmute(procedure) };
 
-        let accent = AccentPolicy {
-            accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
-            // No flags, like the old GPUI implementation: the frost must not
-            // be tied to window activation.
-            accent_flags: 0,
-            gradient_color: CLEAR_TINT,
+        let acrylic = state == ACRYLIC;
+        let policy = AccentPolicy {
+            accent_state: state,
+            // Acrylic takes no flags, like the old GPUI implementation: the
+            // frost must not be tied to window activation. The clear gradient
+            // uses the same flags ELYTerminal uses for its move fallback.
+            accent_flags: if acrylic { 0 } else { 2 },
+            gradient_color: if acrylic { CLEAR_TINT } else { 0 },
             animation_id: 0,
         };
         let mut data = WindowCompositionAttribData {
             attrib: WCA_ACCENT_POLICY,
-            data: &accent as *const AccentPolicy as *mut c_void,
+            data: &policy as *const AccentPolicy as *mut c_void,
             size: std::mem::size_of::<AccentPolicy>(),
         };
         // SAFETY: `hwnd` belongs to this window and `data` points at a live
         // `AccentPolicy` for the duration of the call.
         let applied = unsafe { set(hwnd, &mut data) } != 0;
         if !applied {
-            log::warn!("backdrop: the accent policy was rejected");
+            log::warn!("backdrop: the accent policy {state} was rejected");
         }
         applied
     }

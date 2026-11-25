@@ -81,7 +81,7 @@ mod shell;
 mod ssh;
 mod workspaces;
 
-use self::columns::ColumnViews;
+use self::columns::{ColumnViews, FilesUiState};
 use self::connections::Connections;
 use self::editor::EditorLineIndex;
 use self::editor_model::*;
@@ -889,6 +889,7 @@ enum SettingsDropdown {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsToggle {
     WindowMaterial,
+    WindowBlur,
     ClearAcrylic,
     FrostedPanes,
     FrostedEditor,
@@ -1518,6 +1519,7 @@ enum FileListRow {
 /// rebuilt the whole flatten. Rows now resolve `selected` and build their drag
 /// payload from this snapshot, which is rebuilt only when the selection, the
 /// root or the backend actually changes.
+#[derive(Clone)]
 struct FilesSelection {
     remote: bool,
     revision: u64,
@@ -2165,6 +2167,9 @@ pub struct CobDeckApp {
     /// Long-lived entities for the left, centre and right columns. Their
     /// local interaction invalidates the owning view instead of this root.
     columns: ColumnViews,
+    /// The window's IME end-of-composition hook is installed. Windows-only in
+    /// effect; the field lets `render` skip the subclass check every frame.
+    ime_hook_installed: bool,
     layout: Layout,
     panes: HashMap<String, PaneRuntime>,
     /// Layout leaves whose session is still opening (an SSH split reserves its
@@ -2298,7 +2303,6 @@ pub struct CobDeckApp {
     pending_move_conflict: Option<PendingMoveConflict>,
     fs: Option<LocalFs>,
     files_watcher: Option<RecommendedWatcher>,
-    files_focus: gpui::FocusHandle,
     /// Focus target and keyboard cursor of the sidebar's workspace tree.
     workspace_focus: gpui::FocusHandle,
     workspace_nav: kit::RowNav,
@@ -2309,14 +2313,11 @@ pub struct CobDeckApp {
     ssh_picker_focus: gpui::FocusHandle,
     /// Keyboard cursor of the SSH picker; `None` until the first arrow key.
     ssh_picker_index: Option<usize>,
-    tree_scroll: UniformListScrollHandle,
     tree: TreeState,
     file_clipboard: Option<FileClipboard>,
     file_undo: UndoStack,
     file_search: FileSearchState,
     file_dialog: Option<FileDialog>,
-    inline_file_edit: Option<InlineFileEdit>,
-    inline_file_generation: u64,
     custom_agent_form: Option<CustomAgentForm>,
     file_error: Option<String>,
     focus_editor_pending: bool,
@@ -2333,14 +2334,6 @@ pub struct CobDeckApp {
     /// Horizontal scroll of the editor tab strip. Tabs past the right edge are
     /// hidden until the wheel or the overflow list brings them into view.
     editor_tabs_scroll: ScrollHandle,
-    /// Horizontal scroll of the pane tab strip. Tabs past the right edge stay
-    /// hidden until the wheel scrolls them in; the active tab is always
-    /// scrolled into view.
-    pane_tabs_scroll: ScrollHandle,
-    /// Active tab the pane strip last revealed. Compared in `tab_bar`, so
-    /// every activation source (click, shortcut, sidebar, new tab, restore)
-    /// funnels through one reveal instead of patching each caller.
-    pane_tabs_active_seen: RefCell<Option<String>>,
     /// Scroll state of the context menu panel, for long menus such as the
     /// open-editors list.
     context_menu_scroll: ScrollHandle,
@@ -2366,7 +2359,6 @@ pub struct CobDeckApp {
     editor_scrollbar_vertical_generation: u64,
     editor_scrollbar_horizontal_generation: u64,
     /// Scroll state of the virtualized SEARCH result list.
-    search_scroll: UniformListScrollHandle,
     /// Virtualized Markdown preview: one item per top-level block. GPUI's
     /// `list` measures only the visible items, so a 512 KB document no longer
     /// builds ~15k elements on every frame.
@@ -2411,7 +2403,6 @@ pub struct CobDeckApp {
     /// Number of user-requested local Git mutations awaiting a UI result.
     git_operation_pending: usize,
     /// Virtualized SCM list scroll position.
-    git_scroll: UniformListScrollHandle,
     /// Cached flattened SCM rows. Dragging the editor splitter re-renders the
     /// dock every frame; rebuilding a tree for thousands of paths on each
     /// frame is what made resizing feel sluggish.
@@ -2431,7 +2422,6 @@ pub struct CobDeckApp {
     file_rows_cache: RefCell<Option<(FileRowsKey, Rc<Vec<FileListRow>>)>>,
     /// Selection + drag root shared by the painted FILES rows; see
     /// [`FilesSelection`].
-    files_selection: RefCell<Option<FilesSelection>>,
     /// Element ids for chrome painted every frame (workspaces, tabs, panes and
     /// their header buttons). GPUI ids are `SharedString`s, so formatting one
     /// per frame allocates on every paint; the string is built on first use and
@@ -2512,10 +2502,10 @@ pub struct CobDeckApp {
     /// `apply_theme` is the only place that replaces it.
     theme: Arc<theme::ThemeSnapshot>,
     /// What the platform was last told about the window backdrop: whether the
-    /// material is on and whether the legacy clear-acrylic path was requested.
-    /// `render` compares it with the wanted pair so the DWM/NSWindow call only
-    /// runs when the state actually changes.
-    window_material_applied: (bool, bool),
+    /// material is on, whether the legacy clear-acrylic path was requested, and
+    /// whether the backdrop blurs. `render` compares it with the wanted triple
+    /// so the DWM/NSWindow call only runs when the state actually changes.
+    window_material_applied: (bool, bool, bool),
     /// Whether the platform actually made the window translucent. The
     /// backdrop is chosen per OS (DWM system backdrop on Windows 11 22H2+, the
     /// legacy accent policy on Windows 10, vibrancy on macOS), so chrome must
@@ -2653,6 +2643,10 @@ fn frame_p95(samples: &VecDeque<Duration>) -> Duration {
 }
 
 impl CobDeckApp {
+    fn files_ui_state(&self, _cx: &gpui::App) -> FilesUiState {
+        self.columns.files_ui.clone()
+    }
+
     /// Interface scale relative to [`cob_config::DEFAULT_UI_FONT_SIZE`]. Every
     /// relative UI size is rem-based, so setting the window's rem base to
     /// `16 * ui_scale()` makes `text_sm` (0.875 rem) equal `ui_font_size` and
@@ -2893,7 +2887,6 @@ impl CobDeckApp {
             busy: false,
             generation: 0,
         };
-        let files_focus = cx.focus_handle();
         let workspace_focus = cx.focus_handle();
         let git_focus = cx.focus_handle();
         let search_focus = cx.focus_handle();
@@ -2901,7 +2894,6 @@ impl CobDeckApp {
         let editor_focus = cx.focus_handle();
         let diff_scroll = UniformListScrollHandle::new();
         let editor_lines_scroll = UniformListScrollHandle::new();
-        let search_scroll = UniformListScrollHandle::new();
         // A screen of overdraw above and below keeps the preview from popping
         // in while the wheel moves.
         let preview_list = ListState::new(0, ListAlignment::Top, px(600.0));
@@ -2975,6 +2967,7 @@ impl CobDeckApp {
         let columns = ColumnViews::new(cx);
         let mut app = Self {
             columns,
+            ime_hook_installed: false,
             layout: Layout::new(),
             panes: HashMap::new(),
             pending_panes: HashSet::new(),
@@ -3040,14 +3033,12 @@ impl CobDeckApp {
             pending_move_conflict: None,
             fs: None,
             files_watcher: None,
-            files_focus,
             workspace_focus,
             workspace_nav: kit::RowNav::new(),
             git_focus,
             search_focus,
             ssh_picker_focus,
             ssh_picker_index: None,
-            tree_scroll: UniformListScrollHandle::new(),
             tree: TreeState::default(),
             file_clipboard: None,
             file_undo: UndoStack::default(),
@@ -3083,8 +3074,6 @@ impl CobDeckApp {
                 replace_undo: None,
             },
             file_dialog: None,
-            inline_file_edit: None,
-            inline_file_generation: 0,
             custom_agent_form: None,
             file_error: None,
             focus_editor_pending: false,
@@ -3096,8 +3085,6 @@ impl CobDeckApp {
             nav: NavigationHistory::default(),
             editor_focus,
             editor_tabs_scroll: ScrollHandle::new(),
-            pane_tabs_scroll: ScrollHandle::new(),
-            pane_tabs_active_seen: RefCell::new(None),
             context_menu_scroll: ScrollHandle::new(),
             diff_scroll,
             diff_revert_undo: None,
@@ -3108,7 +3095,6 @@ impl CobDeckApp {
             editor_scrollbar_observed: None,
             editor_scrollbar_vertical_generation: 0,
             editor_scrollbar_horizontal_generation: 0,
-            search_scroll,
             preview_list,
             preview_list_len: std::cell::Cell::new(0),
             preview_list_key: std::cell::Cell::new(None),
@@ -3152,13 +3138,11 @@ impl CobDeckApp {
             git_context_key: String::new(),
             git_context_generation: 0,
             git_operation_pending: 0,
-            git_scroll: UniformListScrollHandle::new(),
             git_rows_revision: 1,
             git_rows_cache: RefCell::new((0, Rc::new(Vec::new()))),
             git_list_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             search_rows_cache: RefCell::new(SearchRowsCache::default()),
             file_rows_cache: RefCell::new(None),
-            files_selection: RefCell::new(None),
             element_ids: RefCell::new(std::collections::HashMap::new()),
             git_status_revision: 0,
             diff_rows_cache: RefCell::new(None),
@@ -3209,7 +3193,7 @@ impl CobDeckApp {
             settings_baseline: settings.clone(),
             settings,
             theme: theme_snapshot,
-            window_material_applied: (false, false),
+            window_material_applied: (false, false, false),
             backdrop_active: false,
             terminal_font,
             code_font_missing,
@@ -3293,6 +3277,10 @@ impl CobDeckApp {
             })
             .unwrap_or(true)
         });
+        // Create the first rows' status-mark entities here, outside any
+        // `Render`: a child created during its parent's render would make the
+        // parent rebuild on every pulse.
+        app.columns.reconcile_marks(&app, cx);
         app
     }
 
@@ -3658,17 +3646,21 @@ impl CobDeckApp {
         // At 100% the planes are opaque, so the platform backdrop would be
         // invisible work (and on Windows keeps the acrylic path off the fast
         // flip model). Matching ELY: full opacity means no blur. A machine
-        // that cannot show a backdrop (no compositor blur, or WARP software
-        // rendering) is reported by `material_support`, which is also what
-        // Settings reads to disable the switch.
+        // that cannot show a translucent window (no compositor blur, or WARP
+        // software rendering) is reported by `material_support`, which is also
+        // what Settings reads to disable the switch.
         let on = self.settings.window_material
             && self.material_alpha().is_some_and(|alpha| alpha < 255)
             && crate::backdrop::material_support();
-        let wanted = (on, on && self.settings.clear_acrylic);
+        // `clear` picks the legacy acrylic look and is meaningless without
+        // blur, so it is suppressed while blur is off; the stored choice is
+        // kept and shown disabled, and resumes when blur comes back.
+        let blur = on && self.settings.window_blur && crate::backdrop::material_support();
+        let wanted = (on, blur && self.settings.clear_acrylic, blur);
         if self.window_material_applied == wanted {
             return;
         }
-        self.backdrop_active = crate::backdrop::apply(window, wanted.0, wanted.1);
+        self.backdrop_active = crate::backdrop::apply(window, wanted.0, wanted.1, wanted.2);
         self.window_material_applied = wanted;
     }
 }
@@ -3871,6 +3863,13 @@ impl EntityInputHandler for CobDeckApp {
 impl Render for CobDeckApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.columns.record_shell_render();
+        // gpui-fast does not forward WM_IME_ENDCOMPOSITION on Windows. The
+        // hook is installed once per window; text fields compare its
+        // generation with the one they recorded when their composition began.
+        if !self.ime_hook_installed {
+            crate::platform::install_ime_end_hook(window);
+            self.ime_hook_installed = true;
+        }
         // The interface font size is a window-wide rem scale: every relative
         // text size in the app follows it, while the terminal keeps its own
         // style font. Set it before anything is measured this frame.

@@ -148,6 +148,10 @@ pub struct TextField {
     /// composition: Backspace and Enter must stay with the IME until it commits
     /// or cancels, or they edit and submit the field's existing value instead.
     ime_composition_active: bool,
+    /// `platform::ime_composition_generation` when the composition began.
+    /// Windows ends it with WM_IME_ENDCOMPOSITION (which gpui-fast does not
+    /// forward); a changed generation means the IME no longer owns input.
+    ime_generation: u64,
     history: EditHistory,
     /// The last edit was a typed character, so the next one joins its undo step.
     typing: bool,
@@ -197,6 +201,7 @@ impl TextField {
             anchor: None,
             marked_range: None,
             ime_composition_active: false,
+            ime_generation: 0,
             history: EditHistory::default(),
             typing: false,
             multiline: false,
@@ -358,7 +363,11 @@ impl TextField {
     /// Whether an IME composition owns the next Enter/Escape. Callers that
     /// commit on those keys must leave them to the input method first.
     pub fn is_composing(&self) -> bool {
-        ime_is_composing(self.ime_composition_active, self.marked_range.as_ref())
+        ime_is_composing(
+            self.ime_composition_active,
+            self.ime_generation,
+            crate::platform::ime_composition_generation(),
+        )
     }
 
     fn snapshot(&self) -> EditSnapshot {
@@ -741,6 +750,12 @@ impl TextField {
     fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         // While an IME composition is active, the composition handler owns the
         // text. Let Windows finish the candidate before normal key editing.
+        if self.ime_composition_active && !self.is_composing() {
+            // The IME ended without a final composition update (commonly a
+            // cancelled Sogou popup); drop the stale ownership and edit.
+            self.ime_composition_active = false;
+            self.marked_range = None;
+        }
         if self.is_composing() {
             return;
         }
@@ -1275,11 +1290,14 @@ impl EntityInputHandler for TextField {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
+        if !self.is_composing() {
+            return None;
+        }
         if let Some(range) = self.marked_range.as_ref() {
             Some(byte_to_utf16(&self.value, range.start)..byte_to_utf16(&self.value, range.end))
         } else {
             let caret = byte_to_utf16(&self.value, floor_char_boundary(&self.value, self.caret));
-            self.ime_composition_active.then_some(caret..caret)
+            Some(caret..caret)
         }
     }
 
@@ -1326,6 +1344,11 @@ impl EntityInputHandler for TextField {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.ime_composition_active && !self.is_composing() {
+            // A new composition began after the previous one ended without a
+            // final update; its marked range belongs to the old one.
+            self.marked_range = None;
+        }
         let marked = self.marked_range.take();
         let starting = marked.is_none();
         let range = range_utf16
@@ -1341,6 +1364,11 @@ impl EntityInputHandler for TextField {
             self.history.record(self.snapshot(), false);
         }
         let end = self.replace_range(range.clone(), new_text);
+        if !self.is_composing() {
+            // First update of this composition: record the generation the IME
+            // will bump when it ends.
+            self.ime_generation = crate::platform::ime_composition_generation();
+        }
         self.ime_composition_active = true;
         self.marked_range = (!new_text.is_empty()).then_some(range.start..end);
         self.typing = false;
@@ -1589,8 +1617,11 @@ impl Render for TextField {
     }
 }
 
-fn ime_is_composing(active: bool, marked_range: Option<&Range<usize>>) -> bool {
-    active || marked_range.is_some()
+/// Whether the IME still owns input. An empty preedit stays composing until
+/// the platform says the composition ended (`WM_IME_ENDCOMPOSITION`, which
+/// bumps the generation) or a commit/unmark clears the flag.
+fn ime_is_composing(active: bool, generation: u64, current: u64) -> bool {
+    active && generation == current
 }
 
 impl TextField {
@@ -1716,11 +1747,16 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_ime_preedit_remains_an_active_composition() {
-        assert!(ime_is_composing(true, None));
-        let range = 4..7;
-        assert!(ime_is_composing(false, Some(&range)));
-        assert!(!ime_is_composing(false, None));
+    fn an_empty_ime_preedit_remains_active_until_the_ime_ends() {
+        assert!(
+            ime_is_composing(true, 4, 4),
+            "an empty preedit is still the IME's"
+        );
+        assert!(
+            !ime_is_composing(true, 4, 5),
+            "WM_IME_ENDCOMPOSITION ends it"
+        );
+        assert!(!ime_is_composing(false, 4, 4), "no composition to own");
     }
 
     #[test]

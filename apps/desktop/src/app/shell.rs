@@ -9,7 +9,8 @@ use super::pane_icons::{
     svg_path_icon,
 };
 use super::*;
-use gpui::AnimationExt;
+use crate::ui::motion::StatusMotion;
+use crate::ui::status_mark::StatusMarkSpec;
 
 fn sidebar_targets_match(left: &SidebarDropTarget, right: &SidebarDropTarget) -> bool {
     match (left, right) {
@@ -246,23 +247,33 @@ impl CobDeckApp {
         status: SessionStatus,
         finished_unread: bool,
         pane_id: &str,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let dot = div().size(px(6.0)).flex_shrink_0().rounded_full().bg(rgba(
-            self.theme
-                .tone(session_status_tone(status, finished_unread)),
-        ));
-        if status_blinks(status) && self.enter_animation().is_some() {
-            dot.with_animation(
-                self.element_id("session-status", pane_id),
-                gpui::Animation::new(Duration::from_millis(900))
-                    .repeat()
-                    .with_easing(gpui::ease_in_out),
-                |dot, delta| dot.opacity(0.28 + 0.72 * delta),
-            )
-            .into_any_element()
+        let tone = session_status_tone(status, finished_unread);
+        let motion = if status_blinks(status) {
+            StatusMotion::WORKING
         } else {
-            dot.into_any_element()
+            StatusMotion::Steady
+        };
+        let mark = self.columns.session_marks.borrow().get(pane_id).cloned();
+        if let Some(mark) = mark {
+            mark.update(cx, |view, cx| {
+                view.set(
+                    StatusMarkSpec::dot(tone, motion, self.theme.revision, 6.0),
+                    self.enter_animation().is_some(),
+                    cx,
+                )
+            });
+            return div().flex_shrink_0().child(mark).into_any_element();
         }
+        // `reconcile_marks` creates the entity before the row renders; keep a
+        // static dot if a row ever outruns it.
+        div()
+            .size(px(6.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(rgba(self.theme.tone(tone)))
+            .into_any_element()
     }
 
     fn attention_badge(&self, count: usize, tone: theme::Tone) -> AnyElement {
@@ -280,7 +291,7 @@ impl CobDeckApp {
     /// same priority as a workspace row — blocked (red) > working (yellow,
     /// blinking) > finished and unread (green) — and keeps the accent marker,
     /// or the red "every pane exited" marker, for a tab without Agent activity.
-    fn tab_status_indicator(&self, tab: &TabLayout, cx: &gpui::App) -> AnyElement {
+    fn tab_status_indicator(&self, tab: &TabLayout, cx: &mut Context<Self>) -> AnyElement {
         let mut attention = false;
         let mut working = false;
         let mut finished = false;
@@ -315,35 +326,39 @@ impl CobDeckApp {
                 finished = true;
             }
         }
-        let colour = if attention {
-            self.theme.tone(theme::Tone::Danger)
+        let tone = if attention {
+            theme::Tone::Danger
         } else if working {
-            self.theme.tone(theme::Tone::Warn)
+            theme::Tone::Warn
         } else if finished {
-            self.theme.tone(theme::Tone::Success)
+            theme::Tone::Success
         } else if panes > 0 && exited == panes {
-            self.theme.tone(theme::Tone::Danger)
+            theme::Tone::Danger
         } else {
-            self.theme.accent
+            theme::Tone::Accent
         };
-        let blinking = tab_indicator_blinks(attention, working);
-        let dot = div()
+        let motion = if tab_indicator_blinks(attention, working) {
+            StatusMotion::WORKING
+        } else {
+            StatusMotion::Steady
+        };
+        let mark = self.columns.tab_marks.borrow().get(&tab.id).cloned();
+        if let Some(mark) = mark {
+            mark.update(cx, |view, cx| {
+                view.set(
+                    StatusMarkSpec::dot(tone, motion, self.theme.revision, 6.0),
+                    self.enter_animation().is_some(),
+                    cx,
+                )
+            });
+            return div().flex_shrink_0().child(mark).into_any_element();
+        }
+        div()
             .size(px(6.0))
             .flex_shrink_0()
             .rounded_full()
-            .bg(rgba(colour));
-        if blinking && self.enter_animation().is_some() {
-            dot.with_animation(
-                self.element_id("tab-status", &tab.id),
-                gpui::Animation::new(Duration::from_millis(900))
-                    .repeat()
-                    .with_easing(gpui::ease_in_out),
-                |dot, delta| dot.opacity(0.28 + 0.72 * delta),
-            )
+            .bg(rgba(self.theme.tone(tone)))
             .into_any_element()
-        } else {
-            dot.into_any_element()
-        }
     }
 
     /// One workspace row, optionally nested under a host row. The workspace
@@ -1047,7 +1062,7 @@ impl CobDeckApp {
                         );
                     }),
                 )
-                .child(self.session_status_indicator(status, finished_unread, &pane_id))
+                .child(self.session_status_indicator(status, finished_unread, &pane_id, cx))
                 .into_any_element(),
             );
         }
@@ -1729,7 +1744,7 @@ impl CobDeckApp {
                         );
                     }),
                 )
-                .child(self.session_status_indicator(status, finished_unread, &session.pane_id))
+                .child(self.session_status_indicator(status, finished_unread, &session.pane_id, cx))
                 .child(
                     div()
                         .w(px(10.0))
@@ -2038,6 +2053,8 @@ impl CobDeckApp {
     /// terminal that produced it.
     pub(super) fn render_terminal_workspace(
         &self,
+        pane_tabs_scroll: ScrollHandle,
+        pane_tabs_active_seen: &RefCell<Option<String>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2102,7 +2119,8 @@ impl CobDeckApp {
         let tab_bar = if covering_modal {
             div().into_any_element()
         } else {
-            self.tab_bar(window, cx).into_any_element()
+            self.tab_bar(&pane_tabs_scroll, pane_tabs_active_seen, window, cx)
+                .into_any_element()
         };
         div()
             .relative()
@@ -2141,22 +2159,29 @@ impl CobDeckApp {
             .into_any_element()
     }
 
-    pub(super) fn tab_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn tab_bar(
+        &self,
+        pane_tabs_scroll: &ScrollHandle,
+        pane_tabs_active_seen: &RefCell<Option<String>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pane_tabs_scroll = pane_tabs_scroll.clone();
         let mut tabs = Vec::new();
         let active = self.layout.active_tab.clone();
         // The strip scrolls sideways once the tabs outgrow the window, so the
         // active tab must be brought back into view. Every activation source
         // (click, shortcut, sidebar, a new tab, a restored layout) ends up in
         // `Layout::active_tab`, so comparing it here covers all of them.
-        let active_changed = self.pane_tabs_active_seen.borrow().as_deref() != active.as_deref();
+        let active_changed = pane_tabs_active_seen.borrow().as_deref() != active.as_deref();
         if active_changed {
             if let Some(index) = active
                 .as_deref()
                 .and_then(|id| self.layout.tabs.iter().position(|tab| tab.id == id))
             {
-                self.pane_tabs_scroll.scroll_to_item(index);
+                pane_tabs_scroll.scroll_to_item(index);
             }
-            *self.pane_tabs_active_seen.borrow_mut() = active.clone();
+            *pane_tabs_active_seen.borrow_mut() = active.clone();
         }
         let tab_drag_target = self
             .tab_drag_target
@@ -2315,23 +2340,26 @@ impl CobDeckApp {
                     .flex()
                     .items_center()
                     .overflow_x_scroll()
-                    .track_scroll(&self.pane_tabs_scroll)
-                    .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _window, cx| {
-                        let delta = event.delta.pixel_delta(px(20.0));
-                        let handle = &this.pane_tabs_scroll;
-                        let offset = handle.offset();
-                        let max_x = f32::from(handle.max_offset().x);
-                        let next = (f32::from(offset.x) + f32::from(delta.x) + f32::from(delta.y))
-                            .clamp(-max_x, 0.0);
-                        if px(next) != offset.x {
-                            handle.set_offset(Point {
-                                x: px(next),
-                                y: px(0.0),
-                            });
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                    }))
+                    .track_scroll(&pane_tabs_scroll)
+                    .on_scroll({
+                        let handle = pane_tabs_scroll.clone();
+                        cx.listener(move |_this, event: &gpui::ScrollEvent, _window, cx| {
+                            let delta = event.delta.pixel_delta(px(20.0));
+                            let offset = handle.offset();
+                            let max_x = f32::from(handle.max_offset().x);
+                            let next =
+                                (f32::from(offset.x) + f32::from(delta.x) + f32::from(delta.y))
+                                    .clamp(-max_x, 0.0);
+                            if px(next) != offset.x {
+                                handle.set_offset(Point {
+                                    x: px(next),
+                                    y: px(0.0),
+                                });
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        })
+                    })
                     .children(tabs),
             )
             .child(

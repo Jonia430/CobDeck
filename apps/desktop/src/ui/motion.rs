@@ -7,10 +7,14 @@
 //! only turn transitions *off*; none changes what an element looks like once
 //! it is settled, so disabling motion never changes function or readability.
 //!
-//! Only floating, short-lived surfaces use this: the command palette and a
-//! dropdown menu fade (and rise a few pixels) when they mount. Terminals,
-//! editors, lists and dialogs deliberately have no motion — the terminal is a
-//! correctness surface and the lists are virtualised.
+//! Only floating, short-lived surfaces use the enter transitions: the command
+//! palette and a dropdown menu fade (and rise a few pixels) when they mount.
+//! Terminals, editors, lists and dialogs deliberately have none — the terminal
+//! is a correctness surface and the lists are virtualised.
+//!
+//! The one non-floating exception is the status indicators' [`StatusMotion`].
+//! Its presentation lives in `ui/status_mark.rs`, which renders each mark from
+//! its own entity so a pulse repaints the mark, not the list or tab around it.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -179,9 +183,82 @@ where
     }
 }
 
+/// How a status mark moves, independent of how it is drawn. A form (a dot
+/// today, anything a `StatusForm` draws later) lives in `ui/status_mark.rs`;
+/// adding a motion here does not touch the rows that use it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum StatusMotion {
+    /// A settled mark: no timer, full opacity.
+    Steady,
+    /// Oscillating opacity, sampled in fixed steps rather than every frame.
+    Pulse {
+        period_ms: u64,
+        low: f32,
+        high: f32,
+        step_ms: u64,
+    },
+}
+
+impl StatusMotion {
+    /// A working agent's pulse, at ELYTerminal's 80 ms status-mark cadence.
+    pub(crate) const WORKING: Self = Self::Pulse {
+        period_ms: 900,
+        low: 0.28,
+        high: 1.0,
+        step_ms: 80,
+    };
+
+    /// How long between samples; `None` when the motion never changes.
+    pub(crate) fn step(self) -> Option<Duration> {
+        match self {
+            Self::Steady => None,
+            Self::Pulse { step_ms, .. } => Some(Duration::from_millis(step_ms.max(1))),
+        }
+    }
+
+    /// The phase at `step` samples from the start of the motion.
+    pub(crate) fn sample(self, step: u64) -> StatusPhase {
+        match self {
+            Self::Steady => StatusPhase::SETTLED,
+            Self::Pulse {
+                period_ms,
+                low,
+                high,
+                step_ms,
+            } => {
+                let period = period_ms.max(1);
+                let elapsed = step.saturating_mul(step_ms.max(1)) % period;
+                let progress = elapsed as f32 / period as f32;
+                let eased = gpui::ease_in_out(progress);
+                StatusPhase {
+                    opacity: low + (high - low) * eased,
+                    progress: eased,
+                }
+            }
+        }
+    }
+}
+
+/// One sample of a [`StatusMotion`], handed to a status form at paint time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StatusPhase {
+    pub opacity: f32,
+    /// Normalized, eased progress through the motion's period.
+    pub progress: f32,
+}
+
+impl StatusPhase {
+    pub(crate) const SETTLED: Self = Self {
+        opacity: 1.0,
+        progress: 1.0,
+    };
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{animation, reduced_motion, transitions_allowed};
+    use std::time::Duration;
+
+    use super::{StatusMotion, StatusPhase, animation, reduced_motion, transitions_allowed};
     use crate::theme::{MotionEasing, MotionSpec};
 
     #[test]
@@ -237,5 +314,23 @@ mod tests {
         assert!(!transitions_allowed(false, true, false));
         assert!(!transitions_allowed(false, false, true));
         assert!(!transitions_allowed(true, true, true));
+    }
+
+    #[test]
+    fn the_working_pulse_steps_between_its_bounds() {
+        let motion = StatusMotion::WORKING;
+        assert_eq!(motion.step(), Some(Duration::from_millis(80)));
+        assert_eq!(StatusMotion::Steady.step(), None);
+        assert_eq!(StatusMotion::Steady.sample(7), StatusPhase::SETTLED);
+
+        let start = motion.sample(0);
+        assert!((start.opacity - 0.28).abs() < 0.001, "{start:?}");
+        let mut peak = 0.0_f32;
+        for step in 0..200 {
+            let phase = motion.sample(step);
+            assert!((0.28..=1.0).contains(&phase.opacity), "{phase:?}");
+            peak = peak.max(phase.opacity);
+        }
+        assert!(peak > 0.999, "the pulse reaches full opacity: {peak}");
     }
 }

@@ -246,7 +246,8 @@ impl CobDeckApp {
         // The inline FILES editor owns Enter/Escape; every other key still
         // reaches its text field. Returning here also keeps global shortcuts
         // (F2, Delete, Ctrl+W, ...) from firing while a name is being typed.
-        let inline_state = self.inline_file_edit.as_ref().map(|edit| {
+        let files_ui = self.files_ui_state(cx);
+        let inline_state = files_ui.inline_file_edit.borrow().as_ref().map(|edit| {
             let input = edit.input.read(cx);
             (input.is_focused(window), input.is_composing())
         });
@@ -258,14 +259,14 @@ impl CobDeckApp {
                 }
                 if key == "escape" {
                     self.clear_inline_file_error();
-                    self.inline_file_edit = None;
-                    window.focus(&self.files_focus, cx);
+                    files_ui.inline_file_edit.borrow_mut().take();
+                    window.focus(&files_ui.files_focus, cx);
                     cx.stop_propagation();
                     cx.notify();
                 } else if key == "enter" {
                     self.commit_inline_file_edit(window, cx);
-                    if self.inline_file_edit.is_none() {
-                        window.focus(&self.files_focus, cx);
+                    if files_ui.inline_file_edit.borrow().is_none() {
+                        window.focus(&files_ui.files_focus, cx);
                     }
                     cx.stop_propagation();
                 }
@@ -275,7 +276,7 @@ impl CobDeckApp {
             // editor instead of swallowing the next shortcut; Escape still
             // cancels explicitly.
             self.clear_inline_file_error();
-            self.inline_file_edit = None;
+            files_ui.inline_file_edit.borrow_mut().take();
             cx.notify();
             if key == "escape" {
                 cx.stop_propagation();
@@ -325,7 +326,7 @@ impl CobDeckApp {
         // so a focused terminal still receives those keys.
         if self.show_dock
             && self.dock_tab == DockTab::Files
-            && self.files_focus.is_focused(window)
+            && files_ui.files_focus.is_focused(window)
             && !self.modal_is_open()
         {
             let remote = self.active_remote().is_some();

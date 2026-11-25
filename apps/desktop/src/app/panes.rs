@@ -133,7 +133,7 @@ impl CobDeckApp {
             ssh_picker: self.show_ssh_picker,
             ssh_form: self.show_ssh,
             workspace_input: self.workspace_input.is_some(),
-            inline_file_edit: self.inline_file_edit.is_some(),
+            inline_file_edit: self.columns.files_ui.inline_file_edit.borrow().is_some(),
             file_dialog: self.file_dialog.is_some(),
             context_menu: self.context_menu.is_some(),
             custom_agent_form: self.custom_agent_form.is_some(),

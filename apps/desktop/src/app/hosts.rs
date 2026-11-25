@@ -665,7 +665,7 @@ impl CobDeckApp {
             );
         }
         self.editor_open_seq = self.editor_open_seq.wrapping_add(1);
-        self.reset_file_operation_state();
+        self.reset_file_operation_state(cx);
         self.active_host = Some(target.identity.clone());
         self.active_connection = target.connection;
         self.active_connection_error = target.error.take();

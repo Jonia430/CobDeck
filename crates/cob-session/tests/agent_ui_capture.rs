@@ -369,11 +369,7 @@ fn capture_claude_code_ui() {
         );
         capture.type_text("abc");
         thread::sleep(Duration::from_millis(400));
-        capture.settle_and_save(
-            "typed",
-            Duration::from_millis(500),
-            Duration::from_secs(5),
-        );
+        capture.settle_and_save("typed", Duration::from_millis(500), Duration::from_secs(5));
         capture.handle.write(b"\x7f");
         thread::sleep(Duration::from_millis(300));
         capture.settle_and_save(

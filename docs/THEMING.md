@@ -294,6 +294,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - **Settings → General → 主题**：一个扁平列表，列出 `themes/*.toml` 里的全部主题，卡片显示名称、明暗、主要 swatch；当前主题打勾。下拉本身只有主题行，右侧的文件夹按钮用于打开主题目录。
 - **毛玻璃窗口**开关：默认开，对声明了 `[material]` 的主题生效（全部示例主题都声明；省略该段的主题保持实心）；关闭后所有主题强制实心（性能/可读性逃生口，尤其 Win10）。窗口外观由 `render` 里的 `sync_window_material` 按状态推送，具体实现由 `backdrop.rs` 按系统选择（Win11 DWM system backdrop / Win10 legacy accent / macOS vibrancy），切换不需要重启。机器不具备条件时（平台没有合成模糊，或当前是 WARP 软件渲染——DWM 会在 CPU 上逐帧模糊、合成整个窗口），`backdrop::material_support()` 判定为不可用，设置页把开关置灰并提示“当前环境不支持毛玻璃效果”，不再让用户打开一个永远不会生效的开关。
 - **清透 Acrylic（legacy）**开关：只在 Windows 11 22H2+（`backdrop::backend()` 为 DWM system backdrop）显示，默认关。打开后改走旧版 `SetWindowCompositionAttribute` + `ACCENT_ENABLE_ACRYLICBLURBEHIND`，tint 只有 1/255，等于只模糊、不着色，观感更接近 ELYTerminal；代价是失去 DWM 的 opaque flip path，可能更耗性能，所以默认仍走 DWM。Win10 本来只有 legacy，macOS/Linux 不显示该行。
+- **背景模糊**开关（默认开）：关掉后窗口仍然半透明，但不再请求任何合成器模糊（Windows 用 `WindowBackgroundAppearance::Transparent`，macOS 用透明窗口），此时只由 **窗口不透明度** 滑块决定透出多少桌面——对应 ELYTerminal 的 blur 开关。它只在 **毛玻璃窗口** 开启时可用；模糊关闭时 **清透 Acrylic** 行置灰（没有模糊可清）。
 - **窗口不透明度**滑块（30%–100%）：默认显示主题的 `[material].window_alpha`；拖动后写入 `settings.json` 的 `window_opacity`（每台机器一份，之后不再跟随主题），旁边的 **主题** 按钮清除覆盖。100% 视为实心并关闭系统背景，与 ELYTerminal 的“满不透明度即不模糊”一致；滑块只在 **毛玻璃窗口** 开启、机器支持背景且当前主题声明 `[material]` 时可用。
 - **圆角**（0–24 px，默认 4）：点 `−`/`+` 后写入 `settings.json` 的 `corner_radius`（每台机器一份）；新装和旧版设置文件缺这个键时都从 4 px 开始。覆盖只改两个半径度量：`radius_sm` 取该值，`radius_md` 按主题原有大小半径比例缩放，因此按钮、输入框、列表行、卡片和对话框仍保持设计上的两级圆角，只是整体一起变圆或变方。主题目录里的声明保持不变，切换主题时覆盖继续生效。所有手写 `rounded_sm/md/lg` 已改为读取快照度量，新组件也必须走 `theme.metrics()`，否则不会随这个设置变化。
 - **毛玻璃终端**与**毛玻璃编辑器**是两个独立开关：均默认关，只在 **毛玻璃窗口** 生效时有效；毛玻璃窗口关闭或机器不支持背景时两行都置灰、不可点击。终端 pane 的 well 只跟随毛玻璃终端，文件编辑器经典面板和抽屉只跟随毛玻璃编辑器，二者都用 `editor_bg` + **窗口不透明度** 画内容平面；chrome、pane 和编辑器共用同一个 alpha，30%–100% 滑块会同步调整三处；终端默认背景格透明，显式 SGR 背景与全屏 TUI 底色保持不透明；全屏编辑器覆盖实时内容、GPUI 无法模糊应用内背景，因此保持不透明。
@@ -420,7 +421,8 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] `[material]`（`window_alpha`，0.2–1.0）+ `docs/theme.schema.json`；解析时钳制，单测 `material_is_optional_and_clamped` 覆盖“缺段 / 空段 / 调值 / 越界”。
 - [x] 内置示例 **Dusk**（`crates/cob-theme/themes/dusk.toml`，`window_alpha = 0.68`）：首次启动会把示例写进主题目录，Settings → Theme → Dusk 就能验证开关。同日补：其余 11 个示例主题也都声明了 `[material]`（深色 0.74–0.80、浅色 0.86–0.88），单测 `every_example_theme_supports_the_frosted_window` 防止再次漏掉。
 - [x] `AppSettings.window_material`（默认开）+ Settings → General 主题区的 **毛玻璃窗口** 开关；关闭后所有主题强制实心。
-- [x] `AppSettings.clear_acrylic`（默认关，仅 Win11 22H2+ 显示）+ **清透 Acrylic（legacy）** 开关：Win11 从 DWM system backdrop 切到旧版 `SetWindowCompositionAttribute` acrylic（tint 1/255），更接近 ELYTerminal；`backdrop::apply(window, on, clear)` 同时清掉另一条路径，避免两层 acrylic 叠加。
+- [x] `AppSettings.window_blur`（默认开）+ **背景模糊** 开关：关闭后仍是半透明窗口，但不请求任何合成器模糊，只由 **窗口不透明度** 决定透出多少桌面（对应 ELYTerminal 的 blur 开关）；软件渲染下与其它材质开关一起置灰。
+- [x] `AppSettings.clear_acrylic`（默认关，仅 Win11 22H2+ 显示）+ **清透 Acrylic（legacy）** 开关：Win11 从 DWM system backdrop 切到旧版 `SetWindowCompositionAttribute` acrylic（tint 1/255），更接近 ELYTerminal；`backdrop::apply(window, on, clear, blur)` 同时清掉另一条路径，避免两层 acrylic 叠加；`blur = false` 时不申请任何模糊材质，只保留透明合成。
 - [x] `AppSettings.window_opacity`（`Option<f32>`，30%–100%）+ Settings → General 的 **窗口不透明度** 滑块：`None` 跟随主题，拖动后成为每机器覆盖，**主题** 按钮恢复；同一个 alpha 同时用于 chrome、毛玻璃 pane 和毛玻璃编辑器；100% 关闭 backdrop（`glass_active` 走实心）。
 - [x] Windows 用 DWM system backdrop / legacy accent policy，macOS 走 `NSVisualEffectView`；窗口外观只在 `render` 的 `sync_window_material` 里按状态推送，切换不重启。
   - 2026-11-16 改：实现从 GPUI 挪到 `apps/desktop/src/backdrop.rs`，按系统自适应——**Win11 22H2+（build ≥ 22621）**用 DWM system backdrop（`DWMWA_SYSTEMBACKDROP_TYPE` + 沉浸式深色 + `DwmExtendFrameIntoClientArea(-1)`，WinUI/Tauri 同款），**Win10 1809+**用 legacy accent policy（GPUI 原实现），DWM 调用被拒时自动退回 legacy；`backdrop_active` 记录实际生效结果，没生效时 chrome 画实心。主题里 `[material]` 只表达意图，不再需要为某个 Windows 版本单独做主题。
@@ -431,6 +433,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
   - 2026-11-16 复验（Win11 25H2，Intel UHD）：日志 `cobdeck::backdrop: SystemBackdrop on`；同一窗口关掉 **毛玻璃窗口** 前后截图，侧栏平均亮度 (40,48,59) → (19,22,28)，放大可见壁纸被模糊成连续色块，确认 DWM system backdrop 生效而非半透明空窗。
 - [ ] Win10 掉帧：legacy accent policy 在 1803–21H2 掉帧明显，目前靠用户关 **毛玻璃窗口** 开关；仍没有按 build 号自动关闭（只做到"Win11 用更便宜的系统 backdrop"）。
   - 2026-11-23：WARP 软件渲染（`Microsoft Basic Render Driver`）已由 `backdrop::material_support()` 自动判定为不支持，设置里的 **毛玻璃窗口** 开关置灰并显示原因；有 GPU 的 Win10 仍走 legacy accent，掉帧问题继续靠手动关闭。
+  - 2026-11-25：移植 ELYTerminal 的 Win10 移动降级：build < 22000 时 `backdrop.rs` 子类化 gpui 的窗口过程，`WM_ENTERSIZEMOVE` 把 accent 切到 `CLEAR`（state 2），`WM_EXITSIZEMOVE` 恢复 `ACRYLIC` 并 `SetWindowPos(SWP_FRAMECHANGED)`。Win10 的 DWM 原本在拖动/缩放时每步重采样 acrylic、窗口落后指针，这一步消除的是拖动卡顿；静止时的合成开销仍需靠"关毛玻璃"或 **背景模糊** 关闭来规避。
 - [ ] 应用内浮层的 backdrop blur：GPUI 只能模糊窗口后面的桌面，命令面板仍是 95% 面板 + 顶部高光（`ui/material.rs`）。`design/glide/glass.html` 里“面板后面内容虚化”是 Chromium 能力，不是应用行为。
 
 ### P10 内容区材质（2026-11-10）

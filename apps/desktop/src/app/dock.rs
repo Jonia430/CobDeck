@@ -50,7 +50,7 @@ impl CobDeckApp {
         if tab != DockTab::Files || !self.show_dock {
             // Leaving FILES must not keep an invisible inline editor swallowing
             // keystrokes.
-            self.inline_file_edit = None;
+            self.columns.files_ui.inline_file_edit.borrow_mut().take();
         }
         cx.notify();
     }
@@ -60,7 +60,7 @@ impl CobDeckApp {
         self.show_dock = true;
         self.dock_tab = tab;
         if tab != DockTab::Files {
-            self.inline_file_edit = None;
+            self.columns.files_ui.inline_file_edit.borrow_mut().take();
         }
         if tab == DockTab::Git {
             self.refresh_git_visible_async(cx);
@@ -72,7 +72,7 @@ impl CobDeckApp {
     pub(super) fn toggle_dock_visible(&mut self, cx: &mut Context<Self>) {
         self.show_dock = !self.show_dock;
         if !self.show_dock {
-            self.inline_file_edit = None;
+            self.columns.files_ui.inline_file_edit.borrow_mut().take();
         } else if self.dock_tab == DockTab::Git {
             // Activation only fetches branch/log/stash while the GIT panel is
             // visible, so revealing it has to refresh them here.

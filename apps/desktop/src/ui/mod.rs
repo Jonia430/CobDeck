@@ -11,6 +11,7 @@ pub mod material;
 pub mod motion;
 pub mod rem_scope;
 pub mod scrollbar;
+pub mod status_mark;
 pub mod terminal;
 pub mod terminal_view;
 pub mod text_field;

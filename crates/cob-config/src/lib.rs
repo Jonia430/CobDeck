@@ -523,6 +523,12 @@ pub struct AppSettings {
     /// section.
     #[serde(default = "default_window_material")]
     pub window_material: bool,
+    /// Keep the backdrop blurred while the window is translucent. Off leaves a
+    /// clear (unblurred) translucency: the opacity slider alone decides what
+    /// shows through, as ELYTerminal's blur switch does. Ignored while the
+    /// window material is off.
+    #[serde(default = "default_window_blur")]
+    pub window_blur: bool,
     /// Windows 11 only: use the legacy `SetWindowCompositionAttribute`
     /// acrylic instead of the DWM system backdrop. The legacy path passes a
     /// near-zero tint, so it is clearer and closer to ELYTerminal; the DWM
@@ -619,6 +625,8 @@ struct AppSettingsRaw {
     ssh_inactivity_timeout_secs: u64,
     #[serde(default = "default_window_material")]
     window_material: bool,
+    #[serde(default = "default_window_blur")]
+    window_blur: bool,
     #[serde(default)]
     clear_acrylic: bool,
     #[serde(default)]
@@ -668,6 +676,7 @@ impl From<AppSettingsRaw> for AppSettings {
             multi_host_window: raw.multi_host_window,
             ssh_inactivity_timeout_secs: raw.ssh_inactivity_timeout_secs,
             window_material: raw.window_material,
+            window_blur: raw.window_blur,
             clear_acrylic: raw.clear_acrylic,
             window_opacity: raw.window_opacity,
             frosted_panes: raw.frosted_panes,
@@ -749,6 +758,10 @@ fn default_window_material() -> bool {
     true
 }
 
+fn default_window_blur() -> bool {
+    true
+}
+
 /// The darkest the user may make the window. Below this the chrome stops being
 /// readable over a bright wallpaper; a theme may still pick a darker value in
 /// `[material]`, this bound only applies to the per-machine override.
@@ -781,6 +794,7 @@ impl Default for AppSettings {
             // timeout in Settings if they want the old one-hour safety net.
             ssh_inactivity_timeout_secs: 0,
             window_material: default_window_material(),
+            window_blur: default_window_blur(),
             clear_acrylic: false,
             window_opacity: None,
             frosted_panes: false,
@@ -1083,6 +1097,10 @@ mod tests {
         assert!(
             settings.window_material,
             "themes may request a material by default"
+        );
+        assert!(
+            settings.window_blur,
+            "the frosted window blurs until the user turns it off"
         );
         assert!(
             !settings.frosted_panes,
@@ -1397,6 +1415,24 @@ mod tests {
         let loaded: AppSettings =
             serde_json::from_str(r#"{"sidebar_workspaces_height":40}"#).unwrap();
         assert_eq!(loaded.sidebar_workspaces_height, 96.0);
+    }
+
+    #[test]
+    fn window_blur_round_trips() {
+        let settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(settings.window_blur, "the default keeps the blur");
+
+        let settings = AppSettings {
+            window_blur: false,
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(
+            json.contains("\"window_blur\":false"),
+            "the clear-glass choice must survive a save/load round trip: {json}"
+        );
+        let loaded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(!loaded.window_blur);
     }
 
     #[test]

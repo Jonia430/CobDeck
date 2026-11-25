@@ -840,8 +840,9 @@ impl CobDeckApp {
                     })
                 };
                 if let Some(row) = row {
-                    self.search_scroll
-                        .scroll_to_item(row, ScrollStrategy::Center);
+                    let _ = self.columns.search.update(cx, |search, _| {
+                        search.scroll_to_item(row, ScrollStrategy::Center);
+                    });
                 }
                 cx.notify();
             }
@@ -854,7 +855,11 @@ impl CobDeckApp {
 
     /// The dedicated SEARCH view: options, include/exclude, grouped results
     /// and Replace with a one-step undo.
-    pub(super) fn render_search(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_search(
+        &self,
+        scroll: &UniformListScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let toggle = |id: &'static str,
                       label: &'static str,
                       active: bool,
@@ -1267,7 +1272,7 @@ impl CobDeckApp {
                         this.child(
                             uniform_list("search-rows", row_count, processor)
                                 .size_full()
-                                .track_scroll(&self.search_scroll),
+                                .track_scroll(scroll),
                         )
                     }),
             )

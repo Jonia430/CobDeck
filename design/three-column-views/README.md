@@ -284,7 +284,7 @@ DockView ──────┘
 - [ ] 打开文件、拖放、复制/剪切、重命名和右键菜单行为不变；
 - [ ] 工作区/会话切换和 Pane 激活行为不变；
 - [ ] 三栏分隔条、抽屉和 modal 焦点行为不变；
-- [ ] GPUI render-count 回归测试通过；
+- [x] GPUI render-count 回归测试通过；
 - [ ] 工作区测试和真实窗口 smoke 通过；
 - [x] `CobDeckApp::render` 不再直接构建各栏内部列表。
 
@@ -317,6 +317,9 @@ DockView ──────┘
 - `TerminalWorkspaceView` 接管标签栏与 Pane well 的组合，终端仍是对应
   `TerminalView` 子实体；
 - `WorkspaceView` 接管展开/折叠侧栏；侧栏分隔条仍由 AppShell 布局；
+- `FilesView` 拥有 FILES 滚动位置、选择快照、焦点、行内编辑及其 generation；
+- `SearchView`、`GitView` 分别拥有结果列表滚动位置；
+- `TerminalWorkspaceView` 拥有标签横向滚动位置和最后显示的 active tab；
 - 根 render 的结构回归测试会拒绝重新引入 `.render_files()`、
   `.render_search()`、`.render_git()`、`.sidebar()`、`.tab_bar()` 或
   `.render_dock()` 的直接调用。
@@ -337,10 +340,18 @@ DockView ──────┘
   `shell=16 workspace=14 terminal=16 dock=15 files=16` →
   `shell=16 workspace=15 terminal=16 dock=15 files=16`：只有
   `WorkspaceView` 增加一次 render；
+- `app::columns::tests::hover_only_rerenders_the_owning_column` 使用 GPUI
+  `TestAppContext` 模拟鼠标跨越 FILES 行和工作区行，断言根视图与另一列计数不变；
+- `scripts/test.ps1 -Package cobdeck`：316 passed、3 ignored、0 failed；
+- `scripts/test.ps1`：其余 workspace crates 通过；`cob-session` 的环境相关
+  PowerShell/ConPTY 测试有 2 个失败（`pwsh.exe` 启动 OS error 1920，以及
+  prompt 在窄宽度下换行），55 passed；失败路径不涉及本次 UI 改动；
+- `COBDECK_FORCE_SOFTWARE=1` 的真实窗口 smoke：三列正常显示，日志确认
+  `software rendering`，无 panic；
 - 运行日志无 panic；仅出现既有的 DXGI debug interface / AMD AGS 可选组件提示。
 
-### 12.3 尚待环境恢复后完成
+### 12.3 尚待后续处理
 
-- 把这次手工 render-count 检查固化为 GPUI visual test；
-- 运行完整 `cargo test --workspace`；
-- 用 `COBDECK_FORCE_SOFTWARE=1` 跑软件渲染 frame trace 和完整 smoke 场景。
+- 在可稳定创建 PowerShell 子进程的环境中复跑两个 `cob-session` 失败项；
+- 根实体仍有粗粒度共享状态通知；局部 hover 和已迁移 UI 状态已经隔离，后续
+  可再按 workspace/search/git 等主题拆分通知。

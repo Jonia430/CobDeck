@@ -519,7 +519,7 @@ impl CobDeckApp {
 
         self.editors.clear();
         self.active_editor = 0;
-        self.reset_file_operation_state();
+        self.reset_file_operation_state(cx);
         if !self.load_workspace_runtime(&id, window, cx) {
             self.layout = Layout::new();
             self.panes = HashMap::new();
@@ -587,7 +587,7 @@ impl CobDeckApp {
         self.discard_pending_remote_session();
         self.editors.clear();
         self.active_editor = 0;
-        self.reset_file_operation_state();
+        self.reset_file_operation_state(cx);
         if !self.load_workspace_runtime(id, window, cx) {
             self.layout = Layout::new();
             self.panes.clear();
@@ -768,7 +768,7 @@ impl CobDeckApp {
                 self.panes.clear();
                 self.editors.clear();
                 self.active_editor = 0;
-                self.reset_file_operation_state();
+                self.reset_file_operation_state(cx);
             }
         }
         self.sync_workspace_fs(cx);
