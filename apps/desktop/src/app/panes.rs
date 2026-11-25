@@ -189,25 +189,38 @@ impl CobDeckApp {
         }
     }
 
-    /// Borrow the active pane's remote filesystem.
+    /// Borrow the active workspace's remote file backend.
     ///
-    /// Render paths must use this: `active_remote()` hands out a clone, and a
-    /// clone per painted frame is pure waste on a remote window.
-    pub(super) fn active_remote_ref(&self) -> Option<&RemoteFs> {
-        self.active_pane()?.remote_fs.as_ref()
+    /// The backend is workspace-scoped: `ensure_remote_workspace` hands every
+    /// pane of a remote workspace the same `RemoteFs`. Resolving it from the
+    /// active pane alone made a split whose SSH shell was still connecting
+    /// (reserved in the layout, but not yet in `panes`) look like a
+    /// workspace-level reconnect, blanking FILES/SEARCH/GIT for the whole
+    /// handshake. The active pane is a preference only; every pane in one
+    /// workspace holds the same instance.
+    ///
+    /// Render paths must use this: `workspace_remote()` hands out a clone, and
+    /// a clone per painted frame is pure waste on a remote window.
+    pub(super) fn workspace_remote_ref(&self) -> Option<&RemoteFs> {
+        pick_workspace_remote(
+            self.active_pane().and_then(|pane| pane.remote_fs.as_ref()),
+            self.panes
+                .values()
+                .filter_map(|pane| pane.remote_fs.as_ref()),
+        )
     }
 
-    pub(super) fn active_remote(&self) -> Option<RemoteFs> {
-        self.active_remote_ref().cloned()
+    pub(super) fn workspace_remote(&self) -> Option<RemoteFs> {
+        self.workspace_remote_ref().cloned()
     }
 
-    /// The active pane's file backend, local or remote.
+    /// The active workspace's file backend, local or remote.
     ///
-    /// Handlers use this instead of reading `self.fs` and `active_remote`
+    /// Handlers use this instead of reading `self.fs` and `workspace_remote`
     /// separately: the backend choice and the result normalization live in
     /// [`crate::fs_service::FilesService`].
     pub(super) fn files_service(&self) -> Option<FilesService> {
-        self.files_service_for(self.active_remote())
+        self.files_service_for(self.workspace_remote())
     }
 
     /// Borrowed backend for render paths.
@@ -216,7 +229,7 @@ impl CobDeckApp {
     /// panel only needs the backend identity and the root display, so painting
     /// it must not allocate a copy of the root every frame.
     pub(super) fn files_service_ref(&self) -> Option<FilesServiceRef<'_>> {
-        match self.active_remote_ref() {
+        match self.workspace_remote_ref() {
             Some(remote) => Some(FilesServiceRef::Remote(remote)),
             None => self.fs.as_ref().map(FilesServiceRef::Local),
         }
@@ -231,13 +244,35 @@ impl CobDeckApp {
         }
     }
 
-    pub(super) fn active_remote_git(&self) -> Option<RemoteGit> {
-        let (_, pane_id) = self.active_ids()?;
-        let pane = self.panes.get(&pane_id)?;
-        Some(RemoteGit {
-            control: pane.ssh_control.clone()?,
-            root: pane.remote_root.clone()?,
-        })
+    /// The active workspace's remote Git target.
+    ///
+    /// Like the file backend this is workspace-scoped: the root is the
+    /// workspace's remote root, and any pane of the workspace can carry the
+    /// control channel. A pending split therefore keeps the GIT panel on the
+    /// workspace's repository instead of clearing it until the shell lands.
+    pub(super) fn workspace_remote_git(&self) -> Option<RemoteGit> {
+        let control = self
+            .active_pane()
+            .and_then(|pane| pane.ssh_control.clone())
+            .or_else(|| {
+                self.panes
+                    .values()
+                    .find_map(|pane| pane.ssh_control.clone())
+            })?;
+        // The backend's root is the server-canonical path, so Git, search and
+        // drag-to-terminal agree even when the workspace was opened through a
+        // symlink. A pane's remembered root and the workspace string are
+        // fallbacks for the moment before the backend exists.
+        let root = self
+            .workspace_remote_ref()
+            .map(|fs| fs.root().to_string())
+            .or_else(|| {
+                self.panes
+                    .values()
+                    .find_map(|pane| pane.remote_root.clone())
+            })
+            .or_else(|| self.remote_root_string())?;
+        Some(RemoteGit { control, root })
     }
 
     /// Directory a new local shell should start in.
@@ -887,7 +922,7 @@ impl CobDeckApp {
             if self.is_remote() {
                 self.ensure_remote_workspace(cx);
                 self.scan_remote_agents(cx);
-            } else if self.active_remote_git().is_some() {
+            } else if self.workspace_remote_git().is_some() {
                 self.scan_remote_agents(cx);
             }
             self.persist_layouts(cx);
@@ -971,7 +1006,7 @@ impl CobDeckApp {
         if self.is_remote() {
             self.ensure_remote_workspace(cx);
             self.scan_remote_agents(cx);
-        } else if self.active_remote_git().is_some() {
+        } else if self.workspace_remote_git().is_some() {
             self.scan_remote_agents(cx);
         }
         self.persist_layouts(cx);
@@ -1230,6 +1265,19 @@ impl CobDeckApp {
     }
 }
 
+/// Prefer the active pane's backend, then any pane of the active workspace.
+///
+/// Every pane of a remote workspace shares one `RemoteFs`, so the fallback
+/// yields the same backend. It matters because the active pane can be a split
+/// that is still connecting and therefore has no backend yet; panels are
+/// workspace-scoped and must keep painting instead of resetting.
+fn pick_workspace_remote<'a, T>(
+    active: Option<&'a T>,
+    mut all: impl Iterator<Item = &'a T>,
+) -> Option<&'a T> {
+    active.or_else(|| all.next())
+}
+
 fn terminal_close_indexes(
     tab_count: usize,
     target_index: usize,
@@ -1252,6 +1300,25 @@ fn terminal_close_indexes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A split reserves its pane in the layout before the SSH shell connects,
+    /// so the active pane can have no backend while a sibling still owns the
+    /// workspace's `RemoteFs`. The panels must keep that backend.
+    #[test]
+    fn the_workspace_backend_falls_back_to_any_pane() {
+        let active = 1;
+        let sibling = 2;
+        assert_eq!(
+            pick_workspace_remote(Some(&active), [&sibling].into_iter()),
+            Some(&active)
+        );
+        assert_eq!(
+            pick_workspace_remote(None, [&sibling].into_iter()),
+            Some(&sibling)
+        );
+        let empty: [&i32; 0] = [];
+        assert_eq!(pick_workspace_remote::<i32>(None, empty.into_iter()), None);
+    }
 
     #[test]
     fn tab_close_scopes_are_relative_to_the_clicked_tab() {

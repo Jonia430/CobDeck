@@ -329,7 +329,7 @@ impl CobDeckApp {
             && files_ui.files_focus.is_focused(window)
             && !self.modal_is_open()
         {
-            let remote = self.active_remote().is_some();
+            let remote = self.workspace_remote().is_some();
             if ctrl && !shift && key == "a" {
                 if remote {
                     self.tree.explorer.select_all_visible();

@@ -43,7 +43,7 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1 -Phases preview,big
 
 2026-11-24 代码复查的结论（待真机验证）：
 
-1. **软渲染判定此前可能没生效（已修；合并后以 `GpuSpecs` 为准）**。GPUI 对枚举到的每个 DXGI 适配器都打一行 `Using GPU:`，只用最后一个能建 D3D11 设备的。旧 `gpu.rs` 只记第一行：虚拟机先枚举虚拟显卡（不能建 D3D11），随后回退 WARP，于是策略误判为“硬件”，窗口保留 acrylic 毛玻璃、动画和 8 ms 帧节拍——正好是 CPU 光栅化最贵的组合。master 侧改为读取 `Window::gpu_specs()` 的 `DXGI_ADAPTER_FLAG_SOFTWARE`（4c2bd4d）；名字匹配只作兜底并取最后一行，`hyper-v video` / `remote display adapter` 也归为软渲染。
+1. **软渲染判定此前可能没生效（已修；合并后以 `GpuSpecs` 为准）**。GPUI 对枚举到的每个 DXGI 适配器都打一行 `Using GPU:`，只用最后一个能建 D3D11 设备的。旧 `gpu.rs` 只记第一行：虚拟机先枚举虚拟显卡（不能建 D3D11），随后回退 WARP，于是策略误判为“硬件”，动画和 8 ms 帧节拍都开着——正好是 CPU 光栅化最贵的组合。（acrylic 自 2026-11-25 起不再随软渲染判定关闭，见 [`THEMING.md`](THEMING.md) 的 2026-11-25 记录。）master 侧改为读取 `Window::gpu_specs()` 的 `DXGI_ADAPTER_FLAG_SOFTWARE`（4c2bd4d）；名字匹配只作兜底并取最后一行，`hyper-v video` / `remote display adapter` 也归为软渲染。
 2. **GPUI 0.2.2 自身的输入后重绘**。`window.rs` 的 `on_request_frame` 在窗口 active 且**最后一次输入后 1 秒内**，每个 vsync 都重新提交一次缓存的整窗场景（`present()`）。VSync 线程无条件 invalidate 所有窗口，所以持续打字/移动鼠标期间，整窗在 CPU 上按 vsync 节拍反复光栅化。这是上游行为，应用层只能在每次 `present` 的**像素成本**上做减法（见 PERF-NO-GPU §5），无法直接关掉；`spike/gpui-fast` 的 `on_request_frame` 去掉了这个分支。
 3. **输入路径的额外重绘（已修）**。空的 IME 组合更新（搜狗把拼音画在自己的候选窗里，应用 preedit 为空）和普通 WM_CHAR 文本原来都会 `cx.notify()`；终端本身要等 shell 回显帧才更新画面，这次 notify 只多触发一次“同画面”整窗重绘。现在只有可见 preedit 变化、命令提醒变化、或选区被键位清掉时才请求新帧（`b20c927`，带单测）。
 

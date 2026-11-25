@@ -2242,6 +2242,10 @@ pub struct CobDeckApp {
     /// Bumped whenever a remote folder is chosen, so a late automatic
     /// home-directory adoption cannot create a second workspace.
     remote_home_generation: u64,
+    /// Bumped when the active host's connections are torn down or replaced.
+    /// `remote_home_generation` cannot serve: choosing a folder bumps it too,
+    /// which would drop a legitimate backend resolution.
+    remote_backend_generation: u64,
     /// Pane whose `RemoteFs` is being resolved, so repeated frames do not
     /// open the same SFTP channel twice.
     remote_fs_pending: Option<String>,
@@ -2999,6 +3003,7 @@ impl CobDeckApp {
             pending_remote_session: session,
             remote_picker: RemotePickerState::default(),
             remote_home_generation: 0,
+            remote_backend_generation: 0,
             remote_fs_pending: None,
             remote_fs_retries: 0,
             remote_fs_retry_pane: None,
@@ -3484,15 +3489,14 @@ impl CobDeckApp {
     /// regardless, and a platform without a backdrop effect (Linux today)
     /// never reports active.
     ///
-    /// A software rasterizer keeps the window opaque even when the theme asks
-    /// for `[material]`: on Windows the material becomes acrylic, so DWM blurs
-    /// and alpha-blends the whole window on every submitted frame while the
-    /// window loses the opaque flip path. That is the most expensive thing a
-    /// CPU-composited desktop can do, and it would be paid on every frame.
+    /// A software rasterizer keeps the material: DWM or the window server
+    /// composites it, not GPUI, so a WARP machine shows the same acrylic. That
+    /// costs a full-window blur/composite on every frame there, which is what
+    /// the switch is for — turning it off is the user's choice, not a policy
+    /// this function enforces.
     pub(super) fn glass_active(&self) -> bool {
         self.settings.window_material
             && self.material_alpha().is_some_and(|alpha| alpha < 255)
-            && !crate::gpu::is_software()
             && self.backdrop_active
     }
 
@@ -3648,10 +3652,10 @@ impl CobDeckApp {
     fn sync_window_material(&mut self, window: &Window) {
         // At 100% the planes are opaque, so the platform backdrop would be
         // invisible work (and on Windows keeps the acrylic path off the fast
-        // flip model). Matching ELY: full opacity means no blur. A machine
-        // that cannot show a translucent window (no compositor blur, or WARP
-        // software rendering) is reported by `material_support`, which is also
-        // what Settings reads to disable the switch.
+        // flip model). Matching ELY: full opacity means no blur. A platform
+        // without a backdrop (`material_support`, also what Settings reads to
+        // disable the switch) never gets here with `on` set, but the renderer
+        // does not matter: the material is composited by DWM, so WARP shows it.
         let on = self.settings.window_material
             && self.material_alpha().is_some_and(|alpha| alpha < 255)
             && crate::backdrop::material_support();
@@ -5116,6 +5120,64 @@ mod tests {
         assert!(
             offenders.is_empty(),
             "interaction styling outside ui/kit: {offenders:?}"
+        );
+    }
+
+    /// The remote file backend is workspace-scoped. Only the accessor
+    /// (`app/panes.rs`) and the installer (`app/remote.rs`) may touch a pane's
+    /// `remote_fs`; a feature module that reads the field directly brings back
+    /// the bug where a split whose shell was still connecting blanked
+    /// FILES/SEARCH/GIT for the whole SSH handshake.
+    #[test]
+    fn pane_remote_fs_is_read_only_through_the_workspace_accessor() {
+        // The needle is built at runtime so this scan does not flag its own
+        // source text. `remote_fs_error` / `remote_fs_pending` are different
+        // fields, so the field name must end at a non-identifier character.
+        let needle = format!(".{}", "remote_fs");
+        let reads_pane_field = |line: &str| {
+            line.match_indices(&needle).any(|(index, _)| {
+                let rest = &line[index + needle.len()..];
+                !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            })
+        };
+        let allowed = ["app/panes.rs", "app/remote.rs"];
+
+        fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read app source directory") {
+                let path = entry.expect("read directory entry").path();
+                if path.is_dir() {
+                    collect(&path, out);
+                } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![root.join("app.rs")];
+        collect(&root.join("app"), &mut files);
+
+        let mut offenders = Vec::new();
+        for path in &files {
+            let relative = path
+                .strip_prefix(&root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if allowed.contains(&relative.as_str()) {
+                continue;
+            }
+            let source = std::fs::read_to_string(path).expect("read app source file");
+            for (number, line) in source.lines().enumerate() {
+                if reads_pane_field(line) {
+                    offenders.push(format!("{}:{}", path.display(), number + 1));
+                }
+            }
+        }
+
+        assert!(
+            offenders.is_empty(),
+            "a pane's remote_fs outside the workspace accessor: {offenders:?}"
         );
     }
 

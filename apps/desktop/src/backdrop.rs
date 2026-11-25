@@ -35,9 +35,11 @@
 //! chrome can fall back to opaque planes when the platform says no.
 //!
 //! [`material_support`] answers the same question before a window exists, so
-//! Settings can disable the switch on a machine that can never show the
-//! translucent window instead of letting the user flip a switch that does
-//! nothing.
+//! Settings can disable the switch on a platform that has no backdrop instead
+//! of letting the user flip a switch that does nothing. The renderer is not
+//! part of that answer: DWM composites the material, so acrylic works on a
+//! WARP (software-rendered) machine too — it only costs more, and turning the
+//! switch off is the user's escape hatch.
 
 use gpui::Window;
 
@@ -95,20 +97,23 @@ pub(crate) fn backend() -> Backdrop {
     }
 }
 
-/// Whether this machine can show the translucent window (blurred or clear).
+/// Whether this platform can show the translucent window (blurred or clear).
 ///
-/// `false` is a lasting condition of this machine (no compositor blur, or WARP
-/// software rendering, where even a translucent window leaves the opaque flip
-/// path and DWM composites it on every frame), so Settings disables the switch
-/// there instead of letting the user flip a setting that cannot do anything.
+/// `false` is a lasting condition of the platform (no compositor backdrop, as
+/// on Linux today), so Settings disables the switch there instead of letting
+/// the user flip a setting that cannot do anything. A software renderer is
+/// deliberately *not* part of this decision: the blur is composited by DWM or
+/// the window server, not by GPUI, so the material still appears on a WARP
+/// machine (ELYTerminal does the same). It costs a full-window composite per
+/// frame there, which is why the switch exists — the user turns it off.
 pub(crate) fn material_support() -> bool {
-    support_for(backend(), crate::gpu::is_software())
+    support_for(backend())
 }
 
-/// The decision for one (backend, renderer) pair. Pure so it can be tested
-/// without a live window; [`material_support`] supplies the live pair.
-fn support_for(backend: Backdrop, software: bool) -> bool {
-    backend != Backdrop::Solid && !software
+/// The decision for one backend. Pure so it can be tested without a live
+/// window; [`material_support`] supplies the live backend.
+fn support_for(backend: Backdrop) -> bool {
+    backend != Backdrop::Solid
 }
 
 #[cfg(target_os = "windows")]
@@ -567,20 +572,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_platform_without_a_backdrop_is_unsupported() {
-        assert!(!support_for(Backdrop::Solid, false));
-        assert!(!support_for(Backdrop::Solid, true));
-    }
-
-    #[test]
-    fn a_software_renderer_never_gets_the_frosted_window() {
+    fn only_a_platform_without_a_backdrop_is_unsupported() {
+        assert!(!support_for(Backdrop::Solid));
         for backend in [
             Backdrop::SystemBackdrop,
             Backdrop::LegacyAccent,
             Backdrop::Vibrancy,
         ] {
-            assert!(!support_for(backend, true));
-            assert!(support_for(backend, false));
+            assert!(
+                support_for(backend),
+                "{backend:?} has a compositor material, WARP or not"
+            );
         }
     }
 }

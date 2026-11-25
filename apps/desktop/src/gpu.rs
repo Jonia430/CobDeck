@@ -19,8 +19,9 @@
 //!
 //! A machine that *has* a GPU never reports that adapter name, so the policy
 //! can also be forced with [`cob_brand::SOFTWARE_RENDER_ENV`]. That is the only
-//! way to exercise the software cadence (and the opaque-window switch) on a
-//! normal workstation.
+//! way to exercise the software frame cadence on a normal workstation. The
+//! window material is deliberately not part of this policy: the backdrop is
+//! composited by DWM/window server, not by the renderer.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};

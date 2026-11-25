@@ -61,8 +61,10 @@ pub const REDUCE_MOTION_ENV: &str = "COBDECK_REDUCE_MOTION";
 /// Environment variable that forces the software-renderer policy even when a
 /// hardware adapter is available. The policy otherwise follows GPUI's selected
 /// renderer and its DXGI software-adapter flag, so this is the only way to
-/// exercise the low-power cadence and the opaque-window switch on a normal
-/// workstation. Set by the developer, never by the app.
+/// exercise the low-power frame cadence and the software probe intervals on a
+/// normal workstation. It does not change the window material: the backdrop is
+/// composited by the platform, not by the renderer. Set by the developer, never
+/// by the app.
 pub const SOFTWARE_RENDER_ENV: &str = "COBDECK_FORCE_SOFTWARE";
 
 /// Marker line that separates the file-name list from content matches in
