@@ -143,6 +143,11 @@ pub struct TextField {
     anchor: Option<usize>,
     /// UTF-8 byte range currently owned by the IME composition.
     marked_range: Option<Range<usize>>,
+    /// The platform IME still owns input. Sogou can draw the pinyin in its own
+    /// popup and send an empty composition string. That is not the end of the
+    /// composition: Backspace and Enter must stay with the IME until it commits
+    /// or cancels, or they edit and submit the field's existing value instead.
+    ime_composition_active: bool,
     history: EditHistory,
     /// The last edit was a typed character, so the next one joins its undo step.
     typing: bool,
@@ -191,6 +196,7 @@ impl TextField {
             caret,
             anchor: None,
             marked_range: None,
+            ime_composition_active: false,
             history: EditHistory::default(),
             typing: false,
             multiline: false,
@@ -277,6 +283,7 @@ impl TextField {
         self.caret = 0;
         self.anchor = None;
         self.marked_range = None;
+        self.ime_composition_active = false;
         self.history = EditHistory::default();
         self.typing = false;
         cx.notify();
@@ -290,6 +297,7 @@ impl TextField {
         self.caret = self.value.len();
         self.anchor = None;
         self.marked_range = None;
+        self.ime_composition_active = false;
         self.history = EditHistory::default();
         self.typing = false;
         cx.notify();
@@ -350,7 +358,7 @@ impl TextField {
     /// Whether an IME composition owns the next Enter/Escape. Callers that
     /// commit on those keys must leave them to the input method first.
     pub fn is_composing(&self) -> bool {
-        self.marked_range.is_some()
+        ime_is_composing(self.ime_composition_active, self.marked_range.as_ref())
     }
 
     fn snapshot(&self) -> EditSnapshot {
@@ -367,6 +375,7 @@ impl TextField {
         self.caret = snapshot.caret.min(self.value.len());
         self.anchor = snapshot.anchor.map(|anchor| anchor.min(self.value.len()));
         self.marked_range = None;
+        self.ime_composition_active = false;
         self.reveal_trailing_text = false;
         self.typing = false;
     }
@@ -732,7 +741,7 @@ impl TextField {
     fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         // While an IME composition is active, the composition handler owns the
         // text. Let Windows finish the candidate before normal key editing.
-        if self.marked_range.is_some() {
+        if self.is_composing() {
             return;
         }
         let keystroke = &event.keystroke;
@@ -1266,13 +1275,17 @@ impl EntityInputHandler for TextField {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.marked_range.clone().map(|range| {
-            byte_to_utf16(&self.value, range.start)..byte_to_utf16(&self.value, range.end)
-        })
+        if let Some(range) = self.marked_range.as_ref() {
+            Some(byte_to_utf16(&self.value, range.start)..byte_to_utf16(&self.value, range.end))
+        } else {
+            let caret = byte_to_utf16(&self.value, floor_char_boundary(&self.value, self.caret));
+            self.ime_composition_active.then_some(caret..caret)
+        }
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.ime_composition_active = false;
         cx.notify();
     }
 
@@ -1301,6 +1314,7 @@ impl EntityInputHandler for TextField {
             self.typing = typed;
         }
         self.replace_range(range, text);
+        self.ime_composition_active = false;
         cx.notify();
     }
 
@@ -1327,7 +1341,8 @@ impl EntityInputHandler for TextField {
             self.history.record(self.snapshot(), false);
         }
         let end = self.replace_range(range.clone(), new_text);
-        self.marked_range = marked_range_after_composition(new_text, range.start..end);
+        self.ime_composition_active = true;
+        self.marked_range = (!new_text.is_empty()).then_some(range.start..end);
         self.typing = false;
         cx.notify();
     }
@@ -1574,11 +1589,8 @@ impl Render for TextField {
     }
 }
 
-/// Windows can clear or cancel an IME composition by sending an empty marked
-/// replacement. Treat that as the end of composition; otherwise every later
-/// key-down is routed back to the IME and never reaches the editor.
-fn marked_range_after_composition(new_text: &str, range: Range<usize>) -> Option<Range<usize>> {
-    (!new_text.is_empty()).then_some(range)
+fn ime_is_composing(active: bool, marked_range: Option<&Range<usize>>) -> bool {
+    active || marked_range.is_some()
 }
 
 impl TextField {
@@ -1704,13 +1716,11 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_composition_clears_the_marked_range() {
+    fn an_empty_ime_preedit_remains_an_active_composition() {
+        assert!(ime_is_composing(true, None));
         let range = 4..7;
-        assert_eq!(
-            marked_range_after_composition("x", range.clone()),
-            Some(range.clone())
-        );
-        assert_eq!(marked_range_after_composition("", range), None);
+        assert!(ime_is_composing(false, Some(&range)));
+        assert!(!ime_is_composing(false, None));
     }
 
     #[test]
