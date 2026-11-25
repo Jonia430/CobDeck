@@ -305,12 +305,14 @@ pub struct TerminalView {
     /// IME composition text that has not been committed. It is rendered at the
     /// shell cursor but never written to the PTY: the shell must receive only
     /// the final selected characters.
+    ///
+    /// It is display state only. Keys are never gated on a composition: the
+    /// platform already routes a key the IME owns to the IME (gpui-fast drops
+    /// `VK_PROCESSKEY` key-downs), so any `KeyDownEvent` that reaches this view
+    /// belongs to the terminal. A composition flag used to gate them here, and
+    /// a commit or cancel that left it set swallowed Backspace, Enter and the
+    /// arrows until the next typed character cleared it.
     ime_preedit: String,
-    /// The platform IME still owns input. Some Windows IMEs, including Sogou,
-    /// draw the pinyin in their own popup and report an empty composition
-    /// string here. The empty string must not end the composition, or Backspace
-    /// is forwarded to the shell and deletes already committed text.
-    ime_composition_active: bool,
     /// UTF-16 caret range inside `ime_preedit`, as reported by the platform.
     ime_preedit_selection: Option<Range<usize>>,
     /// Ctrl+F search input; `Some` while the box is open. It keeps its own
@@ -503,7 +505,6 @@ impl TerminalView {
             search_generation: 0,
             search_requested: std::time::Instant::now(),
             ime_preedit: String::new(),
-            ime_composition_active: false,
             ime_preedit_selection: None,
             search_field: None,
             search_placeholder: search_placeholder.into(),
@@ -570,12 +571,7 @@ impl TerminalView {
         (cell_width, line_height)
     }
 
-    fn ime_composing(&self) -> bool {
-        self.ime_composition_active || !self.ime_preedit.is_empty()
-    }
-
-    fn clear_ime_composition(&mut self) {
-        self.ime_composition_active = false;
+    fn clear_ime_preedit(&mut self) {
         self.ime_preedit.clear();
         self.ime_preedit_selection = None;
     }
@@ -698,7 +694,7 @@ impl TerminalView {
         if self.exit.is_some() {
             return Some("the process exited");
         }
-        if self.ime_composing() {
+        if !self.ime_preedit.is_empty() {
             return Some("an IME composition is active");
         }
         let Some(frame) = self.frame.as_ref() else {
@@ -950,7 +946,16 @@ impl TerminalView {
         // arrows never reach the text input path, so dropping them would make
         // the terminal ignore key repeat entirely. Printable characters still
         // fall through to WM_CHAR below, so repeats are not inserted twice.
-        if self.ime_composing() {
+        //
+        // A key the IME owns never arrives here: the platform sends it to the
+        // IME first (gpui-fast does not restore `VK_PROCESSKEY`), so whatever
+        // reaches this view belongs to the terminal. Never gate these keys on a
+        // composition flag: a commit that left the flag set used to swallow
+        // Backspace, Enter and the arrows until the next typed character.
+        // `prefer_character_input` is the platform saying the key is text
+        // input's (a dead key or an AltGr chord); that text arrives through
+        // WM_CHAR, so the key itself is not forwarded.
+        if event.prefer_character_input {
             return;
         }
         // The shell echoes a forwarded key in its next frame, and that frame
@@ -1682,7 +1687,7 @@ impl TerminalView {
             && !event.modifiers.shift
             && !event.modifiers.platform
             && !self.suppress_click_move
-            && !self.ime_composing()
+            && self.ime_preedit.is_empty()
             && self.exit.is_none();
         self.suppress_click_move = false;
         if click_moved {
@@ -1988,7 +1993,7 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        if !self.ime_composing() {
+        if self.ime_preedit.is_empty() {
             return None;
         }
         let start = utf16_to_byte(&self.ime_preedit, range_utf16.start)?;
@@ -2006,7 +2011,7 @@ impl EntityInputHandler for TerminalView {
         let range = self
             .ime_preedit_selection
             .clone()
-            .filter(|_| self.ime_composing())
+            .filter(|_| !self.ime_preedit.is_empty())
             .unwrap_or(0..0);
         Some(UTF16Selection {
             range,
@@ -2019,14 +2024,14 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        ime_marked_range(self.ime_composing(), &self.ime_preedit)
+        ime_marked_range(&self.ime_preedit)
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         // Ending a composition with no inline text removes no pixel; the
         // repaint it used to force was a full extra window pass per keystroke.
         let drawn = !self.ime_preedit.is_empty();
-        self.clear_ime_composition();
+        self.clear_ime_preedit();
         if drawn {
             cx.notify();
         }
@@ -2077,7 +2082,7 @@ impl EntityInputHandler for TerminalView {
                 self.refresh_suggestion();
             }
         }
-        self.clear_ime_composition();
+        self.clear_ime_preedit();
         if preedit_drawn || self.suggestion != suggestion_before {
             cx.notify();
         }
@@ -2104,10 +2109,9 @@ impl EntityInputHandler for TerminalView {
         {
             self.session.scroll_to_bottom();
         }
-        // An empty composition string is still a live composition. Sogou and
-        // similar IMEs can keep the pinyin in their own popup, leaving this
-        // text empty while they still own Backspace, Enter and Escape.
-        self.ime_composition_active = true;
+        // An empty composition string stays display-only, like ELYTerminal's
+        // marked text: Sogou and similar IMEs can keep the pinyin in their own
+        // popup and own Backspace/Enter there. No key is gated on this text.
         if self.ime_preedit.is_empty() {
             // A reminder left open before the IME started would cover the new
             // inline preedit and point at a prefix the user is about to
@@ -2590,10 +2594,11 @@ fn translate_mouse_button(button: gpui::MouseButton) -> Option<cob_term::MouseBu
     }
 }
 
-/// The range GPUI reports to the native IME. A live composition is marked even
-/// when its preedit is empty, so Windows keeps editing keys in the IME.
-fn ime_marked_range(composing: bool, preedit: &str) -> Option<Range<usize>> {
-    composing.then(|| 0..preedit.encode_utf16().count())
+/// The range GPUI reports to the native IME: the visible preedit, like
+/// ELYTerminal's marked text. Nothing is marked when the IME draws its pinyin
+/// in its own popup, which is display state only and never gates keys.
+fn ime_marked_range(preedit: &str) -> Option<Range<usize>> {
+    (!preedit.is_empty()).then(|| 0..preedit.encode_utf16().count())
 }
 
 /// Convert a UTF-16 offset from the platform input handler to a UTF-8 byte
@@ -3340,15 +3345,14 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_ime_composition_keeps_editing_and_commit_keys_marked() {
-        // Sogou can own the pinyin in its own popup and leave the application
-        // preedit empty. Reporting no marked range here sends Backspace to the
-        // shell and lets Enter submit the agent prompt instead of committing
-        // the pinyin through the IME.
-        assert_eq!(ime_marked_range(true, ""), Some(0..0));
-        assert_eq!(ime_marked_range(true, "shijie"), Some(0..6));
-        assert_eq!(ime_marked_range(false, ""), None);
-        assert_eq!(ime_marked_range(false, "shijie"), None);
+    fn the_marked_range_is_the_visible_ime_preedit() {
+        // Only an inline preedit is marked: it has to sit at the shell caret
+        // so the candidate window follows. When the IME draws its pinyin in
+        // its own popup (Sogou) the preedit is empty, nothing is marked, and
+        // the keys stay the platform's to route.
+        assert_eq!(ime_marked_range("shijie"), Some(0..6));
+        assert_eq!(ime_marked_range("中"), Some(0..1));
+        assert_eq!(ime_marked_range(""), None);
     }
 
     /// Printable keys are the ones GPUI turns into WM_CHAR; everything else

@@ -22,6 +22,7 @@
   - [ ] **Windows 11 + 搜狗输入法待验证（2026-11-23）**：同一组合态下按 `Enter` 必须由搜狗提交当前字母，不能发送 agent prompt；commit 完成后再按 `Enter` 才发送输入。同时回归微软拼音和英文键盘，确认组合态不会卡住。
     - 2026-11-24 已定位阻塞原因：GPUI 0.2.2 的 Windows 按键路径把 `VK_PROCESSKEY` 还原后交给应用，off-the-spot 的搜狗在组合态下收不到 Backspace/Enter（也不会发送 marked text）；在升级或补丁 gpui 之前，上面两项必然失败。根因、临时规避和上游修复见 [LIMITATIONS.md](LIMITATIONS.md) 的同名条目。
     - 2026-11-25 master 已换 gpui-fast 0.1.19（含该修复）：虚拟机 dev 构建中组合态 Backspace 已确认正常；`Enter` commit、微软拼音与英文键盘回归通过后勾选上面两项。
+    - 2026-11-25 终端面板改为 ELYTerminal 的模型：不再用组合态拦截按键，任何到达 `TerminalView` 的 `KeyDownEvent`（除 `prefer_character_input`）都发给 shell，`ime_preedit` 只负责绘制与候选窗定位。此前上一版在组合提交/取消后残留组合标志，会出现“输入结束后 Backspace/Enter/方向键突然失灵”。仍需人工回归：提交“你好”后立即按 Backspace 能删字、组合态 Backspace 只删拼音、Enter 由输入法提交。
   - [ ] **Windows 虚拟机 + 搜狗输入法逐键输入延迟待定位和优化（2026-11-23）**：用户报告 CobDeck 输入明显卡顿，而同机 VS Code 流畅。2026-11-24 代码复查修了两处应用层问题（软渲染适配器判定、输入路径的冗余整窗重绘），并在本 VM 做了逐键采样与帧成本测量；理由与限制见 [PERF-NO-GPU-2026-11-12.md](PERF-NO-GPU-2026-11-12.md) §5，复现、采样与验收项见 [PERF-VERIFY.md](PERF-VERIFY.md) 的「Windows VM + 搜狗输入法逐键延迟」。
 - [ ] 按键 release/repeat：目前只发 press，`REPORT_EVENTS` 程序收不到抬起事件；需要 UI 补事件或把编码路由进 actor。
 - [ ] DEC 66 / modifyOtherKeys 未进 `Modes`，encoder 这两项保持库默认。

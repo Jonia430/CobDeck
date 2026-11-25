@@ -69,6 +69,7 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1 -Phases preview,big
 - [ ] 开启 `RUST_LOG=cobdeck=debug`、`COBDECK_FRAME_BUDGET=1`、`COBDECK_FRAME_TRACE=1`，记录 `renderer`、frame interval、render/UI CPU、terminal paint，以及一次按键触发多少帧（第 2 条的 vsync 重提交会体现为输入后约 1 秒内持续出帧）。
 - [ ] 验收：连续输入几十个拼音字符时无肉眼停顿，候选窗口紧跟文本光标，按键顺序不丢不乱；frame trace 不应显示每个输入字符触发额外的整窗重绘风暴。
 - [ ] 老问题回归：搜狗空组合态下 `Backspace` 只删拼音、`Enter` 由输入法提交，不误删已上屏文本（`a0bce3a`）。
+- [ ] 组合结束回归（2026-11-25）：提交或取消一段中文组合后立即按 `Backspace`/`Enter`/方向键必须有效（上一版会因残留组合标志被静默丢弃，终端面板现与 ELYTerminal 一样不再用组合态拦截按键）；同时确认组合态中这些键仍由输入法消费。
 
 ### gpui-fast 软渲染分支验证（2026-11-24）
 
