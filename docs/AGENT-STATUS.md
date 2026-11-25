@@ -307,6 +307,7 @@ OSC 7501 ; {"status":"blocked","label":"..."} BEL
 `finished_unread` 的规范：
 
 - 只有已归属 Agent 从 `Working / Thinking / Waiting / Blocked` 进入 `Idle` 时才置位；
+- **该活动段必须是真实的一轮工作**：由用户输入、OSC 7501、屏幕清单或可见审批开始；Agent 启动时打印 splash 触发的通用输出启发式 `Working` 不算（否则启动后停在空闲提示符也会显示绿色）；
 - `Starting → Idle` 不算完成；
 - 新一轮活动、Agent 变化、pane 退出和 `MarkSeen` 清除；
 - UI 在 pane 可见或访问其 workspace 时调用 `MarkSeen`；
@@ -404,7 +405,7 @@ Agent 屏幕清单范围冻结在 Herdr 内置的 6 个；其他 Agent 仍可由
 - 没有适用 manifest 时为 `Unknown`，有清单但无规则命中时才为 `Idle`。
 - `Skip` 规则保持上一状态，不把 `/btw`、transcript viewer 等覆盖层钉死或提前清空。
 - `Working → Idle` 的普通屏幕需要 3 次观察/最多 700ms；显式 blocker 立即发布。
-- `finished_unread` 只由已归属 Agent 的活动后结束置位，`MarkSeen` 和下一轮工作清除。
+- `finished_unread` 只由已归属 Agent 的**真实工作段**（用户输入或可信来源开始）结束后置位；启动 splash 的启发式 `Working` 不算，`MarkSeen` 和下一轮工作清除。
 - SSH `Unavailable` 不清除归属；`Snapshot(None)` 清除归属；不得跨会话命中 Agent。
 - Explain 面板能显示归属、状态、判定层、manifest、命中的屏幕规则和在线上报年龄。
 

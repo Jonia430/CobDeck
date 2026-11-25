@@ -75,12 +75,19 @@ impl StatusForm {
                 .size(px(*diameter))
                 .flex_shrink_0()
                 .rounded_full()
-                .bg(gpui::rgba(paint.theme.tone(paint.tone)))
+                .bg(dot_color(paint.theme, paint.tone))
                 .opacity(paint.phase.opacity)
                 .into_any_element(),
             Self::Custom(form) => form.render(paint),
         }
     }
+}
+
+/// The dot's opaque colour. A [`Tone`] is `0xRRGGBB`; `gpui::rgba(hex)` would
+/// read the blue channel as alpha and paint a translucent teal, which made
+/// every status dot look green. `rgb` keeps the hue and alpha 1.
+fn dot_color(theme: &ThemeSnapshot, tone: Tone) -> gpui::Rgba {
+    gpui::rgb(theme.tone(tone))
 }
 
 /// Everything that decides what a mark looks like.
@@ -123,6 +130,9 @@ pub(crate) struct StatusMarkView {
     animate: bool,
     step: u64,
     task: Option<Task<()>>,
+    /// Test-only: the tone the last render painted.
+    #[cfg(test)]
+    last_rendered: Option<Tone>,
 }
 
 impl StatusMarkView {
@@ -132,6 +142,8 @@ impl StatusMarkView {
             animate,
             step: 0,
             task: None,
+            #[cfg(test)]
+            last_rendered: None,
         };
         view.restart(cx);
         view
@@ -184,7 +196,10 @@ impl StatusMarkView {
 impl Render for StatusMarkView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
-        MARK_RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            MARK_RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.last_rendered = Some(self.spec.tone);
+        }
         let phase = if self.animate && self.spec.motion != StatusMotion::Steady {
             self.spec.motion.sample(self.step)
         } else {
@@ -211,6 +226,41 @@ mod tests {
     use super::{StatusForm, StatusMarkSpec, StatusMarkView};
     use crate::theme::Tone;
     use crate::ui::motion::StatusMotion;
+
+    /// The theme's tone is `0xRRGGBB`. Reading it with `gpui::rgba` treats the
+    /// blue channel as alpha and every dot turns translucent teal; the
+    /// working pulse then looked like a green blink.
+    #[test]
+    fn a_status_dot_is_opaque_and_keeps_its_hue() {
+        let theme = crate::theme::snapshot();
+        for tone in [
+            Tone::Accent,
+            Tone::Danger,
+            Tone::Warn,
+            Tone::Info,
+            Tone::Success,
+            Tone::Muted,
+        ] {
+            let colour = super::dot_color(&theme, tone);
+            assert_eq!(colour.a, 1.0, "{tone:?} must be opaque");
+            let hex = theme.tone(tone);
+            assert_eq!(
+                (colour.r * 255.0).round() as u32,
+                (hex >> 16) & 0xff,
+                "{tone:?} red"
+            );
+            assert_eq!(
+                (colour.g * 255.0).round() as u32,
+                (hex >> 8) & 0xff,
+                "{tone:?} green"
+            );
+            assert_eq!(
+                (colour.b * 255.0).round() as u32,
+                hex & 0xff,
+                "{tone:?} blue"
+            );
+        }
+    }
 
     #[test]
     fn the_same_visible_spec_updates_nothing() {
@@ -364,6 +414,64 @@ mod tests {
             self.renders.set(self.renders.get().saturating_add(1));
             div().w(px(40.0)).h(px(40.0)).child(self.mark.clone())
         }
+    }
+
+    struct ToneProbe {
+        mark: gpui::Entity<StatusMarkView>,
+        tone: Rc<Cell<Tone>>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for ToneProbe {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get().saturating_add(1));
+            let spec = StatusMarkSpec::dot(self.tone.get(), StatusMotion::Steady, 0, 6.0);
+            self.mark.update(cx, |view, cx| view.set(spec, false, cx));
+            div().w(px(40.0)).h(px(40.0)).child(self.mark.clone())
+        }
+    }
+
+    /// Rows set the mark's spec from inside their own `Render`. The mark must
+    /// still paint the new tone; a `set` whose notify is lost would leave the
+    /// old colour (the bug where idle dots stayed green) on screen.
+    #[gpui::test]
+    fn a_spec_set_during_render_repaints_the_mark(cx: &mut TestAppContext) {
+        let tone = Rc::new(Cell::new(Tone::Success));
+        let renders = Rc::new(Cell::new(0));
+        let slot: Rc<std::cell::RefCell<Option<gpui::Entity<StatusMarkView>>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let window = cx.open_window(gpui::size(px(40.0), px(40.0)), {
+            let tone = tone.clone();
+            let renders = renders.clone();
+            let slot = slot.clone();
+            move |_, cx| {
+                let mark = cx.new(|cx| {
+                    StatusMarkView::new(
+                        StatusMarkSpec::dot(Tone::Success, StatusMotion::Steady, 0, 6.0),
+                        false,
+                        cx,
+                    )
+                });
+                *slot.borrow_mut() = Some(mark.clone());
+                ToneProbe {
+                    mark,
+                    tone,
+                    renders,
+                }
+            }
+        });
+        cx.run_until_parked();
+        let mark = slot.borrow().clone().expect("the probe created its mark");
+        assert!(mark.read_with(cx, |view, _| view.last_rendered) == Some(Tone::Success));
+
+        tone.set(Tone::Muted);
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+
+        assert!(
+            mark.read_with(cx, |view, _| view.last_rendered) == Some(Tone::Muted),
+            "a spec set during the row's render must repaint the mark"
+        );
     }
 
     /// The point of the entity boundary: stepping the pulse must repaint the

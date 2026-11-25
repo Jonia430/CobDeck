@@ -133,11 +133,12 @@ impl Capture {
             None => report.push_str("cursor: none\n"),
         }
         report.push_str(&format!(
-            "agent: {:?} source: {:?} status: {:?} reason: {:?}\n",
+            "agent: {:?} source: {:?} status: {:?} reason: {:?} finished_unread: {}\n",
             meta.agent.as_ref().map(|agent| agent.id.as_str()),
             meta.agent_source,
             meta.status,
             meta.diagnostics.reason,
+            meta.finished_unread,
         ));
         report.push_str(&format!(
             "diagnostics: has_manifest={} rule={:?} visible_idle={} visible_blocker={} visible_working={}\n",

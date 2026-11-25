@@ -4203,10 +4203,10 @@ fn status_blinks(status: SessionStatus) -> bool {
 }
 
 /// A tab aggregates several panes. Red attention outranks yellow working, so
-/// a mixed tab is red and must stay steady; only an otherwise working tab
-/// pulses.
-fn tab_indicator_blinks(attention: bool, working: bool) -> bool {
-    working && !attention
+/// a mixed tab is red and must stay steady; only an otherwise actual Work
+/// (not Thinking) tab pulses.
+fn tab_indicator_blinks(attention: bool, blinking: bool) -> bool {
+    blinking && !attention
 }
 
 /// True when the side of a file that a generated Git view represents no
@@ -5782,6 +5782,67 @@ mod tests {
             line,
             column,
         }
+    }
+
+    #[test]
+    fn tab_indicator_ranks_attention_over_working_over_finished() {
+        use crate::ui::motion::StatusMotion;
+        use shell::tab_indicator;
+
+        let steady = StatusMotion::Steady;
+        let working = StatusMotion::WORKING;
+        assert_eq!(
+            tab_indicator(false, false, false, false, 1, 0),
+            (theme::Tone::Muted, steady),
+            "a quiet, agentless tab uses the muted marker"
+        );
+        assert_eq!(
+            tab_indicator(false, true, true, false, 1, 0),
+            (theme::Tone::Warn, working),
+            "work is the one blinking state"
+        );
+        assert_eq!(
+            tab_indicator(false, true, false, false, 1, 0),
+            (theme::Tone::Warn, steady),
+            "thinking is yellow but steady, like the session row"
+        );
+        assert_eq!(
+            tab_indicator(true, true, true, false, 2, 0),
+            (theme::Tone::Danger, steady),
+            "attention outranks work and must stay steady"
+        );
+        assert_eq!(
+            tab_indicator(false, false, false, true, 1, 0),
+            (theme::Tone::Success, steady),
+            "a finished unread result is green and steady"
+        );
+        assert_eq!(
+            tab_indicator(false, false, false, false, 1, 1),
+            (theme::Tone::Danger, steady),
+            "a tab whose panes all exited is red"
+        );
+        assert_eq!(
+            tab_indicator(false, false, false, false, 0, 0),
+            (theme::Tone::Muted, steady),
+            "a tab with no panes uses the muted marker"
+        );
+        assert!(
+            status_blinks(SessionStatus::Working) && !status_blinks(SessionStatus::Thinking),
+            "only Work blinks; Thinking is a steady yellow"
+        );
+    }
+
+    #[test]
+    fn the_workspace_dot_colour_is_opaque() {
+        // `Tone` is 0xRRGGBB. The workspace/session indicators resolve it with
+        // `rgba` here (which is `rgb`); using gpui's `rgba` would read blue as
+        // alpha and turn every dot translucent teal.
+        let hex = crate::theme::snapshot().tone(theme::Tone::Success);
+        let colour = rgba(hex);
+        assert_eq!(colour.a, 1.0);
+        assert_eq!((colour.r * 255.0).round() as u32, (hex >> 16) & 0xff);
+        assert_eq!((colour.g * 255.0).round() as u32, (hex >> 8) & 0xff);
+        assert_eq!((colour.b * 255.0).round() as u32, hex & 0xff);
     }
 
     #[test]

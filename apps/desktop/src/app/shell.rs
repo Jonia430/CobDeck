@@ -12,6 +12,38 @@ use super::*;
 use crate::ui::motion::StatusMotion;
 use crate::ui::status_mark::StatusMarkSpec;
 
+/// A tab's status colour and motion. Attention is red and steady, a working
+/// tab pulses yellow, a finished-and-unread result is steady green, and a
+/// quiet tab (no agent, or an idle agent with nothing unread) uses the muted
+/// marker. Pure so the precedence and the one blinking rule are testable
+/// without a window.
+pub(super) fn tab_indicator(
+    attention: bool,
+    working: bool,
+    blinking: bool,
+    finished: bool,
+    panes: usize,
+    exited: usize,
+) -> (theme::Tone, StatusMotion) {
+    let tone = if attention {
+        theme::Tone::Danger
+    } else if working {
+        theme::Tone::Warn
+    } else if finished {
+        theme::Tone::Success
+    } else if panes > 0 && exited == panes {
+        theme::Tone::Danger
+    } else {
+        theme::Tone::Muted
+    };
+    let motion = if tab_indicator_blinks(attention, blinking) {
+        StatusMotion::WORKING
+    } else {
+        StatusMotion::Steady
+    };
+    (tone, motion)
+}
+
 fn sidebar_targets_match(left: &SidebarDropTarget, right: &SidebarDropTarget) -> bool {
     match (left, right) {
         (SidebarDropTarget::Host { id: left, .. }, SidebarDropTarget::Host { id: right, .. }) => {
@@ -288,12 +320,14 @@ impl CobDeckApp {
     }
 
     /// The dot before a tab label. It folds the tab's Agent panes into the
-    /// same priority as a workspace row — blocked (red) > working (yellow,
-    /// blinking) > finished and unread (green) — and keeps the accent marker,
-    /// or the red "every pane exited" marker, for a tab without Agent activity.
+    /// same priority as a workspace row — blocked (red, steady) > working
+    /// (yellow; Work blinks, Thinking stays lit) > finished and unread (green)
+    /// — and keeps the muted marker for a quiet tab (no agent, or an idle
+    /// agent), or the red "every pane exited" marker.
     fn tab_status_indicator(&self, tab: &TabLayout, cx: &mut Context<Self>) -> AnyElement {
         let mut attention = false;
         let mut working = false;
+        let mut blinking = false;
         let mut finished = false;
         let mut panes = 0usize;
         let mut exited = 0usize;
@@ -315,6 +349,7 @@ impl CobDeckApp {
                 }
                 SessionStatus::Working => {
                     working = true;
+                    blinking = true;
                 }
                 SessionStatus::Thinking => working = true,
                 _ => {}
@@ -326,22 +361,7 @@ impl CobDeckApp {
                 finished = true;
             }
         }
-        let tone = if attention {
-            theme::Tone::Danger
-        } else if working {
-            theme::Tone::Warn
-        } else if finished {
-            theme::Tone::Success
-        } else if panes > 0 && exited == panes {
-            theme::Tone::Danger
-        } else {
-            theme::Tone::Accent
-        };
-        let motion = if tab_indicator_blinks(attention, working) {
-            StatusMotion::WORKING
-        } else {
-            StatusMotion::Steady
-        };
+        let (tone, motion) = tab_indicator(attention, working, blinking, finished, panes, exited);
         let mark = self.columns.tab_marks.borrow().get(&tab.id).cloned();
         if let Some(mark) = mark {
             mark.update(cx, |view, cx| {

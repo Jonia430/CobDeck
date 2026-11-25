@@ -214,6 +214,13 @@ pub struct StatusTracker {
     agent_source: Option<AgentSource>,
     /// See [`SessionMeta::finished_unread`].
     finished_unread: bool,
+    /// The current active stretch is a real turn: the user typed into the
+    /// agent, or a trusted report/manifest showed work. The startup output
+    /// heuristic alone does not count, or every agent that prints its splash
+    /// would mark itself finished before the first prompt.
+    worked: bool,
+    /// User input arrived since the current agent was attributed.
+    user_input_since_agent: bool,
     activity: [u64; ACTIVITY_BUCKETS],
     activity_second: u64,
     waiting: bool,
@@ -256,6 +263,8 @@ impl StatusTracker {
             agent: None,
             agent_source: None,
             finished_unread: false,
+            worked: false,
+            user_input_since_agent: false,
             activity: [0; ACTIVITY_BUCKETS],
             activity_second: now_ms / 1000,
             waiting: false,
@@ -485,6 +494,12 @@ impl StatusTracker {
         self.waiting = false;
         self.pending_idle_since = None;
         self.pending_idle_confirmations = 0;
+        if self.agent.is_some() {
+            // A prompt typed into the agent starts a turn the user is owed a
+            // result for; input into a bare shell does not.
+            self.user_input_since_agent = true;
+            self.worked = true;
+        }
         self.set_status(SessionStatus::Working, now_ms);
         MetaChange {
             status: before != self.status,
@@ -508,6 +523,8 @@ impl StatusTracker {
         self.waiting = false;
         // The pane is gone; there is no result to look at any more.
         self.finished_unread = false;
+        self.worked = false;
+        self.user_input_since_agent = false;
         // The screen evidence described a live process; keeping it would make
         // "explain state" show a working or blocked agent that is gone.
         self.diagnostics.reason = StatusReason::Exited;
@@ -552,8 +569,11 @@ impl StatusTracker {
         self.pending_idle_since = None;
         self.pending_idle_confirmations = 0;
         // A different agent (or none) owns the pane now; a result from the
-        // previous one must not survive.
+        // previous one must not survive, and a turn starts only from input or
+        // trusted evidence after this point.
         self.finished_unread = false;
+        self.worked = false;
+        self.user_input_since_agent = false;
         MetaChange {
             agent: changed,
             finished: before_finished,
@@ -632,6 +652,28 @@ impl StatusTracker {
         self.status = status;
         self.status_since_ms = now_ms;
         self.note_turn_end(before);
+        if matches!(
+            status,
+            SessionStatus::Working
+                | SessionStatus::Thinking
+                | SessionStatus::Waiting
+                | SessionStatus::Blocked
+        ) && self.turn_is_real()
+        {
+            self.worked = true;
+        }
+    }
+
+    /// Whether the current active stretch came from the user or a trusted
+    /// source, rather than the generic output heuristic's startup transient.
+    fn turn_is_real(&self) -> bool {
+        self.user_input_since_agent
+            || matches!(
+                self.diagnostics.reason,
+                StatusReason::Integration
+                    | StatusReason::ScreenManifest
+                    | StatusReason::VisibleBlocker
+            )
     }
 
     /// Maintain the "finished, results ready" latch across a status change.
@@ -641,17 +683,15 @@ impl StatusTracker {
     /// turn (working, thinking, waiting or blocked) supersedes an unread
     /// result, because the user is clearly interacting with that pane again.
     fn note_turn_end(&mut self, before: SessionStatus) {
+        let before_active = matches!(
+            before,
+            SessionStatus::Working
+                | SessionStatus::Thinking
+                | SessionStatus::Waiting
+                | SessionStatus::Blocked
+        );
         match self.status {
-            SessionStatus::Idle
-                if self.agent.is_some()
-                    && matches!(
-                        before,
-                        SessionStatus::Working
-                            | SessionStatus::Thinking
-                            | SessionStatus::Waiting
-                            | SessionStatus::Blocked
-                    ) =>
-            {
+            SessionStatus::Idle if self.agent.is_some() && self.worked && before_active => {
                 self.finished_unread = true;
             }
             SessionStatus::Working
@@ -661,6 +701,18 @@ impl StatusTracker {
                 self.finished_unread = false;
             }
             _ => {}
+        }
+        if !matches!(
+            self.status,
+            SessionStatus::Working
+                | SessionStatus::Thinking
+                | SessionStatus::Waiting
+                | SessionStatus::Blocked
+        ) {
+            // The turn, if there was one, is over; the next one starts from
+            // fresh input or trusted evidence.
+            self.worked = false;
+            self.user_input_since_agent = false;
         }
     }
 
@@ -1082,8 +1134,8 @@ mod tests {
         tracker.set_status(SessionStatus::Idle, 100);
         assert!(!tracker.snapshot().finished_unread);
 
-        // Working -> Idle is.
-        tracker.set_status(SessionStatus::Working, 200);
+        // A turn the user starts ends in a result.
+        tracker.input(150);
         tracker.set_status(SessionStatus::Idle, 300);
         assert!(tracker.snapshot().finished_unread);
         assert!(tracker.mark_seen().finished);
@@ -1094,20 +1146,53 @@ mod tests {
         );
 
         // A blocked turn the user resolves also ends in a readable result.
+        tracker.input(350);
         tracker.set_status(SessionStatus::Blocked, 400);
         assert!(!tracker.snapshot().finished_unread);
         tracker.set_status(SessionStatus::Idle, 500);
         assert!(tracker.snapshot().finished_unread);
 
         // Starting a new turn supersedes the unread result.
+        tracker.input(550);
         tracker.set_status(SessionStatus::Working, 600);
         assert!(!tracker.snapshot().finished_unread);
+    }
+
+    #[test]
+    fn the_startup_output_heuristic_is_not_a_finished_turn() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+
+        // Before the manifest's idle screen arrives, the splash output makes
+        // the generic heuristic run for a moment. That is not a user turn.
+        tracker.diagnostics.reason = StatusReason::Heuristic;
+        tracker.set_status(SessionStatus::Working, 100);
+        tracker.diagnostics.reason = StatusReason::ScreenManifest;
+        tracker.set_status(SessionStatus::Idle, 200);
+
+        assert!(
+            !tracker.snapshot().finished_unread,
+            "an agent's splash output must not mark it finished"
+        );
+    }
+
+    #[test]
+    fn a_manifest_working_screen_is_a_real_turn_without_input() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        // An agent started with an initial prompt works without a later input.
+        tracker.diagnostics.reason = StatusReason::ScreenManifest;
+        tracker.set_status(SessionStatus::Working, 100);
+        tracker.set_status(SessionStatus::Idle, 200);
+        assert!(tracker.snapshot().finished_unread);
     }
 
     #[test]
     fn replacing_or_exiting_the_agent_clears_the_finished_latch() {
         let mut tracker = StatusTracker::new("claude", 0);
         tracker.set_agent(Some(claude_agent()), None);
+        tracker.diagnostics.reason = StatusReason::Heuristic;
+        tracker.input(50);
         tracker.set_status(SessionStatus::Working, 100);
         tracker.set_status(SessionStatus::Idle, 200);
         assert!(tracker.snapshot().finished_unread);
@@ -1117,6 +1202,8 @@ mod tests {
         assert!(!tracker.snapshot().finished_unread);
 
         tracker.set_agent(Some(claude_agent()), None);
+        tracker.diagnostics.reason = StatusReason::Heuristic;
+        tracker.input(250);
         tracker.set_status(SessionStatus::Working, 300);
         tracker.set_status(SessionStatus::Idle, 400);
         assert!(tracker.snapshot().finished_unread);
