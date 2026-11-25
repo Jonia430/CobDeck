@@ -825,6 +825,14 @@ impl CobDeckApp {
                 } else {
                     self.tree.explorer.selected_paths()
                 });
+                let compare_paths = Rc::new(self.tree.explorer.selected_paths_in_selection_order());
+                let can_compare = compare_paths.len() == 2
+                    && compare_paths.iter().all(|path| {
+                        self.tree
+                            .explorer
+                            .find(path)
+                            .is_some_and(|node| !node.is_dir())
+                    });
                 let can_copy = !selected_paths.is_empty();
                 let can_paste = self
                     .file_clipboard
@@ -874,6 +882,20 @@ impl CobDeckApp {
                     can_paste,
                     move |this, _window, cx| {
                         this.paste_files(paste_destination.clone(), cx);
+                    },
+                    cx,
+                ));
+                let compare_paths_for_action = compare_paths.clone();
+                items.push(self.context_item_enabled(
+                    "ctx-files-compare",
+                    self.tr("Compare Selected", "对比选中"),
+                    false,
+                    can_compare,
+                    move |this, _window, cx| {
+                        let [left, right] = compare_paths_for_action.as_slice() else {
+                            return;
+                        };
+                        this.open_file_comparison(left, right, cx);
                     },
                     cx,
                 ));

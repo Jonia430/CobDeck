@@ -213,6 +213,13 @@ pub(super) struct ServiceRawFile {
     pub eol: LineEnding,
 }
 
+/// One side of a file-to-file comparison. Unlike a Git diff, this only needs
+/// the original bytes and whether the backend had to truncate the read.
+pub(super) struct ServiceComparisonFile {
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+}
+
 #[derive(Clone)]
 pub(super) enum FilesService {
     Local(LocalFs),
@@ -534,6 +541,30 @@ impl FilesService {
                         etag: file.etag,
                         encoding: file.encoding,
                         eol: file.eol,
+                    })
+                })
+            }
+        }
+    }
+
+    /// Read one side of a file-to-file comparison. Local files keep their raw
+    /// bytes so encoding, line endings and binary detection match the file on
+    /// disk; remote files reuse the SFTP read already used by the editor.
+    pub(super) fn read_comparison_file(&self, path: &str) -> FsReply<ServiceComparisonFile> {
+        match self {
+            Self::Local(fs) => {
+                FsReply::Ready(fs.read_bytes(path).map(|bytes| ServiceComparisonFile {
+                    bytes,
+                    truncated: false,
+                }))
+            }
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move {
+                    fs.read_file(&path).await.map(|file| ServiceComparisonFile {
+                        bytes: file.bytes,
+                        truncated: file.truncated,
                     })
                 })
             }

@@ -490,6 +490,22 @@ impl LocalFs {
         })
     }
 
+    /// Read the original bytes of a file for a byte-exact comparison. This
+    /// follows the same containment and size rules as [`Self::read_file`].
+    pub fn read_bytes(&self, relative: &str) -> Result<Vec<u8>, FsError> {
+        let (path, abs) = self.resolve_read(relative)?;
+        let metadata = fs::metadata(&abs)?;
+        if metadata.is_dir() {
+            return Err(FsError::IsDirectory(path));
+        }
+        if metadata.len() > READ_LIMIT {
+            return Err(FsError::TooLarge(path));
+        }
+        let mut bytes = Vec::new();
+        File::open(&abs)?.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
     pub fn write_file(
         &self,
         relative: &str,
@@ -1813,6 +1829,7 @@ mod tests {
         let first = fs.write_file("note.txt", "hello\n", None, true).unwrap();
         let read = fs.read_file("note.txt").unwrap();
         assert_eq!(read.text, "hello\n");
+        assert_eq!(fs.read_bytes("note.txt").unwrap(), b"hello\n");
         assert_eq!(read.etag, first.etag);
         let updated = fs
             .write_file("note.txt", "hello world\n", Some(&first.etag), false)

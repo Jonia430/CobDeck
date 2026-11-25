@@ -520,6 +520,9 @@ pub struct FileDiff {
     pub path: String,
     pub old_path: String,
     pub staged: bool,
+    /// This compares two files on one side-by-side canvas instead of showing
+    /// a Git baseline against a working/index side.
+    pub is_comparison: bool,
     pub old_exists: bool,
     pub new_exists: bool,
     /// Git file modes (`0o100644`, `0o100755`, `0o120000`). `None` means the
@@ -618,6 +621,7 @@ impl FileDiff {
             path: path.to_string(),
             old_path: old_path.to_string(),
             staged,
+            is_comparison: false,
             old_exists: old.is_some(),
             new_exists: new.is_some(),
             old_mode: old.map(|_| 0o100644),
@@ -670,6 +674,20 @@ impl FileDiff {
         diff.deletions = deletions;
         diff.rows = rows;
         diff.hunks = hunks;
+        diff
+    }
+
+    /// Build a user-selected two-file comparison. `path` is the right side and
+    /// `old_path` is the left side.
+    pub fn compare(
+        path: &str,
+        old_path: &str,
+        old: Option<&[u8]>,
+        new: Option<&[u8]>,
+        truncated: bool,
+    ) -> Self {
+        let mut diff = Self::build(path, old_path, false, old, new, truncated);
+        diff.is_comparison = true;
         diff
     }
 
@@ -4223,6 +4241,23 @@ mod tests {
             patch.contains("+two\n\\ No newline at end of file\n"),
             "{patch}"
         );
+    }
+
+    #[test]
+    fn a_file_comparison_keeps_the_selected_left_and_right_order() {
+        let diff = FileDiff::compare(
+            "right.txt",
+            "left.txt",
+            Some(b"left\n"),
+            Some(b"right\n"),
+            false,
+        );
+        assert!(diff.is_comparison);
+        assert_eq!(diff.old_path, "left.txt");
+        assert_eq!(diff.path, "right.txt");
+        assert_eq!(diff.old_lines, vec!["left"]);
+        assert_eq!(diff.new_lines, vec!["right"]);
+        assert_eq!(diff.hunks.len(), 1);
     }
 
     #[test]

@@ -165,6 +165,9 @@ pub struct VisibleRow {
 pub struct ExplorerState {
     nodes: Vec<ExplorerNode>,
     selection: BTreeSet<String>,
+    /// Selection order for actions that need user intent rather than path
+    /// order. Compare Selected uses the first two entries as left and right.
+    selection_order: Vec<String>,
     /// The path a shift-click range starts from.
     anchor: Option<String>,
     sort: SortOrder,
@@ -191,6 +194,7 @@ impl Default for ExplorerState {
         Self {
             nodes: Vec::new(),
             selection: BTreeSet::new(),
+            selection_order: Vec::new(),
             anchor: None,
             sort: SortOrder::Default,
             filter: String::new(),
@@ -528,6 +532,8 @@ impl ExplorerState {
     pub fn select_only(&mut self, path: &str) {
         self.selection.clear();
         self.selection.insert(path.to_string());
+        self.selection_order.clear();
+        self.selection_order.push(path.to_string());
         self.anchor = Some(path.to_string());
         self.touch_selection();
     }
@@ -535,6 +541,9 @@ impl ExplorerState {
     pub fn toggle_selection(&mut self, path: &str) {
         if !self.selection.remove(path) {
             self.selection.insert(path.to_string());
+            self.selection_order.push(path.to_string());
+        } else {
+            self.selection_order.retain(|selected| selected != path);
         }
         self.anchor = Some(path.to_string());
         self.touch_selection();
@@ -555,12 +564,25 @@ impl ExplorerState {
         };
         self.selection.clear();
         self.selection.extend(ordered[lo..=hi].iter().cloned());
+        self.selection_order.clear();
+        let range = &ordered[lo..=hi];
+        if range.len() == 2 {
+            // A two-row Shift selection still has a meaningful first entry:
+            // the row the user was on before Shift-clicking.
+            self.selection_order.push(anchor.to_string());
+            if let Some(other) = range.iter().find(|path| path.as_str() != anchor) {
+                self.selection_order.push(other.clone());
+            }
+        } else {
+            self.selection_order.extend(range.iter().cloned());
+        }
         self.anchor = Some(target.to_string());
         self.touch_selection();
     }
 
     pub fn clear_selection(&mut self) {
         self.selection.clear();
+        self.selection_order.clear();
         self.anchor = None;
         self.touch_selection();
     }
@@ -659,11 +681,20 @@ impl ExplorerState {
         self.selection.iter().cloned().collect()
     }
 
+    /// Selected paths in the order the user selected them. This is separate
+    /// from [`Self::selected_paths`], whose stable path order is useful for
+    /// copy and file operations but would make Compare Selected directional
+    /// in an arbitrary lexicographic order.
+    pub fn selected_paths_in_selection_order(&self) -> Vec<String> {
+        self.selection_order.clone()
+    }
+
     /// Select every row currently visible, matching Explorer's `Ctrl+A`.
     /// Collapsed descendants are not selected.
     pub fn select_all_visible(&mut self) {
         let rows = self.visible_rows();
         self.selection = rows.iter().map(|row| row.path.clone()).collect();
+        self.selection_order = rows.iter().map(|row| row.path.clone()).collect();
         self.anchor = rows.first().map(|row| row.path.clone());
         self.touch_selection();
     }
@@ -697,7 +728,12 @@ impl ExplorerState {
     fn prune_selection(&mut self) {
         let mut existing = BTreeSet::new();
         collect_paths(&self.nodes, &mut existing);
+        let before = self.selection.len();
         self.selection.retain(|path| existing.contains(path));
+        self.selection_order.retain(|path| existing.contains(path));
+        if self.selection.len() != before {
+            self.touch_selection();
+        }
         if self
             .anchor
             .as_ref()
@@ -1382,10 +1418,12 @@ mod tests {
         assert!(state.is_selected("a"));
         state.toggle_selection("b");
         assert!(state.is_selected("b"));
+        assert_eq!(state.selected_paths_in_selection_order(), vec!["a", "b"]);
         state.toggle_selection("a");
         assert!(!state.is_selected("a"));
         assert_eq!(state.selected_count(), 1);
         assert_eq!(state.single_selection(), Some("b"));
+        assert_eq!(state.selected_paths_in_selection_order(), vec!["b"]);
 
         let ordered = vec![
             "a".to_string(),
@@ -1395,8 +1433,36 @@ mod tests {
         ];
         state.select_range(&ordered, "d", "b");
         assert_eq!(state.selected_paths(), vec!["b", "c", "d"]);
+        assert_eq!(
+            state.selected_paths_in_selection_order(),
+            vec!["b", "c", "d"]
+        );
         assert_eq!(state.anchor_path(), Some("b"));
         assert_eq!(state.single_selection(), None);
+    }
+
+    #[test]
+    fn selection_order_is_independent_of_path_order() {
+        let mut state = ExplorerState::new();
+        state.select_only("z.txt");
+        state.toggle_selection("a.txt");
+        assert_eq!(state.selected_paths(), vec!["a.txt", "z.txt"]);
+        assert_eq!(
+            state.selected_paths_in_selection_order(),
+            vec!["z.txt", "a.txt"]
+        );
+
+        let mut state = ExplorerState::new();
+        let ordered = ["a.txt", "b.txt", "c.txt"]
+            .iter()
+            .map(|path| path.to_string())
+            .collect::<Vec<_>>();
+        state.select_only("c.txt");
+        state.select_range(&ordered, "c.txt", "b.txt");
+        assert_eq!(
+            state.selected_paths_in_selection_order(),
+            vec!["c.txt", "b.txt"]
+        );
     }
 
     #[test]

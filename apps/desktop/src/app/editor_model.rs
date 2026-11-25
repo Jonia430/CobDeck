@@ -227,7 +227,14 @@ pub(super) fn diff_max_columns(diff: &FileDiff) -> usize {
 /// Display label for an editor tab. Diff tabs carry a generated path prefix,
 /// so only the file name and a diff marker are shown.
 pub(super) fn editor_tab_label(file: &OpenFile) -> String {
-    if let Some(rest) = file.path.strip_prefix("diff (staged): ") {
+    if let Some(rest) = file.path.strip_prefix("compare: ") {
+        let (left, right) = rest.split_once(" ↔ ").unwrap_or((rest, ""));
+        format!(
+            "{} ↔ {} | compare",
+            left.rsplit(['/', '\\']).next().unwrap_or(left),
+            right.rsplit(['/', '\\']).next().unwrap_or(right)
+        )
+    } else if let Some(rest) = file.path.strip_prefix("diff (staged): ") {
         format!(
             "{} · staged diff",
             rest.rsplit(['/', '\\']).next().unwrap_or(rest)
@@ -408,7 +415,9 @@ impl OpenFile {
         working: Option<DiffWorkingFile>,
     ) -> Self {
         let max_columns = diff_max_columns(&diff);
-        let path = if diff.staged {
+        let path = if diff.is_comparison {
+            format!("compare: {} ↔ {}", diff.old_path, diff.path)
+        } else if diff.staged {
             format!("diff (staged): {}", diff.path)
         } else {
             format!("diff: {}", diff.path)

@@ -2490,6 +2490,13 @@ impl CobDeckApp {
     /// commit views do not.
     pub(super) fn editor_tab_paths(&self, path: &str) -> Option<(String, String)> {
         let file = self.editors.iter().find(|file| file.path == path)?;
+        if file
+            .diff
+            .as_ref()
+            .is_some_and(|view| view.borrow().diff.is_comparison)
+        {
+            return None;
+        }
         let relative = if let Some(save_path) = file.save_path.as_ref() {
             save_path.clone()
         } else if let Some(rest) = file.path.strip_prefix("diff (staged): ") {

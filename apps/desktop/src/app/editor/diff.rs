@@ -298,6 +298,82 @@ impl CobDeckApp {
         self.load_diff(path, orig_path, staged, None, cx);
     }
 
+    /// Open a read-only comparison between two files. The first path is the
+    /// left side and the second is the right side.
+    pub(in crate::app) fn open_file_comparison(
+        &mut self,
+        left_path: &str,
+        right_path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.reveal_editor_drawer();
+        let ticket = self.begin_editor_open();
+        let Some(service) = self.files_service() else {
+            self.error = Some(
+                self.tr(
+                    "No file backend is available for this pane yet.",
+                    "当前面板还没有可用的文件后端。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let repo_root = service.root_path();
+        let left_path = left_path.to_string();
+        let right_path = right_path.to_string();
+        cx.spawn(async move |this, cx| {
+            let left = service.read_comparison_file(&left_path).resolve().await;
+            let right = service.read_comparison_file(&right_path).resolve().await;
+            let (left, right) = match (left, right) {
+                (Ok(left), Ok(right)) => (left, right),
+                (Err(error), _) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if ticket != this.editor_open_seq {
+                            return;
+                        }
+                        this.error = Some(format!(
+                            "{}: {left_path}: {error}",
+                            this.tr("Could not read file for comparison", "无法读取要对比的文件")
+                        ));
+                        cx.notify();
+                    });
+                    return;
+                }
+                (_, Err(error)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if ticket != this.editor_open_seq {
+                            return;
+                        }
+                        this.error = Some(format!(
+                            "{}: {right_path}: {error}",
+                            this.tr("Could not read file for comparison", "无法读取要对比的文件")
+                        ));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let diff = FileDiff::compare(
+                &right_path,
+                &left_path,
+                Some(&left.bytes),
+                Some(&right.bytes),
+                left.truncated || right.truncated,
+            );
+            let file = OpenFile::from_file_diff(diff, None, None, repo_root, None);
+            let _ = this.update(cx, |this, cx| {
+                if ticket != this.editor_open_seq {
+                    return;
+                }
+                this.apply_loaded_diff(file, Some(ticket), cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Report a failed diff rebuild on the tab it was rebuilding. The tab is
     /// marked busy before the reload and would otherwise stay busy forever,
     /// silently ignoring every later hunk revert.
@@ -309,7 +385,9 @@ impl CobDeckApp {
             };
             let matches = {
                 let borrowed = view.borrow();
-                borrowed.diff.path == path && borrowed.diff.staged == staged
+                borrowed.diff.path == path
+                    && borrowed.diff.staged == staged
+                    && !borrowed.diff.is_comparison
             };
             if matches {
                 let mut borrowed = view.borrow_mut();
@@ -694,6 +772,9 @@ impl CobDeckApp {
         let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
             return;
         };
+        if view.borrow().diff.is_comparison {
+            return;
+        }
         let (path, orig_path, staged, repo_root) = {
             let borrowed = view.borrow();
             (
@@ -1323,6 +1404,32 @@ impl CobDeckApp {
 
     /// Header for the side-by-side diff tab: file identity, change navigation,
     /// per-file discard, fullscreen and close.
+    fn diff_side_labels(&self, diff: &FileDiff) -> (String, String) {
+        let old_label = if diff.is_comparison {
+            diff.old_path.clone()
+        } else if diff.old_exists {
+            if diff.staged {
+                self.tr("HEAD", "HEAD").to_string()
+            } else {
+                self.tr("Index", "暂存区").to_string()
+            }
+        } else {
+            self.tr("(empty)", "（空）").to_string()
+        };
+        let new_label = if diff.is_comparison {
+            diff.path.clone()
+        } else if diff.new_exists {
+            if diff.staged {
+                self.tr("Index", "暂存区").to_string()
+            } else {
+                self.tr("Working tree", "工作区").to_string()
+            }
+        } else {
+            self.tr("(deleted)", "（已删除）").to_string()
+        };
+        (old_label, new_label)
+    }
+
     pub(in crate::app) fn render_diff_header(
         &self,
         file: &OpenFile,
@@ -1336,24 +1443,7 @@ impl CobDeckApp {
         let busy = borrowed.busy;
         let error = borrowed.error.clone();
         let staged = diff.staged;
-        let old_label = if diff.old_exists {
-            if staged {
-                self.tr("HEAD", "HEAD")
-            } else {
-                self.tr("Index", "暂存区")
-            }
-        } else {
-            self.tr("(empty)", "（空）")
-        };
-        let new_label = if diff.new_exists {
-            if staged {
-                self.tr("Index", "暂存区")
-            } else {
-                self.tr("Working tree", "工作区")
-            }
-        } else {
-            self.tr("(deleted)", "（已删除）")
-        };
+        let (old_label, new_label) = self.diff_side_labels(diff);
         let stats = format!("+{} −{}", diff.additions, diff.deletions);
         let busy_label = busy.then(|| self.tr("applying…", "正在应用…"));
 
@@ -1383,7 +1473,11 @@ impl CobDeckApp {
                                     .whitespace_nowrap()
                                     .text_sm()
                                     .text_color(rgba(self.theme.text))
-                                    .child(diff.path.clone()),
+                                    .child(if diff.is_comparison {
+                                        format!("{} ↔ {}", diff.old_path, diff.path)
+                                    } else {
+                                        diff.path.clone()
+                                    }),
                             )
                             .child(
                                 div()
@@ -1448,9 +1542,11 @@ impl CobDeckApp {
                         )
                     })
                     .when(
-                        self.diff_revert_undo
-                            .as_ref()
-                            .is_some_and(|undo| undo.matches(&diff.path, staged)),
+                        !diff.is_comparison
+                            && self
+                                .diff_revert_undo
+                                .as_ref()
+                                .is_some_and(|undo| undo.matches(&diff.path, staged)),
                         |this| {
                             this.child(
                                 kit::button(
@@ -1569,26 +1665,8 @@ impl CobDeckApp {
     ) -> AnyElement {
         let borrowed = view.borrow();
         let diff = &borrowed.diff;
-        let staged = diff.staged;
         let editable = !file.read_only && !file.binary && !file.truncated;
-        let old_label = if diff.old_exists {
-            if staged {
-                self.tr("HEAD", "HEAD")
-            } else {
-                self.tr("Index", "暂存区")
-            }
-        } else {
-            self.tr("(empty)", "（空）")
-        };
-        let new_label = if diff.new_exists {
-            if staged {
-                self.tr("Index", "暂存区")
-            } else {
-                self.tr("Working tree", "工作区")
-            }
-        } else {
-            self.tr("(deleted)", "（已删除）")
-        };
+        let (old_label, new_label) = self.diff_side_labels(diff);
 
         if diff.binary {
             return div()
@@ -2004,8 +2082,8 @@ impl CobDeckApp {
                 )
             });
 
-        let middle = match revert_hunk {
-            Some(hunk_index) => {
+        let middle = match (editable, revert_hunk) {
+            (true, Some(hunk_index)) => {
                 let revert_view = view.clone();
                 kit::text_action(div(), &self.theme, kit::ActionTone::InheritDanger)
                     // The element belongs to this specific diff view, not to
@@ -2029,7 +2107,7 @@ impl CobDeckApp {
                     .child("→")
                     .into_any_element()
             }
-            None => div()
+            _ => div()
                 .w(crate::ui::ui_size(24.0))
                 .h_full()
                 .flex_shrink_0()
@@ -2066,9 +2144,14 @@ impl CobDeckApp {
     ) -> bool {
         let identity = file.diff.as_ref().map(|view| {
             let borrowed = view.borrow();
-            (borrowed.diff.path.clone(), borrowed.diff.staged)
+            (
+                borrowed.diff.path.clone(),
+                borrowed.diff.staged,
+                borrowed.diff.is_comparison,
+                borrowed.diff.old_path.clone(),
+            )
         });
-        let Some((path, staged)) = identity else {
+        let Some((path, staged, is_comparison, old_path)) = identity else {
             // Generated views (commit/stash) are handled by their callers.
             return false;
         };
@@ -2076,7 +2159,10 @@ impl CobDeckApp {
         let existing = self.editors.iter().position(|editor| {
             editor.diff.as_ref().is_some_and(|view| {
                 let borrowed = view.borrow();
-                borrowed.diff.path == path && borrowed.diff.staged == staged
+                borrowed.diff.path == path
+                    && borrowed.diff.staged == staged
+                    && borrowed.diff.is_comparison == is_comparison
+                    && (!is_comparison || borrowed.diff.old_path == old_path)
             })
         });
         match existing {
