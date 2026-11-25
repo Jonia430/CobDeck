@@ -2870,11 +2870,14 @@ impl CobDeckApp {
         // before the app exists; `sync_ssh_secret_tooltip` fills it in below
         // and the language buttons refresh it.
         let ssh = SshForm {
-            host: cx.new(|cx| TextField::new("", "hostname or IP", false, cx)),
+            host: cx.new(|cx| TextField::new("", "IP", false, cx)),
             port: cx.new(|cx| TextField::new("22", "22", false, cx)),
             user: cx.new(|cx| TextField::new(default_user(), "user", false, cx)),
-            password: cx
-                .new(|cx| TextField::new("", "password or key passphrase", true, cx).secret()),
+            password: cx.new(|cx| {
+                TextField::new("", "password or key passphrase", true, cx)
+                    .secret()
+                    .ascii_only()
+            }),
             key_path: cx.new(|cx| TextField::new("", "~/.ssh/id_ed25519", false, cx)),
             one_key_label: cx.new(|cx| TextField::new("", "", false, cx)),
             use_key: false,
@@ -2882,7 +2885,7 @@ impl CobDeckApp {
             selected_one_key: None,
             one_key_picker_open: false,
             save_as_one_key: false,
-            trust_new: false,
+            trust_new: true,
             error: None,
             busy: false,
             generation: 0,

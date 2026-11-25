@@ -87,6 +87,7 @@ impl CobDeckApp {
         self.show_ssh_picker = false;
         self.show_ssh = true;
         self.editing_saved_ssh = None;
+        self.ssh.trust_new = true;
         self.ssh.error = None;
         self.ssh.one_key_picker_open = false;
         self.ssh.save_as_one_key = false;

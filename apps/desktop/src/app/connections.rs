@@ -410,7 +410,6 @@ impl CobDeckApp {
                         self.ssh.use_key = false;
                         self.ssh.use_one_key = false;
                         self.ssh.selected_one_key = None;
-                        self.ssh.trust_new = false;
                     }
                 }
                 self.workspace_input = None;
@@ -497,6 +496,9 @@ impl CobDeckApp {
         port: u16,
         cx: &mut Context<Self>,
     ) {
+        // A host without a saved profile gets the fresh-form default even
+        // when an earlier SSH form left the toggle off.
+        self.ssh.trust_new = true;
         self.ssh
             .host
             .update(cx, |field, cx| field.set_value(host.to_string(), cx));

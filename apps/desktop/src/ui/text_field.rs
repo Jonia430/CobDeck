@@ -6,6 +6,7 @@
 //! the caret (and collapse a selection), `Shift+arrows` extend it, and typing /
 //! pasting replaces the selection.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -131,6 +132,9 @@ pub struct TextField {
     value: String,
     placeholder: SharedString,
     masked: bool,
+    /// Credentials reject non-ASCII input so an active IME cannot silently
+    /// change a password into different text.
+    ascii_only: bool,
     /// `Some` makes this a secret input: an eye is painted inside the trailing
     /// edge and flips `masked`; the string is the eye's tooltip. Ordinary
     /// inputs stay `None` and never reserve that space.
@@ -194,6 +198,7 @@ impl TextField {
             value,
             placeholder: placeholder.into(),
             masked,
+            ascii_only: false,
             secret: None,
             height: 31.0,
             focus: cx.focus_handle(),
@@ -297,7 +302,8 @@ impl TextField {
     /// Replace the whole value, for example when a saved SSH profile is picked.
     /// The caret goes to the end and the undo history starts clean.
     pub fn set_value(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
-        self.value = value.into();
+        let value = value.into();
+        self.value = filter_input_text(&value, self.ascii_only).into_owned();
         self.touch();
         self.caret = self.value.len();
         self.anchor = None;
@@ -335,6 +341,12 @@ impl TextField {
     /// because the widget itself is not localised.
     pub fn secret(mut self) -> Self {
         self.secret = Some("".into());
+        self
+    }
+
+    /// Reject non-ASCII text from typing, IME commits and pasting.
+    pub fn ascii_only(mut self) -> Self {
+        self.ascii_only = true;
         self
     }
 
@@ -470,9 +482,13 @@ impl TextField {
     /// Insert text over the selection. `typed` marks a single typed character,
     /// which extends the current undo step instead of starting a new one.
     fn insert(&mut self, text: &str, typed: bool) {
+        let text = filter_input_text(text, self.ascii_only);
+        if text.is_empty() {
+            return;
+        }
         let range = self.selection().unwrap_or_else(|| self.caret..self.caret);
         self.history.record(self.snapshot(), typed && self.typing);
-        self.replace_range(range, text);
+        self.replace_range(range, &text);
         self.typing = typed;
     }
 
@@ -1317,6 +1333,17 @@ impl EntityInputHandler for TextField {
         let marked = self.marked_range.take();
         let composing = marked.is_some();
         let platform_character = range_utf16.is_none();
+        let input_was_empty = text.is_empty();
+        let text = filter_input_text(text, self.ascii_only);
+        if !input_was_empty && text.is_empty() {
+            // A rejected IME commit still has to discard its marked preedit.
+            if let Some(marked) = marked {
+                self.replace_range(marked, "");
+            }
+            self.ime_composition_active = false;
+            cx.notify();
+            return;
+        }
         let range = range_utf16
             .map(|range| {
                 utf16_to_byte(&self.value, range.start)..utf16_to_byte(&self.value, range.end)
@@ -1331,7 +1358,7 @@ impl EntityInputHandler for TextField {
             self.history.record(self.snapshot(), typed && self.typing);
             self.typing = typed;
         }
-        self.replace_range(range, text);
+        self.replace_range(range, &text);
         self.ime_composition_active = false;
         cx.notify();
     }
@@ -1351,6 +1378,22 @@ impl EntityInputHandler for TextField {
         }
         let marked = self.marked_range.take();
         let starting = marked.is_none();
+        let new_text = filter_input_text(new_text, self.ascii_only);
+        if new_text.is_empty() {
+            // Invalid candidates never enter the value. If a valid preedit
+            // preceded them, remove that preedit without touching a selection.
+            if let Some(marked) = marked {
+                self.replace_range(marked, "");
+            }
+            if !self.is_composing() {
+                self.ime_generation = crate::platform::ime_composition_generation();
+            }
+            self.ime_composition_active = true;
+            self.marked_range = None;
+            self.typing = false;
+            cx.notify();
+            return;
+        }
         let range = range_utf16
             .map(|range| {
                 utf16_to_byte(&self.value, range.start)..utf16_to_byte(&self.value, range.end)
@@ -1363,14 +1406,14 @@ impl EntityInputHandler for TextField {
         if starting {
             self.history.record(self.snapshot(), false);
         }
-        let end = self.replace_range(range.clone(), new_text);
+        let end = self.replace_range(range.clone(), &new_text);
         if !self.is_composing() {
             // First update of this composition: record the generation the IME
             // will bump when it ends.
             self.ime_generation = crate::platform::ime_composition_generation();
         }
         self.ime_composition_active = true;
-        self.marked_range = (!new_text.is_empty()).then_some(range.start..end);
+        self.marked_range = Some(range.start..end);
         self.typing = false;
         cx.notify();
     }
@@ -1624,6 +1667,14 @@ fn ime_is_composing(active: bool, generation: u64, current: u64) -> bool {
     active && generation == current
 }
 
+fn filter_input_text(text: &str, ascii_only: bool) -> Cow<'_, str> {
+    if ascii_only && !text.is_ascii() {
+        Cow::Owned(text.chars().filter(char::is_ascii).collect())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 impl TextField {
     /// The reveal eye of a secret field, painted inside the trailing edge.
     ///
@@ -1757,6 +1808,13 @@ mod tests {
             "WM_IME_ENDCOMPOSITION ends it"
         );
         assert!(!ime_is_composing(false, 4, 4), "no composition to own");
+    }
+
+    #[test]
+    fn ascii_only_input_rejects_chinese_from_all_text_sources() {
+        assert_eq!(filter_input_text("pass中文word!123", true), "password!123");
+        assert_eq!(filter_input_text("中文", true), "");
+        assert_eq!(filter_input_text("pass中文word", false), "pass中文word");
     }
 
     #[test]
