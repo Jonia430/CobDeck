@@ -42,6 +42,7 @@ $imports = @(
 $allowedExact = @(
     'advapi32.dll',
     'bcryptprimitives.dll',
+    'combase.dll',
     'comctl32.dll',
     'crypt32.dll',
     'd3d11.dll',
@@ -60,8 +61,10 @@ $allowedExact = @(
     'oleaut32.dll',
     'secur32.dll',
     'shell32.dll',
+    'uiautomationcore.dll',
     'user32.dll',
     'userenv.dll',
+    'winmm.dll',
     'ws2_32.dll'
 )
 
