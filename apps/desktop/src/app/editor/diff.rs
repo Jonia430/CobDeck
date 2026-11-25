@@ -1461,32 +1461,31 @@ impl CobDeckApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .text_sm()
-                                    .text_color(rgba(self.theme.text))
-                                    .child(if diff.is_comparison {
-                                        format!("{} ↔ {}", diff.old_path, diff.path)
-                                    } else {
-                                        diff.path.clone()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.muted))
-                                    .child(format!("{old_label} → {new_label} · {stats}")),
-                            ),
-                    )
+                    .when(diff.is_comparison, |this| this.child(div().flex_1()))
+                    .when(!diff.is_comparison, |this| {
+                        this.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_sm()
+                                        .text_color(rgba(self.theme.text))
+                                        .child(diff.path.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(rgba(self.theme.muted))
+                                        .child(format!("{old_label} → {new_label} · {stats}")),
+                                ),
+                        )
+                    })
                     .when(busy_label.is_some(), |this| {
                         this.child(
                             div()
@@ -1721,9 +1720,28 @@ impl CobDeckApp {
                     .flex_1()
                     .min_w(px(0.0))
                     .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .text_xs()
                     .text_color(rgba(self.theme.muted))
-                    .child(old_label),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(old_label),
+                    )
+                    .when(diff.is_comparison, |this| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(rgba(self.theme.danger))
+                                .child(format!("−{}", diff.deletions)),
+                        )
+                    }),
             )
             .child(div().w(crate::ui::ui_size(24.0)).flex_shrink_0())
             .child(
@@ -1731,9 +1749,29 @@ impl CobDeckApp {
                     .flex_1()
                     .min_w(px(0.0))
                     .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .text_xs()
                     .text_color(rgba(self.theme.muted))
-                    .child(new_label),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(new_label),
+                    )
+                    .when(diff.is_comparison, |this| {
+                        this.child(
+                            div().flex_shrink_0().flex().items_center().gap_2().child(
+                                div()
+                                    .text_color(rgba(self.theme.success_text))
+                                    .child(format!("+{}", diff.additions)),
+                            ),
+                        )
+                    }),
             );
 
         // Flattening walks every diff row and pushes one line per file line, so the
