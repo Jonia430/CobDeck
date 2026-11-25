@@ -663,10 +663,10 @@ impl CobDeckApp {
         pane.session.write_text(format!("cd -- {}\r", shq(dir)));
     }
 
-    /// Import the host's own shell history once per window, so Tab completes
-    /// from the commands the user ran on that server before this feature
-    /// existed (or before CobDeck was open). Text typed in this pane is
-    /// recorded separately when Enter submits it.
+    /// Import the host's own shell history once per window, so suggestions use
+    /// the commands the user ran on that server before this feature existed
+    /// (or before CobDeck was open). Text typed in this pane is recorded
+    /// separately when Enter submits it.
     fn import_remote_history(&mut self, control: &SshControl) {
         if std::mem::replace(&mut self.remote_history_imported, true) {
             return;
@@ -724,7 +724,7 @@ impl CobDeckApp {
         handle.set_frame_interval(crate::gpu::frame_interval());
         let title = self.unique_title(handle.label());
         let kind = handle.kind();
-        // Seed completion from the commands the user already ran on this host.
+        // Seed suggestions from the commands the user already ran on this host.
         self.import_remote_history(&control);
         let search_placeholder = self.tr("search…", "搜索…");
         let history = self.command_history.clone();

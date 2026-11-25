@@ -2844,8 +2844,9 @@ impl CobDeckApp {
             None => CommandHistoryStore::load(history_path),
         };
         if !is_remote_window {
-            // Tab is useful from the first prompt: seed it with the commands
-            // the user already typed in PowerShell, not just this session's.
+            // Suggestions are useful from the first prompt: seed them with the
+            // commands the user already typed in PowerShell, not just this
+            // session's.
             crate::command_history::seed_local_history(&command_history, &global_state_path);
         }
         let settings = AppSettings::load_or_default(&settings_path);

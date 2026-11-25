@@ -20,7 +20,7 @@ use gpui::{
 use regex::Regex;
 
 use cob_agent::{AgentRef, SessionMeta, SessionStatus};
-use cob_history::{CompletionState, MAX_CANDIDATES};
+use cob_history::CommandSuggestion;
 
 use crate::command_history::CommandHistoryStore;
 
@@ -335,17 +335,14 @@ pub struct TerminalView {
     scrollbar: ScrollbarBase,
     /// Shell command history shared by every pane.
     history: Arc<CommandHistoryStore>,
-    /// Mirror of the shell's editable line, used as the completion prefix and
+    /// Mirror of the shell's editable line, used as the suggestion prefix and
     /// recorded when Enter submits it.
     input: InputLine,
-    /// The open history completion menu, if any.
-    completion: Option<CompletionState>,
+    /// The passive history command suggestion shown at the prompt, if any.
+    suggestion: Option<CommandSuggestion>,
     /// When the last frame was applied. An idle pane's frame is current, which
     /// is what makes the input-line anchor trustworthy.
     last_frame_at: std::time::Instant,
-    /// A failed Tab in this pane has already been logged; the flag clears on
-    /// a successful completion.
-    completion_block_logged: bool,
     /// Focus/activation listeners kept alive for the lifetime of the pane,
     /// tagged with the window that owns them. A pop-out handover moves the
     /// view into a new window, where these callbacks are dead and the
@@ -396,11 +393,11 @@ impl TerminalView {
                     // Output shifts scrollback line numbers; refresh an
                     // open search so its matches and count stay honest.
                     this.refresh_search_if_stale();
-                    // The menu is anchored to the live prompt; a program
-                    // that took over the screen or a scrollback view owns
-                    // the keys now.
-                    if this.completion.is_some() && !this.shell_input_allowed() {
-                        this.completion = None;
+                    // The suggestion is anchored to the live prompt; a
+                    // program that took over the screen or a scrollback view
+                    // owns the keys now.
+                    if this.suggestion.is_some() && !this.shell_input_allowed() {
+                        this.suggestion = None;
                     }
                     cx.notify();
                 });
@@ -517,9 +514,8 @@ impl TerminalView {
             scrollbar: ScrollbarBase::default(),
             history,
             input: InputLine::default(),
-            completion: None,
+            suggestion: None,
             last_frame_at: std::time::Instant::now(),
-            completion_block_logged: false,
             focus_watch: None,
             reported_focus: None,
             view_focused: false,
@@ -686,18 +682,18 @@ impl TerminalView {
         true
     }
 
-    /// Whether shell history completion may run here. A full-screen program, a
-    /// mouse-reporting application or a detected agent owns the input line;
-    /// sending it backspaces would corrupt whatever it is showing.
+    /// Whether shell history suggestions may run here. A full-screen program,
+    /// a mouse-reporting application or a detected agent owns the input line;
+    /// accepting a suggestion would send backspaces to whatever it is showing.
     ///
-    /// A scrolled-back viewport is not a blocker: the Tab handler snaps the
-    /// terminal to the newest line before asking, and the input mirror is the
-    /// text the shell actually has.
+    /// A scrolled-back viewport is not a blocker: accepting a suggestion snaps
+    /// the terminal to the newest line first, and the input mirror is the text
+    /// the shell actually has.
     fn shell_input_allowed(&self) -> bool {
         self.shell_input_blocker().is_none()
     }
 
-    /// Why completion is off in this pane, for the log.
+    /// Why history suggestions are off in this pane.
     fn shell_input_blocker(&self) -> Option<&'static str> {
         if self.exit.is_some() {
             return Some("the process exited");
@@ -728,17 +724,6 @@ impl TerminalView {
         None
     }
 
-    /// One failure line per pane. A shell prompt with no matching history is
-    /// normal, so a per-Tab log would flood the file; a successful completion
-    /// clears the flag and lets a later, different failure be reported.
-    fn log_completion_failure(&mut self, message: String) {
-        if self.completion_block_logged {
-            return;
-        }
-        self.completion_block_logged = true;
-        log::info!("{message}");
-    }
-
     /// Remember where the prompt ended when this line starts. The anchor is
     /// only trustworthy while the pane is idle: a frame that is still arriving
     /// would place the cursor in the middle of the echo, not after the prompt.
@@ -746,6 +731,9 @@ impl TerminalView {
         if self.input.active {
             return;
         }
+        // Another window may have recorded a command since this window loaded
+        // its copy. One read per prompt keeps per-keystroke matching in memory.
+        self.history.refresh_file();
         // The first key of a line is the point where an interactive program
         // can appear before the background watcher's next poll. Refresh once
         // here so suggestions do not briefly mistake that program for the
@@ -787,8 +775,8 @@ impl TerminalView {
     }
 
     /// The line the shell currently has, or `None` when it cannot be known.
-    /// Text adopted from the grid counts here: the suggestion list wants the
-    /// newest text, and adopting it never makes it authoritative.
+    /// Text adopted from the grid counts here: the suggestion wants the newest
+    /// text, and adopting it never makes it authoritative.
     fn current_line(&mut self) -> Option<String> {
         if let Some(line) = self.input.text_at_end() {
             return Some(line.to_string());
@@ -802,11 +790,11 @@ impl TerminalView {
     }
 
     /// The line the shell really has, for the two places that must not be
-    /// wrong: the prefix Tab replaces and the command Enter records. The mirror
-    /// wins when it replayed every edit; after a forwarded key (shell
+    /// wrong: accepting a suggestion and recording the command Enter runs. The
+    /// mirror wins when it replayed every edit; after a forwarded key (shell
     /// completion, history recall, inline prediction) the grid is the
-    /// authority, because the text adopted for the suggestion list can still be
-    /// the line from before that key was echoed.
+    /// authority, because the text adopted for the suggestion can still be the
+    /// line from before that key was echoed.
     fn confirmed_line(&mut self) -> Option<String> {
         if let Some(line) = self.input.known() {
             return Some(line.to_string());
@@ -817,74 +805,53 @@ impl TerminalView {
         self.frame_input_line()
     }
 
-    /// Show or refresh the suggestion list for the line as it is now.
+    /// Show or refresh one command suggestion for the line as it is now.
     ///
-    /// Called after every edit. It only *shows* matches: the line keeps what
-    /// the user typed, so Enter still runs it; Tab or the arrow keys insert a
-    /// candidate. No-op while a program or an agent owns the input line.
-    fn refresh_suggestions(&mut self) {
+    /// Called after every edit. It only *shows* the most recent match: the line
+    /// keeps what the user typed, so Enter still runs it. Right accepts the
+    /// suggestion. No-op while a program or an agent owns the input line.
+    fn refresh_suggestion(&mut self) {
         if !self.shell_input_allowed() {
-            self.completion = None;
+            self.suggestion = None;
             return;
         }
         let Some(line) = self.current_line() else {
-            self.completion = None;
+            self.suggestion = None;
             return;
         };
         if line.trim().is_empty() {
-            self.completion = None;
+            self.suggestion = None;
             return;
         }
-        let candidates = self.history.cached_matches(&line, MAX_CANDIDATES);
-        self.completion = CompletionState::suggest(candidates, &line);
+        self.suggestion = self
+            .history
+            .cached_suggestion(&line)
+            .and_then(|command| CommandSuggestion::new(command, &line));
     }
 
-    /// Tab: replace the typed line with the most recent history entry that
-    /// starts with it and open the menu of every match. Returns `false` when
-    /// the shell should keep the key (no match, or a program owns the line).
-    fn try_history_completion(&mut self) -> bool {
-        if self.completion.is_some() {
+    /// Right: accept the single visible suggestion. The shell line must still
+    /// be the one the reminder was built from, or the reminder is stale.
+    fn accept_suggestion(&mut self) -> bool {
+        let Some(suggestion) = self.suggestion.take() else {
             return false;
-        }
-        // Tab is infrequent and must never be stolen from an interactive
-        // program during the watcher's polling gap. Local sessions take a fresh
-        // process snapshot here; stream sessions reuse the newest remote probe.
-        self.session.refresh_process_activity();
-        if let Some(reason) = self.shell_input_blocker() {
-            let meta = self.session.meta();
-            self.log_completion_failure(format!(
-                "history completion disabled in this pane: {reason} \
-                 (agent={:?}, status={:?}, rule={:?})",
-                meta.agent.as_ref().map(|agent| agent.id.as_str()),
-                meta.status,
-                meta.diagnostics.screen_rule
-            ));
+        };
+        if !self.shell_input_allowed() {
             return false;
         }
         let Some(line) = self.confirmed_line() else {
-            self.log_completion_failure(
-                "history completion skipped: input line is unknown".to_string(),
-            );
             return false;
         };
-        if line.trim().is_empty() {
-            return false;
-        }
-        let candidates = self.history.matches(&line, MAX_CANDIDATES);
-        let Some(state) = CompletionState::begin(candidates, &line) else {
-            self.log_completion_failure(format!("history completion: no match for {line:?}"));
+        let Some(command) = accepted_suggestion(&suggestion, &line) else {
             return false;
         };
-        self.completion_block_logged = false;
-        let first = state.inserted().to_string();
-        self.completion = Some(state);
-        self.replace_line(&line, &first);
+        let command = command.to_string();
+        self.replace_line(&line, &command);
         true
     }
 
     /// Replace the shell's input line: delete `current` with backspaces and
-    /// type `new`. The mirror is updated to the text that was sent, so a
-    /// following Tab does not depend on the echo having arrived yet.
+    /// type `new`. The mirror is updated to the text that was sent, so later
+    /// suggestions do not depend on the echo having arrived yet.
     fn replace_line(&mut self, current: &str, new: &str) {
         if current == new {
             return;
@@ -920,20 +887,23 @@ impl TerminalView {
             self.history.record(&line);
         }
         self.input.reset();
-        // The submitted line is the shell's next prompt; a suggestion menu
-        // left open would point at text that no longer exists.
-        self.completion = None;
+        // The submitted line is the shell's next prompt; a reminder left open
+        // would point at text that no longer exists.
+        self.suggestion = None;
     }
 
     /// Apply a key that reached the shell to the input-line mirror. Keys whose
-    /// effect cannot be replayed (history recall, word motion, yank, ...) mark
-    /// the mirror unknown; the next Tab re-reads the line from the grid.
+    /// effect cannot be replayed (shell completion, history recall, word
+    /// motion, yank, ...) mark the mirror unknown; the next edit re-reads the
+    /// line from the grid.
     fn track_input_edit(&mut self, key: Key, mods: Modifiers) {
         let plain = !mods.ctrl && !mods.alt && !mods.meta;
         match key {
-            // Enter, Tab and Escape are handled by the caller or do not edit
-            // the line on their own.
-            Key::Enter | Key::Tab | Key::Escape => {}
+            // Tab belongs to the shell and may complete or move through its own
+            // candidates, so the mirrored line is no longer trustworthy.
+            Key::Tab => self.input.forget(),
+            // Enter and Escape do not edit the line on their own.
+            Key::Enter | Key::Escape => {}
             Key::Backspace if plain => self.input.backspace(),
             Key::Delete if plain => self.input.delete(),
             Key::Left if plain => self.input.left(),
@@ -964,7 +934,7 @@ impl TerminalView {
             // Ctrl+L clears the screen and repaints the prompt at the top.
             Key::Char('l') if mods.ctrl => {
                 self.input.clear_anchor();
-                self.completion = None;
+                self.suggestion = None;
             }
             Key::Char(ch) if plain && !ch.is_control() => {
                 let mut buf = [0u8; 4];
@@ -985,11 +955,11 @@ impl TerminalView {
         }
         // The shell echoes a forwarded key in its next frame, and that frame
         // repaints the pane. Remember the only visible state the key can
-        // change before the echo (the selection and the suggestion menu), so
-        // the notify at the end of the write path only pays for a second
+        // change before the echo (the selection and the suggestion), so the
+        // notify at the end of the write path only pays for a second
         // full-window pass when it really changed something. Under software
         // rasterization one such pass costs 100+ ms.
-        let completion_before = self.completion.clone();
+        let suggestion_before = self.suggestion.clone();
         let had_selection = self.selection.is_some();
         let keystroke = &event.keystroke;
         let mods = Modifiers {
@@ -1041,64 +1011,6 @@ impl TerminalView {
             return;
         }
 
-        // The completion menu owns its navigation keys. Any other key closes
-        // it; the edit that follows re-opens it for the new prefix. Printable
-        // keys leave the closing to the WM_CHAR handler below, which rebuilds
-        // the list for the new prefix and repaints once if it changed.
-        if self.completion.is_some() {
-            let selected = self
-                .completion
-                .as_ref()
-                .is_some_and(|state| state.selected().is_some());
-            let solo = self
-                .completion
-                .as_ref()
-                .is_some_and(|state| state.candidates().len() == 1);
-            if let Some(action) = completion_action(&keystroke.key, mods, selected, solo) {
-                match action {
-                    CompletionAction::Next | CompletionAction::Previous => {
-                        let change = self.completion.as_mut().and_then(|state| {
-                            let previous = state.inserted().to_string();
-                            state
-                                .step(action == CompletionAction::Previous)
-                                .map(|next| (previous, next.to_string()))
-                        });
-                        if let Some((previous, next)) = change {
-                            self.replace_line(&previous, &next);
-                        }
-                    }
-                    // The highlighted row is already on the line; Right closes
-                    // the menu and leaves it there to be run by Enter.
-                    CompletionAction::Accept => self.completion = None,
-                    CompletionAction::Cancel => {
-                        let restore = self.completion.as_ref().map(|state| {
-                            (state.inserted().to_string(), state.original().to_string())
-                        });
-                        self.completion = None;
-                        if let Some((current, original)) = restore {
-                            self.replace_line(&current, &original);
-                        }
-                    }
-                }
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            // A list that only appeared while typing has no highlighted row and
-            // must not own Up/Down: the key falls through to the shell, which
-            // recalls its own history line by line. Close the popup so it does
-            // not follow the recalled line.
-            //
-            // A printable key is the exception: its WM_CHAR rebuilds the list
-            // for the new prefix, and that handler compares before/after. If
-            // this closed the menu without a repaint and the new prefix had no
-            // matches, the stale popup would stay on screen until the shell
-            // echoed (longer than a tick over SSH).
-            if !is_plain_text_key(keystroke, &mods) {
-                self.completion = None;
-            }
-        }
-
         // Printable text is delivered through WM_CHAR and the input handler so
         // IME commits and plain typing follow the same path.
         if is_plain_text_key(keystroke, &mods) {
@@ -1136,22 +1048,25 @@ impl TerminalView {
             self.session.scroll_to_bottom();
         }
 
-        // Tab completes the typed line from shell history. Without a match the
-        // shell keeps the key, but its own completion may rewrite the line in
-        // a way this mirror cannot replay, so re-read it on the next Tab.
-        if keystroke.key == "tab" && !mods.shift && !mods.ctrl && !mods.alt && !mods.meta {
-            if self.try_history_completion() {
+        // A bare Right accepts the one visible history suggestion. Without a
+        // suggestion every Right stays the shell's key, so Tab completion,
+        // cursor motion and PSReadLine's inline prediction keep working.
+        if keystroke.key == "right" && !mods.shift && !mods.ctrl && !mods.alt && !mods.meta {
+            if self.accept_suggestion() {
                 cx.stop_propagation();
                 cx.notify();
                 return;
             }
-            self.input.forget();
         }
 
         let (key, mods) = match translate_key(keystroke) {
             Some(value) => value,
             None => return,
         };
+        // Any other forwarded key may change the shell line before the echo
+        // arrives. Clear the reminder now; modelled edits rebuild it below and
+        // shell-owned rewrites wait for the next typed character.
+        self.suggestion = None;
         let modes = self
             .frame
             .as_ref()
@@ -1168,19 +1083,17 @@ impl TerminalView {
             self.track_input_edit(key, mods);
             self.session.write(bytes);
             self.selection = None;
-            // An edit may have changed the prefix; keep the suggestion list in
-            // step with it. Up/Down hand the line back to the shell's own
-            // history recall, and the frame still shows the text from before
-            // that recall, so rebuilding the list now would describe a line the
-            // shell no longer has. The next typed character builds it again
-            // from the recalled line.
-            if key != Key::Enter && !recalls_shell_history(key, mods) {
-                self.refresh_suggestions();
+            // An edit may have changed the prefix; keep the suggestion in step
+            // with it. Up/Down and Tab hand the line back to the shell, and the
+            // frame still shows the text from before that rewrite, so the next
+            // typed character rebuilds the reminder from the new line.
+            if key != Key::Enter && key != Key::Tab && !recalls_shell_history(key, mods) {
+                self.refresh_suggestion();
             }
             // Everything else the key changed is internal; the echo frame
             // paints the grid. Repainting here as well would double the cost
             // of every Backspace, arrow or Enter.
-            if had_selection || self.completion != completion_before {
+            if had_selection || self.suggestion != suggestion_before {
                 cx.notify();
             }
         }
@@ -1235,7 +1148,7 @@ impl TerminalView {
         // Same rule as `on_key_down`: the shell echoes the sequence into its
         // next frame, which repaints the pane. Only pixels this call changes
         // itself need a repaint before the echo.
-        let completion_before = self.completion.clone();
+        let suggestion_before = self.suggestion.clone();
         let had_selection = self.selection.is_some();
         if self
             .frame
@@ -1244,15 +1157,15 @@ impl TerminalView {
         {
             self.session.scroll_to_bottom();
         }
-        self.completion = None;
+        self.suggestion = None;
         self.note_input_start();
         self.track_input_edit(key, mods);
         self.session.write(bytes);
         self.selection = None;
         if !recalls_shell_history(key, mods) {
-            self.refresh_suggestions();
+            self.refresh_suggestion();
         }
-        if had_selection || self.completion != completion_before {
+        if had_selection || self.suggestion != suggestion_before {
             cx.notify();
         }
     }
@@ -1310,7 +1223,7 @@ impl TerminalView {
         {
             self.session.scroll_to_bottom();
         }
-        self.completion = None;
+        self.suggestion = None;
         self.note_input_start();
         // A pasted newline submits the line (or several commands), so the
         // mirror cannot follow it; the next line starts clean.
@@ -1323,9 +1236,9 @@ impl TerminalView {
         self.session.paste(text.to_string());
         if multiline {
             self.input.reset();
-            self.completion = None;
+            self.suggestion = None;
         } else {
-            self.refresh_suggestions();
+            self.refresh_suggestion();
         }
     }
 
@@ -1338,7 +1251,7 @@ impl TerminalView {
     }
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.completion = None;
+        self.suggestion = None;
         let placeholder = self.search_placeholder.clone();
         let field = cx.new(|cx| TextField::new("", placeholder, false, cx));
         let focus = field.read(cx).focus_handle().clone();
@@ -1529,7 +1442,7 @@ impl TerminalView {
         }
         // The caret no longer sits at the end of the mirror's line.
         self.input.forget();
-        self.completion = None;
+        self.suggestion = None;
         self.session.write_pointer(bytes);
         true
     }
@@ -1566,8 +1479,8 @@ impl TerminalView {
         // program as DECSET 1004 focus-in; a click into an already focused
         // pane is not a transition and stays silent.
         // A click moves the shell's caret somewhere this mirror cannot track;
-        // the menu would be highlighting the wrong line.
-        if self.completion.take().is_some() {
+        // the reminder would be describing the wrong line.
+        if self.suggestion.take().is_some() {
             cx.notify();
         }
         // Scrollbar: grab the thumb, or jump when the track is clicked. The
@@ -2129,11 +2042,11 @@ impl EntityInputHandler for TerminalView {
         // The shell echoes committed text in its next frame, and that frame
         // repaints the pane. Only the pixels this call changes by itself need
         // a notify before the echo: the inline preedit going away, or the
-        // suggestion menu changing. Notifying regardless painted the
+        // suggestion changing. Notifying regardless painted the
         // unchanged grid once more on every typed key (100+ ms per extra
         // pass under software rasterization).
         let preedit_drawn = !self.ime_preedit.is_empty();
-        let completion_before = self.completion.clone();
+        let suggestion_before = self.suggestion.clone();
         if !text.is_empty() {
             // Text that reaches the terminal always belongs to the shell: when
             // the search field has focus, its own input handler is the one
@@ -2147,7 +2060,7 @@ impl EntityInputHandler for TerminalView {
             {
                 self.session.scroll_to_bottom();
             }
-            self.completion = None;
+            self.suggestion = None;
             self.note_input_start();
             let multiline = text.contains(['\r', '\n']);
             if !multiline {
@@ -2159,13 +2072,13 @@ impl EntityInputHandler for TerminalView {
             self.session.write_text(text.to_string());
             if multiline {
                 self.input.reset();
-                self.completion = None;
+                self.suggestion = None;
             } else {
-                self.refresh_suggestions();
+                self.refresh_suggestion();
             }
         }
         self.clear_ime_composition();
-        if preedit_drawn || self.completion != completion_before {
+        if preedit_drawn || self.suggestion != suggestion_before {
             cx.notify();
         }
     }
@@ -2183,7 +2096,7 @@ impl EntityInputHandler for TerminalView {
         // keystroke; repainting the whole pane each time they update the empty
         // composition was pure overhead (100+ ms under software rendering).
         let preedit_before = self.ime_preedit.clone();
-        let completion_before = self.completion.clone();
+        let suggestion_before = self.suggestion.clone();
         if self
             .frame
             .as_ref()
@@ -2196,10 +2109,10 @@ impl EntityInputHandler for TerminalView {
         // text empty while they still own Backspace, Enter and Escape.
         self.ime_composition_active = true;
         if self.ime_preedit.is_empty() {
-            // A completion list left open before the IME started would cover
-            // the new inline preedit and point at a prefix the user is about
-            // to replace.
-            self.completion = None;
+            // A reminder left open before the IME started would cover the new
+            // inline preedit and point at a prefix the user is about to
+            // replace.
+            self.suggestion = None;
         }
         self.ime_preedit.clear();
         self.ime_preedit.push_str(new_text);
@@ -2210,7 +2123,7 @@ impl EntityInputHandler for TerminalView {
                     let len = self.ime_preedit.encode_utf16().count();
                     range.start.min(len)..range.end.min(len)
                 });
-        if preedit_before != self.ime_preedit || self.completion != completion_before {
+        if preedit_before != self.ime_preedit || self.suggestion != suggestion_before {
             cx.notify();
         }
     }
@@ -2318,11 +2231,10 @@ impl Render for TerminalView {
             ime_preedit: (!self.ime_preedit.is_empty()).then(|| self.ime_preedit.clone()),
         };
 
-        // The history completion menu hangs below the shell's caret and flips
-        // above it near the bottom edge, so it never covers the line being
-        // completed.
+        // The single history reminder hangs below the shell's caret and flips
+        // above it near the bottom edge, so it never covers the input line.
         let popup = self
-            .completion
+            .suggestion
             .as_ref()
             .filter(|_| {
                 !frame.modes.alternate_screen
@@ -2331,22 +2243,18 @@ impl Render for TerminalView {
             })
             .and_then(|state| {
                 let bounds = self.bounds?;
-                let count = state.candidates().len();
-                if count == 0 {
-                    return None;
-                }
                 let cell_w = f32::from(cell_width);
                 let line_h = f32::from(line_height);
                 let pane_w = f32::from(bounds.size.width);
                 let pane_h = f32::from(bounds.size.height);
-                let width = (cell_w * 26.0)
-                    .clamp(240.0, 640.0)
+                let width = (cell_w * state.command().chars().count() as f32 + 24.0)
+                    .clamp(160.0, 640.0)
                     .min(pane_w - 8.0)
                     .max(1.0);
                 let row_height = 22.0;
-                let height = count as f32 * row_height + 8.0;
-                // The caret is in grid space; the menu is positioned in pane
-                // space, so the theme's inset is added here too.
+                let height = row_height + 8.0;
+                // The caret is in grid space; the reminder is positioned in
+                // pane space, so the theme's inset is added here too.
                 let inset = f32::from(padding);
                 let x = (inset + frame.cursor.col as f32 * cell_w)
                     .min((pane_w - width).max(0.0))
@@ -2355,28 +2263,6 @@ impl Render for TerminalView {
                 if y + height > pane_h {
                     y = (inset + frame.cursor.row as f32 * line_h - height).max(0.0);
                 }
-                let rows: Vec<_> = state
-                    .candidates()
-                    .iter()
-                    .enumerate()
-                    .map(|(index, candidate)| {
-                        let selected = state.selected() == Some(index);
-                        div()
-                            .px_2()
-                            .h(px(row_height))
-                            .flex()
-                            .items_center()
-                            .truncate()
-                            .text_xs()
-                            .text_color(gpui::rgb(if selected {
-                                theme.text
-                            } else {
-                                theme.text_secondary
-                            }))
-                            .when(selected, |this| this.bg(gpui::rgb(theme.selected)))
-                            .child(candidate.clone())
-                    })
-                    .collect();
                 Some(
                     div()
                         .absolute()
@@ -2391,7 +2277,18 @@ impl Render for TerminalView {
                         .flex()
                         .flex_col()
                         .overflow_hidden()
-                        .children(rows),
+                        .child(
+                            div()
+                                .px_2()
+                                .h(px(row_height))
+                                .flex()
+                                .items_center()
+                                .truncate()
+                                .text_xs()
+                                .text_color(gpui::rgb(theme.text))
+                                .bg(gpui::rgb(theme.selected))
+                                .child(state.command().to_string()),
+                        ),
                 )
             });
 
@@ -3146,19 +3043,10 @@ fn agent_owns_screen(meta: &SessionMeta) -> bool {
 
 /// Whether a command below the shell is consuming terminal input.
 ///
-/// An unobserved process table must not disable completion: platforms without
+/// An unobserved process table must not disable suggestions: platforms without
 /// a local process backend still rely on the screen-mode checks above.
 fn child_process_owns_terminal(activity: ProcessActivity) -> bool {
     activity.observed && activity.is_running()
-}
-
-/// What `completion_action` returns for a key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CompletionAction {
-    Next,
-    Previous,
-    Accept,
-    Cancel,
 }
 
 /// Whether the key carries printable text, which reaches the pane through
@@ -3176,44 +3064,9 @@ fn is_plain_text_key(keystroke: &gpui::Keystroke, mods: &Modifiers) -> bool {
     })
 }
 
-/// Navigation a key means inside the completion menu.
-///
-/// `selected` says whether a row is already highlighted. A list that only
-/// appeared while typing has none: it never takes Up/Down (those recall the
-/// shell's own history). Tab starts navigating a list, Right accepts the
-/// highlighted row, and Escape dismisses it. Enter is never a menu key: the
-/// highlighted row is already on the line, so Enter always runs the line.
-///
-/// `solo` says the menu holds a single candidate, so there is no list to choose
-/// from: Tab then accepts that row exactly like Right, instead of staying open
-/// with nothing to move to.
-///
-/// Menu keys are bare: with Ctrl, Alt or Cmd the chord belongs to the shell or
-/// to an app shortcut.
-fn completion_action(
-    key: &str,
-    mods: Modifiers,
-    selected: bool,
-    solo: bool,
-) -> Option<CompletionAction> {
-    if mods.ctrl || mods.alt || mods.meta {
-        return None;
-    }
-    match key {
-        "tab" if selected && solo => Some(CompletionAction::Accept),
-        "tab" if mods.shift => Some(CompletionAction::Previous),
-        "tab" => Some(CompletionAction::Next),
-        "down" => selected.then_some(CompletionAction::Next),
-        "up" => selected.then_some(CompletionAction::Previous),
-        "right" => selected.then_some(CompletionAction::Accept),
-        "escape" => Some(CompletionAction::Cancel),
-        _ => None,
-    }
-}
-
 /// Whether the key asks the shell to recall a history entry. The mirror cannot
 /// replay that edit, and the grid still shows the line from before the recall,
-/// so the suggestion list must not be rebuilt from it right away.
+/// so the suggestion must not be rebuilt from it right away.
 fn recalls_shell_history(key: Key, mods: Modifiers) -> bool {
     match key {
         Key::Up | Key::Down => !mods.ctrl && !mods.alt && !mods.meta,
@@ -3223,14 +3076,20 @@ fn recalls_shell_history(key: Key, mods: Modifiers) -> bool {
     }
 }
 
+/// The command Right should accept, but only while the shell still has the
+/// exact line the reminder was built from.
+fn accepted_suggestion<'a>(suggestion: &'a CommandSuggestion, line: &str) -> Option<&'a str> {
+    (suggestion.original() == line).then_some(suggestion.command())
+}
+
 /// Mirror of the shell's editable input line.
 ///
-/// The completion prefix must be the text the shell has, not the last keys the
+/// The suggestion prefix must be the text the shell has, not the last keys the
 /// pane sent: the shell can recall its own history, redraw the prompt or
 /// complete a word itself. `anchor` records where the prompt ended when the
 /// line began, so the line can be re-read from the grid after an edit the
-/// mirror cannot replay. `text` is the fast path for the suggestion list, and
-/// it is what Enter records **only while the mirror replayed every edit**: text
+/// mirror cannot replay. `text` is the fast path for the suggestion, and it is
+/// what Enter records **only while the mirror replayed every edit**: text
 /// adopted from the grid can still show the line as it was before a key the
 /// shell has not echoed yet (see [`InputLine::adopted`]).
 #[derive(Debug, Default)]
@@ -3239,7 +3098,7 @@ struct InputLine {
     anchor: Option<(u16, u16)>,
     /// Our copy of the line; `None` after an edit that is not modelled.
     text: Option<String>,
-    /// `text` was read back from the grid to build the suggestion list, not
+    /// `text` was read back from the grid to build the suggestion, not
     /// replayed from our own keys. The shell may not have echoed a forwarded
     /// key yet, so the grid can still show the previous line: entering it as
     /// the command would record `cd sc` after Tab completed it to
@@ -3263,8 +3122,8 @@ impl InputLine {
     }
 
     /// The first input of a new line: remember the prompt end and start an
-    /// empty mirror. Every key that edits the line updates this copy, so Tab
-    /// and Enter do not have to wait for the echo to reach a frame.
+    /// empty mirror. Every key that edits the line updates this copy, so Enter
+    /// does not have to wait for the echo to reach a frame.
     fn begin(&mut self, anchor: Option<(u16, u16)>) {
         if self.active {
             return;
@@ -3290,7 +3149,7 @@ impl InputLine {
         self.caret = text.chars().count();
     }
 
-    /// Take the line from the grid for the suggestion list. Adopted text is
+    /// Take the line from the grid for the suggestion. Adopted text is
     /// never recorded: the grid lags the keys this pane forwards, so right
     /// after Tab or an arrow key it still shows the line from before.
     fn adopt(&mut self, text: &str) {
@@ -3494,8 +3353,8 @@ mod tests {
 
     /// Printable keys are the ones GPUI turns into WM_CHAR; everything else
     /// (Enter, Tab, Backspace, modified chords) must keep the key path. The
-    /// completion menu now leaves printable keys to the input handler, so the
-    /// two paths must agree on what "printable" means.
+    /// suggestion leaves printable keys to the input handler, so the two paths
+    /// must agree on what "printable" means.
     #[test]
     fn a_key_with_printable_text_is_left_to_the_input_handler() {
         fn key(key: &str, key_char: Option<&str>) -> gpui::Keystroke {
@@ -4137,7 +3996,7 @@ mod tests {
         assert_eq!(
             line.text_at_end(),
             Some("cd sc"),
-            "the suggestion list still uses the newest text"
+            "the suggestion still uses the newest text"
         );
         assert_eq!(
             line.known(),
@@ -4190,7 +4049,7 @@ mod tests {
     }
 
     #[test]
-    fn a_background_agent_does_not_block_shell_completion() {
+    fn a_background_agent_does_not_block_shell_suggestions() {
         let mut tracker = cob_agent::StatusTracker::new("bash", 0);
         tracker.set_agent(
             Some(cob_agent::AgentRef::new(
@@ -4229,123 +4088,32 @@ mod tests {
     }
 
     #[test]
-    fn completion_keys_are_bare_and_ordered() {
-        let none = Modifiers::NONE;
+    fn tab_is_always_encoded_for_the_shell() {
+        let tab = gpui::Keystroke {
+            modifiers: gpui::Modifiers::default(),
+            key: "tab".to_string(),
+            key_char: None,
+        };
+        assert_eq!(translate_key(&tab), Some((Key::Tab, Modifiers::NONE)));
         assert_eq!(
-            completion_action("tab", none, true, false),
-            Some(CompletionAction::Next)
+            encode_key(Key::Tab, Modifiers::NONE, Modes::default()).unwrap(),
+            b"\t"
         );
         assert_eq!(
-            completion_action("tab", Modifiers::shift(), true, false),
-            Some(CompletionAction::Previous)
-        );
-        assert_eq!(
-            completion_action("down", none, true, false),
-            Some(CompletionAction::Next)
-        );
-        assert_eq!(
-            completion_action("up", none, true, false),
-            Some(CompletionAction::Previous)
-        );
-        assert_eq!(
-            completion_action("right", none, true, false),
-            Some(CompletionAction::Accept)
-        );
-        // Enter is never a menu key: it always runs the line on the screen.
-        assert_eq!(completion_action("enter", none, true, false), None);
-        assert_eq!(
-            completion_action("escape", none, true, false),
-            Some(CompletionAction::Cancel)
-        );
-        // Modified chords belong to the shell or to an app shortcut.
-        assert_eq!(
-            completion_action("tab", Modifiers::ctrl(), true, false),
-            None
-        );
-        assert_eq!(
-            completion_action("enter", Modifiers::ctrl(), true, false),
-            None
-        );
-        assert_eq!(completion_action("a", none, true, false), None);
-    }
-
-    #[test]
-    fn a_list_that_only_appeared_while_typing_leaves_the_arrows_to_the_shell() {
-        let none = Modifiers::NONE;
-        // Nothing is selected, so Up/Down recall the shell's own history and
-        // Enter still runs the typed line.
-        assert_eq!(completion_action("up", none, false, false), None);
-        assert_eq!(completion_action("down", none, false, false), None);
-        assert_eq!(completion_action("enter", none, false, false), None);
-        assert_eq!(completion_action("right", none, false, false), None);
-        // Tab enters the list; Escape dismisses it.
-        assert_eq!(
-            completion_action("tab", none, false, false),
-            Some(CompletionAction::Next)
-        );
-        assert_eq!(
-            completion_action("tab", Modifiers::shift(), false, false),
-            Some(CompletionAction::Previous)
-        );
-        assert_eq!(
-            completion_action("escape", none, false, false),
-            Some(CompletionAction::Cancel)
-        );
-        // Arrows are menu keys only once Tab (or an earlier arrow) selected a
-        // row; the step itself is covered by `cob-history`.
-        assert_eq!(
-            completion_action("up", none, true, false),
-            Some(CompletionAction::Previous)
-        );
-        assert_eq!(
-            completion_action("down", none, true, false),
-            Some(CompletionAction::Next)
-        );
-        assert_eq!(
-            completion_action("right", none, true, false),
-            Some(CompletionAction::Accept)
+            encode_key(Key::Tab, Modifiers::shift(), Modes::default()).unwrap(),
+            b"\x1b[Z"
         );
     }
 
     #[test]
-    fn enter_runs_the_line_and_right_accepts_a_highlighted_row() {
-        let none = Modifiers::NONE;
-        // A highlighted candidate is already on the shell's line, so Enter must
-        // fall through and execute it instead of being consumed by the menu.
-        assert_eq!(completion_action("enter", none, true, false), None);
-        // Right accepts it: the menu closes and the line stays as it is.
+    fn right_accepts_only_a_suggestion_for_the_current_line() {
+        let suggestion = CommandSuggestion::new("git status".to_string(), "git s").unwrap();
         assert_eq!(
-            completion_action("right", none, true, false),
-            Some(CompletionAction::Accept)
+            accepted_suggestion(&suggestion, "git s"),
+            Some("git status")
         );
-        // Without a highlighted row Right belongs to the shell (inline
-        // prediction, caret motion), not to the menu.
-        assert_eq!(completion_action("right", none, false, false), None);
-    }
-
-    #[test]
-    fn tab_accepts_a_one_row_menu_exactly_like_right() {
-        let none = Modifiers::NONE;
-        // A single candidate is a highlighted row, not a list to choose from:
-        // Tab closes it instead of sitting there with nothing to move to.
-        assert_eq!(
-            completion_action("tab", none, true, true),
-            Some(CompletionAction::Accept)
-        );
-        assert_eq!(
-            completion_action("tab", Modifiers::shift(), true, true),
-            Some(CompletionAction::Accept)
-        );
-        // A real list still navigates with Tab.
-        assert_eq!(
-            completion_action("tab", none, true, false),
-            Some(CompletionAction::Next)
-        );
-        // With nothing highlighted yet, Tab inserts the only candidate.
-        assert_eq!(
-            completion_action("tab", none, false, true),
-            Some(CompletionAction::Next)
-        );
+        assert_eq!(accepted_suggestion(&suggestion, "git st"), None);
+        assert_eq!(accepted_suggestion(&suggestion, ""), None);
     }
 
     #[test]
@@ -4355,7 +4123,7 @@ mod tests {
         assert!(recalls_shell_history(Key::Down, none));
         assert!(recalls_shell_history(Key::Char('p'), Modifiers::ctrl()));
         assert!(recalls_shell_history(Key::Char('n'), Modifiers::ctrl()));
-        // Typing and modelled edits still refresh the list.
+        // Typing and modelled edits still refresh the suggestion.
         assert!(!recalls_shell_history(Key::Char('g'), none));
         assert!(!recalls_shell_history(Key::Backspace, none));
         // Ctrl+Up is not history recall; the chord belongs to the shell.

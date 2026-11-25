@@ -1,9 +1,10 @@
-//! Shell command history and the menu that Tab completion opens.
+//! Shell command history and the single command suggestion shown at the prompt.
 //!
 //! This crate is deliberately UI- and shell-free: it stores the commands the
 //! user typed (most recent first), answers prefix queries for the terminal's
-//! completion menu, and owns the selected row of that menu. The pane mirrors
-//! the shell's input line; this crate never touches a PTY, a grid or GPUI.
+//! command suggestion, and keeps the reminder tied to the line it was built
+//! from. The pane mirrors the shell's input line; this crate never touches a
+//! PTY, a grid or GPUI.
 //!
 //! History is a small MRU list, not a log: recording a command that is already
 //! present moves it to the front, blanks and control characters are refused,
@@ -11,9 +12,6 @@
 
 /// How many commands one history keeps by default.
 pub const DEFAULT_LIMIT: usize = 2_000;
-
-/// How many candidates the completion menu shows at once.
-pub const MAX_CANDIDATES: usize = 8;
 
 /// Longest command kept; a pasted multi-megabyte line is not a command.
 const MAX_COMMAND_CHARS: usize = 4_000;
@@ -120,77 +118,36 @@ impl CommandHistory {
     }
 }
 
-/// The open completion menu: the candidates, the selected row and the line the
-/// menu may restore when it is cancelled.
+/// One history command suggested for the line currently being typed.
 ///
-/// A menu opens in one of two ways. Tab selects the first row and inserts it
-/// immediately. Typing only *shows* the list: no row is selected and the line
-/// is untouched, so Enter still runs what the user typed instead of silently
-/// replacing it with a longer history command.
+/// The suggestion is passive: showing it does not alter the shell's line, and
+/// Right is the only key that accepts it. Keeping `original` lets the pane
+/// refuse a stale suggestion if the shell line changed after the hint appeared.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompletionState {
-    candidates: Vec<String>,
-    selected: Option<usize>,
+pub struct CommandSuggestion {
     original: String,
-    inserted: String,
+    command: String,
 }
 
-impl CompletionState {
-    /// Opened by Tab: the first match is inserted and selected.
-    pub fn begin(candidates: Vec<String>, original: &str) -> Option<Self> {
-        let inserted = candidates.first()?.clone();
+impl CommandSuggestion {
+    pub fn new(command: String, original: &str) -> Option<Self> {
+        if command.is_empty() || command == original {
+            return None;
+        }
         Some(Self {
-            candidates,
-            selected: Some(0),
             original: original.to_string(),
-            inserted,
+            command,
         })
     }
 
-    /// Opened while typing: the list is shown, but nothing is selected and the
-    /// line keeps exactly what the user typed.
-    pub fn suggest(candidates: Vec<String>, original: &str) -> Option<Self> {
-        candidates.first()?;
-        Some(Self {
-            candidates,
-            selected: None,
-            original: original.to_string(),
-            inserted: original.to_string(),
-        })
+    /// The command Right accepts.
+    pub fn command(&self) -> &str {
+        &self.command
     }
 
-    pub fn candidates(&self) -> &[String] {
-        &self.candidates
-    }
-
-    /// The highlighted row, or `None` for a list that is only suggesting.
-    pub fn selected(&self) -> Option<usize> {
-        self.selected
-    }
-
-    /// The candidate currently shown on the input line (the typed line while
-    /// nothing is selected).
-    pub fn inserted(&self) -> &str {
-        &self.inserted
-    }
-
-    /// The line the menu was opened on, restored on Escape.
+    /// The input line this suggestion was built from.
     pub fn original(&self) -> &str {
         &self.original
-    }
-
-    /// Move the highlight and insert that row. From "nothing selected", Down
-    /// starts at the first row and Up at the last.
-    pub fn step(&mut self, up: bool) -> Option<&str> {
-        let next = match self.selected {
-            None if up => self.candidates.len().checked_sub(1)?,
-            None => 0,
-            Some(index) if up => index.checked_sub(1)?,
-            Some(index) => (index + 1 < self.candidates.len()).then_some(index + 1)?,
-        };
-        self.selected = Some(next);
-        self.inserted = self.candidates[next].clone();
-        Some(&self.inserted)
     }
 }
 
@@ -209,7 +166,7 @@ fn clean(command: &str) -> Option<String> {
 }
 
 /// Case-insensitive `starts_with` without allocating a lowercased copy per
-/// entry (a history is scanned on every Tab press).
+/// entry (a history is scanned as the prompt prefix changes).
 fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
     let mut text = text.chars().flat_map(char::to_lowercase);
     for expected in prefix.chars().flat_map(char::to_lowercase) {
@@ -283,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn matching_respects_the_menu_limit() {
+    fn matching_respects_the_limit() {
         let history = history(&["a1", "a2", "a3", "a4"]);
         assert_eq!(history.matches("a", 2), ["a4", "a3"]);
         assert_eq!(history.matches("a", 0), Vec::<String>::new());
@@ -302,40 +259,11 @@ mod tests {
     }
 
     #[test]
-    fn completion_starts_on_the_first_candidate_and_clamps() {
-        let candidates = vec!["git status".to_string(), "git switch main".to_string()];
-        let mut state = CompletionState::begin(candidates, "git s").unwrap();
-        assert_eq!(state.inserted(), "git status");
-        assert_eq!(state.selected(), Some(0));
-        assert_eq!(state.original(), "git s");
-        // Up at the first row is a no-op.
-        assert_eq!(state.step(true), None);
-        assert_eq!(state.step(false), Some("git switch main"));
-        assert_eq!(state.selected(), Some(1));
-        // Down at the last row is a no-op.
-        assert_eq!(state.step(false), None);
-        assert_eq!(state.step(true), Some("git status"));
-    }
-
-    #[test]
-    fn a_suggestion_list_selects_nothing_until_navigated() {
-        let candidates = vec!["git status".to_string(), "git switch main".to_string()];
-        let mut state = CompletionState::suggest(candidates, "git s").unwrap();
-        assert_eq!(state.selected(), None);
-        assert_eq!(state.inserted(), "git s", "the typed line is untouched");
-        // Down starts at the first row; Up from nothing starts at the last.
-        assert_eq!(state.step(false), Some("git status"));
-        assert_eq!(state.selected(), Some(0));
-        let mut up =
-            CompletionState::suggest(vec!["first".to_string(), "last".to_string()], "typed")
-                .unwrap();
-        assert_eq!(up.step(true), Some("last"));
-        assert_eq!(up.selected(), Some(1));
-    }
-
-    #[test]
-    fn a_menu_without_candidates_never_opens() {
-        assert!(CompletionState::begin(Vec::new(), "git").is_none());
-        assert!(CompletionState::suggest(Vec::new(), "git").is_none());
+    fn a_suggestion_keeps_the_line_it_was_built_from() {
+        let suggestion = CommandSuggestion::new("git status".to_string(), "git s").unwrap();
+        assert_eq!(suggestion.command(), "git status");
+        assert_eq!(suggestion.original(), "git s");
+        assert!(CommandSuggestion::new(String::new(), "git s").is_none());
+        assert!(CommandSuggestion::new("git s".to_string(), "git s").is_none());
     }
 }

@@ -45,7 +45,7 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1 -Phases preview,big
 
 1. **软渲染判定此前可能没生效（已修；合并后以 `GpuSpecs` 为准）**。GPUI 对枚举到的每个 DXGI 适配器都打一行 `Using GPU:`，只用最后一个能建 D3D11 设备的。旧 `gpu.rs` 只记第一行：虚拟机先枚举虚拟显卡（不能建 D3D11），随后回退 WARP，于是策略误判为“硬件”，窗口保留 acrylic 毛玻璃、动画和 8 ms 帧节拍——正好是 CPU 光栅化最贵的组合。master 侧改为读取 `Window::gpu_specs()` 的 `DXGI_ADAPTER_FLAG_SOFTWARE`（4c2bd4d）；名字匹配只作兜底并取最后一行，`hyper-v video` / `remote display adapter` 也归为软渲染。
 2. **GPUI 0.2.2 自身的输入后重绘**。`window.rs` 的 `on_request_frame` 在窗口 active 且**最后一次输入后 1 秒内**，每个 vsync 都重新提交一次缓存的整窗场景（`present()`）。VSync 线程无条件 invalidate 所有窗口，所以持续打字/移动鼠标期间，整窗在 CPU 上按 vsync 节拍反复光栅化。这是上游行为，应用层只能在每次 `present` 的**像素成本**上做减法（见 PERF-NO-GPU §5），无法直接关掉；`spike/gpui-fast` 的 `on_request_frame` 去掉了这个分支。
-3. **输入路径的额外重绘（已修）**。空的 IME 组合更新（搜狗把拼音画在自己的候选窗里，应用 preedit 为空）和普通 WM_CHAR 文本原来都会 `cx.notify()`；终端本身要等 shell 回显帧才更新画面，这次 notify 只多触发一次“同画面”整窗重绘。现在只有可见 preedit 变化、补全菜单变化、或选区被键位清掉时才请求新帧（`b20c927`，带单测）。
+3. **输入路径的额外重绘（已修）**。空的 IME 组合更新（搜狗把拼音画在自己的候选窗里，应用 preedit 为空）和普通 WM_CHAR 文本原来都会 `cx.notify()`；终端本身要等 shell 回显帧才更新画面，这次 notify 只多触发一次“同画面”整窗重绘。现在只有可见 preedit 变化、命令提醒变化、或选区被键位清掉时才请求新帧（`b20c927`，带单测）。
 
 **2026-11-24 虚拟机内实测记录（复现用，不是修复结论）：**
 
@@ -60,7 +60,7 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1 -Phases preview,big
 - 空闲 5 s：0.125 s CPU / 1 帧 —— 无输入无输出时不出帧，卡顿只在重绘时出现。
 - 初步判断：每次按键原本触发两次整窗重绘（输入路径 `cx.notify()` 一次、shell 回显帧再一次），IME 组合串每次更新也各触发一次；本机每帧 84–208 ms，逐键延迟由此累积，不是搜狗单独的问题。同机 VS Code 对照未做（本 VM 未安装 VS Code），下方第 2 项保持未勾选。
 - 可行方向：VM 开启 3D 加速 / 更新 VMware Tools，让 D3D11 走虚拟 GPU；软渲染下减小窗口或把缩放降到 100%（像素减半以上）；应用侧做局部重绘或降分辨率渲染（GPUI 0.2.2 当前整窗重绘，成本高）。
-- 已实现（2026-11-24，尚未编译/复测）：`TerminalView` 的输入路径不再为“回显前画面没变”的按键额外 `cx.notify()`——终端写入路径、IME commit / `unmark_text` / 空组合串更新都只在自身改变了可见像素（选区、补全菜单、内联 preedit）时才重绘；普通按键由“输入帧 + 回显帧”两次整窗重绘降为回显帧一次，搜狗把拼音放在自己的候选窗（应用内 preedit 为空）时组合串更新完全不触发重绘。预期逐键延迟约减半，仍需在能编译的机器上跑 `cargo test -p cobdeck`，再回到本 VM 用同一基准复测。
+- 已实现（2026-11-24，尚未编译/复测）：`TerminalView` 的输入路径不再为“回显前画面没变”的按键额外 `cx.notify()`——终端写入路径、IME commit / `unmark_text` / 空组合串更新都只在自身改变了可见像素（选区、命令提醒、内联 preedit）时才重绘；普通按键由“输入帧 + 回显帧”两次整窗重绘降为回显帧一次，搜狗把拼音放在自己的候选窗（应用内 preedit 为空）时组合串更新完全不触发重绘。预期逐键延迟约减半，仍需在能编译的机器上跑 `cargo test -p cobdeck`，再回到本 VM 用同一基准复测。
 
 - [ ] 查看启动日志：应出现多行 `renderer: adapter is …`（最后一个才是实际适配器），随后是 `renderer: software rendering (…)` 或 `renderer: hardware rendering (…)`；确认与 VM 实际显卡一致。
 - [ ] 记录环境：宿主与 VM 软件/版本、Windows 版本、vCPU/内存、虚拟显卡模式、窗口尺寸与缩放比例、搜狗版本及候选窗口模式。

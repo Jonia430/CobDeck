@@ -1,7 +1,7 @@
 //! Durable shell command history shared by the panes of one scope.
 //!
-//! The model and the completion menu live in [`cob_history`]; this module owns
-//! the file. A scope is this machine (`history/local.json`) or one SSH host
+//! The model and single command suggestion live in [`cob_history`]; this module
+//! owns the file. A scope is this machine (`history/local.json`) or one SSH host
 //! (`history/<user>@<host>-<port>.json`), so commands from one server are
 //! never offered on another. Windows of the same scope write the same file, so
 //! a write re-reads it first and merges entries another window recorded since
@@ -49,7 +49,7 @@ enum HistoryWrite {
 
 impl CommandHistoryStore {
     /// Load the shared file. A missing or malformed file starts an empty
-    /// history: losing completion is harmless, refusing to start is not.
+    /// history: losing suggestions is harmless, refusing to start is not.
     pub(crate) fn load(path: PathBuf) -> Arc<Self> {
         let commands = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<HistoryFile>(&bytes) {
@@ -85,23 +85,17 @@ impl CommandHistoryStore {
         })
     }
 
-    /// Commands matching `prefix`, most recent first.
-    ///
-    /// The file is re-read first. Every window (a remote window is a separate
-    /// `CobDeckApp` in the same process) loads the file when it is created, so
-    /// a window opened before another one recorded a command would otherwise
-    /// never see it; Tab is a user action, so one small read is cheap.
-    pub(crate) fn matches(&self, prefix: &str, limit: usize) -> Vec<String> {
+    /// Merge commands another window wrote. Called once when a new prompt is
+    /// started so the per-keystroke suggestion path can stay in memory.
+    pub(crate) fn refresh_file(&self) {
         let mut history = self.lock();
         Self::merge_file(&self.path, &mut history);
-        history.matches(prefix, limit)
     }
 
-    /// Matching without re-reading the file. Used for the suggestion list
-    /// that follows every keystroke; a disk read per character would be
-    /// wasteful, and the next Tab still refreshes from the file.
-    pub(crate) fn cached_matches(&self, prefix: &str, limit: usize) -> Vec<String> {
-        self.lock().matches(prefix, limit)
+    /// The most recent command matching `prefix`, without re-reading the file.
+    /// A disk read per character would be wasteful.
+    pub(crate) fn cached_suggestion(&self, prefix: &str) -> Option<String> {
+        self.lock().matches(prefix, 1).into_iter().next()
     }
 
     /// Record a command about to run. The in-memory list changes immediately;
@@ -204,7 +198,7 @@ impl Drop for CommandHistoryStore {
 
 /// The writer thread: coalesce queued persists, merge what other windows
 /// wrote, and rewrite the file outside the history lock so a slow `fsync`
-/// never blocks Tab completion or the next Enter.
+/// never blocks the prompt suggestion or the next Enter.
 fn write_commands(
     path: PathBuf,
     history: Arc<Mutex<CommandHistory>>,
@@ -372,8 +366,14 @@ mod tests {
         first.flush();
 
         let second = CommandHistoryStore::load(path);
-        assert_eq!(second.matches("git", 8), ["git status"]);
-        assert_eq!(second.matches("cargo", 8), ["cargo test"]);
+        assert_eq!(
+            second.cached_suggestion("git").as_deref(),
+            Some("git status")
+        );
+        assert_eq!(
+            second.cached_suggestion("cargo").as_deref(),
+            Some("cargo test")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -411,10 +411,16 @@ mod tests {
         store.record("new command");
         store.import_older(vec!["old one".to_string(), "new command".to_string()]);
 
-        assert_eq!(store.matches("old", 8), ["old one"]);
+        assert_eq!(store.cached_suggestion("old").as_deref(), Some("old one"));
         let reloaded = CommandHistoryStore::load(path);
-        assert_eq!(reloaded.matches("old", 8), ["old one"]);
-        assert_eq!(reloaded.matches("new", 8), ["new command"]);
+        assert_eq!(
+            reloaded.cached_suggestion("old").as_deref(),
+            Some("old one")
+        );
+        assert_eq!(
+            reloaded.cached_suggestion("new").as_deref(),
+            Some("new command")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -426,7 +432,10 @@ mod tests {
         let mut commands = parse_history("git switch main\ngit status\n");
         commands.reverse();
         store.import_older(commands);
-        assert_eq!(store.matches("git", 8), ["git status", "git switch main"]);
+        assert_eq!(
+            store.cached_suggestion("git").as_deref(),
+            Some("git status")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -440,7 +449,11 @@ mod tests {
         let writer = CommandHistoryStore::load(path.clone());
         writer.record("git status");
         writer.flush();
-        assert_eq!(stale.matches("git", 8), ["git status"]);
+        stale.refresh_file();
+        assert_eq!(
+            stale.cached_suggestion("git").as_deref(),
+            Some("git status")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -459,8 +472,14 @@ mod tests {
         right.flush();
 
         let reloaded = CommandHistoryStore::load(path);
-        assert_eq!(reloaded.matches("left", 8), ["left one"]);
-        assert_eq!(reloaded.matches("right", 8), ["right one"]);
+        assert_eq!(
+            reloaded.cached_suggestion("left").as_deref(),
+            Some("left one")
+        );
+        assert_eq!(
+            reloaded.cached_suggestion("right").as_deref(),
+            Some("right one")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -470,7 +489,7 @@ mod tests {
         let path = dir.join("command-history.json");
         std::fs::write(&path, b"not json").unwrap();
         let store = CommandHistoryStore::load(path);
-        assert!(store.matches("a", 8).is_empty());
+        assert!(store.cached_suggestion("a").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

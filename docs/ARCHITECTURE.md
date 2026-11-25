@@ -36,7 +36,7 @@ crates/cob-term  (pure)
 - `cob-persist` 只放 JSON 状态的原子写（同目录临时文件 + fsync + rename），避免各存储各写一套。
 - `cob-gitcmd` 只放 Git 命令构建与校验：同一个 `GitCommand` 渲染本地 argv 和远程 POSIX shell，路径 / 分支 / 修订在进入 shell 前校验；IO 与解析仍留在 `cob-git` / `scm.rs`。
 - `cob-search::plan` 把同一组 `SearchOptions` 编译成本地 walker 参数与远程 grep 命令，远程输出也只在 `parse_remote` / `parse_grep_lines` 中解析。
-- `cob-history` 只放 shell 命令历史模型（MRU 列表、大小写不敏感的前缀匹配、补全菜单的选中行），不依赖 GPUI/PTY；文件读写、按作用域（`history/local.json` 与 `history/<user>@<host>-<port>.json`）分文件和窗口合并由 `apps/desktop/src/command_history.rs` 负责，`TerminalView` 只维护输入行镜像和菜单状态，键仍是单一终端输入通道（不复制 grid、不重放 ANSI）。补全是否可用由终端模式（备用屏幕/鼠标上报）和“Agent 界面是否在屏幕上”（屏幕清单证据，而不是进程树里是否有 Agent 进程）决定；被禁用时首次 Tab 会在日志里给出一行原因。
+- `cob-history` 只放 shell 命令历史模型（MRU 列表、大小写不敏感的前缀匹配、单条命令提醒），不依赖 GPUI/PTY；文件读写、按作用域（`history/local.json` 与 `history/<user>@<host>-<port>.json`）分文件和窗口合并由 `apps/desktop/src/command_history.rs` 负责，`TerminalView` 只维护输入行镜像和提醒状态，键仍是单一终端输入通道（不复制 grid、不重放 ANSI）。提醒是否可用由终端模式（备用屏幕/鼠标上报）和“Agent 界面是否在屏幕上”（屏幕清单证据，而不是进程树里是否有 Agent 进程）决定；`Tab` / `Shift+Tab` 直接交给 shell，`↑` / `↓` 和 `Esc` 不再由提醒层拦截，只有提示存在时裸 `→` 由 CobDeck 接受。
 
 ## 一个会话的数据流
 

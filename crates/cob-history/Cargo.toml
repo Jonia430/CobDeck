@@ -1,6 +1,6 @@
 [package]
 name = "cob-history"
-description = "Shell command history and completion navigation for CobDeck"
+description = "Shell command history and prompt suggestions for CobDeck"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

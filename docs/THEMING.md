@@ -355,7 +355,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 ### P4 皮肤：字体与安全度量（2–3 天）
 
-- [x] **P4-1** `UiMetrics` 进快照并在三处试点（2026-11-08）：`radius_sm` → `seg_button`/`stepper_button`，`radius_md` → 确认对话框卡片与终端补全菜单，`border_width` → 这两处描边，`terminal_padding`/`scrollbar_width` → 终端（`grid_size` 扣掉两侧内缩，滚动条命中带与悬停宽度取主题值）。`UiMetrics` 现有五项齐全，`cob-theme` 单测 `a_theme_can_tune_every_layout_metric` 覆盖 TOML 覆盖。
+- [x] **P4-1** `UiMetrics` 进快照并在三处试点（2026-11-08）：`radius_sm` → `seg_button`/`stepper_button`，`radius_md` → 确认对话框卡片与终端单行提醒，`border_width` → 这两处描边，`terminal_padding`/`scrollbar_width` → 终端（`grid_size` 扣掉两侧内缩，滚动条命中带与悬停宽度取主题值）。`UiMetrics` 现有五项齐全，`cob-theme` 单测 `a_theme_can_tune_every_layout_metric` 覆盖 TOML 覆盖。
 - [x] **P4-2** `TerminalStyle { palette, font_family, font_size, padding, scrollbar_width }` + `TerminalView::apply_style`（2026-11-08）。`apply_style` 是唯一调用 `SessionHandle::set_palette` 的地方：调色板变化才推 actor；度量（字体/字号/内缩/滚动条）变化会清掉 `painted_bounds` 并把 `last_size` 归零，下一帧必然重新测网格并发 resize。内核仍然只收 `Palette`。
 - [x] **P4-3** 行高单一来源（2026-11-08）：`LIST_ROW_HEIGHT = 24`（FILES/GIT）、`SEARCH_ROW_HEIGHT = 22`、`EDITOR_LINE_HEIGHT = 18`（编辑器、diff 行与 gap 条），声明在 [app.rs](../apps/desktop/src/app.rs) 顶部并替换了各模块的字面量；编辑器的命中测试（`editor_line_column`）本来就与 `EDITOR_LINE_HEIGHT` 共用同一常量。P5 后列表行高改为由 kit 提供（`kit::ROW_HEIGHT`/`kit::COMPACT_ROW_HEIGHT`，`LIST_ROW_HEIGHT` 成为它们的别名，`SEARCH_ROW_HEIGHT` 删除）。`uniform_list` 的行高由 GPUI 量第一个 item 得出、行索引不缓存，所以没有可加 `metrics.revision` 的键；真正依赖度量的缓存是终端的 `last_size`/`painted_bounds`，由 `apply_style` 失效（见 P4-2）。行高本身仍不可主题化，留给 P6。
 - [x] **P4-4** 主题字体（2026-11-08）：`resolve_theme_font` 用 `text_system().all_font_names()` 解析 `theme.font_family`；已安装就用作终端字体，未安装则 `log::warn!` 并回退内置 Nerd Font。解析发生在窗口构造时（启动主题）和 `install_theme`（换主题）两处；设置页字号下方显示当前字体，回退时显示“主题字体 "X" 未安装，已回退到 …”的 warn 色提示。
