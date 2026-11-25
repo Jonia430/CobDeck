@@ -12,6 +12,30 @@ use super::*;
 use crate::ui::motion::StatusMotion;
 use crate::ui::status_mark::StatusMarkSpec;
 
+/// Horizontal chrome inside a workspace row: the row's outer margins, inner
+/// padding, status dot, count badge and three inter-item gaps. The nested
+/// host indent is accounted for separately.
+const WORKSPACE_ROW_CHROME_WIDTH: f32 = 82.0;
+const WORKSPACE_HOST_INDENT: f32 = 16.0;
+/// Keep at least a short workspace name visible when a long tag uses the
+/// remaining width.
+const WORKSPACE_NAME_MIN_WIDTH: f32 = 48.0;
+const WORKSPACE_TAG_MIN_WIDTH: f32 = 48.0;
+
+/// A tag normally keeps its intrinsic width. A long tag is capped by the live
+/// sidebar width so widening the workspace column reveals more of it while
+/// still leaving room for the workspace name and row controls.
+fn workspace_tag_width_limit(sidebar_width: f32, nested_under_host: bool) -> f32 {
+    let fixed = WORKSPACE_ROW_CHROME_WIDTH
+        + WORKSPACE_NAME_MIN_WIDTH
+        + if nested_under_host {
+            WORKSPACE_HOST_INDENT
+        } else {
+            0.0
+        };
+    (sidebar_width - fixed).max(WORKSPACE_TAG_MIN_WIDTH)
+}
+
 /// A tab's status colour and motion. Attention is red and steady, a working
 /// tab pulses yellow, a finished-and-unread result is steady green, and a
 /// quiet tab (no agent, or an idle agent with nothing unread) uses the muted
@@ -418,6 +442,8 @@ impl CobDeckApp {
         };
         let workspace_name = workspace.name.clone();
         let workspace_tag = workspace.tag().map(str::to_string);
+        let tag_width_limit =
+            workspace_tag_width_limit(self.settings.sidebar_width, host.is_some());
         let drop_target = self
             .sidebar_drop_target
             .as_ref()
@@ -540,7 +566,7 @@ impl CobDeckApp {
         .child(
             div()
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(px(WORKSPACE_NAME_MIN_WIDTH))
                 .overflow_hidden()
                 .truncate()
                 .text_sm()
@@ -548,10 +574,12 @@ impl CobDeckApp {
                 .child(workspace_name),
         )
         .when_some(workspace_tag, |this, tag| {
+            let tooltip_tag = tag.clone();
+            let tooltip_theme = self.theme.clone();
             this.child(
                 div()
                     .flex_shrink_0()
-                    .max_w(px(72.0))
+                    .max_w(px(tag_width_limit))
                     .overflow_hidden()
                     .truncate()
                     .px_1()
@@ -559,6 +587,12 @@ impl CobDeckApp {
                     .bg(rgba(self.theme.accent_bg_dim))
                     .text_xs()
                     .text_color(rgba(self.theme.accent))
+                    .tooltip(move |_window, cx| {
+                        cx.new(|_| {
+                            TextTooltip::new(tooltip_theme.clone(), vec![tooltip_tag.clone()])
+                        })
+                        .into()
+                    })
                     .child(tag),
             )
         })
@@ -3303,5 +3337,34 @@ mod tests {
         assert!(!is_generated_pane_title("PowerShell 12", "PowerShell"));
         assert!(!is_generated_pane_title("bash 2", "bash"));
         assert!(!is_generated_pane_title("PowerShell #2x", "PowerShell"));
+    }
+
+    #[test]
+    fn workspace_tag_width_follows_the_sidebar() {
+        let compact = workspace_tag_width_limit(200.0, false);
+        let default_width = workspace_tag_width_limit(248.0, false);
+        let wide = workspace_tag_width_limit(360.0, false);
+
+        assert_eq!(compact, 70.0);
+        assert_eq!(default_width, 118.0);
+        assert_eq!(wide, 230.0);
+        assert!(
+            default_width > compact,
+            "widening the sidebar must reveal more of a long tag"
+        );
+        assert!(
+            wide > default_width,
+            "a wide sidebar must keep revealing the tag"
+        );
+        assert_eq!(
+            workspace_tag_width_limit(360.0, true),
+            wide - WORKSPACE_HOST_INDENT,
+            "a host-nested row must reserve its indent"
+        );
+        assert_eq!(
+            workspace_tag_width_limit(100.0, true),
+            WORKSPACE_TAG_MIN_WIDTH,
+            "the cap must stay usable at the minimum sidebar width"
+        );
     }
 }
