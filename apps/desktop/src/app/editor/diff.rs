@@ -17,11 +17,13 @@ fn diff_span_text(
     lang: Option<Lang>,
     text: &str,
     highlight: Option<(Range<usize>, u32)>,
+    selection: Option<Range<usize>>,
     text_color: u32,
 ) -> AnyElement {
     let spans = lang.map_or_else(Vec::new, |lang| crate::syntax::scan_line(text, lang));
-    let styled =
-        |from: usize, to: usize| -> AnyElement { styled_piece(theme, text, from, to, &spans) };
+    let styled = |from: usize, to: usize| -> AnyElement {
+        styled_piece(theme, text, from, to, &spans, selection.as_ref())
+    };
     let Some((range, color)) = highlight else {
         return styled(0, text.len());
     };
@@ -60,24 +62,58 @@ fn styled_piece(
     from: usize,
     to: usize,
     spans: &[(Range<usize>, crate::theme::SyntaxToken)],
+    selection: Option<&Range<usize>>,
 ) -> AnyElement {
-    if spans.is_empty() {
-        return text[from..to].to_string().into_any_element();
-    }
     let syntax = theme.syntax();
-    let highlights = spans.iter().filter_map(|(range, token)| {
+    let selection = selection.and_then(|range| {
         let start = range.start.max(from);
         let end = range.end.min(to);
-        (start < end).then(|| {
+        (start < end).then_some(start..end)
+    });
+    let mut highlights = Vec::new();
+    for (range, token) in spans {
+        let start = range.start.max(from);
+        let end = range.end.min(to);
+        if start >= end {
+            continue;
+        }
+        // The selection background wins over token colours, but the token
+        // colour still applies on either side of the selected run. Split a
+        // syntax span at the selection so `StyledText` receives disjoint runs.
+        let style = || {
             (
-                start - from..end - from,
+                start..end,
                 HighlightStyle {
                     color: Some(Hsla::from(rgb(syntax.get(*token)))),
                     ..Default::default()
                 },
             )
-        })
-    });
+        };
+        match selection.as_ref() {
+            Some(selected) if start < selected.end && selected.start < end => {
+                if start < selected.start {
+                    highlights.push((start - from..selected.start - from, style().1));
+                }
+                if selected.end < end {
+                    highlights.push((selected.end - from..end - from, style().1));
+                }
+            }
+            _ => {
+                let (range, style) = style();
+                highlights.push((range.start - from..range.end - from, style));
+            }
+        }
+    }
+    if let Some(selected) = selection {
+        highlights.push((
+            selected.start - from..selected.end - from,
+            selection_highlight(theme),
+        ));
+    }
+    highlights.sort_by_key(|(range, _)| range.start);
+    if highlights.is_empty() {
+        return text[from..to].to_string().into_any_element();
+    }
     StyledText::new(text[from..to].to_string())
         .with_highlights(highlights)
         .into_any_element()
@@ -88,6 +124,7 @@ fn diff_cursor_text(
     lang: Option<Lang>,
     text: &str,
     column: usize,
+    selection: Option<Range<usize>>,
     color: u32,
 ) -> AnyElement {
     let spans = lang.map_or_else(Vec::new, |lang| crate::syntax::scan_line(text, lang));
@@ -100,8 +137,16 @@ fn diff_cursor_text(
         .flex()
         .items_center()
         .whitespace_nowrap()
+        .text_xs()
         .text_color(rgba(color))
-        .child(styled_piece(theme, text, 0, caret, &spans))
+        .child(styled_piece(
+            theme,
+            text,
+            0,
+            caret,
+            &spans,
+            selection.as_ref(),
+        ))
         .child(
             div()
                 .w(px(2.0))
@@ -109,7 +154,24 @@ fn diff_cursor_text(
                 .flex_shrink_0()
                 .bg(rgba(theme.accent)),
         )
-        .child(styled_piece(theme, text, caret, text.len(), &spans))
+        .child(styled_piece(
+            theme,
+            text,
+            caret,
+            text.len(),
+            &spans,
+            selection.as_ref(),
+        ))
+        .into_any_element()
+}
+
+/// The 6px marker that shows the line break itself is inside the selection.
+fn diff_newline_block(theme: &theme::ThemeSnapshot) -> AnyElement {
+    div()
+        .w(px(6.0))
+        .h(crate::ui::ui_size(15.0))
+        .flex_shrink_0()
+        .bg(rgba(theme.selection_bg))
         .into_any_element()
 }
 
@@ -133,6 +195,8 @@ fn diff_cell_text(
     theme: &theme::ThemeSnapshot,
     lang: Option<Lang>,
     text: Option<&String>,
+    selection: Option<Range<usize>>,
+    newline_selected: bool,
     color: u32,
 ) -> AnyElement {
     let mut cell = div()
@@ -144,9 +208,213 @@ fn diff_cell_text(
         .text_color(rgba(color));
     if let Some(text) = text {
         let spans = lang.map_or_else(Vec::new, |lang| crate::syntax::scan_line(text, lang));
-        cell = cell.child(styled_piece(theme, text, 0, text.len(), &spans));
+        cell = cell.child(styled_piece(
+            theme,
+            text,
+            0,
+            text.len(),
+            &spans,
+            selection.as_ref(),
+        ));
+    }
+    if newline_selected {
+        cell = cell.child(
+            div()
+                .w(px(6.0))
+                .h(crate::ui::ui_size(15.0))
+                .flex_shrink_0()
+                .bg(rgba(theme.selection_bg)),
+        );
     }
     cell.into_any_element()
+}
+
+fn char_column_byte(text: &str, column: usize) -> usize {
+    text.char_indices()
+        .nth(column)
+        .map(|(offset, _)| offset)
+        .unwrap_or(text.len())
+}
+
+fn word_column_range(text: &str, column: usize) -> (usize, usize) {
+    let byte = char_column_byte(text, column);
+    let (start, end) = word_range(text, byte);
+    (text[..start].chars().count(), text[..end].chars().count())
+}
+
+/// Byte range selected on one source line, or `None` when the selection does
+/// not touch this side/line.
+fn diff_selection_line_range(
+    selection: Option<DiffTextSelection>,
+    side: DiffSide,
+    line: usize,
+    text: &str,
+) -> Option<Range<usize>> {
+    let selection = selection.filter(|selection| selection.side == side)?;
+    let (start, end) = selection.normalized();
+    if line < start.line || line > end.line {
+        return None;
+    }
+    let chars = text.chars().count();
+    let from = if line == start.line {
+        start.column.min(chars)
+    } else {
+        0
+    };
+    let to = if line == end.line {
+        end.column.min(chars)
+    } else {
+        chars
+    };
+    (from < to).then(|| char_column_byte(text, from)..char_column_byte(text, to))
+}
+
+fn diff_selection_covers_newline(
+    selection: Option<DiffTextSelection>,
+    side: DiffSide,
+    line: usize,
+) -> bool {
+    let Some(selection) = selection.filter(|selection| selection.side == side) else {
+        return false;
+    };
+    let (start, end) = selection.normalized();
+    start.line <= line && line < end.line
+}
+
+/// Copy just the selected text from one side. Endpoints use character columns,
+/// so multibyte source text and the editor's caret offsets agree.
+pub(super) fn diff_selected_text<'a>(
+    selection: DiffTextSelection,
+    lines: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let (start, end) = selection.normalized();
+    if start == end {
+        return None;
+    }
+    let mut text = String::new();
+    for (line, source) in lines
+        .enumerate()
+        .skip(start.line)
+        .take(end.line.saturating_sub(start.line) + 1)
+    {
+        let chars = source.chars().count();
+        let from = if line == start.line {
+            start.column.min(chars)
+        } else {
+            0
+        };
+        let to = if line == end.line {
+            end.column.min(chars)
+        } else {
+            chars
+        };
+        text.extend(source.chars().skip(from).take(to.saturating_sub(from)));
+        if line < end.line {
+            text.push('\n');
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+/// Text to copy from one diff side: the selection when it spans something,
+/// otherwise the focused line. Used by both the always-read-only Old side and
+/// a generated New side (staged/comparison diffs have no working buffer).
+pub(super) fn diff_side_copy_text(
+    selection: Option<DiffTextSelection>,
+    side: DiffSide,
+    lines: &[String],
+) -> Option<String> {
+    let selection = selection.filter(|selection| selection.side == side);
+    selection
+        .and_then(|selection| diff_selected_text(selection, lines.iter().map(String::as_str)))
+        .or_else(|| {
+            let focus = selection?.focus;
+            let line = lines.get(focus.line)?;
+            let end = if focus.line + 1 < lines.len() {
+                DiffTextPosition::new(focus.line + 1, 0)
+            } else {
+                DiffTextPosition::new(focus.line, line.chars().count())
+            };
+            diff_selected_text(
+                DiffTextSelection::new(side, DiffTextPosition::new(focus.line, 0), end),
+                lines.iter().map(String::as_str),
+            )
+        })
+}
+
+fn diff_position_from_offset(text: &str, offset: usize) -> DiffTextPosition {
+    let offset = editor_floor_char_boundary(text, offset);
+    let before = &text[..offset];
+    let line = before.matches('\n').count();
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map(str::chars)
+        .map(Iterator::count)
+        .unwrap_or(0);
+    DiffTextPosition::new(line, column)
+}
+
+fn diff_selection_from_file(file: &OpenFile) -> Option<DiffTextSelection> {
+    let range = file.selection_range()?;
+    Some(DiffTextSelection::new(
+        DiffSide::New,
+        diff_position_from_offset(&file.text, range.start),
+        diff_position_from_offset(&file.text, range.end),
+    ))
+}
+
+#[derive(Clone, Debug)]
+struct DiffPointerHit {
+    side: DiffSide,
+    position: DiffTextPosition,
+    line_text: String,
+    line_count: usize,
+}
+
+/// First visible row for a positive scroll distance, plus the negative shift of
+/// that row's top above the viewport — the pair [`diff_row_for_pointer`]
+/// expects.
+fn diff_first_visible_row(scroll_distance: f32, row_height: f32) -> (usize, f32) {
+    if row_height <= 0.0 {
+        return (0, 0.0);
+    }
+    let distance = scroll_distance.max(0.0);
+    let row = (distance / row_height).floor();
+    (row as usize, -(distance - row * row_height))
+}
+
+fn diff_row_for_pointer(
+    pointer_y: f32,
+    content_y: f32,
+    row_height: f32,
+    first_row: usize,
+    first_row_offset: f32,
+    row_count: usize,
+) -> Option<usize> {
+    if row_height <= 0.0 {
+        return None;
+    }
+    // `first_row_offset` is negative by the amount the first visible row is
+    // scrolled above the viewport. Subtract it to recover the offset from that
+    // row's top. Starting from the list's actual top item avoids accumulating
+    // drift from virtual-list row measurement and long scroll offsets.
+    let row = first_row
+        + (((pointer_y - content_y - first_row_offset).max(0.0)) / row_height).floor() as usize;
+    (row < row_count).then_some(row)
+}
+
+fn diff_column_for_pointer(
+    pointer_x: f32,
+    text_x: f32,
+    h_scroll: f32,
+    char_width: f32,
+    line_chars: usize,
+) -> usize {
+    if char_width <= 0.0 {
+        return 0;
+    }
+    ((((pointer_x - text_x + h_scroll).max(0.0)) / char_width).round() as usize).min(line_chars)
 }
 
 fn diff_context_row(
@@ -157,7 +425,46 @@ fn diff_context_row(
     old_text: Option<&String>,
     new_text: Option<&String>,
     row_height: f32,
+    selection: Option<DiffTextSelection>,
+    cursor: Option<(usize, usize)>,
+    h_scroll: f32,
 ) -> AnyElement {
+    let old_selection = old_text
+        .and_then(|text| diff_selection_line_range(selection, DiffSide::Old, old_line - 1, text));
+    let new_selection = new_text
+        .and_then(|text| diff_selection_line_range(selection, DiffSide::New, new_line - 1, text));
+    let old_newline_selected =
+        diff_selection_covers_newline(selection, DiffSide::Old, old_line - 1);
+    let new_newline_selected =
+        diff_selection_covers_newline(selection, DiffSide::New, new_line - 1);
+    let active_cursor = cursor.filter(|(line, _)| *line == new_line);
+    let new_content = match (active_cursor, new_text) {
+        // The caret renderer has no newline slot of its own, so the marker is
+        // appended outside it, the way the changed-row wrappers do.
+        (Some((_, column)), Some(text)) => div()
+            .flex()
+            .items_center()
+            .child(diff_cursor_text(
+                theme,
+                lang,
+                text,
+                column,
+                new_selection,
+                theme.text_secondary,
+            ))
+            .when(new_newline_selected, |this| {
+                this.child(diff_newline_block(theme))
+            })
+            .into_any_element(),
+        _ => diff_cell_text(
+            theme,
+            lang,
+            new_text,
+            new_selection,
+            new_newline_selected,
+            theme.text_secondary,
+        ),
+    };
     div()
         .flex()
         .h(px(row_height))
@@ -171,7 +478,22 @@ fn diff_context_row(
                 .h_full()
                 .overflow_hidden()
                 .child(diff_gutter(theme, Some(old_line), false))
-                .child(diff_cell_text(theme, lang, old_text, theme.text_secondary)),
+                .child(
+                    div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                        div()
+                            .relative()
+                            .left(px(-h_scroll))
+                            .whitespace_nowrap()
+                            .child(diff_cell_text(
+                                theme,
+                                lang,
+                                old_text,
+                                old_selection,
+                                old_newline_selected,
+                                theme.text_secondary,
+                            )),
+                    ),
+                ),
         )
         .child(
             div()
@@ -191,7 +513,15 @@ fn diff_context_row(
                 .h_full()
                 .overflow_hidden()
                 .child(diff_gutter(theme, Some(new_line), false))
-                .child(diff_cell_text(theme, lang, new_text, theme.text_secondary)),
+                .child(
+                    div().flex_1().min_w(px(0.0)).overflow_hidden().child(
+                        div()
+                            .relative()
+                            .left(px(-h_scroll))
+                            .whitespace_nowrap()
+                            .child(new_content),
+                    ),
+                ),
         )
         .into_any_element()
 }
@@ -281,6 +611,24 @@ pub(super) fn diff_hunk_flat_index(
 }
 
 impl CobDeckApp {
+    pub(super) fn active_diff_side(&self) -> Option<DiffSide> {
+        let view = self.active_file()?.diff.as_ref()?;
+        Some(view.borrow().active_side)
+    }
+
+    /// The diff side whose text exists only in the view rather than in the
+    /// editor buffer: the Old side always, and the New side when the tab is
+    /// read-only (staged/comparison diffs are generated and the buffer is
+    /// empty). Copy and Select-All read that side's lines from the view.
+    pub(super) fn generated_diff_copy_side(&self) -> Option<DiffSide> {
+        let file = self.active_file()?;
+        match self.active_diff_side()? {
+            DiffSide::Old => Some(DiffSide::Old),
+            DiffSide::New if file.read_only => Some(DiffSide::New),
+            DiffSide::New => None,
+        }
+    }
+
     pub(in crate::app) fn open_diff(
         &mut self,
         path: &str,
@@ -1430,6 +1778,22 @@ impl CobDeckApp {
         (old_label, new_label)
     }
 
+    /// Flattened rows for this particular diff view, rebuilt only when its
+    /// alignment or collapsed gaps change.
+    fn diff_rows(&self, view: &Rc<RefCell<DiffView>>) -> Rc<Vec<DiffListRow>> {
+        let borrowed = view.borrow();
+        let revision = borrowed.rows_revision;
+        if let Some((cached_view, cached_revision, rows)) = self.diff_rows_cache.borrow().as_ref()
+            && Rc::ptr_eq(cached_view, view)
+            && *cached_revision == revision
+        {
+            return rows.clone();
+        }
+        let rows = Rc::new(diff_list_rows(&borrowed.diff, &borrowed.collapsed_gaps));
+        *self.diff_rows_cache.borrow_mut() = Some((view.clone(), revision, rows.clone()));
+        rows
+    }
+
     pub(in crate::app) fn render_diff_header(
         &self,
         file: &OpenFile,
@@ -1774,31 +2138,16 @@ impl CobDeckApp {
                     }),
             );
 
-        // Flattening walks every diff row and pushes one line per file line, so the
-        // list is reused until the diff or the collapsed regions change.
-        let revision = borrowed.rows_revision;
-        let cached = {
-            let cache = self.diff_rows_cache.borrow();
-            cache
-                .as_ref()
-                .filter(|(cached_view, cached_revision, _)| {
-                    Rc::ptr_eq(cached_view, view) && *cached_revision == revision
-                })
-                .map(|(_, _, rows)| rows.clone())
-        };
-        let rows = match cached {
-            Some(rows) => rows,
-            None => {
-                let rows = Rc::new(diff_list_rows(diff, &borrowed.collapsed_gaps));
-                *self.diff_rows_cache.borrow_mut() = Some((view.clone(), revision, rows.clone()));
-                rows
-            }
-        };
+        // Flattening walks every diff row and pushes one line per file line, so
+        // the list is reused until the diff or the collapsed regions change.
+        let rows = self.diff_rows(view);
+        let overview_marks = self.diff_overview_marks(&rows, diff);
+        drop(borrowed);
         let row_count = rows.len();
         let overview_scrollbar = self.render_editor_scrollbar(
             EditorScrollbarTarget::Diff,
             EditorScrollbarAxis::Vertical,
-            self.diff_overview_marks(&rows, diff),
+            overview_marks,
             cx,
         );
         let horizontal_scrollbar = self.render_editor_scrollbar(
@@ -1817,14 +2166,35 @@ impl CobDeckApp {
             // every painted slice was O(file lines) per frame.
             let lines = this.editor_line_index(file);
             let working = (file.text.as_str(), lines.as_ref());
+            let borrowed = view_for_rows.borrow();
+            let view_selection = borrowed.selection;
+            let active_side = borrowed.active_side;
+            drop(borrowed);
+            // On the editable side the live buffer owns the selection: every
+            // edit and arrow key clears `selection_anchor`, and the view's copy
+            // is not updated with it, so falling back to `view_selection` would
+            // repaint a stale drag range. Read-only sides have no buffer to
+            // draw from and use the view's own selection.
+            let selection = if editable && active_side == DiffSide::New {
+                diff_selection_from_file(file)
+            } else {
+                view_selection
+            };
             // The diff caret is shown for the active tab even while the OS
             // window focus is on another pane; clicking a right-side row sets
             // it.
-            let cursor = if editable {
+            let cursor = if active_side != DiffSide::New {
+                None
+            } else if editable {
+                // The live buffer owns the editable caret.
                 let (line, column) = file.cursor_line_column();
                 Some((line + 1, column))
             } else {
-                None
+                // A read-only side has no caret of its own; only a click's
+                // zero-length selection places one.
+                view_selection
+                    .filter(|selection| selection.side == DiffSide::New)
+                    .map(|selection| (selection.focus.line + 1, selection.focus.column))
             };
             for index in range {
                 if let Some(entry) = rows.get(index) {
@@ -1834,6 +2204,7 @@ impl CobDeckApp {
                         working,
                         cursor,
                         editable,
+                        selection,
                         cx,
                     ));
                 }
@@ -1856,15 +2227,13 @@ impl CobDeckApp {
                     .min_w(px(0.0))
                     .min_h(px(0.0))
                     .track_focus(&self.editor_focus)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, window, cx| {
-                            window.focus(&this.editor_focus, cx);
-                            this.focus_editor_pending = false;
-                        }),
-                    )
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::diff_mouse_down))
+                    .on_mouse_move(cx.listener(Self::diff_mouse_drag))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::diff_mouse_up))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::diff_mouse_up))
                     .on_key_down(cx.listener(Self::editor_key))
                     .on_scroll(cx.listener(Self::diff_horizontal_mouse_wheel))
+                    .cursor(CursorStyle::IBeam)
                     .font(crate::fonts::code_font(self.terminal_font.clone()))
                     .child(
                         div()
@@ -1882,6 +2251,258 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    fn diff_pointer_hit(
+        &self,
+        view: &Rc<RefCell<DiffView>>,
+        pointer: Point<Pixels>,
+    ) -> Option<DiffPointerHit> {
+        let rows = self.diff_rows(view);
+        // `logical_scroll_top` derives its row from `child_bounds`, which a
+        // `UniformListScrollHandle` never fills, so it always reports row 0.
+        // The list's pixel offset plus the uniform row height is the source of
+        // truth (the same shape `editor_mouse_down` uses).
+        let (bounds, offset) = {
+            let scroll = self.diff_scroll.0.borrow();
+            (scroll.base_handle.bounds(), scroll.base_handle.offset())
+        };
+        let (first_row, first_row_offset) =
+            diff_first_visible_row(-f32::from(offset.y), self.editor_line_height);
+        let row = diff_row_for_pointer(
+            f32::from(pointer.y),
+            f32::from(bounds.origin.y),
+            self.editor_line_height,
+            first_row,
+            first_row_offset,
+            rows.len(),
+        )?;
+        let (old_line, new_line) = match rows.get(row)? {
+            DiffListRow::Context { old_line, new_line } => (Some(*old_line), Some(*new_line)),
+            DiffListRow::Line { row_index, .. } => {
+                let borrowed = view.borrow();
+                let row = borrowed.diff.rows.get(*row_index)?;
+                (
+                    row.old_line.map(|line| line - 1),
+                    row.new_line.map(|line| line - 1),
+                )
+            }
+            DiffListRow::GapToggle { .. } => return None,
+        };
+
+        let width = f32::from(bounds.size.width);
+        let split = 24.0 * self.ui_scale();
+        let gutter = 38.0 * self.ui_scale();
+        let half = ((width - split) * 0.5).max(0.0);
+        let split_x = f32::from(bounds.origin.x) + half;
+        // The centre gutter/revert button is not part of either text column.
+        if (f32::from(pointer.x) - split_x - split * 0.5).abs() < split * 0.5 {
+            return None;
+        }
+        let side = if f32::from(pointer.x) < split_x {
+            DiffSide::Old
+        } else {
+            DiffSide::New
+        };
+        let line = match side {
+            DiffSide::Old => old_line?,
+            DiffSide::New => new_line?,
+        };
+        let borrowed = view.borrow();
+        let (line_text, line_count, h_scroll) = match side {
+            DiffSide::Old => (
+                borrowed.diff.old_lines.get(line).cloned()?,
+                borrowed.diff.old_lines.len(),
+                borrowed.h_scroll,
+            ),
+            DiffSide::New => {
+                let file = self.active_file()?;
+                let (line_text, line_count) = if !file.text.is_empty() || !file.read_only {
+                    (
+                        file.text.split('\n').nth(line).unwrap_or("").to_string(),
+                        file.text.split('\n').count(),
+                    )
+                } else {
+                    (
+                        borrowed.diff.new_lines.get(line).cloned()?,
+                        borrowed.diff.new_lines.len(),
+                    )
+                };
+                (line_text, line_count, borrowed.h_scroll)
+            }
+        };
+        drop(borrowed);
+        let text_x = match side {
+            DiffSide::Old => f32::from(bounds.origin.x) + gutter,
+            DiffSide::New => f32::from(bounds.origin.x) + half + split + gutter,
+        };
+        let line_chars = line_text.chars().count();
+        let column = diff_column_for_pointer(
+            f32::from(pointer.x),
+            text_x,
+            h_scroll,
+            self.editor_char_width,
+            line_chars,
+        );
+        Some(DiffPointerHit {
+            side,
+            position: DiffTextPosition::new(line, column),
+            line_text,
+            line_count,
+        })
+    }
+
+    fn diff_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.editor_focus, cx);
+        self.focus_editor_pending = false;
+        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
+            return;
+        };
+        let Some(hit) = self.diff_pointer_hit(&view, event.position) else {
+            return;
+        };
+        let shift = event.modifiers.shift;
+        // An editable New side belongs to the buffer. After typing or an arrow
+        // key the view's copy is stale (its anchor is not cleared with the
+        // buffer's), so a shift-click extends from the live range instead.
+        let previous = match self.active_file() {
+            Some(file)
+                if hit.side == DiffSide::New
+                    && !file.read_only
+                    && !file.binary
+                    && !file.truncated =>
+            {
+                diff_selection_from_file(file)
+            }
+            _ => view
+                .borrow()
+                .selection
+                .filter(|selection| selection.side == hit.side),
+        };
+        let previous_anchor = previous.map(|selection| selection.anchor).or_else(|| {
+            (hit.side == DiffSide::New)
+                .then(|| {
+                    self.active_file().and_then(|file| {
+                        file.selection_anchor
+                            .map(|offset| diff_position_from_offset(&file.text, offset))
+                    })
+                })
+                .flatten()
+        });
+        let line_chars = hit.line_text.chars().count();
+        let (anchor, focus) = if event.click_count >= 3 {
+            let end = if hit.position.line + 1 < hit.line_count {
+                DiffTextPosition::new(hit.position.line + 1, 0)
+            } else {
+                DiffTextPosition::new(hit.position.line, line_chars)
+            };
+            (DiffTextPosition::new(hit.position.line, 0), end)
+        } else if event.click_count >= 2 {
+            let (start, end) = word_column_range(&hit.line_text, hit.position.column);
+            (
+                DiffTextPosition::new(hit.position.line, start),
+                DiffTextPosition::new(hit.position.line, end),
+            )
+        } else {
+            (
+                if shift {
+                    previous_anchor.unwrap_or(hit.position)
+                } else {
+                    hit.position
+                },
+                hit.position,
+            )
+        };
+        let selection = DiffTextSelection::new(hit.side, anchor, focus);
+        {
+            let mut borrowed = view.borrow_mut();
+            borrowed.active_side = hit.side;
+            borrowed.selecting = true;
+            borrowed.selection = Some(selection);
+        }
+        if hit.side == DiffSide::Old {
+            if let Some(file) = self.active_file_mut() {
+                file.selection_anchor = None;
+            }
+        } else if let Some(file) = self.active_file_mut()
+            && !file.read_only
+            && !file.binary
+            && !file.truncated
+        {
+            file.selection_anchor =
+                Some(line_column_offset(&file.text, anchor.line, anchor.column));
+            file.cursor = line_column_offset(&file.text, focus.line, focus.column);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn diff_mouse_drag(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
+            return;
+        };
+        let Some(selection) = view.borrow().selection else {
+            return;
+        };
+        if !view.borrow().selecting {
+            return;
+        }
+        let Some(hit) = self.diff_pointer_hit(&view, event.position) else {
+            return;
+        };
+        if hit.side != selection.side {
+            return;
+        }
+        let updated = DiffTextSelection::new(selection.side, selection.anchor, hit.position);
+        view.borrow_mut().selection = Some(updated);
+        if updated.side == DiffSide::New
+            && let Some(file) = self.active_file_mut()
+            && !file.read_only
+            && !file.binary
+            && !file.truncated
+        {
+            file.cursor = line_column_offset(&file.text, hit.position.line, hit.position.column);
+        }
+        cx.notify();
+    }
+
+    fn diff_mouse_up(
+        &mut self,
+        _event: &gpui::MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
+            return;
+        };
+        let mut borrowed = view.borrow_mut();
+        borrowed.selecting = false;
+        // Keep even a zero-length New selection: on a read-only side it is the
+        // only persistent caret position. It paints nothing, but without it a
+        // click would fall back to the buffer's default offset 0.
+        let clear_file_anchor = borrowed.selection.is_none_or(DiffTextSelection::is_empty)
+            && borrowed.active_side == DiffSide::New;
+        drop(borrowed);
+        if clear_file_anchor
+            && let Some(file) = self.active_file_mut()
+            && file.selection_anchor == Some(file.cursor)
+        {
+            file.selection_anchor = None;
+        }
+        cx.notify();
+    }
+
     /// Render one flattened diff row without building the rest of the list.
     fn render_diff_list_row(
         &self,
@@ -1890,6 +2511,7 @@ impl CobDeckApp {
         working: (&str, &EditorLineIndex),
         cursor: Option<(usize, usize)>,
         editable: bool,
+        selection: Option<DiffTextSelection>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match entry {
@@ -1907,6 +2529,9 @@ impl CobDeckApp {
                     borrowed.diff.old_lines.get(old_line),
                     borrowed.diff.new_lines.get(new_line),
                     self.editor_line_height,
+                    selection,
+                    cursor,
+                    borrowed.h_scroll,
                 )
             }
             DiffListRow::Line {
@@ -1915,7 +2540,16 @@ impl CobDeckApp {
             } => {
                 let borrowed = view.borrow();
                 let row = &borrowed.diff.rows[row_index];
-                self.render_diff_row(view, row, revert_hunk, working, cursor, editable, cx)
+                self.render_diff_row(
+                    view,
+                    row,
+                    revert_hunk,
+                    working,
+                    cursor,
+                    editable,
+                    selection,
+                    cx,
+                )
             }
         }
     }
@@ -1969,6 +2603,7 @@ impl CobDeckApp {
         working: (&str, &EditorLineIndex),
         cursor: Option<(usize, usize)>,
         editable: bool,
+        selection: Option<DiffTextSelection>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let removed = matches!(row.kind, DiffRowKind::Removed | DiffRowKind::Modified);
@@ -2006,14 +2641,46 @@ impl CobDeckApp {
             (None, None)
         };
         let lang = Lang::from_path(&view.borrow().diff.path);
-        let left_content = diff_span_text(&self.theme, lang, left_text, left_highlight, left_color);
+        let left_selection = row.old_line.and_then(|line| {
+            diff_selection_line_range(selection, DiffSide::Old, line - 1, left_text)
+        });
+        let right_selection = row.new_line.and_then(|line| {
+            diff_selection_line_range(selection, DiffSide::New, line - 1, right_text)
+        });
+        let left_newline_selected = row
+            .old_line
+            .is_some_and(|line| diff_selection_covers_newline(selection, DiffSide::Old, line - 1));
+        let right_newline_selected = row
+            .new_line
+            .is_some_and(|line| diff_selection_covers_newline(selection, DiffSide::New, line - 1));
+        let left_content = diff_span_text(
+            &self.theme,
+            lang,
+            left_text,
+            left_highlight,
+            left_selection,
+            left_color,
+        );
         let active_cursor = cursor.filter(|(line, _)| row.new_line == Some(*line));
         let right_content = if let Some((_, column)) = active_cursor {
-            diff_cursor_text(&self.theme, lang, right_text, column, right_color)
+            diff_cursor_text(
+                &self.theme,
+                lang,
+                right_text,
+                column,
+                right_selection,
+                right_color,
+            )
         } else {
-            diff_span_text(&self.theme, lang, right_text, right_highlight, right_color)
+            diff_span_text(
+                &self.theme,
+                lang,
+                right_text,
+                right_highlight,
+                right_selection,
+                right_color,
+            )
         };
-        let click_line = row.new_line;
         // Both halves share one horizontal offset so a long line stays aligned
         // side by side. The gutter never moves.
         let h_scroll = view.borrow().h_scroll;
@@ -2039,7 +2706,18 @@ impl CobDeckApp {
                             .relative()
                             .left(px(-h_scroll))
                             .whitespace_nowrap()
-                            .child(left_content),
+                            .child(div().flex().items_center().child(left_content).when(
+                                left_newline_selected,
+                                |this| {
+                                    this.child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(crate::ui::ui_size(15.0))
+                                            .flex_shrink_0()
+                                            .bg(rgba(self.theme.selection_bg)),
+                                    )
+                                },
+                            )),
                     ),
             );
         let right = div()
@@ -2063,62 +2741,20 @@ impl CobDeckApp {
                             .relative()
                             .left(px(-h_scroll))
                             .whitespace_nowrap()
-                            .child(right_content),
+                            .child(div().flex().items_center().child(right_content).when(
+                                right_newline_selected,
+                                |this| {
+                                    this.child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(crate::ui::ui_size(15.0))
+                                            .flex_shrink_0()
+                                            .bg(rgba(self.theme.selection_bg)),
+                                    )
+                                },
+                            )),
                     ),
-            )
-            .when(editable, |this| {
-                this.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        let Some(line) = click_line else {
-                            return;
-                        };
-                        let bounds = {
-                            let scroll = this.diff_scroll.0.borrow();
-                            scroll.base_handle.bounds()
-                        };
-                        let char_width = this.editor_char_width;
-                        // The split column and both gutters scale with the
-                        // interface font; keep the click geometry in step with
-                        // what the row actually paints.
-                        let scale = this.ui_scale();
-                        let Some(file) = this.active_file_mut() else {
-                            return;
-                        };
-                        let width = f32::from(bounds.size.width);
-                        let split = 24.0 * scale;
-                        let gutter = 38.0 * scale;
-                        let text_left =
-                            f32::from(bounds.origin.x) + (width - split) * 0.5 + split + gutter;
-                        // Keep the caret inside the visible half even when the
-                        // font's real advance is a little wider than our
-                        // estimate; otherwise long lines park it past the clip.
-                        let right_width = ((width - split) * 0.5 - gutter).max(char_width);
-                        let visible_columns =
-                            ((right_width - 10.0).max(0.0) / char_width).floor() as usize;
-                        // The text is shifted left by the horizontal scroll
-                        // offset, so a click maps back by adding it.
-                        let max_column = visible_columns + (h_scroll / char_width).floor() as usize;
-                        let column = ((((f32::from(event.position.x) - text_left + h_scroll)
-                            .max(0.0))
-                            / char_width)
-                            .round() as usize)
-                            .min(max_column);
-                        let line_chars = file
-                            .text
-                            .split('\n')
-                            .nth(line.saturating_sub(1))
-                            .map(|text| text.chars().count())
-                            .unwrap_or(0);
-                        file.cursor =
-                            line_column_offset(&file.text, line - 1, column.min(line_chars));
-                        window.focus(&this.editor_focus, cx);
-                        this.focus_editor_pending = false;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                )
-            });
+            );
 
         let middle = match (editable, revert_hunk) {
             (true, Some(hunk_index)) => {
@@ -2234,5 +2870,51 @@ impl CobDeckApp {
             }
             None => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_pointer_row_accounts_for_the_virtual_list_scroll() {
+        assert_eq!(
+            diff_row_for_pointer(130.0, 100.0, 10.0, 5, -20.0, 20),
+            Some(10)
+        );
+        assert_eq!(diff_row_for_pointer(80.0, 100.0, 10.0, 0, 0.0, 8), Some(0));
+        assert_eq!(diff_row_for_pointer(190.0, 100.0, 10.0, 0, 0.0, 8), None);
+    }
+
+    #[test]
+    fn diff_first_visible_row_comes_from_the_pixel_offset() {
+        // A whole row of scroll: the first visible row is row 5, flush with the
+        // viewport top.
+        assert_eq!(diff_first_visible_row(50.0, 10.0), (5, 0.0));
+        // Partially scrolled: row 5 sits 3px above the viewport.
+        assert_eq!(diff_first_visible_row(53.0, 10.0), (5, -3.0));
+        // No scroll (and a defensive negative), plus a zero row height.
+        assert_eq!(diff_first_visible_row(0.0, 10.0), (0, 0.0));
+        assert_eq!(diff_first_visible_row(-4.0, 10.0), (0, 0.0));
+        assert_eq!(diff_first_visible_row(20.0, 0.0), (0, 0.0));
+    }
+
+    #[test]
+    fn diff_pointer_row_matches_the_pixel_offset_pair() {
+        // Pointer 17px into a list scrolled 53px: row 5 is 3px above the top,
+        // so the hit is row 7.
+        let (first_row, first_offset) = diff_first_visible_row(53.0, 10.0);
+        assert_eq!(
+            diff_row_for_pointer(117.0, 100.0, 10.0, first_row, first_offset, 40),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn diff_pointer_column_includes_horizontal_scroll_and_clamps() {
+        assert_eq!(diff_column_for_pointer(120.0, 100.0, 10.0, 10.0, 12), 3);
+        assert_eq!(diff_column_for_pointer(400.0, 100.0, 0.0, 10.0, 12), 12);
+        assert_eq!(diff_column_for_pointer(40.0, 100.0, 0.0, 10.0, 12), 0);
     }
 }

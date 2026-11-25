@@ -34,6 +34,67 @@ pub(super) struct DiffView {
     /// Longest source line in characters. The side-by-side renderer applies
     /// one shared horizontal offset, so this is the extent for its scrollbar.
     pub(super) max_columns: usize,
+    /// The side that last received a pointer press. Keyboard copy/select-all
+    /// and text input use this to tell the read-only left side from the
+    /// editable right side.
+    pub(super) active_side: DiffSide,
+    /// The live pointer selection. The right side mirrors this into the
+    /// `OpenFile` caret/anchor for editing; the left side uses it directly for
+    /// read-only selection and copying.
+    pub(super) selection: Option<DiffTextSelection>,
+    /// A left-button drag is extending `selection`.
+    pub(super) selecting: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiffSide {
+    Old,
+    New,
+}
+
+/// A character position in one side of the diff. Lines and columns are
+/// zero-based; columns count Unicode scalar values, matching the editor's
+/// caret model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DiffTextPosition {
+    pub(super) line: usize,
+    pub(super) column: usize,
+}
+
+impl DiffTextPosition {
+    pub(super) fn new(line: usize, column: usize) -> Self {
+        Self { line, column }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DiffTextSelection {
+    pub(super) side: DiffSide,
+    pub(super) anchor: DiffTextPosition,
+    pub(super) focus: DiffTextPosition,
+}
+
+impl DiffTextSelection {
+    pub(super) fn new(side: DiffSide, anchor: DiffTextPosition, focus: DiffTextPosition) -> Self {
+        Self {
+            side,
+            anchor,
+            focus,
+        }
+    }
+
+    /// Source-order endpoints, regardless of drag direction.
+    pub(super) fn normalized(self) -> (DiffTextPosition, DiffTextPosition) {
+        if (self.anchor.line, self.anchor.column) <= (self.focus.line, self.focus.column) {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+
+    pub(super) fn is_empty(self) -> bool {
+        self.anchor == self.focus
+    }
 }
 
 /// Flattened rows of the diff being painted, keyed by the view and its
@@ -516,6 +577,9 @@ impl OpenFile {
                 working_text,
                 h_scroll: 0.0,
                 max_columns,
+                active_side: DiffSide::New,
+                selection: None,
+                selecting: false,
             }))),
             save_path,
             saving: false,

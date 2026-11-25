@@ -14,6 +14,8 @@ mod image;
 mod nav;
 mod scrollbar;
 
+use self::diff::diff_side_copy_text;
+
 /// Upper bound on rendered lines for the plain-text editor. The viewport only
 /// builds the visible slice, but the index is rebuilt from the whole buffer
 /// after every edit, so a pathological file needs a ceiling. Buffers above it
@@ -1091,6 +1093,9 @@ impl CobDeckApp {
                     .and_then(|file| file.diff.as_ref())
                     .is_some_and(|view| {
                         let borrowed = view.borrow();
+                        if borrowed.active_side == DiffSide::Old {
+                            return false;
+                        }
                         self.diff_revert_undo.as_ref().is_some_and(|undo| {
                             undo.matches(&borrowed.diff.path, borrowed.diff.staged)
                         })
@@ -1109,6 +1114,20 @@ impl CobDeckApp {
                 && file.selection_anchor.is_some()
             {
                 file.selection_anchor = None;
+                if let Some(view) = file.diff.as_ref() {
+                    view.borrow_mut().selection = None;
+                }
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if let Some(view) = self
+                .active_file()
+                .and_then(|file| file.diff.as_ref())
+                .filter(|view| view.borrow().selection.is_some())
+                .cloned()
+            {
+                view.borrow_mut().selection = None;
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -1119,6 +1138,17 @@ impl CobDeckApp {
                 cx.notify();
             } else {
                 self.close_open_file(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.active_diff_side() == Some(DiffSide::Old) {
+            if ctrl && !event.is_held && !keystroke.modifiers.shift {
+                match keystroke.key.to_ascii_lowercase().as_str() {
+                    "a" => self.editor_select_all(cx),
+                    "c" => self.editor_copy(cx),
+                    _ => {}
+                }
             }
             cx.stop_propagation();
             return;
@@ -1288,6 +1318,35 @@ impl CobDeckApp {
     }
 
     fn editor_select_all(&mut self, cx: &mut Context<Self>) {
+        // The Old side always, and a New side whose buffer is generated (a
+        // staged or comparison diff has no working file): their text lives only
+        // in the diff view, so the whole-side selection goes there.
+        if let Some(side) = self.generated_diff_copy_side() {
+            let Some(view) = self
+                .active_file()
+                .and_then(|file| file.diff.as_ref())
+                .cloned()
+            else {
+                return;
+            };
+            let mut borrowed = view.borrow_mut();
+            let lines = match side {
+                DiffSide::Old => &borrowed.diff.old_lines,
+                DiffSide::New => &borrowed.diff.new_lines,
+            };
+            let Some(last) = lines.len().checked_sub(1) else {
+                return;
+            };
+            let column = lines[last].chars().count();
+            borrowed.selection = Some(DiffTextSelection::new(
+                side,
+                DiffTextPosition::new(0, 0),
+                DiffTextPosition::new(last, column),
+            ));
+            drop(borrowed);
+            cx.notify();
+            return;
+        }
         if let Some(file) = self.active_file_mut() {
             if file.binary {
                 return;
@@ -1300,6 +1359,26 @@ impl CobDeckApp {
 
     /// Copy the selection, or the current line when there is no selection.
     fn editor_copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(side) = self.generated_diff_copy_side() {
+            let Some(view) = self
+                .active_file()
+                .and_then(|file| file.diff.as_ref())
+                .cloned()
+            else {
+                return;
+            };
+            let borrowed = view.borrow();
+            let lines = match side {
+                DiffSide::Old => &borrowed.diff.old_lines,
+                DiffSide::New => &borrowed.diff.new_lines,
+            };
+            let copied = diff_side_copy_text(borrowed.selection, side, lines);
+            drop(borrowed);
+            if let Some(copied) = copied {
+                cx.write_to_clipboard(ClipboardItem::new_string(copied));
+            }
+            return;
+        }
         let Some(file) = self.active_file() else {
             return;
         };
@@ -1314,6 +1393,9 @@ impl CobDeckApp {
     }
 
     fn editor_cut(&mut self, cx: &mut Context<Self>) {
+        if self.active_diff_side() == Some(DiffSide::Old) {
+            return;
+        }
         let Some(file) = self.active_file() else {
             return;
         };
@@ -1339,6 +1421,9 @@ impl CobDeckApp {
     }
 
     fn editor_paste(&mut self, cx: &mut Context<Self>) {
+        if self.active_diff_side() == Some(DiffSide::Old) {
+            return;
+        }
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
@@ -1378,6 +1463,9 @@ impl CobDeckApp {
         text: &str,
         record_history: bool,
     ) -> Option<Range<usize>> {
+        if self.active_diff_side() == Some(DiffSide::Old) {
+            return None;
+        }
         let file = self.active_file_mut()?;
         if file.binary || file.read_only {
             return None;
@@ -2748,7 +2836,10 @@ impl CobDeckApp {
 
 #[cfg(test)]
 mod tests {
-    use super::diff::{diff_hunk_flat_index, diff_list_rows, diff_working_line};
+    use super::diff::{
+        diff_hunk_flat_index, diff_list_rows, diff_selected_text, diff_side_copy_text,
+        diff_working_line,
+    };
     use super::*;
 
     /// Build an index for `text` as tab 1, revision 1. The tests below are
@@ -2778,6 +2869,81 @@ mod tests {
         let index = index_of(capped, 2);
         assert_eq!(index.len(), 2);
         assert_eq!(&capped[index.ranges[1].clone()], "b");
+    }
+
+    #[test]
+    fn diff_selection_copies_unicode_and_intervening_lines() {
+        let lines = ["alpha", "中文", "", "tail"];
+        let selection = DiffTextSelection::new(
+            DiffSide::Old,
+            DiffTextPosition::new(1, 1),
+            DiffTextPosition::new(3, 2),
+        );
+        assert_eq!(
+            diff_selected_text(selection, lines.iter().copied()).as_deref(),
+            Some("文\n\nta")
+        );
+
+        let reversed = DiffTextSelection::new(DiffSide::Old, selection.focus, selection.anchor);
+        assert_eq!(
+            diff_selected_text(reversed, lines.iter().copied()),
+            diff_selected_text(selection, lines.iter().copied())
+        );
+    }
+
+    #[test]
+    fn diff_selection_includes_the_trailing_newline_between_lines() {
+        let lines = ["alpha", "beta"];
+        let selection = DiffTextSelection::new(
+            DiffSide::Old,
+            DiffTextPosition::new(0, 0),
+            DiffTextPosition::new(1, 0),
+        );
+        assert_eq!(
+            diff_selected_text(selection, lines.iter().copied()).as_deref(),
+            Some("alpha\n")
+        );
+    }
+
+    #[test]
+    fn a_generated_new_side_copies_a_selection_or_its_line() {
+        // A staged/comparison diff has no working buffer, so Copy must read the
+        // view's own New-side lines instead of the empty `OpenFile::text`.
+        let lines: Vec<String> = ["alpha", "beta", "gamma"]
+            .iter()
+            .map(|line| (*line).to_string())
+            .collect();
+        let selection = DiffTextSelection::new(
+            DiffSide::New,
+            DiffTextPosition::new(0, 2),
+            DiffTextPosition::new(1, 2),
+        );
+        assert_eq!(
+            diff_side_copy_text(Some(selection), DiffSide::New, &lines).as_deref(),
+            Some("pha\nbe")
+        );
+        // An empty selection copies the focused line with its newline.
+        let caret = DiffTextSelection::new(
+            DiffSide::New,
+            DiffTextPosition::new(1, 0),
+            DiffTextPosition::new(1, 0),
+        );
+        assert_eq!(
+            diff_side_copy_text(Some(caret), DiffSide::New, &lines).as_deref(),
+            Some("beta\n")
+        );
+        // The last line has no trailing newline to copy.
+        let tail = DiffTextSelection::new(
+            DiffSide::New,
+            DiffTextPosition::new(2, 0),
+            DiffTextPosition::new(2, 0),
+        );
+        assert_eq!(
+            diff_side_copy_text(Some(tail), DiffSide::New, &lines).as_deref(),
+            Some("gamma")
+        );
+        assert_eq!(diff_side_copy_text(None, DiffSide::New, &lines), None);
+        assert_eq!(diff_side_copy_text(None, DiffSide::Old, &[]), None);
     }
 
     #[test]
