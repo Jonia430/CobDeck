@@ -787,6 +787,21 @@ impl CobDeckApp {
         .into_any_element()
     }
 
+    /// The left column is one entity. The shell still owns the splitter beside
+    /// it, while workspace/session hover and scrolling invalidate this view
+    /// rather than the whole window.
+    pub(super) fn render_workspace_column(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.sidebar_open {
+            self.sidebar(window, cx).into_any_element()
+        } else {
+            self.collapsed_sidebar(window, cx)
+        }
+    }
+
     /// The collapsed sidebar keeps the right dock rail's width. Workspace and
     /// session rows lose their labels entirely; their status dots remain as
     /// the only navigation and monitoring signal.
@@ -2014,6 +2029,114 @@ impl CobDeckApp {
                             .top_0()
                             .right_0(),
                     ),
+            )
+            .into_any_element()
+    }
+
+    /// The centre column owns the tab bar and pane well. Terminal entities
+    /// remain children of this view, so their output still repaints only the
+    /// terminal that produced it.
+    pub(super) fn render_terminal_workspace(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let covering_modal = crate::gpu::is_software() && self.keyboard_owner().covers_window();
+        let content = if covering_modal {
+            div().size_full().into_any_element()
+        } else {
+            let active_root = self.layout.active().and_then(|tab| {
+                // A zoomed pane replaces the whole split tree for painting; the
+                // layout itself keeps every pane so unzoom restores it.
+                match tab.zoomed_pane() {
+                    Some(pane_id) => Some((tab.id.clone(), PaneNode::leaf(pane_id))),
+                    None => tab.root.clone().map(|root| (tab.id.clone(), root)),
+                }
+            });
+            if let Some((tab_id, root)) = active_root {
+                self.render_node(&tab_id, &root, window, cx)
+            } else if self.is_remote() {
+                let no_workspace = self.workspaces.active().is_none();
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .text_color(rgba(self.theme.muted))
+                    .child(if no_workspace {
+                        self.tr("No remote folder is open.", "还没有打开远程目录。")
+                    } else {
+                        self.tr("Opening the remote workspace…", "正在打开远程工作区…")
+                    })
+                    .when(no_workspace, |this| {
+                        this.child(
+                            kit::button(
+                                div().id("open-remote-folder"),
+                                &self.theme,
+                                kit::ButtonKind::Primary,
+                                kit::ButtonSize::Dialog,
+                            )
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.open_workspace_modal(window, cx);
+                            }))
+                            .child(self.tr("Open Remote Folder…", "打开远程目录…")),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgba(self.theme.muted))
+                    .child(self.tr(
+                        "No session. Press + in the tab bar.",
+                        "没有会话。点击标签栏的 + 新建。",
+                    ))
+                    .into_any_element()
+            }
+        };
+        let tab_bar = if covering_modal {
+            div().into_any_element()
+        } else {
+            self.tab_bar(window, cx).into_any_element()
+        };
+        div()
+            .relative()
+            .flex_grow_1()
+            .flex_shrink_1()
+            .flex_basis(px(0.0))
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(tab_bar)
+            .child(
+                // The pane well matches the pane surface. With frosted panes it
+                // is the same translucent content plane, so the p_2 gutter
+                // cannot show a darker seam; otherwise it stays the opaque
+                // window background.
+                div()
+                    .flex_grow_1()
+                    .flex_shrink_1()
+                    .flex_basis(px(0.0))
+                    .min_h(px(0.0))
+                    .relative()
+                    // Pulled up one logical pixel under the tab bar. At
+                    // 125%/150% scaling the bar's bottom edge and this plane's
+                    // top edge land on the same fractional device pixel, and
+                    // the row between them is painted by neither. The overlap
+                    // makes this plane's own background own that row.
+                    .mt(px(-1.0))
+                    .overflow_hidden()
+                    .p_2()
+                    .bg(self.pane_well_bg())
+                    .child(self.chrome_rule_top(self.theme.border))
+                    .child(content),
             )
             .into_any_element()
     }

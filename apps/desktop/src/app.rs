@@ -55,6 +55,7 @@ use gpui::{
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
+mod columns;
 mod connections;
 mod context_menu;
 mod dock;
@@ -80,6 +81,7 @@ mod shell;
 mod ssh;
 mod workspaces;
 
+use self::columns::ColumnViews;
 use self::connections::Connections;
 use self::editor::EditorLineIndex;
 use self::editor_model::*;
@@ -2160,6 +2162,9 @@ fn sort_sidebar_sessions(sessions: &mut [SidebarSession], session_order: &[Strin
 }
 
 pub struct CobDeckApp {
+    /// Long-lived entities for the left, centre and right columns. Their
+    /// local interaction invalidates the owning view instead of this root.
+    columns: ColumnViews,
     layout: Layout,
     panes: HashMap<String, PaneRuntime>,
     /// Layout leaves whose session is still opening (an SSH split reserves its
@@ -2967,7 +2972,9 @@ impl CobDeckApp {
                 host_order.insert(0, id);
             }
         }
+        let columns = ColumnViews::new(cx);
         let mut app = Self {
+            columns,
             layout: Layout::new(),
             panes: HashMap::new(),
             pending_panes: HashSet::new(),
@@ -3863,6 +3870,7 @@ impl EntityInputHandler for CobDeckApp {
 
 impl Render for CobDeckApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.columns.record_shell_render();
         // The interface font size is a window-wide rem scale: every relative
         // text size in the app follows it, while the terminal keeps its own
         // style font. Set it before anything is measured this frame.
@@ -3930,91 +3938,18 @@ impl Render for CobDeckApp {
             }
         }
 
-        let active_root = self.layout.active().and_then(|tab| {
-            // A zoomed pane replaces the whole split tree for painting; the
-            // layout itself keeps every pane so unzoom restores it.
-            match tab.zoomed_pane() {
-                Some(pane_id) => Some((tab.id.clone(), PaneNode::leaf(pane_id))),
-                None => tab.root.clone().map(|root| (tab.id.clone(), root)),
-            }
-        });
         // A software renderer pays per rasterized pixel, so a scrim-backed
         // dialog that hides the shell should also stop building it. Chrome
         // (titlebar, tab bar, dock rail) stays: it is cheap, and keeping it
         // means closing the dialog does not make the window jump.
         let covering_modal = crate::gpu::is_software() && self.keyboard_owner().covers_window();
-        let content = if covering_modal {
-            // A scrim-backed dialog covers the shell at 80% opacity; behind it
-            // only a solid surface is visible, so building the panes, editor
-            // and dock would rasterize pixels nobody can see (a software
-            // renderer pays for every one of them twice).
-            div().size_full().into_any_element()
-        } else if let Some((tab_id, root)) = active_root {
-            self.render_node(&tab_id, &root, window, cx)
-        } else if self.is_remote() {
-            let no_workspace = self.workspaces.active().is_none();
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .text_color(rgba(self.theme.muted))
-                .child(if no_workspace {
-                    self.tr("No remote folder is open.", "还没有打开远程目录。")
-                } else {
-                    self.tr("Opening the remote workspace…", "正在打开远程工作区…")
-                })
-                .when(no_workspace, |this| {
-                    this.child(
-                        kit::button(
-                            div().id("open-remote-folder"),
-                            &self.theme,
-                            kit::ButtonKind::Primary,
-                            kit::ButtonSize::Dialog,
-                        )
-                        .on_click(cx.listener(|this, _event, window, cx| {
-                            this.open_workspace_modal(window, cx);
-                        }))
-                        .child(self.tr("Open Remote Folder…", "打开远程目录…")),
-                    )
-                })
-                .into_any_element()
-        } else {
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgba(self.theme.muted))
-                .child(self.tr(
-                    "No session. Press + in the tab bar.",
-                    "没有会话。点击标签栏的 + 新建。",
-                ))
-                .into_any_element()
-        };
 
-        // The collapsed sidebar is a status rail, so it stays on screen at the
-        // right dock rail's width. Only the expanded version walks every
-        // workspace, tab and pane to build its lists.
-        let sidebar = (!covering_modal).then(|| {
-            if self.sidebar_open {
-                self.sidebar(window, cx).into_any_element()
-            } else {
-                self.collapsed_sidebar(window, cx)
-            }
-        });
+        // Each column is a cached child view. A local hover only marks its
+        // owning entity dirty; the shell marks all three when shared state
+        // changes so their retained copies are rebuilt with fresh data.
+        let sidebar = (!covering_modal).then(|| self.columns.workspace.clone());
         let sidebar_gutter =
             (!covering_modal && self.sidebar_open).then(|| self.sidebar_gutter(cx));
-        // The tab bar is chrome, but it is also per-frame element and string
-        // work, and the scrim covers it. The titlebar stays so the window
-        // controls do not move.
-        let tab_bar = if covering_modal {
-            div().into_any_element()
-        } else {
-            self.tab_bar(window, cx).into_any_element()
-        };
         let editor_panel = (!covering_modal
             && self.settings.editor_mode == EditorMode::Classic
             && !self.editors.is_empty()
@@ -4028,13 +3963,7 @@ impl Render for CobDeckApp {
         let editor_overlay =
             (!covering_modal && self.editor_fullscreen && !self.editors.is_empty())
                 .then(|| self.render_editor_fullscreen(window, cx));
-        let dock = if covering_modal {
-            // The dock rail is chrome, but the panel body is a whole FILES /
-            // SEARCH / GIT model; the scrim hides both.
-            div().into_any_element()
-        } else {
-            self.render_dock(window, cx)
-        };
+        let dock = (!covering_modal).then(|| self.columns.dock.clone());
         let ssh_modal = self.show_ssh.then(|| self.ssh_modal(cx).into_any_element());
         let ssh_picker_modal = self.show_ssh_picker.then(|| self.ssh_picker_modal(cx));
         let ssh_delete_modal = self
@@ -4105,9 +4034,6 @@ impl Render for CobDeckApp {
         // the regions paint translucent planes instead, which is why the root
         // must stay transparent in that mode too.
         let root_background = self.theme.translucent(self.theme.bg, 0);
-        // The content well is the base colour of the content area: it is what
-        // the pane gutter shows, and it is the only full-area fill there.
-        let well_bg = self.pane_well_bg();
         let root = div()
             .id("cobdeck-root")
             .relative()
@@ -4166,52 +4092,9 @@ impl Render for CobDeckApp {
                     .when_some(sidebar, |this, sidebar| {
                         this.child(sidebar).children(sidebar_gutter)
                     })
-                    .child(
-                        div()
-                            .relative()
-                            .flex_grow_1()
-                            .flex_shrink_1()
-                            .flex_basis(px(0.0))
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .child(tab_bar)
-                            .child(
-                                // The pane well matches the pane surface. With
-                                // frosted panes it is the same translucent
-                                // content plane, so the p_2 gutter cannot show
-                                // a darker seam; otherwise it stays the opaque
-                                // window background.
-                                div()
-                                    .flex_grow_1()
-                                    .flex_shrink_1()
-                                    .flex_basis(px(0.0))
-                                    .min_h(px(0.0))
-                                    .relative()
-                                    // Pulled up one logical pixel under the tab
-                                    // bar. At 125%/150% scaling the bar's bottom
-                                    // edge and this plane's top edge land on the
-                                    // same fractional device pixel, and the row
-                                    // between them is painted by neither — the
-                                    // window is composited over the desktop, so
-                                    // that row is a 1px crack revealing the
-                                    // wallpaper (see `chrome_rule`). The overlap
-                                    // makes this plane's own background own that
-                                    // row. This plane paints after the bar, so it
-                                    // also covers the bar's rule and repaints it
-                                    // on its top edge.
-                                    .mt(px(-1.0))
-                                    .overflow_hidden()
-                                    .p_2()
-                                    .bg(well_bg)
-                                    .child(self.chrome_rule_top(self.theme.border))
-                                    .child(content),
-                            ),
-                    )
+                    .child(self.columns.terminal.clone())
                     .children(editor_panel)
-                    .child(dock),
+                    .children(dock),
             )
             .children(editor_drawer)
             .children(editor_overlay)
@@ -5038,6 +4921,45 @@ mod tests {
             assert!(
                 owner.covers_window(),
                 "{owner:?} paints a full-window scrim"
+            );
+        }
+    }
+
+    /// The root render composes the three column entities; it must not also
+    /// walk the sidebar, tabs, panes or dock lists itself. Keeping this as a
+    /// source-level guard catches a future edit that restores the monolithic
+    /// render path without changing the view types.
+    #[test]
+    fn root_render_composes_column_entities_instead_of_panel_bodies() {
+        let source = include_str!("app.rs");
+        let render = source
+            .split_once("impl Render for CobDeckApp")
+            .expect("the root Render impl is present")
+            .1
+            .split_once("\nfn logical_window_size")
+            .expect("the root Render impl has an end")
+            .0;
+        for direct in [
+            ".render_files(",
+            ".render_search(",
+            ".render_git(",
+            ".sidebar(",
+            ".tab_bar(",
+            ".render_dock(",
+        ] {
+            assert!(
+                !render.contains(direct),
+                "root render still builds a column body through {direct}"
+            );
+        }
+        for entity in [
+            "self.columns.workspace.clone()",
+            "self.columns.terminal.clone()",
+            "self.columns.dock.clone()",
+        ] {
+            assert!(
+                render.contains(entity),
+                "root render does not compose {entity}"
             );
         }
     }

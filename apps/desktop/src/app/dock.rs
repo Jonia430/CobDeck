@@ -81,27 +81,17 @@ impl CobDeckApp {
         cx.notify();
     }
 
-    pub(super) fn render_dock(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let git_tab_active = self.show_dock && self.dock_tab == DockTab::Git;
-        let search_tab_active = self.show_dock && self.dock_tab == DockTab::Search;
+    pub(super) fn render_dock(
+        &self,
+        body: AnyElement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let viewport_width = logical_window_size(window).0;
         let width = self.dock_panel_width(viewport_width);
 
-        // A collapsed dock still reaches this point (the rail is part of the
-        // same element), so skip building a body nobody will paint: the FILES
-        // tree walks every visible node and the SEARCH/GIT models are
-        // flattened per revision.
-        let body = if !self.show_dock {
-            div().into_any_element()
-        } else if git_tab_active {
-            self.render_git(cx)
-        } else if search_tab_active {
-            self.render_search(cx)
-        } else {
-            self.render_files(width, cx)
-        };
-
         let files_active = self.show_dock && self.dock_tab == DockTab::Files;
+        let search_tab_active = self.show_dock && self.dock_tab == DockTab::Search;
         let git_active = self.show_dock && self.dock_tab == DockTab::Git;
         let panel = self.show_dock.then(|| {
             div()
