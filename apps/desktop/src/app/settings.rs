@@ -109,7 +109,7 @@ impl CobDeckApp {
                 self.record_last_session();
             }
             self.reload_tree(cx);
-            if self.active_remote().is_some() {
+            if self.workspace_remote().is_some() {
                 self.reload_tree(cx);
                 self.refresh_remote_git(cx);
             } else if self.settings.scm.auto_refresh {

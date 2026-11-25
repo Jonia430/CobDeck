@@ -1843,7 +1843,7 @@ impl CobDeckApp {
     /// switch has superseded it. Branch, log and stash are fetched only while
     /// the GIT panel is visible, because only that panel paints them.
     pub(super) fn sync_git_async(&mut self, cx: &mut Context<Self>) {
-        let active_remote = self.active_remote_git();
+        let active_remote = self.workspace_remote_git();
         let context_key = active_remote
             .as_ref()
             .map(|remote| format!("remote:{}", remote.root))

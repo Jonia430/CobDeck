@@ -578,6 +578,9 @@ impl CobDeckApp {
             let tooltip_theme = self.theme.clone();
             this.child(
                 div()
+                    // Fluent tooltips are provided by `StatefulInteractiveElement`,
+                    // so the tag needs an id before `.tooltip`.
+                    .id(self.element_id("workspace-tag", &workspace_id))
                     .flex_shrink_0()
                     .max_w(px(tag_width_limit))
                     .overflow_hidden()

@@ -607,7 +607,7 @@ impl CobDeckApp {
     pub(super) fn scan_agents(&mut self, cx: &mut Context<Self>) {
         // A remote window monitors the remote host only, even before its
         // first RemoteFs finishes connecting.
-        if self.is_remote() || self.active_remote_git().is_some() {
+        if self.is_remote() || self.workspace_remote_git().is_some() {
             self.scan_remote_agents(cx);
             return;
         }
@@ -651,7 +651,7 @@ impl CobDeckApp {
     /// clears the previous result, so an agent installed while the app was
     /// running is picked up immediately.
     pub(super) fn rescan_agents(&mut self, cx: &mut Context<Self>) {
-        if self.is_remote() || self.active_remote_git().is_some() {
+        if self.is_remote() || self.workspace_remote_git().is_some() {
             self.remote_agents_scanning = false;
             self.remote_agents_root = None;
             self.remote_agents.clear();
@@ -680,7 +680,7 @@ impl CobDeckApp {
         // A remote window has a control channel before its first folder is
         // chosen; the PATH probe does not need a workspace root.
         let target = self
-            .active_remote_git()
+            .workspace_remote_git()
             .map(|remote| (remote.control, Some(remote.root)))
             .or_else(|| {
                 self.remote

@@ -359,7 +359,7 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         let ticket = self.begin_editor_open();
-        let remote = self.active_remote().is_some();
+        let remote = self.workspace_remote().is_some();
         let target = NavPosition {
             path: path.to_string(),
             line: line.unwrap_or(1).saturating_sub(1),

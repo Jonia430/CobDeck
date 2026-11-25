@@ -1077,7 +1077,7 @@ impl CobDeckApp {
                 return;
             }
         };
-        let Some(fs) = self.active_remote() else {
+        let Some(fs) = self.workspace_remote() else {
             let mut borrowed = view.borrow_mut();
             borrowed.busy = false;
             borrowed.error = Some(

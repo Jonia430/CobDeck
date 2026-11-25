@@ -640,6 +640,7 @@ impl CobDeckApp {
         // adoption or a half-connected session must not land in the next
         // host's layout.
         self.remote_home_generation = self.remote_home_generation.wrapping_add(1);
+        self.remote_backend_generation = self.remote_backend_generation.wrapping_add(1);
         self.discard_pending_remote_session();
         self.reset_remote_picker();
         self.remote_fs_error = None;
@@ -863,6 +864,7 @@ impl CobDeckApp {
     ) {
         if self.active_host_id().as_deref() == Some(host_id) {
             self.remote_home_generation = self.remote_home_generation.wrapping_add(1);
+            self.remote_backend_generation = self.remote_backend_generation.wrapping_add(1);
             self.discard_pending_remote_session();
             if self.host_has_dirty_editors(host_id) {
                 self.error = Some(
@@ -960,6 +962,7 @@ impl CobDeckApp {
             return;
         }
         self.remote_home_generation = self.remote_home_generation.wrapping_add(1);
+        self.remote_backend_generation = self.remote_backend_generation.wrapping_add(1);
         self.discard_pending_remote_session();
         let is_active = self.active_host_id().as_deref() == Some(host_id);
         if is_active {

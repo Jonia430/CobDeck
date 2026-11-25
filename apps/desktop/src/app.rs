@@ -2242,6 +2242,10 @@ pub struct CobDeckApp {
     /// Bumped whenever a remote folder is chosen, so a late automatic
     /// home-directory adoption cannot create a second workspace.
     remote_home_generation: u64,
+    /// Bumped when the active host's connections are torn down or replaced.
+    /// `remote_home_generation` cannot serve: choosing a folder bumps it too,
+    /// which would drop a legitimate backend resolution.
+    remote_backend_generation: u64,
     /// Pane whose `RemoteFs` is being resolved, so repeated frames do not
     /// open the same SFTP channel twice.
     remote_fs_pending: Option<String>,
@@ -2996,6 +3000,7 @@ impl CobDeckApp {
             pending_remote_session: session,
             remote_picker: RemotePickerState::default(),
             remote_home_generation: 0,
+            remote_backend_generation: 0,
             remote_fs_pending: None,
             remote_fs_retries: 0,
             remote_fs_retry_pane: None,
@@ -5112,6 +5117,64 @@ mod tests {
         assert!(
             offenders.is_empty(),
             "interaction styling outside ui/kit: {offenders:?}"
+        );
+    }
+
+    /// The remote file backend is workspace-scoped. Only the accessor
+    /// (`app/panes.rs`) and the installer (`app/remote.rs`) may touch a pane's
+    /// `remote_fs`; a feature module that reads the field directly brings back
+    /// the bug where a split whose shell was still connecting blanked
+    /// FILES/SEARCH/GIT for the whole SSH handshake.
+    #[test]
+    fn pane_remote_fs_is_read_only_through_the_workspace_accessor() {
+        // The needle is built at runtime so this scan does not flag its own
+        // source text. `remote_fs_error` / `remote_fs_pending` are different
+        // fields, so the field name must end at a non-identifier character.
+        let needle = format!(".{}", "remote_fs");
+        let reads_pane_field = |line: &str| {
+            line.match_indices(&needle).any(|(index, _)| {
+                let rest = &line[index + needle.len()..];
+                !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            })
+        };
+        let allowed = ["app/panes.rs", "app/remote.rs"];
+
+        fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read app source directory") {
+                let path = entry.expect("read directory entry").path();
+                if path.is_dir() {
+                    collect(&path, out);
+                } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![root.join("app.rs")];
+        collect(&root.join("app"), &mut files);
+
+        let mut offenders = Vec::new();
+        for path in &files {
+            let relative = path
+                .strip_prefix(&root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if allowed.contains(&relative.as_str()) {
+                continue;
+            }
+            let source = std::fs::read_to_string(path).expect("read app source file");
+            for (number, line) in source.lines().enumerate() {
+                if reads_pane_field(line) {
+                    offenders.push(format!("{}:{}", path.display(), number + 1));
+                }
+            }
+        }
+
+        assert!(
+            offenders.is_empty(),
+            "a pane's remote_fs outside the workspace accessor: {offenders:?}"
         );
     }
 

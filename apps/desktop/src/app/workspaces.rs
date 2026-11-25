@@ -488,6 +488,9 @@ impl CobDeckApp {
             }
             return;
         }
+        // An SFTP failure from the workspace being left must not follow the
+        // user into the next one as a stale sidebar banner.
+        self.clear_remote_fs_error();
         self.reset_editor_drawer();
         let Some(current) = self.workspaces.active_id().map(str::to_string) else {
             if self.workspaces.activate(&id) {

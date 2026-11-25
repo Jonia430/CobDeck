@@ -573,7 +573,7 @@ impl CobDeckApp {
         self.file_error = None;
         if self.is_remote() {
             // A remote window has no local filesystem at all: FILES reads the
-            // active pane's RemoteFs, and a watcher would be meaningless.
+            // workspace's shared RemoteFs, and a watcher would be meaningless.
             self.fs = None;
             self.files_watcher = None;
             self.tree = TreeState::default();
@@ -829,7 +829,7 @@ impl CobDeckApp {
     }
 
     fn reveal_path_inner(&mut self, path: &str, scroll: bool, cx: &mut Context<Self>) {
-        if self.active_remote().is_none() {
+        if self.workspace_remote().is_none() {
             self.reveal_local_path(path);
             if scroll {
                 self.scroll_to_tree_path(path, cx);
@@ -2374,7 +2374,7 @@ impl CobDeckApp {
     }
 
     pub(super) fn insert_selected_path(&mut self, cx: &mut Context<Self>) {
-        if let Some(remote) = self.active_remote() {
+        if let Some(remote) = self.workspace_remote() {
             if let Some(path) = self.tree.selected_path().map(str::to_string) {
                 let text = format!(
                     "{}/{}",

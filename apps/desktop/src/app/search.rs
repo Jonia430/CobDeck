@@ -203,7 +203,7 @@ impl CobDeckApp {
     }
 
     pub(super) fn file_search_context(&self) -> String {
-        if let Some(remote) = self.active_remote() {
+        if let Some(remote) = self.workspace_remote() {
             format!("remote:{}", remote.root())
         } else if let Some(fs) = self.fs.as_ref() {
             format!("local:{}", fs.root().display())

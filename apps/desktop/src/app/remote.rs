@@ -247,6 +247,7 @@ impl CobDeckApp {
         // A pending session or an in-flight home adoption belongs to the
         // host this window had; neither may spill into the joined host.
         self.remote_home_generation = self.remote_home_generation.wrapping_add(1);
+        self.remote_backend_generation = self.remote_backend_generation.wrapping_add(1);
         self.discard_pending_remote_session();
         self.reset_remote_picker();
         self.remote_fs_error = None;
@@ -1122,7 +1123,7 @@ impl CobDeckApp {
 
     /// Drop the sidebar banner only when it is the SFTP message we own, so an
     /// unrelated error is never cleared by a recovered file backend.
-    fn clear_remote_fs_error(&mut self) {
+    pub(super) fn clear_remote_fs_error(&mut self) {
         if self.remote_fs_error.is_some()
             && self.error.as_deref() == self.remote_fs_error.as_deref()
         {
@@ -1143,6 +1144,13 @@ impl CobDeckApp {
         let Some(host_id) = self.active_host_id() else {
             return;
         };
+        let Some(workspace_id) = self.workspaces.active_id().map(str::to_string) else {
+            return;
+        };
+        // Disconnect and host switches bump this generation. A resolution
+        // started on the previous connection must never be installed on the
+        // new one, even when the host and workspace ids are unchanged.
+        let generation = self.remote_backend_generation;
         let Some(pane_id) = self.layout.active().and_then(|tab| tab.active_pane.clone()) else {
             return;
         };
@@ -1213,14 +1221,23 @@ impl CobDeckApp {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                // The workspace/host changed while SFTP was opening. Applying
-                // the old host's backend to this host's panes would point
-                // FILES at the wrong machine.
-                if this.active_host_id().as_deref() != Some(host_id.as_str()) {
-                    return;
-                }
+                // Release the in-flight marker even when the result is
+                // dropped, or a superseded resolution would block every later
+                // attempt for the same pane.
                 if this.remote_fs_pending.as_deref() == Some(pane_id.as_str()) {
                     this.remote_fs_pending = None;
+                }
+                // The host, the active workspace, or the connection changed
+                // while SFTP was opening. `self.panes` is the active
+                // workspace's map, so filling it now would give another
+                // workspace (or the reconnected one) the old backend and root
+                // — FILES would list the wrong machine or directory, and
+                // Git/Search would follow it.
+                if this.active_host_id().as_deref() != Some(host_id.as_str())
+                    || this.workspaces.active_id() != Some(workspace_id.as_str())
+                    || this.remote_backend_generation != generation
+                {
+                    return;
                 }
                 match result {
                     Ok((_, Ok(fs))) => {
