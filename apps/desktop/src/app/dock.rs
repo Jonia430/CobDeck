@@ -5,7 +5,7 @@
 
 use super::pane_icons::{
     EDIT_PENCIL_ICON, RAIL_FILES_ICON, RAIL_GIT_ICON, RAIL_SEARCH_ICON, RAIL_SETTINGS_ICON,
-    SvgPathCommand, svg_path_icon,
+    SvgPathCommand, svg_path_icon, svg_path_stroke_icon,
 };
 use super::*;
 
@@ -191,6 +191,7 @@ impl CobDeckApp {
         // the 46 px rail stays compact without making the functions ambiguous.
         let rail_button = |id: &'static str,
                            icon: &'static [SvgPathCommand],
+                           stroke_width: Option<f32>,
                            label: &str,
                            active: bool,
                            tab: DockTab,
@@ -217,15 +218,19 @@ impl CobDeckApp {
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 this.toggle_dock_tab(tab, cx);
             }))
-            .child(svg_path_icon(
-                icon,
-                if active {
+            .child({
+                let color = if active {
                     self.theme.accent
                 } else {
                     self.theme.muted
-                },
-                18.0,
-            ))
+                };
+                match stroke_width {
+                    Some(stroke_width) => {
+                        svg_path_stroke_icon(icon, color, 18.0, stroke_width).into_any_element()
+                    }
+                    None => svg_path_icon(icon, color, 18.0).into_any_element(),
+                }
+            })
         };
 
         // The drawer's entry point sits above FILES. It toggles the drawer
@@ -289,6 +294,7 @@ impl CobDeckApp {
         let files_button = rail_button(
             "rail-files",
             RAIL_FILES_ICON,
+            Some(1.2),
             self.tr("Files", "文件"),
             files_active,
             DockTab::Files,
@@ -297,6 +303,7 @@ impl CobDeckApp {
         let search_button = rail_button(
             "rail-search",
             RAIL_SEARCH_ICON,
+            None,
             self.tr("Search", "搜索"),
             search_tab_active,
             DockTab::Search,
@@ -316,6 +323,7 @@ impl CobDeckApp {
         let git_button = rail_button(
             "rail-git",
             RAIL_GIT_ICON,
+            None,
             &git_tooltip,
             git_active,
             DockTab::Git,
