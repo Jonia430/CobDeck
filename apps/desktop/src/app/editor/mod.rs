@@ -1982,8 +1982,6 @@ impl CobDeckApp {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .border_l_1()
-                    .border_color(rgba(self.theme.border))
                     .text_xs()
                     .text_color(rgba(self.theme.muted))
                     .on_mouse_down(
@@ -1999,9 +1997,11 @@ impl CobDeckApp {
                             );
                         }),
                     )
-                    .child("▾")
-                    .child(self.chrome_rule(self.theme.border)),
-            );
+                    .child("▾"),
+            )
+            // The rule spans the whole strip (not just the menu button) so it
+            // continues the shell tab bar's line across the seam.
+            .child(self.chrome_rule(self.theme.border));
 
         // Side-by-side Git diffs get their own header and body. The working
         // tree side is editable; the header and the index side stay read-only.
