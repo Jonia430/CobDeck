@@ -120,6 +120,11 @@ impl CobDeckApp {
     }
 
     pub(super) fn remember_window_size(&mut self, window: &Window) {
+        // New windows open at the fixed default size; only the window restored
+        // at startup records a size for the next startup.
+        if !self.primary_window {
+            return;
+        }
         // Sample the platform at a readable rate instead of once per rendered
         // frame; a resize drag still persists within ~700 ms of settling.
         if self.last_window_size_check.elapsed() < Duration::from_millis(700) {

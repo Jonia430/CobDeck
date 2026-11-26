@@ -22,12 +22,10 @@ use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px,
 
 const DEFAULT_WINDOW_WIDTH: f32 = 1520.0;
 const DEFAULT_WINDOW_HEIGHT: f32 = 880.0;
-/// The pre-2026-11-26 first-run size: 70% of the display in each direction,
-/// but never smaller than 1600x900. Kept only so a window saved at that
-/// default can be reseeded once to the workbench size above.
-const LEGACY_DEFAULT_WIDTH: f32 = 1600.0;
-const LEGACY_DEFAULT_HEIGHT: f32 = 900.0;
-const LEGACY_DEFAULT_FRACTION: f32 = 0.7;
+/// Bump when the first-run window size changes. A saved window size from an
+/// older version is dropped once so the new default is visible; a size the
+/// user chose after that reseed is kept.
+const WINDOW_SIZE_VERSION: u32 = 1;
 const MIN_WINDOW_WIDTH: f32 = 760.0;
 const MIN_WINDOW_HEIGHT: f32 = 480.0;
 /// Keep the window clear of the taskbar and the screen edges. Both are
@@ -72,27 +70,6 @@ fn initial_window_size(
 /// clamp in [`initial_window_size`] still shrinks it for a small screen.
 pub(crate) fn default_window_size(_display_width: f32, _display_height: f32) -> (f32, f32) {
     (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
-}
-
-/// The first-run size before 2026-11-26, for the one-time reseed below.
-fn legacy_default_window_size(display_width: f32, display_height: f32) -> (f32, f32) {
-    (
-        LEGACY_DEFAULT_WIDTH.max(display_width * LEGACY_DEFAULT_FRACTION),
-        LEGACY_DEFAULT_HEIGHT.max(display_height * LEGACY_DEFAULT_FRACTION),
-    )
-}
-
-/// A saved size that is just the old 70%-of-display default, not a size the
-/// user chose. Reseeding it keeps the smaller default visible after an update
-/// without touching a window the user resized themselves.
-fn saved_size_is_legacy_default(
-    width: f32,
-    height: f32,
-    display_width: f32,
-    display_height: f32,
-) -> bool {
-    let (legacy_width, legacy_height) = legacy_default_window_size(display_width, display_height);
-    (width - legacy_width).abs() <= 2.0 && (height - legacy_height).abs() <= 2.0
 }
 
 /// Panics raised inside GPUI/Win32 callbacks abort the process, and a GUI
@@ -163,20 +140,14 @@ fn main() {
         let display = Bounds::maximized(None, cx);
         let display_width = f32::from(display.size.width);
         let display_height = f32::from(display.size.height);
-        // The previous build saved the size of a much smaller window, and the
-        // build before this one opened a 70%-of-display window. Drop either
-        // once so the current default is visible without deleting settings;
-        // a size the user actually chose is kept.
-        let legacy_saved = settings
-            .window_width
-            .zip(settings.window_height)
-            .is_some_and(|(width, height)| {
-                saved_size_is_legacy_default(width, height, display_width, display_height)
-            });
-        if !settings.window_size_seeded || legacy_saved {
+        // A saved size from an older default would hide the current one. Drop
+        // it once per window-size version; a size the user chooses afterwards
+        // is kept because the version is recorded with it.
+        if settings.window_size_version < WINDOW_SIZE_VERSION {
             settings.window_size_seeded = true;
             settings.window_width = None;
             settings.window_height = None;
+            settings.window_size_version = WINDOW_SIZE_VERSION;
             let _ = settings.save(&settings_path);
         }
         let compact = std::env::var_os(cob_brand::COMPACT_WINDOW_ENV).is_some();
@@ -233,7 +204,7 @@ fn main() {
                         *port,
                         hosts.clone(),
                     ),
-                    _ => app::CobDeckApp::new(window, cx),
+                    _ => app::CobDeckApp::new(window, cx, true),
                 })
             },
         )
@@ -272,10 +243,12 @@ mod tests {
     }
 
     #[test]
-    fn the_old_fraction_default_is_recognised_for_one_reseed() {
-        let (width, height) = legacy_default_window_size(3840.0, 2160.0);
-        assert!(saved_size_is_legacy_default(width, height, 3840.0, 2160.0));
-        assert!(!saved_size_is_legacy_default(1520.0, 880.0, 3840.0, 2160.0));
+    fn a_new_window_size_version_reseeds_the_saved_size() {
+        // The check in `run` resets a saved size when this is below the
+        // current version; the field defaults to 0 so an old settings file
+        // takes the reset once.
+        let settings = cob_config::AppSettings::default();
+        assert!(settings.window_size_version < WINDOW_SIZE_VERSION);
     }
 
     #[test]

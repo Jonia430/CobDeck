@@ -487,6 +487,11 @@ pub struct AppSettings {
     /// visible without deleting `settings.json`.
     #[serde(default)]
     pub window_size_seeded: bool,
+    /// Version of the first-run window size that last reseeded `window_width`/
+    /// `window_height`. Bumped when the default changes, so an update can drop
+    /// a stale saved size once without discarding a size the user chose later.
+    #[serde(default)]
+    pub window_size_version: u32,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
     /// Height of the sidebar's workspace list (the sessions below take the
@@ -607,6 +612,8 @@ struct AppSettingsRaw {
     window_height: Option<f32>,
     #[serde(default)]
     window_size_seeded: bool,
+    #[serde(default)]
+    window_size_version: u32,
     #[serde(default = "default_sidebar_width")]
     sidebar_width: f32,
     #[serde(default = "default_sidebar_workspaces_height")]
@@ -667,6 +674,7 @@ impl From<AppSettingsRaw> for AppSettings {
             window_width: raw.window_width,
             window_height: raw.window_height,
             window_size_seeded: raw.window_size_seeded,
+            window_size_version: raw.window_size_version,
             sidebar_width: raw.sidebar_width,
             sidebar_workspaces_height: raw.sidebar_workspaces_height,
             editor_width: raw.editor_width,
@@ -783,6 +791,7 @@ impl Default for AppSettings {
             window_width: None,
             window_height: None,
             window_size_seeded: false,
+            window_size_version: 0,
             sidebar_width: default_sidebar_width(),
             sidebar_workspaces_height: default_sidebar_workspaces_height(),
             editor_width: default_editor_width(),

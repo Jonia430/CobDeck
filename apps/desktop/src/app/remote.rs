@@ -361,10 +361,9 @@ impl CobDeckApp {
         let display = Bounds::maximized(None, cx);
         let display_width = f32::from(display.size.width);
         let display_height = f32::from(display.size.height);
-        let (default_width, default_height) =
-            crate::default_window_size(display_width, display_height);
-        let width = self.settings.window_width.unwrap_or(default_width);
-        let height = self.settings.window_height.unwrap_or(default_height);
+        // New windows always open at the fixed default size; the saved size
+        // belongs to the startup window and is only restored there.
+        let (width, height) = crate::default_window_size(display_width, display_height);
         let fitted = crate::initial_window_size(width, height, display_width, display_height);
         let bounds = Bounds::centered(None, size(px(fitted.width), px(fitted.height)), cx);
         WindowOptions {
@@ -383,7 +382,7 @@ impl CobDeckApp {
         let options = self.window_options(cob_brand::NAME, cx);
         let handle = cx
             .open_window(options, |window, cx| {
-                cx.new(|cx| CobDeckApp::new(window, cx))
+                cx.new(|cx| CobDeckApp::new(window, cx, false))
             })
             .map_err(|error| {
                 format!(

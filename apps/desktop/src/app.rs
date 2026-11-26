@@ -2170,6 +2170,10 @@ pub struct CobDeckApp {
     /// The window's IME end-of-composition hook is installed. Windows-only in
     /// effect; the field lets `render` skip the subclass check every frame.
     ime_hook_installed: bool,
+    /// The window restored at startup: only it owns the saved startup size in
+    /// `settings.window_width/height`. Windows opened later use the default
+    /// size and must not overwrite that record.
+    primary_window: bool,
     layout: Layout,
     panes: HashMap<String, PaneRuntime>,
     /// Layout leaves whose session is still opening (an SSH split reserves its
@@ -2670,8 +2674,11 @@ impl CobDeckApp {
         px(base * self.ui_scale())
     }
 
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(window, cx, None, None, None, Vec::new(), None)
+    /// Open the root of a window. `primary` marks the window restored at
+    /// startup: only it owns the saved startup size; windows created later
+    /// open at the default size and must not overwrite that record.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, primary: bool) -> Self {
+        Self::build(window, cx, None, None, None, Vec::new(), None, primary)
     }
 
     /// Startup root view: the window is local until the saved SSH host is
@@ -2700,6 +2707,7 @@ impl CobDeckApp {
             }),
             Vec::new(),
             None,
+            true,
         )
     }
 
@@ -2714,7 +2722,16 @@ impl CobDeckApp {
         session: SshSession,
         hosts: Vec<HostIdentity>,
     ) -> Self {
-        Self::build(window, cx, Some(remote), Some(session), None, hosts, None)
+        Self::build(
+            window,
+            cx,
+            Some(remote),
+            Some(session),
+            None,
+            hosts,
+            None,
+            false,
+        )
     }
 
     /// Root view of a window that takes over a whole host from another
@@ -2725,7 +2742,7 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
         slot: HostSlot,
     ) -> Self {
-        Self::build(window, cx, None, None, None, Vec::new(), Some(slot))
+        Self::build(window, cx, None, None, None, Vec::new(), Some(slot), false)
     }
 
     /// Aggregate every workspace's sessions for the sidebar's workspace rows.
@@ -2784,6 +2801,7 @@ impl CobDeckApp {
         startup_remote: Option<StartupRemote>,
         startup_hosts: Vec<HostIdentity>,
         handover: Option<HostSlot>,
+        primary: bool,
     ) -> Self {
         // Settings, recents and saved sessions stay global. Only workspace and
         // layout state is scoped to the remote connection.
@@ -2975,6 +2993,7 @@ impl CobDeckApp {
         let mut app = Self {
             columns,
             ime_hook_installed: false,
+            primary_window: primary,
             layout: Layout::new(),
             panes: HashMap::new(),
             pending_panes: HashSet::new(),
