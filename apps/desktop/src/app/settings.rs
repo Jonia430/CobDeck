@@ -675,6 +675,9 @@ impl CobDeckApp {
     ) {
         let changed = self.theme.revision != snapshot.revision;
         self.theme = snapshot;
+        // A global theme snapshot carries no glass state; keep the window's own
+        // material on the newly installed theme.
+        self.sync_theme_glass();
         if changed {
             // Palette, font, inset and scrollbar width reach the panes
             // together; `TerminalView::apply_style` pushes the palette to the

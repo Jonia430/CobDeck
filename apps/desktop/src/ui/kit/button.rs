@@ -8,6 +8,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{FontWeight, InteractiveElement, ParentElement, Styled, px, rgb};
 
 use crate::theme::{ThemeSnapshot, blend};
+use crate::ui::kit::fill;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ButtonSize {
@@ -50,6 +51,8 @@ where
     };
     let el = el.cursor_pointer();
     let dialog = size == ButtonSize::Dialog;
+    let hover = fill::hover(theme);
+    let strong = fill::selected(theme);
     match kind {
         // A dialog footer is quiet at rest: the fill belongs to Primary
         // alone, so a neutral action is a plain label until hovered. The old
@@ -57,14 +60,14 @@ where
         // which read as a solid chip sitting over the button.
         ButtonKind::Secondary if dialog => el
             .text_color(rgb(theme.text_secondary))
-            .hover(move |style| style.bg(rgb(theme.hover)).text_color(rgb(theme.text))),
+            .hover(move |style| style.bg(hover).text_color(rgb(theme.text))),
         // Toolbars and the SSH auth switch keep the outline: without it a
         // segmented control would lose the shape that says "these are
         // options" and only the filled one would be visible.
         ButtonKind::Secondary => el
             .border(px(border_width))
             .border_color(rgb(theme.border_soft))
-            .hover(move |style| style.bg(rgb(theme.hover_strong))),
+            .hover(move |style| style.bg(strong)),
         // The affirmative action is the only filled, high-contrast button on
         // the surface: accent background, window background as its label.
         ButtonKind::Primary => el
@@ -99,7 +102,7 @@ where
             .text_color(rgb(theme.danger_text))
             .font_weight(FontWeight::MEDIUM)
             .hover(move |style| style.bg(rgb(theme.danger)).text_color(rgb(theme.bg))),
-        ButtonKind::Ghost => el.hover(move |style| style.bg(rgb(theme.hover_strong))),
+        ButtonKind::Ghost => el.hover(move |style| style.bg(strong)),
     }
 }
 
@@ -114,7 +117,7 @@ where
     } else {
         theme.border_strong
     };
-    let hover = theme.hover;
+    let hover = fill::hover(theme);
     el.h(px(32.0))
         .px_3()
         .rounded(px(theme.metrics().radius_md))
@@ -126,7 +129,7 @@ where
         .border(px(theme.metrics().border_width))
         .border_color(rgb(border))
         .cursor_pointer()
-        .hover(move |style| style.bg(rgb(hover)))
+        .hover(move |style| style.bg(hover))
 }
 
 /// A bare icon button (refresh, close, chevron): it brightens and shows a
@@ -135,10 +138,10 @@ pub fn icon_button<E>(el: E, theme: &ThemeSnapshot) -> E
 where
     E: Styled + InteractiveElement + FluentBuilder,
 {
-    let hover = theme.hover;
+    let hover = fill::hover(theme);
     let text = theme.text;
     el.cursor_pointer()
-        .hover(move |style| style.bg(rgb(hover)).text_color(rgb(text)))
+        .hover(move |style| style.bg(hover).text_color(rgb(text)))
 }
 
 /// A compact mode toggle (find bar options): the on state tints the button
@@ -147,10 +150,10 @@ pub fn option_button<E>(el: E, theme: &ThemeSnapshot, active: bool) -> E
 where
     E: Styled + InteractiveElement + FluentBuilder,
 {
-    let hover = theme.hover_strong;
+    let hover = fill::selected(theme);
     el.cursor_pointer()
         .when(active, |this| this.bg(rgb(theme.accent_bg_dim)))
-        .hover(move |style| style.bg(rgb(hover)))
+        .hover(move |style| style.bg(hover))
 }
 
 /// A toolbar / pane-header glyph: a stronger hover than a plain icon so it
@@ -159,10 +162,10 @@ pub fn toolbar_button<E>(el: E, theme: &ThemeSnapshot) -> E
 where
     E: Styled + InteractiveElement + FluentBuilder,
 {
-    let hover = theme.hover_strong;
+    let hover = fill::selected(theme);
     let text = theme.text;
     el.cursor_pointer()
-        .hover(move |style| style.bg(rgb(hover)).text_color(rgb(text)))
+        .hover(move |style| style.bg(hover).text_color(rgb(text)))
 }
 
 /// A titlebar window control (minimise/maximise/close); the close button takes
@@ -173,12 +176,12 @@ where
 {
     let danger_bg = theme.danger_bg;
     let danger_fg = theme.danger;
-    let hover = theme.hover_strong;
+    let hover = fill::selected(theme);
     el.cursor_pointer().hover(move |style| {
         if danger {
             style.bg(rgb(danger_bg)).text_color(rgb(danger_fg))
         } else {
-            style.bg(rgb(hover))
+            style.bg(hover)
         }
     })
 }
@@ -189,7 +192,7 @@ pub fn icon_toggle<E>(el: E, theme: &ThemeSnapshot, active: bool) -> E
 where
     E: Styled + InteractiveElement + FluentBuilder,
 {
-    let hover = theme.hover;
+    let hover = fill::hover(theme);
     el.w(px(20.0))
         .h(px(20.0))
         .rounded(px(theme.metrics().radius_sm))
@@ -207,21 +210,26 @@ where
         })
         .when(!active, |this| {
             this.text_color(rgb(theme.muted))
-                .hover(move |style| style.bg(rgb(hover)))
+                .hover(move |style| style.bg(hover))
         })
 }
 
 /// A dock-rail / titlebar icon button: quiet until hovered, optionally active.
+///
+/// The active fill is an accent selection; a frosted window paints it as an
+/// accent wash ([`fill::accent_selected`]) so the button tints the glass
+/// instead of becoming a dark box on it. Hover is skipped while active: the
+/// weaker hover fill would replace the selection fill on the hovered button.
 pub fn rail_button<E>(el: E, theme: &ThemeSnapshot, active: bool) -> E
 where
     E: Styled + InteractiveElement + FluentBuilder,
 {
-    let hover = theme.hover;
-    let selected = theme.selected;
+    let hover = fill::hover(theme);
+    let selected = fill::accent_selected(theme);
     el.rounded(px(theme.metrics().radius_sm))
         .cursor_pointer()
-        .when(active, |this| this.bg(rgb(selected)))
-        .hover(move |style| style.bg(rgb(hover)))
+        .when(active, |this| this.bg(selected))
+        .when(!active, |this| this.hover(move |style| style.bg(hover)))
 }
 
 /// A settings switch. Paints a compact pill so `on`/`off` reads at a glance;

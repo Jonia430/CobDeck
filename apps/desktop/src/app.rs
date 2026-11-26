@@ -3519,6 +3519,23 @@ impl CobDeckApp {
             && self.backdrop_active
     }
 
+    /// The material alpha this window's paints treat as active, or `None` for
+    /// the solid window. Kit state fills read it through `theme.glass()`.
+    fn glass_alpha(&self) -> Option<u8> {
+        if self.glass_active() {
+            self.material_alpha()
+        } else {
+            None
+        }
+    }
+
+    /// Keep this window's theme snapshot in step with the material that is
+    /// actually active. Every other field of the snapshot is shared, so this
+    /// only replaces the `Arc` when the glass state changed.
+    fn sync_theme_glass(&mut self) {
+        self.theme = self.theme.with_glass(self.glass_alpha());
+    }
+
     /// Chrome background: the theme colour, made translucent while the window
     /// material is active. Terminal and editor content follow independently
     /// through [`Self::pane_surface`] and [`Self::editor_surface`].
@@ -3683,11 +3700,13 @@ impl CobDeckApp {
         // kept and shown disabled, and resumes when blur comes back.
         let blur = on && self.settings.window_blur && crate::backdrop::material_support();
         let wanted = (on, blur && self.settings.clear_acrylic, blur);
-        if self.window_material_applied == wanted {
-            return;
+        if self.window_material_applied != wanted {
+            self.backdrop_active = crate::backdrop::apply(window, wanted.0, wanted.1, wanted.2);
+            self.window_material_applied = wanted;
         }
-        self.backdrop_active = crate::backdrop::apply(window, wanted.0, wanted.1, wanted.2);
-        self.window_material_applied = wanted;
+        // After the platform call, so chrome painting and kit state fills both
+        // follow what the window actually got rather than what was requested.
+        self.sync_theme_glass();
     }
 }
 

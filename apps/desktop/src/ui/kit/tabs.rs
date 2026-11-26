@@ -4,6 +4,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{FontWeight, Hsla, InteractiveElement, Styled, px, rgb, transparent_black};
 
 use crate::theme::ThemeSnapshot;
+use crate::ui::kit::fill;
 
 /// A pane/editor tab in the window tab bar.
 ///
@@ -12,12 +13,18 @@ use crate::theme::ThemeSnapshot;
 /// changes colour, so switching tabs cannot shift the label by a pixel. The
 /// separator border on the right is gone: with a filled active tab and a
 /// transparent idle one, a vertical line on every tab was noise.
+///
+/// On a frosted window the plane is a wash ([`fill::active_plane`]) rather
+/// than the opaque `panel_alt`, so the active tab tints the glass instead of
+/// punching a dark rectangle through it. Only an idle tab takes the hover
+/// fill: hovering the active one must not replace its (stronger) plane with
+/// the weaker hover wash and make the selected tab look deselected.
 pub fn editor_tab<E>(el: E, theme: &ThemeSnapshot, active: bool) -> E
 where
     E: Styled + InteractiveElement + FluentBuilder,
 {
-    let hover = theme.hover;
-    let active_bg = theme.panel_alt;
+    let hover = fill::hover(theme);
+    let active_bg = fill::active_plane(theme);
     let indicator: Hsla = if active {
         rgb(theme.accent).into()
     } else {
@@ -32,9 +39,9 @@ where
         .border_color(indicator)
         .cursor_pointer()
         .when(active, |this| {
-            this.bg(rgb(active_bg)).font_weight(FontWeight::MEDIUM)
+            this.bg(active_bg).font_weight(FontWeight::MEDIUM)
         })
-        .hover(move |style| style.bg(rgb(hover)))
+        .when(!active, |this| this.hover(move |style| style.bg(hover)))
 }
 
 /// The label inside an editor tab, dimmed while inactive.
@@ -56,11 +63,11 @@ where
     E: Styled + InteractiveElement + FluentBuilder,
 {
     let text = theme.text;
-    let strong = theme.hover_strong;
+    let strong = fill::selected(theme);
     el.px_1()
         .rounded(px(theme.metrics().radius_sm))
         .text_xs()
         .text_color(rgb(theme.muted))
         .cursor_pointer()
-        .hover(move |style| style.text_color(rgb(text)).bg(rgb(strong)))
+        .hover(move |style| style.text_color(rgb(text)).bg(strong))
 }

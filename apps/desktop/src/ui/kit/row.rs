@@ -9,6 +9,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{FontWeight, InteractiveElement, Styled, px, rgb};
 
 use crate::theme::ThemeSnapshot;
+use crate::ui::kit::fill;
 
 /// The standard list row height. Every list (FILES, SCM, SEARCH, connections)
 /// paints rows at this height so a panel switch does not change density.
@@ -132,7 +133,8 @@ pub fn row<E>(el: E, theme: &ThemeSnapshot, props: RowProps) -> E
 where
     E: Styled + InteractiveElement + FluentBuilder,
 {
-    let hover = theme.hover;
+    let hover = fill::hover(theme);
+    let selected = fill::selected(theme);
     let interaction = Interaction::from_state(props.state);
     let clickable = props.clickable && !interaction.disabled;
     el.h(px(props.height))
@@ -156,11 +158,13 @@ where
         })
         .when(props.clickable, |this| this.cursor_pointer())
         .when(interaction.selected, |this| {
-            this.bg(rgb(theme.hover_strong))
-                .font_weight(FontWeight::MEDIUM)
+            this.bg(selected).font_weight(FontWeight::MEDIUM)
         })
-        .when(clickable, |this| {
-            this.hover(move |style| style.bg(rgb(hover)))
+        // A selected row keeps its fill while hovered: the hover wash is
+        // weaker, so letting it paint over the selection made a chosen row
+        // look deselected as the pointer crossed it.
+        .when(clickable && !interaction.selected, |this| {
+            this.hover(move |style| style.bg(hover))
         })
 }
 

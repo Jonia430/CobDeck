@@ -14,10 +14,13 @@
 //! - `.hover(`, `.cursor_pointer()` and selected backgrounds live here and in
 //!   `ui/text_field.rs`/`ui/terminal*.rs` — never in `app/**`
 //!   (enforced by the `interaction_styling_lives_in_kit` audit test);
+//! - a hover/selection fill comes from [`fill`], so the frosted window paints
+//!   it as a translucent wash and the solid one as the palette colour;
 //! - keyboard semantics for lists are `row::classify_key`/`row::step`, so
 //!   Enter and the arrow keys mean the same thing in every list.
 
 pub mod button;
+pub mod fill;
 pub mod overlay;
 pub mod row;
 pub mod select;

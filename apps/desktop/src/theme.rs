@@ -31,15 +31,46 @@ pub struct ThemeSnapshot {
     pub revision: u64,
     /// The resolved theme (id, name, metrics, syntax, palette).
     pub data: Arc<cob_theme::ThemeData>,
+    /// The window-material alpha the window that derived this snapshot paints
+    /// with, or `None` when its window is solid. The backdrop result is per
+    /// window (and so is the opacity setting), while the theme data is not, so
+    /// this field is the one part a window may own: state fills read it to
+    /// tint the glass instead of painting opaque slabs over it. `data` and
+    /// `revision` stay shared, so caches keyed on the revision are unaffected.
+    glass: Option<u8>,
 }
 
 impl ThemeSnapshot {
-    fn new(data: cob_theme::ThemeData) -> Self {
+    pub(crate) fn new(data: cob_theme::ThemeData) -> Self {
         let revision = LAST_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
         Self {
             revision,
             data: Arc::new(data),
+            glass: None,
         }
+    }
+
+    /// The alpha of the window material this snapshot's window paints with;
+    /// `None` when the window is solid (setting off, theme without
+    /// `[material]`, 100% opacity or a platform backdrop that failed).
+    pub fn glass(&self) -> Option<u8> {
+        self.glass
+    }
+
+    /// The same theme recorded for a window whose material is (or is not)
+    /// active. Cheap: the theme data is shared and the revision is kept, so
+    /// this is a per-window view, not a second theme. Re-deriving with the
+    /// same alpha returns the snapshot itself, so the render path can call it
+    /// every frame.
+    pub fn with_glass(self: &Arc<Self>, glass: Option<u8>) -> Arc<Self> {
+        if self.glass == glass {
+            return self.clone();
+        }
+        Arc::new(Self {
+            revision: self.revision,
+            data: self.data.clone(),
+            glass,
+        })
     }
 
     /// The ANSI palette the terminal actor resolves cells with.
@@ -437,6 +468,30 @@ mod tests {
         data.material = None;
         let theme = super::ThemeSnapshot::new(data);
         assert_eq!(theme.window_alpha(), None);
+    }
+
+    /// The glass flag is the one part of a snapshot a window owns: deriving it
+    /// must share the theme data and keep the identity caches key on, so a
+    /// material change never looks like a theme change, and re-deriving with
+    /// the same alpha must not allocate a new snapshot every frame.
+    #[test]
+    fn a_window_derives_its_own_glass_without_touching_the_theme_identity() {
+        let data = cob_theme::example_theme("cobdeck").expect("example theme");
+        let base = std::sync::Arc::new(super::ThemeSnapshot::new(data));
+        assert_eq!(base.glass(), None);
+
+        let glass = base.with_glass(Some(0xae));
+        assert_eq!(glass.glass(), Some(0xae));
+        assert_eq!(glass.revision, base.revision);
+        assert!(std::sync::Arc::ptr_eq(&glass.data, &base.data));
+        assert!(
+            std::sync::Arc::ptr_eq(&glass.with_glass(Some(0xae)), &glass),
+            "the render path re-derives every frame; an unchanged alpha must be free"
+        );
+
+        let solid = glass.with_glass(None);
+        assert_eq!(solid.glass(), None);
+        assert_eq!(solid.revision, base.revision);
     }
 
     #[test]
