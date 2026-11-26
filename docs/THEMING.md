@@ -413,6 +413,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] **P8-6** 视觉验证：真实窗口截图 `target/smoke/jade-clean2.png`（主界面）、`settings.png`（设置）、`palette.png`（命令面板），仅本地验证、不提交；`cargo test -p cobdeck` 212 通过。
 - [x] **P8-7** 修复“打开主题目录”不弹窗（2026-11-08）：Windows 上 `platform::open_directory` 从 `Command::new("explorer.exe")` 改为 `ShellExecuteExW`。前者 spawn 成功但窗口不出现；`ShellExecuteW` 在非 STA 线程返回 `SE_ERR_ACCESSDENIED`（5）。Cargo 增加 `Win32_Foundation` 与 `Win32_System_Registry` feature。
   - 2026-11-09 补充：`ShellExecuteExW` 直接放在 UI 线程上又会崩溃（panic.log 记录 `gpui::app::async_context.rs:57 RefCell already borrowed`）——该调用会抽 UI 线程的消息队列，导致 GPUI 在 `App` 已被借用时重入。现在 `open_directory` 在独立线程里 `OleInitialize` → `ShellExecuteExW` → `OleUninitialize`，UI 线程只付一次 spawn。同一次改动里移除了冗余的 **Reload themes** 按钮：主题列表展开时也会做目录指纹比较，加完文件直接展开列表即可看到。
+- [x] **P8-8** 对话框底栏按钮去块（2026-11-26）：`ButtonSize::Dialog` 的 `Secondary` 去掉 1px 描边，静止态为 `text_secondary` 文本、hover 铺 `hover` 并转 `text`；`Danger` 去掉静止的 `danger_bg` 铺底和描边，静止态为 `danger` 红字、hover 才回收 `danger_bg` 底。实心填色只留给 `Primary`（非危险的确认动作），与 kit 注释「the fill belongs to Primary alone」一致。`Compact` 尺寸不变：SSH 认证方式切换（`seg_button`）仍靠描边成组，编辑器冲突按钮仍是紧凑的 danger 药丸。改在 `ui/kit/button.rs` 一处，所有确认弹窗一起生效。
 
 **未做（明确记录）**：hover/pressed 过渡仍不可做（GPUI 0.2.2 的 `hover` 样式即时生效，没有可驱动的状态机）；对话框出场仍无动画；`docs/overview.png` 仍是旧主题截图，待产品确认后替换。
 

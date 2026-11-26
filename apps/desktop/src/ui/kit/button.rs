@@ -20,14 +20,16 @@ pub enum ButtonSize {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ButtonKind {
-    /// Neutral, bordered action.
+    /// Neutral action. A dialog footer paints it as a flat label that tints
+    /// on hover (`ButtonSize::Dialog`); a toolbar keeps the outlined pill.
     #[default]
     Secondary,
     /// The affirmative action of a dialog.
     Primary,
     /// An accent pill without a border (compact toolbar actions).
     Accent,
-    /// A destructive action.
+    /// A destructive action. A dialog paints it as red text that tints on
+    /// hover; a compact toolbar action keeps the filled pill.
     Danger,
     /// Transparent until hovered.
     Ghost,
@@ -47,9 +49,18 @@ where
         ButtonSize::Compact => el.px_2().py_1().rounded(px(radius_sm)).text_xs(),
     };
     let el = el.cursor_pointer();
+    let dialog = size == ButtonSize::Dialog;
     match kind {
-        // Border-only: a dialog must not have three equally loud filled
-        // buttons. The fill belongs to Primary alone.
+        // A dialog footer is quiet at rest: the fill belongs to Primary
+        // alone, so a neutral action is a plain label until hovered. The old
+        // 1 px outline drew a grey box around every "Cancel" on the card,
+        // which read as a solid chip sitting over the button.
+        ButtonKind::Secondary if dialog => el
+            .text_color(rgb(theme.text_secondary))
+            .hover(move |style| style.bg(rgb(theme.hover)).text_color(rgb(theme.text))),
+        // Toolbars and the SSH auth switch keep the outline: without it a
+        // segmented control would lose the shape that says "these are
+        // options" and only the filled one would be visible.
         ButtonKind::Secondary => el
             .border(px(border_width))
             .border_color(rgb(theme.border_soft))
@@ -72,6 +83,15 @@ where
                 .font_weight(FontWeight::MEDIUM)
                 .hover(move |style| style.bg(rgb(hover)))
         }
+        // A destructive dialog action is a red label, not a filled slab: the
+        // resting danger wash (`danger_bg`) covered the whole button and
+        // competed with the body copy. Hover brings the tint back, and a
+        // compact toolbar action keeps its filled pill, where it sits next to
+        // other chips instead of on a dialog card.
+        ButtonKind::Danger if dialog => el
+            .text_color(rgb(theme.danger))
+            .font_weight(FontWeight::MEDIUM)
+            .hover(move |style| style.bg(rgb(theme.danger_bg)).text_color(rgb(theme.danger))),
         ButtonKind::Danger => el
             .bg(rgb(theme.danger_bg))
             .border(px(border_width))
