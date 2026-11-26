@@ -20,11 +20,14 @@ mod ui;
 
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 
-const DEFAULT_WINDOW_WIDTH: f32 = 1600.0;
-const DEFAULT_WINDOW_HEIGHT: f32 = 900.0;
-/// First-run window: 70% of the display in each direction is about half the
-/// screen area, close to what WindTerm opens with.
-const DEFAULT_WINDOW_FRACTION: f32 = 0.7;
+const DEFAULT_WINDOW_WIDTH: f32 = 1520.0;
+const DEFAULT_WINDOW_HEIGHT: f32 = 880.0;
+/// The pre-2026-11-26 first-run size: 70% of the display in each direction,
+/// but never smaller than 1600x900. Kept only so a window saved at that
+/// default can be reseeded once to the workbench size above.
+const LEGACY_DEFAULT_WIDTH: f32 = 1600.0;
+const LEGACY_DEFAULT_HEIGHT: f32 = 900.0;
+const LEGACY_DEFAULT_FRACTION: f32 = 0.7;
 const MIN_WINDOW_WIDTH: f32 = 760.0;
 const MIN_WINDOW_HEIGHT: f32 = 480.0;
 /// Keep the window clear of the taskbar and the screen edges. Both are
@@ -63,13 +66,33 @@ fn initial_window_size(
     }
 }
 
-/// Preferred window size when there is no saved one: large enough to be a
-/// workbench without filling the screen.
-pub(crate) fn default_window_size(display_width: f32, display_height: f32) -> (f32, f32) {
+/// Preferred window size when there is no saved one: the workbench size that
+/// `scripts/dev.ps1` uses, not a fraction of a large display. The display
+/// arguments remain so every window-opening path shares this signature; the
+/// clamp in [`initial_window_size`] still shrinks it for a small screen.
+pub(crate) fn default_window_size(_display_width: f32, _display_height: f32) -> (f32, f32) {
+    (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+}
+
+/// The first-run size before 2026-11-26, for the one-time reseed below.
+fn legacy_default_window_size(display_width: f32, display_height: f32) -> (f32, f32) {
     (
-        DEFAULT_WINDOW_WIDTH.max(display_width * DEFAULT_WINDOW_FRACTION),
-        DEFAULT_WINDOW_HEIGHT.max(display_height * DEFAULT_WINDOW_FRACTION),
+        LEGACY_DEFAULT_WIDTH.max(display_width * LEGACY_DEFAULT_FRACTION),
+        LEGACY_DEFAULT_HEIGHT.max(display_height * LEGACY_DEFAULT_FRACTION),
     )
+}
+
+/// A saved size that is just the old 70%-of-display default, not a size the
+/// user chose. Reseeding it keeps the smaller default visible after an update
+/// without touching a window the user resized themselves.
+fn saved_size_is_legacy_default(
+    width: f32,
+    height: f32,
+    display_width: f32,
+    display_height: f32,
+) -> bool {
+    let (legacy_width, legacy_height) = legacy_default_window_size(display_width, display_height);
+    (width - legacy_width).abs() <= 2.0 && (height - legacy_height).abs() <= 2.0
 }
 
 /// Panics raised inside GPUI/Win32 callbacks abort the process, and a GUI
@@ -140,9 +163,17 @@ fn main() {
         let display = Bounds::maximized(None, cx);
         let display_width = f32::from(display.size.width);
         let display_height = f32::from(display.size.height);
-        // The previous build saved the size of a much smaller window. Drop it
-        // once so this default change is visible without deleting settings.
-        if !settings.window_size_seeded {
+        // The previous build saved the size of a much smaller window, and the
+        // build before this one opened a 70%-of-display window. Drop either
+        // once so the current default is visible without deleting settings;
+        // a size the user actually chose is kept.
+        let legacy_saved = settings
+            .window_width
+            .zip(settings.window_height)
+            .is_some_and(|(width, height)| {
+                saved_size_is_legacy_default(width, height, display_width, display_height)
+            });
+        if !settings.window_size_seeded || legacy_saved {
             settings.window_size_seeded = true;
             settings.window_width = None;
             settings.window_height = None;
@@ -234,17 +265,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_window_is_about_half_the_screen_area() {
-        // 70% of each dimension is ~49% of the area.
-        assert_eq!(default_window_size(3840.0, 2160.0), (2688.0, 1512.0));
-        // Small displays keep the old minimum instead of shrinking further.
-        assert_eq!(default_window_size(1280.0, 720.0), (1600.0, 900.0));
+    fn default_window_is_a_workbench_not_a_fraction_of_the_display() {
+        // The size `scripts/dev.ps1` opens at, independent of display size.
+        assert_eq!(default_window_size(3840.0, 2160.0), (1520.0, 880.0));
+        assert_eq!(default_window_size(1280.0, 720.0), (1520.0, 880.0));
+    }
+
+    #[test]
+    fn the_old_fraction_default_is_recognised_for_one_reseed() {
+        let (width, height) = legacy_default_window_size(3840.0, 2160.0);
+        assert!(saved_size_is_legacy_default(width, height, 3840.0, 2160.0));
+        assert!(!saved_size_is_legacy_default(1520.0, 880.0, 3840.0, 2160.0));
     }
 
     #[test]
     fn default_window_fits_1080p_at_125_percent_scaling() {
-        // 1920x1080 at 125% exposes 1536x864 logical pixels; the old fixed
-        // 1600x900 window was wider than the screen.
+        // 1920x1080 at 125% exposes 1536x864 logical pixels; the default is
+        // clamped to the screen minus the window margins.
         let fitted =
             initial_window_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, 1536.0, 864.0);
         assert!(fitted.width <= 1536.0);
