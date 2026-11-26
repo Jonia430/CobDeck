@@ -895,12 +895,12 @@ enum SettingsToggle {
     FrostedEditor,
     MultiHostWindow,
     EditorDrawer,
+    NavigationArrows,
 }
 
 /// Restore-default actions that ask for confirmation first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsReset {
-    EditorScm,
     Shortcuts,
 }
 

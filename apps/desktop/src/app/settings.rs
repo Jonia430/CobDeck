@@ -562,6 +562,9 @@ impl CobDeckApp {
             SettingsToggle::MultiHostWindow => {
                 self.settings.multi_host_window = !self.settings.multi_host_window;
             }
+            SettingsToggle::NavigationArrows => {
+                self.settings.navigation_enabled = !self.settings.navigation_enabled;
+            }
             SettingsToggle::EditorDrawer => {
                 self.settings.editor_mode = match self.settings.editor_mode {
                     EditorMode::Classic => EditorMode::Drawer,
@@ -596,20 +599,8 @@ impl CobDeckApp {
             return;
         };
         match target {
-            SettingsReset::EditorScm => self.apply_editor_scm_defaults(cx),
             SettingsReset::Shortcuts => self.apply_default_shortcuts(cx),
         }
-        cx.notify();
-    }
-
-    /// The settings page exposes only the day-to-day editor/SCM switches. This
-    /// puts every one of them (including values edited by hand in
-    /// `settings.json`) back to the shipped default in one click.
-    fn apply_editor_scm_defaults(&mut self, cx: &mut Context<Self>) {
-        self.settings.editor = cob_config::EditorSettings::default();
-        self.settings.scm = cob_config::ScmSettings::default();
-        self.save_settings();
-        self.sync_scm_snapshot();
         cx.notify();
     }
 
@@ -1500,7 +1491,7 @@ impl CobDeckApp {
         let code_font_label = self.font_choice_label(&self.settings.code_font, false);
         let code_font_row = settings_row(
             theme,
-            self.tr("Code font", "代码字体"),
+            self.tr("Terminal & editor font", "终端与编辑器字体"),
             code_font_hint,
             self.settings_select_with_header(
                 "setting-code-font",
@@ -1563,13 +1554,7 @@ impl CobDeckApp {
         let ui_font_size_row = settings_row(
             theme,
             self.tr("Interface font size", "界面字号"),
-            Some((
-                SharedString::from(self.tr(
-                    "Scales the sidebar, lists, editor and diff. The terminal keeps its own size.",
-                    "缩放侧栏、列表、编辑器和差异视图；终端字号单独设置。",
-                )),
-                theme.muted,
-            )),
+            None,
             div()
                 .w(px(CONTROL_WIDTH))
                 .flex()
@@ -1620,13 +1605,7 @@ impl CobDeckApp {
         let corner_radius_row = settings_row(
             theme,
             self.tr("Corner radius", "圆角"),
-            Some((
-                SharedString::from(self.tr(
-                    "Applies to buttons, fields, rows, cards and dialogs.",
-                    "应用到按钮、输入框、列表行和对话框。",
-                )),
-                theme.muted,
-            )),
+            None,
             div()
                 .w(px(CONTROL_WIDTH))
                 .flex()
@@ -1925,8 +1904,8 @@ impl CobDeckApp {
         rows.push(font_size_row);
         rows.push(code_font_row);
         rows.push(ui_font_size_row);
-        rows.push(corner_radius_row);
         rows.push(ui_font_row);
+        rows.push(corner_radius_row);
         rows.push(window_row);
         rows.extend(window_hint);
         rows.push(blur_row);
@@ -1998,29 +1977,16 @@ impl CobDeckApp {
             SettingsToggle::EditorDrawer,
             cx,
         );
-        let drawer_hint = div()
-            .px_3()
-            .pb_2()
-            .whitespace_normal()
-            .text_xs()
-            .text_color(rgba(theme.muted))
-            .child(self.tr(
-                "On floats the editor over the pane without resizing the terminal. Off keeps the classic resizable editor column.",
-                "开启后编辑器浮在终端上方，打开或收起都不会改变终端宽度；关闭则保留经典的可拖宽编辑栏。",
-            ))
-            .into_any_element();
-        let rows = vec![drawer_row, drawer_hint, auto_save_row];
-        let restore = kit::text_action(
-            div().id("restore-editor-scm").text_xs(),
-            theme,
-            kit::ActionTone::Muted,
-        )
-        .on_click(cx.listener(|this, _event, _window, cx| {
-            this.request_settings_reset(SettingsReset::EditorScm, cx);
-        }))
-        .child(self.tr("Restore defaults", "恢复默认"))
-        .into_any_element();
-        settings_section(theme, self.tr("EDITOR", "编辑器"), Some(restore), rows)
+        let navigation_row = self.settings_toggle_row(
+            "setting-navigation-arrows",
+            self.tr("Show back/forward arrows", "显示前进后退箭头"),
+            false,
+            self.settings.navigation_enabled,
+            SettingsToggle::NavigationArrows,
+            cx,
+        );
+        let rows = vec![drawer_row, navigation_row, auto_save_row];
+        settings_section(theme, self.tr("EDITOR", "编辑器"), None, rows)
     }
 
     fn settings_remote(&self, cx: &Context<Self>) -> AnyElement {
@@ -2438,28 +2404,19 @@ impl CobDeckApp {
         .to_string()
     }
 
-    /// Confirmation for the two restore-default buttons. Both rewrite saved
-    /// settings immediately, so a stray click must not apply them silently.
+    /// Confirmation for the restore-default shortcut button. It rewrites saved
+    /// settings immediately, so a stray click must not apply it silently.
     pub(super) fn settings_reset_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(target) = self.pending_settings_reset else {
+        if self.pending_settings_reset.is_none() {
             return div().into_any_element();
-        };
-        let (title, body) = match target {
-            SettingsReset::EditorScm => (
-                self.tr("Restore editor defaults?", "恢复编辑器默认设置？"),
-                self.tr(
-                    "Auto save returns to its default. Hidden editor and SCM values reset too.",
-                    "自动保存恢复默认，未开放的编辑器与 Git 选项也一并重置。",
-                ),
+        }
+        let (title, body) = (
+            self.tr("Restore default shortcuts?", "恢复默认快捷键？"),
+            self.tr(
+                "All shortcuts return to their default keys; custom bindings are lost.",
+                "所有快捷键恢复默认组合键，自定义绑定会丢失。",
             ),
-            SettingsReset::Shortcuts => (
-                self.tr("Restore default shortcuts?", "恢复默认快捷键？"),
-                self.tr(
-                    "All shortcuts return to their default keys; custom bindings are lost.",
-                    "所有快捷键恢复默认组合键，自定义绑定会丢失。",
-                ),
-            ),
-        };
+        );
         self.confirm_dialog(
             cx,
             460.0,

@@ -3213,6 +3213,7 @@ impl CobDeckApp {
         };
         let can_back = !self.nav.back.is_empty();
         let can_forward = !self.nav.forward.is_empty();
+        let show_nav = self.settings.navigation_enabled;
         // The jump buttons sit at the exact centre of the window. The title bar
         // is split into two drag regions around them instead of one full-width
         // region: Windows treats a "drag" hitbox as the caption, which would
@@ -3220,7 +3221,11 @@ impl CobDeckApp {
         // left region is as wide as the centre plus the right region so the
         // buttons land on the window's vertical centre line.
         let (window_width, _) = logical_window_size(window);
-        let nav_width = TITLEBAR_NAV_BUTTON * 2.0 + TITLEBAR_NAV_GAP;
+        let nav_width = if show_nav {
+            TITLEBAR_NAV_BUTTON * 2.0 + TITLEBAR_NAV_GAP
+        } else {
+            0.0
+        };
         let left_width = ((window_width - nav_width) / 2.0).max(0.0);
 
         div()
@@ -3265,21 +3270,23 @@ impl CobDeckApp {
                         )
                     }),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(TITLEBAR_NAV_GAP))
-                    .flex_shrink_0()
-                    .child(self.titlebar_nav_button("titlebar-back", "←", can_back, false, cx))
-                    .child(self.titlebar_nav_button(
-                        "titlebar-forward",
-                        "→",
-                        can_forward,
-                        true,
-                        cx,
-                    )),
-            )
+            .when(show_nav, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(TITLEBAR_NAV_GAP))
+                        .flex_shrink_0()
+                        .child(self.titlebar_nav_button("titlebar-back", "←", can_back, false, cx))
+                        .child(self.titlebar_nav_button(
+                            "titlebar-forward",
+                            "→",
+                            can_forward,
+                            true,
+                            cx,
+                        )),
+                )
+            })
             .child(
                 div()
                     .id("titlebar-drag-right")

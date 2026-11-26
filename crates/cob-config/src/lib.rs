@@ -505,6 +505,9 @@ pub struct AppSettings {
     /// the pane so opening or closing it never resizes the terminal.
     #[serde(default)]
     pub editor_mode: EditorMode,
+    /// Show the back/forward arrows in the title bar.
+    #[serde(default = "default_navigation_enabled", rename = "navigation.enabled")]
+    pub navigation_enabled: bool,
     #[serde(default = "default_dock_width")]
     pub dock_width: f32,
     /// Save SSH profiles after a successful connection. Passwords and key
@@ -622,6 +625,8 @@ struct AppSettingsRaw {
     editor_width: f32,
     #[serde(default)]
     editor_mode: EditorMode,
+    #[serde(default = "default_navigation_enabled", rename = "navigation.enabled")]
+    navigation_enabled: bool,
     #[serde(default = "default_dock_width")]
     dock_width: f32,
     #[serde(default = "default_remember_ssh")]
@@ -679,6 +684,7 @@ impl From<AppSettingsRaw> for AppSettings {
             sidebar_workspaces_height: raw.sidebar_workspaces_height,
             editor_width: raw.editor_width,
             editor_mode: raw.editor_mode,
+            navigation_enabled: raw.navigation_enabled,
             dock_width: raw.dock_width,
             remember_ssh_sessions: raw.remember_ssh_sessions,
             multi_host_window: raw.multi_host_window,
@@ -759,6 +765,10 @@ fn default_multi_host_window() -> bool {
     true
 }
 
+fn default_navigation_enabled() -> bool {
+    false
+}
+
 /// Themes opt in with `[material]`; this stays on so selecting such a theme
 /// shows the frosted window without a second step. Off is the per-machine
 /// escape hatch (performance, readability, remote desktop).
@@ -796,6 +806,7 @@ impl Default for AppSettings {
             sidebar_workspaces_height: default_sidebar_workspaces_height(),
             editor_width: default_editor_width(),
             editor_mode: EditorMode::default(),
+            navigation_enabled: default_navigation_enabled(),
             dock_width: default_dock_width(),
             remember_ssh_sessions: default_remember_ssh(),
             multi_host_window: default_multi_host_window(),
@@ -1244,6 +1255,17 @@ mod tests {
         assert_eq!(classic.editor_mode, EditorMode::Classic);
         let json = serde_json::to_string(&classic).unwrap();
         assert!(json.contains(r#""editor_mode":"classic""#));
+    }
+
+    #[test]
+    fn navigation_arrows_round_trip_under_dotted_key() {
+        let missing: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!missing.navigation_enabled, "arrows are hidden by default");
+
+        let shown: AppSettings = serde_json::from_str(r#"{"navigation.enabled":true}"#).unwrap();
+        assert!(shown.navigation_enabled);
+        let json = serde_json::to_string(&shown).unwrap();
+        assert!(json.contains(r#""navigation.enabled":true"#));
     }
 
     #[test]
