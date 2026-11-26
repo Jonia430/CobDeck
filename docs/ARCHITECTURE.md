@@ -189,6 +189,11 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 
 > 2026-11-16 已记录连接复用与断线重连方案，**尚未落地**：见 [SSH-CONNECTION-REUSE.md](SSH-CONNECTION-REUSE.md)。上面“每个 tab/分屏各自建连接”是当前实现，方案落地后本节要一起改写。
 
+> 2026-11-26 记录了更长期的持久会话方向，**尚未实现**：见
+> [SESSION-SERVER.md](SESSION-SERVER.md)。它把 PTY/VT 权威、固定逻辑尺寸、
+> detach/attach、快照和增量集中到 session/server；普通的 client pane resize 不再
+> 自动等于 agent 的 PTY resize。连接复用方案成立后，持久 session 仍需在其上单独实现。
+
 本地分屏通过 `SessionHandle::current_dir()` 读取 shell 进程的实时 cwd（Windows 读 PEB，Linux 读 `/proc/<pid>/cwd`；macOS 本地不支持，回退到创建目录），因此用户手动 `cd` 之后分屏会落在同一个目录。
 
 ### 文件传输
@@ -224,3 +229,6 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 - **Agent 状态**：actor 每 100ms 从同一个 `Terminal` 读取可见屏幕（`visible_lines`），连同 OSC 7501/133 一起交给 `cob-agent::StatusTracker`。运行中客户端版本来自本地或 SSH 的 `--version` 探测；同一 Agent 可有多份 TOML，按精确版本、semver 范围、通用清单依次选择。没有适用 manifest 时进入 `Unknown`，不会套用不匹配版本或伪装成 Idle。用户 override 每秒递归检查并在约 1 秒内热重载，规则变化会强制重新评估当前屏幕。判定顺序是集成上报 → 可见审批 UI → 适用屏幕清单 → 通用启发式；状态只作为 `SessionEvent` 发布，不复制网格、不影响 VT。
 - **文件树/编辑器/Git**：直接走本地文件系统或 SFTP，不需要 PTY 通道。
 - **替换终端内核**：`cob-term` 的公开 API 是 `feed/resize/frame`，可以在不改 UI 的情况下换成 Ghostty 的 `libghostty-vt`（评估与计划见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)）。
+- **持久 session / 远程 session server**：把 PTY、权威 VT 和 agent 生命周期移入
+  session authority，client 通过 snapshot + sequence delta attach/detach。方案边界、
+  协议草案与迁移阶段见 [SESSION-SERVER.md](SESSION-SERVER.md)。

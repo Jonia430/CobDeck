@@ -67,6 +67,10 @@
 - 不把连接池做成无限扩容；超限时给明确提示。
 - 不优化登录 shell 启动：每个新 tab/分屏仍要开一条 shell channel、跑一次登录 shell（rc 加载），这部分延迟不在本方案范围内——本方案只省 transport 层开销。
 
+> 更长期的远端进程持久化、client detach/attach 和权威 VT 方案单独记录在
+> [SESSION-SERVER.md](SESSION-SERVER.md)。本文件的共享连接可以作为其 transport
+> 基础，但“连接不断”不等于“session 已持久化”。
+
 ## 5. 目标架构
 
 ```text
