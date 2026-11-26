@@ -3344,7 +3344,10 @@ impl CobDeckApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_sm()
+                        // The ↻ glyph's ink is much smaller than the adjacent
+                        // 14 px locate icon at `text_sm`. 15 px matches its
+                        // stroke weight.
+                        .text_size(crate::ui::ui_size(15.0))
                         .text_color(rgba(self.theme.faint)),
                     &self.theme,
                 )
@@ -3361,7 +3364,14 @@ impl CobDeckApp {
                     }
                     this.refresh_files_tree(None, cx);
                 }))
-                .child("↻"),
+                // The glyph's ink sits below the line box's centre; lift the
+                // glyph alone (not the button box) onto the locate icon's axis.
+                .child(
+                    div()
+                        .relative()
+                        .top(crate::ui::ui_size(-2.0))
+                        .child("↻"),
+                ),
             )
             .child(self.chrome_rule(self.theme.border))
             .into_any_element()
