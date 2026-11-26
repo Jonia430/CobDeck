@@ -97,7 +97,6 @@ Source: "{#RepoRoot}\target\release\{#AppExeName}"; DestDir: "{app}"; Flags: ign
 Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\x64\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\x64\OpenConsole.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
-Source: "{#RepoRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\apps\desktop\resources\fonts\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "CaskaydiaMono.txt"; Flags: ignoreversion
 Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "conpty.txt"; Flags: ignoreversion
 ; The default build links libghostty-vt (MIT) statically, so its license ships

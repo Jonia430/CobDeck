@@ -123,9 +123,7 @@ if ($Package) {
     foreach ($name in @('conpty.dll', 'OpenConsole.exe')) {
         Copy-Item (Join-Path $conptySource $name) (Join-Path $dist $name)
     }
-    Copy-Item (Join-Path $root 'README.md') (Join-Path $dist 'README.md')
     Copy-Item (Join-Path $root 'LICENSE') (Join-Path $dist 'LICENSE')
-    Copy-Item (Join-Path $root 'docs') (Join-Path $dist 'docs') -Recurse
     $licenses = Join-Path $dist 'LICENSES'
     New-Item -ItemType Directory -Force $licenses | Out-Null
     Copy-Item (Join-Path $root 'apps\desktop\resources\fonts\LICENSE') (Join-Path $licenses 'CaskaydiaMono.txt')
