@@ -22,7 +22,7 @@ use crate::theme::ThemeSnapshot;
 // The alphas (not colours) are the one thing the theme cannot express, while
 // it is the kit's business: how a hover reads is interaction styling.
 const HOVER_ALPHA: u8 = 0x16; // ~8.6 %
-const SELECTED_ALPHA: u8 = 0x26; // ~15 %
+const SELECTED_ALPHA: u8 = 0x2e; // ~18 %
 const ACCENT_ALPHA: u8 = 0x30; // ~19 %
 const PLANE_ALPHA: u8 = 0x20; // ~12.5 %
 
