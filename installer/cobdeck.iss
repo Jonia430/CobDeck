@@ -100,6 +100,9 @@ Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags:
 Source: "{#RepoRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\apps\desktop\resources\fonts\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "CaskaydiaMono.txt"; Flags: ignoreversion
 Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "conpty.txt"; Flags: ignoreversion
+; The default build links libghostty-vt (MIT) statically, so its license ships
+; with the binary.
+Source: "{#RepoRoot}\vendor\libghostty-vt\1.0.1\x86_64-windows-gnu\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "libghostty-vt.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"

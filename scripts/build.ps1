@@ -13,7 +13,9 @@
 # `-Release` embeds GPUI's HLSL bytecode at build time, so the resulting
 # cobdeck.exe has no dependency on this machine's Cargo registry or Windows
 # SDK. `-Package` additionally verifies that every imported DLL belongs to
-# Windows itself and writes target\dist\CobDeck-win64.zip.
+# Windows itself and writes target\dist\CobDeck-win64-<version>\ plus
+# target\dist\CobDeck-win64-<version>.zip, the version coming from
+# [workspace.package] in Cargo.toml.
 #
 # The default kernel is the vendored libghostty-vt (`vt-ghostty` is a default
 # feature; see docs/LIBGHOSTTY-VT.md). `-Alacritty` builds with
@@ -71,8 +73,29 @@ if ($Sign) {
 if ($Package) {
     $exe = Join-Path $root 'target\release\cobdeck.exe'
     $distRoot = Join-Path $root 'target\dist'
-    $dist = Join-Path $distRoot 'CobDeck-win64'
-    $zip = Join-Path $distRoot 'CobDeck-win64.zip'
+
+    # The package name carries the workspace version (`cob-brand::VERSION`) so
+    # several builds can sit side by side in target\dist.
+    $version = $null
+    $inWorkspacePackage = $false
+    foreach ($line in Get-Content -Path (Join-Path $root 'Cargo.toml')) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^\[(.+)\]$') {
+            $inWorkspacePackage = ($matches[1] -eq 'workspace.package')
+            continue
+        }
+        if ($inWorkspacePackage -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+            $version = $matches[1]
+            break
+        }
+    }
+    if (-not $version) {
+        throw 'cannot read the workspace version from Cargo.toml [workspace.package].'
+    }
+
+    $packageName = "CobDeck-win64-$version"
+    $dist = Join-Path $distRoot $packageName
+    $zip = Join-Path $distRoot "$packageName.zip"
 
     $objdump = $null
     if ($mingw) {

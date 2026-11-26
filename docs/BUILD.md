@@ -161,11 +161,13 @@ cargo test --workspace
 
 ```powershell
 .\scripts\build.ps1 -Release -Package
-# target\dist\CobDeck-win64\CobDeck.exe
-# target\dist\CobDeck-win64\conpty.dll
-# target\dist\CobDeck-win64\OpenConsole.exe
-# target\dist\CobDeck-win64.zip
+# target\dist\CobDeck-win64-<版本号>\CobDeck.exe
+# target\dist\CobDeck-win64-<版本号>\conpty.dll
+# target\dist\CobDeck-win64-<版本号>\OpenConsole.exe
+# target\dist\CobDeck-win64-<版本号>.zip
 ```
+
+目录名和压缩包名里的版本号取自 `Cargo.toml` 的 `[workspace.package] version`（即 `cob-brand::VERSION`），所以 `target\dist` 里可以并排放多个版本的包，重新打包同一版本时只会覆盖该版本自己的目录和 zip。
 
 `conpty.dll` / `OpenConsole.exe` 是微软官方的 ConPTY 主机（`Microsoft.Windows.Console.ConPTY` 1.25.261109001，MIT，微软签名；见 `vendor/conpty/`）。`portable-pty` 会优先加载 exe 同目录的 `conpty.dll`。必须带这两个文件的原因：**系统内置的 ConPTY 不转发“程序隐藏光标之后的光标移动”**，而 Claude Code / Codex 这类 agent TUI 会先隐藏真实光标、再把它移到输入框插入点——用系统 ConPTY 时终端永远收不到那个位置，输入法合成文本和候选框就停在上一帧末尾（输入框最后的位置）。实测字节流：系统 ConPTY 在 `ESC[?25l` 之后不再输出 `CUP`，OpenConsole 版本会输出。`scripts/build.ps1` / `dev.ps1` 会把这两个文件复制到构建产物旁边；不使用这些脚本的裸 `cargo run` 仍会回落到系统 ConPTY（输入法锚点问题依旧存在）。
 
@@ -200,6 +202,6 @@ cargo test --workspace
 .\scripts\set-version.ps1 0.2.0
 ```
 
-脚本会校验 SemVer，更新工作区版本并刷新 `Cargo.lock`。所有 crate 用 `version.workspace = true` 自动继承，「设置 → 关于」的 `cob_brand::VERSION` 来自编译期的 `CARGO_PKG_VERSION`，`Cargo.lock` 不要手改。`scripts/installer.ps1` 读取同一个值并通过 `/DAppVersion` 传给 Inno Setup；`installer/cobdeck.iss` 不保存任何版本字面量，直接用 ISCC 编译会报错并提示通过该脚本打包。
+脚本会校验 SemVer，更新工作区版本并刷新 `Cargo.lock`。所有 crate 用 `version.workspace = true` 自动继承，「设置 → 关于」的 `cob_brand::VERSION` 来自编译期的 `CARGO_PKG_VERSION`，`Cargo.lock` 不要手改。`scripts/installer.ps1` 读取同一个值并通过 `/DAppVersion` 传给 Inno Setup；`installer/cobdeck.iss` 不保存任何版本字面量，直接用 ISCC 编译会报错并提示通过该脚本打包。`scripts/build.ps1 -Package` 也用同一个值命名 `target\dist\CobDeck-win64-<版本号>`。
 
 > 当前 release 的 `CobDeck.exe` 约 **30 MB**（含内嵌字体、图标和 shader 字节码；2026-11-09 起不再内置约 11 MB 的 Starship，体积相应减少）；首次启动的内存占用没有重新基准测试。exe 默认未签名，SmartScreen 可能对下载副本提示；正式分发前用 `-Sign` 或受信任证书签名。

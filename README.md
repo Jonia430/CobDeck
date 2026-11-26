@@ -79,7 +79,7 @@ crate 之间的职责边界见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。GU
 # target\release\cobdeck.exe：单文件，可直接复制运行
 
 .\scripts\build.ps1 -Release -Package
-# target\dist\CobDeck-win64\ 和 CobDeck-win64.zip
+# target\dist\CobDeck-win64-<版本号>\ 和 CobDeck-win64-<版本号>.zip
 ```
 
 release 在构建时就把 GPUI 的 HLSL 编译成字节码嵌入 exe，不再读取构建机的 Cargo registry；exe 只导入 Windows 10/11 自带的系统 DLL，不需要安装 VC++ 运行库、.NET、WebView2 或 MinGW 运行时。`-Package` 会检查导入表并生成带说明文件的便携目录/ZIP。可选依赖只有 `git.exe`（GIT 面板）和系统自带的 PowerShell/CMD（本地 shell）。
