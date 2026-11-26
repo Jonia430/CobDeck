@@ -4,11 +4,14 @@
 //! decision, exactly like a UI toolkit that switches between DWM Mica/acrylic
 //! and older APIs depending on the Windows build.
 //!
-//! - Windows 11 22H2+ (build 22621+): the DWM system backdrop
-//!   (`DWMWA_SYSTEMBACKDROP_TYPE`), the call WinUI and Tauri make. The GPU
-//!   composites it and the window keeps the opaque flip path. The user can ask
-//!   for the legacy accent-policy acrylic instead (`clear_acrylic`): it passes
-//!   no tint, so it is clearer, at the cost of leaving the flip path.
+//! - Windows 11 22H2+ (build 22621+): the legacy accent-policy acrylic is the
+//!   default (`clear_acrylic`); it passes a 1/255 tint, so the desktop shows
+//!   through almost uncoloured, and it has no activation state — an unfocused
+//!   window keeps its frost, as ELYTerminal does. Turning `clear_acrylic` off
+//!   selects the DWM system backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`), the call
+//!   WinUI and Tauri make: the GPU composites it and the window keeps the
+//!   opaque flip path, at the cost of Windows swapping the material for a
+//!   solid colour whenever the window is inactive.
 //! - Windows 10 1809+ (build 17763+): the legacy accent policy GPUI
 //!   implements (`ACCENT_ENABLE_ACRYLICBLURBEHIND`), the only option there.
 //!   That DWM re-samples an acrylic window's blur at every step of a move or
@@ -64,9 +67,10 @@ pub(crate) enum Backdrop {
 /// Turn the translucent window on or off. `blur` keeps the platform's blur
 /// material; off leaves clear translucency with no compositor blur (the
 /// opacity slider alone decides what shows through). `clear` selects the
-/// legacy acrylic on Windows 11 (no tint, clearer) instead of the DWM system
-/// backdrop; it is ignored on Windows 10, on other platforms, and while `blur`
-/// is off. Returns whether the window is translucent afterwards; a `false`
+/// legacy acrylic on Windows 11 — a 1/255 tint that keeps frosting an inactive
+/// window — instead of the DWM system backdrop; it is on by default in
+/// `AppSettings` and ignored on Windows 10, on other platforms, and while
+/// `blur` is off. Returns whether the window is translucent afterwards; a `false`
 /// result means the chrome must paint opaque planes. The path actually taken is
 /// logged once per change.
 pub(crate) fn apply(window: &Window, on: bool, clear: bool, blur: bool) -> bool {

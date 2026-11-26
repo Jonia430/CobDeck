@@ -538,11 +538,14 @@ pub struct AppSettings {
     #[serde(default = "default_window_blur")]
     pub window_blur: bool,
     /// Windows 11 only: use the legacy `SetWindowCompositionAttribute`
-    /// acrylic instead of the DWM system backdrop. The legacy path passes a
-    /// near-zero tint, so it is clearer and closer to ELYTerminal; the DWM
-    /// backdrop keeps the opaque flip path and is the default. Ignored on
-    /// Windows 10 (legacy is the only backend) and on other platforms.
-    #[serde(default)]
+    /// acrylic instead of the DWM system backdrop. On by default: its 1/255
+    /// tint leaves the desktop almost uncoloured — the softer frost
+    /// ELYTerminal shows — and the accent policy has no activation state, so an
+    /// unfocused window keeps its blur, where Windows swaps the DWM system
+    /// backdrop for a solid colour. Off keeps the system backdrop, which is
+    /// GPU-composited and stays on the opaque flip path. Ignored on Windows 10
+    /// (legacy is the only backend) and on other platforms.
+    #[serde(default = "default_clear_acrylic")]
     pub clear_acrylic: bool,
     /// Per-machine override of the theme's `[material].window_alpha`, in
     /// [`MIN_WINDOW_OPACITY`]..=1.0. `None` follows the theme, which is what a
@@ -639,7 +642,7 @@ struct AppSettingsRaw {
     window_material: bool,
     #[serde(default = "default_window_blur")]
     window_blur: bool,
-    #[serde(default)]
+    #[serde(default = "default_clear_acrylic")]
     clear_acrylic: bool,
     #[serde(default)]
     window_opacity: Option<f32>,
@@ -780,6 +783,14 @@ fn default_window_blur() -> bool {
     true
 }
 
+/// The legacy accent acrylic is what a fresh install shows on Windows 11
+/// 22H2+: it is the softer frost (a 1/255 tint) and, unlike the DWM system
+/// backdrop, it keeps blurring while the window is inactive. Off selects the
+/// system backdrop for the cheaper flip-path material.
+fn default_clear_acrylic() -> bool {
+    true
+}
+
 /// The darkest the user may make the window. Below this the chrome stops being
 /// readable over a bright wallpaper; a theme may still pick a darker value in
 /// `[material]`, this bound only applies to the per-machine override.
@@ -815,7 +826,7 @@ impl Default for AppSettings {
             ssh_inactivity_timeout_secs: 0,
             window_material: default_window_material(),
             window_blur: default_window_blur(),
-            clear_acrylic: false,
+            clear_acrylic: default_clear_acrylic(),
             window_opacity: None,
             frosted_panes: false,
             frosted_editor: false,
@@ -1506,19 +1517,20 @@ mod tests {
     fn clear_acrylic_round_trips() {
         let settings: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(
-            !settings.clear_acrylic,
-            "the DWM system backdrop stays the default"
+            settings.clear_acrylic,
+            "the legacy acrylic stays the default: it keeps blurring an \
+             inactive window, where the DWM system backdrop goes solid"
         );
 
         let settings = AppSettings {
-            clear_acrylic: true,
+            clear_acrylic: false,
             ..AppSettings::default()
         };
         let json = serde_json::to_string(&settings).unwrap();
         let loaded: AppSettings = serde_json::from_str(&json).unwrap();
         assert!(
-            loaded.clear_acrylic,
-            "the legacy acrylic choice must survive a save/load round trip: {json}"
+            !loaded.clear_acrylic,
+            "the system-backdrop choice must survive a save/load round trip: {json}"
         );
     }
 
