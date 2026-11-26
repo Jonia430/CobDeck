@@ -30,8 +30,8 @@ pub mod surface;
 pub mod tabs;
 
 pub use button::{
-    ButtonKind, ButtonSize, button, field_trigger, icon_button, icon_toggle, option_button,
-    rail_button, toggle, toggle_disabled, toolbar_button, window_control_button,
+    ButtonKind, ButtonSize, button, caption_button, field_trigger, icon_button, icon_toggle,
+    option_button, rail_button, toggle, toggle_disabled, toolbar_button, window_control_button,
 };
 pub use overlay::{backdrop, centered, fade_body, hit_layer, is_dismiss_key, top_center};
 pub use row::{

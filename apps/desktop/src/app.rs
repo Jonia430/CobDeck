@@ -111,6 +111,13 @@ pub(super) const SSH_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration:
 const TITLEBAR_HEIGHT: f32 = 30.0;
 const TITLEBAR_NAV_BUTTON: f32 = 30.0;
 const TITLEBAR_NAV_GAP: f32 = 4.0;
+/// A caption button's width, matching ELYTerminal's 46 px and Windows' own
+/// caption metrics; the three sit flush with no gap.
+const TITLEBAR_CAPTION_WIDTH: f32 = 46.0;
+/// A caption glyph's box and stroke: the lucide set ELYTerminal draws, whose
+/// 2 px stroke on a 24-unit box scales with the icon.
+const TITLEBAR_CAPTION_ICON: f32 = 14.0;
+const TITLEBAR_CAPTION_STROKE: f32 = 1.2;
 
 /// The mark shown before the app name. A 128 px PNG is downscaled into the
 /// titlebar's 16 px slot. It deliberately uses a bitmap: GPUI 0.2.2's embedded
@@ -2519,6 +2526,11 @@ pub struct CobDeckApp {
     /// legacy accent policy on Windows 10, vibrancy on macOS), so chrome must
     /// paint opaque planes when the platform says no.
     backdrop_active: bool,
+    /// Which titlebar caption button the pointer is over (`titlebar-min`,
+    /// `titlebar-max`, `titlebar-close`). Kept here because the glyph is a
+    /// painted path: a hover style cannot recolour it, so the button repaints
+    /// on enter/leave instead.
+    titlebar_hover: Option<&'static str>,
     /// The resolved code font shared by terminal, editor, diff and Markdown.
     /// `Auto` follows the theme, and any unavailable family falls back to the
     /// bundled Nerd Font.
@@ -3222,6 +3234,7 @@ impl CobDeckApp {
             theme: theme_snapshot,
             window_material_applied: (false, false, false),
             backdrop_active: false,
+            titlebar_hover: None,
             terminal_font,
             code_font_missing,
             ui_font,

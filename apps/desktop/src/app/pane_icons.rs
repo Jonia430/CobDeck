@@ -84,6 +84,58 @@ pub(super) const TIP_ICON: &[SvgPathCommand] = &[
     SvgPathCommand::Close,
 ];
 
+// Titlebar caption glyphs. They are the lucide `minus`, `square`, `copy` and
+// `x` paths ELYTerminal's caption buttons draw, normalised to the unit box and
+// stroked (not filled) so the source's 2/24 stroke scales with the icon. The
+// corners of the square and the restore sheet are quadratics through the SVG's
+// 2-unit radius rather than arcs, so the sweep never depends on an arc flag.
+
+/// Minimise: a level line.
+pub(super) const TITLEBAR_MINIMIZE_ICON: &[SvgPathCommand] = &[
+    SvgPathCommand::Move(0.208333, 0.5),
+    SvgPathCommand::Line(0.791667, 0.5),
+];
+
+/// Maximise: one square.
+pub(super) const TITLEBAR_MAXIMIZE_ICON: &[SvgPathCommand] = &[
+    SvgPathCommand::Move(0.208333, 0.125),
+    SvgPathCommand::Line(0.791667, 0.125),
+    SvgPathCommand::Quad(0.875, 0.125, 0.875, 0.208333),
+    SvgPathCommand::Line(0.875, 0.791667),
+    SvgPathCommand::Quad(0.875, 0.875, 0.791667, 0.875),
+    SvgPathCommand::Line(0.208333, 0.875),
+    SvgPathCommand::Quad(0.125, 0.875, 0.125, 0.791667),
+    SvgPathCommand::Line(0.125, 0.208333),
+    SvgPathCommand::Quad(0.125, 0.125, 0.208333, 0.125),
+];
+
+/// Restore: a square over the sheet behind it.
+pub(super) const TITLEBAR_RESTORE_ICON: &[SvgPathCommand] = &[
+    SvgPathCommand::Move(0.416667, 0.333333),
+    SvgPathCommand::Line(0.833333, 0.333333),
+    SvgPathCommand::Quad(0.916667, 0.333333, 0.916667, 0.416667),
+    SvgPathCommand::Line(0.916667, 0.833333),
+    SvgPathCommand::Quad(0.916667, 0.916667, 0.833333, 0.916667),
+    SvgPathCommand::Line(0.416667, 0.916667),
+    SvgPathCommand::Quad(0.333333, 0.916667, 0.333333, 0.833333),
+    SvgPathCommand::Line(0.333333, 0.416667),
+    SvgPathCommand::Quad(0.333333, 0.333333, 0.416667, 0.333333),
+    SvgPathCommand::Move(0.166667, 0.666667),
+    SvgPathCommand::Cubic(0.120833, 0.666667, 0.083333, 0.629167, 0.083333, 0.583333),
+    SvgPathCommand::Line(0.083333, 0.166667),
+    SvgPathCommand::Cubic(0.083333, 0.120833, 0.120833, 0.083333, 0.166667, 0.083333),
+    SvgPathCommand::Line(0.583333, 0.083333),
+    SvgPathCommand::Cubic(0.629167, 0.083333, 0.666667, 0.120833, 0.666667, 0.166667),
+];
+
+/// Close: two crossing lines.
+pub(super) const TITLEBAR_CLOSE_ICON: &[SvgPathCommand] = &[
+    SvgPathCommand::Move(0.75, 0.25),
+    SvgPathCommand::Line(0.25, 0.75),
+    SvgPathCommand::Move(0.25, 0.25),
+    SvgPathCommand::Line(0.75, 0.75),
+];
+
 /// Folder provided for the Open themes folder action. The three subpaths are
 /// the same contours as the supplied SVG, normalised to the icon viewport.
 pub(super) const THEMES_FOLDER_ICON: &[SvgPathCommand] = &[

@@ -5,8 +5,9 @@
 
 use super::pane_icons::{
     NEW_WORKSPACE_ICON, SIDEBAR_COLLAPSE_ICON, SIDEBAR_EXPAND_ICON, SPLIT_COLUMN_ICON,
-    SPLIT_ROW_ICON, TIP_ICON, WORKSPACE_ICON, ZOOM_IN_ICON, ZOOM_OUT_ICON, pane_icon,
-    svg_path_icon,
+    SPLIT_ROW_ICON, SvgPathCommand, TIP_ICON, TITLEBAR_CLOSE_ICON, TITLEBAR_MAXIMIZE_ICON,
+    TITLEBAR_MINIMIZE_ICON, TITLEBAR_RESTORE_ICON, WORKSPACE_ICON, ZOOM_IN_ICON, ZOOM_OUT_ICON,
+    pane_icon, svg_path_icon, svg_path_stroke_icon,
 };
 use super::*;
 use crate::ui::motion::StatusMotion;
@@ -3183,34 +3184,59 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    /// One caption button on the titlebar. Its glyph is a painted path, so a
+    /// hover style cannot recolour it: the hover state lives in the app, the
+    /// glyph and the kit's fill are both painted from it, and entering or
+    /// leaving asks for one repaint.
+    fn titlebar_caption_button(
+        &self,
+        id: &'static str,
+        icon: &'static [SvgPathCommand],
+        area: WindowControlArea,
+        danger: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hovered = self.titlebar_hover == Some(id);
+        let colour = if !hovered {
+            self.theme.muted
+        } else if danger {
+            // Over the solid danger fill the glyph takes the window
+            // background, the kit's danger-button convention.
+            self.theme.bg
+        } else {
+            self.theme.text
+        };
+        kit::caption_button(
+            div()
+                .id(id)
+                .w(px(TITLEBAR_CAPTION_WIDTH))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center(),
+            &self.theme,
+            danger,
+            hovered,
+        )
+        .window_control_area(area)
+        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+            let next = hovered.then_some(id);
+            if this.titlebar_hover != next {
+                this.titlebar_hover = next;
+                cx.notify();
+            }
+        }))
+        .child(svg_path_stroke_icon(
+            icon,
+            colour,
+            TITLEBAR_CAPTION_ICON,
+            TITLEBAR_CAPTION_STROKE,
+        ))
+        .into_any_element()
+    }
+
     pub(super) fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let maximized = window.is_maximized();
-        let button = |id: &'static str,
-                      glyph: &'static str,
-                      area: WindowControlArea,
-                      danger: bool|
-         -> AnyElement {
-            kit::window_control_button(
-                div()
-                    .id(id)
-                    .w(px(44.0))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(rgba(if danger {
-                        self.theme.muted
-                    } else {
-                        self.theme.text_secondary
-                    })),
-                &self.theme,
-                danger,
-            )
-            .window_control_area(area)
-            .child(glyph)
-            .into_any_element()
-        };
         let can_back = !self.nav.back.is_empty();
         let can_forward = !self.nav.forward.is_empty();
         let show_nav = self.settings.navigation_enabled;
@@ -3251,7 +3277,6 @@ impl CobDeckApp {
                     .child(
                         div()
                             .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgba(self.theme.text))
                             .child(cob_brand::NAME),
                     )
@@ -3294,18 +3319,30 @@ impl CobDeckApp {
                     .h_full()
                     .window_control_area(WindowControlArea::Drag),
             )
-            .child(button("titlebar-min", "—", WindowControlArea::Min, false))
-            .child(button(
+            .child(self.titlebar_caption_button(
+                "titlebar-min",
+                TITLEBAR_MINIMIZE_ICON,
+                WindowControlArea::Min,
+                false,
+                cx,
+            ))
+            .child(self.titlebar_caption_button(
                 "titlebar-max",
-                if maximized { "❐" } else { "□" },
+                if maximized {
+                    TITLEBAR_RESTORE_ICON
+                } else {
+                    TITLEBAR_MAXIMIZE_ICON
+                },
                 WindowControlArea::Max,
                 false,
+                cx,
             ))
-            .child(button(
+            .child(self.titlebar_caption_button(
                 "titlebar-close",
-                "×",
+                TITLEBAR_CLOSE_ICON,
                 WindowControlArea::Close,
                 true,
+                cx,
             ))
             .child(self.chrome_rule(self.theme.border))
             .into_any_element()

@@ -168,8 +168,7 @@ where
         .hover(move |style| style.bg(hover).text_color(rgb(text)))
 }
 
-/// A titlebar window control (minimise/maximise/close); the close button takes
-/// the danger hover.
+/// A danger icon button whose hover is a style (the SSH picker's delete `×`).
 pub fn window_control_button<E>(el: E, theme: &ThemeSnapshot, danger: bool) -> E
 where
     E: Styled + InteractiveElement + FluentBuilder,
@@ -184,6 +183,27 @@ where
             style.bg(hover)
         }
     })
+}
+
+/// A caption button on the titlebar (`— □ ×`), lit by semantic hover state
+/// rather than a hover style: the glyph is a painted path, so the caller picks
+/// its colour and the button repaints when the pointer enters or leaves.
+/// Close fills solid with the danger accent and the caller paints the glyph in
+/// the window background, as ELYTerminal's caption close does; the other two
+/// take the kit's hover wash.
+pub fn caption_button<E>(el: E, theme: &ThemeSnapshot, danger: bool, hovered: bool) -> E
+where
+    E: Styled + InteractiveElement + FluentBuilder,
+{
+    let el = el.cursor_pointer();
+    if !hovered {
+        return el;
+    }
+    if danger {
+        el.bg(rgb(theme.danger))
+    } else {
+        el.bg(fill::hover(theme))
+    }
 }
 
 /// A small square toggle used by the SEARCH option row (`.*`, `Aa`, `ab`):
