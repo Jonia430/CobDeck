@@ -1072,6 +1072,7 @@ static DEFAULT_SHORTCUTS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| 
         ("go_back", "Alt+Left"),
         ("go_forward", "Alt+Right"),
         ("markdown_preview", "Ctrl+Shift+V"),
+        ("format_document", "Shift+Alt+F"),
         ("find", "Ctrl+F"),
         ("replace", "Ctrl+H"),
         ("new_window", "Ctrl+Shift+N"),

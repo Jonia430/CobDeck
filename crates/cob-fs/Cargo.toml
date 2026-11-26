@@ -10,6 +10,7 @@ rust-version.workspace = true
 cob-brand.workspace = true
 cob-fsops.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha1.workspace = true
 trash.workspace = true
 ignore.workspace = true

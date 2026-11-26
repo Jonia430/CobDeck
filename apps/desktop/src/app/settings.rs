@@ -2380,6 +2380,7 @@ impl CobDeckApp {
             "go_back" => self.tr("Go back", "后退"),
             "go_forward" => self.tr("Go forward", "前进"),
             "markdown_preview" => self.tr("Markdown preview", "Markdown 预览"),
+            "format_document" => self.tr("Format JSON", "格式化 JSON"),
             "find" => self.tr("Find", "查找"),
             "replace" => self.tr("Replace", "替换"),
             "terminal_copy" => self.tr("Terminal: copy", "终端：复制"),
@@ -2504,7 +2505,7 @@ fn shortcut_rank(action: &str) -> u8 {
     match action {
         "palette" | "settings" | "quick_open" => 0,
         "save" => 1,
-        "find" | "replace" | "markdown_preview" => 2,
+        "find" | "replace" | "markdown_preview" | "format_document" => 2,
         "terminal_copy"
         | "terminal_paste"
         | "terminal_beginning_of_line"

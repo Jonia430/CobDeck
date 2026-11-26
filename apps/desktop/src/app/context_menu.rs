@@ -17,7 +17,8 @@ fn context_menu_size(target: &ContextMenuTarget, editor_count: usize) -> (f32, f
             let rows = editor_count as f32;
             (250.0, (rows * 28.0 + 16.0).clamp(60.0, 420.0))
         }
-        ContextMenuTarget::EditorTab(_) => (210.0, 360.0),
+        // Room for the close scopes, paths, reveal and the JSON format item.
+        ContextMenuTarget::EditorTab(_) => (210.0, 400.0),
         ContextMenuTarget::Tab(_) => (210.0, 210.0),
         ContextMenuTarget::Workspace { .. } => (220.0, 220.0),
         ContextMenuTarget::Session { .. } => (198.0, 62.0),
@@ -657,6 +658,32 @@ impl CobDeckApp {
                         false,
                         move |this, _window, cx| {
                             this.keep_editor_tab_open(&keep_path, cx);
+                        },
+                        cx,
+                    ));
+                }
+                let can_format = self.editors.get(index).is_some_and(|file| {
+                    file.language == "json"
+                        && !file.binary
+                        && !file.read_only
+                        && file.diff.is_none()
+                });
+                if can_format {
+                    let format_path = path.clone();
+                    items.push(separator());
+                    items.push(self.context_item(
+                        "ctx-editor-format-json",
+                        self.tr("Format JSON", "格式化 JSON"),
+                        false,
+                        move |this, _window, cx| {
+                            if let Some(index) = this
+                                .editors
+                                .iter()
+                                .position(|file| file.path == format_path)
+                            {
+                                this.active_editor = index;
+                            }
+                            this.format_json_document(cx);
                         },
                         cx,
                     ));

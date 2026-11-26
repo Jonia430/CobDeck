@@ -847,6 +847,7 @@ impl CobDeckApp {
                 | "go_back"
                 | "go_forward"
                 | "markdown_preview"
+                | "format_document"
                 | "find"
                 | "replace"
                 | "terminal_copy"
@@ -937,6 +938,7 @@ impl CobDeckApp {
             "go_back" => self.navigate_back(cx),
             "go_forward" => self.navigate_forward(cx),
             "markdown_preview" => self.toggle_markdown_preview(cx),
+            "format_document" => self.format_json_document(cx),
             "find" => {
                 if self.terminal_has_focus(window, cx) {
                     if let Some((_, pane_id)) = self.active_ids()
@@ -997,7 +999,7 @@ fn builtin_single_shortcut(keystroke: &gpui::Keystroke) -> Option<String> {
 fn editor_only_shortcut(action: &str) -> bool {
     matches!(
         action,
-        "go_back" | "go_forward" | "markdown_preview" | "find" | "replace"
+        "go_back" | "go_forward" | "markdown_preview" | "format_document" | "find" | "replace"
     )
 }
 

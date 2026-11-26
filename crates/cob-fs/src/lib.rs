@@ -6,6 +6,7 @@
 //! for mutations.
 
 pub mod image;
+pub mod json_format;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};

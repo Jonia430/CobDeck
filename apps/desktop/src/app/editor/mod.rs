@@ -759,6 +759,41 @@ impl CobDeckApp {
         self.close_editor_at(index, cx);
     }
 
+    /// Pretty-print the active JSON buffer in place.
+    ///
+    /// Formatting is buffer-local, so a remote tab behaves like a local one:
+    /// the edit goes through the normal undo/dirty path and the save writes it
+    /// back through SFTP. One undo step restores the original bytes, which is
+    /// the point for a minified file that is only being read.
+    pub(super) fn format_json_document(&mut self, cx: &mut Context<Self>) {
+        let invalid = self.tr("Invalid JSON", "JSON 格式无效");
+        let Some(file) = self.active_file_mut() else {
+            return;
+        };
+        if file.binary || file.read_only || file.diff.is_some() || file.language != "json" {
+            return;
+        }
+        let formatted = match cob_fs::json_format::pretty_json(&file.text) {
+            Ok(formatted) => formatted,
+            Err(error) => {
+                file.error = Some(format!("{invalid}: {}", error.message));
+                cx.notify();
+                return;
+            }
+        };
+        if formatted == file.text {
+            file.error = None;
+            cx.notify();
+            return;
+        }
+        replace_editor_text(file, 0..file.text.len(), &formatted, true);
+        file.cursor = 0;
+        self.editor_lines_scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
+        self.focus_editor_pending = true;
+        cx.notify();
+    }
+
     /// Show the rendered Markdown view instead of the source, or go back to
     /// editing. Only Markdown tabs have a preview.
     pub(super) fn toggle_markdown_preview(&mut self, cx: &mut Context<Self>) {
@@ -2098,6 +2133,23 @@ impl CobDeckApp {
                     .child(self.tr("Save All", "全部保存")),
                 )
             })
+            .when(
+                file.language == "json" && !file.binary && !file.read_only,
+                |this| {
+                    this.child(
+                        kit::button(
+                            div().id("editor-format-json"),
+                            &self.theme,
+                            kit::ButtonKind::Accent,
+                            kit::ButtonSize::Compact,
+                        )
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.format_json_document(cx);
+                        }))
+                        .child(self.tr("Format JSON", "格式化 JSON")),
+                    )
+                },
+            )
             .when(file.language == "markdown" && !file.binary, |this| {
                 this.child(
                     kit::button(
