@@ -174,7 +174,7 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 - 工作区根是远程绝对路径，列表和布局存到 `state.json` 同级的 `remote/<user>@<host>-<port>/`；
 - 窗口打开时优先复用该主机上次 active 的 workspace；主机还没有工作区时才用登录 shell 的 `pwd`（`~`）作为第一个 workspace，不自动弹选择器，只有该目录无法通过 SFTP 规范化时才回退到远程文件夹选择器。连接本身放进 `pending_remote_session`，成为第一个 tab，不额外建一条连接；workspace 根与登录目录不同时，这条 shell 会收到一行 `cd` 进入 workspace 根；
 - 之后每个 tab/分屏各自调用 `connect_session`（复用窗口的 `SshConfig`，其中包含内存中的认证材料），因此仍然满足“一个连接只有一个登录 shell”，`probe_agent` 的 sshd 进程树不会被同一连接上的其他 shell 污染；
-- 新 tab 建立自己的 SSH 连接后进入 workspace 根；分屏先通过源 pane 的连接探测其交互 shell 的当前目录（`PS_COMMAND` 找到 shell PID，再 `readlink /proc/<pid>/cwd`，或 `lsof`/`pwdx`），探测与新连接并行，新连接随后进入探测目录；探测失败时回退到 workspace 根并提示。窗格标题栏的 **以此目录打开工作区** 复用同一探测和超时预算，并支持 sshd 与非 shell 登录包装进程之间的嵌套 shell；快速打开在探测失败时不回退到 workspace 根，而是显示错误，避免在 pane 已 `cd` 后误开 `~`；
+- 新 tab 建立自己的 SSH 连接后进入 workspace 根；分屏先通过源 pane 的连接探测其交互 shell 的当前目录（`PS_COMMAND` 先取 `pgid,sid,tpgid,tty`，按终端的**前台进程组**向上找到用户正在输入的交互 shell——兼容 `csh -c csh` 这类登录包装壳和前台命令/管道；`ps` 不支持这些列时回退到树形规则；再 `readlink /proc/<pid>/cwd`，或 `lsof`/`pwdx`），探测与新连接并行，新连接随后进入探测目录；探测失败时回退到 workspace 根并提示。窗格标题栏的 **以此目录打开工作区** 复用同一探测和超时预算，并支持 sshd 与非 shell 登录包装进程之间的嵌套 shell；快速打开在探测失败时不回退到 workspace 根，而是显示错误，避免在 pane 已 `cd` 后误开 `~`；
 - `ensure_remote_workspace` 为活动 pane 建立 `RemoteFs` 并同步 FILES/GIT/Agent；窗口级 `control` 只用于远程目录选择器的 `list_remote_dirs` / `canonical_remote_dir`，避免新工作区首个 tab 尚未连上时选择器不可用；
 - 本地窗口恢复旧 `layouts.json` 时拒绝 `ssh` pane，防止重新出现本地/远程混用。
 

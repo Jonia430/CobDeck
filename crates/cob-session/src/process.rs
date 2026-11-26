@@ -437,6 +437,7 @@ mod platform {
                             parent: raw.th32ParentProcessID,
                             name,
                             command: None,
+                            terminal: None,
                         });
                     }
                     if Process32NextW(snapshot, &mut raw) == 0 {
@@ -644,6 +645,7 @@ mod platform {
                 parent,
                 name,
                 command: None,
+                terminal: None,
             });
         }
         processes
@@ -712,6 +714,7 @@ mod tests {
             parent,
             name: format!("p{pid}"),
             command: None,
+            terminal: None,
         };
         // 1 -> 2 -> 4, 1 -> 3; 9 is unrelated.
         let processes = vec![
@@ -741,6 +744,7 @@ mod tests {
             parent: 0,
             name: "bash".to_string(),
             command: None,
+            terminal: None,
         }];
         for pid in 2..=depth + 1 {
             processes.push(ProcessEntry {
@@ -748,6 +752,7 @@ mod tests {
                 parent: pid - 1,
                 name: "node".to_string(),
                 command: None,
+                terminal: None,
             });
         }
         let deepest = depth + 1;

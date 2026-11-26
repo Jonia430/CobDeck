@@ -351,6 +351,18 @@
 - [x] 验证：`cargo test -p cob-agent` 88 通过、0 失败；`scripts/test.ps1 -Package cob-ssh` 9 通过、0 失败（1 个真实主机 e2e 仍为 ignored）；`cargo test --workspace` 全绿、`cargo fmt --all -- --check` 通过，改动文件的 clippy 无新增 warning；
 - [ ] 真实 BusyBox 主机 / 容器内 sshd 的实机验证仍缺环境，未排期；有环境时优先跑 `crates/cob-ssh/tests/remote_probe_e2e.rs` 同款流程。
 
+## 2026-11-26 已完成：csh 登录包装壳下的 quick-open / 分屏 cwd
+
+内部主机的登录壳是 `csh -c csh` 包装，真实交互 shell（`-sh`）在包装壳下一层；旧逻辑取“sshd 的第一个直接 shell 子进程”，拿到停在登录目录的包装壳，导致 quick-open / 分屏打开 `~`，空闲 pane 关闭时还会误弹“运行中的程序将被终止”。详见 `docs/REMOTE-QUICK-OPEN-CSH-FIX.md`。
+
+- [x] `PS_COMMAND` 首选 `ps -ww -axo pid,ppid,pgid,sid,tpgid,tty,args`，其次 BSD 拼写 `sess`/`command`，再按原命令链降级为 `pid,ppid,args`；扩展行解析进 `ProcessEntry::terminal`，以 TTY token 区分新旧格式；
+- [x] 新增共享选择器 `interactive_shell_pid`：取 pane 分支的终端 TPGID → 定位该前台进程组（组长已退出时取组内任一成员）→ 沿 PPID 向上选同 TTY、同会话的最近 shell；`interactive_shell_pid_from_ps` 与关闭守卫 `observe_processes_from_ps` 共用；
+- [x] 前台命令/管道仍解析到启动它的 shell；多个终端分支返回 `None`（不猜）；`ps` 没有进程组列时回退到原树形规则（bash/zsh/fish 主机行为不变）；
+- [x] 合成测试（`cob-agent::process`）：`foreground_columns_keep_a_direct_bash_shell`、`foreground_group_selects_the_shell_behind_a_csh_wrapper`、`foreground_command_resolves_to_the_shell_that_started_it`、`foreground_pipeline_resolves_through_its_process_group`、`foreground_group_survives_the_group_leader_exiting`、`interactive_shell_pid_falls_back_without_foreground_columns`、`foreground_columns_reject_ambiguous_terminal_branches`；
+- [x] 真实夹具 `crates/cob-ssh/tests/csh_wrapper_e2e.rs`（ignored，需本机 `cobcsh` 账号）：修复前三红、修复后三绿；
+- [x] 验证：`cargo test -p cob-agent` 108 通过；`cargo test -p cob-ssh` 通过；`cargo test -p cob-session` 仅 `only_powershell_is_recognised` 在 Linux 失败（Windows 路径语义，改动前即如此）；
+- [ ] 桌面版 GUI 人工验证（本机无显示）与删除夹具账号待完成。
+
 ## 2026-11-06 已完成：LIMITATIONS 第一批（远程搜索上下文 / 远程 `.gitignore` / 剪贴板剪切）
 
 从 [LIMITATIONS.md](LIMITATIONS.md) 挑出可改、可测、不依赖真机的条目修复。

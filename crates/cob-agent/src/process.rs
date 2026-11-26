@@ -48,6 +48,12 @@ const SCRIPT_EXTENSIONS: &[&str] = &[
 /// descendants of that root are exactly this pane's processes. `ps` is tried in
 /// procps, BSD and BusyBox forms.
 ///
+/// The first two forms add the process-group columns (`pgid,sid,tpgid,tty`)
+/// used to find the shell the user is actually typing into behind a login
+/// wrapper; hosts whose `ps` rejects those columns fall back to the plain
+/// `pid,ppid,args` shape and keep the older tree-based selection. `sess` is the
+/// BSD spelling of `sid`.
+///
 /// The probe body runs under `sh -c` so it does not depend on the login
 /// shell's syntax: fish has no `$$` and is common as an SSH login shell.
 /// `sh` is present on any host that runs a POSIX agent CLI; the extra process
@@ -59,11 +65,14 @@ const SCRIPT_EXTENSIONS: &[&str] = &[
 /// script path in half (`node …/node_modules/@anthropic-ai/claude-code/cli.js`
 /// does not fit). `-ww` is unlimited for procps/BSD, `-w` is the BusyBox and
 /// procps wide flag, and the last forms keep working on `ps` implementations
-/// that reject `-w`. The second form is the BusyBox-compatible one; the third
+/// that reject `-w`. The fourth form is the BusyBox-compatible one; the fifth
 /// relies on BusyBox listing every process by default. `-e` is deliberately
 /// not used: on BusyBox it means "show environment", which would append
 /// `KEY=value` tokens to the command line.
-pub const PS_COMMAND: &str = "sh -c 'echo $$; ps -ww -axo pid,ppid,args 2>/dev/null || \
+pub const PS_COMMAND: &str = "sh -c 'echo $$; \
+ps -ww -axo pid,ppid,pgid,sid,tpgid,tty,args 2>/dev/null || \
+ps -ww -axo pid,ppid,pgid,sess,tpgid,tty,command 2>/dev/null || \
+ps -ww -axo pid,ppid,args 2>/dev/null || \
 ps -w -A -o pid,ppid,args 2>/dev/null || ps -w -o pid,ppid,args 2>/dev/null || \
 ps -A -o pid,ppid,args 2>/dev/null'";
 
@@ -96,6 +105,25 @@ pub struct ProcessEntry {
     pub name: String,
     /// Full command line when the platform could read it.
     pub command: Option<String>,
+    /// Process-group and terminal facts. `None` on platforms and `ps`
+    /// fallbacks that do not expose them.
+    pub terminal: Option<ProcessTerminal>,
+}
+
+/// Process-group and terminal facts for one snapshot row. Remote `ps` formats
+/// that support `pgid`/`sid`/`tpgid`/`tty` fill this in; the pane's interactive
+/// shell is otherwise indistinguishable from a login wrapper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessTerminal {
+    /// Process group (`PGID`).
+    pub process_group: u32,
+    /// Session id (`SID`).
+    pub session: u32,
+    /// Foreground process group of the controlling terminal. `None` when the
+    /// row has no terminal or `ps` reported `-1`.
+    pub foreground_group: Option<u32>,
+    /// Controlling terminal name (`pts/1`, `tty1`, `ttys000`), or `?`.
+    pub tty: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,10 +250,7 @@ pub fn observe_processes_from_ps(
         return None;
     }
     let (root, probe_branch) = probe_root(shell_pid, &processes)?;
-    let interactive_shell = processes
-        .iter()
-        .find(|entry| entry.parent == root && entry.pid != probe_branch && is_shell_process(entry))
-        .map(|entry| entry.pid);
+    let interactive_shell = interactive_shell_pid(root, probe_branch, &processes);
     let running_processes = if let Some(shell_pid) = interactive_shell {
         Some(descendant_pids(shell_pid, &processes).len())
     } else {
@@ -251,18 +276,112 @@ pub fn observe_processes_from_ps(
 /// [`identify_agent_from_ps`]. Used to ask the kernel for the shell's current
 /// directory before a split or quick-open.
 ///
-/// The login shell is usually a direct child of the connection's sshd. Managed
-/// servers and containers can put it behind a non-shell wrapper (`ForceCommand`,
-/// a login script, `screen`, …), so when there is no direct shell sibling we
-/// follow the single child branch that contains one. Multiple shell branches
-/// remain ambiguous and return `None`; probing a guessed pane would be worse
-/// than reporting an unavailable directory.
+/// The login shell is usually a direct child of the connection's sshd, but a
+/// login wrapper (`csh -c csh`, `ForceCommand`, a login script) can put the
+/// real shell one level lower, so the selection is shared with the close guard
+/// in [`interactive_shell_pid`] instead of picking the first direct shell.
 pub fn interactive_shell_pid_from_ps(output: &str) -> Option<u32> {
     let (shell_pid, processes) = parse_probe(output)?;
     if !processes.iter().any(|entry| entry.pid == shell_pid) {
         return None;
     }
     let (root, probe_branch) = probe_root(shell_pid, &processes)?;
+    interactive_shell_pid(root, probe_branch, &processes)
+}
+
+/// The one selection rule for the pane's interactive shell, shared by the cwd
+/// probe and the close guard.
+///
+/// That shell is the shell the user is typing into, which is not always a
+/// direct child of the connection's sshd. When the snapshot exposes process
+/// groups, take the terminal's foreground group, find the process that owns
+/// it, and walk up through parents to the nearest shell on the same terminal
+/// and session. A foreground command (`sleep`, a pipeline, an agent) therefore
+/// still resolves to the shell that started it. When the foreground process
+/// has exited, the columns are unavailable, or the pane cannot be identified,
+/// fall back to the tree-shape rules.
+fn interactive_shell_pid(root: u32, probe_branch: u32, processes: &[ProcessEntry]) -> Option<u32> {
+    foreground_interactive_shell(root, probe_branch, processes)
+        .or_else(|| legacy_interactive_shell(root, probe_branch, processes))
+}
+
+/// Select the shell from the terminal's foreground process group. `None` when
+/// the extended columns are missing or the pane cannot be identified.
+fn foreground_interactive_shell(
+    root: u32,
+    probe_branch: u32,
+    processes: &[ProcessEntry],
+) -> Option<u32> {
+    let branch = terminal_branch(root, probe_branch, processes)?;
+    let terminal = branch.terminal.as_ref()?;
+    let foreground = terminal.foreground_group?;
+    // Prefer the process whose pid is the foreground pgid (the group leader);
+    // if it already exited, any member of that group still walks up to the
+    // same shell.
+    let mut current = processes
+        .iter()
+        .find(|entry| entry.pid == foreground)
+        .or_else(|| {
+            processes.iter().find(|entry| {
+                entry
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|own| own.process_group == foreground)
+            })
+        })?;
+    for _ in 0..=processes.len() {
+        if current.pid == root {
+            return None;
+        }
+        if is_shell_process(current)
+            && let Some(own) = current.terminal.as_ref()
+            && own.tty == terminal.tty
+            && own.session == terminal.session
+        {
+            return Some(current.pid);
+        }
+        let parent = current.parent;
+        current = processes.iter().find(|entry| entry.pid == parent)?;
+    }
+    None
+}
+
+/// The single direct child of the connection root that owns a terminal.
+/// Exec/SFTP channels have `?` and are ignored; a second terminal branch makes
+/// the pane ambiguous and yields `None` instead of a guess.
+fn terminal_branch(
+    root: u32,
+    probe_branch: u32,
+    processes: &[ProcessEntry],
+) -> Option<&ProcessEntry> {
+    let excluded: HashSet<u32> = descendant_pids(probe_branch, processes)
+        .into_iter()
+        .chain([probe_branch])
+        .collect();
+    let mut branches = processes.iter().filter(|entry| {
+        entry.parent == root
+            && !excluded.contains(&entry.pid)
+            && entry
+                .terminal
+                .as_ref()
+                .is_some_and(|terminal| !terminal.tty.is_empty() && terminal.tty != "?")
+    });
+    let branch = branches.next()?;
+    branches.next().is_none().then_some(branch)
+}
+
+/// Tree-shape selection used when the foreground columns are unavailable.
+///
+/// Prefer a direct shell child of the root. Otherwise follow the single child
+/// branch that contains a shell and take its deepest shell, which is the one
+/// the user types into when a shell wrapper launches another shell. Multiple
+/// shell branches remain ambiguous and return `None`; probing a guessed pane
+/// would be worse than reporting an unavailable directory.
+fn legacy_interactive_shell(
+    root: u32,
+    probe_branch: u32,
+    processes: &[ProcessEntry],
+) -> Option<u32> {
     if let Some(direct) = processes
         .iter()
         .find(|entry| entry.parent == root && entry.pid != probe_branch && is_shell_process(entry))
@@ -272,7 +391,7 @@ pub fn interactive_shell_pid_from_ps(output: &str) -> Option<u32> {
 
     // Exclude the probe process and anything it launched. Everything else
     // below the connection root belongs to the pane.
-    let probe_descendants: HashSet<u32> = descendant_pids(probe_branch, &processes)
+    let probe_descendants: HashSet<u32> = descendant_pids(probe_branch, processes)
         .into_iter()
         .chain([probe_branch])
         .collect();
@@ -286,7 +405,7 @@ pub fn interactive_shell_pid_from_ps(output: &str) -> Option<u32> {
         .iter()
         .filter(|entry| entry.parent == root && !probe_descendants.contains(&entry.pid))
     {
-        let mut branch_processes = descendant_pids(branch.pid, &processes);
+        let mut branch_processes = descendant_pids(branch.pid, processes);
         branch_processes.push(branch.pid);
         if branch_processes.iter().any(|pid| shell_pids.contains(pid)) {
             shell_branches.push(branch.pid);
@@ -298,7 +417,7 @@ pub fn interactive_shell_pid_from_ps(output: &str) -> Option<u32> {
 
     // A wrapper can itself be a shell and launch the real interactive shell.
     // The deepest shell in the branch is the one the user is typing into.
-    let depths = depths(*branch, &processes);
+    let depths = depths(*branch, processes);
     processes
         .iter()
         .filter(|entry| is_shell_process(entry))
@@ -418,21 +537,66 @@ fn is_shell_process(entry: &ProcessEntry) -> bool {
 }
 
 fn parse_ps_line(line: &str) -> Option<ProcessEntry> {
-    let mut fields = line.split_whitespace();
-    let pid = fields.next()?.parse::<u32>().ok()?;
-    let parent = fields.next()?.parse::<u32>().ok()?;
-    let args: Vec<&str> = fields.collect();
-    let name = args
-        .first()
-        .map(|arg| last_segment(arg).to_string())
-        .unwrap_or_default();
-    let command = (!args.is_empty()).then(|| args.join(" "));
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let pid = fields.first()?.parse::<u32>().ok()?;
+    let parent = fields.get(1)?.parse::<u32>().ok()?;
+    if let Some((terminal, args)) = parse_terminal_columns(&fields[2..]) {
+        return Some(ProcessEntry {
+            pid,
+            parent,
+            name: args
+                .first()
+                .map(|arg| last_segment(arg).to_string())
+                .unwrap_or_default(),
+            command: (!args.is_empty()).then(|| args.join(" ")),
+            terminal: Some(terminal),
+        });
+    }
+    let args = &fields[2..];
     Some(ProcessEntry {
         pid,
         parent,
-        name,
-        command,
+        name: args
+            .first()
+            .map(|arg| last_segment(arg).to_string())
+            .unwrap_or_default(),
+        command: (!args.is_empty()).then(|| args.join(" ")),
+        terminal: None,
     })
+}
+
+/// Split `pgid sid tpgid tty args…` from an extended row. The terminal token is
+/// the discriminator: a legacy row puts the executable there, and no executable
+/// name looks like a terminal, while the numeric fields before it cannot be a
+/// command line. Returning `None` keeps the legacy `pid ppid args…` reading, so
+/// a host whose `ps` rejected the wider columns still parses.
+fn parse_terminal_columns<'a>(fields: &'a [&'a str]) -> Option<(ProcessTerminal, &'a [&'a str])> {
+    let process_group = fields.first()?.parse::<u32>().ok()?;
+    let session = fields.get(1)?.parse::<u32>().ok()?;
+    let foreground = fields.get(2)?.parse::<i64>().ok()?;
+    let tty = *fields.get(3)?;
+    if !looks_like_tty(tty) {
+        return None;
+    }
+    Some((
+        ProcessTerminal {
+            process_group,
+            session,
+            foreground_group: u32::try_from(foreground).ok().filter(|pgid| *pgid > 0),
+            tty: tty.to_string(),
+        },
+        &fields[4..],
+    ))
+}
+
+/// Terminal names printed by procps (`pts/1`, `tty1`, `?`), BSD
+/// (`ttys000`, `console`, `?`) and `/dev/…` forms.
+fn looks_like_tty(token: &str) -> bool {
+    token == "?"
+        || token == "console"
+        || token.starts_with("tty")
+        || token.starts_with("pts/")
+        || token.starts_with("/dev/")
 }
 
 fn depths(root: u32, processes: &[ProcessEntry]) -> HashMap<u32, usize> {
@@ -669,6 +833,7 @@ mod tests {
             parent,
             name: name.to_string(),
             command: command.map(str::to_string),
+            terminal: None,
         }
     }
 
@@ -1002,6 +1167,115 @@ mod tests {
              910 900 sh -c echo $$; ps\n"
         );
         assert_eq!(interactive_shell_pid_from_ps(&output), None);
+    }
+
+    const FOREGROUND_HEADER: &str = "    PID    PPID    PGID     SID   TPGID TT COMMAND";
+
+    /// A csh login wrapper: `901` is the wrapper the sshd spawned (still in the
+    /// login directory) and `902` is the shell the user types into. `tpgid` is
+    /// the foreground process group of `pts/1`; the probe branch has no TTY.
+    fn csh_wrapper_snapshot(tpgid: u32, extra_rows: &str) -> String {
+        format!(
+            "920\n{FOREGROUND_HEADER}\n\
+             900 700 900 900 -1 ? sshd: tester@pts/1\n\
+             901 900 901 901 {tpgid} pts/1 /usr/bin/csh -c csh\n\
+             902 901 902 901 {tpgid} pts/1 -sh\n\
+             920 900 920 900 -1 ? sh -c echo $$; ps\n\
+             930 920 930 900 -1 ? ps -ww -axo pid,ppid,pgid,sid,tpgid,tty,args\n\
+             {extra_rows}"
+        )
+    }
+
+    #[test]
+    fn foreground_columns_keep_a_direct_bash_shell() {
+        let output = format!(
+            "920\n{FOREGROUND_HEADER}\n\
+             900 700 900 900 -1 ? sshd: me@pts/1\n\
+             901 900 901 901 901 pts/1 -bash\n\
+             920 900 920 900 -1 ? sh -c echo $$; ps\n"
+        );
+        assert_eq!(interactive_shell_pid_from_ps(&output), Some(901));
+        let observation =
+            observe_processes_from_ps(&output, &registry()).expect("trusted process snapshot");
+        assert_eq!(observation.running_processes, Some(0));
+    }
+
+    #[test]
+    fn foreground_group_selects_the_shell_behind_a_csh_wrapper() {
+        // At the prompt the foreground group is the nested shell itself, while
+        // the wrapper's own cwd is the login directory.
+        let output = csh_wrapper_snapshot(902, "");
+        assert_eq!(interactive_shell_pid_from_ps(&output), Some(902));
+        let observation =
+            observe_processes_from_ps(&output, &registry()).expect("trusted process snapshot");
+        assert_eq!(
+            observation.running_processes,
+            Some(0),
+            "the nested interactive shell is not a running user program"
+        );
+    }
+
+    #[test]
+    fn foreground_command_resolves_to_the_shell_that_started_it() {
+        let output = csh_wrapper_snapshot(950, "950 902 950 901 950 pts/1 sleep 300\n");
+        assert_eq!(interactive_shell_pid_from_ps(&output), Some(902));
+        let observation =
+            observe_processes_from_ps(&output, &registry()).expect("trusted process snapshot");
+        assert_eq!(observation.running_processes, Some(1));
+    }
+
+    #[test]
+    fn foreground_pipeline_resolves_through_its_process_group() {
+        let output = csh_wrapper_snapshot(
+            960,
+            "960 902 960 901 960 pts/1 grep needle\n\
+             961 902 960 901 960 pts/1 cat notes.txt\n",
+        );
+        assert_eq!(interactive_shell_pid_from_ps(&output), Some(902));
+    }
+
+    #[test]
+    fn foreground_group_survives_the_group_leader_exiting() {
+        // Only a non-leader member of the foreground group is left; it still
+        // walks up to the same shell.
+        let output = csh_wrapper_snapshot(960, "961 902 960 901 960 pts/1 cat notes.txt\n");
+        assert_eq!(interactive_shell_pid_from_ps(&output), Some(902));
+    }
+
+    #[test]
+    fn interactive_shell_pid_falls_back_without_foreground_columns() {
+        // A host whose `ps` rejected `pgid,sid,tpgid,tty` keeps the old
+        // tree-shape selection: the first direct shell child is the wrapper.
+        let output = format!(
+            "920\n{REMOTE_HEADER}\n\
+             900 700 sshd: tester@pts/1\n\
+             901 900 /usr/bin/csh -c csh\n\
+             902 901 -sh\n\
+             920 900 sh -c echo $$; ps\n"
+        );
+        assert_eq!(interactive_shell_pid_from_ps(&output), Some(901));
+        let observation =
+            observe_processes_from_ps(&output, &registry()).expect("trusted process snapshot");
+        assert_eq!(observation.running_processes, Some(1));
+    }
+
+    #[test]
+    fn foreground_columns_reject_ambiguous_terminal_branches() {
+        // Two terminals under one connection: the foreground group names one of
+        // them, but picking either would probe a guessed pane.
+        let output = format!(
+            "920\n{FOREGROUND_HEADER}\n\
+             900 700 900 900 -1 ? sshd: tester@pts/1\n\
+             901 900 901 901 902 pts/1 wrapper-a\n\
+             902 901 902 901 902 pts/1 -bash\n\
+             903 900 903 903 905 pts/2 wrapper-b\n\
+             905 903 905 903 905 pts/2 -zsh\n\
+             920 900 920 900 -1 ? sh -c echo $$; ps\n"
+        );
+        assert_eq!(interactive_shell_pid_from_ps(&output), None);
+        let observation =
+            observe_processes_from_ps(&output, &registry()).expect("trusted process snapshot");
+        assert_eq!(observation.running_processes, None);
     }
 
     #[test]

@@ -2,7 +2,10 @@
 
 Date: 2026-11-26
 
-Status: root cause confirmed; implementation not started.
+Status: root cause confirmed; fixed 2026-11-26 and verified at the probe level
+against a real fixture (`crates/cob-ssh/tests/csh_wrapper_e2e.rs`). The desktop
+GUI pass on the same account is still pending; see "Local reproduction on the
+Linux dev host (2026-11-26)" at the end.
 
 ## Symptom
 
@@ -128,6 +131,30 @@ spawn shell descendants whose cwd does not represent the pane. Starting from
 the foreground process group and walking upward preserves the shell the user
 is actually operating.
 
+## Implementation (2026-11-26)
+
+- `PS_COMMAND` (`crates/cob-agent/src/process.rs`) tries
+  `ps -ww -axo pid,ppid,pgid,sid,tpgid,tty,args` first, then the BSD spelling
+  `sess`/`command`, then the previous `pid,ppid,args` chain. A host whose `ps`
+  rejects the wider columns keeps the old snapshot shape.
+- Rows carrying the wider columns are parsed into `ProcessEntry::terminal`
+  (`pgid`, `sid`, `tpgid`, `tty`); the tty token is the discriminator, so a
+  legacy `pid ppid args…` row can never be read as the extended shape.
+- One selector, `interactive_shell_pid`, is shared by
+  `interactive_shell_pid_from_ps` (quick-open, split) and
+  `observe_processes_from_ps` (close guard):
+  1. pick the single child branch of the sshd root that owns a terminal
+     (exec/SFTP branches have `?`; two terminal branches stay ambiguous);
+  2. read its `TPGID`, use the group leader or, when it already exited, any
+     member of that process group;
+  3. walk up `PPID` to the nearest shell on the same tty and session.
+- `foreground_interactive_shell` returns `None` when the columns are missing or
+  the foreground process is not under this root; `legacy_interactive_shell`
+  then keeps the previous tree-shape rules (direct shell child, else the
+  deepest shell in the single wrapper branch), so bash/zsh/fish hosts and
+  `ps` variants without process-group columns behave as before.
+- Agent attribution still starts at the sshd root and is unchanged.
+
 ## Compatibility
 
 - The new probe must be optional and shell-agnostic.
@@ -141,18 +168,24 @@ is actually operating.
 
 ## Tests
 
-Add synthetic process-tree tests for:
+Synthetic process-tree tests live in `crates/cob-agent/src/process.rs`:
 
-1. bash as the direct interactive shell;
-2. `csh -c csh -> -sh`, where the outer shell is in home and the inner shell is
-   in the workspace;
-3. a foreground command such as `sleep`, where `TPGID` points at the command
-   and the nearest shell ancestor must be selected;
-4. a foreground pipeline where `TPGID` points at its process group;
-5. no `tpgid` support, preserving the old fallback behavior;
-6. multiple SSH session branches, remaining unavailable rather than guessing.
-7. an idle `csh -c csh -> -sh` pane reporting zero running user programs, so
-   closing it does not prompt.
+- `foreground_columns_keep_a_direct_bash_shell` — bash as the direct
+  interactive shell;
+- `foreground_group_selects_the_shell_behind_a_csh_wrapper` — `csh -c csh ->
+  -sh`, outer shell in home, inner shell in the workspace;
+- `foreground_command_resolves_to_the_shell_that_started_it` — `sleep` is the
+  foreground group and the nearest shell ancestor wins;
+- `foreground_pipeline_resolves_through_its_process_group` and
+  `foreground_group_survives_the_group_leader_exiting` — pipeline member,
+  including after the group leader exited;
+- `interactive_shell_pid_falls_back_without_foreground_columns` — no `tpgid`
+  support preserves the old selection;
+- `foreground_columns_reject_ambiguous_terminal_branches` — two terminal
+  branches stay unavailable rather than guessing;
+- `foreground_group_selects_the_shell_behind_a_csh_wrapper` also asserts the
+  idle wrapper reports zero running user programs, so closing it does not
+  prompt.
 
 Acceptance checks:
 
@@ -299,3 +332,87 @@ of a normal user account.
    ```
 
    Remove the wrapper line from `/etc/shells` as a separate reviewed step.
+
+## Local reproduction on the Linux dev host (2026-11-26)
+
+The fixture and harness below are installed on the development server and left
+in place so the fix can be re-validated without the internal host. That host has
+no GUI, so the check runs at the probe API level: `SshControl::probe_shell_cwd`
+and `SshControl::probe_processes` are exactly what quick-open, split and the
+close guard consume; the UI callers only forward their result.
+
+Environment:
+
+- Alibaba Cloud Linux 3, `OpenSSH_8.0p1`: all channels of one connection are
+  children of the same `sshd: user@notty`, so an exec probe and the interactive
+  shell are siblings under one root, as on the affected host.
+- `tcsh` installed with `dnf install tcsh` (`/usr/bin/csh -> tcsh`); SELinux is
+  disabled and password authentication stays untouched.
+- Disposable account `cobcsh` with a throwaway credential that is deleted
+  together with the account (key-only login with
+  `/root/cobdeck-csh-fixture/id_ed25519`), home `/home/cobcsh`, target directory
+  `/home/cobcsh/project`.
+- Login shell `/usr/local/bin/cobdeck-csh-wrapper` (listed in `/etc/shells`);
+  `/home/cobcsh/.cshrc` execs `/bin/sh -l` at the prompt (a login `sh`, matching
+  the affected host's `-sh`), and `/home/cobcsh/.profile` sets
+  `PS1='\u@\h:\w\$ '` so the interactive prompt reads
+  `cobcsh@host:~/project$` like the office servers.
+
+Observed tree from one connection with the interactive shell in the target
+directory:
+
+```text
+1406359 sshd: cobcsh@pts/2
+├─ 1406361 -usr/bin/csh -c csh                    cwd=/home/cobcsh
+│  └─ 1406380 /bin/sh -l                           cwd=/home/cobcsh/project
+└─ 1406409 /usr/bin/csh -c sh -c 'echo $$; ps …'  (exec probe branch)
+   └─ 1406428 sh -c echo $$; ps …
+```
+
+The wrapper's `argv[0]` is `-usr/bin/csh` (login-shell marker); it still
+classifies as a shell, so the "first direct shell child" rule selects the
+wrapper. This host adds one probe level the affected host did not show
+(`sshd → csh → sh -c …`); `probe_root` still resolves the root within
+`MAX_PROBE_DEPTH`.
+
+Harness: `crates/cob-ssh/tests/csh_wrapper_e2e.rs`, ignored by default. It
+connects through `cob_ssh::connect_session` (the app's one-connection model),
+moves the interactive shell to the target directory, and asserts the post-fix
+behavior:
+
+- `idle_wrapped_shell_reports_the_live_directory`
+- `idle_wrapped_shell_reports_no_running_programs`
+- `foreground_command_keeps_the_live_directory_and_counts_as_running`
+
+Run:
+
+```bash
+COBDECK_TEST_SSH_HOST=127.0.0.1 COBDECK_TEST_SSH_PORT=22 \
+COBDECK_TEST_SSH_USER=cobcsh \
+COBDECK_TEST_SSH_KEY=/root/cobdeck-csh-fixture/id_ed25519 \
+COBDECK_TEST_CSH_TARGET=/home/cobcsh/project \
+cargo test -p cob-ssh --test csh_wrapper_e2e -- --ignored --nocapture
+```
+
+Measured against the same fixture:
+
+| Probe | Before the fix | After the fix (2026-11-26) |
+| --- | --- | --- |
+| idle `probe_shell_cwd` | `/home/cobcsh` | `/home/cobcsh/project` |
+| idle `running_processes` | `Some(1)` | `Some(0)` |
+| foreground `probe_shell_cwd` | `/home/cobcsh` | `/home/cobcsh/project` |
+| foreground `running_processes` | `Some(2)` | `Some(1)` |
+
+All three tests pass after the change. The GUI path is not exercised on this
+host (headless), so the click-to-open UI half still needs one manual pass on a
+desktop build against the same account.
+
+Cleanup (only after the fix is verified):
+
+```bash
+pkill -u cobcsh
+userdel -r cobcsh
+rm -f /usr/local/bin/cobdeck-csh-wrapper
+rm -rf /root/cobdeck-csh-fixture
+# remove the wrapper line from /etc/shells as a separate reviewed step
+```
