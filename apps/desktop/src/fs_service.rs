@@ -154,17 +154,20 @@ pub(super) struct ReplacementRestore {
 /// How a move resolves a name that already exists in the target directory.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MovePolicy {
+    /// Report `needs_confirmation` instead of touching the existing entry.
+    Ask,
+    /// Replace the existing entry.
     Overwrite,
-    KeepBoth,
 }
 
-/// One paste/move request. `policy` is `None` while the UI first asks whether
-/// to overwrite; the backend reports `needs_confirmation` in that case.
+/// One paste/move request. `Ask` on the first attempt makes the backend report
+/// `needs_confirmation` instead of overwriting; the confirmation dialog then
+/// re-runs the request with `Overwrite`.
 pub(super) struct PasteRequest {
     pub paths: Vec<String>,
     pub cut: bool,
     pub target_dir: String,
-    pub policy: Option<MovePolicy>,
+    pub policy: MovePolicy,
     /// Localized "too many copies in the target folder".
     pub too_many: String,
 }
@@ -331,7 +334,7 @@ impl FilesService {
     /// Paste or move a set of paths into `target_dir` on this backend.
     ///
     /// Copies take a unique `name copy` destination. Moves ask first when a
-    /// name exists (`policy == None`); the overwrite strategy differs by
+    /// name exists (`MovePolicy::Ask`); the overwrite strategy differs by
     /// backend: local targets go to the recycle bin (undoable), remote targets
     /// are renamed aside and removed after the move lands.
     pub(super) fn paste(&self, request: PasteRequest) -> Receiver<Result<PasteOutcome, String>> {
@@ -356,7 +359,7 @@ impl FilesService {
                 ..PasteOutcome::default()
             };
             // A move that would replace a name asks before touching anything.
-            if cut && policy.is_none() {
+            if cut && policy == MovePolicy::Ask {
                 for source in &paths {
                     if source.is_empty() || parent_of(source) == target_dir {
                         continue;
@@ -373,7 +376,7 @@ impl FilesService {
                     }
                 }
             }
-            let overwrite = cut && policy == Some(MovePolicy::Overwrite);
+            let overwrite = cut && policy == MovePolicy::Overwrite;
             for source in &paths {
                 if source.is_empty() {
                     continue;
@@ -1616,7 +1619,7 @@ mod tests {
                     paths: vec!["readme.md".to_string()],
                     cut: false,
                     target_dir: "dst".to_string(),
-                    policy: None,
+                    policy: MovePolicy::Ask,
                     too_many: "too many".to_string(),
                 })
                 .recv_blocking()
@@ -1646,7 +1649,7 @@ mod tests {
                 paths: vec!["readme.md".to_string()],
                 cut: true,
                 target_dir: "dst".to_string(),
-                policy: None,
+                policy: MovePolicy::Ask,
                 too_many: "too many".to_string(),
             })
             .recv_blocking()
@@ -1659,36 +1662,6 @@ mod tests {
             std::fs::read_to_string(dir.join("dst/readme.md")).unwrap(),
             "existing"
         );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn keep_both_moves_to_an_incremental_name() {
-        let dir = workspace("paste-keep-both");
-        std::fs::create_dir_all(dir.join("dst")).unwrap();
-        std::fs::write(dir.join("dst/readme.md"), "existing").unwrap();
-        let outcome = service(&dir)
-            .paste(PasteRequest {
-                paths: vec!["readme.md".to_string()],
-                cut: true,
-                target_dir: "dst".to_string(),
-                policy: Some(MovePolicy::KeepBoth),
-                too_many: "too many".to_string(),
-            })
-            .recv_blocking()
-            .unwrap()
-            .unwrap();
-        assert_eq!(outcome.destinations, vec!["dst/readme copy.md".to_string()]);
-        assert!(!dir.join("readme.md").exists());
-        assert_eq!(
-            std::fs::read_to_string(dir.join("dst/readme.md")).unwrap(),
-            "existing"
-        );
-        assert!(matches!(
-            outcome.undo[0],
-            PasteUndo::Moved { ref from, ref to }
-                if from == "readme.md" && to == "dst/readme copy.md"
-        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1918,7 +1891,7 @@ mod remote_e2e {
                     paths: vec!["sub/b.txt".to_string()],
                     cut: true,
                     target_dir: String::new(),
-                    policy: None,
+                    policy: MovePolicy::Ask,
                     too_many: "too many copies".to_string(),
                 })
                 .recv()

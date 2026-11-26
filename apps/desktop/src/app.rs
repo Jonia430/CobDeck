@@ -819,7 +819,9 @@ struct FileClipboard {
 }
 
 struct FileDialog {
-    path: String,
+    /// One entry for a row-menu/shortcut delete, several when the FILES
+    /// selection has more than one row.
+    paths: Vec<String>,
     remote: bool,
     busy: bool,
     /// Local delete: the host can reach the system trash. The modal promises a
@@ -4558,6 +4560,23 @@ fn path_is_under(path: &str, parent: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Delete targets from a multi-row FILES selection. Deleting a selected
+/// folder already removes everything under it, so a selected descendant is
+/// dropped instead of being deleted a second time and failing.
+fn top_level_delete_targets(paths: &[String]) -> Vec<String> {
+    let mut targets: Vec<String> = paths
+        .iter()
+        .filter(|path| {
+            !paths
+                .iter()
+                .any(|other| other != *path && path_is_under(path, other))
+        })
+        .cloned()
+        .collect();
+    targets.sort();
+    targets
+}
+
 /// Folder a new inline entry belongs to: inside the selected folder, or beside
 /// the selected file. An empty selection creates at the workspace root.
 fn inline_new_parent(selected: &str, selected_is_dir: bool) -> String {
@@ -6343,6 +6362,26 @@ mod tests {
     fn parent_path_stops_at_the_last_separator() {
         assert_eq!(parent_path("a/b/c"), "a/b");
         assert_eq!(parent_path("a"), "");
+    }
+
+    #[test]
+    fn delete_targets_drop_descendants_of_selected_folders() {
+        let paths = [
+            "src/a.rs".to_string(),
+            "docs/x.md".to_string(),
+            "src".to_string(),
+        ];
+        assert_eq!(
+            top_level_delete_targets(&paths),
+            vec!["docs/x.md".to_string(), "src".to_string()]
+        );
+        // A shared string prefix is not containment.
+        let siblings = ["src".to_string(), "src2/a".to_string()];
+        assert_eq!(
+            top_level_delete_targets(&siblings),
+            vec!["src".to_string(), "src2/a".to_string()]
+        );
+        assert!(top_level_delete_targets(&[]).is_empty());
     }
 
     #[test]

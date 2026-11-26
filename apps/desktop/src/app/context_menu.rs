@@ -861,6 +861,11 @@ impl CobDeckApp {
                             .is_some_and(|node| !node.is_dir())
                     });
                 let can_copy = !selected_paths.is_empty();
+                // Delete acts on the whole selection, not just the row under
+                // the pointer. A selected folder already covers the selected
+                // rows beneath it, so those are dropped before the dialog.
+                let delete_targets = Rc::new(top_level_delete_targets(&selected_paths));
+                let can_delete = !delete_targets.is_empty();
                 let can_paste = self
                     .file_clipboard
                     .as_ref()
@@ -937,20 +942,14 @@ impl CobDeckApp {
                     },
                     cx,
                 ));
+                let delete_paths = delete_targets.clone();
                 items.push(self.context_item_enabled(
                     "ctx-files-delete",
                     self.tr("Delete", "删除"),
                     true,
-                    has_selection,
+                    can_delete,
                     move |this, _window, cx| {
-                        let selected = if remote {
-                            this.tree.selected_path().map(str::to_string)
-                        } else {
-                            this.tree.selected_path().map(str::to_string)
-                        };
-                        if let Some(path) = selected {
-                            this.open_file_delete_dialog(path, cx);
-                        }
+                        this.open_file_delete_dialog((*delete_paths).clone(), cx);
                     },
                     cx,
                 ));

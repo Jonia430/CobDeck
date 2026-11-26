@@ -151,9 +151,9 @@ impl CobDeckApp {
                 cx.stop_propagation();
                 cx.notify();
             } else if key == "enter" {
-                // The non-destructive choice is the default, matching the
-                // focused "Keep both" button.
-                self.resolve_move_conflict(false, cx);
+                // Enter runs the dialog's only confirm action, matching the
+                // delete confirmation's keyboard behaviour.
+                self.resolve_move_conflict(cx);
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -384,13 +384,11 @@ impl CobDeckApp {
                     return;
                 }
                 "delete" => {
-                    let selected = if remote {
-                        self.tree.selected_path().map(str::to_string)
-                    } else {
-                        self.tree.selected_path().map(str::to_string)
-                    };
-                    if let Some(path) = selected {
-                        self.open_file_delete_dialog(path, cx);
+                    // Delete acts on the whole selection; a selected folder
+                    // already covers the selected rows beneath it.
+                    let targets = top_level_delete_targets(&self.tree.explorer.selected_paths());
+                    if !targets.is_empty() {
+                        self.open_file_delete_dialog(targets, cx);
                     }
                     cx.stop_propagation();
                     return;

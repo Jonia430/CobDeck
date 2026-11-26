@@ -10,98 +10,88 @@ impl CobDeckApp {
         let Some(dialog) = self.file_dialog.as_ref() else {
             return div().into_any_element();
         };
-        let path = dialog.path.clone();
-        let error = self.file_error.clone();
-        let panel = div()
-            .w(px(500.0))
-            .rounded(px(self.theme.metrics().radius_md))
-            .bg(rgba(self.theme.panel))
-            .border_1()
-            .border_color(rgba(self.theme.border_strong))
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .child(self.tr("Delete", "删除")),
+        // One confirmation for the whole selection: listing the paths made
+        // the card noisy, and the rows behind it already show what is meant.
+        let count = dialog.paths.len();
+        let message = if count == 1 {
+            self.tr("Delete the selected file?", "确定删除选中的文件吗？")
+                .to_string()
+        } else {
+            format!(
+                "{} {count} {}",
+                self.tr("Delete the selected", "确定删除选中的"),
+                self.tr("files?", "个文件吗？")
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgba(self.theme.text))
-                    .child(path.clone()),
-            )
-            .child(
+        };
+        // Only warn when there is something the user cannot see for
+        // themselves: a permanent remote delete or a real trash move. When the
+        // trash probe is inconclusive the shell still asks before a permanent
+        // delete, so the long red paragraph about it added noise, not safety.
+        let hint = if dialog.remote {
+            Some((
+                self.tr("This cannot be undone.", "此操作不可撤销。"),
+                self.theme.danger,
+            ))
+        } else if dialog.recyclable {
+            Some((
+                self.tr(
+                    "It will be moved to the system trash.",
+                    "文件会移动到系统回收站。",
+                ),
+                self.theme.muted,
+            ))
+        } else {
+            None
+        };
+        let mut content = vec![
+            div()
+                .text_lg()
+                .font_weight(gpui::FontWeight::BOLD)
+                .child(self.tr("Delete", "删除"))
+                .into_any_element(),
+            div()
+                .text_sm()
+                .text_color(rgba(self.theme.text))
+                .child(message)
+                .into_any_element(),
+        ];
+        if let Some((hint, colour)) = hint {
+            content.push(
                 div()
                     .text_xs()
-                    .text_color(rgba(if dialog.remote || !dialog.recyclable {
-                        self.theme.danger
-                    } else {
-                        self.theme.muted
-                    }))
-                    .child(if dialog.remote {
-                        self.tr("This cannot be undone.", "此操作不可撤销。")
-                    } else if dialog.recyclable {
-                        self.tr(
-                            "It will be moved to the system trash.",
-                            "文件会移动到系统回收站。",
-                        )
-                    } else {
-                        self.tr(
-                            "The system trash could not be confirmed here. If Windows cannot recycle the file, it will ask before deleting it permanently.",
-                            "当前无法确认系统回收站，删除时若必须永久删除，Windows 会再次确认。",
-                        )
-                    }),
-            )
-            .when(error.is_some(), |this| {
-                this.child(
-                    div()
-                        .p_2()
-                        .rounded(px(self.theme.metrics().radius_sm))
-                        .bg(rgba(self.theme.danger_bg))
-                        .text_xs()
-                        .text_color(rgba(self.theme.danger_text))
-                        .child(error.clone().unwrap_or_default()),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        kit::button(
-                            div().id("file-dialog-cancel"),
-                            &self.theme,
-                            kit::ButtonKind::Secondary,
-                            kit::ButtonSize::Dialog,
-                        )
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.file_dialog = None;
-                                this.file_error = None;
-                                cx.notify();
-                            }))
-                            .child(self.tr("Cancel", "取消")),
-                    )
-                    .child(
-                        kit::button(
-                            div().id("file-dialog-confirm"),
-                            &self.theme,
-                            kit::ButtonKind::Danger,
-                            kit::ButtonSize::Dialog,
-                        )
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.commit_file_dialog(cx);
-                            }))
-                            .child(self.tr("Delete", "删除")),
-                    ),
+                    .text_color(rgba(colour))
+                    .child(hint)
+                    .into_any_element(),
             );
-        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
-            .child(kit::fade_body(panel, self.enter_animation()))
-            .into_any_element()
+        }
+        if let Some(error) = self.file_error.as_ref() {
+            content.push(
+                div()
+                    .p_2()
+                    .rounded(px(self.theme.metrics().radius_sm))
+                    .bg(rgba(self.theme.danger_bg))
+                    .text_xs()
+                    .text_color(rgba(self.theme.danger_text))
+                    .child(error.clone())
+                    .into_any_element(),
+            );
+        }
+        self.confirm_dialog(
+            cx,
+            500.0,
+            content,
+            "file-dialog-cancel",
+            self.tr("Cancel", "取消"),
+            |this, _event, _window, cx| {
+                this.file_dialog = None;
+                this.file_error = None;
+                cx.notify();
+            },
+            "file-dialog-confirm",
+            self.tr("Delete", "删除"),
+            true,
+            |this, _event, _window, cx| this.commit_file_dialog(cx),
+        )
     }
 
     pub(super) fn hunk_modal(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -777,6 +767,27 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    /// Overlay + card + footer row for a confirmation dialog.
+    ///
+    /// Every confirmation goes through here so the shell — scrim, card
+    /// chrome, padding, spacing and the action row — cannot drift between
+    /// dialogs. `actions` are already-built buttons, right-aligned.
+    pub(super) fn dialog_shell(
+        &self,
+        width: f32,
+        content: Vec<AnyElement>,
+        actions: Vec<AnyElement>,
+    ) -> AnyElement {
+        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
+            .child(kit::fade_body(
+                kit::card(&self.theme, Some(width))
+                    .children(content)
+                    .child(div().flex().justify_end().gap_2().children(actions)),
+                self.enter_animation(),
+            ))
+            .into_any_element()
+    }
+
     /// Shared overlay + card + Cancel/Confirm scaffold for the small
     /// confirmation dialogs. `content` is the title/body column; the helper
     /// owns the shell, spacing and action buttons so every dialog looks and
@@ -831,19 +842,11 @@ impl CobDeckApp {
             .child(confirm_label)
         };
 
-        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
-            .child(kit::fade_body(
-                kit::card(&self.theme, Some(width)).children(content).child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(cancel)
-                        .child(confirm),
-                ),
-                self.enter_animation(),
-            ))
-            .into_any_element()
+        self.dialog_shell(
+            width,
+            content,
+            vec![cancel.into_any_element(), confirm.into_any_element()],
+        )
     }
 
     pub(super) fn close_workspace_modal(&self, cx: &mut Context<Self>) -> AnyElement {

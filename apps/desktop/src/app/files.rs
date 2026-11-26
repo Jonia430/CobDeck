@@ -1429,7 +1429,7 @@ impl CobDeckApp {
             return;
         }
         let target_dir = self.paste_target_dir(clipboard.remote, target.as_deref());
-        self.run_paste(clipboard, target_dir, clear_cut, None, cx);
+        self.run_paste(clipboard, target_dir, clear_cut, MovePolicy::Ask, cx);
     }
 
     /// Paste destination for Ctrl+V: a single selected folder is the target,
@@ -1516,23 +1516,18 @@ impl CobDeckApp {
         );
     }
 
-    /// Resolve a move that collided with an existing name. `overwrite` replaces
-    /// the target (local: via the trash; remote: renamed aside); otherwise the
-    /// moved entry keeps a `copy` suffix.
-    pub(super) fn resolve_move_conflict(&mut self, overwrite: bool, cx: &mut Context<Self>) {
+    /// Resolve a move that collided with an existing name. The target is
+    /// replaced (local: via the trash; remote: renamed aside); the dialog
+    /// offers no keep-both shortcut.
+    pub(super) fn resolve_move_conflict(&mut self, cx: &mut Context<Self>) {
         let Some(pending) = self.pending_move_conflict.take() else {
             return;
-        };
-        let policy = if overwrite {
-            MovePolicy::Overwrite
-        } else {
-            MovePolicy::KeepBoth
         };
         self.run_paste(
             pending.clipboard,
             pending.target_dir,
             pending.clear_cut,
-            Some(policy),
+            MovePolicy::Overwrite,
             cx,
         );
     }
@@ -1545,7 +1540,7 @@ impl CobDeckApp {
         clipboard: FileClipboard,
         target_dir: String,
         clear_cut: bool,
-        policy: Option<MovePolicy>,
+        policy: MovePolicy,
         cx: &mut Context<Self>,
     ) {
         let Some(service) = self.files_service() else {
@@ -1650,14 +1645,18 @@ impl CobDeckApp {
         .detach();
     }
 
-    pub(super) fn open_file_delete_dialog(&mut self, path: String, cx: &mut Context<Self>) {
+    pub(super) fn open_file_delete_dialog(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
         let Some(service) = self.files_service() else {
             return;
         };
+        let targets = top_level_delete_targets(&paths);
+        if targets.is_empty() {
+            return;
+        }
         let remote = service.is_remote();
         let recyclable = service.can_recycle();
         self.file_dialog = Some(FileDialog {
-            path,
+            paths: targets,
             remote,
             busy: false,
             recyclable,
@@ -2287,9 +2286,13 @@ impl CobDeckApp {
         if dialog.busy {
             return;
         }
-        let path = dialog.path.clone();
-        let parent = parent_path(&path);
-        let dirty = self.dirty_editors_under(&path);
+        let paths = dialog.paths.clone();
+        let mut dirty: Vec<String> = paths
+            .iter()
+            .flat_map(|path| self.dirty_editors_under(path))
+            .collect();
+        dirty.sort();
+        dirty.dedup();
         if !dirty.is_empty() {
             self.file_error = Some(format!(
                 "{} {}",
@@ -2310,65 +2313,105 @@ impl CobDeckApp {
         if let Some(dialog) = self.file_dialog.as_mut() {
             dialog.busy = true;
         }
-        let path_for_ui = path.clone();
-        let parent_for_ui = parent.clone();
-        match service.delete(&path, true, true) {
-            FsReply::Ready(result) => {
-                self.finish_delete(&path_for_ui, &parent_for_ui, result, cx);
+        cx.spawn(async move |this, cx| {
+            // One confirmation, then the entries are deleted one by one. A
+            // local trash call and a remote SFTP delete both answer through a
+            // channel, so they serialize here without blocking the UI.
+            let mut deleted: Vec<String> = Vec::new();
+            let mut recycled: Vec<String> = Vec::new();
+            let mut failed: Vec<(String, String)> = Vec::new();
+            for path in paths {
+                let result = match service.delete(&path, true, true) {
+                    FsReply::Ready(result) => Some(result),
+                    FsReply::Pending(rx) => rx.recv().await.ok(),
+                };
+                match result {
+                    Some(Ok(outcome)) => {
+                        if outcome == DeleteOutcome::Recycled {
+                            recycled.push(path.clone());
+                        }
+                        deleted.push(path);
+                    }
+                    Some(Err(error)) => failed.push((path, error.to_string())),
+                    // Empty message: the UI substitutes a localized one.
+                    None => failed.push((path, String::new())),
+                }
             }
-            FsReply::Pending(rx) => {
-                cx.spawn(async move |this, cx| {
-                    let Ok(result) = rx.recv().await else {
-                        return;
-                    };
-                    let _ = this.update(cx, |this, cx| {
-                        this.finish_delete(&path_for_ui, &parent_for_ui, result, cx);
-                    });
-                })
-                .detach();
-            }
-        }
+            let _ = this.update(cx, |this, cx| {
+                this.finish_delete(deleted, recycled, failed, cx);
+            });
+        })
+        .detach();
     }
 
     fn finish_delete(
         &mut self,
-        path: &str,
-        parent: &str,
-        result: Result<DeleteOutcome, FsError>,
+        deleted: Vec<String>,
+        recycled: Vec<String>,
+        failed: Vec<(String, String)>,
         cx: &mut Context<Self>,
     ) {
-        let dialog_matches = self
-            .file_dialog
-            .as_ref()
-            .is_some_and(|dialog| dialog.path == path);
-        match result {
-            Ok(outcome) => {
+        if !deleted.is_empty() {
+            for path in &deleted {
                 self.forget_editors_under(path);
-                // Only a real trash entry can be restored, so a host that
-                // permanently deletes must not offer an undo.
-                if outcome == DeleteOutcome::Recycled {
-                    self.file_undo.push(FileUndo::Trashed {
-                        path: path.to_string(),
-                    });
-                }
-                if dialog_matches {
-                    self.file_dialog = None;
-                    self.file_error = None;
-                }
+            }
+            // Only a real trash entry can be restored, so a host that
+            // permanently deletes must not offer an undo. One delete action is
+            // one undo step, so several entries land as a batch.
+            let mut undo: Vec<FileUndo> = recycled
+                .into_iter()
+                .map(|path| FileUndo::Trashed { path })
+                .collect();
+            if undo.len() == 1 {
+                self.file_undo.push(undo.remove(0));
+            } else if !undo.is_empty() {
+                self.file_undo.push(FileUndo::Batch { operations: undo });
+            }
+            let mut parents: Vec<String> = deleted.iter().map(|path| parent_path(path)).collect();
+            parents.sort();
+            parents.dedup();
+            for parent in &parents {
                 self.refresh_tree_dir(parent, cx);
-                if !parent.is_empty() {
-                    self.tree.explorer.select_only(parent);
-                }
-                self.schedule_git_refresh(cx);
             }
-            Err(error) => {
-                if dialog_matches {
-                    if let Some(dialog) = self.file_dialog.as_mut() {
-                        dialog.busy = false;
-                    }
-                    self.file_error = Some(error.to_string());
-                }
+            self.schedule_git_refresh(cx);
+
+            // The deleted rows are gone from the tree; move the selection to
+            // the surviving folder when the whole batch shared one, and clear
+            // it otherwise.
+            if let [parent] = parents.as_slice()
+                && !parent.is_empty()
+            {
+                self.tree.explorer.select_only(parent);
+            } else {
+                self.tree.explorer.clear_selection();
             }
+        }
+
+        if failed.is_empty() {
+            self.file_dialog = None;
+            self.file_error = None;
+        } else {
+            // Keep the dialog open on the entries that still exist so the user
+            // can retry or cancel.
+            let remaining: Vec<String> = failed.iter().map(|(path, _)| path.clone()).collect();
+            if let Some(first) = remaining.first() {
+                self.tree.explorer.select_only(first);
+            }
+            if let Some(dialog) = self.file_dialog.as_mut() {
+                dialog.busy = false;
+                dialog.paths = remaining;
+            }
+            let fallback = self.tr("Delete failed.", "删除失败。");
+            self.file_error = Some(
+                failed
+                    .iter()
+                    .map(|(path, error)| {
+                        let error = if error.is_empty() { fallback } else { error };
+                        format!("{path}: {error}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
         }
         cx.notify();
     }
@@ -3366,12 +3409,7 @@ impl CobDeckApp {
                 }))
                 // The glyph's ink sits below the line box's centre; lift the
                 // glyph alone (not the button box) onto the locate icon's axis.
-                .child(
-                    div()
-                        .relative()
-                        .top(crate::ui::ui_size(-2.0))
-                        .child("↻"),
-                ),
+                .child(div().relative().top(crate::ui::ui_size(-2.0)).child("↻")),
             )
             .child(self.chrome_rule(self.theme.border))
             .into_any_element()
@@ -3501,106 +3539,57 @@ impl CobDeckApp {
         };
         let count = pending.clipboard.paths.len();
         let target = pending.target_dir.clone();
-        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _event, _window, cx| {
-                // Clicking the backdrop cancels, like the other modal dialogs.
+        let content = vec![
+            div()
+                .text_lg()
+                .font_weight(gpui::FontWeight::BOLD)
+                .child(self.tr("Name already exists", "名称已存在"))
+                .into_any_element(),
+            div()
+                .text_sm()
+                .text_color(rgba(self.theme.text_secondary))
+                .child(format!(
+                    "{} {count} {} {}",
+                    self.tr("Moving", "移动"),
+                    self.tr("item(s) into", "个项目到"),
+                    if target.is_empty() {
+                        self.tr("the workspace root", "工作区根目录").to_string()
+                    } else {
+                        target.clone()
+                    },
+                ))
+                .into_any_element(),
+            div()
+                .text_xs()
+                .text_color(rgba(self.theme.muted))
+                .child(if pending.remote {
+                    self.tr(
+                        "Overwrite permanently deletes the existing remote entry.",
+                        "覆盖会永久删除已存在的远程项目。",
+                    )
+                } else {
+                    self.tr(
+                        "Overwrite replaces the existing entry (moved to the trash).",
+                        "覆盖会把已存在的项目移入回收站。",
+                    )
+                })
+                .into_any_element(),
+        ];
+        self.confirm_dialog(
+            cx,
+            440.0,
+            content,
+            "move-conflict-cancel",
+            self.tr("Cancel", "取消"),
+            |this, _event, _window, cx| {
                 this.pending_move_conflict = None;
                 cx.notify();
-            }))
-            .child(kit::fade_body(
-                div()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .w(px(440.0))
-                    .rounded(px(self.theme.metrics().radius_md))
-                    .bg(rgba(self.theme.panel))
-                    .border_1()
-                    .border_color(rgba(self.theme.border_strong))
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(self.tr("Name already exists", "名称已存在")),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgba(self.theme.text_secondary))
-                            .child(format!(
-                                "{} {count} {} {}",
-                                self.tr("Moving", "移动"),
-                                self.tr("item(s) into", "个项目到"),
-                                if target.is_empty() {
-                                    self.tr("the workspace root", "工作区根目录").to_string()
-                                } else {
-                                    target.clone()
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .child(if pending.remote {
-                                self.tr(
-                                    "Overwrite permanently deletes the existing remote entry. Keep both adds a copy suffix.",
-                                    "覆盖会永久删除远程目标；保留两者会自动添加 copy 后缀。",
-                                )
-                            } else {
-                                self.tr(
-                                    "Overwrite replaces the existing entry (moved to the trash). Keep both adds a copy suffix.",
-                                    "覆盖会把现有项目移入回收站；保留两者会自动添加 copy 后缀。",
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                kit::button(
-                                    div().id("move-conflict-cancel"),
-                                    &self.theme,
-                                    kit::ButtonKind::Secondary,
-                                    kit::ButtonSize::Dialog,
-                                )
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.pending_move_conflict = None;
-                                        cx.notify();
-                                    }))
-                                    .child(self.tr("Cancel", "取消")),
-                            )
-                            .child(
-                                kit::button(
-                                    div().id("move-conflict-keep"),
-                                    &self.theme,
-                                    kit::ButtonKind::Primary,
-                                    kit::ButtonSize::Dialog,
-                                )
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.resolve_move_conflict(false, cx);
-                                    }))
-                                    .child(self.tr("Keep both", "保留两者")),
-                            )
-                            .child(
-                                kit::button(
-                                    div().id("move-conflict-overwrite"),
-                                    &self.theme,
-                                    kit::ButtonKind::Danger,
-                                    kit::ButtonSize::Dialog,
-                                )
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.resolve_move_conflict(true, cx);
-                                    }))
-                                    .child(self.tr("Overwrite", "覆盖")),
-                            ),
-                    )
-            , self.enter_animation()))
-            .into_any_element()
+            },
+            "move-conflict-overwrite",
+            self.tr("Overwrite", "覆盖"),
+            true,
+            |this, _event, _window, cx| this.resolve_move_conflict(cx),
+        )
     }
 }
 
