@@ -180,8 +180,9 @@ pub enum SyntaxToken {
     Invalid,
 }
 
-/// Syntax colours are reserved for Markdown code blocks and diff text; the
-/// editor itself has no syntax highlighting yet.
+/// Syntax colours are consumed by Markdown code blocks, diff text and the
+/// editor's line-at-a-time scanner (keyword/string/comment/number/function/
+/// type/constant).
 ///
 /// Every field is resolved: a theme that omits `[syntax]` still gets a usable
 /// set derived from its accent and ANSI palette, so a token is never "no

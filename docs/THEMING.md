@@ -287,7 +287,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 ### 5.6 语法色（P3，预留）
 
-`[syntax]` 本期只定义 token（keyword/string/comment/number/function/type/constant/invalid），只被 Markdown 代码块与 diff 文本消费；不新增编辑器语法高亮功能。真正的编辑器高亮是独立特性，届时直接复用这套 token。
+`[syntax]` 定义 token（keyword/string/comment/number/function/type/constant/invalid）。2026-11-28 起除 Markdown 代码块与 diff 文本外，编辑器主缓冲区也消费这套 token：按文件扩展名选 `Lang`（Rust/Python/Shell/C 家族/JSON/TOML/SQL/Markdown），逐行扫描可见切片，token 只设前景色；查找高亮与选区的背景经 `merge_editor_highlights` 与 token 合并成有序不重叠的 run。扫描器没有跨行状态（块注释、多行字符串不延续），这是不引入 tree-sitter/syntect 的取舍。缩进参考竖线用 `theme.border_soft`，每 2 个前导空格一条（`indent_guide_levels`），按 1px 绝对定位覆盖层绘制，不参与布局与命中测试；编辑器与 Git diff 两套行渲染共用同一层级函数，diff 的竖线放在各自 `left(-h_scroll)` 的滚动容器里，横向滚动时与文字一起移动。
 
 ## 6. 设置与交互
 

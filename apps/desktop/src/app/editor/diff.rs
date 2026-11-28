@@ -165,6 +165,30 @@ fn diff_cursor_text(
         .into_any_element()
 }
 
+/// The indent guides a diff cell paints. They live in the same scrolling
+/// container as the text (so horizontal scroll moves them with it), are
+/// absolute overlays (no layout, no hit testing), and use the editor's levels
+/// and colour so a diff and the file read alike.
+fn diff_indent_guides(
+    theme: &theme::ThemeSnapshot,
+    text: &str,
+    char_width: f32,
+    line_height: f32,
+) -> Vec<AnyElement> {
+    (1..=indent_guide_levels(text))
+        .map(|level| {
+            div()
+                .absolute()
+                .top_0()
+                .left(px(level as f32 * 2.0 * char_width))
+                .w(px(1.0))
+                .h(px(line_height))
+                .bg(rgba(theme.border_soft))
+                .into_any_element()
+        })
+        .collect()
+}
+
 /// The 6px marker that shows the line break itself is inside the selection.
 fn diff_newline_block(theme: &theme::ThemeSnapshot) -> AnyElement {
     div()
@@ -425,6 +449,7 @@ fn diff_context_row(
     old_text: Option<&String>,
     new_text: Option<&String>,
     row_height: f32,
+    char_width: f32,
     selection: Option<DiffTextSelection>,
     cursor: Option<(usize, usize)>,
     h_scroll: f32,
@@ -484,6 +509,12 @@ fn diff_context_row(
                             .relative()
                             .left(px(-h_scroll))
                             .whitespace_nowrap()
+                            .children(diff_indent_guides(
+                                theme,
+                                old_text.map(String::as_str).unwrap_or(""),
+                                char_width,
+                                row_height,
+                            ))
                             .child(diff_cell_text(
                                 theme,
                                 lang,
@@ -519,6 +550,12 @@ fn diff_context_row(
                             .relative()
                             .left(px(-h_scroll))
                             .whitespace_nowrap()
+                            .children(diff_indent_guides(
+                                theme,
+                                new_text.map(String::as_str).unwrap_or(""),
+                                char_width,
+                                row_height,
+                            ))
                             .child(new_content),
                     ),
                 ),
@@ -2680,6 +2717,7 @@ impl CobDeckApp {
                     borrowed.diff.old_lines.get(old_line),
                     borrowed.diff.new_lines.get(new_line),
                     self.editor_line_height,
+                    self.editor_char_width,
                     selection,
                     cursor,
                     borrowed.h_scroll,
@@ -2899,6 +2937,12 @@ impl CobDeckApp {
                             .relative()
                             .left(px(-h_scroll))
                             .whitespace_nowrap()
+                            .children(diff_indent_guides(
+                                &self.theme,
+                                left_text,
+                                self.editor_char_width,
+                                self.editor_line_height,
+                            ))
                             .child(div().flex().items_center().child(left_content).when(
                                 left_newline_selected,
                                 |this| {
@@ -2934,6 +2978,12 @@ impl CobDeckApp {
                             .relative()
                             .left(px(-h_scroll))
                             .whitespace_nowrap()
+                            .children(diff_indent_guides(
+                                &self.theme,
+                                right_text,
+                                self.editor_char_width,
+                                self.editor_line_height,
+                            ))
                             .child(div().flex().items_center().child(right_content).when(
                                 right_newline_selected,
                                 |this| {

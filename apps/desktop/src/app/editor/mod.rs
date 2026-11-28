@@ -164,6 +164,14 @@ fn clamp_editor_line(line: &str) -> (&str, bool) {
     }
 }
 
+/// Number of indentation guides a line gets: one per two leading spaces (the
+/// width the Tab key inserts). Only spaces count — the editor does not expand
+/// tabs — and the depth is capped so a pathological line cannot add thousands
+/// of elements to one row.
+fn indent_guide_levels(line: &str) -> usize {
+    (line.bytes().take_while(|byte| *byte == b' ').count() / 2).min(30)
+}
+
 /// Expand a byte offset to the identifier-like run around it (double-click).
 fn word_range(text: &str, offset: usize) -> (usize, usize) {
     let offset = editor_floor_char_boundary(text, offset);
@@ -303,6 +311,87 @@ fn selection_highlight(theme: &theme::ThemeSnapshot) -> HighlightStyle {
         background_color: Some(Hsla::from(rgb(theme.selection()))),
         ..Default::default()
     }
+}
+
+/// Combine the scanner's token runs (text colour only) with the background
+/// runs of find matches and the selection. `StyledText` requires sorted,
+/// non-overlapping ranges, so the two sets are cut at every shared boundary;
+/// where an overlay covers a token the overlay wins for the fields it sets (a
+/// find match keeps its background, the current match its own text colour) and
+/// the token colour still applies on the rest of the line.
+fn merge_editor_highlights(
+    tokens: Vec<(Range<usize>, HighlightStyle)>,
+    mut overlays: Vec<(Range<usize>, HighlightStyle)>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    overlays.sort_by_key(|(range, _)| range.start);
+    if tokens.is_empty() {
+        return overlays;
+    }
+    if overlays.is_empty() {
+        return tokens;
+    }
+    let mut cuts: Vec<usize> = Vec::with_capacity(tokens.len() * 2 + overlays.len() * 2);
+    for (range, _) in tokens.iter().chain(overlays.iter()) {
+        cuts.push(range.start);
+        cuts.push(range.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut merged: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(cuts.len());
+    let (mut token_at, mut overlay_at) = (0, 0);
+    for window in cuts.windows(2) {
+        let (start, end) = (window[0], window[1]);
+        if start >= end {
+            continue;
+        }
+        while token_at < tokens.len() && tokens[token_at].0.end <= start {
+            token_at += 1;
+        }
+        while overlay_at < overlays.len() && overlays[overlay_at].0.end <= start {
+            overlay_at += 1;
+        }
+        // Both inputs are disjoint, so at most one of each covers the window.
+        let token = tokens
+            .get(token_at)
+            .filter(|(range, _)| range.start <= start && start < range.end)
+            .map(|(_, style)| *style);
+        let overlay = overlays
+            .get(overlay_at)
+            .filter(|(range, _)| range.start <= start && start < range.end)
+            .map(|(_, style)| *style);
+        let Some(style) = combine_highlight(token, overlay) else {
+            continue;
+        };
+        match merged.last_mut() {
+            Some((last, last_style)) if last.end == start && *last_style == style => last.end = end,
+            _ => merged.push((start..end, style)),
+        }
+    }
+    merged
+}
+
+/// The token style with the overlay's fields applied over it. `None` when the
+/// result paints nothing, so the line keeps its base colour there.
+fn combine_highlight(
+    token: Option<HighlightStyle>,
+    overlay: Option<HighlightStyle>,
+) -> Option<HighlightStyle> {
+    let mut style = token.unwrap_or_default();
+    if let Some(overlay) = overlay {
+        if overlay.color.is_some() {
+            style.color = overlay.color;
+        }
+        if overlay.background_color.is_some() {
+            style.background_color = overlay.background_color;
+        }
+        if overlay.font_weight.is_some() {
+            style.font_weight = overlay.font_weight;
+        }
+        if overlay.font_style.is_some() {
+            style.font_style = overlay.font_style;
+        }
+    }
+    (style != HighlightStyle::default()).then_some(style)
 }
 
 /// One row of the flattened diff list. Unchanged regions become a toggle row
@@ -1617,7 +1706,7 @@ impl CobDeckApp {
         let newline_selected = selection.as_ref().is_some_and(|selection| {
             range.end < file.text.len() && selection.start <= range.end && selection.end > range.end
         });
-        let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        let mut overlays: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
         if self.find.open {
             // Matches are sorted by start, so only the runs that can touch
             // this line are visited. Scanning every match per painted line
@@ -1640,7 +1729,7 @@ impl CobDeckApp {
                     {
                         continue;
                     }
-                    highlights.push((
+                    overlays.push((
                         found.start - range.start..found.end - range.start,
                         crate::find::highlight(&self.theme, Some(found) == current_match),
                     ));
@@ -1648,16 +1737,40 @@ impl CobDeckApp {
             }
         }
         if let Some(selected) = selected {
-            highlights.push((selected, selection_highlight(&self.theme)));
+            overlays.push((selected, selection_highlight(&self.theme)));
         }
         // A clipped line only paints the part it lays out; ranges that reach
         // past the cut would make `StyledText` index outside the string.
-        for (highlight, _) in &mut highlights {
-            highlight.start = highlight.start.min(line_len);
-            highlight.end = highlight.end.min(line_len);
+        for (overlay, _) in &mut overlays {
+            overlay.start = overlay.start.min(line_len);
+            overlay.end = overlay.end.min(line_len);
         }
-        highlights.retain(|(highlight, _)| !highlight.is_empty());
-        highlights.sort_by_key(|(range, _)| range.start);
+        overlays.retain(|(overlay, _)| !overlay.is_empty());
+        overlays.sort_by_key(|(range, _)| range.start);
+        // Token colours: the scanner is line-at-a-time and sees only the
+        // visible slice of the virtual list, so this stays cheap even near the
+        // 5000-line render cap.
+        let mut tokens: Vec<(Range<usize>, HighlightStyle)> =
+            crate::syntax::Lang::from_path(&file.path)
+                .map(|lang| crate::syntax::scan_line(line, lang))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(range, token)| {
+                    (
+                        range,
+                        HighlightStyle {
+                            color: Some(Hsla::from(rgb(self.theme.syntax().get(token)))),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+        for (token, _) in &mut tokens {
+            token.start = token.start.min(line_len);
+            token.end = token.end.min(line_len);
+        }
+        tokens.retain(|(token, _)| !token.is_empty());
+        let highlights = merge_editor_highlights(tokens, overlays);
         // Marks are stored sorted and deduped by line.
         let quick_diff = self.quick_diff_marks.get(&file.path).and_then(|marks| {
             let at = marks.partition_point(|mark| mark.line < index + 1);
@@ -1693,6 +1806,51 @@ impl CobDeckApp {
                     })
                     .child(line_no),
             );
+        // Indentation guides: one hairline per two leading spaces, the width
+        // the Tab key inserts. They are absolutely positioned siblings of the
+        // text, so they take no part in layout or hit testing.
+        let indent_levels = indent_guide_levels(line);
+        let mut text = div()
+            .relative()
+            .flex()
+            .text_xs()
+            .text_color(rgba(if active {
+                self.theme.text
+            } else {
+                self.theme.text_secondary
+            }))
+            .whitespace_nowrap();
+        for level in 1..=indent_levels {
+            text = text.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(level as f32 * 2.0 * self.editor_char_width))
+                    .w(px(1.0))
+                    .h(px(self.editor_line_height))
+                    .bg(rgba(self.theme.border_soft)),
+            );
+        }
+        if highlights.is_empty() {
+            text = text.child(if clipped {
+                format!("{line}…")
+            } else {
+                line.to_string()
+            });
+        } else {
+            text = text.child(StyledText::new(line.to_string()).with_highlights(highlights));
+            if clipped {
+                text = text.child(div().text_color(rgba(self.theme.dim)).child("…"));
+            }
+        }
+        if newline_selected {
+            text = text.child(
+                div()
+                    .w(px(6.0))
+                    .h(crate::ui::ui_size(15.0))
+                    .bg(rgba(self.theme.selection())),
+            );
+        }
         if active {
             let (_, cursor_col) = file.cursor_line_column();
             let cursor_byte = line
@@ -1705,93 +1863,23 @@ impl CobDeckApp {
             // their exact position, and the click mapping in
             // `editor_point_to_line_column` counts the same cells.
             let cursor_x = editor_cell_width(&line[..cursor_byte]) as f32 * self.editor_char_width;
-            div()
-                .flex()
-                .h(px(self.editor_line_height))
-                .min_w(px(min_row_width))
-                .child(gutter)
-                .child(
-                    div()
-                        .relative()
-                        .flex()
-                        .text_xs()
-                        .text_color(rgba(self.theme.text))
-                        .whitespace_nowrap()
-                        .child(StyledText::new(line.to_string()).with_highlights(highlights))
-                        .when(clipped, |this| {
-                            this.child(div().text_color(rgba(self.theme.dim)).child("…"))
-                        })
-                        .when(newline_selected, |this| {
-                            this.child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(crate::ui::ui_size(15.0))
-                                    .bg(rgba(self.theme.selection())),
-                            )
-                        })
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left(px(cursor_x))
-                                .w(px(2.0))
-                                .h(crate::ui::ui_size(15.0))
-                                .bg(rgba(self.theme.accent)),
-                        ),
-                )
-                .into_any_element()
-        } else if highlights.is_empty() {
-            div()
-                .flex()
-                .h(px(self.editor_line_height))
-                .min_w(px(min_row_width))
-                .child(gutter)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgba(self.theme.text_secondary))
-                        .whitespace_nowrap()
-                        .child(if clipped {
-                            format!("{line}…")
-                        } else {
-                            line.to_string()
-                        })
-                        .when(newline_selected, |this| {
-                            this.child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(crate::ui::ui_size(15.0))
-                                    .bg(rgba(self.theme.selection())),
-                            )
-                        }),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .h(px(self.editor_line_height))
-                .min_w(px(min_row_width))
-                .child(gutter)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgba(self.theme.text_secondary))
-                        .whitespace_nowrap()
-                        .child(StyledText::new(line.to_string()).with_highlights(highlights))
-                        .when(clipped, |this| {
-                            this.child(div().text_color(rgba(self.theme.dim)).child("…"))
-                        })
-                        .when(newline_selected, |this| {
-                            this.child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(crate::ui::ui_size(15.0))
-                                    .bg(rgba(self.theme.selection())),
-                            )
-                        }),
-                )
-                .into_any_element()
+            text = text.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(cursor_x))
+                    .w(px(2.0))
+                    .h(crate::ui::ui_size(15.0))
+                    .bg(rgba(self.theme.accent)),
+            );
         }
+        div()
+            .flex()
+            .h(px(self.editor_line_height))
+            .min_w(px(min_row_width))
+            .child(gutter)
+            .child(text)
+            .into_any_element()
     }
 
     pub(super) fn render_editor_fullscreen(
@@ -3450,5 +3538,74 @@ mod tests {
         assert_eq!(line_selection(&(100..400), &(300..450)), Some(200..300));
         // Entirely inside the line.
         assert_eq!(line_selection(&(0..20), &(5..10)), Some(5..10));
+    }
+
+    #[test]
+    fn indent_guides_follow_each_two_space_level() {
+        assert_eq!(indent_guide_levels(""), 0);
+        assert_eq!(indent_guide_levels("code"), 0);
+        assert_eq!(indent_guide_levels(" one"), 0);
+        assert_eq!(indent_guide_levels("  one"), 1);
+        assert_eq!(indent_guide_levels("    one"), 2);
+        // A half level paints the finished levels only, and tabs do not count
+        // because the editor renders each as a single glyph.
+        assert_eq!(indent_guide_levels("     one"), 2);
+        assert_eq!(indent_guide_levels("\t\tone"), 0);
+        assert_eq!(indent_guide_levels(&" ".repeat(1000)), 30);
+    }
+
+    #[test]
+    fn syntax_colours_are_split_around_background_runs() {
+        let colour = gpui::hsla(0.6, 0.8, 0.5, 1.0);
+        let token = |start: usize, end: usize| {
+            (
+                start..end,
+                HighlightStyle {
+                    color: Some(colour),
+                    ..Default::default()
+                },
+            )
+        };
+        let background = |start: usize, end: usize| {
+            (
+                start..end,
+                HighlightStyle {
+                    background_color: Some(gpui::hsla(0.0, 0.0, 0.0, 1.0)),
+                    ..Default::default()
+                },
+            )
+        };
+
+        // A background run inside a token splits it, keeping the colour on
+        // every piece; `StyledText` requires disjoint, sorted ranges.
+        let merged = merge_editor_highlights(vec![token(0, 10)], vec![background(3, 6)]);
+        assert_eq!(
+            merged
+                .iter()
+                .map(|(range, _)| range.clone())
+                .collect::<Vec<_>>(),
+            vec![0..3, 3..6, 6..10]
+        );
+        assert_eq!(merged[0].1.color, Some(colour));
+        assert!(merged[0].1.background_color.is_none());
+        assert_eq!(merged[1].1.color, Some(colour));
+        assert!(merged[1].1.background_color.is_some());
+        assert_eq!(merged[2].1.color, Some(colour));
+        assert!(merged[2].1.background_color.is_none());
+
+        // Tokens alone, or overlays alone, pass through.
+        let only_tokens = merge_editor_highlights(vec![token(0, 4)], Vec::new());
+        assert_eq!(only_tokens.len(), 1);
+        assert_eq!(only_tokens[0].0, 0..4);
+        let only_background = merge_editor_highlights(Vec::new(), vec![background(2, 5)]);
+        assert_eq!(only_background.len(), 1);
+        assert_eq!(only_background[0].0, 2..5);
+
+        // Adjacent pieces of the same style are joined back into one run.
+        let joined =
+            merge_editor_highlights(vec![token(0, 4), token(4, 8)], vec![background(0, 8)]);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].0, 0..8);
+        assert!(joined[0].1.background_color.is_some());
     }
 }

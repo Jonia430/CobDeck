@@ -1,11 +1,12 @@
-//! A deliberately small syntax scanner for non-editor text: the Markdown
-//! preview's fenced code blocks and the diff view.
+//! A deliberately small syntax scanner: fenced code blocks in the Markdown
+//! preview, diff text, and the editor's main buffer.
 //!
 //! This is not a parser. It recognises comments, strings, numbers and a modest
 //! word list per language family, which is enough for code to read as code
 //! without pulling in a grammar for every language. Anything it does not
-//! recognise keeps the caller's base colour. Real editor highlighting is a
-//! separate feature that will start from these tokens.
+//! recognise keeps the caller's base colour. It works one line at a time, so a
+//! block comment or a multi-line string does not carry its state to the next
+//! line; that is the trade for having no dependency and no incremental parser.
 //!
 //! Colours come from the theme's `[syntax]` section (resolved in `cob-theme`
 //! even when a theme omits it), so this module never holds a colour literal.
@@ -26,6 +27,11 @@ pub enum Lang {
     CFamily,
     Json,
     Toml,
+    /// SQL: `--` comments, apostrophe strings, and a keyword/type word list.
+    Sql,
+    /// Markdown is line-shaped: headings, fences, block quotes and inline code
+    /// are all this scanner has rules for.
+    Markdown,
 }
 
 impl Lang {
@@ -57,6 +63,8 @@ impl Lang {
             "rust" => Some(Self::Rust),
             "python" | "python3" => Some(Self::Python),
             "bash" | "shell" | "console" | "shell-session" => Some(Self::Shell),
+            "sql" => Some(Self::Sql),
+            "markdown" | "md" => Some(Self::Markdown),
             _ => Self::from_extension(name),
         }
     }
@@ -68,6 +76,8 @@ impl Lang {
             "sh" | "bash" | "zsh" | "fish" => Some(Self::Shell),
             "json" | "jsonc" => Some(Self::Json),
             "toml" | "ini" | "conf" | "cfg" => Some(Self::Toml),
+            "sql" => Some(Self::Sql),
+            "md" | "markdown" | "mdown" | "mkd" => Some(Self::Markdown),
             _ => extension_family(extension),
         }
     }
@@ -78,7 +88,16 @@ impl Lang {
         match self {
             Self::Rust | Self::CFamily => "//",
             Self::Python | Self::Shell | Self::Toml => "#",
-            Self::Json => "",
+            Self::Sql => "--",
+            Self::Json | Self::Markdown => "",
+        }
+    }
+
+    /// Words this language types beyond the shared [`TYPES`] list.
+    fn extra_types(self) -> &'static [&'static str] {
+        match self {
+            Self::Sql => SQL_TYPES,
+            _ => &[],
         }
     }
 
@@ -152,10 +171,109 @@ impl Lang {
                 "void",
                 "while",
             ],
-            Self::Json | Self::Toml => &[],
+            Self::Sql => &[
+                "add",
+                "all",
+                "alter",
+                "and",
+                "any",
+                "as",
+                "asc",
+                "begin",
+                "between",
+                "by",
+                "case",
+                "check",
+                "column",
+                "commit",
+                "constraint",
+                "create",
+                "cross",
+                "database",
+                "default",
+                "delete",
+                "desc",
+                "distinct",
+                "drop",
+                "else",
+                "end",
+                "except",
+                "exists",
+                "foreign",
+                "from",
+                "full",
+                "grant",
+                "group",
+                "having",
+                "if",
+                "in",
+                "index",
+                "inner",
+                "insert",
+                "into",
+                "is",
+                "join",
+                "key",
+                "left",
+                "like",
+                "limit",
+                "not",
+                "offset",
+                "on",
+                "or",
+                "order",
+                "outer",
+                "primary",
+                "references",
+                "right",
+                "rollback",
+                "select",
+                "set",
+                "table",
+                "then",
+                "union",
+                "unique",
+                "update",
+                "values",
+                "view",
+                "when",
+                "where",
+                "with",
+            ],
+            Self::Json | Self::Toml | Self::Markdown => &[],
         }
     }
 }
+
+/// SQL's common column types. They are kept out of [`TYPES`] because those are
+/// checked for every language (`text`, `date` and `time` are ordinary
+/// identifiers elsewhere).
+const SQL_TYPES: &[&str] = &[
+    "bigint",
+    "binary",
+    "blob",
+    "boolean",
+    "char",
+    "date",
+    "datetime",
+    "decimal",
+    "double",
+    "float",
+    "int",
+    "integer",
+    "json",
+    "jsonb",
+    "numeric",
+    "real",
+    "serial",
+    "smallint",
+    "text",
+    "time",
+    "timestamp",
+    "tinyint",
+    "uuid",
+    "varchar",
+];
 
 fn extension_family(name: &str) -> Option<Lang> {
     match name {
@@ -189,6 +307,16 @@ const CONSTANTS: &[&str] = &[
 /// Label `text` with token classes. Ranges are sorted and non-overlapping;
 /// `text` itself is never modified.
 pub fn scan_line(text: &str, lang: Lang) -> Vec<(Range<usize>, SyntaxToken)> {
+    if lang == Lang::Markdown {
+        return scan_markdown(text);
+    }
+    // A `[table]` / `[[array]]` header is the TOML section: it reads like a
+    // type, and colouring it stops a long table file from looking flat.
+    if lang == Lang::Toml
+        && let Some(header) = toml_table_header(text)
+    {
+        return vec![(header, SyntaxToken::Type)];
+    }
     let mut spans = Vec::new();
     let comment = lang.line_comment();
     let mut index = 0;
@@ -225,7 +353,14 @@ pub fn scan_line(text: &str, lang: Lang) -> Vec<(Range<usize>, SyntaxToken)> {
         }
         if is_ident_start(ch) {
             let end = scan_ident(text, index);
-            if let Some(token) = classify(&text[index..end], text[end..].trim_start(), lang) {
+            let token = if lang == Lang::Sql {
+                // SQL table names are often followed by a spaced `(`; only a
+                // call with no gap between name and parenthesis is a function.
+                classify_sql(&text[index..end], &text[end..])
+            } else {
+                classify(&text[index..end], text[end..].trim_start(), lang)
+            };
+            if let Some(token) = token {
                 spans.push((index..end, token));
             }
             index = end;
@@ -234,6 +369,83 @@ pub fn scan_line(text: &str, lang: Lang) -> Vec<(Range<usize>, SyntaxToken)> {
         index += ch.len_utf8();
     }
     spans
+}
+
+/// The byte range of a TOML table header (`[a.b]`, `[[items]]`), trimmed of
+/// surrounding whitespace, or `None` for an ordinary line.
+fn toml_table_header(text: &str) -> Option<Range<usize>> {
+    let trimmed = text.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('[') && trimmed.ends_with(']') {
+        let start = text.len() - text.trim_start().len();
+        Some(start..start + trimmed.len())
+    } else {
+        None
+    }
+}
+
+/// Markdown, one line at a time: a heading is a keyword, a fence or a block
+/// quote marker is a comment, and an inline code span is a string. Everything
+/// else is left to the base colour; emphasis and links are not recognised.
+fn scan_markdown(text: &str) -> Vec<(Range<usize>, SyntaxToken)> {
+    let leading = text.len() - text.trim_start_matches(' ').len();
+    let trimmed = &text[leading..];
+    // Up to six `#` followed by a space (or ending the line) is an ATX heading.
+    let hashes = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+    if (1..=6).contains(&hashes) && trimmed[hashes..].chars().next().is_none_or(|ch| ch == ' ') {
+        return vec![(leading..text.len(), SyntaxToken::Keyword)];
+    }
+    if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        return vec![(leading..text.len(), SyntaxToken::Comment)];
+    }
+    let mut spans = Vec::new();
+    let mut index = leading;
+    // A block quote's marker(s), so quoted text reads as a comment without
+    // colouring the prose after them.
+    while text[index..].starts_with('>') {
+        spans.push((index..index + 1, SyntaxToken::Comment));
+        index += 1;
+        if text[index..].starts_with(' ') {
+            index += 1;
+        }
+    }
+    while index < text.len() {
+        if text[index..].starts_with('`') {
+            let run = text[index..]
+                .bytes()
+                .take_while(|byte| *byte == b'`')
+                .count();
+            let content = index + run;
+            let end = find_backtick_run(text, content, run)
+                .map(|start| start + run)
+                .unwrap_or(text.len());
+            spans.push((index..end, SyntaxToken::String));
+            index = end;
+            continue;
+        }
+        index += text[index..].chars().next().map_or(1, char::len_utf8);
+    }
+    spans
+}
+
+/// The start of the first backtick run of exactly `run` backticks at or after
+/// `from`, which closes an inline code span.
+fn find_backtick_run(text: &str, from: usize, run: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = from;
+    while index < bytes.len() {
+        if bytes[index] == b'`' {
+            let start = index;
+            while index < bytes.len() && bytes[index] == b'`' {
+                index += 1;
+            }
+            if index - start == run {
+                return Some(start);
+            }
+        } else {
+            index += 1;
+        }
+    }
+    None
 }
 
 fn classify(word: &str, after: &str, lang: Lang) -> Option<SyntaxToken> {
@@ -257,6 +469,24 @@ fn classify(word: &str, after: &str, lang: Lang) -> Option<SyntaxToken> {
         return Some(SyntaxToken::Type);
     }
     None
+}
+
+/// SQL keywords and types are case-insensitive (`select` and `SELECT` are the
+/// same word), so its word list is matched on the lowercased identifier. The
+/// uppercase-means-type rule does not apply: table names are often uppercase.
+fn classify_sql(word: &str, after: &str) -> Option<SyntaxToken> {
+    let lower = word.to_ascii_lowercase();
+    if matches!(lower.as_str(), "null" | "true" | "false") {
+        return Some(SyntaxToken::Constant);
+    }
+    if Lang::Sql.extra_types().contains(&lower.as_str()) {
+        return Some(SyntaxToken::Type);
+    }
+    if Lang::Sql.keywords().contains(&lower.as_str()) {
+        return Some(SyntaxToken::Keyword);
+    }
+    // `COUNT(` / `NOW(`: a call is a function, as in the other languages.
+    after.starts_with('(').then_some(SyntaxToken::Function)
 }
 
 fn is_ident_start(ch: char) -> bool {
@@ -478,12 +708,89 @@ mod tests {
         assert_eq!(Lang::from_hint(" bash {1,3}"), Some(Lang::Shell));
         assert_eq!(Lang::from_hint("text"), None);
         assert_eq!(Lang::from_hint(""), None);
+        assert_eq!(Lang::from_hint("sql"), Some(Lang::Sql));
+        assert_eq!(Lang::from_hint("markdown"), Some(Lang::Markdown));
         assert_eq!(Lang::from_path("src/main.rs"), Some(Lang::Rust));
         assert_eq!(Lang::from_path(r"C:\work\app.ts"), Some(Lang::CFamily));
         assert_eq!(Lang::from_path("Cargo.toml"), Some(Lang::Toml));
+        assert_eq!(Lang::from_path("migrations/01_init.sql"), Some(Lang::Sql));
+        assert_eq!(Lang::from_path("docs/README.md"), Some(Lang::Markdown));
         assert_eq!(Lang::from_path("README"), None);
         assert_eq!(Lang::from_path(".gitignore"), None);
         assert_eq!(Lang::from_path("archive.tar.gz"), None);
+    }
+
+    #[test]
+    fn sql_keywords_types_and_comments_are_labelled() {
+        assert_eq!(
+            kinds("SELECT id FROM users -- all", Lang::Sql),
+            vec![
+                (0..6, SyntaxToken::Keyword),
+                (10..14, SyntaxToken::Keyword),
+                (21..27, SyntaxToken::Comment),
+            ]
+        );
+        assert_eq!(
+            kinds(
+                "CREATE TABLE t (name VARCHAR(40), n integer NOT NULL);",
+                Lang::Sql
+            ),
+            vec![
+                (0..6, SyntaxToken::Keyword),
+                (7..12, SyntaxToken::Keyword),
+                (21..28, SyntaxToken::Type),
+                (29..31, SyntaxToken::Number),
+                (36..43, SyntaxToken::Type),
+                (44..47, SyntaxToken::Keyword),
+                (48..52, SyntaxToken::Constant),
+            ]
+        );
+        // An apostrophe string is a string, not the start of a comment.
+        assert_eq!(
+            kinds("WHERE name = 'it''s'", Lang::Sql),
+            vec![
+                (0..5, SyntaxToken::Keyword),
+                (13..17, SyntaxToken::String),
+                (17..20, SyntaxToken::String),
+            ]
+        );
+    }
+
+    #[test]
+    fn toml_table_headers_read_as_types() {
+        assert_eq!(
+            kinds("[material]", Lang::Toml),
+            vec![(0..10, SyntaxToken::Type)]
+        );
+        assert_eq!(
+            kinds("  [[items]]  ", Lang::Toml),
+            vec![(2..11, SyntaxToken::Type)]
+        );
+        // A value line keeps the ordinary key/value scanning.
+        assert_eq!(kinds("window_alpha = 0.78", Lang::Toml).len(), 1);
+    }
+
+    #[test]
+    fn markdown_headings_fences_quotes_and_inline_code() {
+        assert_eq!(
+            kinds("## Notes", Lang::Markdown),
+            vec![(0..8, SyntaxToken::Keyword)]
+        );
+        assert_eq!(
+            kinds("```rust", Lang::Markdown),
+            vec![(0..7, SyntaxToken::Comment)]
+        );
+        assert_eq!(
+            kinds("> quoted `x`", Lang::Markdown),
+            vec![(0..1, SyntaxToken::Comment), (9..12, SyntaxToken::String),]
+        );
+        // Not a heading: no space after the hashes.
+        assert!(kinds("#hashtag", Lang::Markdown).is_empty());
+        // An unterminated inline code span runs to the end of the line.
+        assert_eq!(
+            kinds("a `b", Lang::Markdown),
+            vec![(2..4, SyntaxToken::String)]
+        );
     }
 
     #[test]

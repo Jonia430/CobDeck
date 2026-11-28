@@ -25,9 +25,9 @@
 | SH-1 | SSH | 会话区显示 pane 标题而非 user@IP | 小-中 | P1 | 已完成（待 SSH 复核） |
 | PN-1 | Pane | 标题后显示当前路径（可开关，默认关） | 中 | P1 | 不实施 |
 | SC-2 | Git | 去掉 Hunk 弹窗，diff 内联「+」暂存 | 中 | P1 | 已完成（待 SSH 复核） |
-| GL-1 | 毛玻璃 | Win10 虚拟机中 FILES 悬浮态卡顿 | 中-大 | P2 | 待确认 |
-| ED-3 | 编辑器 | 缩进参考竖线 | 中 | P2 | 待办 |
-| ED-4 | 编辑器 | 按文件格式语法高亮 | 大 | P2 | 待确认 |
+| GL-1 | 毛玻璃 | Win10 虚拟机中 FILES 悬浮态卡顿 | 中-大 | P2 | 已测量（master 未复现，待复测） |
+| ED-3 | 编辑器 | 缩进参考竖线 | 中 | P2 | 已完成 |
+| ED-4 | 编辑器 | 按文件格式语法高亮 | 大 | P2 | 已完成 |
 | VT-1 | 终端内核 | 是否删除 alacritty 回退内核、只保留 libghostty-vt | 大 | P2 | 待讨论 |
 
 实施批次建议：
@@ -35,7 +35,7 @@
 - **批次 1（低风险快赢，1 天内）✅ 2026-11-27 已完成**：TX-1、GL-3、ST-1、SC-1、WS-1、ED-1（见文末「批次 1 实施记录」）；TX-2 经用户决定保留原文，未实施；FS-1 的 watcher 计时改动已回退，应用内操作自动刷新路径复核通过（含 SSH，未改代码）。
 - **批次 2（编辑器光标几何）✅ 2026-11-28 已完成**：ED-2 + ED-6（同一套坐标），随后 ED-5（见文末「批次 2 实施记录」）。
 - **批次 3（交互与外观）✅ 2026-11-28 完成**：GL-2（真实窗口验证通过）、SH-1、SC-2（本地真实窗口验证通过，SSH 与冲突场景待复核）；PN-1 经用户决定整个去掉。
-- **批次 4（需要设计决策或环境实测）**：GL-1、ED-3、ED-4。
+- **批次 4（需要设计决策或环境实测）✅ 2026-11-28**：ED-3、ED-4 完成并在真实窗口验证；GL-1 在 master/本 VM 实测未复现（详见「批次 4 实施记录」），待用户在 0.1.16+ 构建复测。
 - **批次 5（待讨论，产品/构建策略）**：VT-1（是否删除 alacritty 回退内核）。
 
 ---
@@ -68,8 +68,15 @@
 
 - **现状**：编辑器为虚拟化 `uniform_list`，每行由 `editor_line_element` 自绘，目前无任何缩进参考线；Tab 键插入两个空格（`insert_at_caret(file, "  ")`）。
 - **改动**：按当前行首个非空白字符之前的空格数，绘制 `n` 条 1px 竖线（颜色用新增的 `Tone::…` 或复用 `theme.border`，不得写死色值）。竖线作为行内容的兄弟层绘制，避免影响命中测试。
-- **决策点**：每级缩进按 2 空格（当前编辑器 Tab 宽度）还是按文件探测（`rustfmt.toml` / `.editorconfig`）——建议先固定 2 空格，后续再谈。
+- **决策（2026-11-28）**：固定按 2 空格一级（正是编辑器 Tab 键插入的宽度），不探测 `rustfmt.toml` / `.editorconfig`。
 - **验收**：多级缩进文件竖线对齐；主题切换颜色跟随；滚动与横向滚动时不错位；不影响点击定位与选中。
+- **状态**：已完成（2026-11-28）。实现：
+  1. `indent_guide_levels`（`app/editor/mod.rs`，纯函数）：每 2 个前导空格一级；只数空格（编辑器不展开 Tab，制表符按一个字形绘制，不算缩进级别）；上限 30 级，避免病态行产生上千个元素。
+  2. 每级一条 1px 竖线，`absolute` 定位在 `level × 2 × editor_char_width`，与文字同容器、作为光标覆盖层的兄弟层绘制：不参与布局，也不进入命中测试；颜色用 `theme.border_soft`（随主题切换），高度取行高。
+  3. 只在虚拟列表的可见行上构建，与语法着色同一层；滚动/横向滚动时随行移动，点击换算与选区仍走 `editor_point_to_line_column` 的单元格坐标，二者互不影响。
+  4. Git diff 是独立行渲染器（`app/editor/diff.rs`，不走 `editor_line_element`），同步补上：`diff_indent_guides` 复用 `indent_guide_levels`，把竖线放在上下文行与改动行两侧各自的 `left(-h_scroll)` 滚动容器里，左侧（旧）与右侧（新/工作区）都显示，横向滚动与文字一起移动。
+  - 单测：`indent_guides_follow_each_two_space_level`（0/1/2/3/5 个空格、Tab、1000 空格截到 30）。
+  - 真实窗口（150% DPI，`target/verify-b4/`）：`syntax.rs` 的 `enum Lang` 成员行（4 空格）显示两条对齐竖线（`indent-crop.png`）；另外在 GIT 面板打开的并排 diff 两侧同样显示（见实施记录）。
 
 ### ED-4 按文件格式语法高亮
 
@@ -77,8 +84,15 @@
 - **改动方向（需决策）**：
   1. **扩展 `src/syntax.rs`**：按扩展名选 tokenizer，逐行产出 `(Range, HighlightStyle)`，直接接入既有的 `highlight` 列表（与查找高亮相同的通道）。零新依赖，但只能覆盖少数语言（Rust/JSON/TOML/Markdown/JS）且无跨行上下文（注释块、多行字符串会错）。
   2. **引入 tree-sitter 或 syntect**：能力完整，但增加依赖与二进制体积，且需要增量解析缓存（按 `(tab id, version)` 缓存 token，参考现有 `markdown::PreviewCache` 的做法）。
-- **建议**：先做方向 1 的「关键字/字符串/注释/数字」四类着色，覆盖 Rust、JSON、TOML、Markdown、SQL 五类，观察效果后再决定是否换 tree-sitter。
+- **决策（2026-11-28）**：采用方向 1，零新依赖。首批覆盖 Rust / JSON / TOML / Markdown / SQL；已有的 Python / Shell / C 家族按扩展名自动生效。观察效果后再决定是否换 tree-sitter。
 - **验收**：打开 `.rs` / `.json` / `.md` 文件，关键字、字符串、注释着色；查找高亮与选区在着色之上仍可见；5000 行文件滚动不掉帧。
+- **状态**：已完成（2026-11-28）。实现：
+  1. `syntax.rs` 增加 `Lang::Sql` / `Lang::Markdown`：SQL 大小写不敏感地匹配关键字/类型（`SELECT`/`select`），`--` 注释、单引号字符串；类型表单独存放（`text`/`date` 等不污染其它语言）；Markdown 按行识别标题（`#`…`######` → Keyword）、代码围栏（Comment）、引用标记（Comment）与行内代码（String）；TOML 的 `[table]` / `[[array]]` 行整行按 Type 着色。
+  2. 编辑器 `editor_line_element` 按 `Lang::from_path(file.path)` 逐行扫描可见切片，token 只产出前景色；`merge_editor_highlights` 把 token 与查找命中、选区的背景 run 在每个边界处切开，合成 `StyledText` 要求的有序不重叠区间（查找命中的背景、当前命中的文字色优先）。
+  3. 没有缓存：扫描只发生在 `uniform_list` 已构建的可见行上，单行 O(n)，5000 行缓冲的滚动成本与原绘制相同；无跨行状态（块注释、多行字符串不延续），这是不引入 parser 的取舍。
+  - 单测：`syntax::tests` 新增 SQL（大小写、类型、`--`、单引号、表名后空格 `(` 不算函数）、TOML 表头、Markdown 标题/围栏/引用/行内代码；`syntax_colours_are_split_around_background_runs`（token 被背景 run 切分、只给一份输入时原样返回、相邻同样式合并）。
+  - 真实窗口（150% DPI，`target/verify-b4/`）：`syntax.rs` 中 `pub`/`use`/`fn`/`let` 为关键字色、`Range`/`SyntaxToken` 为类型色、`//!`/`///` 为注释色（`editor-crop.png`）；`README.md` 的标题与行内代码着色（`readme2.png`）。
+  - 未做：跨行块注释/多行字符串、语义级着色（tree-sitter）；大文件 5000 行滚动未单独压测（扫描只针对可见行，成本与原有 shaping 同量级）。
 
 ### ED-5 偶发「无法删除」
 
@@ -168,6 +182,11 @@
 - **可能方向**：悬浮态在软件渲染下改用不透明/预乘色而非半透明 wash；或对 hover 态限制重绘区域（状态标记类组件已有 `StatusMotion` 单实体重绘的先例）。
 - **前置**：需要先在 Win10 VM 上复现并采集 `COBDECK_FORCE_SOFTWARE=1 COBDECK_FRAME_BUDGET=1` 的帧预算数据，确认卡顿来自合成还是行重建。
 - **验收**：目标环境中 FILES 行悬停 P95 帧耗时 ≤ 8ms；关闭模糊时无变化。
+- **实测（2026-11-28，master/0.1.16，即本 Win10 VM，150% DPI，WARP + `COBDECK_FORCE_SOFTWARE=1`，毛玻璃窗口开）：**
+  - 同一窗口连续 15 s 在 FILES 行间移动指针（`SetCursorPos` 与 `mouse_event` 两种方式都试过，含 500 ms 慢速逐行跨越）：进程 CPU 增量 **0 ms**，`COBDECK_FRAME_TRACE` 只增加 1 帧。也就是说，在当前构建里悬停变化本身几乎不触发重绘，不存在「每次悬停一次整窗 WARP 光栅」的复现路径；悬浮高亮只在下一次其它原因的重绘（聚焦/截图/输出）时按当时的指针位置补画。
+  - 真正发生重绘时：`frame trace` 的元素构建 37–61 µs（远低于 8 ms），UI 线程单帧 CPU 0–15.6 ms；穷尽的重绘成本仍是整窗 WARP 合成（历史实测紧凑窗 ~84 ms、2400×1370 ~208 ms，见 `docs/PERF-NO-GPU-2026-11-12.md`），应用层无法按行消掉。
+  - 结论：GL-1 描述的现象在 master 上**无法复现**；它可能来自 0.1.15 打包版（早于 gpui-fast 换核/部分输入重绘修复）。没有足够证据支撑「软件渲染下把 hover 改成不透明填充」这类改变观感的改动，故本轮不改代码。
+- **状态**：已测量，待用户用 0.1.16+ 构建复测；若新构建仍卡，需要用户侧提供「连续鼠标移动 + 毛玻璃开/关」的录屏或按 `docs/PERF-VERIFY.md` 采集 `frame budget`/`frame trace`，再决定是否做不透明 hover 或限制重绘区域。
 
 ### GL-2 非毛玻璃下终端选中态不可见
 
@@ -306,8 +325,8 @@
 
 1. ~~**WS-1**：红色是否仍最高？~~ 已确认：是，只把绿色提到黄色之上（2026-11-27）。
 2. ~~**ED-2**：位移在用户侧观感为 1px，代码中是 2px 光标占位，与 DPI 缩放有关；修复以「文字不位移」为准即可。~~ 已按「文字不位移」完成（2026-11-28）：2px 逻辑宽度在 150% 下是 3 设备像素，看起来约 2px；现在光标不参与布局，文字不再位移。
-3. **GL-1**：优化范围仅 Win10 虚拟机，还是所有软件渲染（WARP/`COBDECK_FORCE_SOFTWARE`）环境？
-4. **ED-4**：语法高亮首批语言？（建议 Rust / JSON / TOML / Markdown / SQL。）
+3. **GL-1**：优化范围仅 Win10 虚拟机，还是所有软件渲染（WARP/`COBDECK_FORCE_SOFTWARE`）环境？——2026-11-28：先搁置；master 上尚未复现（见上），复现后按「所有软件渲染环境」统一处理，不做仅 Win10 的分支。
+4. ~~**ED-4**：语法高亮首批语言？~~ 已确认（2026-11-28）：Rust / JSON / TOML / Markdown / SQL，另有既有的 Python / Shell / C 家族。
 5. ~~**PN-1**：远程 pane 的路径是否必须实时跟随 `cd`？~~ 已决定整个需求不实施（2026-11-28）。
 6. **VT-1**：是否删除 alacritty 回退内核、只保留 libghostty-vt？取决于跨平台构建策略（见上）。
 
@@ -352,6 +371,25 @@
 - `cargo test --workspace`：全绿，`check-layers` OK（`cob-session` 57、`cobdeck` 341）。顺带修复了 `cob-session` 的 `conpty_resize_updates_dimensions_and_keeps_the_prompt`（见下）。
 - **附带修复（2026-11-28，`crates/cob-session/src/actor.rs`）**：该用例在 ghostty 分支断言「提示符起点必须进入回滚区」，但这只在本机 shell 屏幕上已有内容、缩列时确实发生滚屏时才成立；`pwsh -NoLogo` 的干净提示符缩到 12 列只是就地换行，`history_size == 0` 是正确结果（文字没有丢）。现在改为与 alacritty 分支同一语义：起点仍在首行即可；不在首行时才要求 `history_size > 0` 并能上滚找回。`cargo test -p cob-session --features vt-ghostty --lib`（连跑 3 次）与 `scripts/test.ps1 -Alacritty -Package cob-session` 均通过。
 - 验证截图与隔离状态在 `target/verify-b2/`，属构建产物，不进仓库。
+
+## 批次 4 实施记录（2026-11-28）
+
+代码改动（2 项，无新依赖；GL-1 只做了实测，未改代码）：
+
+| 项 | 文件 | 要点 |
+|----|------|------|
+| ED-3 | `apps/desktop/src/app/editor/mod.rs`、`app/editor/diff.rs` | `indent_guide_levels` 纯函数（2 空格一级、Tab 不计、上限 30）；编辑器每级 1px `absolute` 竖线，颜色 `theme.border_soft`，不参与布局/命中测试；Git diff 的独立行渲染器通过 `diff_indent_guides` 复用同一层级，放在两侧的横向滚动容器内 |
+| ED-4 | `apps/desktop/src/syntax.rs`、`apps/desktop/src/app/editor/mod.rs` | 新增 `Lang::Sql`（大小写不敏感关键字/类型、`--` 注释、单引号字符串）与 `Lang::Markdown`（标题/围栏/引用/行内代码）、TOML 表头着色；编辑器逐行扫描可见行，`merge_editor_highlights` 合并 token 前景色与查找/选区背景，保证 `StyledText` 区间有序不重叠 |
+
+验证：
+
+- `cargo test -p cobdeck --bins`：**346 passed、0 failed、3 ignored**（批次 3 为 341，新增 5 项：SQL、TOML 表头、Markdown、缩进级别、高亮合并）；`cargo fmt --all -- --check` 干净；`cargo check -p cobdeck --all-targets` 无新增警告。
+- 真实窗口（隔离 `COBDECK_STATE_DIR` 的 debug 实例，150% DPI，WARP，`target/verify-b4/`）：
+  - ED-4：`apps/desktop/src/syntax.rs` 打开后 `pub/use/fn/let` 为关键字色、`Range/SyntaxToken` 为类型色、`//!`/`///` 为注释色（`editor-syntax3.png`，放大 `editor-crop.png`）；`README.md` 标题与行内代码着色（`readme2.png`）。
+  - ED-3：`enum Lang` 成员行（4 空格）显示两条对齐竖线，颜色随主题（`indent-crop.png`）；GIT 面板打开的 `syntax.rs` 并排 diff 中，两侧同样显示——16 空格缩进的字符串列表出现 8 条等距竖线，随横向滚动与文字一起移动（`diff-start.png`、放大 `diff-guides2.png`）。diff 是独立行渲染器，原先确实没有竖线，本轮 `diff_indent_guides` 已补齐。
+  - GL-1：同一实例上连续 15 s 悬停 FILES 行，进程 CPU 0 ms、仅 1 帧；重绘时元素构建 37–61 µs、UI CPU 0–15.6 ms（详见上文 GL-1 实测）。
+- 验证期间**未触碰用户正在运行的打包版主进程**：测量实例是把 debug 二进制复制成 `target/verify-b4/cobdeck-verify-b4.exe` 后用独立 `COBDECK_STATE_DIR` 启动，关闭前核对进程路径只结束该 PID。
+- 验证截图与隔离状态在 `target/verify-b4/`，属构建产物，不进仓库。
 
 ## 相关文档
 
