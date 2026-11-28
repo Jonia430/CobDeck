@@ -213,7 +213,10 @@
 - **2026-11-27 的改动已回退（2026-11-28）**：当时把 watcher 合并窗口改成 40ms 静默 + 200ms 上限 + 64 路径批量阈值，解决的是"外部变动多快出现"，与本次澄清的需求不是同一件事；用户确认外部变动可手动刷新后，回退到原来的固定 200ms 合并，避免无必要的节奏变化。
 - **验收**：在 FILES 面板中新建文件/文件夹、删除、重命名、拖拽或粘贴移动后，树立即出现结果且新路径被选中；外部工具改动不要求即时出现。
 - **SSH 场景复核（2026-11-28）**：远程与本地走同一套 `TreeState` 与刷新函数；`RemoteFs` 的克隆共享同一条 `SshControl`，`list` 是实时 `readdir`（无缓存），因此应用内的删除/新建/重命名/移动在 SSH 下同样会自动刷新。真正的 SSH 差异是**没有 watcher**：在 SSH 终端里执行 `rm`/`touch`/`cp`，或服务器上其他程序改文件，都属于外部变动，只能手动刷新——符合澄清后的需求。另有设计边界：刷新只重列树中已加载的目录，且结果在树 generation 变化（如切换工作区）时被丢弃。
-- **拖拽移动（2026-11-28 补）**：FILES 的长按拖拽走 `handle_file_drop` → `paste_clipboard` → `run_paste`，与粘贴/移动共用同一条完成回调，因此同样会自动刷新目标目录与来源目录。补了一个 SSH 时序漏洞：拖到**折叠目录**时 `handle_file_drop` 先异步 `toggle_dir` 展开，SFTP 下移动可能先完成，而 `refresh_tree_dir` 的 `loaded` 守卫会让刷新被跳过，屏幕停在移动前的列表（需要手动刷新）。`run_paste` 完成后的目标/来源目录刷新改为 `refresh_tree_dir_force`，不受加载状态影响，也不再依赖两次异步请求的先后顺序。
+- **拖拽移动（2026-11-28 补）**：FILES 的长按拖拽走 `handle_file_drop` → `paste_clipboard` → `run_paste`，与粘贴/移动共用同一条完成回调，因此同样会自动刷新目标目录与来源目录。修了两个 SSH 问题：
+  1. **时序**：拖到折叠目录时 `handle_file_drop` 先异步 `toggle_dir` 展开，SFTP 下移动可能先完成，`refresh_tree_dir` 的 `loaded` 守卫会让刷新被跳过，屏幕停在移动前的列表。目标/来源目录刷新改为 `refresh_tree_dir_force`，不再依赖加载状态与两次异步请求的先后。
+  2. **根目录来源**：远程分支的来源目录循环跳过了空路径 `""`（工作区根目录），而本地分支还有 `reload_tree` 兜底。结果是"从根目录拖文件进子目录"时根目录不刷新，同一个文件在源、目标两处同时显示。远程分支现在对空路径也刷新（`refresh_tree_dir_force("")` → `reload_tree`），只与目标目录相同的情况才去重。
+  3. **刷新顺序**：补上根目录刷新后又出现"目标目录不刷新"。原因是 `reload_tree` 会递增 `tree.generation`，而 `apply_dir_refresh` 会丢弃 generation 已变化的结果——目标目录的刷新先发出，随后根目录的 `reload_tree` 把它作废。现在把目标与来源目录去重后统一处理：只要其中含根目录就先 `reload_tree` 一次，再逐个强制重列非空目录，保证所有目录刷新都基于新的 generation。
 - **状态**：已完成（2026-11-28）。应用内路径（删除/新建/重命名/粘贴/拖拽）复核完成；watcher 计时改动已回退。
 
 ---
@@ -249,7 +252,7 @@
 | SC-1 | `apps/desktop/src/app/scm.rs` | 删除状态文件名 `line_through()` |
 | WS-1 | `apps/desktop/src/app.rs`、`apps/desktop/src/app/shell.rs` | 优先级改为 红 > 绿 > 黄 > 灰；绿色固定 steady；测试与注释同步 |
 | ED-1 | `apps/desktop/src/app/editor/mod.rs` | `click_count >= 3` 选中整行（含换行） |
-| FS-1 | `apps/desktop/src/app/files.rs` | 拖拽/粘贴移动完成后，目标与来源目录改为 `refresh_tree_dir_force`（修复 SSH 下拖到折叠目录的刷新时序） |
+| FS-1 | `apps/desktop/src/app/files.rs` | 拖拽/粘贴移动完成后，目标与来源目录去重并强制重列；远程分支不跳过空路径来源；含根目录时先 `reload_tree` 再重列子目录（修复 SSH 的折叠目录时序、根目录不刷新、以及根目录 reload 作废目标刷新三个问题） |
 
 验证：
 

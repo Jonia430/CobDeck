@@ -1618,23 +1618,25 @@ impl CobDeckApp {
                 // lands. A guarded refresh would then be skipped and leave the
                 // pre-move entries on screen until a manual refresh, so the
                 // post-mutation refresh always re-lists.
-                if remote {
-                    this.refresh_tree_dir_force(&target_for_ui, cx);
-                    for dir in outcome.source_dirs {
-                        if !dir.is_empty() && dir != target_for_ui {
-                            this.refresh_tree_dir_force(&dir, cx);
-                        }
-                    }
-                } else {
+                //
+                // A root-level source (`""`) reloads the tree, and that bumps
+                // `tree.generation`; any directory refresh issued before it is
+                // discarded on arrival. Reload first, then re-list the
+                // directories, so a move out of the root does not cancel the
+                // target's refresh.
+                let mut dirs: Vec<String> = std::iter::once(target_for_ui.clone())
+                    .chain(outcome.source_dirs)
+                    .collect();
+                dirs.sort();
+                dirs.dedup();
+                let reload_root = dirs.iter().any(String::is_empty);
+                if !remote || reload_root {
                     this.reload_tree(cx);
-                    if !target_for_ui.is_empty() {
-                        this.refresh_tree_dir_force(&target_for_ui, cx);
-                    }
-                    for dir in outcome.source_dirs {
-                        if !dir.is_empty() {
-                            this.refresh_tree_dir_force(&dir, cx);
-                        }
-                    }
+                }
+                for dir in dirs.iter().filter(|dir| !dir.is_empty()) {
+                    this.refresh_tree_dir_force(dir, cx);
+                }
+                if !remote {
                     this.schedule_git_refresh(cx);
                 }
                 if let Some(first) = outcome.destinations.first() {
