@@ -95,7 +95,7 @@ reflow / flood 回归测试验证每次 resize 后每个编号恰好出现一次
 
 近期执行清单以 [docs/VSCODE-PARITY-TODO.md](docs/VSCODE-PARITY-TODO.md) 的 P0–P8 为准；长期路线：
 
-1. **编辑器体验**：鼠标 / Shift 选择的完善与自动滚动。
+1. **编辑器体验**：鼠标 / Shift 选择的完善与自动滚动；Markdown 预览与编辑器组件复用的评估见 [docs/GPUI-KIT.md](docs/GPUI-KIT.md)。
 2. **工作台细节**：可视化 known_hosts、OneKey 管理、更多 Agent 元数据。
 3. **远程增强**：ProxyJump、多跳、端口转发。
 4. **发布**：Windows 安装包、Linux 包、自动更新、CI 矩阵。

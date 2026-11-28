@@ -213,6 +213,7 @@
 - [x] 大文件/长行/图片的视口渲染与性能边界（2026-10-31：编辑器 100k 行上限 + 截断提示、单行 4,000 列裁切、图片 32 MB/32 MP 预览上限）。
 - [x] diff 编辑器的 staged 侧 undo、错误恢复与冲突提示（2026-10-31）。
 - [x] diff 内联逐块暂存/取消暂存（2026-11-28，需求 SC-2）：diff 中间分割线的还原箭头下方增加紧凑 `+`/`−`（按 VS Code 的操作条位置），`FileDiff::patch_for_hunk` + `cob-git::apply_index_hunk_patch`（本地）/`cob_gitcmd::apply`（SSH）写索引；冲突文件、比较视图不显示该按钮；Hunk 弹窗入口与 `HunkView` 模型整体删除。
+- [x] 按文件格式语法高亮（需求 ED-4，2026-11-28 已完成）：零依赖的按行扫描器，覆盖 Rust / Python / Shell / C 家族 / JSON / TOML / SQL / Markdown；后续可选的 tree-sitter / GPUI Kit highlighter 升级见 [GPUI-KIT.md](GPUI-KIT.md) 的 KIT-2。
 
 ## P5：验证与文档
 
