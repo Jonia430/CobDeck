@@ -1316,6 +1316,7 @@ impl CobDeckApp {
             let workspace_id = session.workspace_id.clone();
             let tab_id = session.tab_id.clone();
             let pane_id = session.pane_id.clone();
+            let menu_workspace_id = workspace_id.clone();
             let menu_tab_id = tab_id.clone();
             let menu_pane_id = pane_id.clone();
             let pane_id_for_click = pane_id.clone();
@@ -1352,9 +1353,17 @@ impl CobDeckApp {
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        // The row menu only exists inside the active workspace.
+                        // Another workspace's row is reached by its left click,
+                        // so a right click there consumes the event and shows
+                        // nothing rather than the blank-area menu behind it.
                         cx.stop_propagation();
+                        if this.workspaces.active_id() != Some(menu_workspace_id.as_str()) {
+                            return;
+                        }
                         this.open_context_menu(
                             ContextMenuTarget::Session {
+                                workspace_id: menu_workspace_id.clone(),
                                 tab_id: menu_tab_id.clone(),
                                 pane_id: menu_pane_id.clone(),
                             },
@@ -1607,10 +1616,9 @@ impl CobDeckApp {
             .sidebar_workspaces_height
             .clamp(MIN_WORKSPACE_LIST, workspace_max);
 
-        // Only the active workspace has a session list. Other workspaces keep
-        // their sessions alive in `spaces`; their state is summarised in the
-        // workspace row above instead of being listed here.
-        let sessions = self.active_workspace_sessions();
+        // The SESSIONS section normally lists only the active workspace; the
+        // right-click menu can widen it to every workspace of this host.
+        let sessions = self.sidebar_sessions(self.sessions_show_all);
 
         // The cursor indexes `sidebar_rows()`; both walk the hosts and their
         // workspaces in this exact order.
@@ -1892,30 +1900,40 @@ impl CobDeckApp {
             );
 
         let mut session_rows = Vec::new();
+        let show_all = self.sessions_show_all;
         for session in &sessions {
             let workspace_id = session.workspace_id.clone();
             let tab_id = session.tab_id.clone();
             let pane_id = session.pane_id.clone();
+            let menu_workspace_id = workspace_id.clone();
             let menu_tab_id = tab_id.clone();
             let menu_pane_id = pane_id.clone();
             let active = session.active;
             let status = session.status;
             let finished_unread = session.finished_unread;
             let tab_index = session.tab_index;
-            let drop_target = self
-                .sidebar_drop_target
-                .as_ref()
-                .filter(|_| cx.has_active_drag())
-                .and_then(|target| match target {
-                    SidebarDropTarget::Session {
-                        workspace_id,
-                        pane_id,
-                        after_target,
-                    } if workspace_id == &session.workspace_id && pane_id == &session.pane_id => {
-                        Some(*after_target)
-                    }
-                    _ => None,
-                });
+            // While the list spans workspaces it is a navigation view, not the
+            // session reorder surface: dragging between workspaces is not a
+            // meaningful move, so rows do not accept drops at all.
+            let drop_target = if show_all {
+                None
+            } else {
+                self.sidebar_drop_target
+                    .as_ref()
+                    .filter(|_| cx.has_active_drag())
+                    .and_then(|target| match target {
+                        SidebarDropTarget::Session {
+                            workspace_id,
+                            pane_id,
+                            after_target,
+                        } if workspace_id == &session.workspace_id
+                            && pane_id == &session.pane_id =>
+                        {
+                            Some(*after_target)
+                        }
+                        _ => None,
+                    })
+            };
             let is_drop_target = drop_target.is_some();
             let drop_after = drop_target;
             let drag = SidebarDragItem::Session {
@@ -1945,6 +1963,17 @@ impl CobDeckApp {
                     .text_color(rgba(color))
                     .child(name)
             });
+            // The whole-host view marks every row with its workspace, so a
+            // session can be found without switching workspaces first.
+            let workspace_name = self
+                .workspaces
+                .get(&workspace_id)
+                .map(|workspace| workspace.name.clone());
+            let workspace_label = if show_all {
+                workspace_name.clone()
+            } else {
+                None
+            };
 
             session_rows.push(
                 kit::row(
@@ -1962,64 +1991,74 @@ impl CobDeckApp {
                 .when(is_drop_target, |this| {
                     this.bg(rgba(self.theme.accent_bg_dim))
                 })
-                .on_drag(drag, move |drag, _offset, _window, cx| {
-                    let _ = drag_entity.update(cx, |this, cx| {
-                        this.set_sidebar_drop_target(None, cx);
-                    });
-                    cx.new(|_| SidebarDragGhost {
-                        label: drag.label().clone(),
-                        theme: drag_theme.clone(),
+                .when(!show_all, |row| {
+                    row.on_drag(drag, move |drag, _offset, _window, cx| {
+                        let _ = drag_entity.update(cx, |this, cx| {
+                            this.set_sidebar_drop_target(None, cx);
+                        });
+                        cx.new(|_| SidebarDragGhost {
+                            label: drag.label().clone(),
+                            theme: drag_theme.clone(),
+                        })
                     })
+                    .on_drag_move::<SidebarDragItem>(move |event, _window, cx| {
+                        let over_target = event.bounds.contains(&event.event.position);
+                        let target = match event.drag(cx) {
+                            SidebarDragItem::Session {
+                                workspace_id,
+                                pane_id,
+                                ..
+                            } if over_target
+                                && workspace_id == &target_workspace
+                                && pane_id != &target_pane =>
+                            {
+                                Some(SidebarDropTarget::Session {
+                                    workspace_id: target_workspace.clone(),
+                                    pane_id: target_pane.clone(),
+                                    after_target: event.event.position.y >= event.bounds.center().y,
+                                })
+                            }
+                            _ => None,
+                        };
+                        let _ = drop_entity.update(cx, |this, cx| match target {
+                            Some(target) => this.set_sidebar_drop_target(Some(target), cx),
+                            None => this.clear_sidebar_drop_target_for(&row_target, cx),
+                        });
+                    })
+                    .on_drop(cx.listener(
+                        move |this, drag: &SidebarDragItem, _window, cx| {
+                            this.drop_sidebar_drag_on(
+                                drag,
+                                SidebarDropTarget::Session {
+                                    workspace_id: drop_target_workspace.clone(),
+                                    pane_id: drop_target_pane.clone(),
+                                    after_target: false,
+                                },
+                                cx,
+                            );
+                        },
+                    ))
                 })
-                .on_drag_move::<SidebarDragItem>(move |event, _window, cx| {
-                    let over_target = event.bounds.contains(&event.event.position);
-                    let target = match event.drag(cx) {
-                        SidebarDragItem::Session {
-                            workspace_id,
-                            pane_id,
-                            ..
-                        } if over_target
-                            && workspace_id == &target_workspace
-                            && pane_id != &target_pane =>
-                        {
-                            Some(SidebarDropTarget::Session {
-                                workspace_id: target_workspace.clone(),
-                                pane_id: target_pane.clone(),
-                                after_target: event.event.position.y >= event.bounds.center().y,
-                            })
-                        }
-                        _ => None,
-                    };
-                    let _ = drop_entity.update(cx, |this, cx| match target {
-                        Some(target) => this.set_sidebar_drop_target(Some(target), cx),
-                        None => this.clear_sidebar_drop_target_for(&row_target, cx),
-                    });
-                })
-                .on_drop(
-                    cx.listener(move |this, drag: &SidebarDragItem, _window, cx| {
-                        this.drop_sidebar_drag_on(
-                            drag,
-                            SidebarDropTarget::Session {
-                                workspace_id: drop_target_workspace.clone(),
-                                pane_id: drop_target_pane.clone(),
-                                after_target: false,
-                            },
-                            cx,
-                        );
-                    }),
-                )
                 .tooltip({
                     // The row truncates a long agent topic; the tooltip carries
                     // the full title so nothing is lost. Scrolling the title
                     // would animate a list row, which this app deliberately
                     // does not do.
                     let title = session.title.clone();
-                    let detail = format!(
-                        "{} {} · {}",
-                        self.tr("Tab", "标签"),
-                        tab_index,
-                        self.tr_status(status)
-                    );
+                    let detail = match workspace_name.as_deref() {
+                        Some(workspace) if show_all => format!(
+                            "{workspace} · {} {} · {}",
+                            self.tr("Tab", "标签"),
+                            tab_index,
+                            self.tr_status(status)
+                        ),
+                        _ => format!(
+                            "{} {} · {}",
+                            self.tr("Tab", "标签"),
+                            tab_index,
+                            self.tr_status(status)
+                        ),
+                    };
                     let tooltip_theme = self.theme.clone();
                     move |_window, cx| {
                         let lines = vec![title.clone(), detail.clone()];
@@ -2038,9 +2077,17 @@ impl CobDeckApp {
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        // The row menu only exists inside the active workspace.
+                        // Another workspace's row is reached by its left click,
+                        // so a right click there consumes the event and shows
+                        // nothing rather than the blank-area menu behind it.
                         cx.stop_propagation();
+                        if this.workspaces.active_id() != Some(menu_workspace_id.as_str()) {
+                            return;
+                        }
                         this.open_context_menu(
                             ContextMenuTarget::Session {
+                                workspace_id: menu_workspace_id.clone(),
                                 tab_id: menu_tab_id.clone(),
                                 pane_id: menu_pane_id.clone(),
                             },
@@ -2074,6 +2121,18 @@ impl CobDeckApp {
                         .child(session.title.clone()),
                 )
                 .children(agent_badge)
+                .when_some(workspace_label, |this, label| {
+                    this.child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(64.0))
+                            .overflow_hidden()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgba(self.theme.dim))
+                            .child(label),
+                    )
+                })
                 .when_some(drop_after, |this, after_target| {
                     this.child(self.sidebar_insertion_line(after_target))
                 })
@@ -2081,7 +2140,15 @@ impl CobDeckApp {
             );
         }
 
-        let has_panes = self.layout.tabs.iter().any(|tab| !tab.leaves().is_empty());
+        let has_panes = self.layout.tabs.iter().any(|tab| !tab.leaves().is_empty())
+            || (self.sessions_show_all
+                && self
+                    .spaces
+                    .values()
+                    .any(|space| space.layout.tabs.iter().any(|tab| !tab.leaves().is_empty())));
+        // The whole-host view lists Agent sessions only, so its empty state is
+        // always the quiet "panes exist but no agent" form.
+        let shows_terminals = !self.sessions_show_all && show_terminals;
         let session_empty = if active_workspace_id.is_none() {
             Some(
                 div()
@@ -2092,7 +2159,7 @@ impl CobDeckApp {
                     .child(self.tr("no workspace", "没有工作区"))
                     .into_any_element(),
             )
-        } else if sessions.is_empty() && !show_terminals && has_panes {
+        } else if sessions.is_empty() && !shows_terminals && has_panes {
             None
         } else if sessions.is_empty() {
             Some(
@@ -2103,15 +2170,16 @@ impl CobDeckApp {
                     .flex_col()
                     .items_start()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(self.theme.dim))
-                            .child(self.tr(
+                    .child(div().text_xs().text_color(rgba(self.theme.dim)).child(
+                        if self.sessions_show_all {
+                            self.tr("No sessions on this host yet.", "该主机还没有会话。")
+                        } else {
+                            self.tr(
                                 "This workspace has no sessions yet.",
                                 "这个工作区还没有会话。",
-                            )),
-                    )
+                            )
+                        },
+                    ))
                     .child(
                         kit::button(
                             div().id("new-session-empty"),
@@ -2233,6 +2301,22 @@ impl CobDeckApp {
                     .flex_col()
                     .gap_1()
                     .py_1()
+                    // Blank-area menu: widen the list to the whole host or
+                    // narrow it back to the current workspace. Session rows
+                    // stop propagation, so their own menu still wins.
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_context_menu(
+                                ContextMenuTarget::SessionArea,
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .children(session_rows)
                     .children(session_empty),
             )

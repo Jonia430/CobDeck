@@ -1279,11 +1279,17 @@ enum ContextMenuTarget {
         host: Option<String>,
         id: String,
     },
-    /// Right click on a session row in the active workspace.
+    /// Right click on a session row. `workspace_id` identifies the row's
+    /// workspace, which is not necessarily the active one while the SESSIONS
+    /// section shows every workspace.
     Session {
+        workspace_id: String,
         tab_id: String,
         pane_id: String,
     },
+    /// Right click on the blank part of the SESSIONS list: switch between
+    /// showing the active workspace's sessions and the whole host's.
+    SessionArea,
     /// Right click on a group row. `host` is `None` in a local window.
     Group {
         host: Option<String>,
@@ -2283,6 +2289,10 @@ pub struct CobDeckApp {
     prefix_chord: Option<String>,
     prefix_since: Instant,
     sidebar_open: bool,
+    /// The SESSIONS section lists every workspace of the active host instead
+    /// of only the active workspace. Runtime-only: every launch starts with
+    /// the current workspace, matching the rest of the sidebar.
+    sessions_show_all: bool,
     agents: Vec<AgentView>,
     agents_scanning: bool,
     remote_agents: Vec<AgentView>,
@@ -2793,6 +2803,55 @@ impl CobDeckApp {
         )
     }
 
+    /// Session rows for the SESSIONS section. With `all`, the stashed
+    /// workspaces of the active host follow the active workspace's rows in
+    /// sidebar order, and **only Agent sessions** are listed: the list is an
+    /// agent monitor, so plain terminal panes stay out even in workspaces that
+    /// have "show terminals" turned on. Their panes are live but off screen,
+    /// and a row is navigation-only (left click switches workspace).
+    /// Background hosts keep no live panes and are not included.
+    fn sidebar_sessions(&self, all: bool) -> Vec<SidebarSession> {
+        if !all {
+            return self.active_workspace_sessions();
+        }
+        let Some(active) = self.workspaces.active() else {
+            return Vec::new();
+        };
+        // `show_terminals = false` for every workspace: plain panes never enter
+        // the whole-host view, whatever each workspace's toggle says.
+        let mut sessions = collect_sidebar_sessions(
+            &self.theme,
+            &active.id,
+            &self.layout,
+            Some(&self.panes),
+            None,
+            active.session_order(),
+            true,
+            false,
+        );
+        let active_id = active.id.clone();
+        for workspace in self.workspaces.workspaces() {
+            if workspace.id == active_id {
+                continue;
+            }
+            let Some(space) = self.spaces.get(&workspace.id) else {
+                continue;
+            };
+            let mut more = collect_sidebar_sessions(
+                &self.theme,
+                &workspace.id,
+                &space.layout,
+                Some(&space.panes),
+                None,
+                workspace.session_order(),
+                false,
+                false,
+            );
+            sessions.append(&mut more);
+        }
+        sessions
+    }
+
     /// `· user@host[:port]` for the active host of a remote window, `None`
     /// locally. Host identity is the window's, not a pane's; a multi-host
     /// window shows the host it is currently displaying.
@@ -3050,6 +3109,7 @@ impl CobDeckApp {
             prefix_chord: None,
             prefix_since: Instant::now(),
             sidebar_open: true,
+            sessions_show_all: false,
             agents: Vec::new(),
             agents_scanning: false,
             remote_agents: Vec::new(),

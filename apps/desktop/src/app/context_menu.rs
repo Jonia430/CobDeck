@@ -22,7 +22,7 @@ fn context_menu_size(target: &ContextMenuTarget, editor_count: usize) -> (f32, f
         ContextMenuTarget::Tab(_) => (210.0, 210.0),
         ContextMenuTarget::Workspace { .. } => (220.0, 220.0),
         ContextMenuTarget::Group { .. } => (210.0, 92.0),
-        ContextMenuTarget::Session { .. } => (198.0, 62.0),
+        ContextMenuTarget::Session { .. } | ContextMenuTarget::SessionArea => (198.0, 62.0),
         ContextMenuTarget::WorkspaceArea => (198.0, 138.0),
         ContextMenuTarget::Host(_) => (210.0, 232.0),
         ContextMenuTarget::AgentStatusLegend => (210.0, 160.0),
@@ -307,7 +307,17 @@ impl CobDeckApp {
                     cx,
                 ));
             }
-            ContextMenuTarget::Session { tab_id, pane_id } => {
+            ContextMenuTarget::Session {
+                workspace_id,
+                tab_id,
+                pane_id,
+            } => {
+                // Only the active workspace has a row menu. A session from
+                // another workspace is reached by its left click, which
+                // switches there; right-clicking such a row opens nothing.
+                if self.workspaces.active_id() != Some(workspace_id.as_str()) {
+                    return div().into_any_element();
+                }
                 let exists = self
                     .layout
                     .tab(tab_id)
@@ -322,6 +332,23 @@ impl CobDeckApp {
                     true,
                     move |this, _window, cx| {
                         this.close_pane(&pane_for_close, cx);
+                    },
+                    cx,
+                ));
+            }
+            ContextMenuTarget::SessionArea => {
+                let all = self.sessions_show_all;
+                items.push(self.context_item(
+                    "ctx-sessions-scope",
+                    if all {
+                        self.tr("Show current workspace only", "仅显示当前工作区")
+                    } else {
+                        self.tr("Show all sessions", "显示全部会话")
+                    },
+                    false,
+                    move |this, _window, cx| {
+                        this.sessions_show_all = !all;
+                        cx.notify();
                     },
                     cx,
                 ));
