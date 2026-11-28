@@ -137,7 +137,6 @@ impl CobDeckApp {
             file_dialog: self.file_dialog.is_some(),
             context_menu: self.context_menu.is_some(),
             custom_agent_form: self.custom_agent_form.is_some(),
-            hunks: self.hunks.is_some(),
             rename: self.rename.is_some(),
             settings_dropdown: self.settings_dropdown.is_some(),
             settings: self.show_settings,
@@ -1366,7 +1365,6 @@ mod tests {
             (|s| s.file_dialog = true, FileDialog),
             (|s| s.context_menu = true, ContextMenu),
             (|s| s.custom_agent_form = true, CustomAgentForm),
-            (|s| s.hunks = true, Hunks),
             (|s| s.rename = true, Rename),
             (|s| s.settings_dropdown = true, SettingsDropdown),
             (|s| s.settings = true, Settings),
@@ -1390,7 +1388,7 @@ mod tests {
         unique.dedup();
         assert_eq!(
             unique.len(),
-            24,
+            23,
             "every modal variant needs exactly one flag and one case"
         );
     }
@@ -1534,13 +1532,6 @@ mod tests {
                     s.settings = true;
                 },
                 CustomAgentForm,
-            ),
-            (
-                |s| {
-                    s.hunks = true;
-                    s.rename = true;
-                },
-                Hunks,
             ),
             (
                 |s| {

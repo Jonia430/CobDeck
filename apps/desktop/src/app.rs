@@ -30,8 +30,7 @@ use cob_fs::{
 };
 use cob_git::{
     CommitOptions, ConflictSide, DiffRow, DiffRowKind, FileDiff, GitBranch, GitCommit, GitDiff,
-    GitFile, GitHunk, GitOperation, GitRepo, GitStash, GitStatus, parse_branches, parse_hunks,
-    parse_log, parse_status,
+    GitFile, GitOperation, GitRepo, GitStash, GitStatus, parse_branches, parse_log, parse_status,
 };
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use cob_remote::{RemoteDirEntry, RemoteFs, RemoteFsError};
@@ -275,7 +274,6 @@ pub(super) enum KeyboardOwner {
     Rename,
     AgentExplain,
     Settings,
-    Hunks,
     CustomAgentForm,
     StartupRemote,
     SettingsDropdown,
@@ -318,7 +316,6 @@ impl KeyboardOwner {
             | Rename
             | AgentExplain
             | Settings
-            | Hunks
             | CustomAgentForm
             | StartupRemote
             | ShortcutRecording => true,
@@ -356,7 +353,6 @@ pub(super) struct ModalSurfaces {
     pub file_dialog: bool,
     pub context_menu: bool,
     pub custom_agent_form: bool,
-    pub hunks: bool,
     pub rename: bool,
     pub settings_dropdown: bool,
     pub settings: bool,
@@ -412,8 +408,6 @@ impl ModalSurfaces {
             ContextMenu
         } else if self.custom_agent_form {
             CustomAgentForm
-        } else if self.hunks {
-            Hunks
         } else if self.rename {
             Rename
         } else if self.settings_dropdown {
@@ -483,78 +477,6 @@ struct BackupFile {
 struct RemoteGit {
     control: SshControl,
     root: String,
-}
-
-struct HunkView {
-    path: String,
-    staged: bool,
-    hunks: Vec<GitHunk>,
-    /// Split, classified previews for the hunks modal. The dialog paints every
-    /// frame while it is open; splitting and copying every body line each time
-    /// was pure waste, so the preview is built once with the view.
-    previews: Vec<HunkPreview>,
-    remote: Option<RemoteGit>,
-    repo_root: PathBuf,
-}
-
-impl HunkView {
-    fn new(
-        path: String,
-        staged: bool,
-        hunks: Vec<GitHunk>,
-        repo_root: PathBuf,
-        remote: Option<RemoteGit>,
-    ) -> Self {
-        let previews = hunks.iter().map(HunkPreview::new).collect();
-        Self {
-            path,
-            staged,
-            hunks,
-            previews,
-            remote,
-            repo_root,
-        }
-    }
-}
-
-/// Body lines of one hunk as the hunks modal shows them.
-struct HunkPreview {
-    /// Shared strings so a repaint does not copy the body text again.
-    lines: Vec<(HunkPreviewKind, SharedString)>,
-    /// Body lines the preview leaves out.
-    hidden: usize,
-}
-
-/// Body lines shown per hunk before the modal collapses the rest.
-const HUNK_PREVIEW_LINES: usize = 12;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HunkPreviewKind {
-    Added,
-    Removed,
-    Context,
-}
-
-impl HunkPreview {
-    fn new(hunk: &GitHunk) -> Self {
-        let mut lines = Vec::new();
-        let mut hidden = 0;
-        for (index, line) in hunk.body().lines().enumerate() {
-            if index >= HUNK_PREVIEW_LINES {
-                hidden += 1;
-                continue;
-            }
-            let kind = if line.starts_with('+') {
-                HunkPreviewKind::Added
-            } else if line.starts_with('-') {
-                HunkPreviewKind::Removed
-            } else {
-                HunkPreviewKind::Context
-            };
-            lines.push((kind, line.to_string().into()));
-        }
-        Self { lines, hidden }
-    }
 }
 
 /// The dock's file tree. A window is either local or remote, so one tree
@@ -730,8 +652,12 @@ struct ReplaceUndoEntry {
 /// is irreversible, so the ↺ buttons only open the dialog.
 #[derive(Clone)]
 struct PendingDiscard {
-    path: String,
-    /// `true` when the file came from the staged list: unstage it as well.
+    /// Files the confirmation will discard. A file row passes one path; a
+    /// folder row passes every changed file under it.
+    paths: Vec<String>,
+    /// What the dialog names: the file path, or the folder prefix.
+    label: String,
+    /// `true` when the entries came from the staged list: unstage them as well.
     staged: bool,
 }
 
@@ -1649,7 +1575,6 @@ struct GitRowIds {
     badge: SharedString,
     /// `stage` for an unstaged row, `unstage` for a staged one.
     primary: SharedString,
-    hunks: SharedString,
     discard: SharedString,
     /// Resolve buttons, painted only on a merge-conflict row.
     ours: Option<SharedString>,
@@ -1660,16 +1585,14 @@ impl GitRowIds {
     fn new(kind: ScmSectionKind, path: &str) -> Self {
         let section = kind.id();
         let merge = kind == ScmSectionKind::Merge;
-        let (primary, hunks, discard) = if kind == ScmSectionKind::Staged {
+        let (primary, discard) = if kind == ScmSectionKind::Staged {
             (
                 format!("git-unstage-{path}"),
-                format!("git-hunks-{path}"),
                 format!("git-discard-staged-{path}"),
             )
         } else {
             (
                 format!("git-stage-{section}-{path}"),
-                format!("git-hunks-{section}-{path}"),
                 format!("git-discard-{section}-{path}"),
             )
         };
@@ -1678,7 +1601,6 @@ impl GitRowIds {
             row: SharedString::new(format!("git-{section}-{path}")),
             badge: SharedString::new(format!("git-status-{section}-{path}")),
             primary: SharedString::new(primary),
-            hunks: SharedString::new(hunks),
             discard: SharedString::new(discard),
             ours: merge.then(|| SharedString::new(format!("git-ours-{path}"))),
             theirs: merge.then(|| SharedString::new(format!("git-theirs-{path}"))),
@@ -2427,8 +2349,6 @@ pub struct CobDeckApp {
     /// changes, not on every painted frame. The cached blocks already carry
     /// their inline emphasis, link targets and code tokens.
     markdown_cache: markdown::PreviewCache,
-    /// Scroll position of the hunk staging dialog's list.
-    hunk_scroll: ScrollHandle,
     find: FindState,
     /// The byte range the active IME composition owns, tagged with the buffer
     /// state it was written into; see [`EditorImeMark`].
@@ -2522,9 +2442,6 @@ pub struct CobDeckApp {
     git_tree_collapsed: HashSet<String>,
     remote_git: Option<RemoteGit>,
     remote_git_generation: u64,
-    hunks: Option<HunkView>,
-    /// Keyboard selection inside the hunk dialog (Up/Down + Enter).
-    hunk_selection: usize,
     palette_open: bool,
     palette_input: Entity<TextField>,
     palette_query: String,
@@ -2975,7 +2892,6 @@ impl CobDeckApp {
         // A screen of overdraw above and below keeps the preview from popping
         // in while the wheel moves.
         let preview_list = ListState::new(0, ListAlignment::Top, px(600.0));
-        let hunk_scroll = ScrollHandle::new();
         let git_message = cx.new(|cx| TextField::new("", "commit message", false, cx).multiline());
         git_message.update(cx, |field, cx| {
             field.set_wrap_width((settings.dock_width - 16.0).max(120.0), cx);
@@ -3188,7 +3104,6 @@ impl CobDeckApp {
             // WARP redraws the whole window on the CPU; transitions only add
             // frames the machine cannot afford.
             motion_degraded: crate::gpu::is_software(),
-            hunk_scroll,
             find: FindState {
                 open: false,
                 replace_open: false,
@@ -3251,8 +3166,6 @@ impl CobDeckApp {
             git_tree_collapsed: HashSet::new(),
             remote_git: None,
             remote_git_generation: 0,
-            hunks: None,
-            hunk_selection: 0,
             palette_open: false,
             palette_input,
             palette_query: String::new(),
@@ -3587,7 +3500,10 @@ impl CobDeckApp {
     /// actually active. Every other field of the snapshot is shared, so this
     /// only replaces the `Arc` when the glass state changed.
     fn sync_theme_glass(&mut self) {
-        self.theme = self.theme.with_glass(self.glass_alpha());
+        let selection_opaque = self.editor_surface().is_none() || !self.settings.window_blur;
+        self.theme = self
+            .theme
+            .with_material(self.glass_alpha(), selection_opaque);
     }
 
     /// Chrome background: the theme colour, made translucent while the window
@@ -3739,7 +3655,11 @@ impl CobDeckApp {
     /// `wanted` is what the theme and the user asked for; the platform picks
     /// how to deliver it (see [`crate::backdrop`]). `backdrop_active` records
     /// what it actually did, and that is what chrome painting reads.
-    fn sync_window_material(&mut self, window: &Window) {
+    /// Push the window material and report whether the result changed. The
+    /// terminal style (frosted surface, selection fill) depends on the *actual*
+    /// backdrop result, which is only known after the platform call here, so
+    /// the caller must re-push styles when this returns true.
+    fn sync_window_material(&mut self, window: &Window) -> bool {
         // At 100% the planes are opaque, so the platform backdrop would be
         // invisible work (and on Windows keeps the acrylic path off the fast
         // flip model). Matching ELY: full opacity means no blur. A platform
@@ -3760,7 +3680,9 @@ impl CobDeckApp {
         }
         // After the platform call, so chrome painting and kit state fills both
         // follow what the window actually got rather than what was requested.
+        let glass_before = self.theme.glass();
         self.sync_theme_glass();
+        glass_before != self.theme.glass()
     }
 }
 
@@ -3981,7 +3903,17 @@ impl Render for CobDeckApp {
             window.set_window_title(&os_title);
             self.os_title = Some(os_title);
         }
-        self.sync_window_material(window);
+        if self.sync_window_material(window) {
+            // The terminal style depends on whether the backdrop actually took
+            // effect, which is only known after the platform call above. Push
+            // it after this frame instead of mutating child views mid-render.
+            let app = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                if let Some(app) = app.upgrade() {
+                    let _ = app.update(cx, |this, cx| this.apply_terminal_style(cx));
+                }
+            });
+        }
         self.handle_window_autosave(window, cx);
         self.refresh_editor_metrics(window);
         self.sync_editor_scrollbar_activity(cx);
@@ -4086,7 +4018,6 @@ impl Render for CobDeckApp {
             .custom_agent_form
             .is_some()
             .then(|| self.custom_agent_modal(cx));
-        let hunk_modal = self.hunks.is_some().then(|| self.hunk_modal(cx));
         let settings_modal = self.show_settings.then(|| self.settings_modal(window, cx));
         let reset_settings_modal = self
             .pending_settings_reset
@@ -4195,7 +4126,6 @@ impl Render for CobDeckApp {
             .children(discard_modal.map(dialog_scope))
             .children(move_conflict_modal.map(dialog_scope))
             .children(file_dialog_modal.map(dialog_scope))
-            .children(hunk_modal.map(dialog_scope))
             .children(settings_modal.map(dialog_scope))
             .children(reset_settings_modal.map(dialog_scope))
             .children(explain_modal.map(dialog_scope))
@@ -5062,7 +4992,6 @@ mod tests {
             KeyboardOwner::Palette,
             KeyboardOwner::SshForm,
             KeyboardOwner::WorkspaceInput,
-            KeyboardOwner::Hunks,
             KeyboardOwner::AppCloseConfirm,
             KeyboardOwner::TerminalCloseConfirm,
         ] {
@@ -5150,12 +5079,10 @@ mod tests {
             changes.row.as_ref(),
             changes.badge.as_ref(),
             changes.primary.as_ref(),
-            changes.hunks.as_ref(),
             changes.discard.as_ref(),
             staged.row.as_ref(),
             staged.badge.as_ref(),
             staged.primary.as_ref(),
-            staged.hunks.as_ref(),
             staged.discard.as_ref(),
             merge.row.as_ref(),
             merge.badge.as_ref(),

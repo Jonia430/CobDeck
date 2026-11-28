@@ -27,6 +27,12 @@ impl CobDeckApp {
         // Without the frosted surface the pane well is the opaque window
         // background, so the terminal knows exactly what is behind it.
         style.behind = (!style.frosted_panes).then_some(self.theme.bg);
+        // A frosted pane separates the selection from the desktop behind it;
+        // an opaque pane (or a window that only shows clear glass) does not, so
+        // the fill is strengthened there.
+        style.selection_bg = self
+            .theme
+            .selection_fill(style.frosted_panes && self.settings.window_blur);
         style.selection_action = self.settings.terminal_selection;
         style.right_click_action = self.settings.terminal_right_click;
         style.middle_click_action = self.settings.terminal_middle_click;
@@ -38,7 +44,7 @@ impl CobDeckApp {
     }
 
     /// Push the current style to every pane, including stashed workspaces.
-    fn apply_terminal_style(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn apply_terminal_style(&mut self, cx: &mut Context<Self>) {
         let style = self.terminal_style();
         for pane in self.panes.values() {
             pane.view
@@ -510,6 +516,9 @@ impl CobDeckApp {
                 // blur switch either, so a stale click must not record it.
                 if self.settings.window_material && material_supported {
                     self.settings.window_blur = !self.settings.window_blur;
+                    // Clear glass changes how the selection reads against the
+                    // pane, so the terminal style must follow immediately.
+                    self.apply_terminal_style(cx);
                 }
             }
             SettingsToggle::ClearAcrylic => {

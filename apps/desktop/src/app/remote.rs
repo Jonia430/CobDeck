@@ -698,6 +698,18 @@ impl CobDeckApp {
         });
     }
 
+    /// The default title for a new SSH pane: the remote shell's name, the same
+    /// way a local pane is named after its shell. The host is still named by
+    /// the window title and the host row, so the sidebar does not repeat
+    /// `user@host` on every session row.
+    pub(super) fn remote_shell_title(&self) -> String {
+        self.remote
+            .as_ref()
+            .map(|remote| remote.shell.clone())
+            .filter(|shell| !shell.is_empty())
+            .unwrap_or_else(|| "ssh".to_string())
+    }
+
     fn build_remote_pane(
         &mut self,
         pane_id: String,
@@ -722,7 +734,7 @@ impl CobDeckApp {
         // UI theme; give the actor the active palette before its first frame.
         handle.set_palette(self.theme.terminal());
         handle.set_frame_interval(crate::gpu::frame_interval());
-        let title = self.unique_title(handle.label());
+        let title = self.unique_title(&self.remote_shell_title());
         let kind = handle.kind();
         // Seed suggestions from the commands the user already ran on this host.
         self.import_remote_history(&control);

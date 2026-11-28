@@ -171,7 +171,7 @@ fn diff_newline_block(theme: &theme::ThemeSnapshot) -> AnyElement {
         .w(px(6.0))
         .h(crate::ui::ui_size(15.0))
         .flex_shrink_0()
-        .bg(rgba(theme.selection_bg))
+        .bg(rgba(theme.selection()))
         .into_any_element()
 }
 
@@ -223,7 +223,7 @@ fn diff_cell_text(
                 .w(px(6.0))
                 .h(crate::ui::ui_size(15.0))
                 .flex_shrink_0()
-                .bg(rgba(theme.selection_bg)),
+                .bg(rgba(theme.selection())),
         );
     }
     cell.into_any_element()
@@ -1067,6 +1067,145 @@ impl CobDeckApp {
         self.diff_focus_hunk(next, cx);
     }
 
+    /// Stage one change block from the inline action bar, or unstage it when
+    /// the tab shows the staged side. The patch comes from the `FileDiff`, so
+    /// it is bound to the path and side it was built from; local and SSH
+    /// workspaces share the `cob_gitcmd::apply` shape.
+    pub(in crate::app) fn diff_apply_hunk(
+        &mut self,
+        view: &Rc<RefCell<DiffView>>,
+        hunk_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        // Locate by identity, not tab position: the tab order can change
+        // between the paint and the click.
+        if !self.editors.iter().any(|file| {
+            file.diff
+                .as_ref()
+                .is_some_and(|shown| Rc::ptr_eq(shown, view))
+        }) {
+            return;
+        }
+        let view = view.clone();
+        let (path, orig_path, staged, remote, repo_root, patch) = {
+            let borrowed = view.borrow();
+            if borrowed.busy || borrowed.diff.is_comparison {
+                return;
+            }
+            if borrowed.diff.hunks.get(hunk_index).is_none() {
+                return;
+            }
+            (
+                borrowed.diff.path.clone(),
+                borrowed.orig_path.clone(),
+                borrowed.diff.staged,
+                borrowed.remote.clone(),
+                borrowed.repo_root.clone(),
+                borrowed.diff.patch_for_hunk(hunk_index),
+            )
+        };
+        let patch = match patch {
+            Ok(patch) => patch,
+            Err(error) => {
+                view.borrow_mut().error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        if self.diff_path_conflicted(&path) {
+            view.borrow_mut().error = Some(
+                self.tr(
+                    "This file has unresolved conflicts. Resolve them before staging hunks.",
+                    "该文件存在未解决的冲突，请先解决冲突再暂存改动。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        {
+            let mut borrowed = view.borrow_mut();
+            borrowed.busy = true;
+            borrowed.error = None;
+        }
+        cx.notify();
+
+        // A staged diff unstages from the index; an unstaged one stages.
+        let reverse = staged;
+        let Some(remote) = remote else {
+            self.run_local_git_job(
+                move || {
+                    let repo = GitRepo::new(&repo_root).map_err(|error| error.to_string())?;
+                    repo.apply_index_hunk_patch(&patch, reverse)
+                        .map_err(|error| error.to_string())
+                },
+                move |this, result, cx| match result {
+                    Ok(()) => {
+                        this.refresh_git(cx);
+                        this.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
+                    }
+                    Err(error) => {
+                        let message = this.diff_revert_error(&error);
+                        let mut borrowed = view.borrow_mut();
+                        borrowed.busy = false;
+                        borrowed.error = Some(message);
+                    }
+                },
+                cx,
+            );
+            return;
+        };
+
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let command = cob_gitcmd::apply(&remote.root, true, reverse).shell(shq);
+            let result = remote
+                .control
+                .exec_with_stdin(
+                    &command,
+                    patch.as_bytes(),
+                    Duration::from_secs(20),
+                    64 * 1024,
+                )
+                .await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let outcome = match result {
+                Ok(output)
+                    if !output.timed_out
+                        && output.stderr.is_empty()
+                        && output.exit_status.unwrap_or(0) == 0 =>
+                {
+                    Ok(())
+                }
+                Ok(output) => Err(if output.stderr.is_empty() {
+                    "remote git apply failed".to_string()
+                } else {
+                    output.stderr_text()
+                }),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(()) => {
+                    this.refresh_git(cx);
+                    this.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
+                }
+                Err(error) => {
+                    let message = this.diff_revert_error(&error);
+                    let mut borrowed = view.borrow_mut();
+                    borrowed.busy = false;
+                    borrowed.error = Some(message);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Whether `git status` reports unresolved conflicts for `path`. Rewriting
     /// hunks of a conflicted file would mangle the conflict markers, so the
     /// diff view asks the user to resolve them first.
@@ -1794,6 +1933,13 @@ impl CobDeckApp {
         rows
     }
 
+    /// Whether a diff tab offers the per-block stage/unstage bar. A comparison
+    /// diff has no index to write, and a conflicted file would get its conflict
+    /// markers merged into the patch.
+    fn diff_shows_hunk_actions(&self, diff: &FileDiff) -> bool {
+        !diff.is_comparison && !diff.hunks.is_empty() && !self.diff_path_conflicted(&diff.path)
+    }
+
     pub(in crate::app) fn render_diff_header(
         &self,
         file: &OpenFile,
@@ -2029,6 +2175,9 @@ impl CobDeckApp {
         let borrowed = view.borrow();
         let diff = &borrowed.diff;
         let editable = !file.read_only && !file.binary && !file.truncated;
+        // Computed once per frame: the lane marks are the same for every row,
+        // and `diff_path_conflicted` walks the whole status list.
+        let stage_actions = self.diff_shows_hunk_actions(diff);
         let (old_label, new_label) = self.diff_side_labels(diff);
 
         if diff.binary {
@@ -2204,6 +2353,7 @@ impl CobDeckApp {
                         working,
                         cursor,
                         editable,
+                        stage_actions,
                         selection,
                         cx,
                     ));
@@ -2511,6 +2661,7 @@ impl CobDeckApp {
         working: (&str, &EditorLineIndex),
         cursor: Option<(usize, usize)>,
         editable: bool,
+        stage_actions: bool,
         selection: Option<DiffTextSelection>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2547,6 +2698,7 @@ impl CobDeckApp {
                     working,
                     cursor,
                     editable,
+                    stage_actions,
                     selection,
                     cx,
                 )
@@ -2595,6 +2747,46 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    /// One small square action in the diff's centre lane. `height` is the full
+    /// row when it is the only action, or half of it when it sits under
+    /// another.
+    #[allow(clippy::too_many_arguments)]
+    fn diff_lane_action(
+        &self,
+        view: &Rc<RefCell<DiffView>>,
+        hunk_index: usize,
+        label: &'static str,
+        id_prefix: &'static str,
+        tone: kit::ActionTone,
+        color: u32,
+        height: Option<f32>,
+        apply: fn(&mut Self, &Rc<RefCell<DiffView>>, usize, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let action_view = view.clone();
+        let el = kit::text_action(div(), &self.theme, tone)
+            .id(SharedString::from(format!(
+                "{id_prefix}-{:p}-{hunk_index}",
+                Rc::as_ptr(view)
+            )))
+            .w(crate::ui::ui_size(24.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .text_color(rgba(color))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                cx.stop_propagation();
+                apply(this, &action_view, hunk_index, cx);
+            }));
+        let el = match height {
+            Some(height) => el.h(px(height)),
+            None => el.h_full(),
+        };
+        el.child(label).into_any_element()
+    }
+
     pub(in crate::app) fn render_diff_row(
         &self,
         view: &Rc<RefCell<DiffView>>,
@@ -2603,6 +2795,7 @@ impl CobDeckApp {
         working: (&str, &EditorLineIndex),
         cursor: Option<(usize, usize)>,
         editable: bool,
+        stage_actions: bool,
         selection: Option<DiffTextSelection>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2714,7 +2907,7 @@ impl CobDeckApp {
                                             .w(px(6.0))
                                             .h(crate::ui::ui_size(15.0))
                                             .flex_shrink_0()
-                                            .bg(rgba(self.theme.selection_bg)),
+                                            .bg(rgba(self.theme.selection())),
                                     )
                                 },
                             )),
@@ -2749,39 +2942,54 @@ impl CobDeckApp {
                                             .w(px(6.0))
                                             .h(crate::ui::ui_size(15.0))
                                             .flex_shrink_0()
-                                            .bg(rgba(self.theme.selection_bg)),
+                                            .bg(rgba(self.theme.selection())),
                                     )
                                 },
                             )),
                     ),
             );
 
-        let middle = match (editable, revert_hunk) {
-            (true, Some(hunk_index)) => {
-                let revert_view = view.clone();
-                kit::text_action(div(), &self.theme, kit::ActionTone::InheritDanger)
-                    // The element belongs to this specific diff view, not to
-                    // a tab position that can change between frames.
-                    .id(SharedString::from(format!(
-                        "diff-revert-{:p}-{hunk_index}",
-                        Rc::as_ptr(view)
-                    )))
-                    .w(crate::ui::ui_size(24.0))
-                    .h_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(rgba(self.theme.accent))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        cx.stop_propagation();
-                        this.diff_revert_hunk(&revert_view, hunk_index, cx);
-                    }))
-                    .child("→")
-                    .into_any_element()
-            }
-            _ => div()
+        // The centre lane carries the per-hunk actions: the revert arrow and,
+        // stacked under it, the stage/unstage mark for the same block.
+        let stage_hunk = revert_hunk.filter(|_| stage_actions);
+        let revert_index = editable.then_some(revert_hunk).flatten();
+        let staged = view.borrow().diff.staged;
+        let stacked = revert_index.is_some() && stage_hunk.is_some();
+        let lane_height = stacked.then(|| self.editor_line_height / 2.0);
+        let mut lane_children: Vec<AnyElement> = Vec::new();
+        if let Some(hunk_index) = revert_index {
+            lane_children.push(self.diff_lane_action(
+                view,
+                hunk_index,
+                "→",
+                "diff-revert",
+                kit::ActionTone::InheritDanger,
+                self.theme.accent,
+                lane_height,
+                Self::diff_revert_hunk,
+                cx,
+            ));
+        }
+        if let Some(hunk_index) = stage_hunk {
+            let (label, tone, color) = if staged {
+                ("−", kit::ActionTone::Muted, self.theme.muted)
+            } else {
+                ("+", kit::ActionTone::Accent, self.theme.accent)
+            };
+            lane_children.push(self.diff_lane_action(
+                view,
+                hunk_index,
+                label,
+                "diff-stage",
+                tone,
+                color,
+                lane_height,
+                Self::diff_apply_hunk,
+                cx,
+            ));
+        }
+        let middle = if lane_children.is_empty() {
+            div()
                 .w(crate::ui::ui_size(24.0))
                 .h_full()
                 .flex_shrink_0()
@@ -2789,7 +2997,18 @@ impl CobDeckApp {
                 .items_center()
                 .justify_center()
                 .child(div().w(px(1.0)).h_full().bg(rgba(self.theme.border_soft)))
-                .into_any_element(),
+                .into_any_element()
+        } else {
+            div()
+                .w(crate::ui::ui_size(24.0))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .children(lane_children)
+                .into_any_element()
         };
 
         div()

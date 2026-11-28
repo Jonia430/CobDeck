@@ -168,6 +168,10 @@ pub struct TerminalStyle {
     /// element skips that fill. `None` means the surface behind is translucent
     /// and the pane must paint itself.
     pub behind: Option<u32>,
+    /// The fill painted behind selected cells (`0xRRGGBB`). Derived from the
+    /// theme and strengthened when the pane is opaque, where the selection has
+    /// no translucent surface to stand out against.
+    pub selection_bg: u32,
     /// Whether a drag copies immediately and whether the highlight survives.
     pub selection_action: TerminalSelectionAction,
     /// The action for a right-click not claimed by mouse reporting.
@@ -195,6 +199,7 @@ impl TerminalStyle {
             // a theme on its own never changes how the pane is composited.
             frosted_panes: false,
             behind: None,
+            selection_bg: theme.selection(),
             selection_action: TerminalSelectionAction::default(),
             right_click_action: TerminalRightClickAction::default(),
             middle_click_action: TerminalMiddleClickAction::default(),
@@ -224,6 +229,7 @@ impl TerminalStyle {
                 || self.scrollbar_width != old.scrollbar_width,
             material: self.frosted_panes != old.frosted_panes,
             behind: self.behind != old.behind,
+            selection: self.selection_bg != old.selection_bg,
             interaction: self.selection_action != old.selection_action
                 || self.right_click_action != old.right_click_action
                 || self.middle_click_action != old.middle_click_action,
@@ -241,6 +247,8 @@ struct StyleChange {
     /// The colour behind the pane changed, so a pane fill that was elided may
     /// have to come back (or the other way round). Paint-only.
     behind: bool,
+    /// The selection fill changed with the material. Paint-only.
+    selection: bool,
     /// Selection and right-click policy changed. No session or paint update is
     /// needed, but the view still owns the new values.
     interaction: bool,
@@ -248,7 +256,12 @@ struct StyleChange {
 
 impl StyleChange {
     fn is_none(self) -> bool {
-        !self.palette && !self.metrics && !self.material && !self.behind && !self.interaction
+        !self.palette
+            && !self.metrics
+            && !self.material
+            && !self.behind
+            && !self.selection
+            && !self.interaction
     }
 }
 
@@ -2229,6 +2242,7 @@ impl Render for TerminalView {
             padding,
             palette: palette.clone(),
             selection: self.selection,
+            selection_bg: self.style.selection_bg,
             frosted: self.style.frosted_panes,
             behind: self.style.behind,
             cache: self.paint_cache.clone(),
@@ -3269,6 +3283,9 @@ mod tests {
             scrollbar_width: 8.0,
             frosted_panes: false,
             behind: None,
+            // Not read by the tests that build this style; a literal colour
+            // here would fail `no_colour_literals_outside_theme`.
+            selection_bg: 0x0,
             selection_action: TerminalSelectionAction::CopyAndClear,
             right_click_action: TerminalRightClickAction::Paste,
             middle_click_action: TerminalMiddleClickAction::None,

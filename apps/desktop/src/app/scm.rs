@@ -546,7 +546,6 @@ impl CobDeckApp {
         let mut actions: Vec<AnyElement> = Vec::new();
         if hovered {
             let path = ids.path.clone();
-            let hunk_path = ids.path.clone();
             let discard_path = ids.path.clone();
             if staged {
                 actions.push(
@@ -564,19 +563,6 @@ impl CobDeckApp {
                 );
                 actions.push(
                     kit::row_action(
-                        div().id(ids.hunks.clone()),
-                        &self.theme,
-                        kit::ActionTone::Muted,
-                    )
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        cx.stop_propagation();
-                        this.open_hunks(hunk_path.to_string(), true, cx);
-                    }))
-                    .child("▤")
-                    .into_any_element(),
-                );
-                actions.push(
-                    kit::row_action(
                         div().id(ids.discard.clone()),
                         &self.theme,
                         kit::ActionTone::Danger,
@@ -584,7 +570,8 @@ impl CobDeckApp {
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         cx.stop_propagation();
                         this.pending_discard = Some(PendingDiscard {
-                            path: discard_path.to_string(),
+                            paths: vec![discard_path.to_string()],
+                            label: discard_path.to_string(),
                             staged: true,
                         });
                         cx.notify();
@@ -642,19 +629,6 @@ impl CobDeckApp {
                 if !resolving {
                     actions.push(
                         kit::row_action(
-                            div().id(ids.hunks.clone()),
-                            &self.theme,
-                            kit::ActionTone::Muted,
-                        )
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            this.open_hunks(hunk_path.to_string(), false, cx);
-                        }))
-                        .child("▤")
-                        .into_any_element(),
-                    );
-                    actions.push(
-                        kit::row_action(
                             div().id(ids.discard.clone()),
                             &self.theme,
                             kit::ActionTone::Danger,
@@ -662,7 +636,8 @@ impl CobDeckApp {
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
                             this.pending_discard = Some(PendingDiscard {
-                                path: discard_path.to_string(),
+                                paths: vec![discard_path.to_string()],
+                                label: discard_path.to_string(),
                                 staged: false,
                             });
                             cx.notify();
@@ -708,22 +683,53 @@ impl CobDeckApp {
             FILES_CHEVRON_DOWN_ICON
         };
         let entry_icon = self.file_tree_entry_icon(name, true, !collapsed, false);
-        let stage_prefix = path_prefix.to_string();
-        let stage_ordered = ordered;
-        let stage_action = (section != ScmSectionKind::Staged).then(|| {
+        // A folder acts on every file it contains, so it carries the same
+        // stage/unstage mark as its file rows: `+` under Changes, `−` under
+        // Staged Changes.
+        let action_prefix = path_prefix.to_string();
+        let discard_ordered = ordered.clone();
+        let action_ordered = ordered;
+        let staged = section == ScmSectionKind::Staged;
+        let (action_id, action_tone, action_label) = if staged {
+            ("git-folder-unstage", kit::ActionTone::Muted, "−")
+        } else {
+            ("git-folder-stage", kit::ActionTone::Accent, "+")
+        };
+        let folder_action = kit::row_action(
+            div().id(SharedString::from(format!("{action_id}-{key}"))),
+            &self.theme,
+            action_tone,
+        )
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            cx.stop_propagation();
+            let paths = git_paths_under_directory(action_ordered.as_ref(), &action_prefix);
+            if staged {
+                this.git_unstage_many(paths, cx);
+            } else {
+                this.git_stage_many(paths, cx);
+            }
+        }))
+        .child(action_label);
+        // Discarding a folder mirrors its file rows: a Merge row has no
+        // discard, and a staged folder discards back to HEAD.
+        let discard_prefix = path_prefix.to_string();
+        let discard_label = path_prefix.to_string();
+        let discard_action = (section != ScmSectionKind::Merge).then(|| {
             kit::row_action(
-                div().id(SharedString::from(format!("git-folder-stage-{key}"))),
+                div().id(SharedString::from(format!("git-folder-discard-{key}"))),
                 &self.theme,
-                kit::ActionTone::Accent,
+                kit::ActionTone::Danger,
             )
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 cx.stop_propagation();
-                this.git_stage_many(
-                    git_paths_under_directory(stage_ordered.as_ref(), &stage_prefix),
-                    cx,
-                );
+                this.pending_discard = Some(PendingDiscard {
+                    paths: git_paths_under_directory(discard_ordered.as_ref(), &discard_prefix),
+                    label: discard_label.clone(),
+                    staged,
+                });
+                cx.notify();
             }))
-            .child("+")
+            .child("↺")
         });
         kit::row(
             div()
@@ -777,7 +783,8 @@ impl CobDeckApp {
                 .text_color(rgba(self.theme.faint))
                 .child(count.to_string()),
         )
-        .when_some(stage_action, |row, action| row.child(action))
+        .child(folder_action)
+        .children(discard_action)
         .into_any_element()
     }
 
@@ -2385,15 +2392,6 @@ impl CobDeckApp {
         let root = status.root.clone();
         let active_remote = self.remote_git.is_some();
 
-        if let Some(hunks) = self.hunks.as_ref() {
-            if hunks.repo_root == root
-                && hunks.remote.is_some() == active_remote
-                && git_side_is_stale(&status, &hunks.path, hunks.staged)
-            {
-                self.hunks = None;
-            }
-        }
-
         let mut stale = Vec::new();
         for (index, file) in self.editors.iter().enumerate() {
             let Some(view) = file.diff.as_ref() else {
@@ -2467,145 +2465,6 @@ impl CobDeckApp {
         }
         cx.notify();
         true
-    }
-
-    pub(super) fn open_hunks(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
-        if let Some(remote) = self.remote_git.clone() {
-            let remote_for_view = remote.clone();
-            let command = match cob_gitcmd::diff(&remote.root, &path, staged, PathPlatform::Posix) {
-                Ok(command) => remote_shell(&command),
-                Err(error) => {
-                    self.git_error = Some(error.to_string());
-                    cx.notify();
-                    return;
-                }
-            };
-            let path_for_update = path.clone();
-            let (tx, rx) = async_channel::bounded(1);
-            runtime::runtime().spawn(async move {
-                let result = remote
-                    .control
-                    .exec(&command, Duration::from_secs(10), 2 * 1024 * 1024)
-                    .await;
-                let _ = tx.send(result).await;
-            });
-            cx.spawn(async move |this, cx| {
-                let Ok(result) = rx.recv().await else {
-                    return;
-                };
-                let _ = this.update(cx, |this, cx| {
-                    match result {
-                        Ok(output) => {
-                            let hunks =
-                                parse_hunks(&path_for_update, staged, &output.stdout_text());
-                            this.hunks = Some(HunkView::new(
-                                path_for_update,
-                                staged,
-                                hunks,
-                                PathBuf::from(&remote_for_view.root),
-                                Some(remote_for_view),
-                            ));
-                            this.hunk_selection = 0;
-                            this.hunk_scroll.scroll_to_item(0);
-                            this.git_error = None;
-                        }
-                        Err(error) => this.git_error = Some(format!("{error:#}")),
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-            return;
-        }
-        let Some(repo) = self.git.as_ref() else {
-            return;
-        };
-        let repo_root = repo.root().to_path_buf();
-        match repo.diff_hunks(&path, staged) {
-            Ok(hunks) => {
-                self.hunks = Some(HunkView::new(path, staged, hunks, repo_root, None));
-                self.hunk_selection = 0;
-                self.hunk_scroll.scroll_to_item(0);
-                self.git_error = None;
-            }
-            Err(error) => self.git_error = Some(error.to_string()),
-        }
-        cx.notify();
-    }
-
-    pub(super) fn apply_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(view) = self.hunks.as_ref() else {
-            return;
-        };
-        let Some(hunk) = view.hunks.get(index).cloned() else {
-            return;
-        };
-        let remote = view.remote.clone();
-        if let Some(remote) = remote {
-            // The patch and the index side come from the hunk, which was
-            // parsed for this file and this diff.
-            let patch = hunk.patch();
-            let command = remote_shell(&cob_gitcmd::apply(&remote.root, true, hunk.staged()));
-            let generation = self.remote_git_generation;
-            let (tx, rx) = async_channel::bounded(1);
-            runtime::runtime().spawn(async move {
-                let result = remote
-                    .control
-                    .exec_with_stdin(
-                        &command,
-                        patch.as_bytes(),
-                        Duration::from_secs(15),
-                        1024 * 1024,
-                    )
-                    .await;
-                let _ = tx.send(result).await;
-            });
-            cx.spawn(async move |this, cx| {
-                let Ok(result) = rx.recv().await else {
-                    return;
-                };
-                let _ = this.update(cx, |this, cx| {
-                    if this.remote_git_generation != generation {
-                        return;
-                    }
-                    match result {
-                        Ok(output) if output.exit_status == Some(0) && !output.rejected => {
-                            this.hunks = None;
-                            this.git_error = None;
-                            this.refresh_remote_git(cx);
-                        }
-                        Ok(output) => {
-                            let error = output.stderr_text();
-                            this.git_error = Some(if error.is_empty() {
-                                "remote git apply failed".to_string()
-                            } else {
-                                error
-                            });
-                        }
-                        Err(error) => this.git_error = Some(format!("{error:#}")),
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-            return;
-        }
-        let Some(repo) = self.git.as_ref() else {
-            return;
-        };
-        let repo = repo.clone();
-        self.run_local_git_task(
-            move || repo.stage_hunk(&hunk).map_err(|error| error.to_string()),
-            |this, result, cx| match result {
-                Ok(()) => {
-                    this.hunks = None;
-                    this.git_error = None;
-                    this.refresh_git(cx);
-                }
-                Err(error) => this.git_error = Some(error),
-            },
-            cx,
-        );
     }
 
     pub(super) fn git_stage(&mut self, path: String, cx: &mut Context<Self>) {
@@ -2720,20 +2579,35 @@ impl CobDeckApp {
         self.git_unstage_many(paths, cx);
     }
 
-    pub(super) fn git_discard(&mut self, path: String, cx: &mut Context<Self>) {
-        let paths = self.rename_aware_paths(&[path.clone()]);
-        let has_rename_source = paths.len() > 1;
-        let untracked = self
-            .git_status
-            .as_ref()
-            .and_then(|status| status.files.iter().find(|file| file.path == path))
-            .is_some_and(|file| file.index == '?' || file.kind == "untracked");
+    /// Discard a set of paths in one batch. A folder row passes every changed
+    /// file under it, so one `git restore`/`clean` handles the directory
+    /// instead of one refresh per file.
+    pub(super) fn git_discard_many(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let expanded = self.rename_aware_paths(&paths);
+        let has_rename_source = expanded.len() > paths.len();
+        let untracked: Vec<String> = paths
+            .iter()
+            .filter(|path| {
+                self.git_status.as_ref().is_some_and(|status| {
+                    status.files.iter().any(|file| {
+                        &file.path == *path && (file.index == '?' || file.kind == "untracked")
+                    })
+                })
+            })
+            .cloned()
+            .collect();
         if let Some(remote) = self.remote_git.clone() {
             // SFTP has no recycle bin. `git clean -f` would destroy an
             // untracked file with no undo, so refuse when the user asked for
             // recoverable deletes; the FILES panel's delete flow states that
             // remote deletion is permanent before doing the same thing.
-            if untracked && !has_rename_source && self.settings.scm.discard_untracked_to_trash {
+            if !untracked.is_empty()
+                && !has_rename_source
+                && self.settings.scm.discard_untracked_to_trash
+            {
                 self.git_error = Some(self.tr(
                     "Remote deletion is permanent. Delete the file from FILES instead, or turn off “Discard untracked to trash” to allow git clean.",
                     "远程删除无法恢复。请改用 FILES 删除，或关闭“未跟踪文件丢弃到回收站”以允许 git clean。",
@@ -2741,9 +2615,9 @@ impl CobDeckApp {
                 cx.notify();
                 return;
             }
-            let command = remote_discard_command(&remote.root, &paths);
+            let command = remote_discard_command(&remote.root, &expanded);
             match command {
-                Ok(command) => self.run_remote_git_paths_raw(command, paths, cx),
+                Ok(command) => self.run_remote_git_paths_raw(command, expanded, cx),
                 Err(error) => {
                     self.git_error = Some(error.to_string());
                     cx.notify();
@@ -2753,24 +2627,39 @@ impl CobDeckApp {
         }
         // Trashing only the new side of a rename would leave the old side
         // deleted; let `repo.discard` restore both sides instead.
-        if untracked && !has_rename_source && self.settings.scm.discard_untracked_to_trash {
+        let mut remaining = expanded;
+        if !untracked.is_empty()
+            && !has_rename_source
+            && self.settings.scm.discard_untracked_to_trash
+        {
             if let Some(fs) = self.fs.as_ref() {
-                match fs.delete_to_trash(&path) {
-                    Ok(DeleteOutcome::Recycled) => self
-                        .file_undo
-                        .push(FileUndo::Trashed { path: path.clone() }),
-                    // A host without a reachable trash destroys the file, so
-                    // there is nothing to undo.
-                    Ok(DeleteOutcome::Permanent) => {}
-                    Err(error) => {
-                        self.git_error = Some(error.to_string());
-                        cx.notify();
-                        return;
+                for path in &untracked {
+                    match fs.delete_to_trash(path) {
+                        Ok(DeleteOutcome::Recycled) => self
+                            .file_undo
+                            .push(FileUndo::Trashed { path: path.clone() }),
+                        // A host without a reachable trash destroys the file,
+                        // so there is nothing to undo.
+                        Ok(DeleteOutcome::Permanent) => {}
+                        Err(error) => {
+                            self.git_error = Some(error.to_string());
+                            cx.notify();
+                            return;
+                        }
                     }
                 }
             }
+            remaining.retain(|path| !untracked.contains(path));
             self.reload_tree(cx);
-            self.refresh_local_inline_parent(&parent_path(&path), cx);
+            for path in &untracked {
+                self.refresh_local_inline_parent(&parent_path(path), cx);
+            }
+        }
+        if remaining.is_empty() {
+            self.git_error = None;
+            for path in &paths {
+                self.reload_open_diff(path, cx);
+            }
             self.refresh_git(cx);
             cx.notify();
             return;
@@ -2778,13 +2667,14 @@ impl CobDeckApp {
         let Some(repo) = self.git.clone() else {
             return;
         };
-        let task_paths = paths.clone();
+        let task_paths = remaining;
+        let reload_paths = paths.clone();
         self.run_local_git_task(
             move || repo.discard(&task_paths).map_err(|error| error.to_string()),
             move |this, result, cx| match result {
                 Ok(()) => {
                     this.git_error = None;
-                    for path in &paths {
+                    for path in &reload_paths {
                         this.reload_open_diff(path, cx);
                     }
                     this.refresh_git(cx);
@@ -2797,16 +2687,22 @@ impl CobDeckApp {
 
     /// Discard a staged entry completely: unstage it and throw away the
     /// working-tree content as well, so the file returns to HEAD.
-    pub(super) fn git_discard_staged(&mut self, path: String, cx: &mut Context<Self>) {
-        let paths = self.rename_aware_paths(&[path.clone()]);
+    /// Discard a set of staged entries: unstage the whole batch and throw
+    /// away the working-tree content, so every file returns to HEAD.
+    pub(super) fn git_discard_staged_many(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let expanded = self.rename_aware_paths(&paths);
         if let Some(remote) = self.remote_git.clone() {
             let command = (|| -> Result<String, cob_gitcmd::GitCommandError> {
-                let reset = cob_gitcmd::unstage_paths(&remote.root, &paths, PathPlatform::Posix)?;
-                let discard = remote_discard_command(&remote.root, &paths)?;
+                let reset =
+                    cob_gitcmd::unstage_paths(&remote.root, &expanded, PathPlatform::Posix)?;
+                let discard = remote_discard_command(&remote.root, &expanded)?;
                 Ok(format!("{} && {}", remote_shell(&reset), discard))
             })();
             match command {
-                Ok(command) => self.run_remote_git_paths_raw(command, paths, cx),
+                Ok(command) => self.run_remote_git_paths_raw(command, expanded, cx),
                 Err(error) => {
                     self.git_error = Some(error.to_string());
                     cx.notify();
@@ -2817,7 +2713,8 @@ impl CobDeckApp {
         let Some(repo) = self.git.clone() else {
             return;
         };
-        let task_paths = paths.clone();
+        let task_paths = expanded;
+        let reload_paths = paths.clone();
         self.run_local_git_task(
             move || {
                 repo.discard_staged(&task_paths)
@@ -2826,7 +2723,7 @@ impl CobDeckApp {
             move |this, result, cx| match result {
                 Ok(()) => {
                     this.git_error = None;
-                    for path in &paths {
+                    for path in &reload_paths {
                         this.reload_open_diff(path, cx);
                     }
                     this.refresh_git(cx);
@@ -2843,9 +2740,9 @@ impl CobDeckApp {
             return;
         };
         if pending.staged {
-            self.git_discard_staged(pending.path, cx);
+            self.git_discard_staged_many(pending.paths, cx);
         } else {
-            self.git_discard(pending.path, cx);
+            self.git_discard_many(pending.paths, cx);
         }
         cx.notify();
     }
@@ -2856,14 +2753,25 @@ impl CobDeckApp {
         let Some(pending) = self.pending_discard.as_ref() else {
             return div().into_any_element();
         };
-        let path = pending.path.clone();
+        let paths = pending.paths.clone();
+        let label = pending.label.clone();
         let staged = pending.staged;
-        let file = self
+        let multiple = paths.len() > 1;
+        let files: Vec<&GitFile> = self
             .git_status
             .as_ref()
-            .and_then(|status| status.files.iter().find(|file| file.path == path));
-        let untracked = file.is_some_and(|file| file.index == '?' || file.kind == "untracked");
-        let added = file.is_some_and(|file| file.index == 'A');
+            .map(|status| {
+                status
+                    .files
+                    .iter()
+                    .filter(|file| paths.iter().any(|path| path == &file.path))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let untracked = files
+            .iter()
+            .any(|file| file.index == '?' || file.kind == "untracked");
+        let added = files.iter().any(|file| file.index == 'A');
         let remote = self.remote_git.is_some();
         let trash = !remote && untracked && self.settings.scm.discard_untracked_to_trash;
         let detail = if remote && (untracked || (staged && added)) {
@@ -2892,6 +2800,11 @@ impl CobDeckApp {
                 "会把文件恢复到 HEAD，这些改动无法恢复。",
             )
         };
+        let title = if multiple {
+            self.tr("Discard all these changes?", "丢弃这些修改？")
+        } else {
+            self.tr("Discard changes?", "丢弃修改？")
+        };
         self.confirm_dialog(
             cx,
             420.0,
@@ -2899,12 +2812,12 @@ impl CobDeckApp {
                 div()
                     .text_lg()
                     .font_weight(gpui::FontWeight::BOLD)
-                    .child(self.tr("Discard changes?", "丢弃修改？"))
+                    .child(title)
                     .into_any_element(),
                 div()
                     .text_sm()
                     .text_color(rgba(self.theme.danger))
-                    .child(path)
+                    .child(label)
                     .into_any_element(),
                 div()
                     .text_xs()
@@ -2925,6 +2838,7 @@ impl CobDeckApp {
         )
         .into_any_element()
     }
+
     /// Refresh an already-open side-by-side tab for `path` after a Git action
     /// changes its underlying content.
     pub(super) fn reload_open_diff(&mut self, path: &str, cx: &mut Context<Self>) {

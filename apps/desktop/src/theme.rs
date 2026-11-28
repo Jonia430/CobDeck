@@ -34,10 +34,16 @@ pub struct ThemeSnapshot {
     /// The window-material alpha the window that derived this snapshot paints
     /// with, or `None` when its window is solid. The backdrop result is per
     /// window (and so is the opacity setting), while the theme data is not, so
-    /// this field is the one part a window may own: state fills read it to
-    /// tint the glass instead of painting opaque slabs over it. `data` and
-    /// `revision` stay shared, so caches keyed on the revision are unaffected.
+    /// this field is per-window: state fills read it to tint the glass instead
+    /// of painting opaque slabs over it. `data` and `revision` stay shared, so
+    /// caches keyed on the revision are unaffected.
     glass: Option<u8>,
+    /// Whether the selection highlight this window paints sits on an opaque
+    /// plane (no frosted editor surface, or the window is not blurred). Like
+    /// `glass`, this is per-window state derived from the material in effect;
+    /// the theme's own fill is strengthened on an opaque plane, where nothing
+    /// separates the selection from the background behind it.
+    selection_opaque: bool,
 }
 
 impl ThemeSnapshot {
@@ -47,6 +53,7 @@ impl ThemeSnapshot {
             revision,
             data: Arc::new(data),
             glass: None,
+            selection_opaque: false,
         }
     }
 
@@ -58,19 +65,28 @@ impl ThemeSnapshot {
     }
 
     /// The same theme recorded for a window whose material is (or is not)
-    /// active. Cheap: the theme data is shared and the revision is kept, so
-    /// this is a per-window view, not a second theme. Re-deriving with the
-    /// same alpha returns the snapshot itself, so the render path can call it
+    /// active, together with whether text selection sits on an opaque plane.
+    /// Both are per-window: the theme data is shared and the revision is kept,
+    /// so this is a per-window view, not a second theme. Re-deriving with the
+    /// same state returns the snapshot itself, so the render path can call it
     /// every frame.
-    pub fn with_glass(self: &Arc<Self>, glass: Option<u8>) -> Arc<Self> {
-        if self.glass == glass {
+    pub fn with_material(self: &Arc<Self>, glass: Option<u8>, selection_opaque: bool) -> Arc<Self> {
+        if self.glass == glass && self.selection_opaque == selection_opaque {
             return self.clone();
         }
         Arc::new(Self {
             revision: self.revision,
             data: self.data.clone(),
             glass,
+            selection_opaque,
         })
+    }
+
+    /// The text-selection fill for this window's content surface. An opaque
+    /// plane gets a stronger fill, because nothing translucent separates the
+    /// selection from the background behind it.
+    pub fn selection(&self) -> u32 {
+        self.data.palette.selection_fill(!self.selection_opaque)
     }
 
     /// The ANSI palette the terminal actor resolves cells with.
@@ -470,16 +486,21 @@ mod tests {
         let base = std::sync::Arc::new(super::ThemeSnapshot::new(data));
         assert_eq!(base.glass(), None);
 
-        let glass = base.with_glass(Some(0xae));
+        let glass = base.with_material(Some(0xae), false);
         assert_eq!(glass.glass(), Some(0xae));
         assert_eq!(glass.revision, base.revision);
         assert!(std::sync::Arc::ptr_eq(&glass.data, &base.data));
         assert!(
-            std::sync::Arc::ptr_eq(&glass.with_glass(Some(0xae)), &glass),
-            "the render path re-derives every frame; an unchanged alpha must be free"
+            std::sync::Arc::ptr_eq(&glass.with_material(Some(0xae), false), &glass),
+            "the render path re-derives every frame; unchanged state must be free"
+        );
+        assert_ne!(
+            glass.selection(),
+            glass.with_material(Some(0xae), true).selection(),
+            "an opaque plane strengthens the selection fill"
         );
 
-        let solid = glass.with_glass(None);
+        let solid = glass.with_material(None, false);
         assert_eq!(solid.glass(), None);
         assert_eq!(solid.revision, base.revision);
     }

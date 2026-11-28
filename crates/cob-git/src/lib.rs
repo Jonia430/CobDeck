@@ -1832,8 +1832,16 @@ impl GitRepo {
 
     /// Re-apply a hunk patch to the index, undoing a staged hunk revert.
     pub fn apply_index_patch(&self, patch: &str) -> Result<(), GitError> {
+        self.apply_index_hunk_patch(patch, false)
+    }
+
+    /// Apply a one-hunk patch to the index in either direction: forward
+    /// stages an unstaged hunk, reverse unstages a staged one. The patch comes
+    /// from the `FileDiff`, so its paths and side are the ones it was built
+    /// from.
+    pub fn apply_index_hunk_patch(&self, patch: &str, reverse: bool) -> Result<(), GitError> {
         let root = self.root.to_string_lossy();
-        self.run_stdin_command(&cob_gitcmd::apply(&root, true, false), patch)
+        self.run_stdin_command(&cob_gitcmd::apply(&root, true, reverse), patch)
             .map(|_| ())
     }
 
@@ -3707,6 +3715,52 @@ mod tests {
         repo.stage_hunk(&staged[0]).unwrap();
         let cached = repo.run(&["diff", "--cached"]).unwrap();
         assert!(!cached.contains("+line two"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The inline diff action bar stages with `FileDiff::patch_for_hunk` plus
+    /// `apply_index_hunk_patch`, and unstaging runs the same patch in reverse.
+    #[test]
+    fn a_file_diff_hunk_round_trips_through_the_index() {
+        let Some((dir, repo)) = temp_repo("hunk-index") else {
+            return;
+        };
+        let original = (1..=20)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>();
+        std::fs::write(dir.join("a.txt"), &original).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("base").unwrap();
+        let changed = original
+            .replace("line 2", "line two")
+            .replace("line 18", "line eighteen");
+        std::fs::write(dir.join("a.txt"), changed.clone()).unwrap();
+
+        let diff = FileDiff::build(
+            "a.txt",
+            "a.txt",
+            false,
+            Some(original.as_bytes()),
+            Some(changed.as_bytes()),
+            false,
+        );
+        assert_eq!(diff.hunks.len(), 2);
+        let patch = diff.patch_for_hunk(0).unwrap();
+
+        repo.apply_index_hunk_patch(&patch, false).unwrap();
+        let cached = repo.run(&["diff", "--cached"]).unwrap();
+        assert!(cached.contains("+line two"));
+        assert!(!cached.contains("+line eighteen"));
+
+        repo.apply_index_hunk_patch(&patch, true).unwrap();
+        let cached = repo.run(&["diff", "--cached"]).unwrap();
+        assert!(!cached.contains("+line two"));
+        // The working tree still has the change; only the index moved.
+        assert!(
+            std::fs::read_to_string(dir.join("a.txt"))
+                .unwrap()
+                .contains("line two")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

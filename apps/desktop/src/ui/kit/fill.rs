@@ -60,7 +60,7 @@ mod tests {
 
     fn theme(glass: Option<u8>) -> std::sync::Arc<ThemeSnapshot> {
         let data = cob_theme::example_theme(cob_theme::DEFAULT_THEME).expect("example theme");
-        std::sync::Arc::new(ThemeSnapshot::new(data)).with_glass(glass)
+        std::sync::Arc::new(ThemeSnapshot::new(data)).with_material(glass, false)
     }
 
     /// The solid window must paint exactly the palette's state colours; a

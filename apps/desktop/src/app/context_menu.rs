@@ -1235,7 +1235,8 @@ impl CobDeckApp {
                         count == 1,
                         move |this, _window, cx| {
                             this.pending_discard = Some(PendingDiscard {
-                                path: path.clone(),
+                                paths: vec![path.clone()],
+                                label: path.clone(),
                                 staged: kind == ScmSectionKind::Staged,
                             });
                             cx.notify();

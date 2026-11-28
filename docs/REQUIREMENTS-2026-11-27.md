@@ -21,10 +21,10 @@
 | ED-2 | 编辑器 | 光标不再挤动行内文字 | 小 | P1 | 已完成 |
 | ED-6 | 编辑器 | 鼠标点击定位光标准确（与 ED-2 同批） | 中 | P1 | 已完成 |
 | ED-5 | 编辑器 | 偶发「无法删除」bug（IME 标记闸门） | 中 | P1 | 已完成 |
-| GL-2 | 毛玻璃 | 非毛玻璃下终端选中态不可见 | 中 | P1 | 待办 |
-| SH-1 | SSH | 会话区显示 pane 标题而非 user@IP | 小-中 | P1 | 待办 |
-| PN-1 | Pane | 标题后显示当前路径（可开关，默认关） | 中 | P1 | 待确认 |
-| SC-2 | Git | 去掉 Hunk 弹窗，diff 内联「+」暂存 | 中 | P1 | 待办 |
+| GL-2 | 毛玻璃 | 非毛玻璃下终端选中态不可见 | 中 | P1 | 已完成 |
+| SH-1 | SSH | 会话区显示 pane 标题而非 user@IP | 小-中 | P1 | 已完成（待 SSH 复核） |
+| PN-1 | Pane | 标题后显示当前路径（可开关，默认关） | 中 | P1 | 不实施 |
+| SC-2 | Git | 去掉 Hunk 弹窗，diff 内联「+」暂存 | 中 | P1 | 已完成（待 SSH 复核） |
 | GL-1 | 毛玻璃 | Win10 虚拟机中 FILES 悬浮态卡顿 | 中-大 | P2 | 待确认 |
 | ED-3 | 编辑器 | 缩进参考竖线 | 中 | P2 | 待办 |
 | ED-4 | 编辑器 | 按文件格式语法高亮 | 大 | P2 | 待确认 |
@@ -34,7 +34,7 @@
 
 - **批次 1（低风险快赢，1 天内）✅ 2026-11-27 已完成**：TX-1、GL-3、ST-1、SC-1、WS-1、ED-1（见文末「批次 1 实施记录」）；TX-2 经用户决定保留原文，未实施；FS-1 的 watcher 计时改动已回退，应用内操作自动刷新路径复核通过（含 SSH，未改代码）。
 - **批次 2（编辑器光标几何）✅ 2026-11-28 已完成**：ED-2 + ED-6（同一套坐标），随后 ED-5（见文末「批次 2 实施记录」）。
-- **批次 3（交互与外观）**：GL-2、SH-1、PN-1、SC-2。
+- **批次 3（交互与外观）✅ 2026-11-28 完成**：GL-2（真实窗口验证通过）、SH-1、SC-2（本地真实窗口验证通过，SSH 与冲突场景待复核）；PN-1 经用户决定整个去掉。
 - **批次 4（需要设计决策或环境实测）**：GL-1、ED-3、ED-4。
 - **批次 5（待讨论，产品/构建策略）**：VT-1（是否删除 alacritty 回退内核）。
 
@@ -129,10 +129,18 @@
 - **现状**：点击文件行右侧的 Hunk 按钮会打开弹窗（`open_hunks`，`app/scm.rs:2468`，模型 `HunkView`），弹窗中逐个 hunk 应用。diff 视图（`app/editor/diff.rs`）已有 `DiffListRow::{Line, GapToggle, Context}` 模型与 `rows_revision` 缓存。
 - **改动**：
   1. 删除 Hunk 弹窗入口与 `HunkView` 弹窗渲染（保留 `apply_hunk` 背后的 pure 命令构造，便于测试）。
-  2. 在 `DiffListRow` 中新增 hunk 边界行（例如 `DiffListRow::HunkAction { hunk_index }`），在 diff 视图的每个变更块之间渲染一行「＋ 暂存此块」（参考 VS Code 的 hover 操作条）。点击后走与 `apply_hunk` 相同的 patch 构造与远端/本地命令分支。
+  2. ~~在 `DiffListRow` 中新增 hunk 边界行，在 diff 视图的每个变更块之间渲染一行「＋ 暂存此块」。~~ 最终实现（用户要求，2026-11-28）：不新增行，在中间分割线的还原箭头下方放一个紧凑 `+`/`−`，见状态。
   3. 该行计入 `rows_revision` 依赖的模型，滚动/命中测试按统一行高处理。
 - **验收**：本地与 SSH 工作区都能在 diff 中逐块暂存；暂存后 diff 行刷新、SCM 段同步变化；冲突文件不显示该行；Hunk 弹窗入口完全移除。
-
+- **状态**：已完成（2026-11-28，本地真实窗口验证；SSH 与冲突场景待复核）。改动：
+  1. 入口：diff 中间分割线（24px 栏）内、还原箭头 `→` 的正下方一个紧凑的 `+`（已暂存 diff 为 `−`），无文字说明；`diff_lane_action` 统一生成两个按钮，同一行内上下堆叠（各占半行高），只有其中一个时占满整行。不新增列表行，`DiffListRow`/`diff_list_rows` 与行缓存保持不变。
+  2. 显示条件：`diff_shows_hunk_actions` = 非比较视图、有 hunk、当前文件未被 `git status` 标记为冲突；按钮只出现在每个 hunk 的 `first_change_row`（与还原箭头同一行）。
+  3. 应用：`diff_apply_hunk` 用 `FileDiff::patch_for_hunk` 取补丁，本地 `GitRepo::apply_index_hunk_patch`（新增，`--cached` + 可选 `--reverse`），SSH 走 `cob_gitcmd::apply(...).shell(shq)` + `exec_with_stdin`；成功后 `refresh_git` + `load_diff` 重载同一 diff。
+  4. 文件夹行（2026-11-28 补）：GIT 树的分区文件夹与文件行一样带 `+`（暂存目录下全部变更）/ `−`（已暂存分区取消暂存），走 `git_paths_under_directory` + `git_stage_many`/`git_unstage_many`；`↺`（丢弃整个目录的改动）与文件行一致：更改分区为 `+`/`↺`，已暂存分区为 `−`/`↺`（Merge 分区只有 `+`）。确认框显示目录前缀与「丢弃这些修改？」，已暂存目录的丢弃会先取消暂存再恢复到 HEAD。
+  5. 删除：SCM 行 ▤ 按钮、`GitRowIds.hunks`、`open_hunks`/`apply_hunk`、`HunkView`/`HunkPreview`/`HUNK_PREVIEW_LINES`、`hunk_modal`、`hunk_scroll`/`hunks`/`hunk_selection`、`KeyboardOwner::Hunks`（含 scrim/优先级/计数 24→23 测试）、`keys.rs` 的 hunk 分支与相关 import。
+  - 单测：`cargo test -p cobdeck --bins` 341 通过；`cargo test -p cob-git` 66 通过（新增 `a_file_diff_hunk_round_trips_through_the_index`：`patch_for_hunk` 正向暂存、反向取消）；`cargo fmt --check` 干净；`check-layers` OK。
+  - 真实窗口（隔离 `COBDECK_STATE_DIR` 的 debug 实例 + `target/verify-sc2/repo` 临时仓库）：未暂存 diff 的中间栏显示 `→` 下方 `+`（`09-lane-diff-crop.png`），点击后 `git status` 从 ` M` 变 `M `、diff tab 关闭、SCM 变为「已暂存的更改」；已暂存 diff 中间栏显示 `−`（`11-lane-staged-diff-crop.png`），点击后恢复 ` M`；SCM 行悬停只剩 `+`/`↺`，▤ 已移除；文件夹行 `+` 把 `sub/` 下两个文件一起暂存（`12-folder-plus.png`、`14-folder-expanded-crop.png`），已暂存分区的文件夹 `−` 把它们一起取消暂存（`15-folder-staged.png`）；未暂存分区的文件夹 `↺` 弹出「丢弃这些修改？/ sub/」，确认后两个文件都恢复到 HEAD、工作树干净（`18-folder-discard.png`、`21-discard-dialog.png`、`22-after-discard.png`）。
+  - 未验证：SSH 工作区（无可用测试主机）；合并冲突文件不显示按钮（需构造冲突仓库，代码路径与 `diff_revert_hunk` 共用 `diff_path_conflicted` 守卫）。
 ---
 
 ## 三、冗余提示
@@ -166,6 +174,19 @@
 - **现状**：终端单元格颜色在 `cob-term` 内解析，选中背景使用主题 `selection_bg`（`cob-theme/src/lib.rs:107`），是 `mix(panel, accent, 0.30)`。毛玻璃关闭后窗口背景为透明/纯色，选中色与背景对比不足，用户以为无法选中。
 - **改动**：在非毛玻璃（`theme.glass() == None` 或 `window_blur` 关闭）时提高选中对比：要么 `selection_bg` 随材质切换（主题快照层面），要么终端渲染对选中区做不透明度补偿。注意 CLAUDE.md 要求：终端单元格颜色由 `cob-term` 解析，`TerminalView::apply_style` / `Command::SetPalette` 是唯一入口，不能在 UI 里重绘。
 - **验收**：关闭毛玻璃（含关闭模糊）后，终端拖选内容清晰可辨；浅色与深色主题各验证一次；毛玻璃开启时不回退。
+- **纠偏（2026-11-28）**：终端选中色此前**没有**使用主题：`palette_bg`（`ui/terminal.rs`）写死 `0x364F6B`，且拆成三个两位十六进制数绕过了 `no_colour_literals_outside_theme` 的扫描。`theme.selection_bg` 只被编辑器和 diff 使用。
+- **状态**：已完成（2026-11-28），真实窗口验证通过。改动：
+  1. `cob-theme::UiPalette::selection_fill(frosted)`：毛玻璃表面用主题值；不透明表面把 `selection_bg` 往 `accent` 再混 35%，作为「无半透明层托底」时的对比补偿。终端与编辑器共用同一个派生函数。
+  2. 终端：`TerminalStyle` 新增 `selection_bg`，由 `terminal_style()` 按 `pane_surface().is_some() && window_blur` 计算；`TerminalElement` 用它替换硬编码色，`StyleChange` 增加 paint-only 的 `selection` 标记。`window_blur` 开关现在会调用 `apply_terminal_style`，否则切换模糊后颜色不刷新。
+  3. 编辑器/diff：`ThemeSnapshot` 增加按窗口记录的 `selection_opaque`（无毛玻璃编辑面，或关闭模糊时为真），`theme.selection()` 返回对应的填充色；`selection_highlight`、删除行尾标记与 diff 的新行标记全部改走它。
+  4. 仍然遵守架构约束：选中高亮是 UI overlay，不是单元格颜色；`Command::SetPalette` 未被新增用途，`cob-term` 不感知 selection。
+  5. 顺带修了一个启动时序缺陷：第一次 `apply_terminal_style` 早于平台背景材质生效，`backdrop_active` 尚为 false，导致 `pane_surface()` 与选中色一直按「不透明」计算且不再重推。`sync_window_material` 现在返回材质结果是否变化，`render` 用 `cx.defer` 在帧末重推一次终端样式（不在 render 中直接更新子视图）。
+  - 单测：`cargo test -p cobdeck --bins` 341 通过；`cargo test -p cob-theme` 28 通过（新增 `a_solid_surface_strengthens_the_selection_towards_the_accent` 与 `selection_fill_stays_visible_on_the_terminal_background`）；`cargo fmt --all -- --check` 干净；clippy 维持 604 条既有基线。
+  - 真实窗口（隔离 `COBDECK_STATE_DIR` 的 debug 实例，150% DPI，`target/verify-gl2/`；`terminal_selection = keep-only` 以便截图保留选区）：
+    - 深色（Dusk）不透明：选区 `#6B5C97`，窗格 `#0B0A11`（`07-material-off.png`）；
+    - 深色毛玻璃：选区回落到主题值 `#433A5F`，窗格 `#17161F`（`06-frosted-fixed.png`），未回退；
+    - 浅色（One Light）不透明：选区 `#97B3F1`，窗格 `#FAFAFA`，文字可读（`08-light-material-off.png`）；
+    - 编辑器选区：浅色不透明下同为 `#97B3F1`（`11-editor-selection.png`）。
 
 ### GL-3 关闭毛玻璃时的小字提示
 
@@ -188,6 +209,7 @@
   3. 路径过长时中间省略（保留盘符/根与末级目录），hover 显示完整路径。
 - **决策点**：远程 pane 是否值得周期性 `probe_shell_cwd`（建议：只在 Split 时探测，标题栏显示该值；实时跟随留作后续）。
 - **验收**：开关开启后本地 pane 标题显示路径并随 `cd` 更新；关闭后完全隐藏；远程 pane 不出现空白或闪烁；宿主切换、工作区切换后路径正确。
+- **状态**：**不实施（2026-11-28，用户决定整个去掉）**。远程实时路径需要周期性 `probe_shell_cwd`，用户明确「如果麻烦就去掉」，并选择连同本地部分一起放弃。未改任何代码，未新增设置字段。
 
 ---
 
@@ -250,6 +272,13 @@
 - **改动**：SSH pane 的默认标题改用 shell/tab 名（与本地一致，例如 `bash`、`PowerShell`；`is_generated_pane_title` 的判重逻辑复用），或侧栏回退顺序改为「Agent 标题 → pane 标题 → 标签标题」。宿主信息仍由窗口标题与宿主行表达，不丢失。
 - **注意**：`unique_title` 负责跨 pane 去重编号（`bash #2`），改标题后去重逻辑需一起回归；SSH 的 `probe_agent` 依赖每 pane 独立会话，本次不改连接模型。
 - **验收**：SSH 窗口开启「显示终端」后，会话区显示 shell/agent 标题；多个同名 shell 正确编号；本地窗口表现不变。
+- **状态**：已实现（2026-11-28），待 SSH 环境验证。改动：
+  1. 新增 `CobDeckApp::remote_shell_title()`（`app/remote.rs`）：取当前宿主连接时探测到的 `remote.shell`，为空时回退 `"ssh"`。
+  2. `build_remote_pane` 的默认标题从 `handle.label()`（`user@host`）改为 `remote_shell_title()`，仍走 `unique_title` 去重（`bash`、`bash #2`）。
+  3. `pane_header_label` 的 SSH 生成标题基串同步改为 shell 名，否则 `bash #2` 会被判成用户改名而让头部与侧栏分叉；用户在 pane 上的重命名仍优先。
+  4. 侧栏 `collect_sidebar_sessions` 无需改动：无 agent 时直接显示 `pane.title`，现在就是 shell 名；持久化的 `StoredPane.title` 也随之改善。宿主信息仍由窗口标题（`CobDeck — user@host`）与宿主行表达。
+  - 单测：`cargo test -p cobdeck --bins` 341 通过（`is_generated_pane_title` 的既有用例覆盖 ` #n` 判定）；`cargo fmt --check` 干净。
+  - 真实窗口未验证：本机没有可用的 SSH 测试主机，`probe_remote_shell` 需要实际登录后才能拿到 shell 名。
 
 ---
 
@@ -279,7 +308,7 @@
 2. ~~**ED-2**：位移在用户侧观感为 1px，代码中是 2px 光标占位，与 DPI 缩放有关；修复以「文字不位移」为准即可。~~ 已按「文字不位移」完成（2026-11-28）：2px 逻辑宽度在 150% 下是 3 设备像素，看起来约 2px；现在光标不参与布局，文字不再位移。
 3. **GL-1**：优化范围仅 Win10 虚拟机，还是所有软件渲染（WARP/`COBDECK_FORCE_SOFTWARE`）环境？
 4. **ED-4**：语法高亮首批语言？（建议 Rust / JSON / TOML / Markdown / SQL。）
-5. **PN-1**：远程 pane 的路径是否必须实时跟随 `cd`？（建议先显示分裂/创建时的目录。）
+5. ~~**PN-1**：远程 pane 的路径是否必须实时跟随 `cd`？~~ 已决定整个需求不实施（2026-11-28）。
 6. **VT-1**：是否删除 alacritty 回退内核、只保留 libghostty-vt？取决于跨平台构建策略（见上）。
 
 ## 批次 1 实施记录（2026-11-27）

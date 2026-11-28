@@ -221,6 +221,24 @@ pub struct UiPalette {
     pub terminal: TerminalPalette,
 }
 
+impl UiPalette {
+    /// The text-selection fill for a surface that is (`frosted`) or is not
+    /// translucent.
+    ///
+    /// On an opaque plane the selection has no translucent surface to separate
+    /// it from the terminal/editor background, so the theme's own fill is
+    /// pushed further toward the accent. A frosted plane keeps the theme's
+    /// value: the translucency already lifts the selection off what is behind
+    /// it, and strengthening it there would only darken the text on top.
+    pub fn selection_fill(&self, frosted: bool) -> u32 {
+        if frosted {
+            self.selection_bg
+        } else {
+            mix(self.selection_bg, self.accent, 0.35)
+        }
+    }
+}
+
 /// A semantic colour role.
 ///
 /// Models that outlive a frame (file rows, badges, session rows) store a tone
@@ -289,6 +307,50 @@ mod tests {
         assert_eq!(Tone::Muted.color(&palette), palette.muted);
         assert_eq!(Tone::Faint.color(&palette), palette.faint);
         assert_eq!(tone_color(&palette, Tone::Custom(0x123456)), 0x123456);
+    }
+
+    /// The selection must be distinguishable from the terminal background on
+    /// every built-in theme, and never weaker on an opaque plane than on a
+    /// frosted one. The weakest built-in (One Light) sits just above 2:1, which
+    /// is already stronger than the usual editor selection highlight; the
+    /// threshold guards against a future palette making it disappear.
+    #[test]
+    fn selection_fill_stays_visible_on_the_terminal_background() {
+        for data in example_themes().themes {
+            let palette = &data.palette;
+            let bg = rgb_u32(palette.terminal.background);
+            let frosted = contrast(palette.selection_fill(true), bg);
+            let opaque = contrast(palette.selection_fill(false), bg);
+            assert!(
+                opaque > frosted,
+                "{}: an opaque plane must strengthen the selection \
+                 (frosted {frosted:.2}, opaque {opaque:.2})",
+                data.name
+            );
+            assert!(
+                opaque >= 1.8,
+                "{}: selection is too close to the terminal background \
+                 (contrast {opaque:.2})",
+                data.name
+            );
+        }
+    }
+
+    #[test]
+    fn a_solid_surface_strengthens_the_selection_towards_the_accent() {
+        // Every built-in theme must keep a selection that stands out on an
+        // opaque background: the frosted fill is moved toward the accent, and
+        // the two differ exactly when the theme's accent differs from the fill.
+        for data in example_themes().themes {
+            let palette = &data.palette;
+            assert_eq!(palette.selection_fill(true), palette.selection_bg);
+            assert_eq!(
+                palette.selection_fill(false),
+                mix(palette.selection_bg, palette.accent, 0.35),
+                "{}",
+                data.name
+            );
+        }
     }
 
     #[test]

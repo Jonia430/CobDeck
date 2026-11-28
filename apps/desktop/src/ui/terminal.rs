@@ -88,6 +88,9 @@ pub struct TerminalElement {
     pub padding: Pixels,
     pub palette: Palette,
     pub selection: Option<Selection>,
+    /// The fill painted behind selected cells (`0xRRGGBB`), from the theme and
+    /// strengthened when the pane is opaque.
+    pub selection_bg: u32,
     /// When set, the pane well behind the terminal already paints a
     /// translucent surface, so the terminal must not fill its own background
     /// and default-background cells stay clear. Explicit SGR backgrounds are
@@ -317,6 +320,7 @@ impl Element for TerminalElement {
         // means "default": only an explicit SGR background is painted over the
         // pane well's surface.
         let base = (!self.frosted).then_some(self.palette.background);
+        let selection_bg = Rgb::from_hex(self.selection_bg);
         // Reused across rows: a row usually has zero or two spans, and this
         // buffer must not allocate once per row.
         let mut runs: Vec<BackgroundRun> = Vec::with_capacity(4);
@@ -325,7 +329,7 @@ impl Element for TerminalElement {
             let y = origin.y + line_h * row as f32;
             // Group backgrounds into horizontal spans instead of one quad per
             // cell, and skip the spans the pane quad above already covered.
-            background_runs(&frame, row, cols, base, selection, &mut runs);
+            background_runs(&frame, row, cols, base, selection, selection_bg, &mut runs);
             for run in &runs {
                 let rect = Bounds::new(
                     point(origin.x + cell_w * run.start as f32, y),
@@ -615,6 +619,7 @@ fn background_runs(
     cols: usize,
     base: Option<Rgb>,
     selection: Option<Selection>,
+    selection_bg: Rgb,
     runs: &mut Vec<BackgroundRun>,
 ) {
     runs.clear();
@@ -622,11 +627,11 @@ fn background_runs(
         return;
     }
     let mut start = 0usize;
-    let mut color = palette_bg(frame, row, 0, selection).or(base);
+    let mut color = palette_bg(frame, row, 0, selection, selection_bg).or(base);
     for col in 1..=cols {
         // Past the last column the row ends, which closes the final span.
         let next = if col < cols {
-            palette_bg(frame, row, col, selection).or(base)
+            palette_bg(frame, row, col, selection, selection_bg).or(base)
         } else {
             base
         };
@@ -649,13 +654,15 @@ fn background_runs(
 
 /// The background a cell asks for. `None` means the default background, which
 /// the pane surface may cover; an explicit SGR background is always opaque.
-fn palette_bg(frame: &Frame, row: usize, col: usize, selection: Option<Selection>) -> Option<Rgb> {
+fn palette_bg(
+    frame: &Frame,
+    row: usize,
+    col: usize,
+    selection: Option<Selection>,
+    selection_bg: Rgb,
+) -> Option<Rgb> {
     if selection.is_some_and(|selection| selection.contains(row, col)) {
-        return Some(Rgb {
-            r: 0x36,
-            g: 0x4f,
-            b: 0x6b,
-        });
+        return Some(selection_bg);
     }
     frame
         .cell(row, col)
@@ -718,6 +725,13 @@ fn _assert_frame_cell(_: &FrameCell, _: Point<Pixels>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A selection fill distinct from the pane and from the test cell colours.
+    const SELECTION: Rgb = Rgb {
+        r: 0x11,
+        g: 0x22,
+        b: 0x33,
+    };
 
     fn frame_with(cells: &[(char, bool, bool)]) -> Frame {
         let mut frame = Frame::empty(cells.len() as u16, 1);
@@ -892,7 +906,7 @@ mod tests {
         frame.cells[2].bg = marker;
         frame.cells[3].bg = marker;
         let mut runs = Vec::new();
-        background_runs(&frame, 0, 6, Some(base), None, &mut runs);
+        background_runs(&frame, 0, 6, Some(base), None, SELECTION, &mut runs);
         assert_eq!(
             runs,
             vec![BackgroundRun {
@@ -912,7 +926,7 @@ mod tests {
             cell.bg_default = false;
         }
         let mut runs = Vec::new();
-        background_runs(&frame, 0, 4, Some(base), None, &mut runs);
+        background_runs(&frame, 0, 4, Some(base), None, SELECTION, &mut runs);
         assert!(runs.is_empty());
     }
 
@@ -927,7 +941,15 @@ mod tests {
             end: (0, 3),
         };
         let mut runs = Vec::new();
-        background_runs(&frame, 0, 5, Some(base), Some(selection), &mut runs);
+        background_runs(
+            &frame,
+            0,
+            5,
+            Some(base),
+            Some(selection),
+            SELECTION,
+            &mut runs,
+        );
         assert_eq!(runs.len(), 1);
         assert_eq!((runs[0].start, runs[0].end), (1, 4));
         assert_ne!(runs[0].color, base);
@@ -943,7 +965,7 @@ mod tests {
             cell.bg_default = false;
         }
         let mut runs = Vec::new();
-        background_runs(&frame, 0, 4, Some(base), None, &mut runs);
+        background_runs(&frame, 0, 4, Some(base), None, SELECTION, &mut runs);
         assert_eq!(
             runs,
             vec![BackgroundRun {
@@ -967,7 +989,7 @@ mod tests {
         frame.cells[3].bg = marker;
         frame.cells[3].bg_default = false;
         let mut runs = Vec::new();
-        background_runs(&frame, 0, 5, None, None, &mut runs);
+        background_runs(&frame, 0, 5, None, None, SELECTION, &mut runs);
         assert_eq!(
             runs,
             vec![

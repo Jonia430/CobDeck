@@ -300,7 +300,7 @@ fn line_selection(line: &Range<usize>, selection: &Range<usize>) -> Option<Range
 
 fn selection_highlight(theme: &theme::ThemeSnapshot) -> HighlightStyle {
     HighlightStyle {
-        background_color: Some(Hsla::from(rgb(theme.selection_bg))),
+        background_color: Some(Hsla::from(rgb(theme.selection()))),
         ..Default::default()
     }
 }
@@ -1726,7 +1726,7 @@ impl CobDeckApp {
                                 div()
                                     .w(px(6.0))
                                     .h(crate::ui::ui_size(15.0))
-                                    .bg(rgba(self.theme.selection_bg)),
+                                    .bg(rgba(self.theme.selection())),
                             )
                         })
                         .child(
@@ -1761,7 +1761,7 @@ impl CobDeckApp {
                                 div()
                                     .w(px(6.0))
                                     .h(crate::ui::ui_size(15.0))
-                                    .bg(rgba(self.theme.selection_bg)),
+                                    .bg(rgba(self.theme.selection())),
                             )
                         }),
                 )
@@ -1786,7 +1786,7 @@ impl CobDeckApp {
                                 div()
                                     .w(px(6.0))
                                     .h(crate::ui::ui_size(15.0))
-                                    .bg(rgba(self.theme.selection_bg)),
+                                    .bg(rgba(self.theme.selection())),
                             )
                         }),
                 )

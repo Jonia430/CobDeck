@@ -3126,25 +3126,17 @@ impl CobDeckApp {
     /// Pane headers name the shell (`bash`, `fish`, `PowerShell 7`, …) instead
     /// of repeating the host. A manual pane rename still takes precedence.
     pub(super) fn pane_header_label(&self, pane: &PaneRuntime) -> String {
+        // SSH panes are named after the remote shell, so `bash #2` must be
+        // measured against the same base the title was generated from; the
+        // host identity lives in the window title and the host row.
         let default_title = match pane.kind {
             SessionKind::Local => pane.session.label().to_string(),
-            SessionKind::Ssh => pane
-                .ssh_control
-                .as_ref()
-                .map(|control| control.config().label())
-                .unwrap_or_default(),
+            SessionKind::Ssh => self.remote_shell_title(),
         };
         if !default_title.is_empty() && !is_generated_pane_title(&pane.title, &default_title) {
             return pane.title.clone();
         }
-        match pane.kind {
-            SessionKind::Local => pane.session.label().to_string(),
-            SessionKind::Ssh => self
-                .remote
-                .as_ref()
-                .map(|remote| remote.shell.clone())
-                .unwrap_or_else(|| "ssh".to_string()),
-        }
+        default_title
     }
 
     /// Back / forward buttons that float in the middle of the title bar. The

@@ -640,39 +640,6 @@ impl CobDeckApp {
             return;
         }
 
-        if let Some(view) = self.hunks.as_ref() {
-            match key.as_str() {
-                "escape" => {
-                    self.hunks = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "up" | "down" => {
-                    let len = view.hunks.len();
-                    if len > 0 {
-                        self.hunk_selection = if key == "up" {
-                            self.hunk_selection.saturating_sub(1)
-                        } else {
-                            (self.hunk_selection + 1).min(len - 1)
-                        };
-                        self.hunk_scroll.scroll_to_item(self.hunk_selection);
-                    }
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-                "enter" => {
-                    let index = self.hunk_selection;
-                    if index < view.hunks.len() {
-                        self.apply_hunk(index, cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-
         if let Some(state) = self.rename.as_ref() {
             // Enter belongs to the IME while a composition is active.
             let composing = state.input.read(cx).is_composing();
