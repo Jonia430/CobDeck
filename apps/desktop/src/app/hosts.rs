@@ -773,7 +773,10 @@ impl CobDeckApp {
             if self.host_is_connected(host_id) {
                 self.open_workspace_modal(window, cx);
             } else {
-                self.pending_host_request = Some((host_id.to_string(), HostRequest::NewWorkspace));
+                self.pending_host_request = Some((
+                    host_id.to_string(),
+                    HostRequest::NewWorkspace { group: None },
+                ));
                 self.reconnect_host(host_id, window, cx);
             }
             return;
@@ -782,9 +785,51 @@ impl CobDeckApp {
             self.switch_host(host_id, window, cx);
             self.open_workspace_modal(window, cx);
         } else {
-            self.pending_host_request = Some((host_id.to_string(), HostRequest::NewWorkspace));
+            self.pending_host_request = Some((
+                host_id.to_string(),
+                HostRequest::NewWorkspace { group: None },
+            ));
             self.reconnect_host(host_id, window, cx);
         }
+    }
+
+    /// Open the new-workspace dialog for a group: the workspace joins the
+    /// group once it is created. A disconnected host carries the group through
+    /// the reconnect request so the intent survives the connection.
+    pub(super) fn request_new_workspace_in_group(
+        &mut self,
+        host_id: Option<&str>,
+        group_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(host_id) = host_id else {
+            self.open_workspace_modal(window, cx);
+            self.pending_workspace_group = Some((None, group_id.to_string()));
+            return;
+        };
+        let request = HostRequest::NewWorkspace {
+            group: Some(group_id.to_string()),
+        };
+        if self.active_host_id().as_deref() != Some(host_id) {
+            if !self.host_is_connected(host_id) {
+                self.pending_host_request = Some((host_id.to_string(), request));
+                self.reconnect_host(host_id, window, cx);
+                return;
+            }
+            self.switch_host(host_id, window, cx);
+        }
+        if self.active_host_id().as_deref() != Some(host_id) {
+            return;
+        }
+        if !self.host_is_connected(host_id) {
+            // Active but offline (a disconnect while this row was clicked).
+            self.pending_host_request = Some((host_id.to_string(), request));
+            self.reconnect_host(host_id, window, cx);
+            return;
+        }
+        self.open_workspace_modal(window, cx);
+        self.pending_workspace_group = Some((Some(host_id.to_string()), group_id.to_string()));
     }
 
     /// Reconnect a host that is already registered (a restored row, or a host
@@ -855,7 +900,12 @@ impl CobDeckApp {
         }
         match request {
             HostRequest::Activate => {}
-            HostRequest::NewWorkspace => self.open_workspace_modal(window, cx),
+            HostRequest::NewWorkspace { group } => {
+                self.open_workspace_modal(window, cx);
+                if let Some(group) = group {
+                    self.pending_workspace_group = Some((Some(host_id.to_string()), group));
+                }
+            }
             HostRequest::OpenWorkspace(workspace_id) => {
                 self.switch_workspace(&workspace_id, window, cx);
             }

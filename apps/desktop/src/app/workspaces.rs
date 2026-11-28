@@ -82,7 +82,7 @@ impl CobDeckApp {
 
     /// The workspace set of one host: the window's live set for the active
     /// host (and a local window), the stashed set for a background host.
-    fn workspaces_for_host(&self, host_id: Option<&str>) -> Option<&WorkspaceSet> {
+    pub(super) fn workspaces_for_host(&self, host_id: Option<&str>) -> Option<&WorkspaceSet> {
         match host_id {
             Some(host) if self.active_host_id().as_deref() != Some(host) => {
                 self.hosts.get(host).map(|slot| &slot.state.workspaces)
@@ -247,6 +247,42 @@ impl CobDeckApp {
             |set| set.move_workspace_to_top_level(workspace_id),
             cx,
         );
+    }
+
+    /// Reorder a group among the other groups of the same host.
+    pub(super) fn move_group_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        group_id: &str,
+        target_group_id: &str,
+        after_target: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_workspaces_on_host(
+            host_id,
+            |set| set.move_group(group_id, target_group_id, after_target),
+            cx,
+        )
+    }
+
+    /// Attach the workspace the modal just created to the group its menu
+    /// opened from. Does nothing when the modal was opened from a normal
+    /// entry point (the marker is only set by `request_new_workspace_in_group`
+    /// and carried through a host reconnect).
+    pub(super) fn attach_new_workspace_to_group(
+        &mut self,
+        workspace_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((host, group_id)) = self.pending_workspace_group.take() else {
+            return;
+        };
+        self.move_workspace_into_group_on_host(host.as_deref(), workspace_id, &group_id, cx);
+    }
+
+    /// Drop a marker that belonged to a cancelled new-workspace dialog.
+    pub(super) fn clear_pending_workspace_group(&mut self) {
+        self.pending_workspace_group = None;
     }
 
     /// Record the live layouts in memory and schedule a debounced write.
@@ -993,6 +1029,7 @@ impl CobDeckApp {
                 }
                 self.workspace_input = None;
                 self.workspace_error = None;
+                self.attach_new_workspace_to_group(&workspace.id, cx);
                 self.switch_workspace(&workspace.id, window, cx);
             }
             Err(error) => {

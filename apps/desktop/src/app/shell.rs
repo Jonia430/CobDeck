@@ -112,6 +112,18 @@ fn sidebar_targets_match(left: &SidebarDropTarget, right: &SidebarDropTarget) ->
             },
         ) => left_host == right_host && left == right,
         (
+            SidebarDropTarget::GroupOrder {
+                host: left_host,
+                id: left,
+                ..
+            },
+            SidebarDropTarget::GroupOrder {
+                host: right_host,
+                id: right,
+                ..
+            },
+        ) => left_host == right_host && left == right,
+        (
             SidebarDropTarget::Session {
                 workspace_id: left_workspace,
                 pane_id: left,
@@ -138,6 +150,15 @@ fn sidebar_target_with_after(target: SidebarDropTarget, after_target: bool) -> S
         // A group row always appends the dragged workspace; it has no
         // before/after edge.
         SidebarDropTarget::Group { host, id } => SidebarDropTarget::Group { host, id },
+        SidebarDropTarget::GroupOrder {
+            host,
+            id,
+            after_target: _,
+        } => SidebarDropTarget::GroupOrder {
+            host,
+            id,
+            after_target,
+        },
         SidebarDropTarget::Session {
             workspace_id,
             pane_id,
@@ -172,6 +193,18 @@ impl CobDeckApp {
             .as_ref()
             .is_some_and(|current| sidebar_targets_match(current, target))
         {
+            self.set_sidebar_drop_target(None, cx);
+        }
+    }
+
+    /// Drop a group-order insertion preview. A group dragged over a row that
+    /// does not accept groups (a workspace, host or session row) must not leave
+    /// the previous group's insertion line painted.
+    fn clear_group_order_preview(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.sidebar_drop_target,
+            Some(SidebarDropTarget::GroupOrder { .. })
+        ) {
             self.set_sidebar_drop_target(None, cx);
         }
     }
@@ -218,6 +251,16 @@ impl CobDeckApp {
                 },
             ) if host == target_host => {
                 self.move_workspace_into_group_on_host(host.as_deref(), id, group_id, cx);
+            }
+            (
+                SidebarDragItem::Group { host, id, .. },
+                SidebarDropTarget::GroupOrder {
+                    host: target_host,
+                    id: target_id,
+                    after_target,
+                },
+            ) if host == target_host => {
+                self.move_group_on_host(host.as_deref(), id, target_id, *after_target, cx);
             }
             (
                 SidebarDragItem::Session {
@@ -285,6 +328,29 @@ impl CobDeckApp {
             }
             // A group row appends; there is no insertion edge to infer.
             (SidebarDragItem::Workspace { .. }, SidebarDropTarget::Group { .. }) => false,
+            (
+                SidebarDragItem::Group { host, id, .. },
+                SidebarDropTarget::GroupOrder {
+                    host: target_host,
+                    id: target_id,
+                    ..
+                },
+            ) if host == target_host => {
+                self.workspaces_for_host(host.as_deref())
+                    .is_some_and(|set| {
+                        let groups: Vec<&str> = set
+                            .sidebar_nodes()
+                            .iter()
+                            .filter_map(|node| match node {
+                                SidebarNode::Group { id } => Some(id.as_str()),
+                                SidebarNode::Workspace { .. } => None,
+                            })
+                            .collect();
+                        let source = groups.iter().position(|candidate| *candidate == id);
+                        let target = groups.iter().position(|candidate| *candidate == target_id);
+                        drag_prefers_after(source, target)
+                    })
+            }
             (
                 SidebarDragItem::Session {
                     workspace_id,
@@ -652,7 +718,15 @@ impl CobDeckApp {
             };
             let _ = drop_entity.update(cx, |this, cx| match target {
                 Some(target) => this.set_sidebar_drop_target(Some(target), cx),
-                None => this.clear_sidebar_drop_target_for(&row_target, cx),
+                None => {
+                    this.clear_sidebar_drop_target_for(&row_target, cx);
+                    // The listener fires for every row, not just the hovered
+                    // one, so only the row under the pointer may clear another
+                    // row's group-order preview.
+                    if over_target {
+                        this.clear_group_order_preview(cx);
+                    }
+                }
             });
         })
         .on_drop(
@@ -765,23 +839,42 @@ impl CobDeckApp {
             Some(host_id) => format!("{host_id}:{}", group.id),
             None => group.id.clone(),
         };
-        let is_drop_target = self
+        // A workspace hovers this row to join the group (background
+        // highlight); another group hovers it to take its place in the group
+        // block (insertion line).
+        let (is_drop_target, order_target) = self
             .sidebar_drop_target
             .as_ref()
             .filter(|_| cx.has_active_drag())
-            .is_some_and(|target| {
-                matches!(
-                    target,
-                    SidebarDropTarget::Group { host, id }
-                        if host == &host_id && id == &group.id
-                )
+            .map_or((false, None), |target| match target {
+                SidebarDropTarget::Group { host, id } if host == &host_id && id == &group.id => {
+                    (true, None)
+                }
+                SidebarDropTarget::GroupOrder {
+                    host,
+                    id,
+                    after_target,
+                } if host == &host_id && id == &group.id => (false, Some(*after_target)),
+                _ => (false, None),
             });
+        let drag_entity = cx.entity().downgrade();
         let drop_entity = cx.entity().downgrade();
+        let drag = SidebarDragItem::Group {
+            host: host_id.clone(),
+            id: group.id.clone(),
+            label: SharedString::from(group.name.clone()),
+        };
+        let drag_theme = self.theme.clone();
         let target_host = host_id.clone();
         let target_group = group.id.clone();
         let row_target = SidebarDropTarget::Group {
             host: target_host.clone(),
             id: target_group.clone(),
+        };
+        let order_row_target = SidebarDropTarget::GroupOrder {
+            host: target_host.clone(),
+            id: target_group.clone(),
+            after_target: false,
         };
         let drop_host = host_id.clone();
         let drop_group = group.id.clone();
@@ -818,34 +911,60 @@ impl CobDeckApp {
         .when(is_drop_target, |this| {
             this.bg(rgba(self.theme.accent_bg_dim))
         })
+        .on_drag(drag, move |drag, _offset, _window, cx| {
+            let _ = drag_entity.update(cx, |this, cx| {
+                this.set_sidebar_drop_target(None, cx);
+            });
+            cx.new(|_| SidebarDragGhost {
+                label: drag.label().clone(),
+                theme: drag_theme.clone(),
+            })
+        })
         .on_drag_move::<SidebarDragItem>(move |event, _window, cx| {
             let over_target = event.bounds.contains(&event.event.position);
             let target = match event.drag(cx) {
-                // Only a workspace row can join a group, and only inside its
-                // own host: the lists are independent.
+                // A workspace joins the group; another group takes this row's
+                // place in the group block. Both only inside their own host:
+                // the lists are independent.
                 SidebarDragItem::Workspace { host, .. } if over_target && host == &target_host => {
                     Some(SidebarDropTarget::Group {
                         host: target_host.clone(),
                         id: target_group.clone(),
                     })
                 }
+                SidebarDragItem::Group { host, id, .. }
+                    if over_target && host == &target_host && id != &target_group =>
+                {
+                    Some(SidebarDropTarget::GroupOrder {
+                        host: target_host.clone(),
+                        id: target_group.clone(),
+                        after_target: event.event.position.y >= event.bounds.center().y,
+                    })
+                }
                 _ => None,
             };
             let _ = drop_entity.update(cx, |this, cx| match target {
                 Some(target) => this.set_sidebar_drop_target(Some(target), cx),
-                None => this.clear_sidebar_drop_target_for(&row_target, cx),
+                None => {
+                    this.clear_sidebar_drop_target_for(&row_target, cx);
+                    this.clear_sidebar_drop_target_for(&order_row_target, cx);
+                }
             });
         })
         .on_drop(
             cx.listener(move |this, drag: &SidebarDragItem, _window, cx| {
-                this.drop_sidebar_drag_on(
-                    drag,
-                    SidebarDropTarget::Group {
+                let target = match drag {
+                    SidebarDragItem::Group { .. } => SidebarDropTarget::GroupOrder {
+                        host: drop_host.clone(),
+                        id: drop_group.clone(),
+                        after_target: false,
+                    },
+                    _ => SidebarDropTarget::Group {
                         host: drop_host.clone(),
                         id: drop_group.clone(),
                     },
-                    cx,
-                );
+                };
+                this.drop_sidebar_drag_on(drag, target, cx);
             }),
         )
         .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -887,6 +1006,9 @@ impl CobDeckApp {
                 .child(group.name.clone()),
         )
         .child(badge)
+        .when_some(order_target, |this, after_target| {
+            this.child(self.sidebar_insertion_line(after_target))
+        })
         .into_any_element()
     }
 
@@ -1044,7 +1166,12 @@ impl CobDeckApp {
             };
             let _ = drop_entity.update(cx, |this, cx| match target {
                 Some(target) => this.set_sidebar_drop_target(Some(target), cx),
-                None => this.clear_sidebar_drop_target_for(&row_target, cx),
+                None => {
+                    this.clear_sidebar_drop_target_for(&row_target, cx);
+                    if over_target {
+                        this.clear_group_order_preview(cx);
+                    }
+                }
             });
         })
         .on_drop(
@@ -2022,7 +2149,12 @@ impl CobDeckApp {
                         };
                         let _ = drop_entity.update(cx, |this, cx| match target {
                             Some(target) => this.set_sidebar_drop_target(Some(target), cx),
-                            None => this.clear_sidebar_drop_target_for(&row_target, cx),
+                            None => {
+                                this.clear_sidebar_drop_target_for(&row_target, cx);
+                                if over_target {
+                                    this.clear_group_order_preview(cx);
+                                }
+                            }
                         });
                     })
                     .on_drop(cx.listener(

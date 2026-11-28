@@ -574,6 +574,7 @@ impl CobDeckApp {
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.workspace_input = None;
                                         this.workspace_error = None;
+                                        this.clear_pending_workspace_group();
                                         cx.notify();
                                     }))
                                     .child(self.tr("Cancel", "取消")),

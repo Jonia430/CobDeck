@@ -572,28 +572,72 @@ impl WorkspaceSet {
         true
     }
 
-    /// Move a workspace out of any group to the end of the top-level list.
-    /// Dropping a row on the blank part of the list lands here.
+    /// Move a workspace out of any group to the end of the ungrouped block.
+    /// Dropping a row on the blank part of the list lands here; ungrouped
+    /// workspaces always sit above every group.
     pub fn move_workspace_to_top_level(&mut self, workspace_id: &str) -> bool {
         if !self.has_workspace(workspace_id) {
             return false;
         }
-        let last_top_level = self.sidebar_order.iter().rev().find_map(|node| match node {
-            SidebarNode::Workspace { id } => Some(id.as_str()),
-            SidebarNode::Group { .. } => None,
-        });
-        let already_last = self.container_of(workspace_id) == Some(Container::TopLevel)
-            && last_top_level == Some(workspace_id);
-        if already_last {
-            return false;
-        }
+        let before = self.sidebar_layout_key();
         self.detach_workspace(workspace_id);
-        self.sidebar_order.push(SidebarNode::Workspace {
-            id: workspace_id.to_string(),
-        });
+        // The ungrouped block ends where the first group starts.
+        let insert = self
+            .sidebar_order
+            .iter()
+            .position(SidebarNode::is_group)
+            .unwrap_or(self.sidebar_order.len());
+        self.sidebar_order.insert(
+            insert,
+            SidebarNode::Workspace {
+                id: workspace_id.to_string(),
+            },
+        );
         self.normalize_sidebar();
         self.sync_workspace_order();
-        true
+        self.sidebar_layout_key() != before
+    }
+
+    /// Move a group immediately before or after another group. Groups form a
+    /// block below the ungrouped workspaces, so this never interleaves a group
+    /// with them.
+    pub fn move_group(
+        &mut self,
+        group_id: &str,
+        target_group_id: &str,
+        after_target: bool,
+    ) -> bool {
+        if group_id == target_group_id {
+            return false;
+        }
+        if self.group(group_id).is_none() || self.group(target_group_id).is_none() {
+            return false;
+        }
+        let before = self.sidebar_layout_key();
+        self.sidebar_order
+            .retain(|node| !matches!(node, SidebarNode::Group { id } if id == group_id));
+        let Some(index) = self
+            .sidebar_order
+            .iter()
+            .position(|node| matches!(node, SidebarNode::Group { id } if id == target_group_id))
+        else {
+            self.sidebar_order.push(SidebarNode::Group {
+                id: group_id.to_string(),
+            });
+            self.normalize_sidebar();
+            self.sync_workspace_order();
+            return false;
+        };
+        let insert = index + usize::from(after_target);
+        self.sidebar_order.insert(
+            insert,
+            SidebarNode::Group {
+                id: group_id.to_string(),
+            },
+        );
+        self.normalize_sidebar();
+        self.sync_workspace_order();
+        self.sidebar_layout_key() != before
     }
 
     /// Create an empty group. The default name is chosen by the caller; an
@@ -641,8 +685,8 @@ impl WorkspaceSet {
         true
     }
 
-    /// Dissolve a group: its members return to the top level in order, at the
-    /// group's own position, and no workspace is removed.
+    /// Dissolve a group: its members become ungrouped workspaces (which sort
+    /// above every group) and no workspace is removed.
     pub fn dissolve_group(&mut self, id: &str) -> bool {
         let Some(index) = self.groups.iter().position(|group| group.id == id) else {
             return false;
@@ -748,8 +792,9 @@ impl WorkspaceSet {
     }
 
     /// Restore the sidebar invariants after any edit or load: every group and
-    /// workspace appears at most once, group members exist, and nothing is
-    /// lost by a malformed or partially merged state file.
+    /// workspace appears at most once, group members exist, nothing is lost by
+    /// a malformed or partially merged state file, and every **ungrouped
+    /// workspace sorts above every group**.
     fn normalize_sidebar(&mut self) {
         // Groups: drop empty/duplicate ids, first occurrence wins.
         let mut seen = std::collections::HashSet::new();
@@ -776,12 +821,15 @@ impl WorkspaceSet {
         let mut seen_groups: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut seen_workspaces: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        let mut order: Vec<SidebarNode> = Vec::with_capacity(self.sidebar_order.len());
+        // Ungrouped workspaces and groups are collected separately: the paint
+        // order is always every ungrouped workspace, then every group.
+        let mut workspace_nodes: Vec<SidebarNode> = Vec::new();
+        let mut group_nodes: Vec<SidebarNode> = Vec::new();
         for node in &self.sidebar_order {
             match node {
                 SidebarNode::Group { id } => {
                     if group_ids.contains(id) && seen_groups.insert(id.clone()) {
-                        order.push(node.clone());
+                        group_nodes.push(node.clone());
                     }
                 }
                 SidebarNode::Workspace { id } => {
@@ -790,7 +838,7 @@ impl WorkspaceSet {
                         && !placed.contains(id)
                         && seen_workspaces.insert(id.clone())
                     {
-                        order.push(node.clone());
+                        workspace_nodes.push(node.clone());
                     }
                 }
             }
@@ -798,16 +846,17 @@ impl WorkspaceSet {
         let group_order: Vec<String> = self.groups.iter().map(|g| g.id.clone()).collect();
         for id in group_order {
             if seen_groups.insert(id.clone()) {
-                order.push(SidebarNode::Group { id });
+                group_nodes.push(SidebarNode::Group { id });
             }
         }
         let workspace_order: Vec<String> = self.workspaces.iter().map(|w| w.id.clone()).collect();
         for id in workspace_order {
             if !placed.contains(&id) && seen_workspaces.insert(id.clone()) {
-                order.push(SidebarNode::Workspace { id });
+                workspace_nodes.push(SidebarNode::Workspace { id });
             }
         }
-        self.sidebar_order = order;
+        workspace_nodes.extend(group_nodes);
+        self.sidebar_order = workspace_nodes;
     }
 
     /// Keep `workspaces` in sidebar paint order (groups expanded in place) so
@@ -1675,6 +1724,119 @@ mod tests {
         assert!(merged.get(&c).is_some());
 
         let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn ungrouped_workspaces_sort_above_every_group() {
+        let mut set = WorkspaceSet::default();
+        let a = set.add_remote("/srv/a").unwrap().id;
+        let b = set.add_remote("/srv/b").unwrap().id;
+        let c = set.add_remote("/srv/c").unwrap().id;
+        let group = set.create_group("Work");
+        assert!(set.move_workspace_into_group(&b, &group.id));
+        assert_eq!(
+            sidebar_ids(&set),
+            [a.as_str(), c.as_str(), group.id.as_str()]
+        );
+
+        // An old or hand-edited file with a group above the workspaces loads
+        // into the canonical order: ungrouped rows first, then the groups.
+        let state_dir = temp_dir("groups-above");
+        let path = state_dir.join("state.json");
+        let state = serde_json::json!({
+            "version": 2,
+            "workspaces": [
+                {"id": a, "name": "a", "root": "/srv/a", "created_at": 1},
+                {"id": b, "name": "b", "root": "/srv/b", "created_at": 2},
+                {"id": c, "name": "c", "root": "/srv/c", "created_at": 3},
+            ],
+            "active_workspace": a,
+            "next_id": 10,
+            "sidebar_order": [
+                {"kind": "group", "id": group.id},
+                {"kind": "workspace", "id": c},
+                {"kind": "workspace", "id": a},
+            ],
+            "groups": [{"id": group.id, "name": "Work", "members": [b]}],
+        });
+        fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
+        let loaded = WorkspaceSet::load(&path).unwrap();
+        assert_eq!(
+            sidebar_ids(&loaded),
+            [c.as_str(), a.as_str(), group.id.as_str()]
+        );
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn groups_reorder_among_themselves_beneath_the_workspaces() {
+        let mut set = WorkspaceSet::default();
+        let workspace = set.add_remote("/srv/w").unwrap().id;
+        let first = set.create_group("G1").id;
+        let second = set.create_group("G2").id;
+        let third = set.create_group("G3").id;
+        assert_eq!(
+            sidebar_ids(&set),
+            [
+                workspace.as_str(),
+                first.as_str(),
+                second.as_str(),
+                third.as_str()
+            ]
+        );
+
+        assert!(set.move_group(&third, &first, false));
+        assert_eq!(
+            sidebar_ids(&set),
+            [
+                workspace.as_str(),
+                third.as_str(),
+                first.as_str(),
+                second.as_str()
+            ]
+        );
+        assert!(set.move_group(&third, &second, true));
+        assert_eq!(
+            sidebar_ids(&set),
+            [
+                workspace.as_str(),
+                first.as_str(),
+                second.as_str(),
+                third.as_str()
+            ]
+        );
+        // A group never leaves the block below the ungrouped workspaces.
+        assert!(!set.move_group(&first, &second, false));
+        assert!(!set.move_group("missing", &second, false));
+    }
+
+    #[test]
+    fn moving_a_workspace_out_of_a_group_joins_the_ungrouped_block() {
+        let mut set = WorkspaceSet::default();
+        let a = set.add_remote("/srv/a").unwrap().id;
+        let b = set.add_remote("/srv/b").unwrap().id;
+        let c = set.add_remote("/srv/c").unwrap().id;
+        let group = set.create_group("Work");
+        assert!(set.move_workspace_into_group(&b, &group.id));
+        assert_eq!(
+            sidebar_ids(&set),
+            [a.as_str(), c.as_str(), group.id.as_str()]
+        );
+
+        assert!(set.move_workspace_to_top_level(&b));
+        assert_eq!(
+            sidebar_ids(&set),
+            [a.as_str(), c.as_str(), b.as_str(), group.id.as_str()],
+            "the workspace lands at the end of the ungrouped block, above the group"
+        );
+        assert!(
+            !set.move_workspace_to_top_level(&b),
+            "already the last ungrouped workspace"
+        );
+    }
+
+    fn sidebar_ids(set: &WorkspaceSet) -> Vec<&str> {
+        set.sidebar_nodes().iter().map(SidebarNode::id).collect()
     }
 
     #[test]

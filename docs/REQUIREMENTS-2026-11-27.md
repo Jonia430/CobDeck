@@ -39,7 +39,7 @@
 | KIT-4 | UI 组件 | diff / dock / 行组件 / text field 不采用 gpui-kit | — | — | 不实施 |
 | GRP-1 | 工作区 | 分组模型、顺序与持久化（按主机） | 中-大 | P2 | 已完成 |
 | GRP-2 | 工作区 | 空白处 / 主机行右键「新建分组」 | 小 | P2 | 已完成 |
-| GRP-3 | 工作区 | 工作区拖入分组、组内排序 | 中 | P2 | 已完成 |
+| GRP-3 | 工作区 | 工作区拖入分组、组内排序、组间排序 | 中 | P2 | 已完成 |
 | GRP-4 | 工作区 | 分组行右键「解散分组」 | 小 | P2 | 已完成 |
 | SES-1 | 会话区 | 右键空白显示该主机全部会话 | 中 | P2 | 已完成 |
 
@@ -388,7 +388,7 @@
 - **决策（2026-11-28）**：采用 B。`WorkspaceSet` 新增 `groups: Vec<WorkspaceGroup { id, name, collapsed, members }>` 与 `sidebar_order: Vec<SidebarNode>`（`Workspace{id} | Group{id}`），组 id 为 `g<n>`，与工作区共用 `next_id`。组自身保存有序成员，UI 不再从行位置反推成员；`workspaces: Vec` 在每次编辑后按分组展开顺序重排（`sync_workspace_order`），既有按 `workspaces()` 取汇总/键盘顺序的代码无需感知分组。
 - **状态**：已完成（2026-11-28）。实现：
   1. 迁移与不变量：`sidebar_order`/`groups` 均 `#[serde(default)]`，旧文件加载后由 `normalize_sidebar` 把所有工作区补成顶层节点（顺序不变）；每个工作区在树中只出现一次，组内重复/缺失 id 被丢弃，空组保留。`load` / `load_remote` 在裁剪工作区后重新归一化。
-  2. 编辑 API：`create_group` / `rename_group` / `set_group_collapsed` / `dissolve_group` / `move_workspace`（目标所在容器内插入，可跨组）/ `move_workspace_into_group`（追加）/ `move_workspace_to_top_level`（空白处拖出）。移动是否真的改变了顺序由树的自签名比较，重复落点不写盘。
+  2. 编辑 API：`create_group` / `rename_group` / `set_group_collapsed` / `dissolve_group` / `move_group`（组间排序，2026-11-28 补充）/ `move_workspace`（目标所在容器内插入，可跨组）/ `move_workspace_into_group`（追加）/ `move_workspace_to_top_level`（拖到空白，落在未分组块末尾，2026-11-28 起未分组工作区固定排在所有组之上）。移动是否真的改变了顺序由树的自签名比较，重复落点不写盘。
   3. 并发合并：`save_merging` 按 baseline 合并组的增删、重命名、折叠与成员；另一窗口在 baseline 之后加进同一组的成员会保留。`sidebar_order` 只在「双方共享部分」的签名变化时才重排，另一窗口新增的行保留在末尾。单测覆盖：分组/成员/折叠重启保持、解散位置、跨容器移动、旧文件、并发合并。
   - 每台主机各自一份 `state.json`，分组随主机存储；不同远程主机之间天然互不可见。
   4. 状态文件版本升到 2（2026-11-28）：`STATE_VERSION` 由 1 改为 2。旧版程序只认识版本 1，读到版本 2 会按既有规则把文件改名成 `state.json.broken-<时间戳>` 并重新开始，而不是“不认识 `groups` 就静默丢弃再回写”。版本 1 的文件仍可直接加载（无分组）。单测 `a_saved_file_declares_the_current_state_version` 同时覆盖“写出版本 2 + 组/顺序字段”和“版本 1 文件可读”。
@@ -404,6 +404,9 @@
 - **验收**：本地空白处可建组；多主机右键 IP 行可为该主机建组；另一个主机看不到该组；重命名/取消行为明确。
 - **状态**：已完成（2026-11-28）。实现：`ContextMenuTarget::WorkspaceArea` 增加「新建分组」（本地或当前活动主机）；`ContextMenuTarget::Host` 增加「新建分组」（该 IP）。两条入口都走 `create_group_on_host(host, ..)`，默认名「Group N」（英文，不随界面语言变化），创建后立即打开重命名框（`RenameTarget::GroupName`，标题「分组名称」）；取消保留默认名，空组允许存在。写入按主机路由：活动主机走窗口的合并基线，后台主机直接写自己的 `state.json`。
   - 未验证：多主机窗口的主机行菜单（本机无 SSH 测试主机）；与空白处入口共用同一 `create_group_on_host`。
+- **补充（2026-11-28，SSH 验证后用户要求）**：分组行右键菜单增加「新建工作区…」，从该入口创建的 workspace 直接成为该组成员。
+  - `request_new_workspace_in_group(host, group, ..)`：本地窗口/活动已连接主机打开现有添加工作区对话框，并在 `pending_workspace_group` 记下 `(host, group)`；后台已连接主机先 `switch_host`；未连接主机把分组带进 `HostRequest::NewWorkspace { group }`，重连成功后再打开对话框并恢复标记。
+  - 创建完成的三条路径（本地 `commit_workspace`、最近列表 `open_local_workspace`、远程 `adopt_remote_workspace`）在切换工作区前调用 `attach_new_workspace_to_group`，把新 workspace 移入组并写盘；取消对话框（Esc / 取消按钮 / 选择 SSH 最近项）清除标记，普通入口不会误用。
 
 ### GRP-3 工作区拖入分组
 
@@ -418,6 +421,8 @@
   2. 仍用唯一的工作区拖拽 payload `SidebarDragItem::Workspace`，不新增类型；跨主机拖拽在 UI 层被拒绝（各主机列表独立）。组行不可拖（按原方案）。
   3. 折叠组隐藏成员，`sidebar_rows()` 同步隐藏，键盘上下与插入提示和绘制顺序一致；折叠侧栏（rail）仍按扁平圆点显示，不引入分组标记（原待确认问题 13 的建议）。
   4. 组内缩进（2026-11-28 用户反馈修正）：`GROUP_MEMBER_INDENT` = 组行左内边距 8 + 展开三角 12 + 行间距 8 − 工作区行左内边距 10 = 18 px，使成员的状态灯与名称和组行**逐像素对齐**；这三个数字提成常量（`WORKSPACE_ROW_PADDING_LEFT`、`GROUP_ROW_PADDING_LEFT`、`GROUP_DISCLOSURE_WIDTH`、`ROW_GAP`），组行与工作区行共用，避免以后单边调整导致错位。
+  5. 组间排序（2026-11-28，SSH 验证后用户要求）：组行可拖动（`SidebarDragItem::Group`），拖到另一个组行的上/下半区按 `GroupOrder` 落点重排（`WorkspaceSet::move_group`）；拖到工作区/主机/会话行不产生落点，悬停这些行会清掉残留的插入线。跨主机仍拒绝。
+  6. 未分组工作区统一在最上方（2026-11-28，用户要求）：`normalize_sidebar` 的固定顺序是「所有未分组 workspace → 所有组」，组内成员不参与顶层；拖出到空白（`move_workspace_to_top_level`）落在未分组块的末尾（第一个组之前），不是整表末尾。旧 `state.json` 里交错的行在加载时归一化。
 - **真实窗口验证**：见「批次 7 实施记录」。
 
 ### GRP-4 分组行右键「解散分组」
@@ -553,6 +558,14 @@
   - 根因 2：它随后补的兜底工作区包含在窗口的 `workspaces_baseline` 里，`save_merging` 把它当作“未变化”，永远不写进 `workspaces: []` 的文件；下次启动又走一遍，循环丢分组。
   - 修复：`load_or_default` 对“可读但空”的文件改为在**原集合上追加**兜底工作区（保留分组），并用追加前的快照作 baseline 立即 `save_merging` 一次，让兜底工作区落盘。新增单测 `a_file_with_groups_but_no_workspaces_keeps_its_groups_and_saves_the_fallback`；`cargo test -p cob-workspace` 27 通过。
   - 真实窗口（`target\verify-grp4\`，直接复制用户那份损坏的 `state.json`）：启动后两个分组和兜底工作区同时显示（`01-start.png`），状态文件变成 `groups + w6`；把工作区拖入分组后重启，组与成员保持（`02-restart.png`）。
+- 第五轮（2026-11-28，用户在 SSH 场景验证分组持久化正常后提出的三项优化）：
+  1. **分组菜单「新建工作区…」**：`ContextMenuTarget::Group` 增加该项；`request_new_workspace_in_group` 打开添加工作区对话框并记录 `pending_workspace_group = (host, group)`。本地、最近列表、远程三条创建路径在切换工作区前调用 `attach_new_workspace_to_group` 把新 workspace 移入组；取消（Esc / 取消按钮 / SSH 最近项）清标记。未连接主机的分组通过 `HostRequest::NewWorkspace { group }` 跨重连保留意图。
+  2. **组间拖动排序**：组行新增 `SidebarDragItem::Group` 与 `SidebarDropTarget::GroupOrder { host, id, after_target }`，落到另一组行的上/下半区调用 `WorkspaceSet::move_group`（`move_group_on_host` 按主机写盘），组行用与工作区行相同的 `sidebar_insertion_line` 画横线。拖到工作区/主机/会话行没有落点；只有**指针确实在这些行内**时才清除残留的组插入线（见下）。
+  - 修正（2026-11-28，用户反馈“组交换时没有横线”）：GPUI 的 `on_drag_move` 监听器对**上一帧注册过的所有元素**都会触发，不只是指针下的元素。最初把“清除组插入线”写成无条件执行，任何工作区/主机/会话行都会在组行设置预览后立刻清掉它，横线永不显示。现在所有“清除别人的预览”都以 `event.bounds.contains(position)` 为前提（`over_target` 守卫），组行自己的清除只针对自己的 id。同一套 `sidebar_insertion_line` + `SidebarDropTarget` 机制被工作区/会话/组三处复用；tab 条是横向排列，所以用左右边缘的竖线，语义一致。
+  3. **未分组工作区固定在最上方**：`normalize_sidebar` 的输出固定为「全部未分组 workspace → 全部组」，旧文件/交错顺序在加载时归一化；拖到空白的 `move_workspace_to_top_level` 落在未分组块末尾（第一个组之前）。组内成员不参与顶层排序。
+  - 代码位置：`crates/cob-workspace/src/lib.rs`（顺序不变量、`move_group`、`move_workspace_to_top_level`）、`app/hosts.rs`（`request_new_workspace_in_group`、`HostRequest::NewWorkspace { group }`）、`app/workspaces.rs`（`move_group_on_host`、`attach_new_workspace_to_group`、`clear_pending_workspace_group`）、`app/shell.rs`（组行拖动/落点/插入线）、`app/context_menu.rs`（菜单项）。
+  - 单测：新增 `ungrouped_workspaces_sort_above_every_group`、`groups_reorder_among_themselves_beneath_the_workspaces`、`moving_a_workspace_out_of_a_group_joins_the_ungrouped_block`；`cargo test -p cob-workspace` 30 通过，`cargo test --workspace` + `check-layers` 全绿，`cargo fmt --check` 干净，改动文件无新增 clippy 警告。
+  - 真实窗口：本轮未再启动额外实例做交互复核（启动命令被用户中断），菜单/拖动/新建成员三处仅有代码与单测覆盖，待下次窗口验证时补截图。
 - 未验证：多主机窗口的主机行「新建分组」、后台主机写入（本机无 SSH 测试主机）；与已测路径共用 `create_group_on_host`/`update_workspaces_on_host`。
 - 验证截图与隔离状态在 `target/verify-grp/`，属构建产物，不进仓库。
 

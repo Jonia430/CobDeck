@@ -234,6 +234,7 @@ impl CobDeckApp {
             if key == "escape" {
                 self.workspace_input = None;
                 self.workspace_error = None;
+                self.clear_pending_workspace_group();
                 cx.stop_propagation();
                 cx.notify();
             } else if key == "enter" {

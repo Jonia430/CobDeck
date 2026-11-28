@@ -21,7 +21,7 @@ fn context_menu_size(target: &ContextMenuTarget, editor_count: usize) -> (f32, f
         ContextMenuTarget::EditorTab(_) => (210.0, 400.0),
         ContextMenuTarget::Tab(_) => (210.0, 210.0),
         ContextMenuTarget::Workspace { .. } => (220.0, 220.0),
-        ContextMenuTarget::Group { .. } => (210.0, 92.0),
+        ContextMenuTarget::Group { .. } => (210.0, 124.0),
         ContextMenuTarget::Session { .. } | ContextMenuTarget::SessionArea => (198.0, 62.0),
         ContextMenuTarget::WorkspaceArea => (198.0, 138.0),
         ContextMenuTarget::Host(_) => (210.0, 232.0),
@@ -365,6 +365,22 @@ impl CobDeckApp {
                     return div().into_any_element();
                 };
                 let name = group.name.clone();
+                let host_for_new = host.clone();
+                let id_for_new = id.clone();
+                items.push(self.context_item(
+                    "ctx-group-new-workspace",
+                    self.tr("New workspace…", "新建工作区…"),
+                    false,
+                    move |this, window, cx| {
+                        this.request_new_workspace_in_group(
+                            host_for_new.as_deref(),
+                            &id_for_new,
+                            window,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
                 let host_for_rename = host.clone();
                 let id_for_rename = id.clone();
                 items.push(self.context_item(

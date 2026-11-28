@@ -374,6 +374,7 @@ impl CobDeckApp {
                 }
                 self.workspace_input = None;
                 self.workspace_error = None;
+                self.attach_new_workspace_to_group(&workspace.id, cx);
                 self.switch_workspace(&workspace.id, window, cx);
             }
             Err(error) => {
@@ -414,6 +415,7 @@ impl CobDeckApp {
                 }
                 self.workspace_input = None;
                 self.workspace_error = None;
+                self.clear_pending_workspace_group();
                 self.show_ssh = true;
                 self.ssh.error = None;
                 cx.notify();

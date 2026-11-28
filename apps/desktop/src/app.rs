@@ -1149,8 +1149,9 @@ pub(crate) struct HostSlot {
 enum HostRequest {
     /// Only reconnect/activate; the connection opens the host's workspace.
     Activate,
-    /// Open the remote folder picker on the connected host.
-    NewWorkspace,
+    /// Open the remote folder picker on the connected host. A group id means
+    /// the new workspace joins that group once it exists.
+    NewWorkspace { group: Option<String> },
     /// Activate this workspace after the connection lands.
     OpenWorkspace(String),
 }
@@ -1791,6 +1792,12 @@ enum SidebarDragItem {
         id: String,
         label: SharedString,
     },
+    /// A group row being reordered among the other groups.
+    Group {
+        host: Option<String>,
+        id: String,
+        label: SharedString,
+    },
     Workspace {
         host: Option<String>,
         id: String,
@@ -1807,6 +1814,7 @@ impl SidebarDragItem {
     fn label(&self) -> &SharedString {
         match self {
             Self::Host { label, .. }
+            | Self::Group { label, .. }
             | Self::Workspace { label, .. }
             | Self::Session { label, .. } => label,
         }
@@ -1833,10 +1841,18 @@ enum SidebarDropTarget {
         id: String,
         after_target: bool,
     },
-    /// A group row as a drop target: the dragged workspace joins the group.
+    /// A group row as a drop target for a workspace: the workspace joins the
+    /// group.
     Group {
         host: Option<String>,
         id: String,
+    },
+    /// A group row as a drop target for another group: insert the dragged
+    /// group before or after this row.
+    GroupOrder {
+        host: Option<String>,
+        id: String,
+        after_target: bool,
     },
     Session {
         workspace_id: String,
@@ -2293,6 +2309,10 @@ pub struct CobDeckApp {
     /// of only the active workspace. Runtime-only: every launch starts with
     /// the current workspace, matching the rest of the sidebar.
     sessions_show_all: bool,
+    /// A group waiting for the workspace modal to create its next member.
+    /// `(host, group id)`; `None` for a local window. Cleared on cancel and
+    /// consumed by the creation paths.
+    pending_workspace_group: Option<(Option<String>, String)>,
     agents: Vec<AgentView>,
     agents_scanning: bool,
     remote_agents: Vec<AgentView>,
@@ -3110,6 +3130,7 @@ impl CobDeckApp {
             prefix_since: Instant::now(),
             sidebar_open: true,
             sessions_show_all: false,
+            pending_workspace_group: None,
             agents: Vec::new(),
             agents_scanning: false,
             remote_agents: Vec::new(),

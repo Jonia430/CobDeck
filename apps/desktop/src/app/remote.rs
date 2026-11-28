@@ -1666,6 +1666,7 @@ impl CobDeckApp {
         self.workspace_input = None;
         self.workspace_error = None;
         self.reset_remote_picker();
+        self.attach_new_workspace_to_group(&workspace.id, cx);
         self.switch_workspace(&workspace.id, window, cx);
         // When the new workspace is already the active one, `switch_workspace`
         // takes its "same workspace" early return and skips persistence. Save
