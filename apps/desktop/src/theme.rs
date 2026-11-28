@@ -426,14 +426,6 @@ pub fn diagnostics() -> (Vec<ThemeError>, Vec<ThemeWarning>) {
     (catalog.errors.clone(), catalog.warnings.clone())
 }
 
-/// The directory themes are loaded from. `None` until `configure` ran, so
-/// "Open themes folder" can stay inert instead of opening the process working
-/// directory.
-pub fn directory() -> Option<PathBuf> {
-    let dir = catalog_read().dir.clone();
-    (!dir.as_os_str().is_empty()).then_some(dir)
-}
-
 /// Blend two colors, `t == 0` keeping `a` and `t == 1` returning `b`. Used to
 /// dim aggregated decorations (for example a directory's Git status).
 pub fn blend(a: u32, b: u32, t: f32) -> u32 {
@@ -451,15 +443,13 @@ fn with_alpha(hex: u32, alpha: u8) -> Rgba {
 
 #[cfg(test)]
 mod tests {
-    /// Before `configure` runs the catalogue is empty: nothing to report and no
-    /// directory to open, so the settings banner stays hidden instead of
-    /// pointing at an empty path.
+    /// Before `configure` runs the catalogue is empty: nothing to report, so
+    /// the settings banner stays hidden instead of pointing at an empty path.
     #[test]
     fn diagnostics_are_empty_until_a_theme_directory_is_configured() {
         let (errors, warnings) = super::diagnostics();
         assert!(errors.is_empty());
         assert!(warnings.is_empty());
-        assert_eq!(super::directory(), None);
     }
 
     #[test]

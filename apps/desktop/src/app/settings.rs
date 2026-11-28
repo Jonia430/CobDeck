@@ -3,7 +3,6 @@
 //! Child module of `app`. Methods were moved out of `app.rs` mechanically and
 //! still take `CobDeckApp`; they share the state defined in the parent module.
 
-use super::pane_icons::{THEMES_FOLDER_ICON, svg_path_icon};
 use super::*;
 
 /// Idle-timeout presets offered by the Settings row, in seconds. `0` is
@@ -15,8 +14,6 @@ const SSH_IDLE_TIMEOUT_PRESETS: [u64; 5] = [0, 30 * 60, 60 * 60, 4 * 60 * 60, 24
 /// fill or right-align to this width, so the rows read as a grid instead of
 /// a ragged right edge with controls of arbitrary length.
 const CONTROL_WIDTH: f32 = 220.0;
-/// The square folder action that shares the theme row with its select.
-const CONTROL_ICON_SIZE: f32 = 32.0;
 
 impl CobDeckApp {
     /// The terminal style the current theme and settings ask for.
@@ -455,7 +452,7 @@ impl CobDeckApp {
     }
 
     /// One option in a settings select. Picking it applies the change and
-    /// closes the menu; the check mark and tint show the current value.
+    /// closes the menu; the accent tint marks the current value.
     fn settings_menu_option(
         &self,
         id: impl Into<SharedString>,
@@ -466,43 +463,25 @@ impl CobDeckApp {
     ) -> AnyElement {
         let label: SharedString = label.into();
         let id: SharedString = id.into();
-        kit::row(
-            div().id(id),
-            &self.theme,
-            kit::RowProps {
-                height: 30.0,
-                padding_left: 8.0,
-                padding_right: 8.0,
-                ..kit::RowProps::list().selected(selected)
-            },
-        )
-        .gap_2()
-        .on_click(cx.listener(move |this, _event, _window, cx| {
-            on_click(this, cx);
-            this.settings_dropdown = None;
-            cx.notify();
-        }))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .text_xs()
-                .text_color(rgba(if selected {
-                    self.theme.accent
-                } else {
-                    self.theme.text_secondary
-                }))
-                .child(label),
-        )
-        .when(selected, |this| {
-            this.child(
-                div()
-                    .text_xs()
-                    .text_color(rgba(self.theme.accent))
-                    .child("✓"),
-            )
-        })
-        .into_any_element()
+        // A long font family name truncates at the menu width, so it gets a
+        // tooltip with the full name. Short labels (language, theme, methods)
+        // would only echo themselves.
+        let wide = label
+            .chars()
+            .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+            .sum::<usize>()
+            > 24;
+        let mut option = kit::SelectOption::new(label.clone(), selected);
+        if wide {
+            option = option.tooltip(label);
+        }
+        kit::select_option(id, &self.theme, option)
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                on_click(this, cx);
+                this.settings_dropdown = None;
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     pub(super) fn toggle_settings_option(
@@ -680,7 +659,7 @@ impl CobDeckApp {
     }
 
     /// One row of the theme dropdown. Shared by the built-in and user groups so
-    /// the two lists cannot drift (id, swatch, scheme, check mark).
+    /// the two lists cannot drift (id, swatch, scheme, selected tint).
     fn theme_option_row(
         &self,
         theme_data: &cob_theme::ThemeData,
@@ -693,55 +672,30 @@ impl CobDeckApp {
             theme::Scheme::Light => self.tr("Light", "浅色"),
         };
         let accent = theme_data.palette.accent;
-        let name = theme_data.name.clone();
-        kit::row(
-            div().id(SharedString::from(format!(
-                "theme-option-{}",
-                theme_data.id
-            ))),
+        let option = kit::SelectOption::new(theme_data.name.clone(), selected)
+            .leading(
+                div()
+                    .size(px(8.0))
+                    .rounded_full()
+                    .bg(rgba(accent))
+                    .into_any_element(),
+            )
+            .trailing(
+                div()
+                    .text_xs()
+                    .text_color(rgba(self.theme.faint))
+                    .child(scheme)
+                    .into_any_element(),
+            );
+        kit::select_option(
+            SharedString::from(format!("theme-option-{}", theme_data.id)),
             &self.theme,
-            kit::RowProps {
-                height: 30.0,
-                padding_left: 8.0,
-                padding_right: 8.0,
-                ..kit::RowProps::list()
-            },
+            option,
         )
-        .rounded(px(self.theme.metrics().radius_sm))
-        .gap_2()
-        .when(selected, |this| this.bg(rgba(self.theme.accent_bg)))
         .on_click(cx.listener(move |this, _event, _window, cx| {
             cx.stop_propagation();
             this.select_theme(value.clone(), cx);
         }))
-        .child(div().size(px(8.0)).rounded_full().bg(rgba(accent)))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .text_xs()
-                .text_color(rgba(if selected {
-                    self.theme.accent
-                } else {
-                    self.theme.text
-                }))
-                .child(name),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgba(self.theme.faint))
-                .child(scheme),
-        )
-        .when(selected, |this| {
-            this.child(
-                div()
-                    .text_xs()
-                    .text_color(rgba(self.theme.accent))
-                    .child("✓"),
-            )
-        })
         .into_any_element()
     }
 
@@ -1365,61 +1319,15 @@ impl CobDeckApp {
             );
         }
         let current_name = theme.data.name.clone();
-        let theme_select_width = CONTROL_WIDTH - CONTROL_ICON_SIZE - 4.0;
-        let mut theme_control = div()
-            .w(px(CONTROL_WIDTH))
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(self.settings_select(
-                "theme-select",
-                SettingsDropdown::Theme,
-                theme_select_width,
-                current_name,
-                options,
-                cx,
-            ));
-        if let Some(dir) = crate::theme::directory() {
-            theme_control = theme_control.child(
-                kit::icon_button(
-                    div()
-                        .id("open-themes-folder")
-                        .size(px(CONTROL_ICON_SIZE))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(theme.metrics().radius_md))
-                        .border(px(theme.metrics().border_width))
-                        .border_color(rgba(theme.border_strong))
-                        .bg(rgba(theme.input_bg))
-                        .text_sm()
-                        .text_color(rgba(theme.muted)),
-                    theme,
-                )
-                .on_click(cx.listener(move |_this, _event, _window, cx| {
-                    // The folder may not exist yet on a fresh profile; create
-                    // it so the file manager opens somewhere.
-                    if let Err(error) = std::fs::create_dir_all(&dir) {
-                        log::warn!("create themes dir {}: {error}", dir.display());
-                    }
-                    if let Err(error) = crate::platform::open_directory(&dir) {
-                        log::warn!("open themes dir {}: {error}", dir.display());
-                    }
-                    cx.notify();
-                }))
-                .child(svg_path_icon(
-                    THEMES_FOLDER_ICON,
-                    theme.muted,
-                    CONTROL_ICON_SIZE * 0.5,
-                )),
-            );
-        }
-        let theme_row = settings_row(
-            theme,
-            self.tr("Theme", "主题"),
-            None,
-            theme_control.into_any_element(),
+        let theme_control = self.settings_select(
+            "theme-select",
+            SettingsDropdown::Theme,
+            CONTROL_WIDTH,
+            current_name,
+            options,
+            cx,
         );
+        let theme_row = settings_row(theme, self.tr("Theme", "主题"), None, theme_control);
 
         let font_size_row = settings_row(
             theme,
@@ -1785,19 +1693,26 @@ impl CobDeckApp {
                     .child(format!("{:.0}%", effective_opacity * 100.0)),
             )
             .into_any_element();
-        let opacity_hint = (!opacity_enabled).then(|| {
-            let hint = if let Some(hint) = material_hint {
-                hint
-            } else if self.settings.window_material {
-                self.tr(
-                    "This theme has no [material] section",
-                    "当前主题没有 [material] 段",
-                )
-            } else {
-                self.tr("Turn on the frosted window first", "请先开启毛玻璃窗口")
-            };
-            (SharedString::from(hint), self.theme.faint)
-        });
+        // The disabled slider is self-explanatory; only the two cases the user
+        // cannot infer from the row (platform support, theme without material)
+        // keep a hint.
+        let opacity_hint = if opacity_enabled {
+            None
+        } else {
+            material_hint
+                .map(|hint| (SharedString::from(hint), self.theme.faint))
+                .or_else(|| {
+                    self.settings.window_material.then(|| {
+                        (
+                            SharedString::from(self.tr(
+                                "This theme has no [material] section",
+                                "当前主题没有 [material] 段",
+                            )),
+                            self.theme.faint,
+                        )
+                    })
+                })
+        };
         let opacity_row = settings_row(
             theme,
             self.tr("Window opacity", "窗口不透明度"),

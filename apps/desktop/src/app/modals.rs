@@ -611,19 +611,6 @@ impl CobDeckApp {
                             .font_weight(gpui::FontWeight::BOLD)
                             .child(self.tr("New tab", "新建标签")),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .child(self.tr(
-                                "Name this tab. Press Enter to create it.",
-                                "给标签起个名字，按 Enter 创建。",
-                            )),
-                    )
-                    .child(field_label_string(
-                        &self.theme,
-                        self.tr("TAB NAME", "标签名称"),
-                    ))
                     .child(input)
                     .child(
                         div()

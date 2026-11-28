@@ -1389,8 +1389,8 @@ struct SidebarSession {
 }
 
 /// What the workspace list needs from one workspace, aggregated over its
-/// sessions. Both sidebar forms paint one dot by priority (Danger > Warn >
-/// Success > Muted); the expanded row also shows the attention count, or the
+/// sessions. Both sidebar forms paint one dot by priority (Danger > Success >
+/// Warn > Muted); the expanded row also shows the attention count, or the
 /// session total when nothing needs attention. The session section never
 /// affects another workspace's row.
 #[derive(Clone, Debug)]
@@ -1399,8 +1399,8 @@ struct WorkspaceSummary {
     /// Waiting + blocked + error sessions. Only these raise a capsule.
     attention: usize,
     total: usize,
-    /// Aggregate colour: Danger (needs input/blocked) > Warn (working or
-    /// thinking) > Success (finished, results ready) > Muted. Selection is a
+    /// Aggregate colour: Danger (needs input/blocked) > Success (finished,
+    /// results ready) > Warn (working or thinking) > Muted. Selection is a
     /// row background, never this colour.
     tone: theme::Tone,
 }
@@ -1444,12 +1444,14 @@ impl StatusTally {
     }
 
     fn tone(self) -> theme::Tone {
+        // A finished-unread result outranks a working pane: the result is
+        // waiting to be read, while working needs nothing from the user yet.
         if self.blocked > 0 || self.waiting > 0 {
             theme::Tone::Danger
-        } else if self.working > 0 {
-            theme::Tone::Warn
         } else if self.finished > 0 {
             theme::Tone::Success
+        } else if self.working > 0 {
+            theme::Tone::Warn
         } else {
             theme::Tone::Muted
         }
@@ -5920,7 +5922,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_indicator_ranks_attention_over_working_over_finished() {
+    fn tab_indicator_ranks_attention_over_finished_over_working() {
         use crate::ui::motion::StatusMotion;
         use shell::tab_indicator;
 
@@ -5950,6 +5952,11 @@ mod tests {
             tab_indicator(false, false, false, true, 1, 0),
             (theme::Tone::Success, steady),
             "a finished unread result is green and steady"
+        );
+        assert_eq!(
+            tab_indicator(false, true, true, true, 2, 0),
+            (theme::Tone::Success, steady),
+            "a finished result outranks a working sibling and must stay steady"
         );
         assert_eq!(
             tab_indicator(false, false, false, false, 1, 1),
@@ -6017,15 +6024,17 @@ mod tests {
         thinking.add(SessionStatus::Thinking);
         assert_eq!(thinking.tone(), theme::Tone::Warn);
 
-        // A finished, unread agent is green and outranks nothing, while any
-        // live activity keeps the higher priority tone.
+        // A finished, unread agent is green and outranks a working sibling:
+        // the result is waiting to be read, while working needs nothing from
+        // the user yet. Red attention still wins.
         let mut finished = StatusTally::default();
         finished.add(SessionStatus::Idle);
         finished.add_finished();
         assert_eq!(finished.finished, 1);
         assert_eq!(finished.tone(), theme::Tone::Success);
         finished.add(SessionStatus::Working);
-        assert_eq!(finished.tone(), theme::Tone::Warn);
+        assert_eq!(finished.tone(), theme::Tone::Success);
+        assert_eq!(finished.working, 1);
         finished.add(SessionStatus::Blocked);
         assert_eq!(finished.tone(), theme::Tone::Danger);
     }

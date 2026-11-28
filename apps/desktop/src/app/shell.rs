@@ -37,11 +37,12 @@ fn workspace_tag_width_limit(sidebar_width: f32, nested_under_host: bool) -> f32
     (sidebar_width - fixed).max(WORKSPACE_TAG_MIN_WIDTH)
 }
 
-/// A tab's status colour and motion. Attention is red and steady, a working
-/// tab pulses yellow, a finished-and-unread result is steady green, and a
-/// quiet tab (no agent, or an idle agent with nothing unread) uses the muted
-/// marker. Pure so the precedence and the one blinking rule are testable
-/// without a window.
+/// A tab's status colour and motion. Attention is red and steady, a
+/// finished-and-unread result is steady green, a working tab pulses yellow,
+/// and a quiet tab (no agent, or an idle agent with nothing unread) uses the
+/// muted marker. A finished result outranks a working sibling because it is
+/// waiting to be read. Pure so the precedence and the one blinking rule are
+/// testable without a window.
 pub(super) fn tab_indicator(
     attention: bool,
     working: bool,
@@ -52,16 +53,18 @@ pub(super) fn tab_indicator(
 ) -> (theme::Tone, StatusMotion) {
     let tone = if attention {
         theme::Tone::Danger
-    } else if working {
-        theme::Tone::Warn
     } else if finished {
         theme::Tone::Success
+    } else if working {
+        theme::Tone::Warn
     } else if panes > 0 && exited == panes {
         theme::Tone::Danger
     } else {
         theme::Tone::Muted
     };
-    let motion = if tab_indicator_blinks(attention, blinking) {
+    // Only the working tone may blink; a green finished mark must stay steady
+    // even when a sibling pane is still working.
+    let motion = if tone == theme::Tone::Warn && tab_indicator_blinks(attention, blinking) {
         StatusMotion::WORKING
     } else {
         StatusMotion::Steady
@@ -345,9 +348,9 @@ impl CobDeckApp {
     }
 
     /// The dot before a tab label. It folds the tab's Agent panes into the
-    /// same priority as a workspace row — blocked (red, steady) > working
-    /// (yellow; Work blinks, Thinking stays lit) > finished and unread (green)
-    /// — and keeps the muted marker for a quiet tab (no agent, or an idle
+    /// same priority as a workspace row — blocked (red, steady) > finished and
+    /// unread (green, steady) > working (yellow; Work blinks, Thinking stays
+    /// lit) — and keeps the muted marker for a quiet tab (no agent, or an idle
     /// agent), or the red "every pane exited" marker.
     fn tab_status_indicator(&self, tab: &TabLayout, cx: &mut Context<Self>) -> AnyElement {
         let mut attention = false;

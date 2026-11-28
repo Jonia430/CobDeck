@@ -38,7 +38,7 @@ pub use row::{
     ActionTone, ROW_HEIGHT, RowKey, RowModifiers, RowNav, RowProps, RowState, RowText,
     RowTransition, classify_key, disclosure, row, row_action, text_action,
 };
-pub use select::{select_menu, select_trigger};
+pub use select::{SelectOption, select_menu, select_option, select_trigger};
 pub use slider::slider;
 pub use splitter::{hline, vline};
 pub use surface::{card, menu_surface, palette};

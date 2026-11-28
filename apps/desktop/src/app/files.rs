@@ -1613,21 +1613,26 @@ impl CobDeckApp {
                         this.file_undo.push(FileUndo::Batch { operations });
                     }
                 }
+                // A drag expands the target asynchronously (`toggle_dir`), so
+                // over SFTP the move can finish before that first listing
+                // lands. A guarded refresh would then be skipped and leave the
+                // pre-move entries on screen until a manual refresh, so the
+                // post-mutation refresh always re-lists.
                 if remote {
-                    this.refresh_tree_dir(&target_for_ui, cx);
+                    this.refresh_tree_dir_force(&target_for_ui, cx);
                     for dir in outcome.source_dirs {
                         if !dir.is_empty() && dir != target_for_ui {
-                            this.refresh_tree_dir(&dir, cx);
+                            this.refresh_tree_dir_force(&dir, cx);
                         }
                     }
                 } else {
                     this.reload_tree(cx);
                     if !target_for_ui.is_empty() {
-                        this.refresh_tree_dir(&target_for_ui, cx);
+                        this.refresh_tree_dir_force(&target_for_ui, cx);
                     }
                     for dir in outcome.source_dirs {
                         if !dir.is_empty() {
-                            this.refresh_tree_dir(&dir, cx);
+                            this.refresh_tree_dir_force(&dir, cx);
                         }
                     }
                     this.schedule_git_refresh(cx);

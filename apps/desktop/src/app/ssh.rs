@@ -1101,40 +1101,22 @@ impl CobDeckApp {
                 .map(|(id, label, user)| {
                     let is_selected = selected == Some(id.as_str());
                     let row_id = format!("one-key-{id}");
-                    kit::row(
-                        div().id(SharedString::from(row_id)),
-                        &self.theme,
-                        kit::RowProps {
-                            height: 34.0,
-                            ..kit::RowProps::list().selected(is_selected)
-                        },
-                    )
-                    .gap_2()
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.apply_one_key(&id, cx);
-                        this.ssh.one_key_picker_open = false;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgba(if is_selected {
-                                self.theme.accent
-                            } else {
-                                self.theme.text
-                            }))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .child(user),
-                    )
-                    .into_any_element()
+                    let option = kit::SelectOption::new(label, is_selected)
+                        .height(34.0)
+                        .trailing(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(self.theme.muted))
+                                .child(user)
+                                .into_any_element(),
+                        );
+                    kit::select_option(SharedString::from(row_id), &self.theme, option)
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.apply_one_key(&id, cx);
+                            this.ssh.one_key_picker_open = false;
+                            cx.notify();
+                        }))
+                        .into_any_element()
                 })
                 .collect()
         };

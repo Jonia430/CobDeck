@@ -990,7 +990,13 @@ impl CobDeckApp {
         let target = NavPosition { path, line, column };
         self.remember_position(&target);
         if let Some(file) = self.active_file_mut() {
-            if click_count >= 2 {
+            if click_count >= 3 {
+                // Triple-click selects the whole logical line, newline
+                // included, so the next Backspace removes it.
+                let (start, end) = line_range(&file.text, offset);
+                file.selection_anchor = Some(start);
+                file.cursor = end;
+            } else if click_count >= 2 {
                 // Double-click selects the identifier under the pointer.
                 let (start, end) = word_range(&file.text, offset);
                 file.selection_anchor = Some(start);

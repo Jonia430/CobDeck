@@ -291,15 +291,14 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 ## 6. 设置与交互
 
-- **Settings → General → 主题**：一个扁平列表，列出 `themes/*.toml` 里的全部主题，卡片显示名称、明暗、主要 swatch；当前主题打勾。下拉本身只有主题行，右侧的文件夹按钮用于打开主题目录。
+- **Settings → 主题**：一个扁平下拉，列出 `themes/*.toml` 里的全部主题；每行显示名称、明暗与主要 swatch，当前主题用 accent 文字与选中底色标记（2026-11-27 去掉末尾 `✓`，选项行统一走 `kit::select_option`）。主题下拉右侧的“打开主题目录”文件夹按钮已于 2026-11-28 按产品决定移除。
 - **毛玻璃窗口**开关：默认开，对声明了 `[material]` 的主题生效（全部示例主题都声明；省略该段的主题保持实心）；关闭后所有主题强制实心（性能/可读性逃生口，尤其 Win10）。窗口外观由 `render` 里的 `sync_window_material` 按状态推送，具体实现由 `backdrop.rs` 按系统选择（Win11 DWM system backdrop / Win10 legacy accent / macOS vibrancy），切换不需要重启。平台完全没有合成模糊实现时（目前是 Linux），`backdrop::material_support()` 判定为不可用，设置页把开关置灰并提示“当前环境不支持毛玻璃效果”，不再让用户打开一个永远不会生效的开关。**WARP 软件渲染不再视为不支持**（2026-11-25 起）：模糊由 DWM/窗口服务器合成，不经过 GPUI 光栅化，虚拟机上的观感与 ELYTerminal 一致；代价是软件渲染下每帧都要对整窗做一次模糊/混合，卡顿时由用户自己关掉开关。
 - **清透 Acrylic（legacy）**开关：只在 Windows 11 22H2+（`backdrop::backend()` 为 DWM system backdrop）显示，**默认开**。打开后走旧版 `SetWindowCompositionAttribute` + `ACCENT_ENABLE_ACRYLICBLURBEHIND`，tint 只有 1/255，等于只模糊、不着色，观感更接近 ELYTerminal；这个 API 没有激活状态，所以窗口失焦后 blur 仍然在，而 DWM system backdrop 会在窗口失活时被 Windows 换成实色。关掉则回到 DWM system backdrop：GPU 合成、保住 opaque flip path，但失焦会变实。Win10 本来只有 legacy，macOS/Linux 不显示该行。
 - **背景模糊**开关（默认开）：关掉后窗口仍然半透明，但不再请求任何合成器模糊（Windows 用 `WindowBackgroundAppearance::Transparent`，macOS 用透明窗口），此时只由 **窗口不透明度** 滑块决定透出多少桌面——对应 ELYTerminal 的 blur 开关。它只在 **毛玻璃窗口** 开启时可用；模糊关闭时 **清透 Acrylic** 行置灰（没有模糊可清）。
 - **窗口不透明度**滑块（30%–100%）：默认显示主题的 `[material].window_alpha`；拖动后写入 `settings.json` 的 `window_opacity`（每台机器一份，之后不再跟随主题），旁边的 **主题** 按钮清除覆盖。100% 视为实心并关闭系统背景，与 ELYTerminal 的“满不透明度即不模糊”一致；滑块只在 **毛玻璃窗口** 开启、机器支持背景且当前主题声明 `[material]` 时可用。
 - **圆角**（0–24 px，默认 4）：点 `−`/`+` 后写入 `settings.json` 的 `corner_radius`（每台机器一份）；新装和旧版设置文件缺这个键时都从 4 px 开始。覆盖只改两个半径度量：`radius_sm` 取该值，`radius_md` 按主题原有大小半径比例缩放，因此按钮、输入框、列表行、卡片和对话框仍保持设计上的两级圆角，只是整体一起变圆或变方。主题目录里的声明保持不变，切换主题时覆盖继续生效。所有手写 `rounded_sm/md/lg` 已改为读取快照度量，新组件也必须走 `theme.metrics()`，否则不会随这个设置变化。
 - **毛玻璃终端**与**毛玻璃编辑器**是两个独立开关：均默认关，只在 **毛玻璃窗口** 生效时有效；毛玻璃窗口关闭或机器不支持背景时两行都置灰、不可点击。终端 pane 的 well 只跟随毛玻璃终端，文件编辑器经典面板和抽屉只跟随毛玻璃编辑器，二者都用 `editor_bg` + **窗口不透明度** 画内容平面；chrome、pane 和编辑器共用同一个 alpha，30%–100% 滑块会同步调整三处；终端默认背景格透明，显式 SGR 背景与全屏 TUI 底色保持不透明；全屏编辑器覆盖实时内容、GPUI 无法模糊应用内背景，因此保持不透明。
-- 设置页只保留一个入口：
-  - **Open themes folder**：主题下拉右侧的文件夹图标按钮，用系统文件管理器打开 `<state dir>/themes/`（无目录则先创建）。首次启动会把 12 个示例 `.toml` 写进去，所以打开后可以直接复制、修改或删除任何主题文件。Windows 上在独立 OLE 线程里调用 `ShellExecuteExW`，绝不在 GPUI UI 线程同步调用——该调用会抽取调用线程的消息队列，在 UI 线程上会重入事件循环并撞上 “RefCell already borrowed” 崩溃（2026-11-09 修复）。
+- 主题文件仍在 `<state dir>/themes/`，首次启动写入 12 个示例 `.toml`；编辑或新增后重新打开设置页（或展开主题下拉）即自动重扫。**Open themes folder** 按钮已于 2026-11-28 按产品决定移除，设置页不再提供打开目录的入口；需要编辑时直接打开该目录。（历史：该按钮在 Windows 上用独立 OLE 线程调用 `ShellExecuteExW`，避免在 UI 线程重入事件循环触发 “RefCell already borrowed”，见 P8-7。）
 - 错误展示：设置页主题区顶部 banner，列出“文件名: 行: 原因”，最多 5 条 + “还有 N 条”。
 - 自动重载：打开设置页、或打开主题下拉列表时比较目录指纹（名字 + mtime + 长度，外加目录 mtime），有变化才重扫；不设文件 watch，也不再有 **Reload themes** 按钮（2026-11-09 按产品决定移除）。
 - 主题切换序列固定为：`apply_theme` → 所有 pane `set_palette` → `cx.notify()`；禁止组件各自重涂单元格。
@@ -326,7 +325,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] **P1-4** 目录加载：`<state>/themes/*.toml`（state 目录默认是 exe 旁的 `.cobdeck`，见 §11.1），`load_dir() -> LoadedThemes { themes, errors, warnings }`；跳过非 `.toml`、隐藏文件；单文件失败不影响其他；支持 `extends`（同目录主题文件）与循环检测。2026-11-07 完成。
 - [x] **P1-5** `theme.rs` 变薄适配层：`set_theme_id(ThemeId)` 是应用入口，`configure()` 负责播种示例、加载目录并按“默认主题优先 + 名称”排序；目录为空时补回示例。旧的 `spec()` / `CATALOG` 已删除。
 - [x] **P1-6** `cob-config`：`AppSettings.theme: ThemeId`，serde 兼容旧 key，未知 key 保留；2026-11-07 完成：`ThemeId` 自带 serde（`hive-deck` / `hive` 映射到默认主题，`file:<stem>` 剥前缀），未知 key 原样保留。
-- [x] **P1-7** 设置页：主题列表（2026-11-11 起不再分内置/用户）、Open themes folder、错误 banner。**Open themes folder** 移到主题列表底部，通过 `platform::open_directory` 打开并自动创建目录；banner 显示错误/告警计数，**Details** 展开逐条“路径: 原因”列表，**Copy** 复制全部诊断。**Reload themes** 按产品决定移除（打开设置页或展开主题列表已自动重扫）。
+- [x] **P1-7** 设置页：主题列表（2026-11-11 起不再分内置/用户）、Open themes folder、错误 banner。**Open themes folder** 移到主题列表底部，通过 `platform::open_directory` 打开并自动创建目录（该按钮 2026-11-28 按产品决定移除）；banner 显示错误/告警计数，**Details** 展开逐条“路径: 原因”列表，**Copy** 复制全部诊断。**Reload themes** 按产品决定移除（打开设置页或展开主题列表已自动重扫）。
 - [x] **P1-8** 单测：12 个示例 TOML 全部解析且 `resolve` 成功；`extends` 继承（含示例文件）与循环检测；`ansi` 长度校验；未知字段只告警；坏文件隔离；旧 `settings.json`（`"theme":"tokyo-night"`、`"file:aurora"`）迁移；播种只执行一次且不覆盖已存在/已删除的文件。
   - 2026-11-07 进度：全部完成。`cob-theme` 覆盖示例解析、extends/循环、ANSI 长度、未知字段告警、坏文件隔离、颜色校验与 `ThemeId` 往返；`cob-config` 覆盖旧 `settings.json` key、未知 key 保留与主题往返。
 
@@ -397,7 +396,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] **P7-1** `docs/theme.schema.json`（2026-11-08）：JSON Schema 2020-12，覆盖全部已知 key（含新增 `[motion]`）、颜色 `^#[0-9a-fA-F]{6}$`、`[terminal].ansi` 固定 16 项、度量与动效取值域。`cob-theme` 单测 `the_published_json_schema_matches_the_parser_keys` 逐个 section 对照解析器的 key 清单，防止 schema 漂移。编辑器接入方式见 §11.5（Taplo `#:schema` / VS Code Even Better TOML / JetBrains TOML）。
 - [x] **P7-2** 本文档新增 §11“写一个主题”与 §12“加一个 kit 组件”（2026-11-08）：目录、最小示例、字段表、热重载、常见错误、明暗主题注意事项；kit 组件按 props → 状态机 → 视觉 → 单测四步给出。验收口径“从零写一个主题生效 ≤ 5 分钟”在 §11 的步骤里可复核。
 - [x] **P7-3** 设置页错误明细可展开（文件、行号、原因），支持“复制错误”（2026-11-08 随 P1-7 完成）：`Details` 列出每条 `ThemeError`/`ThemeWarning` 的路径与消息（TOML 解析错误自带行列），`Copy` 写入剪贴板。
-- [x] **P7-4** 自动重载与环境变量（2026-11-08）：`theme::reload_if_changed` 在打开设置页时比较目录指纹（每个 `.toml` 的名字 + mtime + 长度，外加目录 mtime），有变化才重扫并重新应用当前主题；未变化时保持 revision，不触发缓存失效。`COBDECK_THEME_DIR`（`cob-brand::THEME_DIR_ENV`）覆盖主题目录，供自动化/截图使用；主题下拉右侧的 “Open themes folder” 按钮也打开被覆盖的目录。单测 `the_directory_stamp_changes_when_a_theme_file_is_edited`。
+- [x] **P7-4** 自动重载与环境变量（2026-11-08）：`theme::reload_if_changed` 在打开设置页时比较目录指纹（每个 `.toml` 的名字 + mtime + 长度，外加目录 mtime），有变化才重扫并重新应用当前主题；未变化时保持 revision，不触发缓存失效。`COBDECK_THEME_DIR`（`cob-brand::THEME_DIR_ENV`）覆盖主题目录，供自动化/截图使用（“Open themes folder” 按钮已于 2026-11-28 移除）。单测 `the_directory_stamp_changes_when_a_theme_file_is_edited`。
 
 **验收**：按文档从零写一个主题到生效 ≤ 5 分钟；坏主题的错误能被定位到文件与行；按文档新增一个 kit 组件无需改 feature 的样式代码。
 
@@ -411,7 +410,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] **P8-4** kit：行高 24→26、内边距 8→10、行圆角 4、左右 4px 内缩、左侧 2px 透明/accent 指示条（宽度恒定，选中不位移）、选中字重 MEDIUM；Primary 按钮改为实心 accent + `bg` 文字，Secondary 改为描边；tab 激活态加 2px accent 底边；toggle 22×12→26×14。
 - [x] **P8-5** 浮层动效：`kit::backdrop` 的遮罩改为子元素并淡入；`kit::fade_body` 包裹对话框卡片淡入（同一 `MotionSpec`，仍受 reduced-motion 与帧预算闸门控制）。13 处对话框接入；命令面板/菜单保持原有 `rise_in`/`fade_in`。
 - [x] **P8-6** 视觉验证：真实窗口截图 `target/smoke/jade-clean2.png`（主界面）、`settings.png`（设置）、`palette.png`（命令面板），仅本地验证、不提交；`cargo test -p cobdeck` 212 通过。
-- [x] **P8-7** 修复“打开主题目录”不弹窗（2026-11-08）：Windows 上 `platform::open_directory` 从 `Command::new("explorer.exe")` 改为 `ShellExecuteExW`。前者 spawn 成功但窗口不出现；`ShellExecuteW` 在非 STA 线程返回 `SE_ERR_ACCESSDENIED`（5）。Cargo 增加 `Win32_Foundation` 与 `Win32_System_Registry` feature。
+- [x] **P8-7** 修复“打开主题目录”不弹窗（2026-11-08）：Windows 上 `platform::open_directory` 从 `Command::new("explorer.exe")` 改为 `ShellExecuteExW`。前者 spawn 成功但窗口不出现；`ShellExecuteW` 在非 STA 线程返回 `SE_ERR_ACCESSDENIED`（5）。Cargo 增加 `Win32_Foundation` 与 `Win32_System_Registry` feature。（该按钮已于 2026-11-28 移除；`platform::open_directory` 仍用于 FILES。）
   - 2026-11-09 补充：`ShellExecuteExW` 直接放在 UI 线程上又会崩溃（panic.log 记录 `gpui::app::async_context.rs:57 RefCell already borrowed`）——该调用会抽 UI 线程的消息队列，导致 GPUI 在 `App` 已被借用时重入。现在 `open_directory` 在独立线程里 `OleInitialize` → `ShellExecuteExW` → `OleUninitialize`，UI 线程只付一次 spawn。同一次改动里移除了冗余的 **Reload themes** 按钮：主题列表展开时也会做目录指纹比较，加完文件直接展开列表即可看到。
 - [x] **P8-8** 对话框底栏按钮去块（2026-11-26）：`ButtonSize::Dialog` 的 `Secondary` 去掉 1px 描边，静止态为 `text_secondary` 文本、hover 铺 `hover` 并转 `text`；`Danger` 去掉静止的 `danger_bg` 铺底和描边，静止态为 `danger` 红字、hover 才回收 `danger_bg` 底。实心填色只留给 `Primary`（非危险的确认动作），与 kit 注释「the fill belongs to Primary alone」一致。`Compact` 尺寸不变：SSH 认证方式切换（`seg_button`）仍靠描边成组，编辑器冲突按钮仍是紧凑的 danger 药丸。改在 `ui/kit/button.rs` 一处，所有确认弹窗一起生效。
 
@@ -493,7 +492,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 ### 11.1 目录与生效
 
-1. 主题文件放在 state 目录下的 `themes/`：默认是 **exe 旁的 `.cobdeck\themes\`**（仓库里跑就是 `target\debug\.cobdeck\themes\`），设置项、工作区、SSH 会话也都在这个目录里；程序目录不可写（例如装在 `Program Files`）时才退回 `%APPDATA%\cobdeck\themes\`，设置了 `COBDECK_STATE_DIR` 则用它。第一次切到 exe 旁的目录时，会把已有的 `%APPDATA%\cobdeck` 数据导入一次。主题下拉右侧的文件夹按钮（**Open themes folder**）会创建并打开这个实际目录，里面已有 12 个示例 `.toml`。
+1. 主题文件放在 state 目录下的 `themes/`：默认是 **exe 旁的 `.cobdeck\themes\`**（仓库里跑就是 `target\debug\.cobdeck\themes\`），设置项、工作区、SSH 会话也都在这个目录里；程序目录不可写（例如装在 `Program Files`）时才退回 `%APPDATA%\cobdeck\themes\`，设置了 `COBDECK_STATE_DIR` 则用它。第一次切到 exe 旁的目录时，会把已有的 `%APPDATA%\cobdeck` 数据导入一次。目录里已有 12 个示例 `.toml`；设置页没有“打开目录”按钮，需要编辑时自行打开这个路径。
 2. 放一个 `my-theme.toml`，文件名（不含扩展名）就是主题 id：`my-theme`。示例文件与自定义文件没有区别，可以直接改、直接删。
 3. 打开设置页即可在主题列表里看到新主题；选择后立即生效。设置页已经打开时，直接展开主题列表也会重扫，不需要额外按钮。
 4. 改了文件后重新打开设置页或主题列表会自动重扫（名称/mtime/长度或目录 mtime 变化时）。文件监测（watch）不在本期范围。

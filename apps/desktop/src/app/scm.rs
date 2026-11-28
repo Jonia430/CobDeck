@@ -437,6 +437,9 @@ impl CobDeckApp {
         // Shared with the whole section instead of copied per row.
         let ordered_for_click = ordered;
         let display = name.to_string();
+        // A deleted resource reads as struck-through, like VS Code; the `D`
+        // badge stays as the machine-readable marker.
+        let deleted = file.label == "D";
         let icon_name = name.rsplit('/').next().unwrap_or(name);
         let entry_icon = self.file_tree_entry_icon(icon_name, false, false, false);
         let staged = kind == ScmSectionKind::Staged;
@@ -533,6 +536,7 @@ impl CobDeckApp {
                 .text_ellipsis()
                 .text_sm()
                 .text_color(rgba(self.theme.text_secondary))
+                .when(deleted, |this| this.line_through())
                 .child(display),
         );
         // The action buttons exist only for the row under the pointer: a
