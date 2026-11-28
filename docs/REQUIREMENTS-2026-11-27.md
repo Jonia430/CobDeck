@@ -18,9 +18,9 @@
 | WS-1 | 工作区 | 状态优先级：已完成待查看 > 工作中 | 小 | P0 | 已完成 |
 | ED-1 | 编辑器 | 三击选中整行 | 小 | P0 | 已完成 |
 | FS-1 | FILES | 应用内文件操作后自动刷新 | 小 | P0 | 已完成 |
-| ED-2 | 编辑器 | 光标不再挤动行内文字 | 小 | P1 | 待办 |
-| ED-6 | 编辑器 | 鼠标点击定位光标准确（与 ED-2 同批） | 中 | P1 | 待办 |
-| ED-5 | 编辑器 | 偶发「无法删除」bug（IME 标记闸门） | 中 | P1 | 待办 |
+| ED-2 | 编辑器 | 光标不再挤动行内文字 | 小 | P1 | 已完成 |
+| ED-6 | 编辑器 | 鼠标点击定位光标准确（与 ED-2 同批） | 中 | P1 | 已完成 |
+| ED-5 | 编辑器 | 偶发「无法删除」bug（IME 标记闸门） | 中 | P1 | 已完成 |
 | GL-2 | 毛玻璃 | 非毛玻璃下终端选中态不可见 | 中 | P1 | 待办 |
 | SH-1 | SSH | 会话区显示 pane 标题而非 user@IP | 小-中 | P1 | 待办 |
 | PN-1 | Pane | 标题后显示当前路径（可开关，默认关） | 中 | P1 | 待确认 |
@@ -28,13 +28,15 @@
 | GL-1 | 毛玻璃 | Win10 虚拟机中 FILES 悬浮态卡顿 | 中-大 | P2 | 待确认 |
 | ED-3 | 编辑器 | 缩进参考竖线 | 中 | P2 | 待办 |
 | ED-4 | 编辑器 | 按文件格式语法高亮 | 大 | P2 | 待确认 |
+| VT-1 | 终端内核 | 是否删除 alacritty 回退内核、只保留 libghostty-vt | 大 | P2 | 待讨论 |
 
 实施批次建议：
 
 - **批次 1（低风险快赢，1 天内）✅ 2026-11-27 已完成**：TX-1、GL-3、ST-1、SC-1、WS-1、ED-1（见文末「批次 1 实施记录」）；TX-2 经用户决定保留原文，未实施；FS-1 的 watcher 计时改动已回退，应用内操作自动刷新路径复核通过（含 SSH，未改代码）。
-- **批次 2（编辑器光标几何）**：ED-2 + ED-6 一起做（同一套坐标），随后 ED-5。
+- **批次 2（编辑器光标几何）✅ 2026-11-28 已完成**：ED-2 + ED-6（同一套坐标），随后 ED-5（见文末「批次 2 实施记录」）。
 - **批次 3（交互与外观）**：GL-2、SH-1、PN-1、SC-2。
 - **批次 4（需要设计决策或环境实测）**：GL-1、ED-3、ED-4。
+- **批次 5（待讨论，产品/构建策略）**：VT-1（是否删除 alacritty 回退内核）。
 
 ---
 
@@ -53,6 +55,14 @@
 - **改动**：光标改为**绝对定位覆盖层**：行容器 `relative`，文字按完整行一次绘制，光标 `absolute` 于 `left = gutter + padding + column × editor_char_width`，不参与布局。列出光标在行首/行尾/中文/制表符时的定位。
 - **风险**：行内 `flex` 布局与 `min_row_width`、横向滚动、`clipped`（长行截断）的配合；改完需截图对比行宽。
 - **验收**：移动光标到任意位置，行内文字像素位置不变（截图 diff 为空）；与 ED-6 一起验证点击后光标命中位置。
+- **状态**：已完成（2026-11-28）。各位置的光标定位（`editor_cell_width` 按单元格计，宽字符 2 格）：
+  - 行首：`left = 0`，落在行内文字起点，与旧版一致；
+  - 行尾：`left = 整行单元格数 × 字宽`，空行时为 0（覆盖层不占布局，空行也能画出来）；
+  - 中文：每个宽字符按 2 格累计，光标落在字形边界而不是「字符序号 × 字宽」；
+  - 制表符：编辑器不展开 Tab，制表符由字体排成一个字形，因此按 1 格计（与旧版和点击换算一致）；
+  - 截断：超长行被 `clamp_editor_line` 裁剪后，光标若落在可见部分之外，画在可见文字末尾（与省略号重叠），与点击换算的上限一致。
+  - 实现后的文字只按整行 shaping 一次，光标位置不再影响任何字形位置（旧版在光标处断开 shaping，跨断点的字距本身也会变）。
+  - 真实窗口验证：同一行在光标位于行首与行中时逐列比较像素，只有两处光标柱的列不同、没有任何文字像素位移（详见「批次 2 实施记录」）。
 
 ### ED-3 缩进参考竖线
 
@@ -82,6 +92,11 @@
   2. 标记的生命周期跟随「活动文件」：切换/关闭/重载时清空 `editor_ime_marked`；与 `platform::ime_composition_generation` 对齐，避免 `WM_IME_ENDCOMPOSITION` 迟到时状态滞留。
   3. 补测试：模拟「标记存在 → 按 Backspace」必须删除；「标记存在 → 切换 tab → 按 Backspace」必须删除。
 - **验收**：中文输入法组合中/组合取消后，Backspace、Delete、Enter、方向键均正常；跨 tab 切换后同样正常；连续输入 100 次组合无失效。
+- **状态**：已完成（2026-11-28）。实际实现比原方案更进一步：
+  1. 删除 `editor_key` 顶部的标记闸门；只保留「`prefer_character_input` 的字符输入跳过」（该键的文字经 WM_CHAR 到达，在这里处理会重复应用一次）。
+  2. 标记改为 `EditorImeMark { tab, version, range }`（`app.rs`）：每次读取都要求 `tab`/`version` 与当前活动文件一致，否则丢弃。切换 tab、关闭 tab、外部重载、或两次组合更新之间发生任何编辑，标记都会自动失效——既清掉了闸门，也堵住了「把旧 buffer 的字节区间套用到新 buffer」这类更严重的隐患。`replace_and_mark_text_in_range` 只在替换成功后按新版本记录标记。
+  3. 键处理逻辑抽成纯函数 `apply_editor_text_key`（`editor/mod.rs`），让「组合取消后 Backspace/Delete/Enter/方向键仍生效」可测试：`editing_keys_never_depend_on_an_ime_mark`、`an_ime_mark_from_another_buffer_state_is_ignored`。
+  - 真实窗口：组合输入本身无法脚本化（需要真实 IME 与候选窗），因此以单测 + 代码审查为依据；同时在真实窗口验证了点击定位后的普通输入与 Backspace（截图见「批次 2 实施记录」）。
 
 ### ED-6 鼠标点击定位不准
 
@@ -91,6 +106,12 @@
   - `EDITOR_PADDING` / `EDITOR_GUTTER` 走 `ui_px()` 往返取整，在小字号下有亚像素误差。
 - **改动**：ED-2 完成后按 `column × char_width` 与行内覆盖层共用同一套坐标；对比例字体要么在度量时取实际最大字宽，要么在设置中标注「建议等宽」并接受误差（当前设置页已有提示文案）。必要时对中文（双宽）字符按 2 列计算。
 - **验收**：单击行首、行尾、行中、中英文混合处，光标都落在点击处 ±0 字符内；100% / 125% / 150% DPI 下一致；行滚动到一半时仍准确。
+- **状态**：已完成（2026-11-28）。共用坐标：
+  - `editor_char_cells` / `editor_cell_width`（`app.rs`）：按单元格累计宽度，东亚宽字符（CJK、全角、emoji 等）记 2 格。
+  - `editor_column_at_x`：从行文字与单元格宽度反解最近的字符边界，行尾之后取行末；`editor_line_at_y` 负责行号。
+  - 绘制端用 `editor_cell_width(前缀) × editor_char_width` 定位光标覆盖层；命中端 `editor_point_to_line_column` 用同一组函数，二者不会漂移。
+  - 比例字体仍是近似：字宽取代码字体 “M” 的推进宽度，设置页已有「建议等宽字体」提示；`editor_char_width` 也在窗口 rem 变化时重新测量，DPI 与界面字号都走逻辑像素，不存在按缩放因子再除一次的问题。
+  - 真实窗口（150% DPI）：点击中英混排行（`中文测试 mixed 中文 text`）的 `text` 前，光标落在同一位置（单元格累计 20，旧算法按字符序号算成第 20 个字符、越过行尾）；点击空行落在行首；`≤0` 的坏参数一律钳到行首。
 
 ---
 
@@ -232,13 +253,34 @@
 
 ---
 
+## 十、终端内核（待讨论）
+
+### VT-1 是否删除 alacritty 回退内核
+
+- **现状**：Windows GNU x64 默认链接 vendored libghostty-vt 1.0.1（`vt-ghostty` 是默认 feature），性能和内存是当初换核的理由，日常开发跑的也是它。alacritty 不是第二选择，而是**兜底**：
+  - `crates/cob-term/build.rs` 只对 `x86_64-pc-windows-gnu` 提供 vendored 库；MSVC、Linux、macOS 打开默认 feature 时链不上，打一条 warning 后回退 `alacritty_terminal`，构建不失败。开发者可用 `COBDECK_GHOSTTY_LIB_DIR` 指向自己（Zig）编出来的库改用 ghostty。
+  - `scripts/build.ps1 -Alacritty` / `scripts/test.ps1 -Alacritty` 是 Windows 上的显式回退开关。
+  - Settings → About 通过 `cob_term::GHOSTTY_BACKEND` 报告实际链接的内核（不能读 `cfg!(feature = "vt-ghostty")`）。
+  - 代码量：alacritty 实现 `crates/cob-term/src/terminal.rs` 约 1370 行（含它自己的 reflow/flood 回归测试）；ghostty 侧 `crates/cob-term/src/ghostty/` 约 2790 行。
+- **要讨论的**：是否把「只保留 ghostty」定为产品方向，删掉回退内核。
+- **若确认删除，范围**：
+  1. 删除 `crates/cob-term/src/terminal.rs`、`alacritty_terminal` 依赖与 vendored 副本；
+  2. 删除 `build.rs` 的回退分支、`vt-ghostty` feature 的 cfg 管道，`GHOSTTY_BACKEND` 的 3 处引用（About、`cob-session` 的 ConPTY resize 测试分支、`cob-term/src/lib.rs` 常量）一并收敛；
+  3. `scripts/*.ps1` 去掉 `-Alacritty`；CLAUDE.md、`docs/LIMITATIONS.md`、`docs/LIBGHOSTTY-VT*.md`、`docs/ARCHITECTURE.md` 同步；
+  4. 双内核的对照回归测试（reflow/flood）只剩一套。
+- **代价（关键决策点）**：删除后，没有 vendored 库的目标**构建直接失败**，而不是「能跑但慢」。Linux/macOS/MSVC 的开发者必须自备 libghostty-vt（提供一个 Zig 构建脚本或 CI 产物是前置条件）；如果还要求这些平台开箱即用，就需要先补上仓库内的构建/分发方案，VT-1 才能落地。
+- **验收（若实施）**：`cargo test --workspace` 在 Windows GNU 全绿；`-Alacritty` 开关、`alacritty_terminal` 依赖与相关文档引用清零；README/BUILD 明确各平台如何取得 libghostty-vt。
+
+---
+
 ## 待确认问题
 
 1. ~~**WS-1**：红色是否仍最高？~~ 已确认：是，只把绿色提到黄色之上（2026-11-27）。
-2. **ED-2**：位移在用户侧观感为 1px，代码中是 2px 光标占位，与 DPI 缩放有关；修复以「文字不位移」为准即可。
+2. ~~**ED-2**：位移在用户侧观感为 1px，代码中是 2px 光标占位，与 DPI 缩放有关；修复以「文字不位移」为准即可。~~ 已按「文字不位移」完成（2026-11-28）：2px 逻辑宽度在 150% 下是 3 设备像素，看起来约 2px；现在光标不参与布局，文字不再位移。
 3. **GL-1**：优化范围仅 Win10 虚拟机，还是所有软件渲染（WARP/`COBDECK_FORCE_SOFTWARE`）环境？
 4. **ED-4**：语法高亮首批语言？（建议 Rust / JSON / TOML / Markdown / SQL。）
 5. **PN-1**：远程 pane 的路径是否必须实时跟随 `cd`？（建议先显示分裂/创建时的目录。）
+6. **VT-1**：是否删除 alacritty 回退内核、只保留 libghostty-vt？取决于跨平台构建策略（见上）。
 
 ## 批次 1 实施记录（2026-11-27）
 
@@ -260,6 +302,27 @@
 - 真实窗口（隔离 `COBDECK_STATE_DIR` 的 debug 实例，硬件渲染、150% DPI）截图：设置页字体菜单/悬停（`target/verify/03-font-menu.png`、`04-font-tooltip.png`）、关闭毛玻璃后的不透明度行（`05-frost-off.png`）、新建标签对话框（`08-newtab.png`）、GIT 删除线（`12-git-crop.png`）。
 - 未做真实窗口验证：ED-1 三击（脚本无法在双击窗口期内完成三次调用）。
 - 验证截图与隔离状态在 `target/verify/`、`target/verify-state/`，属构建产物，不进仓库。
+
+## 批次 2 实施记录（2026-11-28）
+
+代码改动（3 项，无新依赖）：
+
+| 项 | 文件 | 要点 |
+|----|------|------|
+| ED-2 | `apps/desktop/src/app/editor/mod.rs` | 激活行整行一次 shaping，光标改为 `relative` 容器内的 `absolute` 覆盖层，不参与布局；删除只服务于旧拆分行绘制的 `find::clip` |
+| ED-6 | `apps/desktop/src/app.rs`、`app/editor/mod.rs` | `editor_line_column` 换成分层的 `editor_line_at_y` / `editor_char_cells` / `editor_cell_width` / `editor_column_at_x`；宽字符按 2 格；鼠标按下与拖选共用 `editor_point_to_line_column`，与绘制端同一套坐标 |
+| ED-5 | `apps/desktop/src/app.rs`、`app/editor/mod.rs` | 删除 `editor_key` 的 IME 标记闸门（只保留 `prefer_character_input` 跳过）；`editor_ime_marked` 改为带 `tab`/`version` 的 `EditorImeMark`，读取时校验；键处理抽成纯函数 `apply_editor_text_key` 以便测试 |
+
+验证：
+
+- `cargo test -p cobdeck --bins`：341 passed、0 failed、3 ignored（批次 1 为 338，新增 3 项：宽字符/最近边界、IME 标记失效、组合取消后的编辑键）。`cargo fmt --all -- --check` 干净；改动文件无新增 clippy 警告（仓库既有 604 条基线未动）。
+- 真实窗口（隔离 `COBDECK_STATE_DIR` 的 debug 实例，硬件渲染、150% DPI，`target/verify-b2/`）：
+  - ED-2：同一行（`0123456789 ABCDEFGHIJ`）分别在光标位于行首附近与行中时截图，逐列比较文字区域：只有两处光标柱所在列不同（x=716、x=874），没有任何文字像素位移（`06-caret0.png` / `07-caret-mid.png`，比较脚本 `diffcols.ps1`）。
+  - ED-6：点击中英混排行 `中文测试 mixed 中文 text` 的 `text` 前，光标落在可见位置（单元格累计 20 = 中+文+测+试 8 格 + `mixed` 5 格 + 两个空格 2 格 + 中+文 4 格 + 空格 1 格），旧算法会按第 20 个字符越过行尾（`10-cjk-click.png` / `10-zoom.png`）；点击空行落在行首（`09-emptyline.png`）。
+  - ED-5：真实窗口点击定位后输入 `XY` 再按两次 Backspace，文字恢复原样（`12-typed.png`、`13-backspaced.png`，放大图 `12-zoom.png`、`13-zoom.png`）；组合输入本身需要真实 IME 与候选窗，未脚本化，依据是上表两个单测。
+- `cargo test --workspace`：全绿，`check-layers` OK（`cob-session` 57、`cobdeck` 341）。顺带修复了 `cob-session` 的 `conpty_resize_updates_dimensions_and_keeps_the_prompt`（见下）。
+- **附带修复（2026-11-28，`crates/cob-session/src/actor.rs`）**：该用例在 ghostty 分支断言「提示符起点必须进入回滚区」，但这只在本机 shell 屏幕上已有内容、缩列时确实发生滚屏时才成立；`pwsh -NoLogo` 的干净提示符缩到 12 列只是就地换行，`history_size == 0` 是正确结果（文字没有丢）。现在改为与 alacritty 分支同一语义：起点仍在首行即可；不在首行时才要求 `history_size > 0` 并能上滚找回。`cargo test -p cob-session --features vt-ghostty --lib`（连跑 3 次）与 `scripts/test.ps1 -Alacritty -Package cob-session` 均通过。
+- 验证截图与隔离状态在 `target/verify-b2/`，属构建产物，不进仓库。
 
 ## 相关文档
 

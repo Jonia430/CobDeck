@@ -811,6 +811,41 @@ struct FindSignature {
     preserve_case: bool,
 }
 
+/// The byte range an IME composition currently owns, tagged with the buffer
+/// state it was written into.
+///
+/// One composition arrives as several updates, each replacing the previous
+/// range, and Windows ends it with a message gpui-fast does not forward to
+/// `InputHandler::unmark_text`. The mark can therefore outlive the text it
+/// describes: a tab switch, a reload from disk or an edit between two updates
+/// would leave the range pointing into unrelated characters. Every read checks
+/// `tab` and `version` and drops a mark that no longer matches, instead of
+/// writing the composition over whatever now sits at those offsets.
+#[derive(Debug)]
+struct EditorImeMark {
+    /// `OpenFile::id` of the tab the range belongs to.
+    tab: u64,
+    /// `OpenFile::version` after the update that produced the range.
+    version: u64,
+    range: Range<usize>,
+}
+
+impl EditorImeMark {
+    fn new(file: &OpenFile, range: Range<usize>) -> Self {
+        Self {
+            tab: file.id,
+            version: file.version,
+            range,
+        }
+    }
+
+    /// The marked range, if `file` is still the buffer state it was recorded
+    /// against.
+    fn range_in(&self, file: &OpenFile) -> Option<Range<usize>> {
+        (self.tab == file.id && self.version == file.version).then(|| self.range.clone())
+    }
+}
+
 #[derive(Clone, Debug)]
 struct FileClipboard {
     paths: Vec<String>,
@@ -2395,7 +2430,9 @@ pub struct CobDeckApp {
     /// Scroll position of the hunk staging dialog's list.
     hunk_scroll: ScrollHandle,
     find: FindState,
-    editor_ime_marked: Option<Range<usize>>,
+    /// The byte range the active IME composition owns, tagged with the buffer
+    /// state it was written into; see [`EditorImeMark`].
+    editor_ime_marked: Option<EditorImeMark>,
     editor_fullscreen: bool,
     /// The drawer is a runtime surface. Its open state is intentionally not
     /// persisted, so startup restores tabs without covering the terminal.
@@ -3831,10 +3868,13 @@ impl EntityInputHandler for CobDeckApp {
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
         let file = self.active_file()?;
-        self.editor_ime_marked.clone().map(|range| {
-            editor_byte_to_utf16(&file.text, range.start)
-                ..editor_byte_to_utf16(&file.text, range.end)
-        })
+        self.editor_ime_marked
+            .as_ref()
+            .and_then(|mark| mark.range_in(file))
+            .map(|range| {
+                editor_byte_to_utf16(&file.text, range.start)
+                    ..editor_byte_to_utf16(&file.text, range.end)
+            })
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -3849,18 +3889,7 @@ impl EntityInputHandler for CobDeckApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let marked = self.editor_ime_marked.take();
-        let range = range_utf16
-            .and_then(|range| {
-                self.active_file().map(|file| {
-                    editor_utf16_to_byte(&file.text, range.start)
-                        ..editor_utf16_to_byte(&file.text, range.end)
-                })
-            })
-            .or(marked.clone())
-            .or_else(|| self.active_file().and_then(|file| file.selection_range()))
-            .or_else(|| self.active_file().map(|file| file.cursor..file.cursor))
-            .unwrap_or(0..0);
+        let (range, marked) = self.editor_ime_target(range_utf16);
         if self
             .editor_replace_ime_range(range, text, marked.is_none())
             .is_some()
@@ -3879,23 +3908,14 @@ impl EntityInputHandler for CobDeckApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let marked = self.editor_ime_marked.take();
-        let range = range_utf16
-            .and_then(|range| {
-                self.active_file().map(|file| {
-                    editor_utf16_to_byte(&file.text, range.start)
-                        ..editor_utf16_to_byte(&file.text, range.end)
-                })
-            })
-            .or(marked.clone())
-            .or_else(|| self.active_file().and_then(|file| file.selection_range()))
-            .or_else(|| self.active_file().map(|file| file.cursor..file.cursor))
-            .unwrap_or(0..0);
+        let (range, marked) = self.editor_ime_target(range_utf16);
         // Only the first update of a composition records history; the rest are
         // intermediate spellings of the same input.
         let record_history = marked.is_none();
         if let Some(replaced) = self.editor_replace_ime_range(range, new_text, record_history) {
-            self.editor_ime_marked = Some(replaced);
+            self.editor_ime_marked = self
+                .active_file()
+                .map(|file| EditorImeMark::new(file, replaced));
         }
         self.reveal_editor_cursor();
         cx.notify();
@@ -4712,21 +4732,71 @@ fn line_column_offset(text: &str, line: usize, column: usize) -> usize {
     text.len()
 }
 
-/// Map a point in editor-body coordinates (scroll offset already applied) to a
-/// zero-based line and character column. `gutter` is the painted gutter width
-/// after the interface scale, so hit testing stays aligned with the rows.
-fn editor_line_column(
-    x: f32,
-    y: f32,
-    char_width: f32,
-    line_height: f32,
-    padding: f32,
-    gutter: f32,
-) -> (usize, usize) {
-    let line = ((y - padding).max(0.0) / line_height).floor() as usize;
-    let text_x = (x - padding - gutter).max(0.0);
-    let column = (text_x / char_width).round() as usize;
-    (line, column)
+/// Zero-based line under `y` in editor-body coordinates (scroll offset already
+/// applied). The virtual list's padding is above the first row, so it is
+/// removed before dividing by the painted row height.
+fn editor_line_at_y(y: f32, line_height: f32, padding: f32) -> usize {
+    if line_height <= 0.0 {
+        return 0;
+    }
+    ((y - padding).max(0.0) / line_height).floor() as usize
+}
+
+/// Cells one character occupies in the editor's cell grid. East Asian wide and
+/// fullwidth characters take two cells (the code font advances them twice a
+/// Latin glyph) and everything else one, so the caret lands where the glyphs
+/// were actually painted. A literal tab is one cell: the editor does not
+/// expand tabs, it shapes them as a single advance like any other character.
+fn editor_char_cells(ch: char) -> usize {
+    match ch as u32 {
+        // East Asian Wide / Fullwidth, as a terminal cell grid counts them:
+        // Hangul Jamo and syllables, CJK radicals, symbols and punctuation,
+        // ideographs, Yi, fullwidth forms and the emoji planes.
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF
+        | 0xA960..=0xA97F
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE10..=0xFE19
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF
+        | 0x20000..=0x2FFFD
+        | 0x30000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
+/// Grid cells covered by `text`. The caret overlay is placed with this and the
+/// click mapping counts the same cells, so the two cannot drift apart.
+fn editor_cell_width(text: &str) -> usize {
+    text.chars().map(editor_char_cells).sum()
+}
+
+/// Character column of the caret nearest to `text_x`, where `text_x` is the
+/// horizontal offset inside the text area (padding and gutter already
+/// removed). Each character owns the cells it paints and a click picks the
+/// boundary nearer to it, so clicking either half of a glyph puts the caret on
+/// that side. Past the end of the line the caret goes after the last character.
+fn editor_column_at_x(line: &str, text_x: f32, char_width: f32) -> usize {
+    if char_width <= 0.0 || text_x <= 0.0 {
+        return 0;
+    }
+    let mut cell = 0.0_f32;
+    for (column, ch) in line.chars().enumerate() {
+        let width = editor_char_cells(ch) as f32 * char_width;
+        if text_x < cell + width * 0.5 {
+            return column;
+        }
+        cell += width;
+    }
+    line.chars().count()
 }
 
 /// The virtual list paints with its measured, pixel-snapped row height. The
@@ -5579,56 +5649,98 @@ mod tests {
         assert_eq!(line_column_offset(text, 99, 99), text.len());
     }
 
+    /// The two halves of the editor hit test, in the order the view composes
+    /// them: row from the vertical offset, column from the cells the painted
+    /// line occupies.
+    fn editor_hit(x: f32, y: f32, line: &str, line_height: f32) -> (usize, usize) {
+        let text_x = (x - EDITOR_PADDING - EDITOR_GUTTER).max(0.0);
+        (
+            editor_line_at_y(y, line_height, EDITOR_PADDING),
+            editor_column_at_x(line, text_x, EDITOR_CHAR_WIDTH),
+        )
+    }
+
     #[test]
     fn editor_point_maps_to_the_clicked_character() {
         // First character of the first line (padding + gutter).
         assert_eq!(
-            editor_line_column(
+            editor_hit(
                 EDITOR_PADDING + EDITOR_GUTTER,
                 EDITOR_PADDING,
-                EDITOR_CHAR_WIDTH,
+                "hello",
                 EDITOR_LINE_HEIGHT,
-                EDITOR_PADDING,
-                EDITOR_GUTTER,
             ),
             (0, 0)
         );
         // Third line, fourth column.
         assert_eq!(
-            editor_line_column(
+            editor_hit(
                 EDITOR_PADDING + EDITOR_GUTTER + EDITOR_CHAR_WIDTH * 3.0,
                 EDITOR_PADDING + EDITOR_LINE_HEIGHT * 2.4,
-                EDITOR_CHAR_WIDTH,
+                "hello",
                 EDITOR_LINE_HEIGHT,
-                EDITOR_PADDING,
-                EDITOR_GUTTER,
             ),
             (2, 3)
         );
         // Clicks in the gutter or above the text clamp to column zero.
+        assert_eq!(editor_hit(2.0, 1.0, "hello", EDITOR_LINE_HEIGHT), (0, 0));
+    }
+
+    #[test]
+    fn a_click_picks_the_nearer_edge_of_a_character() {
+        let line = "abcd";
+        // Left half of 'c' -> before it, right half -> after it.
         assert_eq!(
-            editor_line_column(
-                2.0,
-                1.0,
-                EDITOR_CHAR_WIDTH,
-                EDITOR_LINE_HEIGHT,
-                EDITOR_PADDING,
-                EDITOR_GUTTER,
-            ),
-            (0, 0)
+            editor_column_at_x(line, EDITOR_CHAR_WIDTH * 2.4, EDITOR_CHAR_WIDTH),
+            2
         );
+        assert_eq!(
+            editor_column_at_x(line, EDITOR_CHAR_WIDTH * 2.6, EDITOR_CHAR_WIDTH),
+            3
+        );
+        // Past the end of the line the caret follows the last character.
+        assert_eq!(
+            editor_column_at_x(line, EDITOR_CHAR_WIDTH * 40.0, EDITOR_CHAR_WIDTH),
+            4
+        );
+    }
+
+    #[test]
+    fn wide_characters_take_two_cells_for_the_caret_and_the_click() {
+        let line = "中文ab";
+        assert_eq!(editor_cell_width(line), 6);
+        assert_eq!(editor_char_cells('a'), 1);
+        assert_eq!(editor_char_cells('中'), 2);
+        // The second ideograph starts two cells in; a click inside either half
+        // of it lands on one of its edges, never on 'a' behind it.
+        assert_eq!(
+            editor_column_at_x(line, EDITOR_CHAR_WIDTH * 2.4, EDITOR_CHAR_WIDTH),
+            1
+        );
+        assert_eq!(
+            editor_column_at_x(line, EDITOR_CHAR_WIDTH * 3.6, EDITOR_CHAR_WIDTH),
+            2
+        );
+        // Every cell offset maps back to the column that paints the caret.
+        for column in 0..=line.chars().count() {
+            let prefix: String = line.chars().take(column).collect();
+            let x = editor_cell_width(&prefix) as f32 * EDITOR_CHAR_WIDTH;
+            assert_eq!(
+                editor_column_at_x(line, x, EDITOR_CHAR_WIDTH),
+                column,
+                "column {column}"
+            );
+        }
     }
 
     #[test]
     fn click_in_last_visible_line_does_not_overflow() {
         let text = "one\ntwo\nthree";
-        let (line, column) = editor_line_column(
+        let (line, column) = editor_hit(
             EDITOR_PADDING + EDITOR_GUTTER + 500.0,
             EDITOR_PADDING + EDITOR_LINE_HEIGHT * 500.0,
-            EDITOR_CHAR_WIDTH,
+            "three",
             EDITOR_LINE_HEIGHT,
-            EDITOR_PADDING,
-            EDITOR_GUTTER,
         );
         assert_eq!(line_column_offset(text, line, column), text.len());
     }
@@ -5645,14 +5757,7 @@ mod tests {
         let reported_content_height = 386.0 * painted + EDITOR_PADDING * 2.0;
         let measured =
             measured_editor_line_height(configured, reported_content_height, 386, EDITOR_PADDING);
-        let (line, _) = editor_line_column(
-            EDITOR_PADDING + EDITOR_GUTTER,
-            local_y,
-            EDITOR_CHAR_WIDTH,
-            measured,
-            EDITOR_PADDING,
-            EDITOR_GUTTER,
-        );
+        let (line, _) = editor_hit(EDITOR_PADDING + EDITOR_GUTTER, local_y, "hello", measured);
         assert_eq!(line, clicked_index);
     }
 
@@ -5895,6 +6000,25 @@ mod tests {
         assert_eq!(file.text, "abc", "Ctrl+Z drops the word, not the pinyin");
         undo_edit(&mut file);
         assert_eq!(file.text, "abc", "history is exhausted");
+    }
+
+    #[test]
+    fn an_ime_mark_from_another_buffer_state_is_ignored() {
+        let mut file = test_file("abc");
+        let mark = EditorImeMark::new(&file, 1..3);
+        assert_eq!(mark.range_in(&file), Some(1..3));
+
+        // An edit between composition updates moves the version, so the range
+        // no longer describes the text at those offsets.
+        file.touch();
+        assert_eq!(mark.range_in(&file), None);
+
+        // A tab switch is a different `OpenFile`; a mark must never leak into
+        // it even when the version numbers happen to match.
+        let other = test_file("xyz");
+        let mark = EditorImeMark::new(&file, 0..1);
+        assert_eq!(mark.range_in(&other), None);
+        assert_eq!(mark.range_in(&file), Some(0..1));
     }
 
     #[test]

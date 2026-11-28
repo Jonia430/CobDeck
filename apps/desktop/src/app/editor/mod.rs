@@ -197,6 +197,94 @@ fn line_range(text: &str, cursor: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// Apply a navigation or edit key to `file`. Returns whether the key belongs
+/// to the editor at all; printable keys do not, so the handler leaves them to
+/// WM_CHAR.
+///
+/// This is the whole key vocabulary of the text area, kept free of app state
+/// so a test can drive it directly: the IME composition mark is never
+/// consulted here, which is what lets Backspace, Delete, Enter and the arrows
+/// work right after a cancelled composition.
+fn apply_editor_text_key(file: &mut OpenFile, key: &str, shift: bool) -> bool {
+    let edit = match key {
+        "backspace" | "delete" | "enter" | "tab" => true,
+        "left" | "right" | "up" | "down" | "home" | "end" => false,
+        // Don't consume printable keys: the platform translates them into
+        // WM_CHAR, which reaches the input handler (and IME).
+        _ => return false,
+    };
+    // Where a shift-extended selection starts when none is active yet.
+    let anchor_before = file.selection_anchor.unwrap_or(file.cursor);
+    match key {
+        "left" => {
+            if !shift && let Some(range) = file.selection_range() {
+                file.cursor = range.start;
+            } else if let Some((index, _)) = file.text[..file.cursor].char_indices().next_back() {
+                file.cursor = index;
+            }
+        }
+        "right" => {
+            if !shift && let Some(range) = file.selection_range() {
+                file.cursor = range.end;
+            } else if let Some(ch) = file.text[file.cursor..].chars().next() {
+                file.cursor += ch.len_utf8();
+            }
+        }
+        "up" | "down" => move_cursor_line(file, key == "down"),
+        "home" => {
+            file.cursor = file.text[..file.cursor]
+                .rfind('\n')
+                .map(|index| index + 1)
+                .unwrap_or(0);
+        }
+        "end" => {
+            file.cursor = file.text[file.cursor..]
+                .find('\n')
+                .map(|offset| file.cursor + offset)
+                .unwrap_or(file.text.len());
+        }
+        "backspace" => {
+            if let Some(range) = file.selection_range() {
+                replace_editor_text(file, range, "", true);
+            } else {
+                remove_before_caret(file);
+            }
+        }
+        "delete" => {
+            if let Some(range) = file.selection_range() {
+                replace_editor_text(file, range, "", true);
+            } else {
+                remove_after_caret(file);
+            }
+        }
+        "enter" => {
+            if let Some(range) = file.selection_range() {
+                replace_editor_text(file, range, "\n", true);
+            } else {
+                // The buffer is always LF; `write_file_encoded` restores the
+                // file's CRLF/CR when saving.
+                insert_at_caret(file, "\n");
+            }
+        }
+        "tab" => {
+            if let Some(range) = file.selection_range() {
+                replace_editor_text(file, range, "  ", true);
+            } else {
+                insert_at_caret(file, "  ");
+            }
+        }
+        _ => unreachable!("the key was matched above"),
+    }
+    if !edit {
+        if shift {
+            file.selection_anchor = Some(anchor_before);
+        } else {
+            file.selection_anchor = None;
+        }
+    }
+    true
+}
+
 /// Intersection of an absolute selection with one line, rebased to the line.
 /// Returns `None` when the selection does not reach the line at all; the
 /// subtraction must stay lazy or a selection before the line underflows.
@@ -925,6 +1013,40 @@ impl CobDeckApp {
         self.preview_list_key.set(Some(key));
     }
 
+    /// Map a point in editor-body coordinates (the line list's scroll offset
+    /// already removed) to a zero-based line and character column.
+    ///
+    /// Painting and hit testing share [`editor_cell_width`] and
+    /// [`editor_column_at_x`]: the caret overlay is placed at the cell offset
+    /// of the caret's column, and a click resolves to the column of the cell
+    /// under it. Neither counts the caret as a character, so the text never
+    /// shifts when the caret moves and the two cannot drift apart.
+    fn editor_point_to_line_column(
+        &self,
+        local_x: f32,
+        local_y: f32,
+        content_height: Option<f32>,
+    ) -> (usize, usize) {
+        let padding = f32::from(self.ui_px(EDITOR_PADDING));
+        let gutter = f32::from(self.ui_px(EDITOR_GUTTER));
+        let Some(file) = self.active_file() else {
+            return (0, 0);
+        };
+        let line_count = self.editor_line_index(file).len();
+        let line_height = content_height.map_or(self.editor_line_height, |height| {
+            measured_editor_line_height(self.editor_line_height, height, line_count, padding)
+        });
+        let line = editor_line_at_y(local_y, line_height, padding);
+        let text = file.text.split('\n').nth(line).unwrap_or("");
+        // Only the part of a clipped line that is painted can be addressed.
+        let (visible, _) = clamp_editor_line(text);
+        let text_x = (local_x - padding - gutter).max(0.0);
+        (
+            line,
+            editor_column_at_x(visible, text_x, self.editor_char_width),
+        )
+    }
+
     /// Focus the text area and move the caret to the character under the
     /// pointer. Without this, typing after clicking a line would silently edit
     /// the previous caret position, which is usually somewhere off screen.
@@ -952,21 +1074,7 @@ impl CobDeckApp {
         let local_y = f32::from(event.position.y - bounds.origin.y) - f32::from(offset.y);
         let padding = f32::from(self.ui_px(EDITOR_PADDING));
         let gutter = f32::from(self.ui_px(EDITOR_GUTTER));
-        let line_count = self
-            .active_file()
-            .map(|file| self.editor_line_index(file).len())
-            .unwrap_or(0);
-        let line_height = content_height.map_or(self.editor_line_height, |height| {
-            measured_editor_line_height(self.editor_line_height, height, line_count, padding)
-        });
-        let (line, column) = editor_line_column(
-            local_x,
-            local_y,
-            self.editor_char_width,
-            line_height,
-            padding,
-            gutter,
-        );
+        let (line, column) = self.editor_point_to_line_column(local_x, local_y, content_height);
         let Some(file) = self.active_file() else {
             return;
         };
@@ -1043,23 +1151,7 @@ impl CobDeckApp {
         };
         let local_x = f32::from(event.position.x - bounds.origin.x) - f32::from(offset.x);
         let local_y = f32::from(event.position.y - bounds.origin.y) - f32::from(offset.y);
-        let padding = f32::from(self.ui_px(EDITOR_PADDING));
-        let gutter = f32::from(self.ui_px(EDITOR_GUTTER));
-        let line_count = self
-            .active_file()
-            .map(|file| self.editor_line_index(file).len())
-            .unwrap_or(0);
-        let line_height = content_height.map_or(self.editor_line_height, |height| {
-            measured_editor_line_height(self.editor_line_height, height, line_count, padding)
-        });
-        let (line, column) = editor_line_column(
-            local_x,
-            local_y,
-            self.editor_char_width,
-            line_height,
-            padding,
-            gutter,
-        );
+        let (line, column) = self.editor_point_to_line_column(local_x, local_y, content_height);
         if let Some(file) = self.active_file_mut() {
             if file.selection_anchor.is_none() {
                 return;
@@ -1106,12 +1198,18 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // An IME composition is never a gate on editing keys: the keys it owns
+        // never reach the app (gpui-fast does not restore `VK_PROCESSKEY` on
+        // Windows), so gating here only dropped Backspace/Delete/Enter/arrows
+        // after a composition ended without a final update. Only a key the
+        // platform is delivering as text is skipped — its text arrives through
+        // WM_CHAR, and acting on it here would apply it twice.
+        if event.prefer_character_input {
+            return;
+        }
         // Key repeat arrives as consecutive key-down events marked `is_held`.
         // Dropping them would make holding Backspace/arrows a no-op; printable
         // repeats still fall through to WM_CHAR, so they are not doubled.
-        if self.editor_ime_marked.is_some() {
-            return;
-        }
         let keystroke = &event.keystroke;
         let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
         if self.active_file().is_some_and(|file| file.diff.is_some()) {
@@ -1262,93 +1360,10 @@ impl CobDeckApp {
             file.selection_anchor = Some(editor_floor_char_boundary(&file.text, anchor));
         }
         let key = keystroke.key.as_str();
-        if !matches!(
-            key,
-            "left"
-                | "right"
-                | "up"
-                | "down"
-                | "home"
-                | "end"
-                | "backspace"
-                | "delete"
-                | "enter"
-                | "tab"
-        ) {
+        if !apply_editor_text_key(file, key, shift) {
             // Don't consume printable keys: the platform translates them into
             // WM_CHAR, which reaches the input handler (and IME).
             return;
-        }
-        let edit = matches!(key, "backspace" | "delete" | "enter" | "tab");
-        // Where a shift-extended selection starts when none is active yet.
-        let anchor_before = file.selection_anchor.unwrap_or(file.cursor);
-        match key {
-            "left" => {
-                if !shift && let Some(range) = file.selection_range() {
-                    file.cursor = range.start;
-                } else if let Some((index, _)) = file.text[..file.cursor].char_indices().next_back()
-                {
-                    file.cursor = index;
-                }
-            }
-            "right" => {
-                if !shift && let Some(range) = file.selection_range() {
-                    file.cursor = range.end;
-                } else if let Some(ch) = file.text[file.cursor..].chars().next() {
-                    file.cursor += ch.len_utf8();
-                }
-            }
-            "up" | "down" => move_cursor_line(file, key == "down"),
-            "home" => {
-                file.cursor = file.text[..file.cursor]
-                    .rfind('\n')
-                    .map(|index| index + 1)
-                    .unwrap_or(0);
-            }
-            "end" => {
-                file.cursor = file.text[file.cursor..]
-                    .find('\n')
-                    .map(|offset| file.cursor + offset)
-                    .unwrap_or(file.text.len());
-            }
-            "backspace" => {
-                if let Some(range) = file.selection_range() {
-                    replace_editor_text(file, range, "", true);
-                } else {
-                    remove_before_caret(file);
-                }
-            }
-            "delete" => {
-                if let Some(range) = file.selection_range() {
-                    replace_editor_text(file, range, "", true);
-                } else {
-                    remove_after_caret(file);
-                }
-            }
-            "enter" => {
-                if let Some(range) = file.selection_range() {
-                    replace_editor_text(file, range, "\n", true);
-                } else {
-                    // The buffer is always LF; `write_file_encoded` restores the
-                    // file's CRLF/CR when saving.
-                    insert_at_caret(file, "\n");
-                }
-            }
-            "tab" => {
-                if let Some(range) = file.selection_range() {
-                    replace_editor_text(file, range, "  ", true);
-                } else {
-                    insert_at_caret(file, "  ");
-                }
-            }
-            _ => return,
-        }
-        if !edit {
-            if shift {
-                file.selection_anchor = Some(anchor_before);
-            } else {
-                file.selection_anchor = None;
-            }
         }
         file.error = None;
         cx.notify();
@@ -1496,6 +1511,36 @@ impl CobDeckApp {
         self.reveal_editor_cursor();
         self.schedule_after_edit(cx);
         cx.notify();
+    }
+
+    /// Resolve the byte range an IME update applies to, and the marked range
+    /// it replaced.
+    ///
+    /// The range Windows reports wins; without one the composition's own mark
+    /// is used, but only while it still describes the active buffer. The
+    /// second value is the validated mark, so callers can tell a first update
+    /// (`None`, record history) from a later one.
+    pub(super) fn editor_ime_target(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+    ) -> (Range<usize>, Option<Range<usize>>) {
+        let mark = self.editor_ime_marked.take();
+        let marked = match (mark, self.active_file()) {
+            (Some(mark), Some(file)) => mark.range_in(file),
+            _ => None,
+        };
+        let range = range_utf16
+            .and_then(|range| {
+                self.active_file().map(|file| {
+                    editor_utf16_to_byte(&file.text, range.start)
+                        ..editor_utf16_to_byte(&file.text, range.end)
+                })
+            })
+            .or(marked.clone())
+            .or_else(|| self.active_file().and_then(|file| file.selection_range()))
+            .or_else(|| self.active_file().map(|file| file.cursor..file.cursor))
+            .unwrap_or(0..0);
+        (range, marked)
     }
 
     pub(super) fn editor_replace_ime_range(
@@ -1655,10 +1700,11 @@ impl CobDeckApp {
                 .nth(cursor_col)
                 .map(|(offset, _)| offset)
                 .unwrap_or(line.len());
-            let before = line[..cursor_byte].to_string();
-            let after = line[cursor_byte..].to_string();
-            let before_highlights = crate::find::clip(&highlights, 0, cursor_byte);
-            let after_highlights = crate::find::clip(&highlights, cursor_byte, line.len());
+            // The caret is painted over the line at its cell offset instead of
+            // being laid out between two text runs: characters after it keep
+            // their exact position, and the click mapping in
+            // `editor_point_to_line_column` counts the same cells.
+            let cursor_x = editor_cell_width(&line[..cursor_byte]) as f32 * self.editor_char_width;
             div()
                 .flex()
                 .h(px(self.editor_line_height))
@@ -1666,18 +1712,12 @@ impl CobDeckApp {
                 .child(gutter)
                 .child(
                     div()
+                        .relative()
                         .flex()
                         .text_xs()
                         .text_color(rgba(self.theme.text))
                         .whitespace_nowrap()
-                        .child(StyledText::new(before).with_highlights(before_highlights))
-                        .child(
-                            div()
-                                .w(px(2.0))
-                                .h(crate::ui::ui_size(15.0))
-                                .bg(rgba(self.theme.accent)),
-                        )
-                        .child(StyledText::new(after).with_highlights(after_highlights))
+                        .child(StyledText::new(line.to_string()).with_highlights(highlights))
                         .when(clipped, |this| {
                             this.child(div().text_color(rgba(self.theme.dim)).child("…"))
                         })
@@ -1688,7 +1728,16 @@ impl CobDeckApp {
                                     .h(crate::ui::ui_size(15.0))
                                     .bg(rgba(self.theme.selection_bg)),
                             )
-                        }),
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(px(cursor_x))
+                                .w(px(2.0))
+                                .h(crate::ui::ui_size(15.0))
+                                .bg(rgba(self.theme.accent)),
+                        ),
                 )
                 .into_any_element()
         } else if highlights.is_empty() {
@@ -3068,6 +3117,39 @@ mod tests {
             vec![0, 1, 2, 3]
         );
         assert!(editor_close_targets(4, 1, EditorCloseScope::Saved, |_| true).is_empty());
+    }
+
+    /// The key vocabulary of the text area, driven without a window. ED-5 was
+    /// an IME composition mark left behind by a cancelled composition that
+    /// gated every key at the top of `editor_key`; these tests pin the editing
+    /// keys to the buffer alone, which is what the handler now does.
+    #[test]
+    fn editing_keys_never_depend_on_an_ime_mark() {
+        let mut file = open_file("abc");
+        file.cursor = file.text.len();
+        // A composition in progress: the preedit lives in the buffer and its
+        // range is the marked one. Windows does not report the end of the
+        // composition to the app, so the mark outlives it.
+        let caret = file.cursor;
+        let marked = replace_editor_text(&mut file, caret..caret, "zhong", true);
+        // Escape cancels: the preedit is removed without touching history.
+        replace_editor_text(&mut file, marked, "", false);
+        assert_eq!(file.text, "abc");
+
+        assert!(apply_editor_text_key(&mut file, "backspace", false));
+        assert_eq!(file.text, "ab", "Backspace must delete after a cancel");
+
+        assert!(apply_editor_text_key(&mut file, "left", false));
+        assert!(apply_editor_text_key(&mut file, "delete", false));
+        assert_eq!(file.text, "a", "Delete must delete after a cancel");
+
+        assert!(apply_editor_text_key(&mut file, "enter", false));
+        assert_eq!(file.text, "a\n", "Enter must insert after a cancel");
+        assert!(apply_editor_text_key(&mut file, "right", false));
+
+        // Printable keys stay with WM_CHAR, so they are not consumed here.
+        assert!(!apply_editor_text_key(&mut file, "z", false));
+        assert_eq!(file.text, "a\n");
     }
 
     #[test]

@@ -189,27 +189,6 @@ fn color(hex: u32) -> Hsla {
     Hsla::from(rgb(hex))
 }
 
-/// Clip `highlights` (absolute offsets) to `start..end` and rebase them, which
-/// is what splitting a line around the caret needs.
-pub fn clip(
-    highlights: &[(Range<usize>, HighlightStyle)],
-    start: usize,
-    end: usize,
-) -> Vec<(Range<usize>, HighlightStyle)> {
-    highlights
-        .iter()
-        .filter_map(|(range, style)| {
-            let from = range.start.max(start);
-            let to = range.end.min(end);
-            if from < to {
-                Some((from - start..to - start, *style))
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,14 +287,5 @@ mod tests {
         assert!(query_error("ok(", false, false).is_none());
         assert!(query_error(r"\d+", true, false).is_none());
         assert!(query_error("", true, false).is_none());
-    }
-
-    #[test]
-    fn clipping_rebases_ranges() {
-        let style = highlight(&crate::theme::snapshot(), false);
-        let highlights = vec![(0..4, style), (6..9, style), (20..22, style)];
-        assert_eq!(clip(&highlights, 5, 10), vec![(1..4, style)]);
-        assert_eq!(clip(&highlights, 0, 10), vec![(0..4, style), (6..9, style)]);
-        assert!(clip(&highlights, 10, 20).is_empty());
     }
 }

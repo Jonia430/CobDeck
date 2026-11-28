@@ -2787,23 +2787,26 @@ mod tests {
         }
         let frame = wait_for_size(&handle, 12, 8);
         // The pane is narrower than `PTY_MIN_COLS`, so ConPTY keeps a
-        // 20-column buffer and repaints 20 columns into a 12-column grid:
-        // the prompt wraps, and the extra rows scroll its start into
-        // scrollback. The alacritty backend repairs that by moving the
-        // viewport boundary (`reveal_wrapped_top_line`); libghostty-vt 1.0.1
-        // exposes no grid surgery, so the Ghostty backend keeps the start in
-        // scrollback instead. The content must still be there -- scrolling up
-        // has to show it -- which is what the branch below pins.
+        // 20-column buffer and repaints 20 columns into a 12-column grid: the
+        // prompt wraps. Whether the extra rows scroll its start into scrollback
+        // depends on how much content the shell had on screen -- a clean prompt
+        // sitting at the top merely re-wraps in place -- so the outcome differs
+        // between machines and shells. The alacritty backend repairs a scrolled
+        // start by moving the viewport boundary (`reveal_wrapped_top_line`);
+        // libghostty-vt 1.0.1 exposes no grid surgery and cannot. What both
+        // backends must guarantee is that the start is not lost: it is either
+        // still the first visible line, or it is in scrollback and scrolling up
+        // shows it.
         if !cob_term::GHOSTTY_BACKEND {
             assert!(
                 first_visible_content(&frame).is_some_and(|line| line.starts_with("PS ")),
                 "prompt start disappeared after the ConPTY repaint:\n{}",
                 frame.visible_text()
             );
-        } else {
+        } else if !first_visible_content(&frame).is_some_and(|line| line.starts_with("PS ")) {
             assert!(
                 frame.history_size > 0,
-                "the wrapped prompt start must be in scrollback:\n{}",
+                "the wrapped prompt start is neither visible nor in scrollback:\n{}",
                 frame.visible_text()
             );
             handle.scroll(8);
