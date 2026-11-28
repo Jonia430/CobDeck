@@ -409,9 +409,11 @@ impl TerminalView {
                     // open search so its matches and count stay honest.
                     this.refresh_search_if_stale();
                     // The suggestion is anchored to the live prompt; a
-                    // program that took over the screen or a scrollback view
-                    // owns the keys now.
-                    if this.suggestion.is_some() && !this.shell_input_allowed() {
+                    // program that took over the screen, a scrollback view or
+                    // the shell's own inline prediction owns the line now.
+                    if this.suggestion.is_some()
+                        && (!this.shell_input_allowed() || this.shell_draws_prediction())
+                    {
                         this.suggestion = None;
                     }
                     cx.notify();
@@ -774,13 +776,25 @@ impl TerminalView {
         let Some(frame) = self.frame.as_ref() else {
             return false;
         };
-        let row = frame.cursor.row as usize;
-        let after = frame.cursor.col as usize + 1;
-        (after..frame.cols as usize).all(|col| {
-            frame
-                .cell(row, col)
-                .is_none_or(|cell| cell.spacer || (cell.ch == ' ' && cell.zero.is_empty()))
-        })
+        frame.blank_from(frame.cursor.row as usize, frame.cursor.col as usize + 1)
+    }
+
+    /// Whether the shell's own line editor is already previewing a completion
+    /// inline, starting at the cursor cell. PSReadLine's `InlineView`
+    /// prediction (the PowerShell 7 default) and fish's autosuggestions paint
+    /// the predicted text into the grid, so the pane must neither paint its
+    /// own suffix over it (the two renderings drift apart at some font
+    /// metrics and read as a double image) nor let Right accept a reminder
+    /// different from the text on screen: without one, Right reaches the
+    /// shell and accepts what the user is looking at.
+    fn shell_draws_prediction(&self) -> bool {
+        let Some(frame) = self.frame.as_ref() else {
+            return false;
+        };
+        if frame.display_offset != 0 || !frame.cursor.visible {
+            return false;
+        }
+        !frame.blank_from(frame.cursor.row as usize, frame.cursor.col as usize)
     }
 
     /// The line the shell currently has, or `None` when it cannot be known.
@@ -845,6 +859,12 @@ impl TerminalView {
             return false;
         };
         if !self.shell_input_allowed() {
+            return false;
+        }
+        // The shell is previewing its own completion: Right must reach it so
+        // the user accepts the text actually on screen, not a different
+        // reminder that happened to be computed for the same line.
+        if self.shell_draws_prediction() {
             return false;
         }
         let Some(line) = self.confirmed_line() else {
