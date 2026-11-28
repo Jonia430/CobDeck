@@ -408,10 +408,14 @@ impl CobDeckApp {
                 continue;
             };
             let is_active = active_id.as_deref() == Some(id.as_str());
-            let (connection, workspaces) = if is_active {
-                (self.active_connection, self.workspace_summaries())
+            let (connection, workspaces, nodes) = if is_active {
+                let workspaces = self.workspace_summaries();
+                let nodes = workspace_nodes(&self.workspaces, &workspaces);
+                (self.active_connection, workspaces, nodes)
             } else if let Some(slot) = self.hosts.get(id) {
-                (slot.connection, summaries_in_state(&slot.state))
+                let workspaces = summaries_in_state(&slot.state);
+                let nodes = workspace_nodes(&slot.state.workspaces, &workspaces);
+                (slot.connection, workspaces, nodes)
             } else {
                 continue;
             };
@@ -436,6 +440,7 @@ impl CobDeckApp {
                 attention,
                 tone,
                 workspaces,
+                nodes,
             });
         }
         out
@@ -454,28 +459,15 @@ impl CobDeckApp {
                 if host.collapsed || !(host.connection.is_connected() || host.ever_connected) {
                     continue;
                 }
-                for summary in &host.workspaces {
-                    rows.push(SidebarRow::Workspace {
-                        host: Some(host_id.clone()),
-                        id: summary.id.clone(),
-                    });
-                }
+                push_workspace_nodes(&mut rows, Some(&host_id), &host.nodes);
             }
         } else if let Some(host) = hosts.first() {
             let host_id = host.identity.id();
-            for summary in &host.workspaces {
-                rows.push(SidebarRow::Workspace {
-                    host: Some(host_id.clone()),
-                    id: summary.id.clone(),
-                });
-            }
+            push_workspace_nodes(&mut rows, Some(&host_id), &host.nodes);
         } else {
-            for summary in self.workspace_summaries() {
-                rows.push(SidebarRow::Workspace {
-                    host: None,
-                    id: summary.id,
-                });
-            }
+            let summaries = self.workspace_summaries();
+            let nodes = workspace_nodes(&self.workspaces, &summaries);
+            push_workspace_nodes(&mut rows, None, &nodes);
         }
         rows
     }
@@ -500,6 +492,12 @@ impl CobDeckApp {
                     let host_id = host_id.clone();
                     self.open_host(&host_id, window, cx);
                 }
+                // Enter on a group toggles it, like the disclosure arrow.
+                Some(SidebarRow::Group { host, id }) => {
+                    let host = host.clone();
+                    let id = id.clone();
+                    self.toggle_group_collapsed_on(host.as_deref(), &id, cx);
+                }
                 Some(SidebarRow::Workspace { host, id }) => {
                     let id = id.clone();
                     match host {
@@ -520,12 +518,22 @@ impl CobDeckApp {
                         self.toggle_host_collapsed(&host_id, cx);
                     }
                 }
-                // Left on a workspace row goes back up to its host row.
+                Some(SidebarRow::Group { host, id }) => {
+                    let host = host.clone();
+                    let id = id.clone();
+                    let open = !self
+                        .group_is_collapsed_on(host.as_deref(), &id)
+                        .unwrap_or(false);
+                    if open != expand {
+                        self.toggle_group_collapsed_on(host.as_deref(), &id, cx);
+                    }
+                }
+                // Left on a workspace row goes back up to its group row, or
+                // its host row when it is not grouped.
                 Some(SidebarRow::Workspace { .. }) if !expand => {
-                    if let Some(parent) = rows[..index]
-                        .iter()
-                        .rposition(|row| matches!(row, SidebarRow::Host(_)))
-                    {
+                    if let Some(parent) = rows[..index].iter().rposition(|row| {
+                        matches!(row, SidebarRow::Host(_) | SidebarRow::Group { .. })
+                    }) {
                         self.workspace_nav.set_cursor(Some(parent));
                         cx.notify();
                     }
@@ -1199,6 +1207,94 @@ impl CobDeckApp {
     }
 }
 
+/// Turn one host's per-workspace summaries into the grouped tree the sidebar
+/// paints: top-level rows interleaved with group rows that carry their members
+/// in the order the group stores.
+pub(super) fn workspace_nodes(
+    workspaces: &WorkspaceSet,
+    summaries: &[WorkspaceSummary],
+) -> Vec<WorkspaceNode> {
+    let by_id: HashMap<&str, &WorkspaceSummary> = summaries
+        .iter()
+        .map(|summary| (summary.id.as_str(), summary))
+        .collect();
+    let mut nodes = Vec::with_capacity(workspaces.sidebar_nodes().len());
+    for node in workspaces.sidebar_nodes() {
+        match node {
+            SidebarNode::Workspace { id } => {
+                if let Some(summary) = by_id.get(id.as_str()) {
+                    nodes.push(WorkspaceNode::Workspace((*summary).clone()));
+                }
+            }
+            SidebarNode::Group { id } => {
+                let Some(group) = workspaces.group(id) else {
+                    continue;
+                };
+                let members: Vec<WorkspaceSummary> = group
+                    .members()
+                    .iter()
+                    .filter_map(|member| by_id.get(member.as_str()).map(|s| (*s).clone()))
+                    .collect();
+                let attention = members.iter().map(|summary| summary.attention).sum();
+                let tone = members
+                    .iter()
+                    .map(|summary| summary.tone)
+                    .max_by_key(|tone| tone_rank(*tone))
+                    .unwrap_or(theme::Tone::Muted);
+                nodes.push(WorkspaceNode::Group(WorkspaceGroupSummary {
+                    id: id.clone(),
+                    name: group.name.clone(),
+                    collapsed: group.collapsed,
+                    attention,
+                    tone,
+                    members,
+                }));
+            }
+        }
+    }
+    nodes
+}
+
+/// Status priority for a group dot, identical to `StatusTally::tone`:
+/// attention (Danger) > finished-unread (Success) > working (Warn) > quiet.
+fn tone_rank(tone: theme::Tone) -> u8 {
+    match tone {
+        theme::Tone::Danger => 4,
+        theme::Tone::Success => 3,
+        theme::Tone::Warn => 2,
+        theme::Tone::Info | theme::Tone::Accent => 1,
+        theme::Tone::Muted | theme::Tone::Faint | theme::Tone::Custom(_) => 0,
+    }
+}
+
+/// The navigable rows for one host's tree, in paint order. A collapsed group
+/// hides its members from the keyboard exactly as it hides them on screen.
+fn push_workspace_nodes(rows: &mut Vec<SidebarRow>, host: Option<&str>, nodes: &[WorkspaceNode]) {
+    let host = host.map(str::to_string);
+    for node in nodes {
+        match node {
+            WorkspaceNode::Workspace(summary) => rows.push(SidebarRow::Workspace {
+                host: host.clone(),
+                id: summary.id.clone(),
+            }),
+            WorkspaceNode::Group(group) => {
+                rows.push(SidebarRow::Group {
+                    host: host.clone(),
+                    id: group.id.clone(),
+                });
+                if !group.collapsed {
+                    for summary in &group.members {
+                        rows.push(SidebarRow::Workspace {
+                            host: host.clone(),
+                            id: summary.id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Per-workspace summaries for a host that is not active, or for the active
 /// host through its flat fields. Kept as one function so the sidebar's rows
 /// cannot drift between the two paths.
@@ -1354,6 +1450,62 @@ mod tests {
         assert_eq!(default_port.address(), "10.0.0.1");
         assert_eq!(other_port.address(), "10.0.0.1:2222");
         assert_eq!(default_port.label(), "root@10.0.0.1");
+    }
+
+    #[test]
+    fn workspace_nodes_keep_group_order_and_aggregate_the_worst_tone() {
+        let mut set = WorkspaceSet::default();
+        let a = set.add_remote("/srv/a").unwrap().id;
+        let b = set.add_remote("/srv/b").unwrap().id;
+        let c = set.add_remote("/srv/c").unwrap().id;
+        let group = set.create_group("Work");
+        assert!(set.move_workspace_into_group(&a, &group.id));
+        assert!(set.move_workspace_into_group(&b, &group.id));
+
+        let summaries = vec![
+            WorkspaceSummary {
+                id: a.clone(),
+                attention: 1,
+                total: 2,
+                tone: theme::Tone::Warn,
+            },
+            WorkspaceSummary {
+                id: b.clone(),
+                attention: 0,
+                total: 1,
+                tone: theme::Tone::Success,
+            },
+            WorkspaceSummary {
+                id: c.clone(),
+                attention: 0,
+                total: 1,
+                tone: theme::Tone::Muted,
+            },
+        ];
+        let nodes = workspace_nodes(&set, &summaries);
+        assert_eq!(nodes.len(), 2);
+        match &nodes[0] {
+            WorkspaceNode::Workspace(summary) => assert_eq!(summary.id, c),
+            _ => panic!("the ungrouped workspace is the first top-level row"),
+        }
+        match &nodes[1] {
+            WorkspaceNode::Group(group) => {
+                assert_eq!(group.name, "Work");
+                assert_eq!(
+                    group
+                        .members
+                        .iter()
+                        .map(|member| member.id.as_str())
+                        .collect::<Vec<_>>(),
+                    [a.as_str(), b.as_str()]
+                );
+                assert_eq!(group.attention, 1);
+                // A finished result outranks a working sibling, exactly like
+                // a workspace row.
+                assert_eq!(group.tone, theme::Tone::Success);
+            }
+            _ => panic!("the group is the second top-level row"),
+        }
     }
 
     #[test]

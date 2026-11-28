@@ -21,9 +21,10 @@ fn context_menu_size(target: &ContextMenuTarget, editor_count: usize) -> (f32, f
         ContextMenuTarget::EditorTab(_) => (210.0, 400.0),
         ContextMenuTarget::Tab(_) => (210.0, 210.0),
         ContextMenuTarget::Workspace { .. } => (220.0, 220.0),
+        ContextMenuTarget::Group { .. } => (210.0, 92.0),
         ContextMenuTarget::Session { .. } => (198.0, 62.0),
-        ContextMenuTarget::WorkspaceArea => (198.0, 108.0),
-        ContextMenuTarget::Host(_) => (210.0, 200.0),
+        ContextMenuTarget::WorkspaceArea => (198.0, 138.0),
+        ContextMenuTarget::Host(_) => (210.0, 232.0),
         ContextMenuTarget::AgentStatusLegend => (210.0, 160.0),
         _ => (198.0, 154.0),
     }
@@ -74,6 +75,7 @@ impl CobDeckApp {
     ) {
         let placeholder = match &target {
             RenameTarget::WorkspaceTag { .. } => "tag",
+            RenameTarget::GroupName { .. } => "group",
             RenameTarget::Tab(_) | RenameTarget::Pane(_) => "name",
         };
         let input = cx.new(|cx| TextField::new(current, placeholder, false, cx));
@@ -324,6 +326,53 @@ impl CobDeckApp {
                     cx,
                 ));
             }
+            ContextMenuTarget::Group { host, id } => {
+                let group = match host {
+                    Some(host) if self.active_host_id().as_deref() != Some(host.as_str()) => self
+                        .hosts
+                        .get(host)
+                        .and_then(|slot| slot.state.workspaces.group(id)),
+                    _ => self.workspaces.group(id),
+                };
+                let Some(group) = group else {
+                    return div().into_any_element();
+                };
+                let name = group.name.clone();
+                let host_for_rename = host.clone();
+                let id_for_rename = id.clone();
+                items.push(self.context_item(
+                    "ctx-group-rename",
+                    self.tr("Rename group", "重命名分组"),
+                    false,
+                    move |this, window, cx| {
+                        this.begin_rename(
+                            RenameTarget::GroupName {
+                                host: host_for_rename.clone(),
+                                id: id_for_rename.clone(),
+                            },
+                            &name,
+                            window,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                let host_for_dissolve = host.clone();
+                let id_for_dissolve = id.clone();
+                items.push(self.context_item(
+                    "ctx-group-dissolve",
+                    self.tr("Dissolve group", "解散分组"),
+                    false,
+                    move |this, _window, cx| {
+                        this.dissolve_group_on_host(
+                            host_for_dissolve.as_deref(),
+                            &id_for_dissolve,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+            }
             ContextMenuTarget::WorkspaceArea => {
                 let active_host = self.active_host_id();
                 items.push(self.context_item(
@@ -333,6 +382,16 @@ impl CobDeckApp {
                     move |this, window, cx| match &active_host {
                         Some(host) => this.request_new_workspace_on_host(host, window, cx),
                         None => this.open_workspace_modal(window, cx),
+                    },
+                    cx,
+                ));
+                let group_host = self.active_host_id();
+                items.push(self.context_item(
+                    "ctx-workspace-new-group",
+                    self.tr("New group", "新建分组"),
+                    false,
+                    move |this, window, cx| {
+                        this.create_group_on_host(group_host.as_deref(), window, cx);
                     },
                     cx,
                 ));
@@ -369,6 +428,16 @@ impl CobDeckApp {
                     false,
                     move |this, window, cx| {
                         this.request_new_workspace_on_host(&host_for_new, window, cx);
+                    },
+                    cx,
+                ));
+                let host_for_group = host_id.clone();
+                items.push(self.context_item(
+                    "ctx-host-new-group",
+                    self.tr("New group", "新建分组"),
+                    false,
+                    move |this, window, cx| {
+                        this.create_group_on_host(Some(&host_for_group), window, cx);
                     },
                     cx,
                 ));
@@ -1332,6 +1401,9 @@ impl CobDeckApp {
             }
             RenameTarget::WorkspaceTag { host, id } => {
                 self.set_workspace_tag(host.as_deref(), id, Some(value), cx);
+            }
+            RenameTarget::GroupName { host, id } => {
+                self.rename_group_on_host(host.as_deref(), id, value, cx);
             }
         }
         cx.notify();

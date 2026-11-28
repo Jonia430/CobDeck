@@ -41,7 +41,7 @@ use cob_scm::{
 use cob_search::SearchOptions;
 use cob_session::{ProcessActivity, SessionConfig, SessionHandle, SessionKind, spawn_local};
 use cob_ssh::{SshAuth, SshConfig, SshControl, SshSession};
-use cob_workspace::WorkspaceSet;
+use cob_workspace::{SidebarNode, WorkspaceSet};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ClickEvent, ClipboardItem, Context, Corners, CursorStyle,
@@ -1181,7 +1181,29 @@ struct HostSummary {
     attention: usize,
     /// Aggregate colour: Danger > Warn > Muted, exactly like a workspace row.
     tone: theme::Tone,
+    /// Flat member list in paint order, for the totals and the collapsed rail.
     workspaces: Vec<WorkspaceSummary>,
+    /// The grouped tree the sidebar paints.
+    nodes: Vec<WorkspaceNode>,
+}
+
+/// One top-level row of the workspace list: a workspace or a group.
+#[derive(Clone, Debug)]
+enum WorkspaceNode {
+    Workspace(WorkspaceSummary),
+    Group(WorkspaceGroupSummary),
+}
+
+/// A group row with its members aggregated. A group has no agent of its own,
+/// so its dot is the worst member tone (Danger > Success > Warn > Muted).
+#[derive(Clone, Debug)]
+struct WorkspaceGroupSummary {
+    id: String,
+    name: String,
+    collapsed: bool,
+    attention: usize,
+    tone: theme::Tone,
+    members: Vec<WorkspaceSummary>,
 }
 
 /// State of the remote folder picker shown by the add-workspace dialog.
@@ -1236,6 +1258,11 @@ enum RenameTarget {
         host: Option<String>,
         id: String,
     },
+    /// Rename a group row. `host` has the same `None`-means-local meaning.
+    GroupName {
+        host: Option<String>,
+        id: String,
+    },
 }
 
 struct RenameState {
@@ -1256,6 +1283,11 @@ enum ContextMenuTarget {
     Session {
         tab_id: String,
         pane_id: String,
+    },
+    /// Right click on a group row. `host` is `None` in a local window.
+    Group {
+        host: Option<String>,
+        id: String,
     },
     /// Right click on the empty part of the workspace list (or its header
     /// `+`): new window, workspace and SSH entries.
@@ -1322,6 +1354,13 @@ struct PendingMoveConflict {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SidebarRow {
     Host(String),
+    /// A group row, collapsed or expanded. Its members are separate rows
+    /// directly after it while it is expanded.
+    Group {
+        /// `None` in a local window.
+        host: Option<String>,
+        id: String,
+    },
     Workspace {
         /// `None` in a local window.
         host: Option<String>,
@@ -1787,6 +1826,11 @@ enum SidebarDropTarget {
         host: Option<String>,
         id: String,
         after_target: bool,
+    },
+    /// A group row as a drop target: the dragged workspace joins the group.
+    Group {
+        host: Option<String>,
+        id: String,
     },
     Session {
         workspace_id: String,

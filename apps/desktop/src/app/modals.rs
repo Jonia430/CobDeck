@@ -365,8 +365,11 @@ impl CobDeckApp {
         };
         let input = state.input.clone();
         let workspace_tag = matches!(&state.target, RenameTarget::WorkspaceTag { .. });
+        let group_name = matches!(&state.target, RenameTarget::GroupName { .. });
         let title = if workspace_tag {
             self.tr("Workspace tag", "工作区标签")
+        } else if group_name {
+            self.tr("Group name", "分组名称")
         } else {
             self.tr("Rename", "重命名")
         };

@@ -9,12 +9,67 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub const STATE_VERSION: u32 = 1;
+/// 2 added `sidebar_order` and `groups`. A build that only knows version 1
+/// must not load a version-2 file: it would silently drop the group fields and
+/// the next save would erase them. `load` backs the file up instead.
+pub const STATE_VERSION: u32 = 2;
 
 /// A remote workspace root is an absolute POSIX path with no `..` segment.
 fn is_remote_root(root: &Path) -> bool {
     let text = root.to_string_lossy();
     text.starts_with('/') && !text.split('/').any(|part| part == "..")
+}
+
+/// A named, collapsible group of workspaces inside one host's sidebar list.
+///
+/// Membership is stored on the group and ordered, so moving a workspace inside
+/// a group and dragging it to another group are both a membership edit; the
+/// sidebar never has to infer a group's contents from row positions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceGroup {
+    pub id: String,
+    pub name: String,
+    /// A collapsed group hides its members but keeps them in `members`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collapsed: bool,
+    #[serde(default)]
+    members: Vec<String>,
+}
+
+impl WorkspaceGroup {
+    /// Member workspace ids in paint order.
+    pub fn members(&self) -> &[String] {
+        &self.members
+    }
+}
+
+/// One node of the sidebar's top-level order: a workspace row or a group row.
+/// The workspace rows inside a group belong to the group, so they are not
+/// siblings of its node.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SidebarNode {
+    Workspace { id: String },
+    Group { id: String },
+}
+
+impl SidebarNode {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Workspace { id } | Self::Group { id } => id,
+        }
+    }
+
+    pub fn is_group(&self) -> bool {
+        matches!(self, Self::Group { .. })
+    }
+}
+
+/// Where a workspace sits in the sidebar tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Container {
+    TopLevel,
+    Group(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +222,13 @@ pub struct WorkspaceSet {
     active_workspace: Option<String>,
     #[serde(default = "default_next_id")]
     next_id: u64,
+    /// Top-level sidebar order: workspace rows and group rows interleaved.
+    /// Empty in a state file written before groups existed; `normalize_sidebar`
+    /// fills it from the workspace order, so an old file loads unchanged.
+    #[serde(default)]
+    sidebar_order: Vec<SidebarNode>,
+    #[serde(default)]
+    groups: Vec<WorkspaceGroup>,
 }
 
 fn default_next_id() -> u64 {
@@ -185,6 +247,8 @@ impl Default for WorkspaceSet {
             workspaces: Vec::new(),
             active_workspace: None,
             next_id: 1,
+            sidebar_order: Vec::new(),
+            groups: Vec::new(),
         }
     }
 }
@@ -198,6 +262,30 @@ impl WorkspaceSet {
 
     pub fn workspaces(&self) -> &[Workspace] {
         &self.workspaces
+    }
+
+    /// Groups of this host's sidebar, in no particular order (the sidebar
+    /// order is `sidebar_nodes`).
+    pub fn groups(&self) -> &[WorkspaceGroup] {
+        &self.groups
+    }
+
+    pub fn group(&self, id: &str) -> Option<&WorkspaceGroup> {
+        self.groups.iter().find(|group| group.id == id)
+    }
+
+    /// Top-level sidebar rows in paint order. A group's members are reachable
+    /// through [`WorkspaceGroup::members`].
+    pub fn sidebar_nodes(&self) -> &[SidebarNode] {
+        &self.sidebar_order
+    }
+
+    /// The group a workspace currently belongs to, if any.
+    pub fn group_of(&self, workspace_id: &str) -> Option<&str> {
+        self.groups
+            .iter()
+            .find(|group| group.members.iter().any(|id| id == workspace_id))
+            .map(|group| group.id.as_str())
     }
 
     pub fn len(&self) -> usize {
@@ -266,6 +354,7 @@ impl WorkspaceSet {
         self.next_id += 1;
         let workspace = Workspace::new_local(id.clone(), canonical);
         self.workspaces.push(workspace.clone());
+        self.normalize_sidebar();
         self.active_workspace = Some(id);
         Ok(workspace)
     }
@@ -292,6 +381,7 @@ impl WorkspaceSet {
         self.next_id += 1;
         let workspace = Workspace::new_remote(id.clone(), root);
         self.workspaces.push(workspace.clone());
+        self.normalize_sidebar();
         self.active_workspace = Some(id);
         Ok(workspace)
     }
@@ -333,6 +423,9 @@ impl WorkspaceSet {
                 .or_else(|| self.workspaces.first())
                 .map(|workspace| workspace.id.clone());
         }
+        self.detach_workspace(id);
+        self.normalize_sidebar();
+        self.sync_workspace_order();
         Some(removed)
     }
 
@@ -385,42 +478,192 @@ impl WorkspaceSet {
         }
     }
 
-    /// Move one workspace immediately before or after another workspace in the
-    /// same set. The active workspace is stored by id, so reordering never
-    /// changes which folder is selected.
+    /// Move one workspace immediately before or after another workspace. The
+    /// workspace lands in the target's container, so dropping a row onto a
+    /// workspace inside a group joins that group. The active workspace is
+    /// stored by id, so reordering never changes which folder is selected.
     pub fn move_workspace(
         &mut self,
         workspace_id: &str,
         target_workspace_id: &str,
         after_target: bool,
     ) -> bool {
-        let Some(source_index) = self
-            .workspaces
-            .iter()
-            .position(|workspace| workspace.id == workspace_id)
-        else {
-            return false;
-        };
-        let Some(target_index) = self
-            .workspaces
-            .iter()
-            .position(|workspace| workspace.id == target_workspace_id)
-        else {
-            return false;
-        };
-        if source_index == target_index {
+        if workspace_id == target_workspace_id {
             return false;
         }
+        if !self.has_workspace(workspace_id) || !self.has_workspace(target_workspace_id) {
+            return false;
+        }
+        let before = self.sidebar_layout_key();
+        self.detach_workspace(workspace_id);
+        // Recomputing the target position after the detach keeps the index
+        // correct when both rows share one container.
+        let inserted = match self.container_of(target_workspace_id) {
+            Some(Container::TopLevel) => {
+                let Some(index) = self.sidebar_order.iter().position(|node| {
+                    matches!(node, SidebarNode::Workspace { id } if id == target_workspace_id)
+                }) else {
+                    self.reenlist_workspace(workspace_id);
+                    self.normalize_sidebar();
+                    self.sync_workspace_order();
+                    return false;
+                };
+                let insert = index + usize::from(after_target);
+                self.sidebar_order.insert(
+                    insert,
+                    SidebarNode::Workspace {
+                        id: workspace_id.to_string(),
+                    },
+                );
+                true
+            }
+            Some(Container::Group(group_id)) => {
+                let Some(group) = self.groups.iter_mut().find(|group| group.id == group_id) else {
+                    self.reenlist_workspace(workspace_id);
+                    self.normalize_sidebar();
+                    self.sync_workspace_order();
+                    return false;
+                };
+                let Some(index) = group
+                    .members
+                    .iter()
+                    .position(|id| id == target_workspace_id)
+                else {
+                    self.reenlist_workspace(workspace_id);
+                    self.normalize_sidebar();
+                    self.sync_workspace_order();
+                    return false;
+                };
+                let insert = index + usize::from(after_target);
+                group.members.insert(insert, workspace_id.to_string());
+                true
+            }
+            None => {
+                self.reenlist_workspace(workspace_id);
+                false
+            }
+        };
+        self.normalize_sidebar();
+        self.sync_workspace_order();
+        inserted && self.sidebar_layout_key() != before
+    }
 
-        let mut insertion_index = target_index + usize::from(after_target);
-        if source_index < insertion_index {
-            insertion_index -= 1;
+    /// Append a workspace to a group. Dropping a workspace onto a group row
+    /// always appends; dropping it onto a member row positions it with
+    /// [`move_workspace`](Self::move_workspace) instead.
+    pub fn move_workspace_into_group(&mut self, workspace_id: &str, group_id: &str) -> bool {
+        if !self.has_workspace(workspace_id) || self.group(group_id).is_none() {
+            return false;
         }
-        let unchanged = insertion_index == source_index;
-        let workspace = self.workspaces.remove(source_index);
-        self.workspaces
-            .insert(insertion_index.min(self.workspaces.len()), workspace);
-        !unchanged
+        if self
+            .group(group_id)
+            .is_some_and(|group| group.members.last().is_some_and(|id| id == workspace_id))
+        {
+            return false;
+        }
+        self.detach_workspace(workspace_id);
+        let Some(group) = self.groups.iter_mut().find(|group| group.id == group_id) else {
+            self.reenlist_workspace(workspace_id);
+            return false;
+        };
+        group.members.push(workspace_id.to_string());
+        self.normalize_sidebar();
+        self.sync_workspace_order();
+        true
+    }
+
+    /// Move a workspace out of any group to the end of the top-level list.
+    /// Dropping a row on the blank part of the list lands here.
+    pub fn move_workspace_to_top_level(&mut self, workspace_id: &str) -> bool {
+        if !self.has_workspace(workspace_id) {
+            return false;
+        }
+        let last_top_level = self.sidebar_order.iter().rev().find_map(|node| match node {
+            SidebarNode::Workspace { id } => Some(id.as_str()),
+            SidebarNode::Group { .. } => None,
+        });
+        let already_last = self.container_of(workspace_id) == Some(Container::TopLevel)
+            && last_top_level == Some(workspace_id);
+        if already_last {
+            return false;
+        }
+        self.detach_workspace(workspace_id);
+        self.sidebar_order.push(SidebarNode::Workspace {
+            id: workspace_id.to_string(),
+        });
+        self.normalize_sidebar();
+        self.sync_workspace_order();
+        true
+    }
+
+    /// Create an empty group. The default name is chosen by the caller; an
+    /// empty or overlong name falls back to `group`.
+    pub fn create_group(&mut self, name: impl Into<String>) -> WorkspaceGroup {
+        let id = format!("g{}", self.next_id);
+        self.next_id += 1;
+        let name: String = name.into().trim().chars().take(80).collect();
+        let group = WorkspaceGroup {
+            id: id.clone(),
+            name: if name.is_empty() {
+                "group".to_string()
+            } else {
+                name
+            },
+            collapsed: false,
+            members: Vec::new(),
+        };
+        self.groups.push(group.clone());
+        self.sidebar_order.push(SidebarNode::Group { id });
+        self.normalize_sidebar();
+        group
+    }
+
+    pub fn rename_group(&mut self, id: &str, name: impl Into<String>) -> bool {
+        let name: String = name.into().trim().chars().take(80).collect();
+        if name.is_empty() {
+            return false;
+        }
+        let Some(group) = self.groups.iter_mut().find(|group| group.id == id) else {
+            return false;
+        };
+        group.name = name;
+        true
+    }
+
+    pub fn set_group_collapsed(&mut self, id: &str, collapsed: bool) -> bool {
+        let Some(group) = self.groups.iter_mut().find(|group| group.id == id) else {
+            return false;
+        };
+        if group.collapsed == collapsed {
+            return false;
+        }
+        group.collapsed = collapsed;
+        true
+    }
+
+    /// Dissolve a group: its members return to the top level in order, at the
+    /// group's own position, and no workspace is removed.
+    pub fn dissolve_group(&mut self, id: &str) -> bool {
+        let Some(index) = self.groups.iter().position(|group| group.id == id) else {
+            return false;
+        };
+        let group = self.groups.remove(index);
+        let members: Vec<SidebarNode> = group
+            .members
+            .iter()
+            .map(|id| SidebarNode::Workspace { id: id.clone() })
+            .collect();
+        match self.sidebar_order.iter().position(
+            |node| matches!(node, SidebarNode::Group { id: node_id } if node_id == &group.id),
+        ) {
+            Some(node_index) => {
+                self.sidebar_order.splice(node_index..=node_index, members);
+            }
+            None => self.sidebar_order.extend(members),
+        }
+        self.normalize_sidebar();
+        self.sync_workspace_order();
+        true
     }
 
     /// Replace a workspace's manual session row order. Duplicate ids are
@@ -445,6 +688,152 @@ impl WorkspaceSet {
         }
         workspace.session_order = clean;
         true
+    }
+
+    fn has_workspace(&self, id: &str) -> bool {
+        self.workspaces.iter().any(|workspace| workspace.id == id)
+    }
+
+    /// Where a workspace currently sits: directly in `sidebar_order` or inside
+    /// one group's member list.
+    fn container_of(&self, workspace_id: &str) -> Option<Container> {
+        let in_group = self
+            .groups
+            .iter()
+            .find(|group| group.members.iter().any(|id| id == workspace_id));
+        if let Some(group) = in_group {
+            return Some(Container::Group(group.id.clone()));
+        }
+        self.sidebar_order
+            .iter()
+            .any(|node| matches!(node, SidebarNode::Workspace { id } if id == workspace_id))
+            .then_some(Container::TopLevel)
+    }
+
+    /// Remove a workspace id from every sidebar container without deleting the
+    /// workspace itself. A following insert re-places it; a failure path calls
+    /// `reenlist_workspace` to keep it visible.
+    fn detach_workspace(&mut self, workspace_id: &str) {
+        self.sidebar_order
+            .retain(|node| !matches!(node, SidebarNode::Workspace { id } if id == workspace_id));
+        for group in &mut self.groups {
+            group.members.retain(|id| id != workspace_id);
+        }
+    }
+
+    fn reenlist_workspace(&mut self, workspace_id: &str) {
+        self.sidebar_order.push(SidebarNode::Workspace {
+            id: workspace_id.to_string(),
+        });
+    }
+
+    /// A compact comparable form of the sidebar tree, used to report whether
+    /// a move actually changed anything.
+    fn sidebar_layout_key(&self) -> Vec<String> {
+        let mut key = Vec::with_capacity(self.sidebar_order.len());
+        for node in &self.sidebar_order {
+            match node {
+                SidebarNode::Workspace { id } => key.push(format!("w:{id}")),
+                SidebarNode::Group { id } => {
+                    key.push(format!("g:{id}"));
+                    if let Some(group) = self.group(id) {
+                        for member in &group.members {
+                            key.push(format!("m:{member}"));
+                        }
+                    }
+                }
+            }
+        }
+        key
+    }
+
+    /// Restore the sidebar invariants after any edit or load: every group and
+    /// workspace appears at most once, group members exist, and nothing is
+    /// lost by a malformed or partially merged state file.
+    fn normalize_sidebar(&mut self) {
+        // Groups: drop empty/duplicate ids, first occurrence wins.
+        let mut seen = std::collections::HashSet::new();
+        self.groups
+            .retain(|group| !group.id.is_empty() && seen.insert(group.id.clone()));
+
+        let workspace_ids: std::collections::HashSet<String> =
+            self.workspaces.iter().map(|w| w.id.clone()).collect();
+        let group_ids: std::collections::HashSet<String> =
+            self.groups.iter().map(|g| g.id.clone()).collect();
+
+        // A workspace belongs to the first group that names it.
+        let mut placed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for group in &mut self.groups {
+            let mut members = Vec::new();
+            for id in &group.members {
+                if workspace_ids.contains(id) && placed.insert(id.clone()) {
+                    members.push(id.clone());
+                }
+            }
+            group.members = members;
+        }
+
+        let mut seen_groups: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_workspaces: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut order: Vec<SidebarNode> = Vec::with_capacity(self.sidebar_order.len());
+        for node in &self.sidebar_order {
+            match node {
+                SidebarNode::Group { id } => {
+                    if group_ids.contains(id) && seen_groups.insert(id.clone()) {
+                        order.push(node.clone());
+                    }
+                }
+                SidebarNode::Workspace { id } => {
+                    // A workspace already inside a group is not a sibling of it.
+                    if workspace_ids.contains(id)
+                        && !placed.contains(id)
+                        && seen_workspaces.insert(id.clone())
+                    {
+                        order.push(node.clone());
+                    }
+                }
+            }
+        }
+        let group_order: Vec<String> = self.groups.iter().map(|g| g.id.clone()).collect();
+        for id in group_order {
+            if seen_groups.insert(id.clone()) {
+                order.push(SidebarNode::Group { id });
+            }
+        }
+        let workspace_order: Vec<String> = self.workspaces.iter().map(|w| w.id.clone()).collect();
+        for id in workspace_order {
+            if !placed.contains(&id) && seen_workspaces.insert(id.clone()) {
+                order.push(SidebarNode::Workspace { id });
+            }
+        }
+        self.sidebar_order = order;
+    }
+
+    /// Keep `workspaces` in sidebar paint order (groups expanded in place) so
+    /// every existing consumer of `workspaces()` — summaries, the collapsed
+    /// rail, keyboard order — follows the grouped list without knowing about
+    /// groups.
+    fn sync_workspace_order(&mut self) {
+        let mut ids: Vec<String> = Vec::with_capacity(self.workspaces.len());
+        for node in &self.sidebar_order {
+            match node {
+                SidebarNode::Workspace { id } => ids.push(id.clone()),
+                SidebarNode::Group { id } => {
+                    if let Some(group) = self.group(id) {
+                        ids.extend(group.members.iter().cloned());
+                    }
+                }
+            }
+        }
+        let mut ordered = Vec::with_capacity(self.workspaces.len());
+        for id in &ids {
+            if let Some(index) = self.workspaces.iter().position(|w| &w.id == id) {
+                ordered.push(self.workspaces.remove(index));
+            }
+        }
+        ordered.append(&mut self.workspaces);
+        self.workspaces = ordered;
     }
 
     pub fn validate_active(&mut self) {
@@ -491,6 +880,12 @@ impl WorkspaceSet {
                     .workspaces
                     .iter()
                     .filter_map(|workspace| workspace.id.strip_prefix('w'))
+                    .chain(
+                        state
+                            .groups
+                            .iter()
+                            .filter_map(|group| group.id.strip_prefix('g')),
+                    )
                     .filter_map(|suffix| suffix.parse::<u64>().ok())
                     .max()
                     .unwrap_or(0);
@@ -499,6 +894,8 @@ impl WorkspaceSet {
                     workspaces: state.workspaces,
                     active_workspace: state.active_workspace,
                     next_id: state.next_id,
+                    sidebar_order: state.sidebar_order,
+                    groups: state.groups,
                 };
                 for workspace in &mut set.workspaces {
                     // Only local roots use OS path semantics. A remote root is
@@ -507,6 +904,8 @@ impl WorkspaceSet {
                         workspace.root = simplify_path(workspace.root.clone());
                     }
                 }
+                set.normalize_sidebar();
+                set.sync_workspace_order();
                 set.validate_active();
                 Some(set)
             }
@@ -530,24 +929,41 @@ impl WorkspaceSet {
         }
         set.workspaces
             .retain(|workspace| is_remote_root(&workspace.root));
+        set.normalize_sidebar();
+        set.sync_workspace_order();
         set.validate_active();
         Some(set)
     }
 
     /// Load state, migrate/validate it, and fall back to a workspace at
     /// `fallback_root` when the file is missing or unreadable.
+    ///
+    /// A readable file with **no workspaces** keeps its groups: the fallback
+    /// is added to that set instead of replacing it. The fallback is written
+    /// back immediately, because the window's baseline is a clone of the
+    /// returned set — a later merge would see the fallback as unchanged and
+    /// never write it to a file whose workspace list is empty. Without this,
+    /// every launch dropped the file's groups and re-added a fallback that was
+    /// never saved.
     pub fn load_or_default(path: &Path, fallback_root: PathBuf) -> Self {
-        if let Some(set) = Self::load(path)
-            && !set.is_empty()
-        {
-            return set;
+        match Self::load(path) {
+            Some(set) if !set.is_empty() => set,
+            Some(mut set) => {
+                let baseline = set.clone();
+                if set.add_local(fallback_root).is_err() {
+                    set.active_workspace = None;
+                }
+                let _ = set.save_merging(path, &baseline);
+                set
+            }
+            None => {
+                let mut set = Self::default();
+                if set.add_local(fallback_root).is_err() {
+                    set.active_workspace = None;
+                }
+                set
+            }
         }
-
-        let mut set = Self::default();
-        if set.add_local(fallback_root).is_err() {
-            set.active_workspace = None;
-        }
-        set
     }
 
     pub fn save(&self, path: &Path) -> Result<(), WorkspaceError> {
@@ -556,6 +972,8 @@ impl WorkspaceSet {
             workspaces: self.workspaces.clone(),
             active_workspace: self.active_workspace.clone(),
             next_id: self.next_id,
+            sidebar_order: self.sidebar_order.clone(),
+            groups: self.groups.clone(),
         };
         let text = serde_json::to_string_pretty(&state)
             .map_err(|error| WorkspaceError::Io(error.to_string()))?;
@@ -575,8 +993,6 @@ impl WorkspaceSet {
 
     /// Apply the changes between `baseline` and `self` onto `disk`.
     fn merge_onto(&self, mut disk: Self, baseline: &Self) -> Self {
-        let order_changed =
-            shared_workspace_order(self, baseline) != shared_workspace_order(baseline, self);
         for previous in &baseline.workspaces {
             match self.workspaces.iter().find(|w| w.id == previous.id) {
                 None => disk.workspaces.retain(|w| w.id != previous.id),
@@ -596,42 +1012,111 @@ impl WorkspaceSet {
                 disk.workspaces.push(current.clone());
             }
         }
+
+        // Groups: add, remove and update this window's groups. A member that
+        // another window added since our baseline (it is on disk but was not
+        // in our baseline) is kept even when we edited the same group.
+        for previous in &baseline.groups {
+            match self.groups.iter().find(|group| group.id == previous.id) {
+                None => disk.groups.retain(|group| group.id != previous.id),
+                Some(current) if current != previous => {
+                    match disk.groups.iter_mut().find(|group| group.id == previous.id) {
+                        Some(slot) => {
+                            let mut members = current.members.clone();
+                            for member in &slot.members {
+                                let known = previous.members.iter().any(|id| id == member)
+                                    || members.contains(member);
+                                if !known {
+                                    members.push(member.clone());
+                                }
+                            }
+                            slot.name = current.name.clone();
+                            slot.collapsed = current.collapsed;
+                            slot.members = members;
+                        }
+                        None => disk.groups.push(current.clone()),
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        for current in &self.groups {
+            let known = baseline.groups.iter().any(|group| group.id == current.id);
+            let present = disk.groups.iter().any(|group| group.id == current.id);
+            if !known && !present {
+                disk.groups.push(current.clone());
+            }
+        }
+
         if self.active_workspace != baseline.active_workspace {
             disk.active_workspace = self.active_workspace.clone();
         }
-        if order_changed {
-            // Apply this window's order to the workspaces both sides know,
-            // while keeping entries another window added since our baseline.
-            let mut wanted = Vec::with_capacity(disk.workspaces.len());
-            for workspace in &self.workspaces {
-                if let Some(index) = disk
-                    .workspaces
-                    .iter()
-                    .position(|candidate| candidate.id == workspace.id)
-                {
-                    wanted.push(disk.workspaces.remove(index));
+        if shared_sidebar_signature(self, baseline) != shared_sidebar_signature(baseline, self) {
+            // Apply this window's order to the rows both sides know, while
+            // keeping rows another window added since our baseline.
+            let mut wanted: Vec<SidebarNode> = Vec::with_capacity(disk.sidebar_order.len());
+            for node in &self.sidebar_order {
+                let exists = match node {
+                    SidebarNode::Workspace { id } => {
+                        disk.workspaces.iter().any(|workspace| &workspace.id == id)
+                    }
+                    SidebarNode::Group { id } => disk.groups.iter().any(|group| &group.id == id),
+                };
+                if exists {
+                    wanted.push(node.clone());
                 }
             }
-            wanted.extend(disk.workspaces);
-            disk.workspaces = wanted;
+            for node in &disk.sidebar_order {
+                let known = wanted.iter().any(|candidate| candidate == node);
+                if !known {
+                    wanted.push(node.clone());
+                }
+            }
+            disk.sidebar_order = wanted;
         }
         disk.next_id = disk.next_id.max(self.next_id);
+        disk.normalize_sidebar();
+        disk.sync_workspace_order();
         disk.validate_active();
         disk
     }
 }
 
-fn shared_workspace_order<'a>(set: &'a WorkspaceSet, other: &WorkspaceSet) -> Vec<&'a str> {
-    set.workspaces
-        .iter()
-        .filter(|workspace| {
-            other
-                .workspaces
-                .iter()
-                .any(|candidate| candidate.id == workspace.id)
-        })
-        .map(|workspace| workspace.id.as_str())
-        .collect()
+/// The part of a window's sidebar tree that another window also knows about:
+/// ordered top-level rows, plus each shared group's name, collapse state and
+/// members. Equal signatures mean this window did not change anything the
+/// other window can see, so a merge must not rewrite the order.
+fn shared_sidebar_signature(set: &WorkspaceSet, other: &WorkspaceSet) -> Vec<String> {
+    let other_workspaces: std::collections::HashSet<&str> =
+        other.workspaces.iter().map(|w| w.id.as_str()).collect();
+    let other_groups: std::collections::HashSet<&str> =
+        other.groups.iter().map(|g| g.id.as_str()).collect();
+    let mut out = Vec::new();
+    for node in &set.sidebar_order {
+        match node {
+            SidebarNode::Workspace { id } => {
+                if other_workspaces.contains(id.as_str()) {
+                    out.push(format!("w:{id}"));
+                }
+            }
+            SidebarNode::Group { id } => {
+                if !other_groups.contains(id.as_str()) {
+                    continue;
+                }
+                out.push(format!("g:{id}"));
+                if let Some(group) = set.group(id) {
+                    out.push(format!("n:{}", group.name));
+                    out.push(format!("c:{}", group.collapsed));
+                    for member in &group.members {
+                        if other_workspaces.contains(member.as_str()) {
+                            out.push(format!("m:{member}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[derive(Serialize, Deserialize)]
@@ -644,6 +1129,10 @@ struct PersistedState {
     active_workspace: Option<String>,
     #[serde(default = "default_next_id")]
     next_id: u64,
+    #[serde(default)]
+    sidebar_order: Vec<SidebarNode>,
+    #[serde(default)]
+    groups: Vec<WorkspaceGroup>,
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -1080,7 +1569,7 @@ mod tests {
         assert!(set.active().unwrap().is_remote());
 
         let root = temp_dir("local-accessor");
-        let mut local = WorkspaceSet::new_default(root.clone()).unwrap();
+        let local = WorkspaceSet::new_default(root.clone()).unwrap();
         assert!(local.active_remote_root().is_none());
         assert!(local.active_local_root().is_some());
         assert!(!local.active().unwrap().is_remote());
@@ -1185,6 +1674,241 @@ mod tests {
         assert!(merged.get(&b).is_none());
         assert!(merged.get(&c).is_some());
 
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn groups_keep_member_order_and_collapse_through_a_reload() {
+        let state_dir = temp_dir("group-roundtrip");
+        let path = state_dir.join("state.json");
+        let mut set = WorkspaceSet::default();
+        let a = set.add_remote("/srv/a").unwrap().id;
+        let b = set.add_remote("/srv/b").unwrap().id;
+        let c = set.add_remote("/srv/c").unwrap().id;
+
+        let group = set.create_group("Frontend");
+        assert!(set.move_workspace_into_group(&a, &group.id));
+        assert!(set.move_workspace_into_group(&c, &group.id));
+        // Reordering inside the group uses the same move as a top-level row.
+        assert!(set.move_workspace(&c, &a, false));
+        assert!(set.set_group_collapsed(&group.id, true));
+        assert_eq!(set.group_of(&c), Some(group.id.as_str()));
+        set.save(&path).unwrap();
+
+        let loaded = WorkspaceSet::load(&path).unwrap();
+        assert_eq!(
+            loaded
+                .sidebar_nodes()
+                .iter()
+                .map(SidebarNode::id)
+                .collect::<Vec<_>>(),
+            [b.as_str(), group.id.as_str()]
+        );
+        let stored = loaded.group(&group.id).unwrap();
+        assert_eq!(stored.name, "Frontend");
+        assert!(stored.collapsed);
+        assert_eq!(stored.members(), [c.as_str(), a.as_str()]);
+        assert_eq!(
+            loaded
+                .workspaces()
+                .iter()
+                .map(|workspace| workspace.id.as_str())
+                .collect::<Vec<_>>(),
+            [b.as_str(), c.as_str(), a.as_str()],
+            "the flat list follows the grouped paint order"
+        );
+
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn dissolving_a_group_returns_its_members_at_its_position() {
+        let mut set = WorkspaceSet::default();
+        let a = set.add_remote("/srv/a").unwrap().id;
+        let b = set.add_remote("/srv/b").unwrap().id;
+        let c = set.add_remote("/srv/c").unwrap().id;
+        let group = set.create_group("Work");
+        assert!(set.move_workspace_into_group(&a, &group.id));
+        assert!(set.move_workspace_into_group(&b, &group.id));
+
+        assert!(set.dissolve_group(&group.id));
+        assert!(set.groups().is_empty());
+        assert_eq!(
+            set.sidebar_nodes()
+                .iter()
+                .map(SidebarNode::id)
+                .collect::<Vec<_>>(),
+            [c.as_str(), a.as_str(), b.as_str()]
+        );
+        assert_eq!(set.len(), 3, "no workspace is removed with the group");
+
+        // An empty group dissolves too, and a missing id is a no-op.
+        let empty = set.create_group("Empty");
+        assert!(set.dissolve_group(&empty.id));
+        assert!(!set.dissolve_group(&empty.id));
+    }
+
+    #[test]
+    fn a_workspace_moves_between_a_group_and_the_top_level() {
+        let mut set = WorkspaceSet::default();
+        let a = set.add_remote("/srv/a").unwrap().id;
+        let b = set.add_remote("/srv/b").unwrap().id;
+        let group = set.create_group("Work");
+        assert!(set.move_workspace_into_group(&a, &group.id));
+        assert_eq!(set.group(&group.id).unwrap().members(), [a.as_str()]);
+
+        // Dropping onto a top-level row leaves the group.
+        assert!(set.move_workspace(&a, &b, true));
+        assert_eq!(set.group_of(&a), None);
+        assert!(set.group(&group.id).unwrap().members().is_empty());
+        assert_eq!(
+            set.sidebar_nodes()
+                .iter()
+                .map(SidebarNode::id)
+                .collect::<Vec<_>>(),
+            [b.as_str(), a.as_str(), group.id.as_str()]
+        );
+
+        // Dropping onto a group row appends to it.
+        assert!(set.move_workspace_into_group(&a, &group.id));
+        assert_eq!(set.group(&group.id).unwrap().members(), [a.as_str()]);
+        assert_eq!(
+            set.sidebar_nodes()
+                .iter()
+                .map(SidebarNode::id)
+                .collect::<Vec<_>>(),
+            [b.as_str(), group.id.as_str()]
+        );
+    }
+
+    /// The group schema bumped the file version. A file written by this build
+    /// must declare it, so an older binary refuses (and backs up) the file
+    /// instead of loading it without groups and overwriting them.
+    /// A file whose workspace list is empty but whose groups are not must not
+    /// lose the groups on startup, and the fallback workspace it gains must
+    /// reach the file; otherwise every launch repeats the fallback and the
+    /// groups written in between are dropped at the next start.
+    #[test]
+    fn a_file_with_groups_but_no_workspaces_keeps_its_groups_and_saves_the_fallback() {
+        let state_dir = temp_dir("groups-no-workspaces");
+        let path = state_dir.join("state.json");
+        let root = temp_dir("groups-no-workspaces-root");
+        fs::write(
+            &path,
+            r#"{"version":2,"workspaces":[],"active_workspace":null,"next_id":6,
+                "sidebar_order":[{"kind":"group","id":"g5"}],
+                "groups":[{"id":"g5","name":"Group 1","members":[]}]}"#,
+        )
+        .unwrap();
+
+        let set = WorkspaceSet::load_or_default(&path, root.clone());
+        assert_eq!(set.len(), 1, "the fallback workspace is added");
+        assert_eq!(set.groups().len(), 1, "the group survives the fallback");
+        assert_eq!(set.groups()[0].name, "Group 1");
+        assert_eq!(
+            set.active_id(),
+            set.workspaces().first().map(|w| w.id.as_str())
+        );
+
+        let reloaded = WorkspaceSet::load(&path).expect("the merged file loads");
+        assert_eq!(
+            reloaded.len(),
+            1,
+            "the fallback workspace is written, not only held in memory"
+        );
+        assert_eq!(reloaded.groups().len(), 1);
+        assert_eq!(
+            reloaded.sidebar_nodes().len(),
+            2,
+            "the fallback is a top-level row next to the group"
+        );
+
+        let _ = fs::remove_dir_all(state_dir);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_saved_file_declares_the_current_state_version() {
+        let state_dir = temp_dir("version");
+        let path = state_dir.join("state.json");
+        let mut set = WorkspaceSet::default();
+        set.add_remote("/srv/a").unwrap();
+        set.create_group("Group 1");
+        set.save(&path).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["version"], STATE_VERSION);
+        assert_eq!(value["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(value["sidebar_order"].as_array().unwrap().len(), 2);
+
+        // A version-1 file (no groups) still loads.
+        fs::write(
+            &path,
+            r#"{"version":1,"workspaces":[
+                {"id":"w1","name":"one","root":"C:\\one","created_at":1}
+            ],"active_workspace":"w1","next_id":2}"#,
+        )
+        .unwrap();
+        let legacy = WorkspaceSet::load(&path).expect("a v1 file loads");
+        assert_eq!(legacy.len(), 1);
+        assert!(legacy.groups().is_empty());
+
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn a_legacy_state_file_lists_every_workspace_at_the_top_level() {
+        let state_dir = temp_dir("legacy-groups");
+        let path = state_dir.join("state.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"workspaces":[
+                {"id":"w1","name":"one","root":"C:\\one","created_at":1},
+                {"id":"w2","name":"two","root":"C:\\two","created_at":2}
+            ],"active_workspace":"w1","next_id":3}"#,
+        )
+        .unwrap();
+        let loaded = WorkspaceSet::load(&path).unwrap();
+        assert!(loaded.groups().is_empty());
+        assert_eq!(
+            loaded
+                .sidebar_nodes()
+                .iter()
+                .map(SidebarNode::id)
+                .collect::<Vec<_>>(),
+            ["w1", "w2"]
+        );
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn save_merging_keeps_another_windows_group_and_membership() {
+        let state_dir = temp_dir("merge-groups");
+        let path = state_dir.join("state.json");
+        let mut window_a = WorkspaceSet::default();
+        let a = window_a.add_remote("/srv/a").unwrap().id;
+        window_a.save(&path).unwrap();
+
+        let mut window_b = WorkspaceSet::load(&path).unwrap();
+        let baseline_a = window_a.clone();
+        let baseline_b = window_b.clone();
+
+        // A groups its workspace; B independently adds a workspace.
+        let group = window_a.create_group("Group 1");
+        assert!(window_a.move_workspace_into_group(&a, &group.id));
+        window_a.save_merging(&path, &baseline_a).unwrap();
+        let b = window_b.add_remote("/srv/b").unwrap().id;
+        window_b.save_merging(&path, &baseline_b).unwrap();
+
+        let merged = WorkspaceSet::load(&path).unwrap();
+        assert_eq!(merged.get(&a).unwrap().remote_root(), Some("/srv/a"));
+        assert_eq!(merged.get(&b).unwrap().remote_root(), Some("/srv/b"));
+        let merged_group = merged
+            .group(&group.id)
+            .expect("A's group survives B's write");
+        assert_eq!(merged_group.name, "Group 1");
+        assert_eq!(merged_group.members(), [a.as_str()]);
         let _ = fs::remove_dir_all(state_dir);
     }
 

@@ -2,7 +2,11 @@
 
 来源：`tmp/新需求.txt`（用户 2026-11-27 提出，共 9 组 19 项）。本文按模块整理、给出代码现状、验收标准与实施优先级，作为后续开发与进度跟踪的单一清单。
 
-状态约定：`待确认` / `待办` / `进行中` / `已完成`。
+2026-11-28 追加：UI 组件复用评估（KIT-1–KIT-4，是否引入 longbridge 的 GPUI Kit）。完整评估、兼容性事实与逐项结论见 [GPUI-KIT.md](GPUI-KIT.md)，本文只记待办与状态。
+
+2026-11-28 追加：工作区分组与会话视图（GRP-1–GRP-4、SES-1，来源 `tmp/session_manage.txt`）。
+
+状态约定：`待确认` / `待办` / `进行中` / `已完成` / `不实施` / `待讨论`。
 
 ## 总览与优先级
 
@@ -29,6 +33,15 @@
 | ED-3 | 编辑器 | 缩进参考竖线 | 中 | P2 | 已完成 |
 | ED-4 | 编辑器 | 按文件格式语法高亮 | 大 | P2 | 已完成 |
 | VT-1 | 终端内核 | 是否删除 alacritty 回退内核、只保留 libghostty-vt | 大 | P2 | 待讨论 |
+| KIT-1 | UI 组件 | Markdown 预览改用 gpui-kit `TextView` | 中 | P2 | 待办 |
+| KIT-2 | UI 组件 | 语法着色升级（tree-sitter / gpui-kit highlighter，可选） | 中-大 | P3 | 待确认 |
+| KIT-3 | UI 组件 | 编辑器整体迁移 `EditorState` 评估 | 大 | P3 | 待确认 |
+| KIT-4 | UI 组件 | diff / dock / 行组件 / text field 不采用 gpui-kit | — | — | 不实施 |
+| GRP-1 | 工作区 | 分组模型、顺序与持久化（按主机） | 中-大 | P2 | 已完成 |
+| GRP-2 | 工作区 | 空白处 / 主机行右键「新建分组」 | 小 | P2 | 已完成 |
+| GRP-3 | 工作区 | 工作区拖入分组、组内排序 | 中 | P2 | 已完成 |
+| GRP-4 | 工作区 | 分组行右键「解散分组」 | 小 | P2 | 已完成 |
+| SES-1 | 会话区 | 右键空白显示该主机全部会话 | 中 | P2 | 待确认 |
 
 实施批次建议：
 
@@ -37,6 +50,8 @@
 - **批次 3（交互与外观）✅ 2026-11-28 完成**：GL-2（真实窗口验证通过）、SH-1、SC-2（本地真实窗口验证通过，SSH 与冲突场景待复核）；PN-1 经用户决定整个去掉。
 - **批次 4（需要设计决策或环境实测）✅ 2026-11-28**：ED-3、ED-4 完成并在真实窗口验证；GL-1 在 master/本 VM 实测未复现（详见「批次 4 实施记录」），待用户在 0.1.16+ 构建复测。
 - **批次 5（待讨论，产品/构建策略）**：VT-1（是否删除 alacritty 回退内核）。
+- **批次 6（后续 UI 组件复用，2026-11-28 追加）**：KIT-1（Markdown 预览）→ KIT-2（语法着色升级，ED-4 扫描器之后的可选项）→ KIT-3（编辑器迁移立项评估）；KIT-4 明确不做。顺序按「收益 ÷ 改动风险」排，KIT-1 是唯一低风险项。
+- **批次 7（工作区分组与会话视图，2026-11-28 追加）✅ 2026-11-28**：GRP-1（存储形状 B：显式 `sidebar_order` + 组内成员表）→ GRP-2/GRP-4 → GRP-3，见文末「批次 7 实施记录」。SES-1 仍在待确认，未动。
 
 ---
 
@@ -321,6 +336,104 @@
 
 ---
 
+## 十一、UI 组件复用（gpui-kit 评估，2026-11-28 追加）
+
+背景：longbridge 的 GPUI Kit（`gpui-base` + `gpui-component`，60+ 组件）0.11 明确支持 `gpui-fast` 0.1.19，与仓库当前 pin 一致，因此「直接复用组件库」不再是引擎不兼容的问题，而是主题隔离、IME、性能契约与模型所有权的问题。完整对照、兼容性事实与验收见 [GPUI-KIT.md](GPUI-KIT.md)。
+
+### KIT-1 Markdown 预览改用 gpui-kit TextView
+
+- **现状**：`markdown.rs`（1,268 行）手写解析 + `PreviewCache` + 虚拟化列表；图片只渲染 alt 文本；链接靠 `link_offsets` 前缀和定位。
+- **改动**：用 `gpui_base::text::TextView::markdown` 替换渲染层；主题从 `ThemeSnapshot` 映射，链接点击接回 `reveal_open_path`；`PreviewCache` 视其自带缓存决定去留。
+- **验收**：现有 Markdown 单测语法逐项对照；链接与远程相对路径；512 KiB 上限与虚拟化滚动；两种主题（含毛玻璃）截图对比；帧成本不高于现状。
+- **状态**：待办。**唯一低风险、可直接换的项。**
+
+### KIT-2 语法着色升级（tree-sitter / gpui-kit highlighter，可选）
+
+- **现状**：ED-4 已于 2026-11-28 用零依赖的按行扫描器落地（Rust / Python / Shell / C 家族 / JSON / TOML / SQL / Markdown），没有跨行状态与增量缓存。
+- **改动**：只在扫描器上限成为问题时，借 `gpui_component::highlighter`（`LanguageRegistry` + 可选 tree-sitter 语言包）或 `syntect` 特性产出 token 范围，喂给现有 `HighlightStyle` 通道；保留行渲染、光标覆盖层与行索引缓存。
+- **验收**：跨行注释与多行字符串正确；语言覆盖与 LSP 需求；大文件帧预算不退化。
+- **状态**：待确认（P3）。触发条件与做法见 [GPUI-KIT.md](GPUI-KIT.md)。
+
+### KIT-3 编辑器整体迁移 EditorState（立项评估）
+
+- **收益**：tree-sitter 高亮、LSP 诊断/补全/hover、成熟的 undo 与大文件处理。
+- **代价**：`OpenFile` 的 buffer / undo / cursor 所有权迁移，并双向同步保存、外部重载、diff 的 `working_text` 与光标持久化；适配层本身就是新的编辑器核心。
+- **验收清单（立项前写清）**：远程保存 / etag 冲突 / 外部改动 / 热退备份 / 光标恢复 / diff 右侧回写 / 查找 / 滚动条 Git 标记 / IME / 快捷键所有权 / 编辑器抽屉与列宽 / 帧预算。
+- **状态**：待确认。只有 KIT-1 落地或 KIT-2 的触发条件成立后再评估。
+
+### KIT-4 明确不采用
+
+- diff：gpui-kit 的 diff 是只读 patch 展示，没有可编辑右侧与 hunk 暂存。
+- dock / layout：`cob-layout` 与 pane 拖拽是产品资产。
+- FILES / SCM / SEARCH 行：revision 缓存、prepaint 命中与 `kit::fill` 玻璃规则。
+- 文本框：IME 规则与 `ui/text_field.rs` 强绑定。
+- 状态：不实施。
+
+## 十二、工作区分组与会话视图（2026-11-28 追加）
+
+需求原文（`tmp/session_manage.txt`）：
+
+1. 当前 workspace 区域需要支持分组（group）；右键空白处增加右键菜单「新建 group」；multi-hosts 模式下会区分 IP，可右键 IP 行显示右键菜单，补充「新建分组」选项；workspace 可拖动至对应分组中。
+2. Group 行支持右键菜单：「解散分组」。
+3. session 区域当前是按照工作区进行区分的；可右键空白处显示该主机下全部的 session。
+
+### GRP-1 分组的模型、顺序与持久化
+
+- **现状**：`WorkspaceSet`（`crates/cob-workspace/src/lib.rs:163`）只有扁平 `workspaces: Vec<Workspace>` + `active_workspace` + `next_id`；列表顺序就是 Vec 顺序（`move_workspace`，`:391`）；`save_merging`（`:571`）按 baseline 做跨窗口合并。每个主机一份 `state.json`（本地窗口一份，远程在 `remote/<user>@<host>-<port>/` 下），分组必须随主机存储，放进 `WorkspaceSet` 才能跟着主机切换与后台写入。
+- **改动方向（需决策）**：
+  - A：`Workspace.group: Option<String>` + `WorkspaceSet.groups: Vec<WorkspaceGroup { id, name, collapsed }>`；组在列表中的位置由首个成员决定。
+  - B（推荐）：`WorkspaceSet.sidebar_order: Vec<SidebarNode>`，`SidebarNode = Workspace(id) | Group(id)`，组自己保存有序成员；UI 直接消费，拖拽与组间排序不需要从成员位置反推。
+  - 两种都要 `#[serde(default)]` 兼容旧 `state.json`，`next_id` 与工作区共用；`save_merging` 要合并组的新增/删除/成员与顺序，不能整块覆盖另一个窗口的组；补并发合并单测。
+- **验收**：旧 `state.json` 打开行为不变；分组、组内顺序、折叠状态重启后保持；两个窗口并发新建/移动组互不吞掉；不同远程主机之间分组互不可见。
+- **决策（2026-11-28）**：采用 B。`WorkspaceSet` 新增 `groups: Vec<WorkspaceGroup { id, name, collapsed, members }>` 与 `sidebar_order: Vec<SidebarNode>`（`Workspace{id} | Group{id}`），组 id 为 `g<n>`，与工作区共用 `next_id`。组自身保存有序成员，UI 不再从行位置反推成员；`workspaces: Vec` 在每次编辑后按分组展开顺序重排（`sync_workspace_order`），既有按 `workspaces()` 取汇总/键盘顺序的代码无需感知分组。
+- **状态**：已完成（2026-11-28）。实现：
+  1. 迁移与不变量：`sidebar_order`/`groups` 均 `#[serde(default)]`，旧文件加载后由 `normalize_sidebar` 把所有工作区补成顶层节点（顺序不变）；每个工作区在树中只出现一次，组内重复/缺失 id 被丢弃，空组保留。`load` / `load_remote` 在裁剪工作区后重新归一化。
+  2. 编辑 API：`create_group` / `rename_group` / `set_group_collapsed` / `dissolve_group` / `move_workspace`（目标所在容器内插入，可跨组）/ `move_workspace_into_group`（追加）/ `move_workspace_to_top_level`（空白处拖出）。移动是否真的改变了顺序由树的自签名比较，重复落点不写盘。
+  3. 并发合并：`save_merging` 按 baseline 合并组的增删、重命名、折叠与成员；另一窗口在 baseline 之后加进同一组的成员会保留。`sidebar_order` 只在「双方共享部分」的签名变化时才重排，另一窗口新增的行保留在末尾。单测覆盖：分组/成员/折叠重启保持、解散位置、跨容器移动、旧文件、并发合并。
+  - 每台主机各自一份 `state.json`，分组随主机存储；不同远程主机之间天然互不可见。
+  4. 状态文件版本升到 2（2026-11-28）：`STATE_VERSION` 由 1 改为 2。旧版程序只认识版本 1，读到版本 2 会按既有规则把文件改名成 `state.json.broken-<时间戳>` 并重新开始，而不是“不认识 `groups` 就静默丢弃再回写”。版本 1 的文件仍可直接加载（无分组）。单测 `a_saved_file_declares_the_current_state_version` 同时覆盖“写出版本 2 + 组/顺序字段”和“版本 1 文件可读”。
+  5. 空工作区列表不再吞分组（2026-11-28）：`load_or_default` 对“可读但没有工作区”的文件在原集合上补兜底工作区（保留 `groups`/`sidebar_order`），并以补之前的快照为 baseline 立即写回一次；否则兜底工作区会被窗口基线当作未变化、永远写不进文件，导致每次启动都丢分组。单测 `a_file_with_groups_but_no_workspaces_keeps_its_groups_and_saves_the_fallback`。
+
+### GRP-2 新建分组入口
+
+- **现状**：工作区列表空白处的右键菜单是 `ContextMenuTarget::WorkspaceArea`（`apps/desktop/src/app.rs:1262`），当前只有「新建工作区…」「新建窗口」「SSH 连接…」（`app/context_menu.rs`）；主机/IP 行右键是 `ContextMenuTarget::Host`，当前只有「新建工作区…」「断开连接」「关闭全部…」「移到新窗口…」。主机行只在 `host_summaries()` 多于一个时绘制。
+- **改动**：
+  - `WorkspaceArea` 增加「新建分组」：本地窗口建在顶层；多主机窗口建在当前活动主机下。
+  - `Host` 菜单增加「新建分组」：建在该 IP 对应主机下。
+  - 默认名「Group N」（英文，中英文界面一致，2026-11-28 用户要求），创建后立即进入重命名（复用 `begin_rename` / `RenameTarget`，新增 `GroupName`）；空组允许存在。
+- **验收**：本地空白处可建组；多主机右键 IP 行可为该主机建组；另一个主机看不到该组；重命名/取消行为明确。
+- **状态**：已完成（2026-11-28）。实现：`ContextMenuTarget::WorkspaceArea` 增加「新建分组」（本地或当前活动主机）；`ContextMenuTarget::Host` 增加「新建分组」（该 IP）。两条入口都走 `create_group_on_host(host, ..)`，默认名「Group N」（英文，不随界面语言变化），创建后立即打开重命名框（`RenameTarget::GroupName`，标题「分组名称」）；取消保留默认名，空组允许存在。写入按主机路由：活动主机走窗口的合并基线，后台主机直接写自己的 `state.json`。
+  - 未验证：多主机窗口的主机行菜单（本机无 SSH 测试主机）；与空白处入口共用同一 `create_group_on_host`。
+
+### GRP-3 工作区拖入分组
+
+- **现状**：工作区行拖动走 `SidebarDragItem`（`app.rs:1744`）与 `SidebarDropTarget::Workspace`（`app.rs:1781`），落到 `move_workspace_on_host`（`app/hosts.rs:155`）/ `WorkspaceSet::move_workspace`；插入线由 `sidebar_insertion_line` 绘制。
+- **改动**：
+  - 新增 `SidebarDropTarget::Group { host, id, after_target }`（组间排序）与组内插入目标；拖到组行 = 追加到组，拖到组内工作区 = 组内排序，拖到空白 = 移回顶层。
+  - 组行不可拖（除非后续需求）；跨主机拖拽拒绝，各主机的工作区列表本来就独立。
+  - 继续使用 `SidebarDragItem`，不新增第二种工作区 payload；拖拽提示只在 `cx.has_active_drag()` 时绘制。
+- **验收**：拖入/拖出/组内排序/跨组移动/重启保持；不能误触发会话或文件拖拽；插入线、键盘导航与折叠状态一致。
+- **状态**：已完成（2026-11-28）。实现：
+  1. `SidebarDropTarget::Group { host, id }`：拖到组行 = 追加到该组；拖到组内工作区行 = 在该容器内前后插入（`WorkspaceSet::move_workspace` 现在按目标所在容器落点，可跨组/进出组）；拖到列表空白 = 移到顶层末尾（滚动容器自身的 `on_drop`，组缩进条与行本身各自消费自己的落点，避免误判为空白）。
+  2. 仍用唯一的工作区拖拽 payload `SidebarDragItem::Workspace`，不新增类型；跨主机拖拽在 UI 层被拒绝（各主机列表独立）。组行不可拖（按原方案）。
+  3. 折叠组隐藏成员，`sidebar_rows()` 同步隐藏，键盘上下与插入提示和绘制顺序一致；折叠侧栏（rail）仍按扁平圆点显示，不引入分组标记（原待确认问题 13 的建议）。
+  4. 组内缩进（2026-11-28 用户反馈修正）：`GROUP_MEMBER_INDENT` = 组行左内边距 8 + 展开三角 12 + 行间距 8 − 工作区行左内边距 10 = 18 px，使成员的状态灯与名称和组行**逐像素对齐**；这三个数字提成常量（`WORKSPACE_ROW_PADDING_LEFT`、`GROUP_ROW_PADDING_LEFT`、`GROUP_DISCLOSURE_WIDTH`、`ROW_GAP`），组行与工作区行共用，避免以后单边调整导致错位。
+- **真实窗口验证**：见「批次 7 实施记录」。
+
+### GRP-4 分组行右键「解散分组」
+
+- **现状**：分组行不存在；工作区行右键菜单有显示终端/标签/关闭（`app/context_menu.rs:213`）。
+- **改动**：新增 `ContextMenuTarget::Group { host, id }`，菜单至少包含「解散分组」（可加「重命名分组」）；解散 = 成员按当前顺序回到顶层（保持组原来的位置），删除组本身，不删除任何工作区；是否需要二次确认待定（无数据损失，建议不弹）。
+- **验收**：解散后工作区一个不少、顺序稳定；空组解散直接消失；另一个窗口的同一主机同步。
+- **状态**：已完成（2026-11-28）。`ContextMenuTarget::Group { host, id }` 提供「重命名分组」「解散分组」；解散把成员按当前顺序放回组原来的位置并删除组，不删除任何工作区，因此不弹二次确认（决策同建议）。空组解散直接消失。
+
+### SES-1 会话区右键空白显示该主机全部会话
+
+- **现状**：`SESSIONS` 区（`app/shell.rs:1593`）只显示活动工作区的会话：`active_workspace_sessions()`（`app.rs:2736`）→ `collect_sidebar_sessions`；`SidebarSession` 已带 `workspace_id`。会话行有右键菜单（`ContextMenuTarget::Session`），空白处没有菜单。
+- **改动**：新增 `ContextMenuTarget::SessionArea { host }`，菜单项在「显示全部会话」与「仅当前工作区」之间切换；全量模式汇总该主机所有工作区的活动 pane（活动工作区 + `spaces`），每行标出所属工作区；后台主机没有活动 pane，不参与。
+- **验收**：多工作区时能看到全部会话并区分归属；状态灯、Agent 徽标、未读绿点与现在一致；切换模式不改变任何终端布局；关闭/激活其他工作区的会话行为明确。
+- **状态**：待确认（是否持久化、是否按工作区分组显示、跨工作区关闭的行为）。
+
 ## 待确认问题
 
 1. ~~**WS-1**：红色是否仍最高？~~ 已确认：是，只把绿色提到黄色之上（2026-11-27）。
@@ -329,6 +442,13 @@
 4. ~~**ED-4**：语法高亮首批语言？~~ 已确认（2026-11-28）：Rust / JSON / TOML / Markdown / SQL，另有既有的 Python / Shell / C 家族。
 5. ~~**PN-1**：远程 pane 的路径是否必须实时跟随 `cd`？~~ 已决定整个需求不实施（2026-11-28）。
 6. **VT-1**：是否删除 alacritty 回退内核、只保留 libghostty-vt？取决于跨平台构建策略（见上）。
+7. **KIT-1/KIT-2**：是否接受引入 Apache-2.0 的 GPUI Kit（含 rust-i18n、ropey、resvg 等依赖）以及 gpui-fast 版本与 gpui-kit 绑定的升级节奏？
+8. **KIT-3**：编辑器迁移是否按 [GPUI-KIT.md](GPUI-KIT.md) 的验收清单正式立项？
+9. ~~**GRP-1**：分组存储选 A（成员字段）还是 B（显式 `sidebar_order` 节点）？~~ 已决定（2026-11-28）：B，见 GRP-1 决策。
+10. ~~**GRP-2/GRP-4**：新组默认名与重命名时机；空组是否保留；「解散分组」是否需要二次确认。~~ 已决定（2026-11-28）：默认「分组 N」并立即进入重命名；空组保留；解散不弹确认（无数据损失）。
+11. ~~**GRP-3**：是否允许跨主机拖动工作区？~~ 已决定（2026-11-28）：拒绝，各主机列表独立。
+12. **SES-1**：「全部会话」是运行时开关还是持久化设置；按工作区分组显示还是平铺；能否直接关闭/激活其他工作区的会话。
+13. ~~**折叠侧边栏**是否需要分组标记？~~ 已决定（2026-11-28）：保持现状的扁平圆点，不引入分组标记。
 
 ## 批次 1 实施记录（2026-11-27）
 
@@ -391,8 +511,48 @@
 - 验证期间**未触碰用户正在运行的打包版主进程**：测量实例是把 debug 二进制复制成 `target/verify-b4/cobdeck-verify-b4.exe` 后用独立 `COBDECK_STATE_DIR` 启动，关闭前核对进程路径只结束该 PID。
 - 验证截图与隔离状态在 `target/verify-b4/`，属构建产物，不进仓库。
 
+## 批次 7 实施记录（2026-11-28）
+
+代码改动（4 项，无新依赖）：
+
+| 项 | 文件 | 要点 |
+|----|------|------|
+| GRP-1 | `crates/cob-workspace/src/lib.rs` | `WorkspaceGroup`、`SidebarNode`、`WorkspaceSet.sidebar_order/groups`；`normalize_sidebar`/`sync_workspace_order` 维护「每个工作区只出现一次」与扁平顺序；`create_group`/`rename_group`/`set_group_collapsed`/`dissolve_group`/`move_workspace_into_group`/`move_workspace_to_top_level`，`move_workspace` 改为按目标容器落点；`save_merging` 按 baseline 合并组与顺序，保留另一窗口新增的组和成员 |
+| GRP-2 | `apps/desktop/src/app/context_menu.rs`、`app/workspaces.rs`、`app/modals.rs` | `WorkspaceArea`/`Host` 菜单增加「新建分组」；`create_group_on_host` 默认「分组 N」并打开 `RenameTarget::GroupName` 重命名框；活动主机与后台主机分别走合并/直写 |
+| GRP-3 | `apps/desktop/src/app/shell.rs`、`app/hosts.rs`、`app.rs` | `SidebarDropTarget::Group`；组行/空白落点；`workspace_node_rows` 缩进绘制；`push_workspace_nodes` 同步键盘行；`workspace_nodes` 生成 `WorkspaceNode` 并聚合组状态（红 > 绿 > 黄 > 灰） |
+| GRP-4 | `apps/desktop/src/app/context_menu.rs`、`app/shell.rs` | `ContextMenuTarget::Group` 菜单「重命名分组 / 解散分组」；组行 = 展开三角 + 状态点 + 名称 + 待处理数（无待处理时为成员数） |
+
+验证：
+
+- `cargo test -p cob-workspace`：25 通过（新增 5：分组顺序/折叠重启、解散位置、跨容器移动、旧 state 文件、并发合并保留另一窗口的组）。
+- `cargo test -p cobdeck --bins`：**347 通过、0 failed、3 ignored**（批次 4 为 346，新增 `workspace_nodes_keep_group_order_and_aggregate_the_worst_tone`）。
+- `cargo test --workspace`（`scripts/test.ps1`）全绿，`check-layers: OK`；`cargo fmt --all -- --check` 干净；clippy 601 条（原基线 604，改动文件无新增）。
+- 真实窗口（隔离 `COBDECK_STATE_DIR` 的 debug 实例，150% DPI，`target/verify-grp/`）：
+  - 空白处右键「新建分组」→ 创建「分组 1」并弹出重命名框（`03-rename.png`），改名 Frontend 后落盘（`05-renamed.png`）；
+  - 把 alpha 拖到 Frontend 行 → 进入组内并缩进，组计数变 1（`06-dragged.png`）；再拖到列表空白 → 回到顶层末尾、组计数归 0（`07-top-level.png`）；再次拖入（这次落点取行中心）成功；
+  - 点击组行折叠：三角变 ▸、成员隐藏、`collapsed: true` 落盘（`09-collapsed.png`）；
+  - 组行右键「解散分组」：组消失，三个工作区一个不少、alpha 回到组原来的位置（`11-dissolved.png`）；
+  - 重启：手工写入含两个组（一个带成员、一个空组已折叠）的 `state.json`，窗口按保存的顺序绘制、成员在组内、空组保持折叠（`12-reloaded.png`）；组行右键「重命名分组」预填当前名（`13-rename-menu.png`）。
+  - 测量实例以 `cobdeck-verify-grp.exe` + 独立状态目录启动，按精确 PID 关闭，未触碰正在运行的打包版主进程。
+- 第二轮修正（2026-11-28，用户反馈）：
+  - 默认组名改为英文 `Group N`（不再用「分组 N」），中英文界面一致（`target/verify-grp2/03-created.png`，中文界面下新建后 `state.json` 中为 `Group 1`）；
+  - 组内缩进改为对齐：成员状态灯与组行状态灯、成员名与组名逐像素对齐（`target/verify-grp2/04-member.png`、放大 `04-crop.png`）。
+- 第三轮（2026-11-28，用户反馈「重启后分组丢失」）：
+  - 复现结论（部分正确）：工作区列表非空时持久化正常，调试版「建组 → 拖入 → 结束进程 → 重开」后组与成员都在（`target/verify-grp3/restart.png`）。
+  - 当时看到的一部分原因是安装目录里的旧程序 `D:\NiceTools\CobDeck\cobdeck.exe`（2026-11-27 构建，不含分组），状态目录 `D:\NiceTools\CobDeck\.cobdeck` 与调试版的 `target\debug\.cobdeck` 不同。但第四轮证明还有真实缺陷。
+  - 加固：`STATE_VERSION` 升到 2。混用旧版程序时，旧程序会把新状态文件备份为 `state.json.broken-*` 并重新开始，而不是静默删掉分组再回写；新增 `a_saved_file_declares_the_current_state_version` 单测。`cargo test -p cob-workspace` 26 通过。
+- 第四轮（2026-11-28，用户反馈 `scripts\dev.ps1` 起的调试版仍丢分组）——找到了真实缺陷：
+  - 现象：`target\debug\.cobdeck\state.json` 变成 `workspaces: []` + 分组，且每次启动分组都不显示、再建的分组下次又不见。
+  - 根因 1：`WorkspaceSet::load_or_default` 在文件可读但**工作区列表为空**时整个换成全新的默认集合，文件里的 `groups`/`sidebar_order` 被丢弃——启动即丢分组。
+  - 根因 2：它随后补的兜底工作区包含在窗口的 `workspaces_baseline` 里，`save_merging` 把它当作“未变化”，永远不写进 `workspaces: []` 的文件；下次启动又走一遍，循环丢分组。
+  - 修复：`load_or_default` 对“可读但空”的文件改为在**原集合上追加**兜底工作区（保留分组），并用追加前的快照作 baseline 立即 `save_merging` 一次，让兜底工作区落盘。新增单测 `a_file_with_groups_but_no_workspaces_keeps_its_groups_and_saves_the_fallback`；`cargo test -p cob-workspace` 27 通过。
+  - 真实窗口（`target\verify-grp4\`，直接复制用户那份损坏的 `state.json`）：启动后两个分组和兜底工作区同时显示（`01-start.png`），状态文件变成 `groups + w6`；把工作区拖入分组后重启，组与成员保持（`02-restart.png`）。
+- 未验证：多主机窗口的主机行「新建分组」、后台主机写入（本机无 SSH 测试主机）；与已测路径共用 `create_group_on_host`/`update_workspaces_on_host`。
+- 验证截图与隔离状态在 `target/verify-grp/`，属构建产物，不进仓库。
+
 ## 相关文档
 
 - `docs/PERF-NO-GPU-2026-11-12.md`、`docs/PERF-VERIFY.md` — 软件渲染帧成本与人工验证清单（GL-1）。
 - `docs/VSCODE-PARITY-TODO.md` — 编辑器/SCM 的既有差距清单（ED-3、ED-4、SC-2 与其条目有重叠，落地时同步勾销）。
 - `docs/THEMING.md` — 颜色与 `Tone` 的模型（ED-3、GL-2、ST-1 依赖）。
+- `docs/GPUI-KIT.md` — GPUI Kit（gpui-base / gpui-component）复用评估：兼容性事实、逐项结论、KIT-1–KIT-3 的验收与风险。

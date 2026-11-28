@@ -18,6 +18,18 @@ use crate::ui::status_mark::StatusMarkSpec;
 /// host indent is accounted for separately.
 const WORKSPACE_ROW_CHROME_WIDTH: f32 = 82.0;
 const WORKSPACE_HOST_INDENT: f32 = 16.0;
+/// Left padding of a workspace row before its status dot.
+const WORKSPACE_ROW_PADDING_LEFT: f32 = 10.0;
+/// Left padding of a group row. Its dot comes after the disclosure chevron
+/// (`kit::disclosure`, 12 px) and the row's `gap_2` (8 px).
+const GROUP_ROW_PADDING_LEFT: f32 = 8.0;
+const GROUP_DISCLOSURE_WIDTH: f32 = 12.0;
+const ROW_GAP: f32 = 8.0;
+/// Extra indent for the rows inside a group, so a member's status dot and
+/// name line up with the group's own dot and name instead of sitting to the
+/// left of them.
+const GROUP_MEMBER_INDENT: f32 =
+    GROUP_ROW_PADDING_LEFT + GROUP_DISCLOSURE_WIDTH + ROW_GAP - WORKSPACE_ROW_PADDING_LEFT;
 /// Keep at least a short workspace name visible when a long tag uses the
 /// remaining width.
 const WORKSPACE_NAME_MIN_WIDTH: f32 = 48.0;
@@ -90,6 +102,16 @@ fn sidebar_targets_match(left: &SidebarDropTarget, right: &SidebarDropTarget) ->
             },
         ) => left_host == right_host && left == right,
         (
+            SidebarDropTarget::Group {
+                host: left_host,
+                id: left,
+            },
+            SidebarDropTarget::Group {
+                host: right_host,
+                id: right,
+            },
+        ) => left_host == right_host && left == right,
+        (
             SidebarDropTarget::Session {
                 workspace_id: left_workspace,
                 pane_id: left,
@@ -113,6 +135,9 @@ fn sidebar_target_with_after(target: SidebarDropTarget, after_target: bool) -> S
             id,
             after_target,
         },
+        // A group row always appends the dragged workspace; it has no
+        // before/after edge.
+        SidebarDropTarget::Group { host, id } => SidebarDropTarget::Group { host, id },
         SidebarDropTarget::Session {
             workspace_id,
             pane_id,
@@ -186,6 +211,15 @@ impl CobDeckApp {
                 self.move_workspace_on_host(host.as_deref(), id, target_id, *after_target);
             }
             (
+                SidebarDragItem::Workspace { host, id, .. },
+                SidebarDropTarget::Group {
+                    host: target_host,
+                    id: group_id,
+                },
+            ) if host == target_host => {
+                self.move_workspace_into_group_on_host(host.as_deref(), id, group_id, cx);
+            }
+            (
                 SidebarDragItem::Session {
                     workspace_id,
                     pane_id,
@@ -249,6 +283,8 @@ impl CobDeckApp {
                     drag_prefers_after(source, target)
                 })
             }
+            // A group row appends; there is no insertion edge to infer.
+            (SidebarDragItem::Workspace { .. }, SidebarDropTarget::Group { .. }) => false,
             (
                 SidebarDragItem::Session {
                     workspace_id,
@@ -409,6 +445,72 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    /// Paint one host's grouped workspace tree. Group members are indented
+    /// under their group and hidden while it is collapsed. `row_index` is the
+    /// keyboard cursor position and advances in `sidebar_rows()` order.
+    #[allow(clippy::too_many_arguments)]
+    fn workspace_node_rows(
+        &self,
+        host: Option<&HostSummary>,
+        nodes: &[WorkspaceNode],
+        active_workspace_id: Option<&str>,
+        host_active: bool,
+        enabled: bool,
+        cursor: Option<usize>,
+        row_index: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut rows = Vec::new();
+        for node in nodes {
+            match node {
+                WorkspaceNode::Workspace(summary) => {
+                    let focused = cursor == Some(*row_index);
+                    *row_index += 1;
+                    let is_active = host_active && active_workspace_id == Some(summary.id.as_str());
+                    rows.push(self.workspace_row(host, summary, is_active, enabled, focused, cx));
+                }
+                WorkspaceNode::Group(group) => {
+                    let focused = cursor == Some(*row_index);
+                    *row_index += 1;
+                    rows.push(self.group_row(host, group, focused, cx));
+                    if group.collapsed {
+                        continue;
+                    }
+                    let mut children = Vec::new();
+                    for summary in &group.members {
+                        let focused = cursor == Some(*row_index);
+                        *row_index += 1;
+                        let is_active =
+                            host_active && active_workspace_id == Some(summary.id.as_str());
+                        children.push(
+                            self.workspace_row(host, summary, is_active, enabled, focused, cx),
+                        );
+                    }
+                    if !children.is_empty() {
+                        rows.push(
+                            div()
+                                .ml(px(GROUP_MEMBER_INDENT))
+                                .border_l_1()
+                                .border_color(rgba(self.theme.border))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                // The indent strip is part of the group, not a
+                                // blank drop area; consume a row dropped here
+                                // instead of moving it to the top level.
+                                .on_drop(
+                                    cx.listener(|_this, _drag: &SidebarDragItem, _window, _cx| {}),
+                                )
+                                .children(children)
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
+        }
+        rows
+    }
+
     /// One workspace row, optionally nested under a host row. The workspace
     /// name and its terminal toggle are read from the row's own host, so a
     /// background host's rows are accurate without installing it.
@@ -512,7 +614,7 @@ impl CobDeckApp {
             div().id(self.element_id("workspace", &id_key)),
             &self.theme,
             kit::RowProps {
-                padding_left: 10.0,
+                padding_left: WORKSPACE_ROW_PADDING_LEFT,
                 padding_right: 8.0,
                 clickable: enabled,
                 ..kit::RowProps::list().selected(is_active || focused)
@@ -645,6 +747,146 @@ impl CobDeckApp {
                 None => this.switch_workspace(&workspace_id_for_click, window, cx),
             }),
         )
+        .into_any_element()
+    }
+
+    /// One group row: a disclosure triangle, the group name and its pending
+    /// count (member count when nothing needs attention). Clicking the row or
+    /// the triangle toggles it; a workspace dropped on it joins the group.
+    fn group_row(
+        &self,
+        host: Option<&HostSummary>,
+        group: &WorkspaceGroupSummary,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let host_id = host.map(|host| host.identity.id());
+        let key = match &host_id {
+            Some(host_id) => format!("{host_id}:{}", group.id),
+            None => group.id.clone(),
+        };
+        let is_drop_target = self
+            .sidebar_drop_target
+            .as_ref()
+            .filter(|_| cx.has_active_drag())
+            .is_some_and(|target| {
+                matches!(
+                    target,
+                    SidebarDropTarget::Group { host, id }
+                        if host == &host_id && id == &group.id
+                )
+            });
+        let drop_entity = cx.entity().downgrade();
+        let target_host = host_id.clone();
+        let target_group = group.id.clone();
+        let row_target = SidebarDropTarget::Group {
+            host: target_host.clone(),
+            id: target_group.clone(),
+        };
+        let drop_host = host_id.clone();
+        let drop_group = group.id.clone();
+        let click_host = host_id.clone();
+        let click_group = group.id.clone();
+        let menu_host = host_id.clone();
+        let menu_group = group.id.clone();
+        let toggle_host = host_id.clone();
+        let toggle_group = group.id.clone();
+        let badge = if group.attention > 0 {
+            self.attention_badge(group.attention, group.tone)
+        } else {
+            div()
+                .flex_shrink_0()
+                .text_size(crate::ui::ui_size(11.0))
+                .text_color(rgba(self.theme.dim))
+                .child(group.members.len().to_string())
+                .into_any_element()
+        };
+
+        kit::row(
+            div().id(self.element_id("group", &key)),
+            &self.theme,
+            kit::RowProps {
+                padding_left: GROUP_ROW_PADDING_LEFT,
+                padding_right: 8.0,
+                ..kit::RowProps::list().selected(focused)
+            },
+        )
+        .mx_2()
+        .rounded(px(self.theme.metrics().radius_sm))
+        .relative()
+        .gap_2()
+        .when(is_drop_target, |this| {
+            this.bg(rgba(self.theme.accent_bg_dim))
+        })
+        .on_drag_move::<SidebarDragItem>(move |event, _window, cx| {
+            let over_target = event.bounds.contains(&event.event.position);
+            let target = match event.drag(cx) {
+                // Only a workspace row can join a group, and only inside its
+                // own host: the lists are independent.
+                SidebarDragItem::Workspace { host, .. } if over_target && host == &target_host => {
+                    Some(SidebarDropTarget::Group {
+                        host: target_host.clone(),
+                        id: target_group.clone(),
+                    })
+                }
+                _ => None,
+            };
+            let _ = drop_entity.update(cx, |this, cx| match target {
+                Some(target) => this.set_sidebar_drop_target(Some(target), cx),
+                None => this.clear_sidebar_drop_target_for(&row_target, cx),
+            });
+        })
+        .on_drop(
+            cx.listener(move |this, drag: &SidebarDragItem, _window, cx| {
+                this.drop_sidebar_drag_on(
+                    drag,
+                    SidebarDropTarget::Group {
+                        host: drop_host.clone(),
+                        id: drop_group.clone(),
+                    },
+                    cx,
+                );
+            }),
+        )
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            this.toggle_group_collapsed_on(click_host.as_deref(), &click_group, cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_context_menu(
+                    ContextMenuTarget::Group {
+                        host: menu_host.clone(),
+                        id: menu_group.clone(),
+                    },
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    window,
+                    cx,
+                );
+            }),
+        )
+        .child(
+            kit::disclosure(div().id(self.element_id("group-arrow", &key)), &self.theme)
+                .child(if group.collapsed { "▸" } else { "▾" })
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_group_collapsed_on(toggle_host.as_deref(), &toggle_group, cx);
+                })),
+        )
+        .child(self.workspace_status_indicator(group.tone))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .truncate()
+                .text_sm()
+                .text_color(rgba(self.theme.text_secondary))
+                .child(group.name.clone()),
+        )
+        .child(badge)
         .into_any_element()
     }
 
@@ -1389,21 +1631,16 @@ impl CobDeckApp {
                     continue;
                 }
                 let enabled = host.connection.is_connected();
-                let mut children = Vec::new();
-                for summary in &host.workspaces {
-                    let focused = cursor == Some(row_index);
-                    row_index += 1;
-                    let is_active =
-                        host.active && active_workspace_id.as_deref() == Some(summary.id.as_str());
-                    children.push(self.workspace_row(
-                        Some(host),
-                        summary,
-                        is_active,
-                        enabled,
-                        focused,
-                        cx,
-                    ));
-                }
+                let children = self.workspace_node_rows(
+                    Some(host),
+                    &host.nodes,
+                    active_workspace_id.as_deref(),
+                    host.active,
+                    enabled,
+                    cursor,
+                    &mut row_index,
+                    cx,
+                );
                 workspace_rows.push(
                     div()
                         .ml(px(16.0))
@@ -1421,13 +1658,22 @@ impl CobDeckApp {
             let enabled = host
                 .map(|host| host.connection.is_connected())
                 .unwrap_or(true);
-            for summary in &summaries_flat {
-                let focused = cursor == Some(row_index);
-                row_index += 1;
-                let is_active = active_workspace_id.as_deref() == Some(summary.id.as_str());
-                workspace_rows
-                    .push(self.workspace_row(host, summary, is_active, enabled, focused, cx));
-            }
+            let host_active = host.map(|host| host.active).unwrap_or(true);
+            let flat_nodes: Vec<WorkspaceNode> = match host {
+                Some(host) => host.nodes.clone(),
+                None => hosts::workspace_nodes(&self.workspaces, &summaries_flat),
+            };
+            let rows = self.workspace_node_rows(
+                host,
+                &flat_nodes,
+                active_workspace_id.as_deref(),
+                host_active,
+                enabled,
+                cursor,
+                &mut row_index,
+                cx,
+            );
+            workspace_rows.extend(rows);
         }
         let _ = row_index;
 
@@ -1962,6 +2208,16 @@ impl CobDeckApp {
                             );
                         }),
                     )
+                    // Dropping on the blank part of the list moves the row out
+                    // of its group to the end of the top level. Row handlers
+                    // consume their own drops first.
+                    .on_drop(cx.listener(|this, drag: &SidebarDragItem, _window, cx| {
+                        if let SidebarDragItem::Workspace { host, id, .. } = drag {
+                            let host = host.clone();
+                            let id = id.clone();
+                            this.move_workspace_to_top_level_on_host(host.as_deref(), &id, cx);
+                        }
+                    }))
                     .children(workspace_rows)
                     .children(workspace_empty),
             )

@@ -80,6 +80,175 @@ impl CobDeckApp {
         }
     }
 
+    /// The workspace set of one host: the window's live set for the active
+    /// host (and a local window), the stashed set for a background host.
+    fn workspaces_for_host(&self, host_id: Option<&str>) -> Option<&WorkspaceSet> {
+        match host_id {
+            Some(host) if self.active_host_id().as_deref() != Some(host) => {
+                self.hosts.get(host).map(|slot| &slot.state.workspaces)
+            }
+            _ => Some(&self.workspaces),
+        }
+    }
+
+    /// Run a sidebar edit on one host's workspace set and persist that host.
+    /// The active host writes through the window's merge baseline; a
+    /// background host writes its own `state.json` directly, exactly like a
+    /// tag change.
+    fn update_workspaces_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        update: impl FnOnce(&mut WorkspaceSet) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let background = host_id.filter(|host| self.active_host_id().as_deref() != Some(*host));
+        if let Some(host_id) = background {
+            let Some(slot) = self.hosts.get_mut(host_id) else {
+                return false;
+            };
+            if !update(&mut slot.state.workspaces) {
+                return false;
+            }
+            match slot
+                .state
+                .workspaces
+                .save_merging(&slot.state.state_path, &slot.state.workspaces_baseline)
+            {
+                Ok(()) => slot.state.workspaces_baseline = slot.state.workspaces.clone(),
+                Err(error) => {
+                    self.error = Some(format!(
+                        "{}: {error}",
+                        self.tr("cannot save workspace groups", "无法保存工作区分组")
+                    ));
+                }
+            }
+            cx.notify();
+            return true;
+        }
+        if !update(&mut self.workspaces) {
+            return false;
+        }
+        self.persist_state();
+        cx.notify();
+        true
+    }
+
+    /// Number of groups on one host, used to pick the default new name.
+    pub(super) fn group_count_on(&self, host_id: Option<&str>) -> usize {
+        self.workspaces_for_host(host_id)
+            .map(|set| set.groups().len())
+            .unwrap_or(0)
+    }
+
+    pub(super) fn group_is_collapsed_on(
+        &self,
+        host_id: Option<&str>,
+        group_id: &str,
+    ) -> Option<bool> {
+        self.workspaces_for_host(host_id)
+            .and_then(|set| set.group(group_id))
+            .map(|group| group.collapsed)
+    }
+
+    /// Create an empty group on one host and open the rename field with its
+    /// default name, so the user can type the real one straight away.
+    pub(super) fn create_group_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The default name stays English in both UI languages: a group is a
+        // user-facing label the user usually renames, and a stable Latin
+        // default avoids odd spacing next to CJK names.
+        let name = format!("Group {}", self.group_count_on(host_id) + 1);
+        let mut created = None;
+        let changed = self.update_workspaces_on_host(
+            host_id,
+            |set| {
+                created = Some(set.create_group(name.clone()));
+                true
+            },
+            cx,
+        );
+        if changed && let Some(group) = created {
+            self.begin_rename(
+                RenameTarget::GroupName {
+                    host: host_id.map(str::to_string),
+                    id: group.id,
+                },
+                &group.name,
+                window,
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn rename_group_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        group_id: &str,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_workspaces_on_host(host_id, |set| set.rename_group(group_id, name), cx);
+    }
+
+    pub(super) fn toggle_group_collapsed_on(
+        &mut self,
+        host_id: Option<&str>,
+        group_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let collapsed = self
+            .group_is_collapsed_on(host_id, group_id)
+            .unwrap_or(false);
+        self.update_workspaces_on_host(
+            host_id,
+            |set| set.set_group_collapsed(group_id, !collapsed),
+            cx,
+        );
+    }
+
+    /// Dissolve a group: members return to the top level in place and the
+    /// group disappears. No workspace is removed, so there is no confirmation
+    /// dialog.
+    pub(super) fn dissolve_group_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        group_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_workspaces_on_host(host_id, |set| set.dissolve_group(group_id), cx);
+    }
+
+    pub(super) fn move_workspace_into_group_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        workspace_id: &str,
+        group_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_workspaces_on_host(
+            host_id,
+            |set| set.move_workspace_into_group(workspace_id, group_id),
+            cx,
+        );
+    }
+
+    pub(super) fn move_workspace_to_top_level_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        workspace_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_workspaces_on_host(
+            host_id,
+            |set| set.move_workspace_to_top_level(workspace_id),
+            cx,
+        );
+    }
+
     /// Record the live layouts in memory and schedule a debounced write.
     ///
     /// `layouts.json` is a full read + serialize + `fsync` write (2.3-3.6 ms
