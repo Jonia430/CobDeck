@@ -1,6 +1,6 @@
-# gpui-kit 复用评估（待办）
+# gpui-kit 复用评估
 
-更新于 2026-11-28。**本文是计划，尚未接入任何 gpui-kit 依赖。** 状态约定沿用 [REQUIREMENTS-2026-11-27.md](REQUIREMENTS-2026-11-27.md)：`待确认` / `待办` / `进行中` / `已完成` / `不实施` / `待讨论`。
+更新于 2026-11-29。**KIT-1 已落地**：`gpui-base 0.11.0` 已接入，Markdown 预览改由 `TextView` 渲染；KIT-2/KIT-3 仍是计划。状态约定沿用 [REQUIREMENTS-2026-11-27.md](REQUIREMENTS-2026-11-27.md)：`待确认` / `待办` / `进行中` / `已完成` / `不实施` / `待讨论`。
 
 结论先行：
 
@@ -11,23 +11,25 @@
 
 ## 一、当前状况
 
-- 仓库没有 `gpui-kit` / `gpui-base` / `gpui-component` 依赖；GPUI 只有 `gpui-fast` 0.1.19（`apps/desktop/Cargo.toml`）。
+- 仓库在 2026-11-29 前没有 `gpui-kit` / `gpui-base` / `gpui-component` 依赖；KIT-1 落地后 `apps/desktop` 依赖 `gpui-base 0.11.0`（`default-features = false, features = ["gpui-fast"]`），GPUI 仍是 `gpui-fast` 0.1.19。
 - 自建组件：`apps/desktop/src/ui/kit/`（row / button / select / slider / splitter / tabs / surface / overlay / fill）与 `ui/text_field.rs`、`ui/motion.rs`、`ui/material.rs`、`ui/status_mark.rs`。
 - 编辑器：`app/editor/*` + `editor_model.rs` + `editor_drawer.rs` 约 9,800 行；`OpenFile` 有 30 多个字段（`editor_model.rs`），保存走 `fs_service`/`RemoteFs`（临时文件 + rename + etag 复核），另有热退备份、`workspace-state.json` 光标恢复、外部改动检测、`saving`/`close_after_save`。
 - 编辑器已有按行扫描的语法着色（ED-4，2026-11-28）：`syntax.rs` 覆盖 Rust / Python / Shell / C 家族 / JSON / TOML / SQL / Markdown；编辑器只扫描可见行，`merge_editor_highlights` 把 token 前景色与查找/选区背景合成有序不重叠区间。没有跨行状态（块注释、多行字符串不延续），也没有增量缓存。
-- Markdown 预览：`markdown.rs`（1,268 行），手写解析 + `PreviewCache` + 虚拟化 `gpui::list`；覆盖标题、段落/内联、列表、引用、围栏代码、表格；图片渲染为 alt 文本；链接用 `InteractiveText` + `link_offsets` 前缀和定位。
+- Markdown 预览：KIT-1 之前是 `markdown.rs`（1,268 行）的手写解析 + `PreviewCache` + 虚拟化 `gpui::list`；现在是 `TextView`（见 §四 KIT-1 的落地内容）。
 - diff：`app/editor/diff.rs`（3,139 行），可编辑右侧、共享横向滚动、折叠 gap、行内 hunk revert / 暂存，接 `cob-git` / `RemoteGit`。
 
-## 二、兼容性事实（2026-11-28 核对）
+## 二、兼容性事实（2026-11-28 核对，2026-11-29 落地实测修正）
 
 - GPUI Kit 由 longbridge 维护（`github.com/longbridge/gpui-kit`），与 `gpui-fast` 同组织；分层为 `gpui-kit`（入口）→ `gpui-base`（无样式行为/基础设施）+ `gpui-component`（60+ 带皮肤组件）+ `gpui-kit-assets`。
-- `gpui-base 0.11.0` / `gpui-component 0.11.0` 同时支持两种引擎：默认 `gpui-pre`（Zed 官方 GPUI 快照），**关闭默认特性并开启 `gpui-fast` 时只链接 `gpui-fast`**：
+- `gpui-base 0.11.0` / `gpui-component 0.11.0` 同时支持两种引擎：默认 `gpui-pre`（Zed 官方 GPUI 快照），开启 `gpui-fast` 让代码里的 `gpui` 解析到 `gpui-fast`：
 
   ```toml
   gpui-base = { version = "0.11", default-features = false, features = ["gpui-fast"] }
   gpui-component = { version = "0.11", default-features = false, features = ["gpui-fast"] }
   ```
 
+  **实测修正（2026-11-29）**：`gpui`（`gpui-pre 0.3.14`）在 `gpui-base` 的清单里**不是可选依赖**，所以即使开了 `gpui-fast`，`gpui-pre` 仍会被编译并链接进最终二进制（`libgpui.a`）。`gpui-fast` 只是通过 `extern crate gpui_fast as gpui` 接管名字解析。代价是额外的编译时间（本机首次全量约 2.5 分钟增量）和二进制里一份未使用的引擎。
+- **Windows 清单（实测发现）**：`gpui-base` 以 `features = ["windows-manifest-provided-by-host"]` 依赖 `gpui-fast`。Cargo 特性取并集，于是 `gpui-fast` 的 build.rs 不再嵌入 `gpui.manifest.xml`（PerMonitorV2 / common-controls v6 / supportedOS）。程序入口仍在运行时调用 `SetProcessDpiAwarenessContext(PerMonitorV2)`，DPI 不受影响；清单本身由被链接进来的 `gpui-pre` 嵌入（内容相同）。**不要自己在 `cobdeck.rc` 里再嵌一份**——会与 `gpui-pre` 的资源重复，链接报 `duplicate resource: type MANIFEST (ID 24)`。
 - 依赖要求 `gpui-fast ^0.1.19`，与本仓库的 `=0.1.19` pin 一致；这意味着 **gpui-fast 升级必须等 gpui-kit 同步发版**，不能单方面跟进。
 - 组件依赖其全局 Theme（`ActiveTheme`）与 assets；接入时必须完成初始化，并把 `cob_theme::ThemeSnapshot` / `Tone` 映射过去。毛玻璃的半透明填充（`glass()` / `kit::fill`）是 CobDeck 自己的语义，需要在映射层保留，不能假设组件库主题能表达。
 - 许可：`gpui-base` / `gpui-component` 为 Apache-2.0，本仓库为 MIT；可以消费，但需保留许可与 NOTICE（是否新增 `THIRD-PARTY-NOTICES` 在 KIT-1 落地时决定）。
@@ -37,7 +39,7 @@
 
 | 对象 | 结论 | 依据 |
 |------|------|------|
-| Markdown 预览 | **直接替换**（KIT-1） | 只读、自包含、不参与保存与 diff；`gpui_base::text::TextView::markdown` 已覆盖 markdown/html、表格、代码块、选择 |
+| Markdown 预览 | **已替换**（KIT-1，2026-11-29） | 只读、自包含、不参与保存与 diff；`gpui_base::text::TextView::markdown` 已覆盖 markdown/html、表格、代码块、选择 |
 | 编辑器语法高亮 | **已有扫描器；升级为可选**（KIT-2） | ED-4 已用零依赖扫描器落地；只有跨行状态 / 语言覆盖成为问题时，才借 highlighter 产出 token，保留现有行渲染与 `OpenFile` |
 | 编辑器整体 | **可嵌入，需迁移模型**（KIT-3，待确认） | `EditorState`（rope + undo + 选区 + LSP）接管缓冲区，现有 `OpenFile` 状态机与保存链路要桥接 |
 | Diff | **不替换**（KIT-4） | gpui-kit 的 diff 自述为 "Readonly, virtualized patch display"，没有 hunk 暂存与可编辑右侧 |
@@ -58,20 +60,21 @@
 
 ### KIT-1 Markdown 预览改用 gpui-kit TextView
 
-- **状态**：待办（P2）。
+- **状态**：已完成（2026-11-29，P2）；用户在真实窗口复核，Markdown 渲染正常（自动化截图受工具环境限制未采集）。
 - **范围**：只替换 `render_markdown_preview` 的渲染层；`OpenFile`、保存、diff、查找不变。
-- **做法**：
-  1. 引入 `gpui-base`（`default-features = false, features = ["gpui-fast"]`），完成组件库初始化；
-  2. 用 `TextView::markdown` 替换 `markdown::render_block` 与 `PreviewCache`；
-  3. 主题：把 `ThemeSnapshot` 的正文、弱化、代码、链接、表格边框映射到 TextView 样式；代码块 token 颜色接 `theme.syntax()`；
-  4. 链接点击接回 `reveal_open_path`（`apps/desktop/src/app/editor/mod.rs`）；
-  5. 删除或保留 `PreviewCache` 视后者性能而定：若 TextView 自带缓存，删掉我们按 `(tab id, version, length)` 的解析缓存。
-- **验收**：
-  - 现有 `markdown.rs` 单测覆盖的语法（标题、强调、列表、引用、围栏代码、表格、链接、alt 文本）逐项对照；图片行为明确（当前为 alt 文本）；
-  - 链接点击、相对路径、远程文件链接与现状一致；
-  - 512 KiB 上限、虚拟化滚动、两种主题（含毛玻璃）截图对比，帧成本不高于现状；
-  - `cargo test --workspace` 与 `check-layers` 全绿。
-- **风险**：TextView 的排版/选择行为与手写块渲染不同；组件库自带 i18n / assets 的额外依赖；主题映射不完整会导致浅色主题可读性下降。
+- **落地内容**：
+  1. `apps/desktop/Cargo.toml` 与工作区清单引入 `gpui-base = { version = "0.11", default-features = false, features = ["gpui-fast"] }`；`main` 在首个窗口前调用 `gpui_base::init(cx)`（组件库的 Theme、状态注册表与 reduced-motion 开关）。
+  2. `markdown.rs` 从 1,268 行的解析 + 块模型 + 逐块渲染改为约 300 行的桥接层：`TextView::markdown` 负责解析、布局、虚拟化与选择；`PreviewCache` 只剩一个按 `theme.revision` 缓存的围栏代码高亮闭包（`TextView` 只要闭包的 `Arc` 变了就会重扫所有代码块，所以不能每帧新建）。
+  3. 主题：`TextViewStyle` 从 `ThemeSnapshot` 映射正文/弱化/链接/选中（走 `theme.selection()`，保留 GL-2 的不透明补偿）/代码背景/边框；标题字号沿用原来的 26/21/18/16/14（`ui::ui_size`）；表格表头用 `panel` 背景、正文用 `text_secondary` 与 `text_xs`；围栏块用 `panel` 背景、`border_soft` 边框、`radius_md` 圆角与代码字体。另外 `install_theme` 调用 `markdown::install_base_theme`，把 foreground/background/border/selection 推进 `gpui_base` 的全局 Theme——`TextView` 自带的滚动条读的是它，否则深色主题上会出现近黑色滑块。
+  4. 围栏代码着走原来的零依赖 `syntax::scan_line`：`CodeBlock::lang()` → `Lang::from_hint`，逐行扫描后把每行的字节区间平移到整块的偏移上，未知语言不着色。
+  5. 图片：GPUI 的 URI 加载器只取 HTTP，文档里的相对路径无法加载，因此渲染前把代码块与行内代码之外的 `![alt](url)` 替换为 alt 文本（`images_to_alt_text`，纯函数 + 单测），与旧行为一致，也避免画出空图片框。
+  6. 512 KiB 上限保留（`preview_source`）；空文档仍显示 `Nothing to preview`；链接沿用 `TextView` 默认的 `App::open_url`（与旧实现相同）；滚动、选择、复制/全选由组件提供。
+  7. 删除 `preview_list`/`preview_list_len`/`preview_list_key` 三个字段与 `sync_preview_list`；`CobDeckApp.markdown_cache` 保留为 `PreviewCache`（只剩高亮缓存）。
+- **验收结果**：
+  - `cargo test -p cobdeck --bins`：338 通过、0 failed、3 ignored（新增 8 个预览单测：alt 文本替换、代码内不替换、未闭合图片、普通链接、大小上限、整块偏移的代码高亮、未知语言、按 tab/version 缓存改写结果）；`cargo fmt --check` 干净；`cargo clippy -p cobdeck --bins` 600 条（基线 601，新增文件无警告）。
+  - `cargo test --workspace` + `check-layers`：全绿（`cob-session` 的 `powershell_uses_readline_chords_and_a_writable_history` 在并行跑时偶发 `CreateProcessW` 失败，单独重跑通过，与本改动无关）。
+  - 真实窗口：自动化截图未采集（本会话的工具环境无法创建 GUI 进程，连 `notepad.exe` 也启动不了）；用户 2026-11-29 手工复核 Markdown 渲染正常。构建产物已确认 exe 内仍带 PerMonitorV2 / common-controls v6 清单。
+- **风险与取舍**：`TextView` 的排版与旧的逐块渲染不同（段落间距、列表缩进、标题下边框；旧版 1-2 级标题有下边框，新版没有）；主题映射不完整时浅色主题可读性可能下降；`gpui-pre` 的编译/链接成本见 §二。另外 `TextView` 的 `ListState` 用 `measure_all` 定位滚动条：**首次显示一份文档时它会测量全部块**（一次性，测量结果按版本缓存），因此 512 KiB 上限下的首帧成本高于旧实现只测可见块的做法；滚动本身仍是虚拟化的。首帧成本尚未实测。
 
 ### KIT-2 语法着色升级（tree-sitter / gpui-kit highlighter，可选）
 
@@ -101,10 +104,10 @@
 ## 五、风险与依赖
 
 - **版本联动**：gpui-kit 要求 `gpui-fast ^0.1.19`，与 `=0.1.19` 的 pin 互相牵制；升级 GPUI 需要 gpui-kit 先发版。
-- **构建成本**：组件库依赖多、特性多；tree-sitter / syntect 会让编译时间明显上升。KIT-1 只引 `gpui-base` 可把增量控制在较小范围。
-- **主题双轨**：在 `ThemeSnapshot` 与 gpui-kit Theme 之间做映射期间，两套 token 可能漂移；需要一条"主题改动必须同步映射"的检查（至少单测或截图基线）。
-- **许可**：Apache-2.0 代码引入 MIT 仓库需保留许可与 NOTICE，发布包中加入第三方声明。
-- **回退**：KIT-1 / KIT-2 都应能通过 feature flag 或单点替换回退，不改变状态文件与用户数据。
+- **构建成本（KIT-1 实测）**：`gpui-base` 正依赖包含 `markdown`、`html5ever`、`ropey`、`lsp-types`、`jiff`、`schemars` 等；更重的是它把 `gpui-pre 0.3.14` 一并编译并链接。debug 可执行文件从约 811 MB 增至约 1.08 GB（含调试信息），链接时间也相应变长。tree-sitter / syntect 仍未引入。
+- **主题双轨**：在 `ThemeSnapshot` 与 gpui-kit Theme 之间做映射期间，两套 token 可能漂移；需要一条"主题改动必须同步映射"的检查（至少单测或截图基线）。KIT-1 只映射预览用到的颜色，`TextView` 自己的 Theme 只提供表格/代码块的默认排版。
+- **许可**：Apache-2.0 代码引入 MIT 仓库需保留许可与 NOTICE，发布包中加入第三方声明。新增 `THIRD-PARTY-NOTICES.md`。
+- **回退**：KIT-1 / KIT-2 都应能通过 feature flag 或单点替换回退，不改变状态文件与用户数据。KIT-1 的回退点是 `markdown.rs` 与 `render_markdown_preview`（`git revert` 即可），状态文件没有改动。
 
 ## 六、何时重新评估
 

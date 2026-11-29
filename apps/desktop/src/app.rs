@@ -46,11 +46,10 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ClickEvent, ClipboardItem, Context, Corners, CursorStyle,
     ElementInputHandler, Entity, EntityInputHandler, HighlightStyle, Hsla, ImgResourceLoader,
-    KeyDownEvent, ListAlignment, ListHorizontalSizingBehavior, ListState, MouseButton,
-    MouseClickEvent, MouseDownEvent, NavigationDirection, Pixels, Point, Render, Resource, Rgba,
-    ScrollDelta, ScrollHandle, ScrollStrategy, SharedString, Size, StyledText, UTF16Selection,
-    UniformListScrollHandle, Window, WindowControlArea, canvas, div, img, px, relative, rgb,
-    uniform_list,
+    KeyDownEvent, ListHorizontalSizingBehavior, MouseButton, MouseClickEvent, MouseDownEvent,
+    NavigationDirection, Pixels, Point, Render, Resource, Rgba, ScrollDelta, ScrollHandle,
+    ScrollStrategy, SharedString, Size, StyledText, UTF16Selection, UniformListScrollHandle,
+    Window, WindowControlArea, canvas, div, img, px, relative, rgb, uniform_list,
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -2426,20 +2425,8 @@ pub struct CobDeckApp {
     editor_scrollbar_observed: Option<(EditorScrollbarTarget, f32, f32)>,
     editor_scrollbar_vertical_generation: u64,
     editor_scrollbar_horizontal_generation: u64,
-    /// Scroll state of the virtualized SEARCH result list.
-    /// Virtualized Markdown preview: one item per top-level block. GPUI's
-    /// `list` measures only the visible items, so a 512 KB document no longer
-    /// builds ~15k elements on every frame.
-    preview_list: ListState,
-    /// Number of items currently installed in `preview_list`; `splice` replaces
-    /// a range by index, so the previous count has to be remembered.
-    preview_list_len: std::cell::Cell<usize>,
-    /// `(tab id, version, block count)` the list was last synchronised with. A
-    /// block content change must invalidate the measured heights.
-    preview_list_key: std::cell::Cell<Option<(u64, u64, usize)>>,
-    /// Parsed Markdown of the previewed tab; re-parsed only when the buffer
-    /// changes, not on every painted frame. The cached blocks already carry
-    /// their inline emphasis, link targets and code tokens.
+    /// Source and per-theme code highlighter for the Markdown preview. The
+    /// parsed document itself is cached inside the `TextView` element state.
     markdown_cache: markdown::PreviewCache,
     find: FindState,
     /// The byte range the active IME composition owns, tagged with the buffer
@@ -3030,9 +3017,6 @@ impl CobDeckApp {
         let editor_focus = cx.focus_handle();
         let diff_scroll = UniformListScrollHandle::new();
         let editor_lines_scroll = UniformListScrollHandle::new();
-        // A screen of overdraw above and below keeps the preview from popping
-        // in while the wheel moves.
-        let preview_list = ListState::new(0, ListAlignment::Top, px(600.0));
         let git_message = cx.new(|cx| TextField::new("", "commit message", false, cx).multiline());
         git_message.update(cx, |field, cx| {
             field.set_wrap_width((settings.dock_width - 16.0).max(120.0), cx);
@@ -3234,9 +3218,6 @@ impl CobDeckApp {
             editor_scrollbar_observed: None,
             editor_scrollbar_vertical_generation: 0,
             editor_scrollbar_horizontal_generation: 0,
-            preview_list,
-            preview_list_len: std::cell::Cell::new(0),
-            preview_list_key: std::cell::Cell::new(None),
             markdown_cache: markdown::PreviewCache::default(),
             editor_lines_cache: RefCell::new(None),
             editor_char_width: EDITOR_CHAR_WIDTH,
@@ -3353,6 +3334,9 @@ impl CobDeckApp {
             last_window_size_check: Instant::now() - Duration::from_secs(1),
             last_window_active: true,
         };
+        // Startup installs the snapshot directly (no `install_theme`), so the
+        // component library's globals need the same push here.
+        markdown::install_base_theme(&app.theme, cx);
         let font_search = app.font_search.clone();
         cx.observe(&font_search, |this, field, cx| {
             let query = field.read(cx).value().to_string();

@@ -33,7 +33,7 @@
 | ED-3 | 编辑器 | 缩进参考竖线 | 中 | P2 | 已完成 |
 | ED-4 | 编辑器 | 按文件格式语法高亮 | 大 | P2 | 已完成 |
 | VT-1 | 终端内核 | 是否删除 alacritty 回退内核、只保留 libghostty-vt | 大 | P2 | 待讨论 |
-| KIT-1 | UI 组件 | Markdown 预览改用 gpui-kit `TextView` | 中 | P2 | 待办 |
+| KIT-1 | UI 组件 | Markdown 预览改用 gpui-kit `TextView` | 中 | P2 | 已完成 |
 | KIT-2 | UI 组件 | 语法着色升级（tree-sitter / gpui-kit highlighter，可选） | 中-大 | P3 | 待确认 |
 | KIT-3 | UI 组件 | 编辑器整体迁移 `EditorState` 评估 | 大 | P3 | 待确认 |
 | KIT-4 | UI 组件 | diff / dock / 行组件 / text field 不采用 gpui-kit | — | — | 不实施 |
@@ -50,7 +50,7 @@
 - **批次 3（交互与外观）✅ 2026-11-28 完成**：GL-2（真实窗口验证通过）、SH-1、SC-2（本地真实窗口验证通过，SSH 与冲突场景待复核）；PN-1 经用户决定整个去掉。
 - **批次 4（需要设计决策或环境实测）✅ 2026-11-28**：ED-3、ED-4 完成并在真实窗口验证；GL-1 在 master/本 VM 实测未复现（详见「批次 4 实施记录」），待用户在 0.1.16+ 构建复测。
 - **批次 5（待讨论，产品/构建策略）**：VT-1（是否删除 alacritty 回退内核）。
-- **批次 6（后续 UI 组件复用，2026-11-28 追加）**：KIT-1（Markdown 预览）→ KIT-2（语法着色升级，ED-4 扫描器之后的可选项）→ KIT-3（编辑器迁移立项评估）；KIT-4 明确不做。顺序按「收益 ÷ 改动风险」排，KIT-1 是唯一低风险项。
+- **批次 6（后续 UI 组件复用，2026-11-28 追加）**：KIT-1（Markdown 预览）✅ 2026-11-29 完成 → KIT-2（语法着色升级，ED-4 扫描器之后的可选项，待确认）→ KIT-3（编辑器迁移立项评估，待确认）；KIT-4 明确不做。顺序按「收益 ÷ 改动风险」排，KIT-1 是唯一低风险项。
 - **批次 7（工作区分组与会话视图，2026-11-28 追加）✅ 2026-11-28**：GRP-1（存储形状 B：显式 `sidebar_order` + 组内成员表）→ GRP-2/GRP-4 → GRP-3 → SES-1，见文末「批次 7 实施记录」。
 
 ---
@@ -345,7 +345,7 @@
 - **现状**：`markdown.rs`（1,268 行）手写解析 + `PreviewCache` + 虚拟化列表；图片只渲染 alt 文本；链接靠 `link_offsets` 前缀和定位。
 - **改动**：用 `gpui_base::text::TextView::markdown` 替换渲染层；主题从 `ThemeSnapshot` 映射，链接点击接回 `reveal_open_path`；`PreviewCache` 视其自带缓存决定去留。
 - **验收**：现有 Markdown 单测语法逐项对照；链接与远程相对路径；512 KiB 上限与虚拟化滚动；两种主题（含毛玻璃）截图对比；帧成本不高于现状。
-- **状态**：待办。**唯一低风险、可直接换的项。**
+- **状态**：已完成（2026-11-29）。实现与验收见 [GPUI-KIT.md](GPUI-KIT.md) §四与本文「批次 9 实施记录」。要点：新增 `gpui-base 0.11.0`（`default-features = false, features = ["gpui-fast"]`），`markdown.rs` 缩为 472 行桥接层（尺寸上限、主题映射、按 `theme.revision` 缓存的围栏代码高亮、图片转 alt 文本），删除 `preview_list` 等三个字段；`TextView` 自带解析缓存与虚拟化。附带发现：`gpui-base` 会强制 `gpui-fast` 使用 `windows-manifest-provided-by-host`，清单改由被链接进来的 `gpui-pre` 提供（不能再自己嵌一份，否则资源重复）。
 
 ### KIT-2 语法着色升级（tree-sitter / gpui-kit highlighter，可选）
 
@@ -453,7 +453,7 @@
 4. ~~**ED-4**：语法高亮首批语言？~~ 已确认（2026-11-28）：Rust / JSON / TOML / Markdown / SQL，另有既有的 Python / Shell / C 家族。
 5. ~~**PN-1**：远程 pane 的路径是否必须实时跟随 `cd`？~~ 已决定整个需求不实施（2026-11-28）。
 6. **VT-1**：是否删除 alacritty 回退内核、只保留 libghostty-vt？取决于跨平台构建策略（见上）。
-7. **KIT-1/KIT-2**：是否接受引入 Apache-2.0 的 GPUI Kit（含 rust-i18n、ropey、resvg 等依赖）以及 gpui-fast 版本与 gpui-kit 绑定的升级节奏？
+7. **KIT-2**：是否接受继续引入 Apache-2.0 的 GPUI Kit（KIT-1 于 2026-11-29 落地即接受了 `gpui-base` 及其依赖与版本联动；`gpui-component` / tree-sitter 仍未引入）？触发条件仍是扫描器上限成为实际问题。
 8. **KIT-3**：编辑器迁移是否按 [GPUI-KIT.md](GPUI-KIT.md) 的验收清单正式立项？
 9. ~~**GRP-1**：分组存储选 A（成员字段）还是 B（显式 `sidebar_order` 节点）？~~ 已决定（2026-11-28）：B，见 GRP-1 决策。
 10. ~~**GRP-2/GRP-4**：新组默认名与重命名时机；空组是否保留；「解散分组」是否需要二次确认。~~ 已决定（2026-11-28）：默认「分组 N」并立即进入重命名；空组保留；解散不弹确认（无数据损失）。
@@ -587,6 +587,22 @@
   - 再次右键空白，菜单变为「仅显示当前工作区」，点击后回到单行；开启全量后结束进程重启，列表回到当前工作区单行，证明开关不持久化（`target/verify-ses1/10..12`）。
 - 未验证：多主机窗口内的「该主机全部会话」（本机无 SSH 测试主机；实现只读当前活动主机的 `spaces`，后台主机不参与，符合设计）。
 - 验证截图与隔离状态在 `target/verify-ses1/`，属构建产物，不进仓库。
+
+## 批次 9 实施记录（2026-11-29，KIT-1）
+
+| 文件 | 要点 |
+|------|------|
+| `Cargo.toml`、`apps/desktop/Cargo.toml`、`Cargo.lock` | 新增 `gpui-base = { version = "0.11", default-features = false, features = ["gpui-fast"] }`；锁文件只新增依赖（`gpui-base`、`markdown`、`html5ever`、`ropey`、`lsp-types`、`jiff` 等），没有升级既有包，`libc` 仍是 0.2.189 |
+| `apps/desktop/src/main.rs` | 首个窗口前 `gpui_base::init(cx)` |
+| `apps/desktop/src/markdown.rs` | 1,268 行 → 472 行：`TextView::markdown` 负责解析/布局/虚拟化/选择；保留 512 KiB 上限与 `Nothing to preview`；`preview_style` 映射 `ThemeSnapshot`，`install_base_theme` 同步组件库全局 Theme（滚动条）；`code_block_ranges` 把逐行扫描结果平移到整块偏移；`PreviewCache` 按 `(tab, version, len)` 缓存改写后的源码、按 `theme.revision` 缓存代码高亮 `Arc`；`images_to_alt_text` 在代码之外把图片换成 alt 文本 |
+| `apps/desktop/src/app.rs` | 删除 `preview_list`/`preview_list_len`/`preview_list_key` 与 `ListState`/`ListAlignment` 导入；`markdown_cache` 保留 |
+| `apps/desktop/src/app/editor/mod.rs` | `render_markdown_preview` 改为调用 `markdown::render_preview`；删除 `sync_preview_list` 与 `list`/`ListOffset` 导入；切换预览不再手动滚动列表 |
+
+验证：
+
+- `cargo test -p cobdeck --bins`：338 通过、0 failed、3 ignored（新增 8 个预览单测）；`cargo fmt --all -- --check` 干净；`cargo clippy -p cobdeck --bins` 600 条（基线 601，新文件无警告）。
+- `cargo test --workspace` + `check-layers`：全绿。`cob-session::powershell_uses_readline_chords_and_a_writable_history` 在并行测试时偶发 `CreateProcessW ... error 1920`（WindowsApps 的 pwsh 别名启动失败），单独重跑通过，与本改动无关。
+- 真实窗口：本会话的工具环境无法创建 GUI 进程（`Start-Process` 与 `cmd /c start` 连 `notepad.exe` 都会挂起且进程不存在），所以自动化截图未做；**用户于 2026-11-29 在真实窗口复核，Markdown 渲染正常**。构建产物已确认：可执行文件内仍有 `PerMonitorV2` 与 `Microsoft.Windows.Common-Controls` 清单（由链接进来的 `gpui-pre` 提供），`gpui-pre` 的 manifest 与链接行为见 [GPUI-KIT.md](GPUI-KIT.md) §二。
 
 ## 相关文档
 

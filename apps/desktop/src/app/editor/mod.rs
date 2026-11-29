@@ -6,7 +6,6 @@
 use super::*;
 
 use crate::fs_service::{FilesService, FsReply, ServiceFile};
-use gpui::{ListOffset, list};
 
 mod diff;
 mod find;
@@ -981,13 +980,7 @@ impl CobDeckApp {
             return;
         }
         file.preview = !file.preview;
-        let previewing = file.preview;
-        if previewing {
-            self.preview_list.scroll_to(ListOffset {
-                item_ix: 0,
-                offset_in_item: px(0.0),
-            });
-        } else {
+        if !file.preview {
             self.markdown_cache.clear();
             self.focus_editor_pending = true;
         }
@@ -1023,19 +1016,14 @@ impl CobDeckApp {
         }
     }
 
-    /// The Markdown preview as a virtualized list: one item per top-level
-    /// block, so only the blocks around the viewport are turned into elements.
-    /// The parse (and every block's inline spans and link targets) is already
-    /// cached, so scrolling a 512 KB document no longer rebuilds ~15k elements
-    /// per frame.
+    /// The Markdown preview, rendered by `gpui_base`'s `TextView` (KIT-1).
+    ///
+    /// The component parses, measures and virtualizes the document itself;
+    /// this only enforces the size cap and hands over the theme and the code
+    /// highlighter. An empty document still shows the empty-state line rather
+    /// than a blank pane.
     pub(super) fn render_markdown_preview(&self, file: &OpenFile) -> AnyElement {
-        let Some((blocks, offsets)) =
-            self.markdown_cache
-                .render_data(file.id, file.version, &file.text)
-        else {
-            return markdown::render_too_large(&self.theme);
-        };
-        if blocks.is_empty() {
+        if file.text.trim().is_empty() {
             return div()
                 .p_4()
                 .text_sm()
@@ -1043,63 +1031,14 @@ impl CobDeckApp {
                 .child("Nothing to preview")
                 .into_any_element();
         }
-        self.sync_preview_list(file, &blocks);
-
-        let items = blocks.clone();
-        let theme = self.theme.clone();
-        let code_font = self.terminal_font.clone();
-        let count = items.len();
-        list(self.preview_list.clone(), move |index, _window, _cx| {
-            // Item padding replaces the old column's `p_4` + `gap_3`: a list
-            // item is measured on its own, so the spacing has to be part of it.
-            div()
-                .w_full()
-                .px(px(markdown::PREVIEW_PADDING))
-                .pt(px(if index == 0 {
-                    markdown::PREVIEW_PADDING
-                } else {
-                    0.0
-                }))
-                .pb(px(if index + 1 == count {
-                    markdown::PREVIEW_PADDING
-                } else {
-                    markdown::PREVIEW_GAP
-                }))
-                .text_sm()
-                .text_color(rgba(theme.text))
-                .child(markdown::render_block(
-                    &theme,
-                    &items[index],
-                    offsets[index],
-                    &code_font,
-                ))
-                .into_any_element()
-        })
-        .flex_1()
-        .w_full()
-        .min_h(px(0.0))
-        .into_any_element()
-    }
-
-    /// Keep the preview list's item range and measured heights in sync with
-    /// the parsed document. The viewport stays on the same block across an
-    /// edit: `splice` rewinds a full-range replacement to the first item, so
-    /// the previous logical offset is restored afterwards.
-    fn sync_preview_list(&self, file: &OpenFile, blocks: &[markdown::Block]) {
-        let key = (file.id, file.version, blocks.len());
-        if self.preview_list_key.get() == Some(key) {
-            return;
-        }
-        let top = self.preview_list.logical_scroll_top();
-        let previous = self.preview_list_len.get();
-        if previous == 0 {
-            self.preview_list.reset(blocks.len());
-        } else {
-            self.preview_list.splice(0..previous, blocks.len());
-            self.preview_list.scroll_to(top);
-        }
-        self.preview_list_len.set(blocks.len());
-        self.preview_list_key.set(Some(key));
+        markdown::render_preview(
+            &self.theme,
+            &self.markdown_cache,
+            file.id,
+            file.version,
+            &file.text,
+            &self.terminal_font,
+        )
     }
 
     /// Map a point in editor-body coordinates (the line list's scroll offset

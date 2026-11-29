@@ -129,6 +129,11 @@ fn main() {
     image_cache::prune(&image_cache::dir(), image_cache::MAX_AGE);
 
     gpui_platform::application().run(|cx| {
+        // The Markdown preview renders through `gpui_base::text::TextView`
+        // (KIT-1), which needs the component library's globals (its Theme,
+        // state registry and reduced-motion switch) installed before the
+        // first window opens.
+        gpui_base::init(cx);
         fonts::install(cx);
         let state_path = app::default_state_path();
         let detection_dir = std::env::var_os(cob_brand::AGENT_DETECTION_DIR_ENV)
