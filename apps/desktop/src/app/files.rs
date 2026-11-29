@@ -576,7 +576,7 @@ impl CobDeckApp {
             // workspace's shared RemoteFs, and a watcher would be meaningless.
             self.fs = None;
             self.files_watcher = None;
-            self.tree = TreeState::default();
+            self.tree.reset(None);
             self.sync_git_async(cx);
             self.sync_tree(cx);
             self.ensure_remote_workspace(cx);
@@ -586,8 +586,14 @@ impl CobDeckApp {
             .workspaces
             .active_local_root()
             .and_then(|root| LocalFs::new(root).ok());
-        // A workspace switch must not merge the previous workspace's tree.
-        self.tree = TreeState::default();
+        // A workspace switch must not merge the previous workspace's tree, and
+        // the new tree must carry its backend root: every freshly reset tree
+        // reports the same explorer revision, so the FILES row-model cache can
+        // only tell two workspaces apart by root.
+        let root = self
+            .files_service_ref()
+            .map(|service| service.root_display().into_owned());
+        self.tree.reset(root);
         self.apply_explorer_settings();
         self.reload_tree(cx);
         self.sync_git_async(cx);
@@ -598,15 +604,12 @@ impl CobDeckApp {
     /// backend or workspace changed.
     pub(super) fn sync_tree(&mut self, cx: &mut Context<Self>) {
         let Some(service) = self.files_service() else {
-            self.tree = TreeState::default();
+            self.tree.reset(None);
             return;
         };
         let root = service.root_display();
         if self.tree.root.as_deref() != Some(root.as_str()) {
-            self.tree = TreeState {
-                root: Some(root),
-                ..TreeState::default()
-            };
+            self.tree.reset(Some(root));
             self.apply_explorer_settings();
             self.reload_tree(cx);
         } else if self.tree.explorer.is_empty() && !self.tree.loading && self.tree.error.is_none() {

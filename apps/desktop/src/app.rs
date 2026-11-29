@@ -487,8 +487,10 @@ struct TreeState {
     error: Option<String>,
     loading: bool,
     generation: u64,
-    /// Backend root the current tree was loaded from, used to drop a tree that
-    /// belongs to a previous remote workspace.
+    /// Backend root the current tree was loaded from. It drops a tree that
+    /// belongs to a previous workspace and is part of the FILES row-model
+    /// cache key: two freshly reset trees report the same explorer revision,
+    /// so without this a switch could paint the previous workspace's rows.
     root: Option<String>,
     /// Directories whose listing hit the 2,000-entry cap. Their tail is not
     /// in the tree, and the panel says so instead of silently truncating.
@@ -500,6 +502,22 @@ impl TreeState {
     /// model, but rename/delete dialogs still require exactly one target.
     fn selected_path(&self) -> Option<&str> {
         self.explorer.single_selection()
+    }
+
+    /// Empty the tree for a new backend root.
+    ///
+    /// `generation` keeps counting up across workspaces: a listing dispatched
+    /// for the previous root carries its old generation and must be dropped
+    /// when it arrives (a fresh counter restarted at zero let it match), and a
+    /// new explorer starts its revision at zero again, so `root` is what tells
+    /// the FILES row-model cache that these rows belong to another workspace.
+    fn reset(&mut self, root: Option<String>) {
+        let generation = self.generation.wrapping_add(1);
+        *self = Self {
+            root,
+            generation,
+            ..Self::default()
+        };
     }
 }
 
@@ -5315,6 +5333,52 @@ mod tests {
             offenders.is_empty(),
             "interaction styling outside ui/kit: {offenders:?}"
         );
+    }
+
+    /// A workspace switch replaces the tree. Every freshly reset tree reports
+    /// the same explorer revision, so the FILES row model can only tell two
+    /// workspaces apart by the backend root: without it, switching back to an
+    /// earlier workspace repainted that workspace's rows from the previous
+    /// workspace's cache (FILES kept showing `scripts` until a manual refresh
+    /// bumped the revision). The generation must also keep counting up, or a
+    /// listing dispatched for the previous workspace passes its staleness
+    /// check when it arrives.
+    #[test]
+    fn a_reset_tree_takes_the_new_root_and_never_reuses_a_generation() {
+        let mut tree = TreeState {
+            generation: 4,
+            ..TreeState::default()
+        };
+        tree.explorer.set_nodes(vec![explorer_node(Entry {
+            name: "scripts".to_string(),
+            path: "scripts".to_string(),
+            abs_path: PathBuf::from("C:/ws/scripts"),
+            kind: EntryKind::Dir,
+            size: None,
+            mtime: None,
+            has_children: true,
+        })]);
+        assert!(!tree.explorer.is_empty());
+
+        tree.reset(Some("C:/ws".to_string()));
+        assert!(
+            tree.explorer.is_empty(),
+            "the previous workspace's rows must not survive the switch"
+        );
+        assert_eq!(tree.root.as_deref(), Some("C:/ws"));
+        assert!(
+            tree.generation > 4,
+            "a listing from the previous workspace must not match the new tree"
+        );
+
+        let mut other = TreeState::default();
+        other.reset(Some("C:/ws/scripts".to_string()));
+        assert_eq!(
+            tree.explorer.revision(),
+            other.explorer.revision(),
+            "the explorer revision restarts with every workspace"
+        );
+        assert_ne!(tree.root, other.root, "only the root separates the trees");
     }
 
     /// The remote file backend is workspace-scoped. Only the accessor
