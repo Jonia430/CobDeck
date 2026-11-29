@@ -67,7 +67,7 @@
   2. `markdown.rs` 从 1,268 行的解析 + 块模型 + 逐块渲染改为约 300 行的桥接层：`TextView::markdown` 负责解析、布局、虚拟化与选择；`PreviewCache` 只剩一个按 `theme.revision` 缓存的围栏代码高亮闭包（`TextView` 只要闭包的 `Arc` 变了就会重扫所有代码块，所以不能每帧新建）。
   3. 主题：`TextViewStyle` 从 `ThemeSnapshot` 映射正文/弱化/链接/选中（走 `theme.selection()`，保留 GL-2 的不透明补偿）/代码背景/边框；标题字号沿用原来的 26/21/18/16/14（`ui::ui_size`）；表格表头用 `panel` 背景、正文用 `text_secondary` 与 `text_xs`；围栏块用 `panel` 背景、`border_soft` 边框、`radius_md` 圆角与代码字体。另外 `install_theme` 调用 `markdown::install_base_theme`，把 foreground/background/border/selection 推进 `gpui_base` 的全局 Theme——`TextView` 自带的滚动条读的是它，否则深色主题上会出现近黑色滑块。
   4. 围栏代码着走原来的零依赖 `syntax::scan_line`：`CodeBlock::lang()` → `Lang::from_hint`，逐行扫描后把每行的字节区间平移到整块的偏移上，未知语言不着色。
-  5. 图片：GPUI 的 URI 加载器只取 HTTP，文档里的相对路径无法加载，因此渲染前把代码块与行内代码之外的 `![alt](url)` 替换为 alt 文本（`images_to_alt_text`，纯函数 + 单测），与旧行为一致，也避免画出空图片框。
+  5. 图片：渲染前检查代码块与行内代码之外的 `![alt](url)`（`images_to_alt_text`，纯函数 + 单测）。本地文档里能 canonicalize 到工作区内的相对路径图片保留图片语法，并通过 `TextView::image_source` 交给 GPUI 的图片缓存加载；远程、HTTP、data URL、越界或失效路径仍替换为 alt 文本，既避免空图片框，也不让预览对远程资源发起网络请求。
   6. 512 KiB 上限保留（`preview_source`）；空文档仍显示 `Nothing to preview`；链接沿用 `TextView` 默认的 `App::open_url`（与旧实现相同）；滚动、选择、复制/全选由组件提供。
   7. 删除 `preview_list`/`preview_list_len`/`preview_list_key` 三个字段与 `sync_preview_list`；`CobDeckApp.markdown_cache` 保留为 `PreviewCache`（只剩高亮缓存）。
 - **验收结果**：

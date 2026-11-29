@@ -1031,6 +1031,16 @@ impl CobDeckApp {
                 .child("Nothing to preview")
                 .into_any_element();
         }
+        // A local Markdown tab resolves its relative image paths against its
+        // own directory; a remote tab keeps alt text because the read would
+        // have to go over SFTP.
+        let local_root = file
+            .remote
+            .is_none()
+            .then(|| self.workspaces.active_local_root())
+            .flatten();
+        let base_dir =
+            local_root.and_then(|root| root.join(&file.path).parent().map(Path::to_path_buf));
         markdown::render_preview(
             &self.theme,
             &self.markdown_cache,
@@ -1038,6 +1048,10 @@ impl CobDeckApp {
             file.version,
             &file.text,
             &self.terminal_font,
+            markdown::ImageBases {
+                base_dir: base_dir.as_deref(),
+                root: local_root,
+            },
         )
     }
 
