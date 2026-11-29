@@ -390,6 +390,12 @@ impl Element for TerminalElement {
             .filter(|text| !text.is_empty())
             .filter(|_| self.ime_preedit.as_deref().is_none_or(str::is_empty))
             .filter(|_| frame.display_offset == 0 && frame.cursor.visible)
+            // A shell line editor may already preview the completion in the
+            // grid from the cursor cell (PSReadLine's inline prediction, fish
+            // autosuggestions). Painting our suffix over it draws the same
+            // text twice and, once the two glyph advances drift apart, reads
+            // as a double image.
+            .filter(|_| frame.blank_from(frame.cursor.row as usize, frame.cursor.col as usize))
         {
             let row = frame.cursor.row as usize;
             let col = frame.cursor.col as usize;

@@ -250,6 +250,27 @@ impl Frame {
         self.cells.get(row * self.cols as usize + col)
     }
 
+    /// Whether every cell from `col` to the end of `row` is blank.
+    ///
+    /// A shell line editor that previews a completion inline — PSReadLine's
+    /// `InlineView` prediction (the PowerShell 7 default) or fish's
+    /// autosuggestion — writes the predicted text into the grid starting at
+    /// the cursor cell. The pane uses this to tell "the prompt ends here"
+    /// from "the shell is already showing a suggestion", so its own reminder
+    /// is never painted over text that is on screen: two renderings of the
+    /// same history drift apart by a fraction of a cell at some font metrics
+    /// and read as a double image.
+    pub fn blank_from(&self, row: usize, col: usize) -> bool {
+        let cols = self.cols as usize;
+        if row >= self.rows as usize || col >= cols {
+            return false;
+        }
+        (col..cols).all(|col| {
+            self.cell(row, col)
+                .is_none_or(|cell| cell.spacer || (cell.ch == ' ' && cell.zero.is_empty()))
+        })
+    }
+
     /// Plain text of one visible row. Useful for tests, search previews and
     /// accessibility.
     ///
@@ -305,6 +326,32 @@ mod tests {
         // left in the buffer.
         assert_eq!(frame.row_text(1), "");
         assert_eq!(frame.visible_text(), "\n");
+    }
+
+    #[test]
+    fn a_shell_prediction_is_not_a_blank_tail() {
+        let mut frame = Frame::empty(8, 1);
+        // "PS> " ends at column 4; the rest of the row is blank.
+        for (col, ch) in "PS> ".chars().enumerate() {
+            frame.cells[col].ch = ch;
+        }
+        assert!(frame.blank_from(0, 4));
+        assert!(frame.blank_from(0, 7));
+        assert!(!frame.blank_from(0, 8), "past the row is not a blank tail");
+
+        // PSReadLine paints its inline prediction from the cursor cell.
+        frame.cells[4].ch = 'g';
+        assert!(!frame.blank_from(0, 4));
+        assert!(frame.blank_from(0, 5));
+
+        // A combining mark on a space is visible text, and a wide spacer
+        // belongs to the glyph before it.
+        frame.cells[4].ch = ' ';
+        frame.cells[4].zero = Box::from(['\u{0301}']);
+        assert!(!frame.blank_from(0, 4));
+        frame.cells[4].zero = Box::default();
+        frame.cells[4].spacer = true;
+        assert!(frame.blank_from(0, 4));
     }
 
     #[test]
