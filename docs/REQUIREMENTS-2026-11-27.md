@@ -421,6 +421,7 @@
   2. 仍用唯一的工作区拖拽 payload `SidebarDragItem::Workspace`，不新增类型；跨主机拖拽在 UI 层被拒绝（各主机列表独立）。组行不可拖（按原方案）。
   3. 折叠组隐藏成员，`sidebar_rows()` 同步隐藏，键盘上下与插入提示和绘制顺序一致；折叠侧栏（rail）仍按扁平圆点显示，不引入分组标记（原待确认问题 13 的建议）。
   4. 组内缩进（2026-11-28 用户反馈修正）：`GROUP_MEMBER_INDENT` = 组行左内边距 8 + 展开三角 12 + 行间距 8 − 工作区行左内边距 10 = 18 px，使成员的状态灯与名称和组行**逐像素对齐**；这三个数字提成常量（`WORKSPACE_ROW_PADDING_LEFT`、`GROUP_ROW_PADDING_LEFT`、`GROUP_DISCLOSURE_WIDTH`、`ROW_GAP`），组行与工作区行共用，避免以后单边调整导致错位。
+  - 计数列（2026-11-29 用户反馈）：工作区行的计数放在固定宽 18 px、居中的槽位里，组行此前没有槽位，数字比成员行右移约 6–9 物理像素，纵向看不成一列。现在两边共用 `CobDeckApp::count_slot`（18 px、`items_center` + `justify_center`），分组行与成员行的数字落在同一竖直列上。
   5. 组间排序（2026-11-28，SSH 验证后用户要求）：组行可拖动（`SidebarDragItem::Group`），拖到另一个组行的上/下半区按 `GroupOrder` 落点重排（`WorkspaceSet::move_group`）；拖到工作区/主机/会话行不产生落点，悬停这些行会清掉残留的插入线。跨主机仍拒绝。
   6. 未分组工作区统一在最上方（2026-11-28，用户要求）：`normalize_sidebar` 的固定顺序是「所有未分组 workspace → 所有组」，组内成员不参与顶层；拖出到空白（`move_workspace_to_top_level`）落在未分组块的末尾（第一个组之前），不是整表末尾。旧 `state.json` 里交错的行在加载时归一化。
 - **真实窗口验证**：见「批次 7 实施记录」。

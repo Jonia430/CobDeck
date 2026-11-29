@@ -449,6 +449,20 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    /// Fixed-width slot at the right end of a sidebar row. Workspace and group
+    /// rows share it, so their counts sit in one column whatever the digits'
+    /// widths are.
+    fn count_slot(badge: AnyElement) -> AnyElement {
+        div()
+            .w(px(18.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(badge)
+            .into_any_element()
+    }
+
     /// The dot before a tab label. It folds the tab's Agent panes into the
     /// same priority as a workspace row — blocked (red, steady) > finished and
     /// unread (green, steady) > working (yellow; Work blinks, Thinking stays
@@ -785,15 +799,7 @@ impl CobDeckApp {
                     .child(tag),
             )
         })
-        .child(
-            div()
-                .w(px(18.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(badge),
-        )
+        .child(Self::count_slot(badge))
         .when_some(drop_after, |this, after_target| {
             this.child(self.sidebar_insertion_line(after_target))
         });
@@ -1011,7 +1017,7 @@ impl CobDeckApp {
                 .text_color(rgba(self.theme.text_secondary))
                 .child(group.name.clone()),
         )
-        .child(badge)
+        .child(Self::count_slot(badge))
         .when_some(order_target, |this, after_target| {
             this.child(self.sidebar_insertion_line(after_target))
         })
