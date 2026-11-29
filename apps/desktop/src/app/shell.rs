@@ -413,7 +413,7 @@ impl CobDeckApp {
     ) -> AnyElement {
         let tone = session_status_tone(status, finished_unread);
         let motion = if status_blinks(status) {
-            StatusMotion::WORKING
+            StatusMotion::working(crate::gpu::is_software())
         } else {
             StatusMotion::Steady
         };
@@ -422,7 +422,7 @@ impl CobDeckApp {
             mark.update(cx, |view, cx| {
                 view.set(
                     StatusMarkSpec::dot(tone, motion, self.theme.revision, 6.0),
-                    self.enter_animation().is_some(),
+                    self.status_pulse_allowed(),
                     cx,
                 )
             });
@@ -492,12 +492,18 @@ impl CobDeckApp {
             }
         }
         let (tone, motion) = tab_indicator(attention, working, blinking, finished, panes, exited);
+        // The pure indicator names the pulse; the renderer picks its cadence.
+        let motion = if motion == StatusMotion::WORKING {
+            StatusMotion::working(crate::gpu::is_software())
+        } else {
+            motion
+        };
         let mark = self.columns.tab_marks.borrow().get(&tab.id).cloned();
         if let Some(mark) = mark {
             mark.update(cx, |view, cx| {
                 view.set(
                     StatusMarkSpec::dot(tone, motion, self.theme.revision, 6.0),
-                    self.enter_animation().is_some(),
+                    self.status_pulse_allowed(),
                     cx,
                 )
             });

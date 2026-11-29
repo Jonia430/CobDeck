@@ -2613,9 +2613,11 @@ pub struct CobDeckApp {
     /// release build with `COBDECK_FRAME_BUDGET=1`).
     frame_budget: FrameBudget,
     /// Motion was turned off automatically because construction exceeded the
-    /// frame gate for a whole window (see `record_frame_time`). Sticky for the
-    /// process: a threshold that was missed once should not be re-tested by
-    /// re-enabling animation every 300 frames.
+    /// frame gate for a whole window (see `record_frame_time`). It stops both
+    /// the enter transitions and the status pulse, which is why it starts
+    /// `false` even on a software renderer. Sticky for the process: a
+    /// threshold that was missed once should not be re-tested by re-enabling
+    /// animation every 300 frames.
     motion_degraded: bool,
     /// Cached line index of the last buffer painted, keyed by path. The index
     /// carries the `(tab, revision)` it was built for, so a repaint compares two
@@ -3056,7 +3058,7 @@ impl CobDeckApp {
         crate::gpu::observe_window(window);
         if crate::gpu::is_software() {
             log::warn!(
-                "renderer: software rendering ({}); terminal frames are capped at 30 fps and animations are off",
+                "renderer: software rendering ({}); terminal frames are capped at 30 fps, enter transitions are off and the status pulse samples every 150 ms",
                 crate::gpu::name().unwrap_or_else(|| "WARP".to_string())
             );
         } else {
@@ -3225,9 +3227,11 @@ impl CobDeckApp {
             editor_metrics_key: None,
             editor_open_seq: 0,
             frame_budget: FrameBudget::default(),
-            // WARP redraws the whole window on the CPU; transitions only add
-            // frames the machine cannot afford.
-            motion_degraded: crate::gpu::is_software(),
+            // Starting un-degraded is what keeps a software renderer's status
+            // pulse alive: `enter_animation` excludes WARP on its own, while
+            // only a measured P95 above the gate stops the pulse. A machine
+            // that cannot afford motion still degrades within 300 frames.
+            motion_degraded: false,
             find: FindState {
                 open: false,
                 replace_open: false,
@@ -3585,6 +3589,19 @@ impl CobDeckApp {
             return None;
         }
         crate::ui::motion::animation(self.theme.motion())
+    }
+
+    /// Whether status marks may pulse. Unlike an enter transition, the pulse is
+    /// the only signal that an agent is busy, so a software rasterizer keeps it
+    /// (a Windows VM on WARP blinks the working dot); see
+    /// `ui::motion::status_motion_allowed` for the two gates that still apply,
+    /// plus the theme's own motion switch.
+    pub(super) fn status_pulse_allowed(&self) -> bool {
+        crate::ui::motion::motion_enabled(self.theme.motion())
+            && crate::ui::motion::status_motion_allowed(
+                crate::ui::motion::reduced_motion(),
+                self.motion_degraded,
+            )
     }
 
     /// The chrome alpha in effect: the user's per-machine opacity override,

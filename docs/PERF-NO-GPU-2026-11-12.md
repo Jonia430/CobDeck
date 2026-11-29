@@ -234,7 +234,7 @@ scene: quads=59  quad_area=3.20x  glyph_area=0.02x
 
 ### 5.1 待办
 
-- [x] **把 DXGI 判定搬进 `gpu.rs`**（2026-11-24，`4c2bd4d` + 后续合并）：没有直接调 `IDXGIFactory`，而是用 GPUI 暴露的 `Window::gpu_specs()` / `GpuSpecs::is_software_emulated`（即 `DXGI_ADAPTER_FLAG_SOFTWARE` 的结果）做权威判定，日志最后一行与 `hyper-v video` / `remote display adapter` 名字匹配只作兜底。`is_software()` 控制帧节拍/动画/探测间隔（2026-11-25 起不再控制毛玻璃：模糊由 DWM 合成，软件渲染只是更贵，由用户用 **毛玻璃窗口** 开关关掉）；gpui-fast 的 partial redraw 只自己判定 WARP，不会替应用层关掉 acrylic。
+- [x] **把 DXGI 判定搬进 `gpu.rs`**（2026-11-24，`4c2bd4d` + 后续合并）：没有直接调 `IDXGIFactory`，而是用 GPUI 暴露的 `Window::gpu_specs()` / `GpuSpecs::is_software_emulated`（即 `DXGI_ADAPTER_FLAG_SOFTWARE` 的结果）做权威判定，日志最后一行与 `hyper-v video` / `remote display adapter` 名字匹配只作兜底。`is_software()` 控制帧节拍/入场动画/探测间隔（状态灯脉冲例外：无 GPU 的虚拟机上 Working 灯仍闪烁，只是采样步进 80 ms → 150 ms；2026-11-25 起不再控制毛玻璃：模糊由 DWM 合成，软件渲染只是更贵，由用户用 **毛玻璃窗口** 开关关掉）；gpui-fast 的 partial redraw 只自己判定 WARP，不会替应用层关掉 acrylic。
 - [ ] **验证 `spike/gpui-fast` 分支**（见 [`PERF-VERIFY.md`](PERF-VERIFY.md) 的「gpui-fast 软渲染分支验证」）。Windows GNU release 构建、`cargo test --workspace`、`scripts/check-layers.ps1`、VM 上 `COBDECK_FRAME_TRACE=1` / `COBDECK_FRAME_BUDGET=1` 的前后对比、`GPUI_PARTIAL_REDRAW=0/1` A/B、搜狗空组合态与毛玻璃回归。2026-11-25 已完成：debug 构建、`cobdeck` 包测试（316 通过）、`check-layers`、启动冒烟、搜狗组合态 Backspace（见 PERF-VERIFY）。
 - [x] **按方式 A 合并**（2026-11-25，merge `0f9752b`）：gpui-fast 作为唯一依赖；切换前的 master 保留为 `backup/gpui-official` 作回滚点。release 构建与 Linux 构建完成前不发布安装包。
 - [x] **采用 gpui-fast 的文档与锁版本**（2026-11-25）：`CLAUDE.md` 与相关文档已改；依赖锁定为 `=0.1.19`（`gpui-fast` / `gpui-fast-platform`，其余 `gpui-fast-*`、`gpui-pre-*` 由 `Cargo.lock` 固定）。

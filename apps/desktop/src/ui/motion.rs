@@ -1,11 +1,18 @@
 //! Theme-driven motion: enter transitions for small floating surfaces.
 //!
-//! Motion is display data (a [`MotionSpec`] on the theme) plus three gates
-//! that the theme does not control: the operating system's reduced-motion
-//! setting, a software rasterizer (every animated frame is a full-window CPU
-//! repaint) and the frame-budget degradation in `CobDeckApp`. All of them can
-//! only turn transitions *off*; none changes what an element looks like once
-//! it is settled, so disabling motion never changes function or readability.
+//! Motion is display data (a [`MotionSpec`] on the theme) plus gates that the
+//! theme does not control: the operating system's reduced-motion setting, a
+//! software rasterizer (every animated frame is a full-window CPU repaint) and
+//! the frame-budget degradation in `CobDeckApp`. They can only turn motion
+//! *off*; none changes what an element looks like once it is settled, so
+//! disabling motion never changes function or readability.
+//!
+//! The software-renderer gate applies to the enter transitions only. A status
+//! mark's pulse is the one signal that an agent is busy, so a machine without
+//! a GPU (a Windows VM on WARP) still blinks it — with a slower sample cadence,
+//! because each step there really is a full-window CPU repaint. The
+//! reduced-motion setting and the measured frame budget still stop it (see
+//! [`status_motion_allowed`]).
 //!
 //! Only floating, short-lived surfaces use the enter transitions: the command
 //! palette and a dropdown menu fade (and rise a few pixels) when they mount.
@@ -75,9 +82,27 @@ pub fn transitions_allowed(reduced_motion: bool, software_renderer: bool, degrad
     !(reduced_motion || software_renderer || degraded)
 }
 
+/// Whether a status mark may pulse. Unlike an enter transition, the pulse is
+/// the only signal that an agent is busy, and it exists solely while an agent
+/// works, so a software rasterizer does not switch it off: a Windows VM on
+/// WARP keeps the working dot blinking. The cost is bounded by sampling the
+/// pulse more slowly there ([`StatusMotion::working`]) and by the remaining
+/// gates, which the caller passes in: reduced motion and the measured
+/// frame-budget degradation.
+pub fn status_motion_allowed(reduced_motion: bool, degraded: bool) -> bool {
+    !(reduced_motion || degraded)
+}
+
+/// Whether the theme asks for motion at all: disabled, or a zero duration,
+/// means none. This is the rule [`animation`] applies, shared so the status
+/// pulse follows the same theme switch.
+pub fn motion_enabled(spec: MotionSpec) -> bool {
+    spec.enabled && spec.duration_ms > 0
+}
+
 /// Build the theme's animation, or `None` when motion is off.
 pub fn animation(spec: MotionSpec) -> Option<Animation> {
-    if !spec.enabled || spec.duration_ms == 0 {
+    if !motion_enabled(spec) {
         return None;
     }
     let duration = Duration::from_millis(u64::from(spec.duration_ms));
@@ -208,6 +233,26 @@ impl StatusMotion {
         step_ms: 80,
     };
 
+    /// The same pulse on a software rasterizer. Every step there is a
+    /// full-window CPU repaint (about 23 ms on a measured Hyper-V VM), so it
+    /// samples every 150 ms — still six samples per 900 ms period, so the
+    /// blink reads the same, at less than half the repaint cost.
+    pub(crate) const WORKING_SOFTWARE: Self = Self::Pulse {
+        period_ms: 900,
+        low: 0.28,
+        high: 1.0,
+        step_ms: 150,
+    };
+
+    /// The working pulse at this renderer's cadence.
+    pub(crate) fn working(software: bool) -> Self {
+        if software {
+            Self::WORKING_SOFTWARE
+        } else {
+            Self::WORKING
+        }
+    }
+
     /// How long between samples; `None` when the motion never changes.
     pub(crate) fn step(self) -> Option<Duration> {
         match self {
@@ -258,7 +303,10 @@ impl StatusPhase {
 mod tests {
     use std::time::Duration;
 
-    use super::{StatusMotion, StatusPhase, animation, reduced_motion, transitions_allowed};
+    use super::{
+        StatusMotion, StatusPhase, animation, motion_enabled, reduced_motion,
+        status_motion_allowed, transitions_allowed,
+    };
     use crate::theme::{MotionEasing, MotionSpec};
 
     #[test]
@@ -314,6 +362,55 @@ mod tests {
         assert!(!transitions_allowed(false, true, false));
         assert!(!transitions_allowed(false, false, true));
         assert!(!transitions_allowed(true, true, true));
+    }
+
+    /// The status pulse is not gated by the software renderer — a Windows VM
+    /// must still blink a working agent — but reduced motion and the measured
+    /// frame budget keep their veto.
+    #[test]
+    fn the_status_pulse_only_follows_reduced_motion_and_the_budget() {
+        assert!(status_motion_allowed(false, false));
+        assert!(!status_motion_allowed(true, false));
+        assert!(!status_motion_allowed(false, true));
+        assert!(!status_motion_allowed(true, true));
+    }
+
+    /// The theme switch and the zero-duration rule read the same way for the
+    /// pulse as for an enter transition.
+    #[test]
+    fn the_theme_switch_applies_to_both_kinds_of_motion() {
+        assert!(motion_enabled(MotionSpec::default()));
+        assert!(!motion_enabled(MotionSpec {
+            enabled: false,
+            ..MotionSpec::default()
+        }));
+        assert!(!motion_enabled(MotionSpec {
+            duration_ms: 0,
+            ..MotionSpec::default()
+        }));
+    }
+
+    /// The software cadence keeps the period, the bounds and the blink; only
+    /// the sample step changes, so the dot still lights up fully.
+    #[test]
+    fn the_software_pulse_keeps_the_blink_and_slows_the_samples() {
+        assert_eq!(
+            StatusMotion::WORKING_SOFTWARE.step(),
+            Some(Duration::from_millis(150))
+        );
+        assert_eq!(StatusMotion::working(false), StatusMotion::WORKING);
+        assert_eq!(StatusMotion::working(true), StatusMotion::WORKING_SOFTWARE);
+
+        let mut low = f32::MAX;
+        let mut high = f32::MIN;
+        for step in 0..6 {
+            let phase = StatusMotion::WORKING_SOFTWARE.sample(step);
+            assert!((0.28..=1.0).contains(&phase.opacity), "{phase:?}");
+            low = low.min(phase.opacity);
+            high = high.max(phase.opacity);
+        }
+        assert!((low - 0.28).abs() < 0.001, "the pulse still dims: {low}");
+        assert!(high > 0.94, "the pulse still lights the dot: {high}");
     }
 
     #[test]

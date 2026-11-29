@@ -131,7 +131,7 @@ versioned manifest / hot reload ─┘
 
 状态色语义必须保持一致：
 
-- 黄色表示 `Working` 或 `Thinking`，其中只有 `Working` 闪烁；
+- 黄色表示 `Working` 或 `Thinking`，其中只有 `Working` 闪烁；软件渲染下（无 GPU 的 Windows 虚拟机）`Working` 仍闪烁，只是采样步进放慢；“减少动画”与帧预算降级仍会让它保持常亮；
 - 红色表示需要处理或异常：`Waiting`、`Blocked`、`Error`；
 - 绿色只表示存在尚未查看的完成结果，不表示普通的 `Idle`；
 - `Starting`、`Unknown`、普通 `Idle` 和 `Exited` 使用中性色。
