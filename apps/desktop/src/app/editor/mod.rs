@@ -9,11 +9,13 @@ use crate::fs_service::{FilesService, FsReply, ServiceFile};
 
 mod diff;
 mod find;
+pub(super) mod fold;
 mod image;
 mod nav;
 mod scrollbar;
 
 use self::diff::diff_side_copy_text;
+pub(super) use self::fold::EditorFoldModel;
 
 /// Upper bound on rendered lines for the plain-text editor. The viewport only
 /// builds the visible slice, but the index is rebuilt from the whole buffer
@@ -442,6 +444,12 @@ pub(super) fn insert_at_caret(file: &mut OpenFile, text: &str) {
         return;
     }
     push_undo(file);
+    file.adjust_folds_for_edit(
+        file.cursor,
+        file.cursor,
+        text.len(),
+        text.matches('\n').count(),
+    );
     file.text.insert_str(file.cursor, text);
     file.cursor += text.len();
     file.selection_anchor = None;
@@ -456,6 +464,7 @@ pub(super) fn remove_before_caret(file: &mut OpenFile) {
         return;
     };
     push_undo(file);
+    file.adjust_folds_for_edit(index, file.cursor, 0, 0);
     file.text.remove(index);
     file.cursor = index;
     file.selection_anchor = None;
@@ -471,6 +480,7 @@ pub(super) fn remove_after_caret(file: &mut OpenFile) {
     };
     let end = file.cursor + ch.len_utf8();
     push_undo(file);
+    file.adjust_folds_for_edit(file.cursor, end, 0, 0);
     file.text.replace_range(file.cursor..end, "");
     file.selection_anchor = None;
     file.error = None;
@@ -841,6 +851,7 @@ impl CobDeckApp {
     /// Every edit path calls this instead of scheduling each piece itself, so
     /// a new input path cannot update the buffer without refreshing the marks.
     pub(super) fn schedule_after_edit(&mut self, cx: &mut Context<Self>) {
+        self.prune_editor_folds();
         self.schedule_quick_diff(cx);
         // Off and focus-change modes do not run a timer. Focus-change saves are
         // performed when the active editor or workspace changes; window-change
@@ -1016,6 +1027,154 @@ impl CobDeckApp {
         }
     }
 
+    /// Foldable ranges and visible rows for `file`, rebuilt only when the
+    /// buffer, language or folded set changes.
+    fn editor_fold_model(&self, file: &OpenFile) -> Rc<EditorFoldModel> {
+        let lines = self.editor_line_index(file);
+        let cached = {
+            let cache = self.editor_folds_cache.borrow();
+            cache.as_ref().and_then(|model| {
+                (model.tab == file.id
+                    && model.version == file.version
+                    && model.language == file.language)
+                    .then(|| model.clone())
+            })
+        };
+        if let Some(model) = cached {
+            if model.fold_revision == file.fold_revision {
+                return model;
+            }
+            let refreshed = Rc::new(model.with_folds(&file.folded, file.fold_revision));
+            *self.editor_folds_cache.borrow_mut() = Some(refreshed.clone());
+            return refreshed;
+        }
+        let model = Rc::new(EditorFoldModel::build(
+            lines,
+            file.id,
+            file.version,
+            &file.language,
+            file.fold_revision,
+            &file.text,
+            &file.folded,
+        ));
+        *self.editor_folds_cache.borrow_mut() = Some(model.clone());
+        model
+    }
+
+    /// Collapse or expand the fold that starts at `line`.
+    pub(super) fn toggle_editor_fold(&mut self, line: usize, cx: &mut Context<Self>) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        if file.diff.is_some() || file.binary {
+            return;
+        }
+        let model = self.editor_fold_model(file);
+        let Some(range) = model.range_for(line) else {
+            return;
+        };
+        let Some(offset) = model.line_start(line) else {
+            return;
+        };
+        let folded = file.folded.contains(&offset);
+        let (cursor_line, _) = file.cursor_line_column();
+        if let Some(file) = self.active_file_mut() {
+            if folded {
+                file.folded.remove(&offset);
+            } else {
+                file.folded.insert(offset);
+                // A caret inside the hidden lines would be invisible.
+                if cursor_line > line && cursor_line <= range.end {
+                    file.cursor = line_column_offset(&file.text, line, 0);
+                    file.selection_anchor = None;
+                }
+            }
+            file.fold_revision = file.fold_revision.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    /// Collapse the region at the caret: its own fold, or the enclosing one.
+    fn editor_fold_at_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        if file.diff.is_some() || file.binary {
+            return;
+        }
+        let (line, _) = file.cursor_line_column();
+        let model = self.editor_fold_model(file);
+        let target = model
+            .range_for(line)
+            .or_else(|| model.containing_range(line));
+        let Some(range) = target else {
+            return;
+        };
+        self.toggle_editor_fold(range.start, cx);
+    }
+
+    /// Expand every fold hiding the caret, or the fold starting there.
+    fn editor_unfold_at_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        if file.diff.is_some() {
+            return;
+        }
+        let (line, _) = file.cursor_line_column();
+        let model = self.editor_fold_model(file);
+        let mut offsets = model.folded_offsets_containing(line, &file.folded);
+        if model.is_foldable(line)
+            && let Some(offset) = model.line_start(line)
+            && file.folded.contains(&offset)
+        {
+            offsets.push(offset);
+        }
+        offsets.sort_unstable();
+        offsets.dedup();
+        if offsets.is_empty() {
+            return;
+        }
+        if let Some(file) = self.active_file_mut() {
+            for offset in offsets {
+                file.folded.remove(&offset);
+            }
+            file.fold_revision = file.fold_revision.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    /// Drop folded offsets that no longer name a line start. An edit that
+    /// merged lines can leave one behind; it must not later coincide with a
+    /// different line's start.
+    fn prune_editor_folds(&mut self) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        if file.folded.is_empty() {
+            return;
+        }
+        let lines = self.editor_line_index(file);
+        let mut valid = HashSet::with_capacity(file.folded.len());
+        for &offset in &file.folded {
+            let at = lines.ranges.partition_point(|range| range.start < offset);
+            if lines
+                .ranges
+                .get(at)
+                .is_some_and(|range| range.start == offset)
+            {
+                valid.insert(offset);
+            }
+        }
+        if valid.len() == file.folded.len() {
+            return;
+        }
+        if let Some(file) = self.active_file_mut() {
+            file.folded = valid;
+            file.fold_revision = file.fold_revision.wrapping_add(1);
+        }
+    }
+
     /// The Markdown preview, rendered by `gpui_base`'s `TextView` (KIT-1).
     ///
     /// The component parses, measures and virtualizes the document itself;
@@ -1074,12 +1233,25 @@ impl CobDeckApp {
         let Some(file) = self.active_file() else {
             return (0, 0);
         };
-        let line_count = self.editor_line_index(file).len();
+        let lines = self.editor_line_index(file);
+        let folds = self.editor_fold_model(file);
+        // `uniform_list` paints only the visible rows; a folded buffer has
+        // fewer rows than lines, and a click addresses the row under it.
+        let row_count = folds.rows.len();
         let line_height = content_height.map_or(self.editor_line_height, |height| {
-            measured_editor_line_height(self.editor_line_height, height, line_count, padding)
+            measured_editor_line_height(self.editor_line_height, height, row_count, padding)
         });
-        let line = editor_line_at_y(local_y, line_height, padding);
-        let text = file.text.split('\n').nth(line).unwrap_or("");
+        let row = editor_line_at_y(local_y, line_height, padding);
+        let line = folds
+            .rows
+            .get(row)
+            .copied()
+            .or_else(|| folds.rows.last().copied())
+            .unwrap_or(0);
+        let text = lines
+            .range(line)
+            .map(|range| &file.text[range])
+            .unwrap_or("");
         // Only the part of a clipped line that is painted can be addressed.
         let (visible, _) = clamp_editor_line(text);
         let text_x = (local_x - padding - gutter).max(0.0);
@@ -1116,25 +1288,38 @@ impl CobDeckApp {
         let local_y = f32::from(event.position.y - bounds.origin.y) - f32::from(offset.y);
         let padding = f32::from(self.ui_px(EDITOR_PADDING));
         let gutter = f32::from(self.ui_px(EDITOR_GUTTER));
+        let fold_arrow = f32::from(self.ui_px(EDITOR_FOLD_ARROW_WIDTH));
         let (line, column) = self.editor_point_to_line_column(local_x, local_y, content_height);
-        let Some(file) = self.active_file() else {
-            return;
+        let (path, in_gutter, in_fold_arrow, foldable, marked, offset) = {
+            let Some(file) = self.active_file() else {
+                return;
+            };
+            if file.binary {
+                return;
+            }
+            let path = file.path.clone();
+            let in_gutter = local_x < padding + gutter;
+            let in_fold_arrow = local_x >= padding && local_x < padding + fold_arrow;
+            let foldable = file.diff.is_none() && self.editor_fold_model(file).is_foldable(line);
+            // The Quick Diff marker and the fold chevron share the gutter;
+            // the chevron owns its own strip.
+            let marked = !in_fold_arrow
+                && self
+                    .quick_diff_marks
+                    .get(&path)
+                    .is_some_and(|marks| marks.iter().any(|mark| mark.line == line + 1));
+            let offset = line_column_offset(&file.text, line, column);
+            (path, in_gutter, in_fold_arrow, foldable, marked, offset)
         };
-        if file.binary {
+        if in_fold_arrow && foldable {
+            self.toggle_editor_fold(line, cx);
             return;
         }
         // Clicking a Quick Diff marker in the gutter opens the file's diff.
-        let path = file.path.clone();
-        let in_gutter = local_x < padding + gutter;
-        let marked = self
-            .quick_diff_marks
-            .get(&path)
-            .is_some_and(|marks| marks.iter().any(|mark| mark.line == line + 1));
-        if in_gutter && marked && file.diff.is_none() {
+        if in_gutter && marked {
             self.open_diff(&path, None, false, cx);
             return;
         }
-        let offset = line_column_offset(&file.text, line, column);
         let shift = event.modifiers.shift;
         let click_count = event.click_count;
         let target = NavPosition { path, line, column };
@@ -1221,17 +1406,42 @@ impl CobDeckApp {
     }
 
     /// Scroll the smallest amount that keeps the caret line visible.
-    pub(super) fn reveal_editor_cursor(&self) {
-        if let Some(file) = self.active_file() {
-            // Diff rows are hunk-aligned, not one child per file line, so the
-            // normal line-index scroll would jump to an unrelated row.
-            if file.diff.is_some() {
-                return;
-            }
-            let (line, _) = file.cursor_line_column();
-            self.editor_lines_scroll
-                .scroll_to_item(line, ScrollStrategy::Top);
+    ///
+    /// A caret that a programmatic move (find, undo) put inside a collapsed
+    /// region unfolds the ranges hiding it first; the row index otherwise
+    /// names a line the virtual list does not paint.
+    pub(super) fn reveal_editor_cursor(&mut self) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        // Diff rows are hunk-aligned, not one child per file line, so the
+        // normal line-index scroll would jump to an unrelated row.
+        if file.diff.is_some() {
+            return;
         }
+        let (line, _) = file.cursor_line_column();
+        let folds = self.editor_fold_model(file);
+        let unfold = if folds.line_is_hidden(line) {
+            folds.folded_offsets_containing(line, &file.folded)
+        } else {
+            Vec::new()
+        };
+        if !unfold.is_empty()
+            && let Some(file) = self.active_file_mut()
+        {
+            for offset in unfold {
+                file.folded.remove(&offset);
+            }
+            file.fold_revision = file.fold_revision.wrapping_add(1);
+        }
+        let row = {
+            let Some(file) = self.active_file() else {
+                return;
+            };
+            self.editor_fold_model(file).row_for_line(line)
+        };
+        self.editor_lines_scroll
+            .scroll_to_item(row, ScrollStrategy::Top);
     }
 
     pub(super) fn editor_key(
@@ -1358,6 +1568,24 @@ impl CobDeckApp {
             cx.stop_propagation();
             return;
         }
+        // Ctrl+Shift+[ collapses the region at the caret; Ctrl+Shift+] expands
+        // it. Some layouts report the shifted bracket symbol, so both spellings
+        // are accepted.
+        if ctrl && keystroke.modifiers.shift && !event.is_held {
+            match keystroke.key.as_str() {
+                "[" | "{" => {
+                    self.editor_fold_at_cursor(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "]" | "}" => {
+                    self.editor_unfold_at_cursor(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if ctrl && !event.is_held && !keystroke.modifiers.shift {
             match keystroke.key.to_ascii_lowercase().as_str() {
                 "a" => {
@@ -1388,6 +1616,12 @@ impl CobDeckApp {
             return;
         }
         let shift = keystroke.modifiers.shift;
+        // Up/down walk display rows, so a collapsed region is stepped over
+        // rather than entered. Computed before the mutable file borrow.
+        let fold_model = self
+            .active_file()
+            .filter(|file| file.diff.is_none())
+            .map(|file| self.editor_fold_model(file));
         let Some(file) = self.active_file_mut() else {
             return;
         };
@@ -1402,10 +1636,54 @@ impl CobDeckApp {
             file.selection_anchor = Some(editor_floor_char_boundary(&file.text, anchor));
         }
         let key = keystroke.key.as_str();
+        if matches!(key, "up" | "down")
+            && let Some(model) = fold_model.as_ref()
+        {
+            let anchor_before = file.selection_anchor.unwrap_or(file.cursor);
+            let (line, column) = file.cursor_line_column();
+            let row = model.row_for_line(line);
+            let target = if key == "down" {
+                row + 1
+            } else {
+                row.saturating_sub(1)
+            };
+            if target < model.rows.len() && target != row {
+                let target_line = model.rows[target];
+                file.cursor = line_column_offset(&file.text, target_line, column);
+            }
+            file.selection_anchor = if shift { Some(anchor_before) } else { None };
+            file.error = None;
+            cx.notify();
+            self.reveal_editor_cursor();
+            self.schedule_after_edit(cx);
+            cx.stop_propagation();
+            return;
+        }
         if !apply_editor_text_key(file, key, shift) {
             // Don't consume printable keys: the platform translates them into
             // WM_CHAR, which reaches the input handler (and IME).
             return;
+        }
+        // Left/right cross a folded region as if it were one character: step
+        // to the nearest visible row instead of parking the caret in a hidden
+        // line (nested folds included).
+        if matches!(key, "left" | "right")
+            && let Some(model) = fold_model.as_ref()
+        {
+            let (line, _) = file.cursor_line_column();
+            if model.line_is_hidden(line) {
+                file.cursor = if key == "right" {
+                    let at = model.rows.partition_point(|&row| row <= line);
+                    model.rows.get(at).map_or(file.text.len(), |&row| {
+                        line_column_offset(&file.text, row, 0)
+                    })
+                } else {
+                    let at = model.rows.partition_point(|&row| row < line);
+                    at.checked_sub(1)
+                        .and_then(|index| model.rows.get(index))
+                        .map_or(0, |&row| line_column_offset(&file.text, row, usize::MAX))
+                };
+            }
         }
         file.error = None;
         cx.notify();
@@ -1635,7 +1913,9 @@ impl CobDeckApp {
 
     /// Build one fixed-height row of the virtualized plain-text editor.
     /// `uniform_list` only asks for the visible slice, so this stays cheap even
-    /// for a buffer at the 5000-line cap.
+    /// for a buffer at the 100,000-line cap. `fold` is `Some((folded,
+    /// hidden_lines))` only for a line that owns a fold range.
+    #[allow(clippy::too_many_arguments)]
     fn editor_line_element(
         &self,
         file: &OpenFile,
@@ -1644,6 +1924,7 @@ impl CobDeckApp {
         cursor_line: usize,
         current_match: Option<&Range<usize>>,
         min_row_width: f32,
+        fold: Option<(bool, usize)>,
     ) -> AnyElement {
         let raw_line = &file.text[range.clone()];
         let (line, clipped) = clamp_editor_line(raw_line);
@@ -1732,13 +2013,29 @@ impl CobDeckApp {
                 .filter(|mark| mark.line == index + 1)
                 .map(|mark| mark.kind)
         });
+        // The chevron occupies its own fixed strip; `editor_mouse_down` uses
+        // the same width to decide whether the click toggles the fold.
+        let (chevron, chevron_color) = match fold {
+            Some((true, _)) => ("▸", self.theme.accent),
+            Some((false, _)) => ("▾", self.theme.muted),
+            None => (" ", self.theme.dim),
+        };
         let gutter = div()
             .w(self.ui_px(EDITOR_GUTTER))
             .flex_shrink_0()
             .pr_2()
-            .text_right()
+            .flex()
+            .items_center()
+            .justify_between()
             .text_xs()
             .text_color(rgba(self.theme.dim))
+            .child(
+                div()
+                    .w(self.ui_px(EDITOR_FOLD_ARROW_WIDTH))
+                    .flex_shrink_0()
+                    .text_color(rgba(chevron_color))
+                    .child(chevron),
+            )
             .child(
                 div()
                     .flex()
@@ -1795,6 +2092,14 @@ impl CobDeckApp {
             if clipped {
                 text = text.child(div().text_color(rgba(self.theme.dim)).child("…"));
             }
+        }
+        // A folded line keeps its own text and says how much it hides.
+        if let Some((true, hidden)) = fold {
+            text = text.child(
+                div()
+                    .text_color(rgba(self.theme.dim))
+                    .child(format!("  … {hidden}")),
+            );
         }
         if newline_selected {
             text = text.child(
@@ -2337,9 +2642,14 @@ impl CobDeckApp {
             self.render_markdown_preview(file)
         } else {
             let lines = self.editor_line_index(file);
-            let line_count = lines.len();
+            let folds = self.editor_fold_model(file);
+            // The virtual list paints visible rows, which is fewer than the
+            // buffer's lines after a fold. The cap banner still reports buffer
+            // lines, because folding hides lines without truncating them.
+            let buffer_lines = lines.len();
+            let line_count = folds.rows.len();
             let hidden_lines = lines.hidden_lines;
-            let total_lines = line_count + hidden_lines;
+            let total_lines = buffer_lines + hidden_lines;
             let min_row_width =
                 EDITOR_GUTTER * self.ui_scale() + lines.max_columns as f32 * self.editor_char_width;
             let overview_scrollbar = self.render_editor_scrollbar(
@@ -2366,17 +2676,27 @@ impl CobDeckApp {
                     .find
                     .index
                     .and_then(|index| this.find.matches.get(index));
-                for index in range {
-                    if let Some(line_range) = lines.ranges.get(index) {
-                        items.push(this.editor_line_element(
-                            file,
-                            index,
-                            line_range,
-                            cursor_line,
-                            current_match,
-                            min_row_width,
-                        ));
-                    }
+                for row in range {
+                    let Some(&index) = folds.rows.get(row) else {
+                        continue;
+                    };
+                    let Some(line_range) = lines.ranges.get(index) else {
+                        continue;
+                    };
+                    // A foldable line owns a chevron; a folded one paints a
+                    // placeholder instead of the hidden lines.
+                    let fold = folds
+                        .range_for(index)
+                        .map(|range| (folds.is_folded(index, &file.folded), range.end - index));
+                    items.push(this.editor_line_element(
+                        file,
+                        index,
+                        line_range,
+                        cursor_line,
+                        current_match,
+                        min_row_width,
+                        fold,
+                    ));
                 }
                 items
             });
@@ -2402,7 +2722,7 @@ impl CobDeckApp {
                             .text_color(rgba(self.theme.warn))
                             .bg(rgba(self.theme.warn_bg))
                             .child(format!(
-                                "{} {line_count} / {total_lines} {}",
+                                "{} {buffer_lines} / {total_lines} {}",
                                 self.tr("Showing the first", "仅显示前"),
                                 self.tr(
                                     "lines; rendering is capped for very large files.",
@@ -2701,8 +3021,10 @@ impl CobDeckApp {
         }
         self.focus_editor_pending = true;
         // A new/reloaded `OpenFile` can reuse the same path and version number,
-        // so drop the cached line index instead of trusting the key alone.
+        // so drop the cached line index and fold model instead of trusting the
+        // key alone.
         *self.editor_lines_cache.borrow_mut() = None;
+        *self.editor_folds_cache.borrow_mut() = None;
         // Diff tabs scroll their own container; plain tabs use the virtualized
         // line list.
         if self.editors[self.active_editor].diff.is_some() {

@@ -905,11 +905,25 @@ impl CobDeckApp {
     }
 
     pub(super) fn editor_overview_marks(&self, file: &OpenFile) -> Vec<ScrollbarMark> {
-        let lines = self.editor_line_index(file);
+        // The thumb is scaled by the virtual list's visible rows, so a change
+        // on a line hidden inside a fold is drawn at that fold's row.
+        let folds = self.editor_fold_model(file);
+        let line_count = folds.rows.len();
+        let buffer_lines = self.editor_line_index(file).len();
         self.quick_diff_marks
             .get(&file.path)
             .map_or_else(Vec::new, |changes| {
-                quick_diff_scrollbar_marks(changes, lines.len())
+                // `QuickDiffMark::line` is one-based; keep the filter that
+                // `quick_diff_scrollbar_marks` applies to stale marks.
+                let mapped: Vec<QuickDiffMark> = changes
+                    .iter()
+                    .filter(|mark| mark.line > 0 && mark.line <= buffer_lines)
+                    .map(|mark| QuickDiffMark {
+                        line: folds.row_for_line(mark.line - 1) + 1,
+                        kind: mark.kind,
+                    })
+                    .collect();
+                quick_diff_scrollbar_marks(&mapped, line_count)
             })
     }
 

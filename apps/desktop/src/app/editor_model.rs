@@ -276,6 +276,15 @@ pub(super) struct OpenFile {
     /// Bumped on every buffer mutation so the find bar knows its cached matches
     /// are stale.
     pub(super) version: u64,
+    /// Byte offset of the first character of every folded line. View state,
+    /// never persisted: the ranges are derived from the buffer by
+    /// [`super::editor::fold`], and this set only records which of them the
+    /// user collapsed. Offsets (not line numbers) survive insertions above a
+    /// fold without re-indexing the buffer.
+    pub(super) folded: HashSet<usize>,
+    /// Bumped when `folded` changes. The display-row cache keys on it, so a
+    /// toggle repaints without rebuilding the foldable ranges.
+    pub(super) fold_revision: u64,
     /// Markdown tabs can be shown as rendered prose instead of plain text.
     pub(super) preview: bool,
     /// A preview tab is replaced by the next single-click open and pinned on
@@ -447,6 +456,8 @@ impl OpenFile {
             undo: Vec::new(),
             redo: Vec::new(),
             version: 0,
+            folded: HashSet::new(),
+            fold_revision: 0,
             preview: false,
             tab_preview: false,
             external_change: None,
@@ -491,6 +502,8 @@ impl OpenFile {
             undo: Vec::new(),
             redo: Vec::new(),
             version: 0,
+            folded: HashSet::new(),
+            fold_revision: 0,
             preview: false,
             tab_preview: false,
             external_change: None,
@@ -594,6 +607,8 @@ impl OpenFile {
             undo: Vec::new(),
             redo: Vec::new(),
             version: 0,
+            folded: HashSet::new(),
+            fold_revision: 0,
             preview: false,
             tab_preview: false,
             external_change: None,
@@ -651,6 +666,8 @@ impl OpenFile {
     pub(super) fn reload_text(&mut self, text: String) {
         self.original = text.clone();
         self.text = text;
+        // The old offsets describe a buffer that no longer exists.
+        self.clear_folds();
         self.touch();
     }
 
@@ -660,7 +677,62 @@ impl OpenFile {
     pub(super) fn restore_buffer(&mut self, text: String, original: String) {
         self.text = text;
         self.original = original;
+        self.clear_folds();
         self.touch();
+    }
+
+    /// Shift folded line offsets after replacing `start..end` with `inserted`
+    /// bytes. Callers run this **before** mutating `text`; the offsets describe
+    /// the old buffer.
+    pub(super) fn adjust_folds_for_edit(
+        &mut self,
+        start: usize,
+        end: usize,
+        inserted_len: usize,
+        inserted_newlines: usize,
+    ) {
+        if super::editor::fold::adjust_offsets(
+            &mut self.folded,
+            start,
+            end,
+            inserted_len,
+            inserted_newlines,
+        ) {
+            self.fold_revision = self.fold_revision.wrapping_add(1);
+        }
+    }
+
+    /// Adjust folds for a whole-buffer replacement (undo, redo). The common
+    /// prefix and suffix localise the change, so folds outside it survive.
+    pub(super) fn shift_folds_for_whole_text(&mut self, new_text: &str) {
+        if self.folded.is_empty() {
+            return;
+        }
+        let old = self.text.as_bytes();
+        let new = new_text.as_bytes();
+        let max = old.len().min(new.len());
+        let mut prefix = 0;
+        while prefix < max && old[prefix] == new[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0;
+        while suffix < max - prefix && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix] {
+            suffix += 1;
+        }
+        let end = old.len() - suffix;
+        let inserted_len = new.len() - suffix - prefix;
+        let inserted_newlines = new[prefix..new.len() - suffix]
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count();
+        self.adjust_folds_for_edit(prefix, end, inserted_len, inserted_newlines);
+    }
+
+    pub(super) fn clear_folds(&mut self) {
+        if !self.folded.is_empty() {
+            self.folded.clear();
+            self.fold_revision = self.fold_revision.wrapping_add(1);
+        }
     }
 
     /// Take the next revision of the tab this buffer replaces.
