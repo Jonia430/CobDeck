@@ -740,6 +740,13 @@ struct FindState {
     replaced: Option<usize>,
     /// What `matches` was computed for; a mismatch means it must be rescanned.
     signature: Option<FindSignature>,
+    /// Diff-side matches, in visible row order, when the active tab is a
+    /// side-by-side diff. `matches` stays empty for a diff so the editor's
+    /// per-line highlighter never reads a range from another target.
+    diff_matches: Vec<DiffFindMatch>,
+    /// Per-line ranges for painting a diff side, keyed by `(side, line)`.
+    diff_lines: HashMap<(DiffSide, usize), Vec<Range<usize>>>,
+    diff_signature: Option<DiffFindSignature>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -3246,6 +3253,9 @@ impl CobDeckApp {
                 index: None,
                 replaced: None,
                 signature: None,
+                diff_matches: Vec::new(),
+                diff_lines: HashMap::new(),
+                diff_signature: None,
             },
             editor_ime_marked: None,
             editor_fullscreen: false,

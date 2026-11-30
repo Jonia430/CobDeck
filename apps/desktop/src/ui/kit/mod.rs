@@ -21,6 +21,7 @@
 
 pub mod button;
 pub mod fill;
+pub mod find_bar;
 pub mod overlay;
 pub mod row;
 pub mod select;
@@ -33,6 +34,7 @@ pub use button::{
     ButtonKind, ButtonSize, button, caption_button, field_trigger, icon_button, icon_toggle,
     option_button, rail_button, toggle, toggle_disabled, toolbar_button, window_control_button,
 };
+pub use find_bar::{FindAction, FindBar, FindNav, find_bar};
 pub use overlay::{backdrop, centered, fade_body, hit_layer, is_dismiss_key, top_center};
 pub use row::{
     ActionTone, ROW_HEIGHT, RowKey, RowModifiers, RowNav, RowProps, RowState, RowText,

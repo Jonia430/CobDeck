@@ -526,9 +526,9 @@ pub struct AppSettings {
     #[serde(default)]
     pub ssh_inactivity_timeout_secs: u64,
     /// Allow a theme that declares `[material]` to paint a translucent window
-    /// over the system backdrop (Windows Acrylic, macOS vibrancy). Off forces
-    /// every theme to a solid window; on is inert for themes without the
-    /// section.
+    /// over the system backdrop (Windows Acrylic, macOS vibrancy). Off (the
+    /// default) forces every theme to a solid window; on is inert for themes
+    /// without the section.
     #[serde(default = "default_window_material")]
     pub window_material: bool,
     /// Keep the backdrop blurred while the window is translucent. Off leaves a
@@ -772,11 +772,12 @@ fn default_navigation_enabled() -> bool {
     false
 }
 
-/// Themes opt in with `[material]`; this stays on so selecting such a theme
-/// shows the frosted window without a second step. Off is the per-machine
-/// escape hatch (performance, readability, remote desktop).
+/// Themes opt in with `[material]`, but the frosted window stays off until the
+/// user turns it on: a fresh install reads solid, and the switch is the single
+/// opt-in for the translucent material (performance, readability, remote
+/// desktop).
 fn default_window_material() -> bool {
-    true
+    false
 }
 
 fn default_window_blur() -> bool {
@@ -1127,8 +1128,8 @@ mod tests {
         assert_eq!(settings.dock_width, 288.0);
         assert!(!settings.shortcuts.is_empty());
         assert!(
-            settings.window_material,
-            "themes may request a material by default"
+            !settings.window_material,
+            "the frosted window is off until the user opts in"
         );
         assert!(
             settings.window_blur,

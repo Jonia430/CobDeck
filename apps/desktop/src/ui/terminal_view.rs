@@ -2481,46 +2481,45 @@ impl Render for TerminalView {
                     } else {
                         format!("{}/{}", self.search_index + 1, self.search_matches.len())
                     };
-                    this.child(
-                        div()
-                            .absolute()
-                            .top_2()
-                            .right_2()
-                            .w(px(380.0))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_xs()
-                            .child(div().flex_1().min_w(px(0.0)).child(field))
-                            .child(div().text_color(gpui::rgb(theme.muted)).child(count))
-                            .child(
-                                div()
-                                    .id("terminal-search-close")
-                                    .px_1()
-                                    .text_sm()
-                                    .text_color(gpui::rgb(theme.muted))
-                                    .cursor_pointer()
-                                    .hover(|style| style.text_color(gpui::rgb(theme.text)))
-                                    .on_click(cx.listener(|this, _event, window, cx| {
-                                        this.close_search(window, cx);
-                                    }))
-                                    .child("×"),
-                            )
-                            .child(
-                                canvas(
-                                    |_, _, _| (),
-                                    move |bounds, (), _, _| {
-                                        if let Ok(mut slot) = search_bounds.lock() {
-                                            *slot = Some(bounds);
-                                        }
-                                    },
-                                )
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .size_full(),
-                            ),
-                    )
+                    // Same bar as the editor's Ctrl+F: query, count and the
+                    // up/down jump buttons live in one shared component.
+                    this.child(crate::ui::kit::find_bar(
+                        &theme,
+                        crate::ui::kit::FindBar {
+                            id: "terminal-search-bar",
+                            query: field.into_any_element(),
+                            count: count.into(),
+                            prev: crate::ui::kit::FindNav {
+                                id: "terminal-search-prev",
+                                glyph: "↑",
+                                enabled: !self.search_matches.is_empty(),
+                                action: Some(Box::new(cx.listener(|this, _event, _window, cx| {
+                                    this.step_search(false);
+                                    cx.notify();
+                                }))),
+                            },
+                            next: crate::ui::kit::FindNav {
+                                id: "terminal-search-next",
+                                glyph: "↓",
+                                enabled: !self.search_matches.is_empty(),
+                                action: Some(Box::new(cx.listener(|this, _event, _window, cx| {
+                                    this.step_search(true);
+                                    cx.notify();
+                                }))),
+                            },
+                            close: Box::new(cx.listener(|this, _event, window, cx| {
+                                this.close_search(window, cx);
+                            })),
+                            expand: None,
+                            options: Vec::new(),
+                            replace: None,
+                            // The press must still reach the pane so clicking
+                            // the box activates it; `search_bounds` keeps it
+                            // out of click-to-position instead.
+                            swallow_mouse: false,
+                            bounds: Some(search_bounds.clone()),
+                        },
+                    ))
                 }
                 None => this,
             })

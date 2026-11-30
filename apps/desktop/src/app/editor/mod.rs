@@ -2166,7 +2166,16 @@ impl CobDeckApp {
                 )
                 .child(tabs)
                 .child(self.render_diff_header(file, &view, cx))
-                .child(body)
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(body)
+                        .when(self.find.open, |this| this.child(self.render_find_bar(cx))),
+                )
                 .into_any_element();
         }
 

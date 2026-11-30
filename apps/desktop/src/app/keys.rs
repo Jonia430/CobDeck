@@ -861,7 +861,9 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(action, "find" | "replace")
+        // A diff is read-only: Ctrl+F opens its own find bar over both sides,
+        // but Ctrl+H has nothing to replace.
+        if action == "replace"
             && !self.terminal_has_focus(window, cx)
             && self.active_file().is_some_and(|file| file.diff.is_some())
         {

@@ -3,11 +3,20 @@
 //! These types used to live in `app.rs`; the shell only wires them. They stay
 //! child-module items so `app/editor.rs` and the shell share one definition.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
+
+/// Monotonic id for every `DiffView`. A reload replaces the whole view behind a
+/// new `Rc`, whose address the allocator may reuse; caches keyed on the view
+/// must key on this id instead.
+static NEXT_DIFF_VIEW_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Open side-by-side diff tab state. Shared behind an `Rc<RefCell<_>>` so the
 /// row callbacks can reopen it and a rebuilt view replaces it wholesale.
 pub(super) struct DiffView {
+    /// Identity of this view instance (see [`NEXT_DIFF_VIEW_ID`]).
+    pub(super) id: u64,
     pub(super) diff: FileDiff,
     /// Original path for renames, used when reloading after a revert.
     pub(super) orig_path: Option<String>,
@@ -46,10 +55,37 @@ pub(super) struct DiffView {
     pub(super) selecting: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum DiffSide {
     Old,
     New,
+}
+
+/// One find match in a side-by-side diff. A diff is addressed by side and line
+/// rather than a byte offset into one buffer, so the matches carry both.
+#[derive(Clone, Debug)]
+pub(super) struct DiffFindMatch {
+    pub(super) side: DiffSide,
+    /// Zero-based line in `FileDiff::old_lines` / `new_lines`.
+    pub(super) line: usize,
+    /// Byte range inside that line.
+    pub(super) range: Range<usize>,
+    /// Index into `FileDiff::rows`, for scrolling to the match.
+    pub(super) row_index: usize,
+}
+
+/// What a diff find scan was computed for. The view pointer changes whenever
+/// `load_diff` replaces the whole `DiffView`; `rows_revision` changes when a
+/// gap is expanded or collapsed.
+#[derive(Clone, PartialEq)]
+pub(super) struct DiffFindSignature {
+    pub(super) path: String,
+    pub(super) view: u64,
+    pub(super) rows_revision: u64,
+    pub(super) query: String,
+    pub(super) case_sensitive: bool,
+    pub(super) whole_word: bool,
+    pub(super) regex: bool,
 }
 
 /// A character position in one side of the diff. Lines and columns are
@@ -565,6 +601,7 @@ impl OpenFile {
             image_zoom: None,
             image_pan: Point::default(),
             diff: Some(Rc::new(RefCell::new(DiffView {
+                id: NEXT_DIFF_VIEW_ID.fetch_add(1, Ordering::Relaxed),
                 diff,
                 orig_path,
                 remote,

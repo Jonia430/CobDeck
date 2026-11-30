@@ -18,11 +18,12 @@ fn diff_span_text(
     text: &str,
     highlight: Option<(Range<usize>, u32)>,
     selection: Option<Range<usize>>,
+    find: &[(Range<usize>, bool)],
     text_color: u32,
 ) -> AnyElement {
     let spans = lang.map_or_else(Vec::new, |lang| crate::syntax::scan_line(text, lang));
     let styled = |from: usize, to: usize| -> AnyElement {
-        styled_piece(theme, text, from, to, &spans, selection.as_ref())
+        styled_piece(theme, text, from, to, &spans, selection.as_ref(), find)
     };
     let Some((range, color)) = highlight else {
         return styled(0, text.len());
@@ -53,9 +54,8 @@ fn diff_span_text(
         .into_any_element()
 }
 
-/// A slice of a line as `StyledText`, with the token spans that fall inside
-/// it rebased to the slice. `StyledText` requires sorted, non-overlapping
-/// highlights, which [`crate::syntax::scan_line`] already guarantees.
+/// A slice of a line as `StyledText`, with token colours and the find /
+/// selection backgrounds merged into sorted, non-overlapping runs.
 fn styled_piece(
     theme: &theme::ThemeSnapshot,
     text: &str,
@@ -63,54 +63,55 @@ fn styled_piece(
     to: usize,
     spans: &[(Range<usize>, crate::theme::SyntaxToken)],
     selection: Option<&Range<usize>>,
+    find: &[(Range<usize>, bool)],
 ) -> AnyElement {
     let syntax = theme.syntax();
-    let selection = selection.and_then(|range| {
-        let start = range.start.max(from);
-        let end = range.end.min(to);
-        (start < end).then_some(start..end)
-    });
-    let mut highlights = Vec::new();
+    let mut tokens = Vec::new();
     for (range, token) in spans {
         let start = range.start.max(from);
         let end = range.end.min(to);
         if start >= end {
             continue;
         }
-        // The selection background wins over token colours, but the token
-        // colour still applies on either side of the selected run. Split a
-        // syntax span at the selection so `StyledText` receives disjoint runs.
-        let style = || {
-            (
-                start..end,
-                HighlightStyle {
-                    color: Some(Hsla::from(rgb(syntax.get(*token)))),
-                    ..Default::default()
-                },
-            )
-        };
-        match selection.as_ref() {
-            Some(selected) if start < selected.end && selected.start < end => {
-                if start < selected.start {
-                    highlights.push((start - from..selected.start - from, style().1));
-                }
-                if selected.end < end {
-                    highlights.push((selected.end - from..end - from, style().1));
-                }
-            }
-            _ => {
-                let (range, style) = style();
-                highlights.push((range.start - from..range.end - from, style));
-            }
-        }
-    }
-    if let Some(selected) = selection {
-        highlights.push((
-            selected.start - from..selected.end - from,
-            selection_highlight(theme),
+        tokens.push((
+            start - from..end - from,
+            HighlightStyle {
+                color: Some(Hsla::from(rgb(syntax.get(*token)))),
+                ..Default::default()
+            },
         ));
     }
-    highlights.sort_by_key(|(range, _)| range.start);
+    let mut overlays = Vec::new();
+    if let Some(selected) = selection {
+        let start = selected.start.max(from);
+        let end = selected.end.min(to);
+        if start < end {
+            overlays.push((start - from..end - from, selection_highlight(theme)));
+        }
+    }
+    for (range, current) in find {
+        // The selection background wins where they overlap; skipping the whole
+        // find run keeps the overlay inputs disjoint for the merge.
+        if let Some(selected) = selection
+            && range.start < selected.end
+            && selected.start < range.end
+        {
+            continue;
+        }
+        let start = range.start.max(from);
+        let end = range.end.min(to);
+        // The New side paints the live working line, whose length can differ
+        // from the snapshot the matches were scanned in; a stale offset that
+        // is not a character boundary must not reach `StyledText`.
+        if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        overlays.push((
+            start - from..end - from,
+            crate::find::highlight(theme, *current),
+        ));
+    }
+    let highlights = merge_editor_highlights(tokens, overlays);
     if highlights.is_empty() {
         return text[from..to].to_string().into_any_element();
     }
@@ -125,6 +126,7 @@ fn diff_cursor_text(
     text: &str,
     column: usize,
     selection: Option<Range<usize>>,
+    find: &[(Range<usize>, bool)],
     color: u32,
 ) -> AnyElement {
     let spans = lang.map_or_else(Vec::new, |lang| crate::syntax::scan_line(text, lang));
@@ -146,6 +148,7 @@ fn diff_cursor_text(
             caret,
             &spans,
             selection.as_ref(),
+            find,
         ))
         .child(
             div()
@@ -161,6 +164,7 @@ fn diff_cursor_text(
             text.len(),
             &spans,
             selection.as_ref(),
+            find,
         ))
         .into_any_element()
 }
@@ -221,6 +225,7 @@ fn diff_cell_text(
     text: Option<&String>,
     selection: Option<Range<usize>>,
     newline_selected: bool,
+    find: &[(Range<usize>, bool)],
     color: u32,
 ) -> AnyElement {
     let mut cell = div()
@@ -239,6 +244,7 @@ fn diff_cell_text(
             text.len(),
             &spans,
             selection.as_ref(),
+            find,
         ));
     }
     if newline_selected {
@@ -441,6 +447,7 @@ fn diff_column_for_pointer(
     ((((pointer_x - text_x + h_scroll).max(0.0)) / char_width).round() as usize).min(line_chars)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diff_context_row(
     theme: &theme::ThemeSnapshot,
     lang: Option<Lang>,
@@ -452,6 +459,8 @@ fn diff_context_row(
     char_width: f32,
     selection: Option<DiffTextSelection>,
     cursor: Option<(usize, usize)>,
+    find_old: &[(Range<usize>, bool)],
+    find_new: &[(Range<usize>, bool)],
     h_scroll: f32,
 ) -> AnyElement {
     let old_selection = old_text
@@ -475,6 +484,7 @@ fn diff_context_row(
                 text,
                 column,
                 new_selection,
+                find_new,
                 theme.text_secondary,
             ))
             .when(new_newline_selected, |this| {
@@ -487,6 +497,7 @@ fn diff_context_row(
             new_text,
             new_selection,
             new_newline_selected,
+            find_new,
             theme.text_secondary,
         ),
     };
@@ -521,6 +532,7 @@ fn diff_context_row(
                                 old_text,
                                 old_selection,
                                 old_newline_selected,
+                                find_old,
                                 theme.text_secondary,
                             )),
                     ),
@@ -647,7 +659,82 @@ pub(super) fn diff_hunk_flat_index(
         .unwrap_or(0)
 }
 
+/// The flat gap index a context row belongs to, or `None` for a changed row.
+/// Mirrors how [`diff_list_rows`] numbers contiguous unchanged runs.
+pub(super) fn diff_gap_for_row(diff: &FileDiff, row_index: usize) -> Option<usize> {
+    if diff.rows.get(row_index)?.kind != DiffRowKind::Context {
+        return None;
+    }
+    let mut gap = 0;
+    let mut index = 0;
+    while index < diff.rows.len() {
+        if diff.rows[index].kind == DiffRowKind::Context {
+            let start = index;
+            while index < diff.rows.len() && diff.rows[index].kind == DiffRowKind::Context {
+                index += 1;
+            }
+            if (start..index).contains(&row_index) {
+                return Some(gap);
+            }
+            gap += 1;
+        } else {
+            index += 1;
+        }
+    }
+    None
+}
+
+/// Flat row of `row_index` in the (possibly collapsed) list that
+/// [`diff_list_rows`] builds.
+pub(super) fn diff_flat_index_for_row(
+    diff: &FileDiff,
+    collapsed: &HashSet<usize>,
+    row_index: usize,
+) -> usize {
+    let Some(row) = diff.rows.get(row_index) else {
+        return 0;
+    };
+    diff_list_rows(diff, collapsed)
+        .iter()
+        .position(|entry| match entry {
+            DiffListRow::Line {
+                row_index: index, ..
+            } => *index == row_index,
+            DiffListRow::Context { old_line, new_line } => {
+                Some(old_line + 1) == row.old_line && Some(new_line + 1) == row.new_line
+            }
+            DiffListRow::GapToggle { .. } => false,
+        })
+        .unwrap_or(0)
+}
+
 impl CobDeckApp {
+    /// Find ranges for one diff side line (1-based), paired with whether each
+    /// one is the current match. Empty when find is closed or the line has no
+    /// match.
+    fn diff_find_pairs(&self, side: DiffSide, line: Option<usize>) -> Vec<(Range<usize>, bool)> {
+        let Some(line) = line else {
+            return Vec::new();
+        };
+        if !self.find.open {
+            return Vec::new();
+        }
+        let index = line - 1;
+        let Some(ranges) = self.find.diff_lines.get(&(side, index)) else {
+            return Vec::new();
+        };
+        let current = self
+            .find
+            .index
+            .and_then(|current| self.find.diff_matches.get(current))
+            .filter(|found| found.side == side && found.line == index)
+            .map(|found| found.range.clone());
+        ranges
+            .iter()
+            .map(|range| (range.clone(), current.as_ref() == Some(range)))
+            .collect()
+    }
+
     pub(super) fn active_diff_side(&self) -> Option<DiffSide> {
         let view = self.active_file()?.diff.as_ref()?;
         Some(view.borrow().active_side)
@@ -2708,6 +2795,8 @@ impl CobDeckApp {
                 self.render_diff_gap_toggle(view, gap_index, count, expanded, cx)
             }
             DiffListRow::Context { old_line, new_line } => {
+                let find_old = self.diff_find_pairs(DiffSide::Old, Some(old_line + 1));
+                let find_new = self.diff_find_pairs(DiffSide::New, Some(new_line + 1));
                 let borrowed = view.borrow();
                 diff_context_row(
                     &self.theme,
@@ -2720,6 +2809,8 @@ impl CobDeckApp {
                     self.editor_char_width,
                     selection,
                     cursor,
+                    &find_old,
+                    &find_new,
                     borrowed.h_scroll,
                 )
             }
@@ -2884,12 +2975,15 @@ impl CobDeckApp {
         let right_newline_selected = row
             .new_line
             .is_some_and(|line| diff_selection_covers_newline(selection, DiffSide::New, line - 1));
+        let find_left = self.diff_find_pairs(DiffSide::Old, row.old_line);
+        let find_right = self.diff_find_pairs(DiffSide::New, row.new_line);
         let left_content = diff_span_text(
             &self.theme,
             lang,
             left_text,
             left_highlight,
             left_selection,
+            &find_left,
             left_color,
         );
         let active_cursor = cursor.filter(|(line, _)| row.new_line == Some(*line));
@@ -2900,6 +2994,7 @@ impl CobDeckApp {
                 right_text,
                 column,
                 right_selection,
+                &find_right,
                 right_color,
             )
         } else {
@@ -2909,6 +3004,7 @@ impl CobDeckApp {
                 right_text,
                 right_highlight,
                 right_selection,
+                &find_right,
                 right_color,
             )
         };
@@ -3185,5 +3281,39 @@ mod tests {
         assert_eq!(diff_column_for_pointer(120.0, 100.0, 10.0, 10.0, 12), 3);
         assert_eq!(diff_column_for_pointer(400.0, 100.0, 0.0, 10.0, 12), 12);
         assert_eq!(diff_column_for_pointer(40.0, 100.0, 0.0, 10.0, 12), 0);
+    }
+
+    #[test]
+    fn diff_gap_and_flat_row_follow_the_flattened_list() {
+        let diff = FileDiff::build(
+            "a.txt",
+            "a.txt",
+            false,
+            Some(b"one\ntwo\nthree\nfour\n".as_slice()),
+            Some(b"one\ntwo\nTHREE\nfour\n".as_slice()),
+            false,
+        );
+        // Row 0 is context (`one`), row 1 changed (`two` / `THREE`), rows 2-3
+        // are context again (`four` with the trailing empty line).
+        assert_eq!(diff.rows[1].kind, DiffRowKind::Modified);
+        assert_eq!(diff_gap_for_row(&diff, 0), Some(0));
+        assert_eq!(diff_gap_for_row(&diff, 1), None);
+        let flat = diff_flat_index_for_row(&diff, &HashSet::new(), 1);
+        assert!(matches!(
+            diff_list_rows(&diff, &HashSet::new())[flat],
+            DiffListRow::Line {
+                row_index: 1,
+                revert_hunk: Some(0),
+            }
+        ));
+        // Collapsing the leading gap removes its context rows; the changed row
+        // keeps a valid flat index.
+        let mut collapsed = HashSet::new();
+        collapsed.insert(0);
+        let flat = diff_flat_index_for_row(&diff, &collapsed, 1);
+        assert!(matches!(
+            diff_list_rows(&diff, &collapsed)[flat],
+            DiffListRow::Line { row_index: 1, .. }
+        ));
     }
 }
