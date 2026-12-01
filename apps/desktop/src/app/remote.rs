@@ -27,6 +27,44 @@ enum RemoteInsert {
         /// is in the layout already; this becomes its `PaneRuntime` key.
         new_pane_id: String,
     },
+    /// Fill a pane that a restored stored layout reserved. The layout already
+    /// has the tab/split; this only supplies the authenticated session.
+    Restore {
+        pane_id: String,
+        tab_id: String,
+        /// Stored pane label; an empty value keeps the generated shell title.
+        title: String,
+        /// The stored active pane may take keyboard focus when it lands.
+        focus: bool,
+    },
+}
+
+/// One leaf read out of a stored space, before the restore plan decides
+/// whether it receives the existing session.
+struct StoredRemoteLeaf {
+    tab_id: String,
+    pane_id: String,
+    title: String,
+    start_dir: Option<String>,
+}
+
+/// One leaf of a stored remote layout that still needs a connection.
+struct RestoredRemoteLeaf {
+    tab_id: String,
+    pane_id: String,
+    title: String,
+    start_dir: Option<String>,
+    focus: bool,
+}
+
+/// A stored remote layout prepared for installation. The session that opened
+/// the window (when there is one) already fills its pane; `leaves` is the set
+/// of panes that still need a fresh SSH connection.
+struct RestoredRemotePlan {
+    layout: Layout,
+    panes: HashMap<String, PaneRuntime>,
+    leaves: Vec<RestoredRemoteLeaf>,
+    focus_pane: Option<String>,
 }
 
 /// Probe the login shell on the far side. `$SHELL` is the shell the SSH server
@@ -275,6 +313,14 @@ impl CobDeckApp {
             return;
         }
         let target_was_active = self.active_host_id().as_deref() == Some(host_id.as_str());
+        if target_was_active && !self.layout.tabs.is_empty() {
+            // A fresh connection replaces the old transport. Snapshot the
+            // current layouts before their sessions are discarded so the
+            // active workspace can be restored from the saved copy. An empty
+            // live layout means the user already disconnected (or closed every
+            // tab); persisting it would delete the saved layout we need.
+            self.persist_layouts(cx);
+        }
         let mut target_state = if target_was_active {
             // Reconnecting the active host reuses its in-memory workspaces,
             // layouts and editor state; only the connection is new.
@@ -328,6 +374,24 @@ impl CobDeckApp {
         self.active_connection_error = None;
         target_state.install(self);
         self.install_active_space();
+        // The other workspaces keep their layout, editors and nav, but their
+        // panes belong to the connection that just went away. Drop those
+        // sessions; `load_workspace_runtime` reconnects the leaves when the
+        // workspace is opened.
+        for space in self.spaces.values_mut() {
+            for pane in space.panes.values() {
+                pane.session.kill();
+            }
+            space.panes.clear();
+            // A restore started on the old transport may still be marked as
+            // connecting; clear those ids so opening the workspace starts a
+            // fresh connection for every leaf.
+            for tab in &space.layout.tabs {
+                for pane_id in tab.leaves() {
+                    self.pending_panes.remove(pane_id);
+                }
+            }
+        }
         if !self.host_order.iter().any(|id| id == &host_id) {
             self.host_order.push(host_id.clone());
         }
@@ -594,10 +658,12 @@ impl CobDeckApp {
         cx.notify();
     }
 
-    /// Turn the connection that opened the window into the first tab of the
-    /// workspace the user picked. The tab goes into a `SpaceRuntime`, so
-    /// `switch_workspace` activates it exactly like a workspace that was
-    /// already open.
+    /// Turn the connection that opened the window into the workspace the user
+    /// picked. A saved remote layout is replayed there: the new session fills
+    /// its stored active pane and every other pane gets its own connection.
+    /// The workspace is the active one on startup/reconnect, so the restored
+    /// layout is installed directly; a brand-new workspace (folder picker)
+    /// goes into a `SpaceRuntime` for `switch_workspace` to activate.
     fn install_pending_remote_session(
         &mut self,
         workspace_id: &str,
@@ -607,27 +673,258 @@ impl CobDeckApp {
         let Some(session) = self.pending_remote_session.take() else {
             return;
         };
+        let Some(host_id) = self.active_host_id() else {
+            session.terminal.kill();
+            return;
+        };
+        let target_is_active = self.workspaces.active_id() == Some(workspace_id);
+        let root = root.to_string();
+        // Validate before handing the session to the planner: a stored layout
+        // with a local pane (or no panes) must fall back to one fresh tab, and
+        // the already-connected session must survive that fallback.
+        let stored = self.stored_layouts.spaces.get(workspace_id).cloned();
+        let restorable = stored
+            .as_ref()
+            .is_some_and(|stored| restored_remote_leaves(stored).is_some());
+        if restorable {
+            let stored = stored.expect("a restorable space is stored");
+            let plan = self
+                .prepare_restored_remote_plan(&stored, &root, Some(session), cx)
+                .expect("a validated stored remote space yields a plan");
+            if target_is_active {
+                self.layout = plan.layout;
+                self.panes = plan.panes;
+                self.focus_pending = plan.focus_pane.clone();
+            } else {
+                self.spaces.insert(
+                    workspace_id.to_string(),
+                    SpaceRuntime {
+                        layout: plan.layout,
+                        panes: plan.panes,
+                        editors: Vec::new(),
+                        active_editor: 0,
+                        nav: NavigationHistory::default(),
+                    },
+                );
+            }
+            self.start_restored_remote_plan(&host_id, workspace_id, &root, plan.leaves, cx);
+            return;
+        }
         let pane_id = self.fresh_pane_id();
-        let (pane_id, pane) = self.build_remote_pane(pane_id, cx, session, Some(root.to_string()));
+        let (pane_id, pane) = self.build_remote_pane(pane_id, cx, session, Some(root.clone()));
         // A restored or picked workspace may differ from the login directory.
         // Move the shell into its workspace root; a new home workspace needs
         // no command at all.
-        self.write_remote_start_dir(&pane, Some(root));
+        self.write_remote_start_dir(&pane, Some(&root));
         let mut layout = Layout::new();
         let tab_id = self.fresh_layout_id('t');
         layout.add_tab(TabLayout::new(tab_id, "1".to_string(), pane_id.clone()));
         let mut panes = HashMap::new();
-        panes.insert(pane_id, pane);
-        self.spaces.insert(
-            workspace_id.to_string(),
-            SpaceRuntime {
-                layout,
-                panes,
-                editors: Vec::new(),
-                active_editor: 0,
-                nav: NavigationHistory::default(),
-            },
-        );
+        panes.insert(pane_id.clone(), pane);
+        if target_is_active {
+            self.layout = layout;
+            self.panes = panes;
+            self.focus_pending = Some(pane_id);
+        } else {
+            self.spaces.insert(
+                workspace_id.to_string(),
+                SpaceRuntime {
+                    layout,
+                    panes,
+                    editors: Vec::new(),
+                    active_editor: 0,
+                    nav: NavigationHistory::default(),
+                },
+            );
+        }
+    }
+
+    /// Build the layout and pane set for a stored remote space. `pending` is
+    /// the session that already opened the window; it fills the stored active
+    /// pane. Panes still in `leaves` are connected after the caller installs
+    /// the layout.
+    fn prepare_restored_remote_plan(
+        &mut self,
+        stored: &StoredSpace,
+        root: &str,
+        pending: Option<SshSession>,
+        cx: &mut Context<Self>,
+    ) -> Option<RestoredRemotePlan> {
+        let joined = restored_remote_leaves(stored)?;
+        let active_pane = stored
+            .layout
+            .active()
+            .and_then(|tab| tab.active_pane.clone());
+        let active_tab = stored.layout.active_tab.clone();
+        let focus_target = active_pane
+            .clone()
+            .filter(|id| joined.iter().any(|leaf| &leaf.pane_id == id))
+            .or_else(|| {
+                // A layout with no usable active pane focuses the first leaf
+                // of its active tab (or of the first tab) instead of an
+                // unrelated tab.
+                joined
+                    .iter()
+                    .find(|leaf| Some(&leaf.tab_id) == active_tab.as_ref())
+                    .or_else(|| joined.first())
+                    .map(|leaf| leaf.pane_id.clone())
+            });
+        let pending_pane = pending.as_ref().and_then(|_| {
+            focus_target
+                .clone()
+                .filter(|id| joined.iter().any(|leaf| &leaf.pane_id == id))
+                .or_else(|| joined.first().map(|leaf| leaf.pane_id.clone()))
+        });
+        for leaf in &joined {
+            self.pending_panes.insert(leaf.pane_id.clone());
+        }
+        let mut panes = HashMap::new();
+        if let Some(session) = pending {
+            let pane_id = pending_pane.clone().expect("a pending session has a pane");
+            let (pane_id, mut pane) =
+                self.build_remote_pane(pane_id, cx, session, Some(root.to_string()));
+            if let Some(leaf) = joined.iter().find(|leaf| leaf.pane_id == pane_id) {
+                if !leaf.title.trim().is_empty() {
+                    pane.title = leaf.title.clone();
+                }
+                self.write_remote_start_dir(&pane, leaf.start_dir.as_deref().or(Some(root)));
+            }
+            self.pending_panes.remove(&pane_id);
+            panes.insert(pane_id, pane);
+        }
+        let leaves = joined
+            .into_iter()
+            .filter(|leaf| Some(&leaf.pane_id) != pending_pane.as_ref())
+            .map(|leaf| RestoredRemoteLeaf {
+                focus: focus_target.as_deref() == Some(leaf.pane_id.as_str()),
+                tab_id: leaf.tab_id,
+                pane_id: leaf.pane_id,
+                title: leaf.title,
+                start_dir: leaf.start_dir,
+            })
+            .collect();
+        Some(RestoredRemotePlan {
+            layout: stored.layout.clone(),
+            panes,
+            leaves,
+            focus_pane: focus_target,
+        })
+    }
+
+    /// Replay a workspace's stored remote layout into the active slot. Used by
+    /// `load_workspace_runtime` after a restart or a host reconnect, when no
+    /// live `SpaceRuntime` survived for the workspace.
+    pub(super) fn restore_remote_workspace_layout(
+        &mut self,
+        workspace_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_remote() || self.remote.is_none() {
+            return false;
+        }
+        let Some(host_id) = self.active_host_id() else {
+            return false;
+        };
+        let Some(root) = self.workspaces.active_remote_root().map(str::to_string) else {
+            return false;
+        };
+        let Some(stored) = self.stored_layouts.spaces.get(workspace_id).cloned() else {
+            return false;
+        };
+        let Some(plan) = self.prepare_restored_remote_plan(&stored, &root, None, cx) else {
+            return false;
+        };
+        self.layout = plan.layout;
+        self.panes = plan.panes;
+        self.focus_pending = plan.focus_pane.clone();
+        self.start_restored_remote_plan(&host_id, workspace_id, &root, plan.leaves, cx);
+        true
+    }
+
+    /// Reconnect the leaves of an installed remote space that have no live
+    /// pane. A workspace kept across a host reconnect holds its layout and
+    /// editors but its panes were cleared; switching to it starts one
+    /// connection per leaf. A normal live space has every leaf in `panes`, so
+    /// this is a no-op.
+    pub(super) fn start_missing_remote_panes(
+        &mut self,
+        workspace_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_remote() || self.remote.is_none() {
+            return;
+        }
+        let Some(host_id) = self.active_host_id() else {
+            return;
+        };
+        let Some(root) = self.workspaces.active_remote_root().map(str::to_string) else {
+            return;
+        };
+        let stored = self.stored_layouts.spaces.get(workspace_id).cloned();
+        let active_pane = self.layout.active().and_then(|tab| tab.active_pane.clone());
+        let mut leaves = Vec::new();
+        for tab in &self.layout.tabs {
+            for pane_id in tab.leaves() {
+                if self.panes.contains_key(pane_id) || self.pending_panes.contains(pane_id) {
+                    continue;
+                }
+                let config = stored.as_ref().and_then(|stored| stored.panes.get(pane_id));
+                if config.is_some_and(|pane| pane.local) {
+                    continue;
+                }
+                let title = config.map(|pane| pane.title.clone()).unwrap_or_default();
+                let start_dir = config
+                    .and_then(|pane| pane.cwd.as_ref())
+                    .and_then(|cwd| cwd.to_str())
+                    .filter(|dir| dir.starts_with('/') && !dir.contains(['\0', '\n', '\r']))
+                    .map(str::to_string);
+                leaves.push(RestoredRemoteLeaf {
+                    focus: active_pane.as_deref() == Some(pane_id),
+                    tab_id: tab.id.clone(),
+                    pane_id: pane_id.to_string(),
+                    title,
+                    start_dir,
+                });
+            }
+        }
+        if leaves.is_empty() {
+            return;
+        }
+        for leaf in &leaves {
+            self.pending_panes.insert(leaf.pane_id.clone());
+        }
+        self.start_restored_remote_plan(&host_id, workspace_id, &root, leaves, cx);
+    }
+
+    /// Start one SSH connection per restored pane that still needs one. The
+    /// layout must already be installed so `finish_remote_connection` can find
+    /// its tab/pane.
+    fn start_restored_remote_plan(
+        &mut self,
+        host_id: &str,
+        workspace_id: &str,
+        root: &str,
+        mut leaves: Vec<RestoredRemoteLeaf>,
+        cx: &mut Context<Self>,
+    ) {
+        // The stored active pane resolves the workspace's SFTP backend, so
+        // give its connection a head start over the others.
+        leaves.sort_by_key(|leaf| !leaf.focus);
+        for leaf in leaves {
+            self.start_remote_connection(
+                host_id.to_string(),
+                workspace_id.to_string(),
+                Some(root.to_string()),
+                Some(leaf.start_dir.unwrap_or_else(|| root.to_string())),
+                RemoteInsert::Restore {
+                    pane_id: leaf.pane_id,
+                    tab_id: leaf.tab_id,
+                    title: leaf.title,
+                    focus: leaf.focus,
+                },
+                cx,
+            );
+        }
     }
 
     /// Drop the connection that opened the window when the user picks a
@@ -961,6 +1258,42 @@ impl CobDeckApp {
         cx.notify();
     }
 
+    /// Drop a restored pane whose connection failed. The stored layout keeps
+    /// the tab, so a later reconnect can retry it; the live layout loses only
+    /// the pane that could not land.
+    fn cancel_pending_restore(
+        &mut self,
+        host_id: &str,
+        workspace_id: &str,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_panes.remove(pane_id);
+        if self.active_host_id().as_deref() != Some(host_id) {
+            cx.notify();
+            return;
+        }
+        if self.workspaces.active_id() == Some(workspace_id) {
+            if let Some(tab_id) = self.layout.pane_tab(pane_id).map(|tab| tab.id.clone()) {
+                self.layout.remove_pane(&tab_id, pane_id);
+                if self.layout.tab(&tab_id).is_some_and(|tab| tab.is_empty()) {
+                    self.layout.remove_tab(&tab_id);
+                }
+            }
+            // The failed pane may have been the one holding the workspace's
+            // file backend; try another live pane.
+            self.ensure_remote_workspace(cx);
+        } else if let Some(space) = self.spaces.get_mut(workspace_id)
+            && let Some(tab_id) = space.layout.pane_tab(pane_id).map(|tab| tab.id.clone())
+        {
+            space.layout.remove_pane(&tab_id, pane_id);
+            if space.layout.tab(&tab_id).is_some_and(|tab| tab.is_empty()) {
+                space.layout.remove_tab(&tab_id);
+            }
+        }
+        cx.notify();
+    }
+
     fn start_remote_connection(
         &mut self,
         host_id: String,
@@ -971,8 +1304,14 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         let Some(config) = self.remote_config() else {
-            if let RemoteInsert::Split { new_pane_id, .. } = &target {
-                self.cancel_pending_split(&host_id, &workspace_id, new_pane_id, cx);
+            match &target {
+                RemoteInsert::Split { new_pane_id, .. } => {
+                    self.cancel_pending_split(&host_id, &workspace_id, new_pane_id, cx);
+                }
+                RemoteInsert::Restore { pane_id, .. } => {
+                    self.cancel_pending_restore(&host_id, &workspace_id, pane_id, cx);
+                }
+                RemoteInsert::Tab { .. } => {}
             }
             self.error = Some(
                 self.tr(
@@ -1002,8 +1341,14 @@ impl CobDeckApp {
                     );
                 }
                 Err(error) => {
-                    if let RemoteInsert::Split { new_pane_id, .. } = &target {
-                        this.cancel_pending_split(&host_id, &workspace_id, new_pane_id, cx);
+                    match &target {
+                        RemoteInsert::Split { new_pane_id, .. } => {
+                            this.cancel_pending_split(&host_id, &workspace_id, new_pane_id, cx);
+                        }
+                        RemoteInsert::Restore { pane_id, .. } => {
+                            this.cancel_pending_restore(&host_id, &workspace_id, pane_id, cx);
+                        }
+                        RemoteInsert::Tab { .. } => {}
                     }
                     if this.active_host_id().as_deref() == Some(host_id.as_str())
                         && this.workspaces.active_id() == Some(workspace_id.as_str())
@@ -1033,8 +1378,14 @@ impl CobDeckApp {
         // wrong host's layout.
         if self.active_host_id().as_deref() != Some(host_id) {
             session.terminal.kill();
-            if let RemoteInsert::Split { new_pane_id, .. } = &target {
-                self.pending_panes.remove(new_pane_id);
+            match &target {
+                RemoteInsert::Split { new_pane_id, .. } => {
+                    self.pending_panes.remove(new_pane_id);
+                }
+                RemoteInsert::Restore { pane_id, .. } => {
+                    self.pending_panes.remove(pane_id);
+                }
+                RemoteInsert::Tab { .. } => {}
             }
             return;
         }
@@ -1042,16 +1393,23 @@ impl CobDeckApp {
         if !active && !self.spaces.contains_key(workspace_id) {
             // The workspace was closed while the connection was opening.
             session.terminal.kill();
-            if let RemoteInsert::Split { new_pane_id, .. } = &target {
-                self.pending_panes.remove(new_pane_id);
+            match &target {
+                RemoteInsert::Split { new_pane_id, .. } => {
+                    self.pending_panes.remove(new_pane_id);
+                }
+                RemoteInsert::Restore { pane_id, .. } => {
+                    self.pending_panes.remove(pane_id);
+                }
+                RemoteInsert::Tab { .. } => {}
             }
             return;
         }
         let pane_id = match &target {
             RemoteInsert::Tab { .. } => self.fresh_pane_id(),
             RemoteInsert::Split { new_pane_id, .. } => new_pane_id.clone(),
+            RemoteInsert::Restore { pane_id, .. } => pane_id.clone(),
         };
-        let (pane_id, pane) = self.build_remote_pane(pane_id, cx, session, root);
+        let (pane_id, mut pane) = self.build_remote_pane(pane_id, cx, session, root);
         self.write_remote_start_dir(&pane, start_dir.as_deref());
 
         match target {
@@ -1118,6 +1476,54 @@ impl CobDeckApp {
                     }
                 } else {
                     pane.session.kill();
+                }
+                cx.notify();
+            }
+            RemoteInsert::Restore {
+                pane_id,
+                tab_id,
+                title,
+                focus,
+            } => {
+                // The stored layout already owns the tab/split; this only
+                // supplies the session. Keep a stored pane label when there is
+                // one, otherwise the shell title generated above stands.
+                if !title.trim().is_empty() {
+                    pane.title = title;
+                }
+                if active {
+                    if self.layout.pane_tab(&pane_id).is_some() {
+                        self.panes.insert(pane_id.clone(), pane);
+                        self.pending_panes.remove(&pane_id);
+                        if focus
+                            && self.layout.active_tab.as_deref() == Some(tab_id.as_str())
+                            && self
+                                .layout
+                                .active()
+                                .and_then(|tab| tab.active_pane.as_deref())
+                                .is_none_or(|active| active == pane_id.as_str())
+                        {
+                            self.focus_pending = Some(pane_id.clone());
+                        }
+                        self.ensure_remote_workspace(cx);
+                        self.persist_layouts(cx);
+                    } else {
+                        // The user closed the tab while it was connecting.
+                        pane.session.kill();
+                        self.pending_panes.remove(&pane_id);
+                    }
+                } else if let Some(space) = self.spaces.get_mut(workspace_id) {
+                    if space.layout.pane_tab(&pane_id).is_some() {
+                        space.panes.insert(pane_id.clone(), pane);
+                        self.pending_panes.remove(&pane_id);
+                        self.persist_layouts(cx);
+                    } else {
+                        pane.session.kill();
+                        self.pending_panes.remove(&pane_id);
+                    }
+                } else {
+                    pane.session.kill();
+                    self.pending_panes.remove(&pane_id);
                 }
                 cx.notify();
             }
@@ -1974,6 +2380,39 @@ fn connect_remote_session(
     rx
 }
 
+/// Collect the leaves of a stored space that a remote window can replay.
+///
+/// A pane that was still connecting when the layout was snapshotted has no
+/// config entry; it is restored as a remote pane at the workspace root. A
+/// local pane is refused: local and SSH panes never share a window.
+fn restored_remote_leaves(stored: &StoredSpace) -> Option<Vec<StoredRemoteLeaf>> {
+    if stored.layout.tabs.is_empty() {
+        return None;
+    }
+    let mut leaves = Vec::new();
+    for tab in &stored.layout.tabs {
+        for pane_id in tab.leaves() {
+            let config = stored.panes.get(pane_id);
+            if config.is_some_and(|pane| pane.local) {
+                return None;
+            }
+            let title = config.map(|pane| pane.title.clone()).unwrap_or_default();
+            let start_dir = config
+                .and_then(|pane| pane.cwd.as_ref())
+                .and_then(|cwd| cwd.to_str())
+                .filter(|dir| dir.starts_with('/') && !dir.contains(['\0', '\n', '\r']))
+                .map(str::to_string);
+            leaves.push(StoredRemoteLeaf {
+                tab_id: tab.id.clone(),
+                pane_id: pane_id.to_string(),
+                title,
+                start_dir,
+            });
+        }
+    }
+    (!leaves.is_empty()).then_some(leaves)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2024,6 +2463,73 @@ mod tests {
         assert_eq!(shell_basename("-zsh"), "zsh");
         assert_eq!(shell_basename("bash"), "bash");
         assert_eq!(shell_basename(""), "sh");
+    }
+
+    fn stored_space(panes: &[(&str, bool, Option<&str>)]) -> StoredSpace {
+        let mut layout = Layout::new();
+        let mut stored_panes = HashMap::new();
+        for (index, &(pane_id, local, cwd)) in panes.iter().enumerate() {
+            layout.add_tab(TabLayout::new(
+                format!("t-{index}"),
+                format!("{}", index + 1),
+                pane_id.to_string(),
+            ));
+            stored_panes.insert(
+                pane_id.to_string(),
+                StoredPane {
+                    title: format!("title-{pane_id}"),
+                    local,
+                    cwd: cwd.map(PathBuf::from),
+                    program: None,
+                    args: Vec::new(),
+                    ssh: None,
+                },
+            );
+        }
+        StoredSpace {
+            layout,
+            panes: stored_panes,
+        }
+    }
+
+    #[test]
+    fn stored_remote_leaves_keep_order_titles_and_start_dirs() {
+        let stored = stored_space(&[
+            ("p1", false, Some("/srv/app")),
+            ("p2", false, Some("not/absolute")),
+        ]);
+        let leaves = restored_remote_leaves(&stored).expect("remote layout");
+        assert_eq!(leaves.len(), 2);
+        assert_eq!(leaves[0].pane_id, "p1");
+        assert_eq!(leaves[0].tab_id, "t-0");
+        assert_eq!(leaves[0].title, "title-p1");
+        assert_eq!(leaves[0].start_dir.as_deref(), Some("/srv/app"));
+        assert_eq!(leaves[1].pane_id, "p2");
+        // A relative path is not a remote working directory.
+        assert_eq!(leaves[1].start_dir, None);
+    }
+
+    #[test]
+    fn stored_remote_leaves_refuse_a_local_pane() {
+        let stored = stored_space(&[("p1", false, None), ("p2", true, None)]);
+        assert!(restored_remote_leaves(&stored).is_none());
+    }
+
+    #[test]
+    fn stored_remote_leaves_treat_a_missing_config_as_remote() {
+        let mut stored = stored_space(&[("p1", false, None)]);
+        stored.panes.clear();
+        let leaves = restored_remote_leaves(&stored).expect("the layout still restores");
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].pane_id, "p1");
+        assert_eq!(leaves[0].title, "");
+        assert_eq!(leaves[0].start_dir, None);
+    }
+
+    #[test]
+    fn stored_remote_leaves_need_at_least_one_pane() {
+        let stored = StoredSpace::default();
+        assert!(restored_remote_leaves(&stored).is_none());
     }
 
     #[test]

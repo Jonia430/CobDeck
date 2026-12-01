@@ -267,6 +267,6 @@ UI：
 
 - `crates/cob-ssh/src/lib.rs`：`connect_session`（`:656`）、`SshControl`（`:317`）、通道预算（`:338`）、SFTP 缓存（`:558`）、`shutdown`（`:598`）、keepalive 配置（`:687`）。
 - `apps/desktop/src/app/remote.rs`：tab（`:579`）、分屏（`:603`）、工作区安装（`:424`）、`ensure_remote_workspace`（`:906`）、连接工厂（`:1671`）。
-- `apps/desktop/src/app/workspaces.rs`：切换（`:440`）、远程恢复限制（`:408`）、按 pane 目录开工作区（`:741`）。
+- `apps/desktop/src/app/workspaces.rs`：切换、远程布局重放入口（`load_workspace_runtime` → `restore_remote_workspace_layout` / `start_missing_remote_panes`）、按 pane 目录开工作区。
 - `crates/cob-agent/src/process.rs`：`PS_COMMAND`（`:66`）、`identify_agent`（`:140`）、`identify_agent_from_ps`（`:187`）、`probe_root`（`:250`）。
 - `docs/ARCHITECTURE.md:167-176`、`docs/AGENT-STATUS.md:66-95`、`CLAUDE.md` “SSH and remote windows”。

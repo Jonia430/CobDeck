@@ -634,14 +634,19 @@ impl CobDeckApp {
         if let Some(space) = self.spaces.remove(id) {
             space.install(self);
             self.active_editor = self.active_editor.min(self.editors.len().saturating_sub(1));
+            if self.is_remote() {
+                // The workspace kept its layout and editors across a host
+                // reconnect, but its panes need fresh connections.
+                self.start_missing_remote_panes(id, cx);
+            }
             return true;
         }
         if self.is_remote() {
-            // Remote layouts are not replayed after a reconnect: every pane
-            // needs a fresh authenticated connection, and the window itself
-            // only exists because one is already open. A remote workspace
-            // starts with one tab in `switch_workspace`.
-            return false;
+            // No live space for this workspace: after a restart or a host
+            // reconnect only the stored layout remains. Replay it and open one
+            // connection per pane. A live space is installed above and keeps
+            // its running shells.
+            return self.restore_remote_workspace_layout(id, cx);
         }
         if let Some(stored) = self.stored_layouts.spaces.get(id).cloned() {
             return self.restore_stored_layout(stored, window, cx);
