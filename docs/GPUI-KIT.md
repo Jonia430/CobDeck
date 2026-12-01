@@ -1,13 +1,14 @@
 # gpui-kit 复用评估
 
-更新于 2026-11-29。**KIT-1 已落地**：`gpui-base 0.11.0` 已接入，Markdown 预览改由 `TextView` 渲染；KIT-2/KIT-3 仍是计划。状态约定沿用 [REQUIREMENTS-2026-11-27.md](REQUIREMENTS-2026-11-27.md)：`待确认` / `待办` / `进行中` / `已完成` / `不实施` / `待讨论`。
+更新于 2026-12-01。**KIT-1 已落地**：`gpui-base 0.11.0` 已接入，Markdown 预览改由 `TextView` 渲染；KIT-2/KIT-3 仍是计划；KIT-5（1.0 UI 层全面改用 gpui-kit）2026-12-01 记入待办。状态约定沿用 [REQUIREMENTS-2026-11-27.md](REQUIREMENTS-2026-11-27.md)：`待确认` / `待办` / `进行中` / `已完成` / `不实施` / `待讨论`。
 
 结论先行：
 
 - **Markdown 预览可以直接换**（KIT-1，唯一低风险高收益项）。
 - **编辑器语法高亮已有扫描器实现**（ED-4，2026-11-28）；跨行状态或 LSP 成为瓶颈时，再只借 highlighter（KIT-2），不动 buffer / undo / cursor。
 - **编辑器整体迁移可做但属于立项评估**（KIT-3），换的是模型，不是控件。
-- **diff、dock/layout、FILES/SCM/SEARCH 行、文本框不替换**（KIT-4）。
+- **diff、dock/layout、FILES/SCM/SEARCH 行、文本框不替换**（KIT-4，0.x 现状）。
+- **1.0 方向（KIT-5，待办）**：用户 2026-12-01 提出 1.0 版本 UI 层全面改用 gpui-kit 现有组件；落地前需重新立项，逐项复核 KIT-4 与本文 §三 的结论。
 
 ## 一、当前状况
 
@@ -100,6 +101,13 @@
 - **FILES / SCM / SEARCH 行**：revision 缓存、prepaint 命中、`kit::fill` 玻璃规则。
 - **单元格文本输入**：IME 规则与 `ui/text_field.rs` 强绑定。
 - **终端渲染**：`Frame` 快照与 `cob-term` 契约，与组件库无关。
+
+### KIT-5 1.0 UI 层全面改用 gpui-kit 组件（待办）
+
+- **状态**：待办（2026-12-01，用户提出 1.0 重构方向）。范围、优先级、迁移顺序与验收标准均待立项。
+- **需求**：1.0 版本重构时，UI 层全面使用 gpui-kit（`gpui-base` / `gpui-component`）现有组件，替换自建控件与逐模块手写的交互样式。
+- **与既有结论的关系**：§三 与 KIT-4 的「不替换」结论按 0.x 现状记录，KIT-5 不默认推翻。立项时逐项复核 diff、dock/layout、FILES/SCM/SEARCH 行、文本框、终端渲染，以及 §二 的主题映射、毛玻璃、IME 与性能契约；任何一项无法在不改变现有产品语义与用户数据的前提下通过，就保留自建实现并在本文写明原因。
+- **立项前必须产出**：组件对照清单（每个自建控件 → gpui-kit 组件或保留）、迁移顺序（低风险叶子控件先行）、每阶段验收（主题映射、毛玻璃、IME、帧预算、键盘所有权、`interaction_styling_lives_in_kit` 审计）与回退方案（单点替换或 feature flag，不改变状态文件与用户数据）。
 
 ## 五、风险与依赖
 
