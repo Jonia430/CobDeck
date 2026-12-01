@@ -1209,11 +1209,12 @@ impl TerminalView {
     }
 
     fn copy_visible(&mut self, cx: &mut Context<Self>) {
-        if let Some(frame) = &self.frame {
-            let text = self
-                .selection
-                .and_then(|selection| selected_text(frame, selection))
-                .unwrap_or_else(|| frame.visible_text());
+        if let Some(frame) = &self.frame
+            && let Some(text) = match self.selection {
+                Some(selection) => selected_text(frame, selection),
+                None => Some(frame.visible_text()),
+            }
+        {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
         if self.style.selection_action == TerminalSelectionAction::CopyAndClear
@@ -1552,10 +1553,10 @@ impl TerminalView {
                 return;
             }
         }
-        let modes = self
+        let (modes, display_offset, history_size) = self
             .frame
             .as_ref()
-            .map(|frame| frame.modes)
+            .map(|frame| (frame.modes, frame.display_offset, frame.history_size))
             .unwrap_or_default();
         let Some((row, col)) = self.cell_at(event.position, window) else {
             return;
@@ -1587,8 +1588,14 @@ impl TerminalView {
             return;
         }
         self.selection = Some(Selection {
-            start: (row, col),
-            end: (row, col),
+            start: (
+                Selection::viewport_row(row, display_offset, history_size),
+                col,
+            ),
+            end: (
+                Selection::viewport_row(row, display_offset, history_size),
+                col,
+            ),
         });
         self.selecting = true;
         cx.notify();
@@ -1649,11 +1656,16 @@ impl TerminalView {
             return;
         }
         if let Some((row, col)) = self.cell_at(event.position, window) {
+            let Some(frame) = self.frame.as_ref() else {
+                return;
+            };
+            let content_row =
+                Selection::viewport_row(row, frame.display_offset, frame.history_size);
             if let Some(selection) = self.selection.as_mut() {
                 // Pointer events arrive far faster than cells change, and each
                 // notify repaints the whole window on a software renderer.
-                if selection.end != (row, col) {
-                    selection.end = (row, col);
+                if selection.end != (content_row, col) {
+                    selection.end = (content_row, col);
                     cx.notify();
                 }
             }
@@ -2674,7 +2686,7 @@ fn middle_click_action(
     }
 }
 
-/// Viewport selection for a scrollback match at the given display offset, or
+/// Scrollback-stable selection for a match at the given display offset, or
 /// `None` when the match is entirely outside the painted viewport.
 ///
 /// The Ghostty backend reports matches that span a soft-wrapped row boundary;
@@ -2685,20 +2697,23 @@ fn selection_for_match(frame: &Frame, hit: SearchMatch, offset: usize) -> Option
     if rows == 0 || cols == 0 {
         return None;
     }
-    let start_row = hit.line + offset as i32;
-    let end_row = hit.end_line.max(hit.line) + offset as i32;
-    if end_row < 0 || start_row >= rows as i32 {
+    let history = frame.history_size as isize;
+    let start_row = hit.line as isize + history;
+    let end_row = hit.end_line.max(hit.line) as isize + history;
+    let visible_start = history - offset as isize;
+    let visible_end = visible_start + rows as isize - 1;
+    if end_row < visible_start || start_row > visible_end {
         return None;
     }
-    let start = if start_row < 0 {
-        (0, 0)
+    let start = if start_row < visible_start {
+        (visible_start, 0)
     } else {
-        (start_row as usize, hit.start_col.min(cols - 1))
+        (start_row, hit.start_col.min(cols - 1))
     };
-    let end = if end_row >= rows as i32 {
-        (rows - 1, cols - 1)
+    let end = if end_row > visible_end {
+        (visible_end, cols - 1)
     } else {
-        (end_row as usize, hit.end_col.min(cols - 1))
+        (end_row, hit.end_col.min(cols - 1))
     };
     Some(Selection { start, end })
 }
@@ -2719,12 +2734,22 @@ fn match_scroll_offset(frame: &Frame, hit: SearchMatch) -> usize {
 }
 
 fn selected_text(frame: &Frame, selection: Selection) -> Option<String> {
-    let selection = selection.normalized();
+    if frame.rows == 0 {
+        return None;
+    }
+    let selection = selection
+        .to_viewport(frame.display_offset, frame.history_size)
+        .normalized();
+    // The anchor can be partly or wholly outside the current viewport. Only
+    // cells that the frame can still read contribute to the copied text.
+    let first_row = selection.start.0.max(0);
+    let last_row = selection.end.0.min(frame.rows as isize - 1);
+    if first_row > last_row {
+        return None;
+    }
     let mut rows = Vec::new();
-    for row in selection.start.0..=selection.end.0 {
-        if row >= frame.rows as usize {
-            break;
-        }
+    for row in first_row..=last_row {
+        let frame_row = row as usize;
         let start = if row == selection.start.0 {
             selection.start.1
         } else {
@@ -2737,7 +2762,7 @@ fn selected_text(frame: &Frame, selection: Selection) -> Option<String> {
         };
         let mut line = String::new();
         for col in start..=end {
-            if let Some(cell) = frame.cell(row, col) {
+            if let Some(cell) = frame.cell(frame_row, col) {
                 line.push_str(&cell.text());
             }
         }
@@ -3456,8 +3481,8 @@ mod tests {
         assert_eq!(
             selection_for_match(&frame, hit, 5),
             Some(Selection {
-                start: (3, 4),
-                end: (3, 6),
+                start: (-2, 4),
+                end: (-2, 6),
             })
         );
         // Outside the painted viewport.
@@ -3545,6 +3570,51 @@ mod tests {
         };
         assert_eq!(
             selected_text(&frame, reversed).as_deref(),
+            Some("world\nsecond")
+        );
+    }
+
+    #[test]
+    fn a_selection_anchor_follows_viewport_scroll_and_output() {
+        let frame = frame_with(&["zero", "hello world", "second line"]);
+        let history = 100;
+        let anchor = Selection {
+            start: (Selection::viewport_row(1, frame.display_offset, history), 6),
+            end: (Selection::viewport_row(2, frame.display_offset, history), 5),
+        };
+
+        // Scrolling two lines up moves the same anchor down two viewport rows.
+        // `history_size` is unchanged because no output arrived.
+        let after_scroll = anchor.to_viewport(2, 100);
+        assert_eq!(after_scroll.start.0, 3);
+        assert_eq!(after_scroll.end.0, 4);
+
+        // One output line moves the text into history and advances both offset
+        // and history size by one; its viewport position must stay put.
+        let after_output = anchor.to_viewport(3, 101);
+        assert_eq!(after_output.start.0, 3);
+        assert_eq!(after_output.end.0, 4);
+    }
+
+    #[test]
+    fn selected_text_reads_the_same_cells_after_scrolling() {
+        let mut frame = frame_with(&["older", "hello world", "second line", "prompt"]);
+        frame.history_size = 4;
+        frame.display_offset = 1;
+        let selection = Selection {
+            start: (4, 6),
+            end: (5, 5),
+        };
+        assert_eq!(
+            selected_text(&frame, selection).as_deref(),
+            Some("world\nsecond")
+        );
+
+        let mut scrolled = frame_with(&["another", "older", "hello world", "second line"]);
+        scrolled.history_size = 4;
+        scrolled.display_offset = 2;
+        assert_eq!(
+            selected_text(&scrolled, selection).as_deref(),
             Some("world\nsecond")
         );
     }

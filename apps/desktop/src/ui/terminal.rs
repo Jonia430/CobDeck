@@ -15,8 +15,10 @@ use gpui::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
-    pub start: (usize, usize),
-    pub end: (usize, usize),
+    /// Scrollback-stable grid lines. Unlike viewport rows, these do not change
+    /// when the user scrolls or terminal output moves lines into history.
+    pub start: (isize, usize),
+    pub end: (isize, usize),
 }
 
 impl Selection {
@@ -31,9 +33,28 @@ impl Selection {
         }
     }
 
-    pub fn contains(self, row: usize, col: usize) -> bool {
+    /// Shift viewport rows by `delta`. Positive values move them downwards.
+    pub fn shifted_rows(self, delta: isize) -> Self {
+        Self {
+            start: (self.start.0.saturating_add(delta), self.start.1),
+            end: (self.end.0.saturating_add(delta), self.end.1),
+        }
+    }
+
+    /// Map scrollback-stable rows to the current frame's viewport rows.
+    pub fn to_viewport(self, display_offset: usize, history_size: usize) -> Self {
+        self.shifted_rows(display_offset as isize - history_size as isize)
+    }
+
+    /// Convert a row in the current viewport to a scrollback-stable row.
+    pub fn viewport_row(row: usize, display_offset: usize, history_size: usize) -> isize {
+        row as isize - display_offset as isize + history_size as isize
+    }
+
+    /// Whether this viewport-relative selection contains a visible cell.
+    pub fn contains_viewport(self, row: usize, col: usize) -> bool {
         let selection = self.normalized();
-        let position = (row, col);
+        let position = (row as isize, col);
         position >= selection.start && position <= selection.end
     }
 }
@@ -306,7 +327,9 @@ impl Element for TerminalElement {
         let frame = self.frame.clone();
         let cell_w = self.cell_width;
         let line_h = self.line_height;
-        let selection = self.selection;
+        let selection = self
+            .selection
+            .map(|selection| selection.to_viewport(frame.display_offset, frame.history_size));
         // Shape only the rows that changed since the last paint. The cache
         // borrow ends before the row loop so painting can borrow it again.
         {
@@ -667,7 +690,7 @@ fn palette_bg(
     selection: Option<Selection>,
     selection_bg: Rgb,
 ) -> Option<Rgb> {
-    if selection.is_some_and(|selection| selection.contains(row, col)) {
+    if selection.is_some_and(|selection| selection.contains_viewport(row, col)) {
         return Some(selection_bg);
     }
     frame
