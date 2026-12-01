@@ -173,7 +173,7 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 
 - 工作区根是远程绝对路径，列表和布局存到 `state.json` 同级的 `remote/<user>@<host>-<port>/`；
 - 窗口打开时优先复用该主机上次 active 的 workspace；主机还没有工作区时才用登录 shell 的 `pwd`（`~`）作为第一个 workspace，不自动弹选择器，只有该目录无法通过 SFTP 规范化时才回退到远程文件夹选择器。连接本身放进 `pending_remote_session`，填入该 workspace 保存布局的 active pane（新 workspace 则是第一个 tab），不额外建一条连接；workspace 根与登录目录不同时，这条 shell 会收到一行 `cd` 进入启动目录；
-- 远程 workspace 的 tab/分屏布局在启动或主机重连时重放：保存的 layout 直接安装，初始连接填一个 leaf，其余 leaf 各调用一次 `connect_session`（`RemoteInsert::Restore`）并先显示“连接中…”；tab 标题、分屏比例、active tab/pane 保留，pane 从 workspace 根启动。后台 workspace 保留布局和编辑器，重连时只丢弃旧连接的 pane，切回时由 `start_missing_remote_panes` 逐 leaf 重连；
+- 远程 workspace 的 tab/分屏布局在启动或主机重连时重放：保存的 layout 直接安装，初始连接填一个 leaf，其余 leaf 各调用一次 `connect_session`（`RemoteInsert::Restore`）并先显示“连接中…”；tab 标题、分屏比例、active tab/pane 保留，pane 从保存的 cwd（没有则 workspace 根）启动。cwd 由远程 agent 的同一份进程探测顺带读取（`ProcessObservation::shell_pid` + `shell_cwd_for_pid`），写入 `SessionHandle::reported_cwd`，布局快照时存进 `layouts.json`。后台 workspace 保留布局和编辑器，重连时只丢弃旧连接的 pane，切回时由 `start_missing_remote_panes` 逐 leaf 重连；
 - 之后每个 tab/分屏各自调用 `connect_session`（复用窗口的 `SshConfig`，其中包含内存中的认证材料），因此仍然满足“一个连接只有一个登录 shell”，`probe_agent` 的 sshd 进程树不会被同一连接上的其他 shell 污染；
 - 新 tab 建立自己的 SSH 连接后进入 workspace 根；分屏先通过源 pane 的连接探测其交互 shell 的当前目录（`PS_COMMAND` 先取 `pgid,sid,tpgid,tty`，按终端的**前台进程组**向上找到用户正在输入的交互 shell——兼容 `csh -c csh` 这类登录包装壳和前台命令/管道；`ps` 不支持这些列时回退到树形规则；再 `readlink /proc/<pid>/cwd`，或 `lsof`/`pwdx`），探测与新连接并行，新连接随后进入探测目录；探测失败时回退到 workspace 根并提示。窗格标题栏的 **以此目录打开工作区** 复用同一探测和超时预算，并支持 sshd 与非 shell 登录包装进程之间的嵌套 shell；快速打开在探测失败时不回退到 workspace 根，而是显示错误，避免在 pane 已 `cd` 后误开 `~`；
 - `ensure_remote_workspace` 为活动 pane 建立 `RemoteFs` 并同步 FILES/GIT/Agent；窗口级 `control` 只用于远程目录选择器的 `list_remote_dirs` / `canonical_remote_dir`，避免新工作区首个 tab 尚未连上时选择器不可用；
@@ -211,7 +211,7 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 
 启动时 `main` 读取该文件。remote 模式先打开一个本地加载窗口（不初始化本地 session），从 `ssh-sessions.json` 取回该主机的 profile 并解密 `cob-secret` 凭据，在 Tokio runtime 中连接并读取 `pwd`：
 
-- 成功：打开远程窗口，跳过文件夹选择器，用 `remote/<user>@<host>-<port>/state.json` 的 active workspace 作为目标；重放该 workspace 保存的 tab/分屏布局，初始连接填入 active pane，其余 pane 各建一条连接（必要时 `cd` 到 workspace 根），随后移除本地加载窗口。保存的 `hosts` 里其余主机只注册为「未连接」行，不发起连接（恢复一个 3 主机窗口只做 1 次初始握手；其他 pane 的连接是该布局需要的）；
+- 成功：打开远程窗口，跳过文件夹选择器，用 `remote/<user>@<host>-<port>/state.json` 的 active workspace 作为目标；重放该 workspace 保存的 tab/分屏布局，初始连接填入 active pane，其余 pane 各建一条连接（必要时 `cd` 到保存的启动目录），随后移除本地加载窗口。保存的 `hosts` 里其余主机只注册为「未连接」行，不发起连接（恢复一个 3 主机窗口只做 1 次初始握手；其他 pane 的连接是该布局需要的）；
 - 取消或失败：加载窗口转为普通本地窗口（恢复本地布局/编辑器），SSH 表单预填主机信息；没有保存密码时直接要求补密码。
 
 加载窗口的 `Drop` 在恢复未完成时跳过本地状态写入，避免空 editor 列表覆盖真实的本地状态。

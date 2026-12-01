@@ -541,6 +541,10 @@ impl CobDeckApp {
                         let Some(handle) = weak.upgrade() else {
                             break;
                         };
+                        // The snapshot already names the interactive shell;
+                        // read its cwd so a restored pane can start where the
+                        // user left it. This is one extra exec per probe.
+                        let shell_pid = observation.shell_pid;
                         if let Some(running_processes) = observation.running_processes {
                             handle.observe_process_activity(ProcessActivity::observed(
                                 running_processes,
@@ -588,6 +592,13 @@ impl CobDeckApp {
                             announced = None;
                             idle_probes = idle_probes.saturating_add(1);
                             handle.set_agent_from_process(None);
+                        }
+                        if let Some(shell_pid) = shell_pid
+                            && let Some(cwd) = control
+                                .shell_cwd_for_pid(shell_pid, Duration::from_secs(4), 4096)
+                                .await
+                        {
+                            handle.report_cwd(PathBuf::from(cwd));
                         }
                     }
                     // A failed or truncated probe says nothing about the

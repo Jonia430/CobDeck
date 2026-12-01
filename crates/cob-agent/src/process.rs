@@ -94,6 +94,10 @@ pub struct ProcessObservation {
     /// `None` when multiple session-like children make the interactive branch
     /// ambiguous; agent attribution still works from the same snapshot.
     pub running_processes: Option<usize>,
+    /// The pane's interactive shell in this snapshot, when it could be
+    /// identified. The remote cwd probe reads this PID's `/proc/<pid>/cwd` so
+    /// a restored pane can start in the directory the user left.
+    pub shell_pid: Option<u32>,
 }
 
 /// One process from a platform snapshot.
@@ -269,6 +273,7 @@ pub fn observe_processes_from_ps(
     Some(ProcessObservation {
         agent: identify_agent(root, &processes, registry),
         running_processes,
+        shell_pid: interactive_shell,
     })
 }
 
@@ -1071,6 +1076,11 @@ mod tests {
         let observation =
             observe_processes_from_ps(&output, &registry()).expect("trusted process snapshot");
         assert_eq!(observation.running_processes, Some(0));
+        assert_eq!(
+            observation.shell_pid,
+            Some(901),
+            "the snapshot names the shell whose cwd the remote probe reads"
+        );
         assert!(observation.agent.is_none());
     }
 

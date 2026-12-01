@@ -53,7 +53,7 @@ C:\msys64\usr\bin\pacman.exe -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-b
 
 ## 当前边界
 
-完整列表见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)：编辑器选择仍较基础；远程 tab/分屏布局会恢复；ProxyJump / `Match` 未支持；SSH 不支持 SSH Agent；远程删除不可恢复；SFTP 批量上传/下载入口已移除。
+完整列表见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)：编辑器选择仍较基础；远程 tab/分屏布局和 pane 目录会恢复（目录来自周期探测，可能滞后几秒）；ProxyJump / `Match` 未支持；SSH 不支持 SSH Agent；远程删除不可恢复；SFTP 批量上传/下载入口已移除。
 
 ## 路线图
 

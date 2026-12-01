@@ -242,6 +242,13 @@ impl SessionHandle {
             .or_else(|| self.shell_pid.and_then(crate::process::current_dir))
     }
 
+    /// Record a cwd learned out of band, such as the remote shell-cwd probe
+    /// reusing the agent process snapshot. The actor's OSC scanner writes the
+    /// same slot when a shell reports its directory itself.
+    pub fn report_cwd(&self, path: PathBuf) {
+        *self.reported_cwd.lock() = Some(path);
+    }
+
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
         let _ = self.cmd.send(Command::Write(bytes.into()));
     }

@@ -586,6 +586,18 @@ impl SshControl {
             log::warn!("remote shell cwd: could not identify the pane's interactive shell");
             return None;
         };
+        self.shell_cwd_for_pid(shell_pid, timeout, max_output).await
+    }
+
+    /// Read one known process's current directory. The caller usually already
+    /// has a process snapshot (the remote agent probe exposes its interactive
+    /// shell PID), so this is one extra exec instead of another full `ps`.
+    pub async fn shell_cwd_for_pid(
+        &self,
+        shell_pid: u32,
+        timeout: Duration,
+        max_output: usize,
+    ) -> Option<String> {
         let command = format!(
             "sh -c 'readlink /proc/{shell_pid}/cwd 2>/dev/null || \
              lsof -a -p {shell_pid} -d cwd -Fn 2>/dev/null || \

@@ -4459,7 +4459,14 @@ fn snapshot_space(layout: &Layout, panes: &HashMap<String, PaneRuntime>) -> Stor
                 StoredPane {
                     title: pane.title.clone(),
                     local: pane.kind == SessionKind::Local,
-                    cwd: pane.cwd.clone(),
+                    // A remote pane has no local process cwd; the SSH agent
+                    // probe reports the interactive shell's directory. Store
+                    // it so a restored pane starts where the user left it.
+                    cwd: if pane.ssh_control.is_some() {
+                        pane.session.current_dir()
+                    } else {
+                        pane.cwd.clone()
+                    },
                     program: pane.program.clone(),
                     args: pane.args.clone(),
                     ssh: pane.ssh_control.as_ref().and_then(|control| {
