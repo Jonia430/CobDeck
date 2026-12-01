@@ -226,7 +226,7 @@ impl CobDeckApp {
                     } else if content.text == editor.text {
                         // The metadata moved but the bytes did not (a `touch`,
                         // or a save that raced us). Keep the buffer and its
-                        // undo/folds; only refresh the write precondition.
+                        // undo history; only refresh the write precondition.
                         let text = std::mem::take(&mut content.text);
                         if editor.dirty() {
                             editor.set_original(text);
@@ -284,10 +284,9 @@ impl CobDeckApp {
             }
         }
         if reloaded {
-            // The replacement is a fresh `OpenFile`; drop both projections so
-            // the next frame rebuilds them from the new text.
+            // The replacement is a fresh `OpenFile`; drop the projection so
+            // the next frame rebuilds it from the new text.
             *self.editor_lines_cache.borrow_mut() = None;
-            *self.editor_folds_cache.borrow_mut() = None;
         }
         if changed || reloaded {
             // The GIT panel and Quick Diff marks read the same work tree; keep

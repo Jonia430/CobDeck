@@ -1332,8 +1332,6 @@ fn orphan_from_backup(entry: BackupEntry, root: Option<&Path>) -> OpenFile {
         undo: Vec::new(),
         redo: Vec::new(),
         version: 0,
-        folded: HashSet::new(),
-        fold_revision: 0,
         preview: false,
         tab_preview: false,
         external_change: None,

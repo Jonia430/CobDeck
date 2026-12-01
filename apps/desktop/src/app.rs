@@ -81,7 +81,7 @@ mod workspaces;
 
 use self::columns::{ColumnViews, FilesUiState};
 use self::connections::Connections;
-use self::editor::{EditorFoldModel, EditorLineIndex};
+use self::editor::EditorLineIndex;
 use self::editor_model::*;
 use self::image_model::*;
 use self::nav::*;
@@ -163,13 +163,8 @@ const MIN_TERMINAL_WIDTH: f32 = 160.0;
 // a mouse position back to a line/column.
 const EDITOR_LINE_HEIGHT: f32 = 18.0;
 const EDITOR_PADDING: f32 = 8.0;
-// Line numbers, the Quick Diff marker and the fold chevron share this gutter;
-// it grew from 44 px so six-digit line numbers (the 100,000-line render cap)
-// keep their column next to the chevron and marker.
-const EDITOR_GUTTER: f32 = 68.0;
+const EDITOR_GUTTER: f32 = 44.0;
 const EDITOR_CHAR_WIDTH: f32 = 7.2;
-// Hit area of the fold chevron at the left of the gutter.
-const EDITOR_FOLD_ARROW_WIDTH: f32 = 10.0;
 
 // Row heights of the virtualised dock lists. A painted row and the empty
 // placeholder a `uniform_list` uses for an out-of-range index must share one
@@ -2639,10 +2634,6 @@ pub struct CobDeckApp {
     /// carries the `(tab, revision)` it was built for, so a repaint compares two
     /// integers instead of re-scanning the buffer to decide whether to reuse it.
     editor_lines_cache: RefCell<Option<(String, Rc<EditorLineIndex>)>>,
-    /// Foldable ranges and the visible-line projection for the last painted
-    /// buffer. Keyed on the buffer's `(tab, version, language)` and on
-    /// `OpenFile::fold_revision`, so toggling a fold rebuilds only the rows.
-    editor_folds_cache: RefCell<Option<Rc<EditorFoldModel>>>,
     /// Whether this window is active. The remote-editor poll slows to a
     /// 10-second idle cadence in the background; activation checks the active
     /// tab immediately.
@@ -3249,7 +3240,6 @@ impl CobDeckApp {
             editor_scrollbar_horizontal_generation: 0,
             markdown_cache: markdown::PreviewCache::default(),
             editor_lines_cache: RefCell::new(None),
-            editor_folds_cache: RefCell::new(None),
             remote_editor_window_active: false,
             remote_editor_activation: None,
             editor_char_width: EDITOR_CHAR_WIDTH,
@@ -4780,14 +4770,6 @@ fn replace_editor_text(
     if record_history {
         push_undo(file);
     }
-    // Fold offsets describe the old buffer; adjust them before replacing it.
-    // A whole-buffer replacement (Format JSON) invalidates every fold instead
-    // of trying to describe the reformat as an edit.
-    if start == 0 && end == file.text.len() {
-        file.clear_folds();
-    } else {
-        file.adjust_folds_for_edit(start, end, text.len(), text.matches('\n').count());
-    }
     file.text.replace_range(start..end, text);
     file.cursor = start + text.len();
     file.selection_anchor = None;
@@ -4824,7 +4806,6 @@ fn undo_edit(file: &mut OpenFile) {
         return;
     };
     file.redo.push((file.text.clone(), file.cursor));
-    file.shift_folds_for_whole_text(&text);
     file.text = text;
     file.cursor = editor_floor_char_boundary(&file.text, cursor);
     file.selection_anchor = None;
@@ -4837,7 +4818,6 @@ fn redo_edit(file: &mut OpenFile) {
         return;
     };
     file.undo.push((file.text.clone(), file.cursor));
-    file.shift_folds_for_whole_text(&text);
     file.text = text;
     file.cursor = editor_floor_char_boundary(&file.text, cursor);
     file.selection_anchor = None;
@@ -6133,8 +6113,6 @@ mod tests {
             undo: Vec::new(),
             redo: Vec::new(),
             version: 0,
-            folded: HashSet::new(),
-            fold_revision: 0,
             preview: false,
             tab_preview: false,
             external_change: None,
