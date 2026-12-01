@@ -109,6 +109,21 @@
 - **与既有结论的关系**：§三 与 KIT-4 的「不替换」结论按 0.x 现状记录，KIT-5 不默认推翻。立项时逐项复核 diff、dock/layout、FILES/SCM/SEARCH 行、文本框、终端渲染，以及 §二 的主题映射、毛玻璃、IME 与性能契约；任何一项无法在不改变现有产品语义与用户数据的前提下通过，就保留自建实现并在本文写明原因。
 - **立项前必须产出**：组件对照清单（每个自建控件 → gpui-kit 组件或保留）、迁移顺序（低风险叶子控件先行）、每阶段验收（主题映射、毛玻璃、IME、帧预算、键盘所有权、`interaction_styling_lives_in_kit` 审计）与回退方案（单点替换或 feature flag，不改变状态文件与用户数据）。
 
+### KIT-5-demo 主界面原型（已完成，2026-12-02）
+
+- **状态**：已完成。分支 `feat/1.0-gpui-kit` 新增独立 crate `apps/kit-demo`（二进制 `cobdeck-kit-demo`），不修改 `apps/desktop`。
+- **范围**：标题栏 + 工作区侧栏 + 标签栏 + 模拟终端 + 右侧 FILES/SEARCH/GIT + 状态栏 + 命令面板/设置浮层 + 明暗主题切换；数据全部 mock，用于视觉与交互评估。
+- **组件**：`Sidebar`、`TabBar`/`Tab`、`Tree`、虚拟化 `List`/`ListDelegate`、`Input`、`StatusBar`、`Settings`/`SettingField`、`Button`、`Notification`，全部来自 `gpui-kit 0.11`。
+- **实测结论**：
+  1. `gpui-kit 0.11` 与仓库 pin 的 `gpui-fast =0.1.19` 可编译、可运行；`0.12` 需要 `0.1.20`，暂不可用。
+  2. 组件库的 Root 弹层：`WindowExt::open_dialog` 在 gpui-fast 下 `has_active_dialog == true` 但不绘制（通知层正常）。demo 改用应用视图内的绝对定位浮层；正式迁移前需确认根因（gpui-fast 兼容或窗口选项）。
+  3. Windows 上 `TitleBar` 的子元素处于非客户区，按钮收不到客户端点击；交互按钮需放在客户端区域（demo 放在标签栏右侧）。
+  4. 图标必须注册 `gpui_kit::assets::AllAssets`；默认 `Assets` 只含组件默认子集，`Command`/`Sun`/`Server` 等全量图标不可见。
+  5. `Settings` 只暴露整页入口，`SettingPage`/`SettingGroup` 的 render 是 crate 内部；数据用 `SettingField` + `Global`，且必须放在 Dialog/浮层/页面里。
+  6. `Tab` 设置 `.icon()` 后 `label` 不渲染（0.11 实现二选一），图标 + 文字需用 `.prefix(Icon)`。
+- **未覆盖**：真实 PTY/SSH、编辑器与 diff、Dock 拖拽布局、毛玻璃材质、IME、帧预算。
+- **运行**：`. scripts\env.ps1` 后 `cargo run -p cobdeck-kit-demo`。说明见 `apps/kit-demo/README.md`。
+
 ## 五、风险与依赖
 
 - **版本联动**：gpui-kit 要求 `gpui-fast ^0.1.19`，与 `=0.1.19` 的 pin 互相牵制；升级 GPUI 需要 gpui-kit 先发版。

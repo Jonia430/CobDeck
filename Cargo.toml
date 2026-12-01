@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "apps/desktop",
+    # The 1.0 UI demo built from gpui-kit components (see docs/GPUI-KIT.md KIT-5).
+    "apps/kit-demo",
     "crates/cob-brand",
     "crates/cob-agent",
     "crates/cob-config",

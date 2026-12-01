@@ -1,0 +1,22 @@
+[package]
+name = "cobdeck-kit-demo"
+description = "1.0 UI demo built entirely from gpui-kit components"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "cobdeck-kit-demo"
+path = "src/main.rs"
+
+[dependencies]
+# One dependency: gpui-kit pins the matching GPUI and re-exports GPUI, base,
+# component and assets. The 0.11 line is the one that supports `gpui-fast`
+# 0.1.19, the engine pinned by the rest of the workspace (0.12 wants 0.1.20).
+gpui-kit = { version = "0.11", default-features = false, features = [
+    "gpui-fast",
+    "component",
+    "assets",
+] }

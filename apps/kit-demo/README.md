@@ -1,0 +1,41 @@
+# cobdeck-kit-demo
+
+1.0 UI 原型：用 gpui-kit（`gpui-base` / `gpui-component`）现有组件拼出 CobDeck 主界面，用于 KIT-5 的效果评估。
+
+这是一个**视觉 demo**，数据全部是 mock：没有 PTY/SSH、没有编辑器与 diff、没有真实文件与 Git 操作。它只验证「全部使用组件库」时的观感与交互方式，`apps/desktop` 不受影响。
+
+## 运行
+
+Windows GNU 需要仓库的构建环境（MinGW / `CC` / `DLLTOOL`）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -Command ". ./scripts/env.ps1; cargo run -p cobdeck-kit-demo"
+```
+
+或使用 `scripts/build.ps1` 环境构建一次后直接运行 `target\debug\cobdeck-kit-demo.exe`。
+
+## 覆盖的组件
+
+| 区域 | 组件 |
+|------|------|
+| 标题栏 | `TitleBar`（品牌 + 原生窗口按钮） |
+| 工作区侧栏 | `Sidebar` / `SidebarHeader` / `SidebarGroup` / `SidebarMenu` / `SidebarMenuItem` / `SidebarFooter` / `SidebarToggleButton` |
+| 标签栏 | `TabBar`（folder 变体）+ `Button` |
+| 终端区 | 自绘 mock 终端内容（等宽字体 + ANSI 风格配色） |
+| FILES | `Tree` / `TreeState` / `TreeItem` + `ListItem` |
+| SEARCH | `Input` / `InputState` + 结果行 |
+| GIT | 虚拟化 `List` / `ListState` / `ListDelegate` |
+| 状态栏 | `StatusBar` |
+| 命令面板 / 设置 | 应用视图内的绝对定位浮层：`Input`、`Button`、`Settings` / `SettingPage` / `SettingGroup` / `SettingItem`、`SettingField::{switch,dropdown,number_input}` |
+| 主题 | `Theme::change(ThemeMode::Light | Dark)` |
+
+## 实测注意点（2026-12-02）
+
+- **版本**：`gpui-kit 0.11` 依赖 `gpui-fast ^0.1.19`，与仓库的 `=0.1.19` pin 一致；`0.12` 要求 `0.1.20`，暂不可用。
+- **Root 弹层**：`WindowExt::open_dialog` 在 gpui-fast 下状态为打开（`has_active_dialog == true`）但不绘制；通知层正常。本 demo 因此把命令面板/设置做成应用视图内的绝对定位浮层。正式迁移前需确认根因。
+- **TitleBar 点击**：Windows 上 `TitleBar` 的子元素落在非客户区，按钮收不到客户端点击。demo 只把品牌留在标题栏，交互按钮放到标签栏右侧（客户端区域）。
+- **图标**：必须注册 `gpui_kit::assets::AllAssets`。默认 `Assets` 只含组件默认子集，`Command` / `Sun` / `Server` / `Bot` 等全量图标会不可见。
+- **Settings**：只有 `Settings` 是可渲染入口，`SettingPage` / `SettingGroup` 的 render 是 crate 内部；页面数据走 `SettingField` + 一个 `Global` 状态。`Settings` 必须放在 Dialog / 浮层 / 页面里，不能单独挂。
+- **Tab**：设置 `.icon()` 后 `label` 不会渲染（0.11 的实现二选一），需要图标 + 文字时用 `.prefix(Icon)`。
+
+详细背景见 `docs/GPUI-KIT.md` 的 KIT-5。
