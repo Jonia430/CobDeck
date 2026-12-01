@@ -1159,6 +1159,7 @@ impl CobDeckApp {
         // as quick-open; a one-second wrapper used to expire between its two
         // exec requests and silently fall back to the workspace root.
         let split_started = Instant::now();
+        let connect_rx = self.begin_pending_connection(&new_pane_id, config);
         let (probe_tx, probe_rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
             let started = Instant::now();
@@ -1170,7 +1171,6 @@ impl CobDeckApp {
             );
             let _ = probe_tx.send(cwd).await;
         });
-        let connect_rx = connect_remote_session(config);
         cx.spawn(async move |this, cx| {
             let Ok(result) = connect_rx.recv().await else {
                 return;
@@ -1214,10 +1214,23 @@ impl CobDeckApp {
                     log::info!("remote split: ready in {:?}", split_started.elapsed());
                 }
                 Err(error) => {
+                    // The user closed the half-open pane while it connected:
+                    // the layout node is already gone and the failure (usually
+                    // our own abort) is expected, not something to report.
+                    let still_pending = match &target {
+                        RemoteInsert::Split { new_pane_id, .. } => {
+                            this.pending_panes.contains(new_pane_id)
+                        }
+                        RemoteInsert::Restore { pane_id, .. } => {
+                            this.pending_panes.contains(pane_id)
+                        }
+                        RemoteInsert::Tab { .. } => true,
+                    };
                     if let RemoteInsert::Split { new_pane_id, .. } = &target {
                         this.cancel_pending_split(&host_id, &workspace_id, new_pane_id, cx);
                     }
-                    if this.active_host_id().as_deref() == Some(host_id.as_str())
+                    if still_pending
+                        && this.active_host_id().as_deref() == Some(host_id.as_str())
                         && this.workspaces.active_id() == Some(workspace_id.as_str())
                     {
                         this.error = Some(error);
@@ -1227,6 +1240,32 @@ impl CobDeckApp {
             });
         })
         .detach();
+    }
+
+    /// Register an abort handle for a connection that is about to open and
+    /// return the channel its result arrives on.
+    fn begin_pending_connection(
+        &mut self,
+        pane_id: &str,
+        config: SshConfig,
+    ) -> async_channel::Receiver<Result<SshSession, String>> {
+        let (handle, cancel) = PendingConnection::new();
+        self.pending_connections.insert(pane_id.to_string(), handle);
+        connect_remote_session(config, Some(cancel))
+    }
+
+    /// Forget the abort handle once the connection landed or failed.
+    fn forget_pending_connection(&mut self, pane_id: &str) {
+        self.pending_connections.remove(pane_id);
+    }
+
+    /// Abort a connection whose reserved pane is being closed. Dropping the
+    /// handshake future closes its socket immediately instead of leaving the
+    /// pane "connecting…" until the connection timeout expires.
+    pub(super) fn cancel_pending_connection(&mut self, pane_id: &str) {
+        if let Some(connection) = self.pending_connections.remove(pane_id) {
+            connection.cancel();
+        }
     }
 
     /// Remove the half of a split that was reserved before connecting, when
@@ -1239,6 +1278,7 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         self.pending_panes.remove(pane_id);
+        self.forget_pending_connection(pane_id);
         if self.active_host_id().as_deref() != Some(host_id) {
             cx.notify();
             return;
@@ -1269,6 +1309,7 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         self.pending_panes.remove(pane_id);
+        self.forget_pending_connection(pane_id);
         if self.active_host_id().as_deref() != Some(host_id) {
             cx.notify();
             return;
@@ -1323,7 +1364,16 @@ impl CobDeckApp {
             cx.notify();
             return;
         };
-        let rx = connect_remote_session(config);
+        // A split or restored pane already has a reserved layout node, so its
+        // connection can be aborted from that pane's header. A new tab has no
+        // placeholder to close; it keeps the plain, non-cancellable path.
+        let rx = match &target {
+            RemoteInsert::Split { new_pane_id, .. } => {
+                self.begin_pending_connection(new_pane_id, config)
+            }
+            RemoteInsert::Restore { pane_id, .. } => self.begin_pending_connection(pane_id, config),
+            RemoteInsert::Tab { .. } => connect_remote_session(config, None),
+        };
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.recv().await else {
                 return;
@@ -1341,6 +1391,18 @@ impl CobDeckApp {
                     );
                 }
                 Err(error) => {
+                    // A pane closed while its connection opened has no layout
+                    // node left; its late failure (usually our own abort) is
+                    // not something to report.
+                    let still_pending = match &target {
+                        RemoteInsert::Split { new_pane_id, .. } => {
+                            this.pending_panes.contains(new_pane_id)
+                        }
+                        RemoteInsert::Restore { pane_id, .. } => {
+                            this.pending_panes.contains(pane_id)
+                        }
+                        RemoteInsert::Tab { .. } => true,
+                    };
                     match &target {
                         RemoteInsert::Split { new_pane_id, .. } => {
                             this.cancel_pending_split(&host_id, &workspace_id, new_pane_id, cx);
@@ -1350,7 +1412,8 @@ impl CobDeckApp {
                         }
                         RemoteInsert::Tab { .. } => {}
                     }
-                    if this.active_host_id().as_deref() == Some(host_id.as_str())
+                    if still_pending
+                        && this.active_host_id().as_deref() == Some(host_id.as_str())
                         && this.workspaces.active_id() == Some(workspace_id.as_str())
                     {
                         this.error = Some(error);
@@ -1372,6 +1435,13 @@ impl CobDeckApp {
         target: RemoteInsert,
         cx: &mut Context<Self>,
     ) {
+        // The connection landed; the reserved pane no longer needs an abort
+        // handle whatever happens to it below.
+        match &target {
+            RemoteInsert::Split { new_pane_id, .. } => self.forget_pending_connection(new_pane_id),
+            RemoteInsert::Restore { pane_id, .. } => self.forget_pending_connection(pane_id),
+            RemoteInsert::Tab { .. } => {}
+        }
         // The connection was started for another host and the user switched
         // away while it opened. Pane ids and workspace ids are only unique
         // inside one host; inserting the session now could hand it to the
@@ -2351,25 +2421,70 @@ fn expand_remote_tilde(query: &str, home: &str) -> String {
     }
 }
 
+/// Result text used when the user closes a pane whose connection is still
+/// opening. The error branch drops it instead of showing it, so it only ever
+/// reaches the log.
+const CONNECTION_CANCELLED: &str = "SSH connection cancelled.";
+
+/// Lets the UI abort a connection that has not landed yet.
+///
+/// The handle lives in `CobDeckApp::pending_connections` beside the reserved
+/// pane id. Sending (or dropping the handle) makes the connection task drop
+/// the `russh` handshake future, which closes its socket immediately; on a
+/// heavily loaded server the handshake can otherwise stay in "connecting…"
+/// until the connection timeout.
+pub(super) struct PendingConnection {
+    cancel: async_channel::Sender<()>,
+}
+
+impl PendingConnection {
+    /// The handle plus the receiver the connection task waits on.
+    fn new() -> (Self, async_channel::Receiver<()>) {
+        let (cancel, cancel_rx) = async_channel::bounded(1);
+        (Self { cancel }, cancel_rx)
+    }
+
+    fn cancel(&self) {
+        // A bounded(1) channel carries one signal; `try_send` never blocks the
+        // click handler whether or not the task already consumed it.
+        let _ = self.cancel.try_send(());
+    }
+}
+
 /// Open one SSH session off the frame thread and hand the result back through
 /// a bounded channel. Callers that need extra work (a split's cwd probe) can
-/// run it concurrently and await both.
+/// run it concurrently and await both. A `cancel` receiver aborts the
+/// handshake when the reserved pane closes.
 fn connect_remote_session(
     mut config: SshConfig,
+    cancel: Option<async_channel::Receiver<()>>,
 ) -> async_channel::Receiver<Result<SshSession, String>> {
     let (tx, rx) = async_channel::bounded(1);
     runtime::runtime().spawn(async move {
         config.resolve_alias();
         let started = Instant::now();
-        let result =
-            tokio::time::timeout(SSH_CONNECT_TIMEOUT, cob_ssh::connect_session(config)).await;
-        let result = match result {
-            Ok(Ok(session)) => Ok(session),
-            Ok(Err(error)) => Err(format!("{error:#}")),
-            Err(_) => Err("SSH connection timed out.".to_string()),
+        let connecting = async {
+            match tokio::time::timeout(SSH_CONNECT_TIMEOUT, cob_ssh::connect_session(config)).await
+            {
+                Ok(Ok(session)) => Ok(session),
+                Ok(Err(error)) => Err(format!("{error:#}")),
+                Err(_) => Err("SSH connection timed out.".to_string()),
+            }
+        };
+        let result = match cancel {
+            // `recv` also resolves when the handle is dropped, so forgetting
+            // an unfinished connection (window or host gone) aborts it too.
+            Some(cancel) => tokio::select! {
+                _ = cancel.recv() => Err(CONNECTION_CANCELLED.to_string()),
+                result = connecting => result,
+            },
+            None => connecting.await,
         };
         match &result {
             Ok(_) => log::info!("remote connection opened in {:?}", started.elapsed()),
+            Err(error) if error.as_str() == CONNECTION_CANCELLED => {
+                log::info!("remote connection cancelled after {:?}", started.elapsed())
+            }
             Err(error) => log::warn!(
                 "remote connection failed in {:?}: {error}",
                 started.elapsed()

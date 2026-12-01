@@ -585,6 +585,9 @@ impl CobDeckApp {
 
     fn perform_close_pane(&mut self, pane_id: &str, cx: &mut Context<Self>) {
         self.pending_panes.remove(pane_id);
+        // A pane still connects: abort the handshake now instead of letting a
+        // loaded server hold it in "connecting…" until the timeout.
+        self.cancel_pending_connection(pane_id);
         let Some(tab) = self.layout.pane_tab(pane_id).cloned() else {
             // A pane that never made it into the layout still owns a session.
             if let Some(pane) = self.panes.remove(pane_id) {
@@ -702,6 +705,7 @@ impl CobDeckApp {
             .collect();
         for pane_id in leaves {
             self.pending_panes.remove(&pane_id);
+            self.cancel_pending_connection(&pane_id);
             if let Some(pane) = self.panes.remove(&pane_id) {
                 pane.session.kill();
             }

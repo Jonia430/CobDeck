@@ -3148,8 +3148,17 @@ impl CobDeckApp {
         let Some(pane) = self.panes.get(pane_id) else {
             if self.pending_panes.contains(pane_id) {
                 // Keep the split's header height so the neighbouring live
-                // pane does not jump when the session lands.
+                // pane does not jump when the session lands. The header keeps
+                // a close button: on a loaded server the handshake can sit in
+                // "connecting…" until the timeout, and closing the reserved
+                // half also aborts that connection.
                 let message = self.tr("connecting…", "连接中…");
+                let active = self
+                    .layout
+                    .tab(tab_id)
+                    .and_then(|tab| tab.active_pane.as_deref())
+                    == Some(pane_id);
+                let pane_id_close = pane_id.to_string();
                 return div()
                     .size_full()
                     .flex()
@@ -3161,14 +3170,40 @@ impl CobDeckApp {
                             .px_2()
                             .flex()
                             .items_center()
-                            .bg(self.pane_header_bg(true, false))
+                            .gap_2()
+                            .bg(self.pane_header_bg(active, false))
                             .border_b_2()
-                            .border_color(rgba(self.theme.border))
+                            .border_color(rgba(if active {
+                                self.theme.accent_border
+                            } else {
+                                self.theme.border
+                            }))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
                                     .text_xs()
                                     .text_color(rgba(self.theme.muted))
                                     .child(message),
+                            )
+                            .child(
+                                kit::toolbar_button(
+                                    div()
+                                        .id(self.element_id("close-pending-pane", pane_id))
+                                        .px_1()
+                                        .rounded(px(self.theme.metrics().radius_sm))
+                                        .text_xs()
+                                        .text_color(rgba(self.theme.muted)),
+                                    &self.theme,
+                                )
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    // Cancel the connection this half is
+                                    // waiting on, then drop its layout node.
+                                    cx.stop_propagation();
+                                    this.close_pane(&pane_id_close, cx);
+                                }))
+                                .child("×"),
                             ),
                     )
                     .child(

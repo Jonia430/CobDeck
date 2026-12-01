@@ -2242,6 +2242,10 @@ pub struct CobDeckApp {
     /// Layout leaves whose session is still opening (an SSH split reserves its
     /// half of the split immediately and fills it when the connection lands).
     pending_panes: HashSet<String>,
+    /// Aborting handles for those connections, keyed by the reserved pane id.
+    /// Closing the half-open pane drops the handshake future instead of
+    /// waiting out the connection timeout on a loaded server.
+    pending_connections: HashMap<String, remote::PendingConnection>,
     /// Pane currently under a dragged pane header. It is the drop target: the
     /// release swaps the two panes and the pane paints the "release to swap"
     /// hint while this names it. `None` means "no valid target".
@@ -3115,6 +3119,7 @@ impl CobDeckApp {
             layout: Layout::new(),
             panes: HashMap::new(),
             pending_panes: HashSet::new(),
+            pending_connections: HashMap::new(),
             pane_drag_target: None,
             tab_drag_target: None,
             sidebar_drop_target: None,
