@@ -2611,6 +2611,13 @@ pub struct CobDeckApp {
     theme_details_open: bool,
     new_tab_input: Option<Entity<TextField>>,
     recording_shortcut: Option<String>,
+    /// Focus target of the Settings dialog card. The dialog has no text field
+    /// on most tabs, and the software renderer stops building the shell while
+    /// a covering modal is open, so the previously focused pane leaves the
+    /// render tree. Without a focusable node inside the dialog GPUI cannot
+    /// resolve a key path and every key (Esc, the settings chord, shortcut
+    /// recording) is dropped; the card holding focus keeps keys flowing.
+    settings_focus: gpui::FocusHandle,
     last_window_size: Option<(f32, f32)>,
     last_window_save: Instant,
     /// When the window size was last sampled. `remember_window_size` runs in
@@ -3033,6 +3040,7 @@ impl CobDeckApp {
         let git_focus = cx.focus_handle();
         let search_focus = cx.focus_handle();
         let ssh_picker_focus = cx.focus_handle();
+        let settings_focus = cx.focus_handle();
         let editor_focus = cx.focus_handle();
         let diff_scroll = UniformListScrollHandle::new();
         let editor_lines_scroll = UniformListScrollHandle::new();
@@ -3351,6 +3359,7 @@ impl CobDeckApp {
             show_settings: false,
             settings_tab: SettingsTab::Appearance,
             settings_dropdown: None,
+            settings_focus,
             pending_settings_reset: None,
             pending_app_close: false,
             theme_details_open: false,
@@ -5177,6 +5186,56 @@ mod tests {
                 "{owner:?} paints a full-window scrim"
             );
         }
+    }
+
+    /// Recording a shortcut is a sub-state of the Settings dialog, not a
+    /// modal of its own. A recorder left alive after the dialog closed used to
+    /// keep `KeyboardOwner::ShortcutRecording`, which claims a full-window
+    /// scrim and therefore hid the whole shell on a software renderer: the
+    /// window painted empty and looked crashed. Guard both ends of the
+    /// invariant — the owner is gated on the dialog, and closing the dialog
+    /// drops the recorder.
+    #[test]
+    fn shortcut_recording_only_owns_the_keyboard_while_settings_is_open() {
+        let panes = include_str!("app/panes.rs");
+        assert!(
+            panes.contains("shortcut_recording: self.show_settings"),
+            "the recorder must not be a keyboard owner without its dialog"
+        );
+        let settings = include_str!("app/settings.rs");
+        let close = settings
+            .split_once("pub(super) fn close_settings")
+            .expect("close_settings is present")
+            .1
+            .split_once("\n    }\n")
+            .expect("close_settings has an end")
+            .0;
+        assert!(
+            close.contains("self.recording_shortcut = None;"),
+            "closing Settings must end shortcut recording"
+        );
+        // A covering dialog on a software renderer hides the focused pane, so
+        // the dialog must own a focusable node itself or GPUI cannot build a
+        // key path (Esc, the settings chord and shortcut recording all drop).
+        assert!(
+            settings.contains(".track_focus(&self.settings_focus)"),
+            "the settings card must be the dialog's focus node"
+        );
+        let open = settings
+            .split_once("pub(super) fn open_settings")
+            .expect("open_settings is present")
+            .1
+            .split_once("\n    }\n")
+            .expect("open_settings has an end")
+            .0;
+        assert!(
+            open.contains("window.focus(&self.settings_focus"),
+            "opening Settings must focus the card"
+        );
+        assert!(
+            close.contains("self.focus_active(window, cx);"),
+            "closing Settings must hand focus back to the shell"
+        );
     }
 
     /// The root render composes the three column entities; it must not also

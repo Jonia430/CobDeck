@@ -276,7 +276,7 @@ impl CobDeckApp {
                     self.agent_explain_open = true;
                 }
                 PaletteCommand::Settings => {
-                    self.open_settings(cx);
+                    self.open_settings(window, cx);
                 }
             },
             PaletteItem::File { path, line } => {

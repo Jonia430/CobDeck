@@ -122,7 +122,12 @@ impl CobDeckApp {
             terminal_close: self.pending_terminal_close.is_some(),
             palette: self.palette_open,
             settings_reset: self.pending_settings_reset.is_some(),
-            shortcut_recording: self.recording_shortcut.is_some(),
+            // Recording is a sub-state of the settings dialog: the row that
+            // starts it only exists there. A recorder without its dialog must
+            // never own the keyboard or claim a full-window scrim, or a
+            // dialog closed mid-recording leaves an invisible modal that hides
+            // the shell on a software renderer.
+            shortcut_recording: self.show_settings && self.recording_shortcut.is_some(),
             agent_explain: self.agent_explain_open,
             discard: self.pending_discard.is_some(),
             move_conflict: self.pending_move_conflict.is_some(),

@@ -380,8 +380,8 @@ impl CobDeckApp {
                 "Ctrl+,".to_string(),
             ],
         )
-        .on_click(cx.listener(|this, _event, _window, cx| {
-            this.open_settings(cx);
+        .on_click(cx.listener(|this, _event, window, cx| {
+            this.open_settings(window, cx);
         }));
 
         div()

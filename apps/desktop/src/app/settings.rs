@@ -599,10 +599,18 @@ impl CobDeckApp {
         cx.notify();
     }
 
-    pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_settings = true;
         self.settings_tab = SettingsTab::Appearance;
         self.settings_dropdown = None;
+        // The recorder belongs to the settings dialog; never open with a stale
+        // action still waiting for keys.
+        self.recording_shortcut = None;
+        // The dialog is a covering modal on a software renderer, so the pane
+        // that had focus is not built while it is open. The card takes focus
+        // itself, otherwise no key path exists and Esc / Ctrl+, / shortcut
+        // recording are all dropped.
+        window.focus(&self.settings_focus, cx);
         self.refresh_themes(cx);
     }
 
@@ -618,9 +626,19 @@ impl CobDeckApp {
         }
     }
 
-    pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_settings = false;
         self.settings_dropdown = None;
+        // Closing the dialog ends shortcut recording. Leaving the recorder set
+        // kept `KeyboardOwner::ShortcutRecording` alive after the dialog was
+        // gone: the next Ctrl/Alt chord silently rebound a shortcut and, on a
+        // software renderer, the shell was not built at all because the
+        // recorder still counted as a full-window modal — the whole window
+        // painted empty and looked crashed.
+        self.recording_shortcut = None;
+        // The card owned the focus while the dialog was open; hand it back so
+        // the shell is typable again (its pane was not in the render tree).
+        self.focus_active(window, cx);
         cx.notify();
     }
 
@@ -740,6 +758,10 @@ impl CobDeckApp {
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 this.settings_tab = value;
                 this.settings_dropdown = None;
+                // A row's recorder lives only while the Shortcuts tab (and the
+                // dialog) is on screen; switching tabs must not leave it
+                // waiting for the next chord.
+                this.recording_shortcut = None;
                 if value == SettingsTab::Agents {
                     // Pick up agents installed since launch when the tab is
                     // opened; the Refresh button forces it again.
@@ -765,6 +787,7 @@ impl CobDeckApp {
                 div()
                     .w(px(modal_width))
                     .h(px(modal_height))
+                    .track_focus(&self.settings_focus)
                     .overflow_hidden()
                     .rounded(px(self.theme.metrics().radius_md))
                     .bg(rgba(self.theme.panel))
@@ -800,8 +823,8 @@ impl CobDeckApp {
                                         .text_color(rgba(self.theme.muted)),
                                     &self.theme,
                                 )
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.close_settings(cx);
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    this.close_settings(window, cx);
                                 }))
                                 .child("×"),
                             ),

@@ -113,7 +113,11 @@ impl CobDeckApp {
             return;
         }
 
-        if let Some(action) = self.recording_shortcut.clone() {
+        // Recording only exists while the settings dialog is open; without it
+        // the recorder must not swallow the next chord (see `keyboard_owner`).
+        if self.show_settings
+            && let Some(action) = self.recording_shortcut.clone()
+        {
             if key == "escape" {
                 self.recording_shortcut = None;
             } else if ctrl || keystroke.modifiers.alt || keystroke.modifiers.platform {
@@ -729,7 +733,7 @@ impl CobDeckApp {
                 .single_shortcut_action(keystroke)
                 .is_some_and(|action| action == "settings");
             if closes_settings {
-                self.close_settings(cx);
+                self.close_settings(window, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -740,7 +744,7 @@ impl CobDeckApp {
                 } else if self.custom_agent_form.is_some() {
                     self.custom_agent_form = None;
                 } else {
-                    self.close_settings(cx);
+                    self.close_settings(window, cx);
                 }
                 cx.stop_propagation();
                 cx.notify();
@@ -920,7 +924,7 @@ impl CobDeckApp {
                 }
             }
             "replace" => self.open_find(true, window, cx),
-            "settings" => self.open_settings(cx),
+            "settings" => self.open_settings(window, cx),
             _ => {}
         }
         cx.notify();
