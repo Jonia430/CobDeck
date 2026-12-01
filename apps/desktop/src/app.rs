@@ -2639,6 +2639,12 @@ pub struct CobDeckApp {
     /// buffer. Keyed on the buffer's `(tab, version, language)` and on
     /// `OpenFile::fold_revision`, so toggling a fold rebuilds only the rows.
     editor_folds_cache: RefCell<Option<Rc<EditorFoldModel>>>,
+    /// Whether this window is active. The remote-editor poll slows to a
+    /// 10-second idle cadence in the background; activation checks the active
+    /// tab immediately.
+    remote_editor_window_active: bool,
+    /// Keeps the window-activation observer for the remote-editor poll alive.
+    remote_editor_activation: Option<gpui::Subscription>,
     /// Actual advance and row height of the selected code font at the
     /// editor's 12px text size. Click mapping, virtual-row geometry and diff
     /// hit testing all use these instead of assuming the bundled font's width.
@@ -3239,6 +3245,8 @@ impl CobDeckApp {
             markdown_cache: markdown::PreviewCache::default(),
             editor_lines_cache: RefCell::new(None),
             editor_folds_cache: RefCell::new(None),
+            remote_editor_window_active: false,
+            remote_editor_activation: None,
             editor_char_width: EDITOR_CHAR_WIDTH,
             editor_line_height: EDITOR_LINE_HEIGHT,
             editor_metrics_key: None,
@@ -3426,6 +3434,9 @@ impl CobDeckApp {
         // `Render`: a child created during its parent's render would make the
         // parent rebuild on every pulse.
         app.columns.reconcile_marks(&app, cx);
+        // SFTP has no watcher; this window polls its open remote tabs so an
+        // agent or another program editing the file refreshes the editor.
+        app.start_remote_editor_watch(window, cx);
         app
     }
 

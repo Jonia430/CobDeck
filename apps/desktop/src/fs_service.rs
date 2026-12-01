@@ -1432,7 +1432,7 @@ fn entry_from_remote_entry(root: &str, entry: RemoteEntry) -> Entry {
     }
 }
 
-fn content_from_remote(root: &str, file: cob_remote::RemoteFile) -> FileContent {
+pub(super) fn content_from_remote(root: &str, file: cob_remote::RemoteFile) -> FileContent {
     let language = extension_of(&file.path);
     FileContent {
         abs_path: PathBuf::from(remote_abs_path(root, &file.path)),

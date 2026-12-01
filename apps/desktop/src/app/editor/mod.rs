@@ -12,6 +12,7 @@ mod find;
 pub(super) mod fold;
 mod image;
 mod nav;
+mod remote_watch;
 mod scrollbar;
 
 use self::diff::diff_side_copy_text;
@@ -425,8 +426,10 @@ pub(super) fn replace_open_file_from_content(
     let version = editor.version;
     let cursor = editor.cursor;
     let preview = editor.tab_preview;
+    let markdown_preview = editor.preview;
     *editor = OpenFile::from_content(content);
     editor.adopt_revision_of(version);
+    editor.preview = markdown_preview;
     if preserve_cursor {
         editor.cursor = editor_floor_char_boundary(&editor.text, cursor);
         editor.tab_preview = preview;
@@ -562,6 +565,9 @@ impl CobDeckApp {
             self.active_editor = index;
             self.focus_editor_pending = true;
             self.reveal_editor_drawer();
+            // Switching to an already-open remote tab should not wait for the
+            // periodic poll if an agent changed the file meanwhile.
+            self.remote_editor_check_now(cx);
             if let Some(line) = line
                 && let Some(file) = self.active_file_mut()
             {
@@ -2329,6 +2335,7 @@ impl CobDeckApp {
                         this.remember_position(&target);
                     }
                     this.active_editor = index;
+                    this.remote_editor_check_now(cx);
                     if let ClickEvent::Mouse(event) = event
                         && event.down.click_count >= 2
                         && let Some(file) = this.editors.get_mut(index)
@@ -3049,6 +3056,7 @@ impl CobDeckApp {
         self.focus_editor_pending = true;
         self.reveal_editor_drawer();
         self.reveal_editor_tab(index);
+        self.remote_editor_check_now(cx);
         cx.notify();
     }
 

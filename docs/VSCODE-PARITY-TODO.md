@@ -438,6 +438,7 @@
 - 真实 BusyBox 主机 / 容器内 sshd 的实机验证（合成测试已覆盖）→ 上文「2026-11-06 已完成：S4 远端边缘环境」条目。
 
 **独立计划**
+- [ ] 远程文件监听服务端化：连接后探测 `inotifywait` / `fswatch`，用一个长连接 exec 通道监听工作区并把变化推给编辑器；没有工具时回退到当前的客户端轮询。目标是去掉 2 秒延迟和周期 SFTP 流量（VS Code Remote / Zed remote server 的做法）。当前保底实现见 `app/editor/remote_watch.rs` 与 `LIMITATIONS.md`。
 - [ ] 无 GPU 性能审计剩余项：**P1-14**（拖动编辑器分割线掉帧，待测量）、**P2-16**（cells 分配复用）、8 条 P2（P2-15 已标接受），另有 P0-03 的三项图片查看器后续；P1-08 与 P2-01/02/03/04/20/21 已完成。活跃清单与建议顺序见 [`PERF-AUDIT-2026-11-10.md`](PERF-AUDIT-2026-11-10.md) §11，人工验证见 [`PERF-VERIFY.md`](PERF-VERIFY.md)（171 项待勾）。
 - [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（§9 还有 5 个未完成条目，全部是人工验收：12 个示例主题目检、自定义主题/热重载、smoke 帧预算、关闭外观、关闭主题；P9/P10 另有 3 条后续：Win10 Acrylic 按 build 自动关闭、浮层 backdrop blur、真实窗口目检）。P0–P5 与 P1-7、P7 全部完成（2026-11-08：`cob-theme`/TOML/用户目录、`ThemeSnapshot`、`Tone` 行模型、`UiMetrics`/`TerminalStyle`、`ui/kit`、`[motion]`/`ui/motion`/`ui/material`、JSON Schema、作者教程、目录指纹自动重载与 `COBDECK_THEME_DIR`）。P6-3（滚动条淡出/惯性）经产品决定不做（成本高、收益低，且终端必须零动效）；剩余人工项见 `THEMING.md` §9 与 P9/P10。
 
