@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
+# `dialog_probe` is a diagnostic second binary; keep `cargo run -p
+# cobdeck-kit-demo` pointing at the demo itself.
+default-run = "cobdeck-kit-demo"
 
 [[bin]]
 name = "cobdeck-kit-demo"

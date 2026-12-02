@@ -116,7 +116,7 @@
 - **组件**：`Sidebar`、`TabBar`/`Tab`、`Tree`、虚拟化 `List`/`ListDelegate`、`Input`、`StatusBar`、`Settings`/`SettingField`、`Button`、`Notification`，全部来自 `gpui-kit 0.11`。
 - **实测结论**：
   1. `gpui-kit 0.11` 与仓库 pin 的 `gpui-fast =0.1.19` 可编译、可运行；`0.12` 需要 `0.1.20`，暂不可用。
-  2. 组件库的 Root 弹层：`WindowExt::open_dialog` 在 gpui-fast 下 `has_active_dialog == true` 但不绘制（通知层正常）。demo 改用应用视图内的绝对定位浮层；正式迁移前需确认根因（gpui-fast 兼容或窗口选项）。
+  2. 组件库的 Root 弹层：最小探针 `apps/kit-demo/src/bin/dialog_probe.rs` 在默认 `WindowOptions` 与 `TitleBar::window_options()`、明暗两套主题下，`open_dialog` 以及包含 `Settings` 的对话框都正常绘制，说明 gpui-kit 0.11 的 Dialog 在 gpui-fast 0.1.19 下可用。demo 最初观察到「`has_active_dialog == true` 但不可见」，该现象无法在最小探针中复现，属于 demo 会话状态相关，不能归因于引擎不兼容。demo 仍用应用内浮层实现命令面板/设置，只是减少对 Root 弹层的依赖，不代表组件不可用。
   3. Windows 上 `TitleBar` 的子元素处于非客户区，按钮收不到客户端点击；交互按钮需放在客户端区域（demo 放在标签栏右侧）。
   4. 图标必须注册 `gpui_kit::assets::AllAssets`；默认 `Assets` 只含组件默认子集，`Command`/`Sun`/`Server` 等全量图标不可见。
   5. `Settings` 只暴露整页入口，`SettingPage`/`SettingGroup` 的 render 是 crate 内部；数据用 `SettingField` + `Global`，且必须放在 Dialog/浮层/页面里。
