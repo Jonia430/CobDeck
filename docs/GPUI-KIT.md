@@ -122,7 +122,7 @@
   5. `Settings` 只暴露整页入口，`SettingPage`/`SettingGroup` 的 render 是 crate 内部；数据用 `SettingField` + `Global`，且必须放在 Dialog/浮层/页面里。
   6. `Tab` 设置 `.icon()` 后 `label` 不渲染（0.11 实现二选一），图标 + 文字需用 `.prefix(Icon)`。
 - **未覆盖**：真实 PTY/SSH、编辑器与 diff、Dock 拖拽布局、毛玻璃材质、IME、帧预算。
-- **运行**：`. scripts\env.ps1` 后 `cargo run -p cobdeck-kit-demo`。说明见 `apps/kit-demo/README.md`。
+- **运行**：`.\scripts\kit-dev.ps1`（增量编译并启动）；`-BuildOnly` 只编译，另支持 `-Release` / `-NoBuild` / `-Watch`。说明见 `apps/kit-demo/README.md`。
 
 ## 五、风险与依赖
 

@@ -21,6 +21,8 @@ powershell -ExecutionPolicy Bypass -File ./scripts/build.ps1 -Release -Sign # re
 powershell -ExecutionPolicy Bypass -File ./scripts/run.ps1            # build + launch
 powershell -ExecutionPolicy Bypass -File ./scripts/dev.ps1            # incremental cargo run (debug)
 powershell -ExecutionPolicy Bypass -File ./scripts/dev.ps1 -NoBuild   # relaunch the last binary
+powershell -ExecutionPolicy Bypass -File ./scripts/kit-dev.ps1        # build + launch the gpui-kit demo
+powershell -ExecutionPolicy Bypass -File ./scripts/kit-dev.ps1 -BuildOnly # build the gpui-kit demo only
 powershell -ExecutionPolicy Bypass -File ./scripts/sign.ps1 -SelfSigned # sign an existing exe
 ```
 

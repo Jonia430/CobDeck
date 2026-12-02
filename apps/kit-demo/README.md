@@ -12,7 +12,18 @@ Windows GNU 需要仓库的构建环境（MinGW / `CC` / `DLLTOOL`）：
 powershell -ExecutionPolicy Bypass -Command ". ./scripts/env.ps1; cargo run -p cobdeck-kit-demo"
 ```
 
-或使用 `scripts/build.ps1` 环境构建一次后直接运行 `target\debug\cobdeck-kit-demo.exe`。
+推荐使用专用脚本；它复用仓库的 MinGW / `CC` / `DLLTOOL` / `TEMP` 环境：
+
+```powershell
+.\scripts\kit-dev.ps1              # 增量编译并启动
+.\scripts\kit-dev.ps1 -BuildOnly   # 只编译，不打开窗口
+.\scripts\kit-dev.ps1 -Release     # release 编译并启动
+.\scripts\kit-dev.ps1 -NoBuild     # 直接启动上一次的二进制
+.\scripts\kit-dev.ps1 -Watch       # 保存后重新编译并启动（需 cargo-watch）
+```
+
+默认产物是 `target\debug\cobdeck-kit-demo.exe`，release 产物是
+`target\release\cobdeck-kit-demo.exe`。
 
 ## 覆盖的组件
 
