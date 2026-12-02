@@ -8,7 +8,7 @@
 - **编辑器语法高亮已有扫描器实现**（ED-4，2026-11-28）；跨行状态或 LSP 成为瓶颈时，再只借 highlighter（KIT-2），不动 buffer / undo / cursor。
 - **编辑器整体迁移可做但属于立项评估**（KIT-3），换的是模型，不是控件。
 - **diff、dock/layout、FILES/SCM/SEARCH 行、文本框不替换**（KIT-4，0.x 现状）。
-- **1.0 方向（KIT-5，第一版已完成）**：用户 2026-12-01 提出 1.0 版本 UI 层全面改用 gpui-kit 现有组件；2026-12-02 在 `feat/1.0-gpui-kit` 落地 `apps/desktop-v1`，是真实本地终端工作区，不再是 mock demo（见 KIT-5-v1）。
+- **1.0 方向（KIT-5，第一版与 P1 已完成）**：用户 2026-12-01 提出 1.0 版本 UI 层全面改用 gpui-kit 现有组件；2026-12-02 在 `feat/1.0-gpui-kit` 落地 `apps/desktop-v1`，是真实本地终端工作区，不再是 mock demo（见 KIT-5-v1）；2026-12-03 完成 P1 编辑器闭环（见 KIT-5-v1-P1）。
 
 ## 一、当前状况
 
@@ -132,17 +132,29 @@
 - **第一版覆盖**：真实本地终端标签、IME 提交与 Ctrl+Shift+V 粘贴、窗口缩放 reflow；本地工作区新建/切换；FILES 懒加载树；SEARCH 文件名模糊查找（后台线程 + 代际取消）；GIT 状态与“暂存全部”；基于 gpui-kit `Editor` 的只读文件标签；命令面板；设置（深浅主题、终端/界面字号）；状态栏；七组快捷键。
 - **ui 组件**：`TitleBar`、`Sidebar` 系列、`TabBar`/`Tab`、`Tree`/`TreeState`、`ListItem`、`Input`/`InputState`、`Editor`/`EditorState`、`Button`、`Settings`/`SettingField`、`StatusBar`，全部来自 `gpui-kit 0.11`；图标使用 `AllAssets`。
 - **文件查看**：不再手写只读列表，改用 gpui-kit 的 `Editor` / `EditorState`（只读模式），行号、软换行、选区、查找与右键菜单由组件提供；`gpui-kit` 启用 `syntect` feature，≤64 KiB 的文件有语法着色。可编辑 + 保存/脏标记/etag 冲突/关闭保护仍属于后续阶段。
-- **已知限制**：gpui-kit 的 syntect 后端对 >64 KiB 文档走后台解析，解析完成后的通知不会让只读编辑器重新排版着色；>64 KiB 文件当前只显示文本，P1 修复。
+- **已知限制（已在 P1 复核推翻）**：当时判断 gpui-kit 的 syntect 后端对 >64 KiB 文档走后台解析、只读编辑器不会在解析完成后重排着色。P1 实测 256 KB 文件有完整着色，后台解析完成后的 `notify` 会触发重绘（见 KIT-5-v1-P1）。
 - **状态隔离**：1.0 默认写 `%APPDATA%\cobdeck-v1`（`COBDECK_V1_STATE_DIR` 可覆盖，`scripts/v1-dev.ps1` 默认写 `target\v1-state`），不会碰 0.x 的 `.cobdeck`。
 - **实测**：真实窗口中终端执行 `echo abc123` 正确回显；FILES 展开真实目录并列出子项；点击文件打开只读标签（已打开 `Cargo.lock`、`Cargo.toml`、`CLAUDE.md`）；GIT 显示真实分支与改动数。截图见 `target\v1-state`。
 - **第一版边界**：无 SSH/远程、无分屏与 `cob-layout`、无可编辑编辑器/diff、无内容搜索、无 Git 提交输入、无工作区删除/分组、无标签与会话持久化、无终端选区/鼠标上报/滚动条、无毛玻璃、无中英文切换。逐项见 `apps/desktop-v1/README.md`。
 - **运行**：`.\scripts\v1-dev.ps1`（`-BuildOnly` / `-Release` / `-NoBuild` / `-StateDir`）。
 - **后续计划**：阶段、组件对照、待办与验收标准见 [1.0-REFACTOR.md](1.0-REFACTOR.md)。
 
+### KIT-5-v1-P1 编辑器闭环（已完成，2026-12-03）
+
+- **范围**：`EditorState` 可编辑；dirty 标记；`Ctrl+S` 保存（编码/行尾保留、etag 复核、temp+rename）；脏标签关闭用 gpui-kit `Dialog`；外部改动与保存冲突；命令面板换 `Command` / `CommandState`；>64 KiB syntect 复核。
+- **组件实测**：
+  1. `EditorState` 可编辑路径正常（`InputEvent::Change` 订阅、`set_value` 重置重载、`set_selected_range` 恢复光标）；标签脏标记由外壳渲染，所以编辑器需要 `EditorEvent::Changed` 通知父视图。
+  2. `command::{Command, CommandState}` 可直接放在应用内浮层：查询过滤、方向键、Enter、Esc 全部由组件处理。`on_cancel` 在组件自己的 action dispatch 内同步执行，宿主必须用 `window.defer` 再关闭浮层，避免在更新期间 drop 实体。空结果文案来自组件（当前英文，P6 的 `rust-i18n` 一并切换）。
+  3. `WindowExt::open_dialog` + `DialogFooter` 可做三按钮确认；对话框 builder 会重跑，必须捕获已存在的实体/Sender，不能在里面 `cx.new`。
+  4. **`KeyBinding` 上下文坑**：第三个参数是 predicate，语法为 `Input && mode == editor`；直接写元素上下文 `key_context("Input mode=editor")` 会在 `bind_keys` 启动时 panic（`unexpected character 'm'`）。
+  5. `syntect` >64 KiB：后台解析完成会调用 `apply_highlighter_fold_candidates` 并 `cx.notify()`，编辑器重绘后着色；256 KB 文件 250 ms 内可见颜色，首帧日志 1 ms。
+- **验收**：`cargo check --workspace`、`cargo fmt --all --check`、`cobdeck-v1` clippy 无警告、`cargo test -p cobdeck-v1` 7 项、`cargo test -p cob-fs` 53 项、`check-layers` 全部通过；明暗两套真实窗口截图见 `target\v1-p1`。
+- **仍未覆盖**：窗口关闭时的脏缓冲保护（当前只保护标签关闭）、热退备份、远端编辑器保存（P4）。
+
 ## 五、风险与依赖
 
 - **版本联动**：gpui-kit 要求 `gpui-fast ^0.1.19`，与 `=0.1.19` 的 pin 互相牵制；升级 GPUI 需要 gpui-kit 先发版。
-- **构建成本（KIT-1 实测）**：`gpui-base` 正依赖包含 `markdown`、`html5ever`、`ropey`、`lsp-types`、`jiff`、`schemars` 等；更重的是它把 `gpui-pre 0.3.14` 一并编译并链接。debug 可执行文件从约 811 MB 增至约 1.08 GB（含调试信息），链接时间也相应变长。tree-sitter / syntect 仍未引入。
+- **构建成本（KIT-1 实测）**：`gpui-base` 正依赖包含 `markdown`、`html5ever`、`ropey`、`lsp-types`、`jiff`、`schemars` 等；更重的是它把 `gpui-pre 0.3.14` 一并编译并链接。debug 可执行文件从约 811 MB 增至约 1.08 GB（含调试信息），链接时间也相应变长。tree-sitter 仍未引入；`syntect` 在 KIT-5-v1 随 1.0 启用。
 - **主题双轨**：在 `ThemeSnapshot` 与 gpui-kit Theme 之间做映射期间，两套 token 可能漂移；需要一条"主题改动必须同步映射"的检查（至少单测或截图基线）。KIT-1 只映射预览用到的颜色，`TextView` 自己的 Theme 只提供表格/代码块的默认排版。
 - **许可**：Apache-2.0 代码引入 MIT 仓库需保留许可与 NOTICE，发布包中加入第三方声明。新增 `THIRD-PARTY-NOTICES.md`。
 - **回退**：KIT-1 / KIT-2 都应能通过 feature flag 或单点替换回退，不改变状态文件与用户数据。KIT-1 的回退点是 `markdown.rs` 与 `render_markdown_preview`（`git revert` 即可），状态文件没有改动。

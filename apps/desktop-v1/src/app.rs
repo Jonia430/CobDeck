@@ -17,6 +17,8 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
     WindowExt as _,
     button::{Button, ButtonVariants as _},
+    command::{Command, CommandItem, CommandState},
+    dialog::DialogFooter,
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -35,7 +37,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::editor::EditorPane;
+use crate::editor::{EditorEvent, EditorPane};
 use crate::palette::terminal_palette;
 use crate::prefs::{self, Prefs};
 use crate::terminal_pane::{PaneEvent, TerminalPane};
@@ -53,7 +55,8 @@ gpui_kit::actions!(
         CloseTab,
         ToggleDock,
         ToggleSidebar,
-        RefreshGit
+        RefreshGit,
+        SaveFile
     ]
 );
 
@@ -66,6 +69,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-e", ToggleDock, None),
         KeyBinding::new("ctrl-shift-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-shift-r", RefreshGit, None),
+        // Only inside the code editor: a terminal's Ctrl+S belongs to the
+        // shell, and gpui-kit's editor adds the `mode=editor` context.
+        KeyBinding::new("ctrl-s", SaveFile, Some("Input && mode == editor")),
     ]);
 }
 
@@ -116,6 +122,19 @@ fn command_text(cmd: Cmd) -> (&'static str, &'static str) {
     }
 }
 
+fn command_icon(cmd: Cmd) -> IconName {
+    match cmd {
+        Cmd::NewTab => IconName::SquareTerminal,
+        Cmd::CloseTab => IconName::Close,
+        Cmd::ToggleDock => IconName::PanelLeft,
+        Cmd::ToggleSidebar => IconName::PanelLeft,
+        Cmd::ToggleTheme => IconName::Sun,
+        Cmd::Settings => IconName::Settings,
+        Cmd::AddWorkspace => IconName::Folder,
+        Cmd::Refresh => IconName::RefreshCw,
+    }
+}
+
 enum TabKind {
     Terminal(Entity<TerminalPane>),
     Editor(Entity<EditorPane>),
@@ -146,6 +165,18 @@ impl TabItem {
             TabKind::Terminal(pane) => Some(pane),
             TabKind::Editor(_) => None,
         }
+    }
+
+    fn editor(&self) -> Option<&Entity<EditorPane>> {
+        match &self.kind {
+            TabKind::Editor(editor) => Some(editor),
+            TabKind::Terminal(_) => None,
+        }
+    }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.editor()
+            .is_some_and(|editor| editor.read(cx).is_dirty())
     }
 }
 
@@ -402,15 +433,16 @@ pub struct DeckApp {
     sidebar_collapsed: bool,
     search: Entity<InputState>,
     search_generation: u64,
-    palette_open: bool,
-    palette_input: Option<Entity<InputState>>,
+    /// The gpui-kit command palette. `Some` while the overlay is open; the
+    /// entity owns the query, filtering and keyboard navigation.
+    palette: Option<Entity<CommandState>>,
     settings_open: bool,
     add_ws_open: bool,
     add_ws_input: Option<Entity<InputState>>,
     _search_sub: Subscription,
-    _palette_sub: Option<Subscription>,
     _add_ws_sub: Option<Subscription>,
     _prefs_sub: Subscription,
+    _activation_sub: Subscription,
     next_id: u64,
 }
 
@@ -437,6 +469,13 @@ impl DeckApp {
             },
         );
         let prefs_sub = cx.observe_global::<Prefs>(|this, cx| this.apply_prefs(cx));
+        // External edits are noticed when the user returns to the window, not
+        // by a watcher; stat is cheap and only the active workspace is read.
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.check_open_editors(window, cx);
+            }
+        });
 
         let mut app = Self {
             workspaces,
@@ -448,15 +487,14 @@ impl DeckApp {
             sidebar_collapsed: false,
             search,
             search_generation: 0,
-            palette_open: false,
-            palette_input: None,
+            palette: None,
             settings_open: false,
             add_ws_open: false,
             add_ws_input: None,
             _search_sub: search_sub,
-            _palette_sub: None,
             _add_ws_sub: None,
             _prefs_sub: prefs_sub,
+            _activation_sub: activation_sub,
             next_id: 1,
         };
         let active = app.active_ws.clone();
@@ -529,7 +567,31 @@ impl DeckApp {
         cx.notify();
     }
 
+    /// Close a tab, refusing to drop unsaved edits without an explicit choice.
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self
+            .current_space()
+            .and_then(|space| space.tabs.get(index))
+            .and_then(|tab| match &tab.kind {
+                TabKind::Editor(editor) => Some(editor.clone()),
+                TabKind::Terminal(_) => None,
+            });
+        if let Some(editor) = editor
+            && editor.read(cx).is_dirty()
+        {
+            // A second close command while the dialog is open must not stack
+            // another dialog on top of the same decision.
+            if !window.has_active_dialog(cx) {
+                self.confirm_close_dirty(editor, window, cx);
+            }
+            return;
+        }
+        self.close_tab_now(index, window, cx);
+    }
+
+    /// Remove the tab at `index` without asking. Only call after the dirty
+    /// guard in [`Self::close_tab`] or an explicit discard.
+    fn close_tab_now(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(space) = self.current_space_mut() else {
             return;
         };
@@ -548,32 +610,150 @@ impl DeckApp {
         cx.notify();
     }
 
+    /// Close the tab that shows `editor`, identified by entity rather than
+    /// index so a dialog cannot close a different tab after a reorder.
+    fn close_editor_tab(
+        &mut self,
+        editor: &Entity<EditorPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.current_space().and_then(|space| {
+            space.tabs.iter().position(|tab| {
+                tab.editor()
+                    .is_some_and(|open| open.entity_id() == editor.entity_id())
+            })
+        }) else {
+            return;
+        };
+        self.close_tab_now(index, window, cx);
+    }
+
     fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(space) = self.current_space_mut() else {
             return;
         };
         if index < space.tabs.len() {
             space.active = index;
+            if let Some(editor) = space.tabs[index].editor().cloned() {
+                editor.update(cx, |pane, cx| pane.check_external(window, cx));
+            }
             self.focus_active_tab(window, cx);
             cx.notify();
         }
     }
 
-    /// Give focus to the active terminal, or to the shell itself when the
-    /// active tab is the read-only editor (so application shortcuts still
-    /// dispatch).
+    /// Give focus to the active control: the terminal, the editor, or the
+    /// shell itself when no tab is open.
     fn focus_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let terminal = self
+        let Some(tab) = self
             .current_space()
             .and_then(|space| space.tabs.get(space.active))
-            .is_some_and(|tab| matches!(&tab.kind, TabKind::Terminal(_)));
-        if terminal {
-            if let Some(space) = self.current_space() {
-                space.focus_active(window, cx);
-            }
-        } else {
+        else {
             self.root_focus.focus(window, cx);
+            return;
+        };
+        match &tab.kind {
+            TabKind::Terminal(_) => {
+                if let Some(space) = self.current_space() {
+                    space.focus_active(window, cx);
+                }
+            }
+            TabKind::Editor(editor) => editor.update(cx, |pane, cx| pane.focus(window, cx)),
         }
+    }
+
+    /// Save the active editor. Returns whether the file was written.
+    fn save_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(editor) = self
+            .current_space()
+            .and_then(|space| space.tabs.get(space.active))
+            .and_then(TabItem::editor)
+            .cloned()
+        else {
+            return false;
+        };
+        editor.update(cx, |pane, cx| pane.save(window, cx, false))
+    }
+
+    /// `stat` every editor tab in the active workspace after the window
+    /// becomes active again.
+    fn check_open_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editors: Vec<Entity<EditorPane>> = self
+            .current_space()
+            .map(|space| {
+                space
+                    .tabs
+                    .iter()
+                    .filter_map(|tab| tab.editor().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for editor in editors {
+            editor.update(cx, |pane, cx| pane.check_external(window, cx));
+        }
+    }
+
+    /// Ask before closing a tab with unsaved edits. Cancel keeps the buffer,
+    /// Discard closes without writing, Save writes first and closes only when
+    /// the write succeeds.
+    fn confirm_close_dirty(
+        &mut self,
+        editor: Entity<EditorPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        let title = editor.read(cx).title();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let discard = this.clone();
+            let save = this.clone();
+            let discard_editor = editor.clone();
+            let save_editor = editor.clone();
+            let title = title.clone();
+            dialog
+                .title("未保存的更改")
+                .w(px(460.0))
+                .child(Label::new(format!("「{title}」有未保存的更改。")).text_sm())
+                .footer(
+                    DialogFooter::new()
+                        .child(Button::new("v1-close-cancel").label("取消").on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                            },
+                        ))
+                        .child(
+                            Button::new("v1-close-discard")
+                                .danger()
+                                .label("不保存")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = discard.update(cx, |this, cx| {
+                                        this.close_editor_tab(&discard_editor, window, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("v1-close-save")
+                                .primary()
+                                .label("保存")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = save.update(cx, |this, cx| {
+                                        let saved = save_editor
+                                            .update(cx, |pane, cx| pane.save(window, cx, false));
+                                        if saved {
+                                            this.close_editor_tab(&save_editor, window, cx);
+                                        } else {
+                                            // A conflict or I/O error leaves
+                                            // the tab open with its banner.
+                                            this.refresh_git(cx);
+                                        }
+                                    });
+                                }),
+                        ),
+                )
+        });
     }
 
     // -- FILES -----------------------------------------------------------
@@ -645,23 +825,39 @@ impl DeckApp {
                 && editor.read(cx).path().as_ref() == path
             {
                 space.active = index;
+                let editor = editor.clone();
+                editor.update(cx, |pane, cx| pane.check_external(window, cx));
+                self.focus_active_tab(window, cx);
                 cx.notify();
                 return;
             }
         }
+        let fs = space.fs.clone();
         match space.fs.read_file(path) {
             Ok(content) => {
-                let editor = cx.new(|cx| EditorPane::new(window, cx, &content));
+                let editor = cx.new(|cx| EditorPane::new(window, cx, &content, fs));
+                let sub = cx.subscribe_in(
+                    &editor,
+                    window,
+                    |this, _editor, event: &EditorEvent, _window, cx| {
+                        if matches!(event, EditorEvent::Saved) {
+                            this.refresh_git(cx);
+                        }
+                        // The tab title paints the dirty marker here.
+                        cx.notify();
+                    },
+                );
                 space.tabs.push(TabItem {
                     kind: TabKind::Editor(editor),
-                    _sub: None,
+                    _sub: Some(sub),
                 });
                 space.active = space.tabs.len() - 1;
+                self.focus_active_tab(window, cx);
                 cx.notify();
             }
             Err(error) => {
                 window.push_notification(
-                    Notification::error(format!("无法打开 {path}：{error:?}")),
+                    Notification::error(format!("无法打开 {path}：{error}")),
                     cx,
                 );
             }
@@ -780,32 +976,22 @@ impl DeckApp {
     // -- overlays --------------------------------------------------------
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入命令…"));
-        let sub = cx.subscribe_in(
-            &input,
-            window,
-            |this, _input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.run_first_palette_command(window, cx);
-                }
-            },
-        );
-        input.update(cx, |state, cx| state.focus(window, cx));
-        self.palette_input = Some(input);
-        self._palette_sub = Some(sub);
-        self.palette_open = true;
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        state.update(cx, |state, cx| state.focus(window, cx));
+        self.palette = Some(state);
         self.settings_open = false;
         self.add_ws_open = false;
+        self.add_ws_input = None;
+        self._add_ws_sub = None;
         cx.notify();
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
-        self.palette_open = false;
+        self.palette = None;
         self.add_ws_open = false;
+        self.add_ws_input = None;
+        self._add_ws_sub = None;
         self.root_focus.focus(window, cx);
         cx.notify();
     }
@@ -825,18 +1011,16 @@ impl DeckApp {
         self.add_ws_input = Some(input);
         self._add_ws_sub = Some(sub);
         self.add_ws_open = true;
-        self.palette_open = false;
+        self.palette = None;
         self.settings_open = false;
         cx.notify();
     }
 
     fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
-        self.palette_open = false;
+        self.palette = None;
         self.add_ws_open = false;
-        self.palette_input = None;
         self.add_ws_input = None;
-        self._palette_sub = None;
         self._add_ws_sub = None;
         self.focus_active_tab(window, cx);
         cx.notify();
@@ -865,32 +1049,6 @@ impl DeckApp {
                 window
                     .push_notification(Notification::error(format!("无法添加工作区：{error}")), cx);
             }
-        }
-    }
-
-    fn filtered_commands(&self, cx: &App) -> Vec<Cmd> {
-        let query = self
-            .palette_input
-            .as_ref()
-            .map(|input| input.read(cx).value().trim().to_lowercase())
-            .unwrap_or_default();
-        COMMANDS
-            .iter()
-            .copied()
-            .filter(|cmd| {
-                if query.is_empty() {
-                    return true;
-                }
-                let (label, hint) = command_text(*cmd);
-                label.to_lowercase().contains(&query) || hint.to_lowercase().contains(&query)
-            })
-            .collect()
-    }
-
-    fn run_first_palette_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let first = self.filtered_commands(cx).first().copied();
-        if let Some(cmd) = first {
-            self.run_command(cmd, window, cx);
         }
     }
 
@@ -936,9 +1094,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.key == "escape"
-            && (self.settings_open || self.palette_open || self.add_ws_open)
-        {
+        if event.keystroke.key == "escape" && (self.settings_open || self.add_ws_open) {
             self.close_overlays(window, cx);
             cx.stop_propagation();
         }
@@ -1004,7 +1160,7 @@ impl Render for DeckApp {
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(Self::on_root_key_down))
             .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
-                if this.palette_open {
+                if this.palette.is_some() {
                     this.close_overlays(window, cx);
                 } else {
                     this.open_palette(window, cx);
@@ -1034,6 +1190,9 @@ impl Render for DeckApp {
                 this.reload_files(cx);
                 this.refresh_git(cx);
             }))
+            .on_action(cx.listener(|this, _: &SaveFile, window, cx| {
+                this.save_active_editor(window, cx);
+            }))
             .child(self.title_bar(cx))
             .child(
                 h_flex()
@@ -1056,7 +1215,7 @@ impl Render for DeckApp {
         if self.settings_open {
             root = root.child(self.overlay_layer(Overlay::Settings, window, cx));
         }
-        if self.palette_open {
+        if self.palette.is_some() {
             root = root.child(self.overlay_layer(Overlay::Palette, window, cx));
         }
         if self.add_ws_open {
@@ -1177,8 +1336,13 @@ impl DeckApp {
                     .iter()
                     .enumerate()
                     .map(|(index, tab)| {
+                        let title = if tab.is_dirty(cx) {
+                            SharedString::from(format!("{} •", tab.title(cx)))
+                        } else {
+                            tab.title(cx)
+                        };
                         Tab::new()
-                            .label(tab.title(cx))
+                            .label(title)
                             .prefix(Icon::new(tab.icon()).xsmall())
                             .suffix(
                                 Button::new(("v1-close-tab", index))
@@ -1796,40 +1960,26 @@ impl DeckApp {
             .child(div().flex_1().min_h_0().child(settings_view()))
     }
 
-    fn palette_card(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The gpui-kit command palette: `CommandState` owns the query field,
+    /// filtering, selection and Enter/Esc/arrow keys; this only supplies the
+    /// command list and runs the confirmed row.
+    fn palette_card(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let bg = cx.theme().background;
         let border = cx.theme().border;
-        let accent = cx.theme().accent;
-        let muted = cx.theme().muted_foreground;
-        let _ = window;
-        let Some(input) = self.palette_input.clone() else {
+        let Some(state) = self.palette.as_ref() else {
             return div().into_any_element();
         };
         let weak = cx.entity().downgrade();
-        let commands = self.filtered_commands(cx);
-
-        let rows = commands.iter().enumerate().map(|(ix, cmd)| {
-            let cmd = *cmd;
-            let weak = weak.clone();
-            let (label, hint) = command_text(cmd);
-            h_flex()
-                .id(("v1-cmd", ix))
-                .w_full()
-                .px_2()
-                .py_1p5()
-                .gap_2()
-                .items_center()
-                .rounded_md()
-                .hover(move |this| this.bg(accent))
-                .cursor_pointer()
-                .child(Icon::new(IconName::ChevronRight).xsmall().text_color(muted))
-                .child(Label::new(label).text_sm())
-                .child(div().flex_1())
-                .child(Label::new(hint).text_xs().text_color(muted))
-                .on_click(move |_, window, cx| {
-                    let _ = weak.update(cx, |this, cx| this.run_command(cmd, window, cx));
-                })
-        });
+        let cancel = weak.clone();
+        let items: Vec<CommandItem> = COMMANDS
+            .iter()
+            .map(|cmd| {
+                let (label, _hint) = command_text(*cmd);
+                CommandItem::new()
+                    .label(label)
+                    .icon(Icon::new(command_icon(*cmd)))
+            })
+            .collect();
 
         v_flex()
             .id("v1-palette-card")
@@ -1839,30 +1989,35 @@ impl DeckApp {
             .border_1()
             .border_color(border)
             .rounded_lg()
-            .p_4()
-            .gap_3()
+            .overflow_hidden()
             .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(Label::new("命令面板").text_lg().font_semibold())
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("v1-palette-close")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.close_overlays(window, cx)),
-                            ),
-                    ),
-            )
-            .child(Input::new(&input))
-            .child(v_flex().gap_0p5().children(rows))
-            .child(
-                Label::new("Enter 执行 · Esc 关闭")
-                    .text_xs()
-                    .text_color(muted),
+                Command::new(state)
+                    .bordered(false)
+                    .max_h(px(420.0))
+                    .placeholder("输入命令…")
+                    .items(items)
+                    .on_confirm(move |path, window, cx| {
+                        if let Some(cmd) = COMMANDS.get(path.row).copied() {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.run_command(cmd, window, cx);
+                            });
+                        }
+                    })
+                    .on_cancel(move |window, cx| {
+                        // Cancel runs inside the palette's own action
+                        // dispatch; close from the next effect cycle so the
+                        // entity is not dropped mid-update.
+                        window.defer(cx, {
+                            let weak = cancel.clone();
+                            move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.palette.is_some() {
+                                        this.close_overlays(window, cx);
+                                    }
+                                });
+                            }
+                        });
+                    }),
             )
             .into_any_element()
     }

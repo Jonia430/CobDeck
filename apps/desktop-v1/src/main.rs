@@ -8,15 +8,38 @@
 
 mod app;
 mod editor;
+mod editor_model;
 mod palette;
 mod prefs;
 mod terminal_pane;
+
+use std::io::Write;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Bounds, WindowBounds, WindowOptions, px, size};
 
+/// Logs go to the 1.0 state directory, never the 0.x installation's log.
+fn init_logging() {
+    let path = prefs::ensure_state_dir().join(format!("{}-v1.log", cob_brand::SLUG));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok();
+    let mut builder = env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,gpui_windows=warn"),
+    );
+    if let Some(file) = file {
+        builder.target(env_logger::Target::Pipe(
+            Box::new(file) as Box<dyn Write + Send>
+        ));
+    }
+    let _ = builder.try_init();
+}
+
 fn main() {
+    init_logging();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx: &mut App| {

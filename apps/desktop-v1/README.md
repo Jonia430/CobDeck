@@ -29,50 +29,62 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | FILES | 真实文件树（`cob-fs`），目录懒加载、展开状态保留、点击文件用 gpui-kit `Editor` 打开 |
 | SEARCH | 按文件名模糊查找（后台线程 + 取消/代际保护），点击结果打开文件 |
 | GIT | 真实 `cob-git` 状态：分支、ahead/behind、改动列表、“暂存全部”、刷新 |
-| 编辑器 | gpui-kit `Editor`（`EditorState` 只读模式）：行号、软换行、选区、查找、右键菜单；`syntect` 语法着色（≤64 KiB） |
-| 命令面板 | gpui-kit `Input` + 可过滤命令列表，Enter 执行、Esc 关闭 |
+| 编辑器 | gpui-kit `Editor` / `EditorState` 可编辑：行号、软换行、选区、查找、右键、撤销；`syntect` 语法着色（含 >64 KiB 的后台解析重绘） |
+| 保存 | `Ctrl+S`（仅编辑器焦点内）；临时文件 + rename，保留 UTF-8/BOM/UTF-16 LE/BE 与 LF/CRLF/CR；标签显示 `•` 脏标记 |
+| 关闭保护 | 关闭脏标签弹出 gpui-kit `Dialog`：取消保留、不保存丢弃、保存成功后才关闭 |
+| 外部改动 | 切换标签 / 窗口激活时 `stat`；干净缓冲自动重载，脏缓冲给出“重新加载 / 保留编辑”；保存用 etag 复核，冲突给出“重新加载 / 强制保存” |
+| 命令面板 | gpui-kit `command::Command` + `CommandState`：查询过滤、方向键选择、Enter 执行、Esc 关闭均由组件处理 |
 | 设置 | gpui-kit `Settings`：深/浅主题、终端字号、界面字号；修改立即保存并应用到已打开的终端 |
 | 状态栏 | 分支、工作区、标签数、终端/agent 状态 |
 | 快捷键 | `Ctrl+Shift+P` 命令面板、`Ctrl+Shift+T` 新标签、`Ctrl+Shift+W` 关标签、`Ctrl+Shift+E` 右侧面板、`Ctrl+Shift+B` 侧栏、`Ctrl+Shift+O` 设置、`Ctrl+Shift+R` 刷新 |
 
 ## 组件
 
-标题栏 `TitleBar`；侧栏 `Sidebar` / `SidebarHeader` / `SidebarGroup` / `SidebarMenu` / `SidebarMenuItem` / `SidebarFooter` / `SidebarToggleButton`；标签栏 `TabBar` / `Tab`；文件树 `Tree` / `TreeState` / `TreeItem`；列表行 `ListItem`；输入框 `Input` / `InputState`；编辑器 `Editor` / `EditorState`；按钮 `Button`；设置 `Settings` / `SettingPage` / `SettingGroup` / `SettingItem` / `SettingField`；状态栏 `StatusBar`；图标 `gpui_kit::assets::AllAssets`。
+标题栏 `TitleBar`；侧栏 `Sidebar` / `SidebarHeader` / `SidebarGroup` / `SidebarMenu` / `SidebarMenuItem` / `SidebarFooter` / `SidebarToggleButton`；标签栏 `TabBar` / `Tab`；文件树 `Tree` / `TreeState` / `TreeItem`；列表行 `ListItem`；输入框 `Input` / `InputState`；编辑器 `Editor` / `EditorState`；命令面板 `command::Command` / `CommandState` / `CommandItem`；确认框 `WindowExt::open_dialog` + `DialogFooter`；按钮 `Button`；设置 `Settings` / `SettingPage` / `SettingGroup` / `SettingItem` / `SettingField`；状态栏 `StatusBar`；图标 `gpui_kit::assets::AllAssets`。
+
+日志写到 1.0 状态目录的 `cobdeck-v1.log`（默认 `info` 级别，可用 `RUST_LOG` 覆盖），从不写 0.x 的日志。
 
 ## 结构
 
 ```text
 apps/desktop-v1
-  src/main.rs          入口：初始化 gpui-kit、主题、快捷键、窗口
-  src/app.rs           工作区 / 标签 / dock / 命令面板 / 设置 / 状态栏
+  src/main.rs          入口：初始化日志、gpui-kit、主题、快捷键、窗口
+  src/app.rs           工作区 / 标签 / dock / 命令面板 / 关闭保护 / 设置 / 状态栏
   src/terminal_pane.rs 一个真实 shell：帧消费、按键、IME、滚轮、resize
-  src/editor.rs        文件标签：gpui-kit `Editor` / `EditorState`（只读）
+  src/editor.rs        文件标签：gpui-kit `Editor` / `EditorState` + 保存/冲突/外部改动
+  src/editor_model.rs  每个缓冲的磁盘基线：dirty、etag、编码、行尾（纯函数 + 单测）
   src/palette.rs       终端 ANSI 调色板（chrome 颜色来自 gpui-kit 主题）
   src/prefs.rs         1.0 状态目录与偏好持久化
 crates/cob-terminal-ui
   TerminalElement      从 apps/desktop 提取的共享终端渲染器（0.x 与 1.0 共用）
 ```
 
-## 验证记录（2026-12-02）
+## 验证记录（2026-12-03，P1）
 
-- 窗口以 `COBDECK_V1_STATE_DIR=target\v1-state` 启动，当前目录自动成为工作区；
-- 终端里执行 `echo abc123`，输出与 PowerShell 提示符正确绘制；
-- FILES 中点击 `apps` 后真实列出 `desktop` / `desktop-v1` / `kit-demo`；
-- 点击文件会新建编辑器标签（验证了 `Cargo.lock`、`Cargo.toml`、`CLAUDE.md`），标签数随之变化；
-- `apps/desktop/src/main.rs` 等 ≤64 KiB 的源文件显示 syntect 语法着色；71 KB 的 `app.rs` 只显示文本（已知限制）；
-- Git 面板显示真实分支 `feat/1.0-gpui-kit` 与改动数量。
+真实窗口以 `COBDECK_V1_STATE_DIR=target\v1-p1` 启动，使用 `scripts\ui.ps1` 驱动并截图：
 
-## 尚未实现（明确的第一版边界）
+- **dirty**：编辑器内粘贴后标签显示 `notes.txt •`、头部显示“已修改”；保存后消失。“撤销回保存文本即变干净”由 `editor_model` 单测覆盖。
+- **保存**：`Ctrl+S` 只写回当前文件；标签失去 `•`，磁盘内容同步。终端内 `Ctrl+S` 不拦截，按键照常进入 shell。
+- **编码/行尾**：UTF-8 LF、UTF-8 BOM LF、UTF-8 CRLF 文件编辑保存后 `od -c` 校验前缀与 `\r\n` 不变；UTF-16 LE/BE 由 `editor_model` 单测经 `cob-fs` 往返校验（BOM、字节序、CRLF 保留）。保存失败/etag 过期时原文件不变。
+- **关闭保护**：`Ctrl+Shift+W` 与标签 `×` 均弹出 gpui-kit 对话框“未保存的更改”；取消保留缓冲与 `•`，不保存关闭且不写盘；保存则写盘后关闭。
+- **冲突**：脏缓冲 + 磁盘被外部修改 → `Ctrl+S` 显示“保存冲突”横幅（重新加载 / 强制保存），磁盘未被静默覆盖；强制保存后横幅与 `•` 清除。
+- **外部改动**：干净缓冲在切换标签时自动重载磁盘版本；脏缓冲显示“文件已在磁盘上修改”横幅，保留编辑后同一磁盘版本不再重复提示。
+- **命令面板**：`Ctrl+Shift+P` 打开 gpui-kit `Command`，方向键选择、Enter 执行（验证了显隐右侧面板）、Esc 先清查询再关闭。
+- **大文件**：256 KB 的 `big.rs` 打开后 250 ms 内已全部着色；日志记录首帧 `first paint of big.rs (256714 B) after 1 ms`，后台 syntect 解析完成后自动重绘。
+- **主题**：明暗两套主题下编辑器、横幅、对话框与命令面板均正确绘制（截图在 `target\v1-p1`）。
 
-- SSH / 远程窗口、多主机、端口转发；
-- 分屏与 `cob-layout` 布局拖拽；
-- 可编辑编辑器、diff、查找、热退备份；
-- 文件内容搜索（目前只有文件名）；
-- Git 提交输入框、hunk 暂存、discard；
-- 工作区删除 / 分组 / 重命名、标签与会话持久化；
-- 终端选区/复制、鼠标上报、滚动条、链接、终端内搜索；
-- 毛玻璃背景、`FrameBudget` 降级、reduced-motion；
-- 中英文切换（第一版文案为中文）；
-- **>64 KiB 文件暂不显示语法着色**：gpui-kit 的 syntect 后端对超过 64 KiB 的文档走后台解析，只读编辑器不会在解析完成后重排着色；P1 修复（编辑路径或自定义同步 highlighter）。
+单元测试：`cargo test -p cobdeck-v1` 7 项全绿（dirty/保存基线/编码往返/etag 冲突/磁盘变更分类）；`cargo test --workspace` 全绿（顺带修正了 0.x `diff_gap_and_flat_row_follow_the_flattened_list` 的过期测试夹具，算法未改动）。
 
-这些是 1.0 后续阶段的工作，不影响第一版的“真实终端 + 真实工作区”闭环。阶段计划、组件对照与逐项验收标准见 [`docs/1.0-REFACTOR.md`](../../docs/1.0-REFACTOR.md)。
+## 尚未实现（明确的 1.0 边界）
+
+- SSH / 远程窗口、多主机、端口转发（P4，发布阻断项）；
+- 分屏与 `cob-layout` 布局拖拽（P2）；
+- diff / Markdown 预览、文件操作、工作区删除/分组（P5）；
+- 文件内容搜索（目前只有文件名，P5）；
+- Git 提交输入框、hunk 暂存、discard（P5）；
+- 标签与会话持久化、窗口关闭时的脏缓冲保护（P2；当前只保护标签关闭）；
+- 终端选区/复制、鼠标上报、滚动条、链接、终端内搜索（P3）；
+- 毛玻璃背景、`FrameBudget` 降级、reduced-motion（P6）；
+- 中英文切换（P6；第一版界面文案为中文，gpui-kit 自带文案仍为英文）。
+
+这些是 1.0 后续阶段的工作。阶段计划、组件对照与逐项验收标准见 [`docs/1.0-REFACTOR.md`](../../docs/1.0-REFACTOR.md)。
