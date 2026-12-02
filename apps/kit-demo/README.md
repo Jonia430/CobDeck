@@ -44,7 +44,7 @@ powershell -ExecutionPolicy Bypass -Command ". ./scripts/env.ps1; cargo run -p c
 
 - **版本**：`gpui-kit 0.11` 依赖 `gpui-fast ^0.1.19`，与仓库的 `=0.1.19` pin 一致；`0.12` 要求 `0.1.20`，暂不可用。
 - **Root 弹层**：最小探针 `src/bin/dialog_probe.rs`（`cargo run -p cobdeck-kit-demo --bin dialog_probe`）在默认窗口选项 / `TitleBar::window_options()` / 明暗主题下都能正常显示 `open_dialog` 和含 `Settings` 的对话框，说明组件本身可用。demo 最初「`has_active_dialog == true` 但不可见」的现象无法在探针中复现，不能归因于 gpui-fast 不兼容；demo 使用应用内浮层只是不依赖该路径。
-- **TitleBar 点击**：Windows 上 `TitleBar` 的子元素落在非客户区，按钮收不到客户端点击。demo 只把品牌留在标题栏，交互按钮放到标签栏右侧（客户端区域）。
+- **TitleBar 点击**：Windows 上 `TitleBar` 的子元素落在非客户区，按钮收不到客户端点击。1.0 决定**不在标题栏放应用按钮**，标题栏只保留品牌与系统窗口控制，因此不构成阻塞；需要按钮时放在客户端区域（demo 放在标签栏右侧）。
 - **图标**：必须注册 `gpui_kit::assets::AllAssets`。默认 `Assets` 只含组件默认子集，`Command` / `Sun` / `Server` / `Bot` 等全量图标会不可见。
 - **Settings**：只有 `Settings` 是可渲染入口，`SettingPage` / `SettingGroup` 的 render 是 crate 内部；页面数据走 `SettingField` + 一个 `Global` 状态。`Settings` 必须放在 Dialog / 浮层 / 页面里，不能单独挂。
 - **Tab**：设置 `.icon()` 后 `label` 不会渲染（0.11 的实现二选一），需要图标 + 文字时用 `.prefix(Icon)`。
