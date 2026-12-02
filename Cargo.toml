@@ -4,7 +4,10 @@ members = [
     "apps/desktop",
     # The 1.0 UI demo built from gpui-kit components (see docs/GPUI-KIT.md KIT-5).
     "apps/kit-demo",
+    # The first real 1.0 shell: local terminal workspace on gpui-kit.
+    "apps/desktop-v1",
     "crates/cob-brand",
+    "crates/cob-terminal-ui",
     "crates/cob-agent",
     "crates/cob-config",
     "crates/cob-fs",
@@ -67,6 +70,7 @@ windows-sys = { version = "0.61", features = [
 
 cob-brand = { path = "crates/cob-brand" }
 cob-term = { path = "crates/cob-term" }
+cob-terminal-ui = { path = "crates/cob-terminal-ui" }
 cob-theme = { path = "crates/cob-theme" }
 cob-session = { path = "crates/cob-session" }
 cob-ssh = { path = "crates/cob-ssh" }

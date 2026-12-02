@@ -1,0 +1,36 @@
+[package]
+name = "cobdeck-v1"
+description = "CobDeck 1.0: the native agent workspace rebuilt on gpui-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+default-run = "cobdeck-v1"
+
+[[bin]]
+name = "cobdeck-v1"
+path = "src/main.rs"
+
+[dependencies]
+# The 1.0 shell takes one UI dependency: gpui-kit re-exports GPUI, the base
+# behaviours, the styled components and the icon/assets catalog.
+gpui-kit = { version = "0.11", default-features = false, features = [
+    "gpui-fast",
+    "component",
+    "assets",
+] }
+cob-brand.workspace = true
+cob-term.workspace = true
+cob-terminal-ui.workspace = true
+cob-session.workspace = true
+cob-agent.workspace = true
+cob-workspace.workspace = true
+cob-persist.workspace = true
+cob-fs.workspace = true
+cob-git.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+env_logger.workspace = true

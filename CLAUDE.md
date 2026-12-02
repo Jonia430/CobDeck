@@ -23,6 +23,8 @@ powershell -ExecutionPolicy Bypass -File ./scripts/dev.ps1            # incremen
 powershell -ExecutionPolicy Bypass -File ./scripts/dev.ps1 -NoBuild   # relaunch the last binary
 powershell -ExecutionPolicy Bypass -File ./scripts/kit-dev.ps1        # build + launch the gpui-kit demo
 powershell -ExecutionPolicy Bypass -File ./scripts/kit-dev.ps1 -BuildOnly # build the gpui-kit demo only
+powershell -ExecutionPolicy Bypass -File ./scripts/v1-dev.ps1         # build + launch the 1.0 shell (apps/desktop-v1)
+powershell -ExecutionPolicy Bypass -File ./scripts/v1-dev.ps1 -BuildOnly # build the 1.0 shell only
 powershell -ExecutionPolicy Bypass -File ./scripts/sign.ps1 -SelfSigned # sign an existing exe
 ```
 
@@ -62,7 +64,8 @@ Real-window checks need an interactive desktop: `scripts/smoke.ps1` launches the
 ### Layering
 
 ```text
-apps/desktop (bin: cobdeck)
+apps/desktop (bin: cobdeck)       0.x, the current release
+apps/desktop-v1 (bin: cobdeck-v1) 1.0 first version on gpui-kit, local-only
   GPUI windows, all app state, rendering, key routing
         │  immutable Frame + input/resize/scroll commands
         ▼
@@ -79,7 +82,7 @@ crates/cob-term
 
 The two kernels live side by side under `crates/cob-term/src/` (`terminal.rs` for alacritty, `ghostty/` for libghostty-vt), cfg-gated behind the same `Terminal` API. Build-time kernel selection is in `crates/cob-term/build.rs`; both implementations carry the reflow/flood regression tests. The feature can be enabled while the target still falls back, so anything that reports or branches on the kernel must read `cob_term::GHOSTTY_BACKEND`, never `cfg!(feature = "vt-ghostty")`.
 
-`cob-term` must not depend on GPUI, PTY or SSH. `cob-session` must not depend on GPUI. `cob-ssh` must not know about windows. `cob-theme` is display data and must not depend on GPUI; `cob-term` / `cob-session` / `cob-ssh` / `cob-git` must never depend on `cob-theme` (`scripts/check-layers.ps1` enforces both). Most other crates are pure, testable domain logic: `cob-layout` (tabs/recursive splits), `cob-workspace` (workspace list, sidebar groups + `state.json`), `cob-fs` (workspace-scoped files), `cob-fsops` (shared local/SFTP mutation + save decisions), `cob-git`, `cob-gitcmd` (local/SSH Git command construction + path/revision validation), `cob-scm` (SCM sections/resources/view model), `cob-explorer` (lazy tree, nesting, globs), `cob-search`, `cob-remote` (SFTP FS), `cob-history` (shell command history + single-command suggestion model), `cob-theme` (built-in palettes as display data; no `gpui`), `cob-config`, `cob-connections`, `cob-secret`, `cob-agent` (catalog, process attribution, screen manifests, status machine), `cob-brand`, `cob-persist` (atomic JSON writes).
+`cob-term` must not depend on GPUI, PTY or SSH. `cob-session` must not depend on GPUI. `cob-ssh` must not know about windows. `cob-theme` is display data and must not depend on GPUI; `cob-term` / `cob-session` / `cob-ssh` / `cob-git` must never depend on `cob-theme` (`scripts/check-layers.ps1` enforces both). Terminal frame painting is shared: `crates/cob-terminal-ui` (depends on `gpui-fast` + `cob-term`) owns `TerminalElement`; both desktop shells consume it, and it must not know either app's state. Most other crates are pure, testable domain logic: `cob-layout` (tabs/recursive splits), `cob-workspace` (workspace list, sidebar groups + `state.json`), `cob-fs` (workspace-scoped files), `cob-fsops` (shared local/SFTP mutation + save decisions), `cob-git`, `cob-gitcmd` (local/SSH Git command construction + path/revision validation), `cob-scm` (SCM sections/resources/view model), `cob-explorer` (lazy tree, nesting, globs), `cob-search`, `cob-remote` (SFTP FS), `cob-history` (shell command history + single-command suggestion model), `cob-theme` (built-in palettes as display data; no `gpui`), `cob-config`, `cob-connections`, `cob-secret`, `cob-agent` (catalog, process attribution, screen manifests, status machine), `cob-brand`, `cob-persist` (atomic JSON writes).
 
 When adding a feature, put testable logic in the relevant crate and keep `apps/desktop/src/app.rs` for wiring. `app.rs` is a ~6.3k-line shell (app state, `new()`, i18n, `Drop`/`EntityInputHandler`/`Render`, tests); feature UI and actions live in child modules under `apps/desktop/src/app/` (`columns.rs`, `files.rs`, `scm.rs`, `search.rs`, `editor/`, `editor_drawer.rs`, `settings.rs`, `ssh.rs`, `remote.rs`, `hosts.rs`, `workspaces.rs`, `dock.rs`, `shell.rs`, `modals.rs`, `keys.rs`, `context_menu.rs`, `panes.rs`, `palette.rs`, `connections.rs`, `image_info.rs`, `ids.rs`, `pane_icons.rs`). `columns.rs` holds the long-lived Workspace/Terminal/Dock (Files/Search/Git) entity boundaries; keep per-column interaction there so a local hover or scroll does not rebuild the shell. The editor's children are `editor/{diff,find,image,nav,scrollbar}.rs`; the editor tab/diff models live in `editor_model.rs`, image geometry in `image_model.rs`, and Alt+Left/Right history in `nav.rs`; keep new models there rather than in the shell. Put UI changes in the module that owns the feature, not in the shell.
 

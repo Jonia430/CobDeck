@@ -8,7 +8,7 @@
 - **编辑器语法高亮已有扫描器实现**（ED-4，2026-11-28）；跨行状态或 LSP 成为瓶颈时，再只借 highlighter（KIT-2），不动 buffer / undo / cursor。
 - **编辑器整体迁移可做但属于立项评估**（KIT-3），换的是模型，不是控件。
 - **diff、dock/layout、FILES/SCM/SEARCH 行、文本框不替换**（KIT-4，0.x 现状）。
-- **1.0 方向（KIT-5，待办）**：用户 2026-12-01 提出 1.0 版本 UI 层全面改用 gpui-kit 现有组件；落地前需重新立项，逐项复核 KIT-4 与本文 §三 的结论。
+- **1.0 方向（KIT-5，第一版已完成）**：用户 2026-12-01 提出 1.0 版本 UI 层全面改用 gpui-kit 现有组件；2026-12-02 在 `feat/1.0-gpui-kit` 落地 `apps/desktop-v1`，是真实本地终端工作区，不再是 mock demo（见 KIT-5-v1）。
 
 ## 一、当前状况
 
@@ -123,6 +123,18 @@
   6. `Tab` 设置 `.icon()` 后 `label` 不渲染（0.11 实现二选一），图标 + 文字需用 `.prefix(Icon)`。
 - **未覆盖**：真实 PTY/SSH、编辑器与 diff、Dock 拖拽布局、毛玻璃材质、IME、帧预算。
 - **运行**：`.\scripts\kit-dev.ps1`（增量编译并启动）；`-BuildOnly` 只编译，另支持 `-Release` / `-NoBuild` / `-Watch`。说明见 `apps/kit-demo/README.md`。
+
+### KIT-5-v1 第一版 CobDeck（已完成，2026-12-02）
+
+- **状态**：已完成第一版。分支 `feat/1.0-gpui-kit` 新增 `apps/desktop-v1`（二进制 `cobdeck-v1`），是一个**真实可用**的本地终端工作区，不再是 mock demo；`apps/kit-demo` 保留作纯视觉对照。
+- **复用**：`cob-term` / `cob-session` 提供真实 PTY 与不可变帧；`cob-fs` 提供文件树与文件名搜索；`cob-git` 提供状态；`cob-workspace` 提供工作区列表与持久化；`cob-persist` 负责原子写。
+- **共享渲染器**：把 `apps/desktop/src/ui/terminal.rs` 提取为 `crates/cob-terminal-ui`（依赖 `cob-term` + `gpui-fast`，不含 0.x 的 app 状态）。0.x 的 `ui::terminal` 改为重导出，1.0 的 `TerminalPane` 直接使用同一个 `TerminalElement`；终端绘制只有一份实现。
+- **第一版覆盖**：真实本地终端标签、IME 提交与 Ctrl+Shift+V 粘贴、窗口缩放 reflow；本地工作区新建/切换；FILES 懒加载树；SEARCH 文件名模糊查找（后台线程 + 代际取消）；GIT 状态与“暂存全部”；只读文件查看器；命令面板；设置（深浅主题、终端/界面字号）；状态栏；七组快捷键。
+- **ui 组件**：`TitleBar`、`Sidebar` 系列、`TabBar`/`Tab`、`Tree`/`TreeState`、`ListItem`、`Input`/`InputState`、`Button`、`Settings`/`SettingField`、`StatusBar`，全部来自 `gpui-kit 0.11`；图标使用 `AllAssets`。
+- **状态隔离**：1.0 默认写 `%APPDATA%\cobdeck-v1`（`COBDECK_V1_STATE_DIR` 可覆盖，`scripts/v1-dev.ps1` 默认写 `target\v1-state`），不会碰 0.x 的 `.cobdeck`。
+- **实测**：真实窗口中终端执行 `echo abc123` 正确回显；FILES 展开真实目录并列出子项；点击文件打开只读标签（已打开 `Cargo.lock`、`Cargo.toml`、`CLAUDE.md`）；GIT 显示真实分支与改动数。截图见 `target\v1-state`。
+- **第一版边界**：无 SSH/远程、无分屏与 `cob-layout`、无可编辑编辑器/diff、无内容搜索、无 Git 提交输入、无工作区删除/分组、无标签与会话持久化、无终端选区/鼠标上报/滚动条、无毛玻璃、无中英文切换。逐项见 `apps/desktop-v1/README.md`。
+- **运行**：`.\scripts\v1-dev.ps1`（`-BuildOnly` / `-Release` / `-NoBuild` / `-StateDir`）。
 
 ## 五、风险与依赖
 

@@ -27,6 +27,7 @@ vt-ghostty = ["cob-session/vt-ghostty"]
 [dependencies]
 cob-brand.workspace = true
 cob-term.workspace = true
+cob-terminal-ui.workspace = true
 cob-theme.workspace = true
 cob-session.workspace = true
 cob-ssh.workspace = true
