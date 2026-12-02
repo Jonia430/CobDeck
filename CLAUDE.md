@@ -190,6 +190,7 @@ Agent attribution is **process-only** — typed commands never create an agent. 
 - `docs/USAGE.md` — complete feature list and keyboard/mouse behavior.
 - `docs/BUILD.md` — Windows/Linux/macOS prerequisites, scripts, tests, signing and release caveats.
 - `docs/GPUI-FAST.md` — why master runs on gpui-fast 0.1.19 instead of the official GPUI, what was verified, the API adaptation, the `backup/gpui-official` rollback branch and its `archive/gpui-official-2026-11-25` tag, and how to roll back.
+- `docs/1.0-REFACTOR.md` — 1.0 refactor plan: component mapping, phases P1–P7, per-phase and global acceptance criteria, risks and rollback.
 - `docs/GPUI-KIT.md` — KIT-1 landed 2026-11-29: the Markdown preview renders through `gpui_base::text::TextView` (0.11.0, `default-features = false, features = ["gpui-fast"]`, so it links our `gpui-fast 0.1.19`). The document records that `gpui-base` pulls `gpui-pre 0.3.14` as a build-only extra engine, that its `windows-manifest-provided-by-host` feature stops `gpui-fast` embedding GPUI's manifest (the linked `gpui-pre` still embeds the same PerMonitorV2/comctl32-v6 manifest, so the exe keeps one), and why diff, dock/layout, list rows and the text field stay ours.
 - `docs/LIMITATIONS.md` — the full list of known limitations and unimplemented items.
 - `docs/PRD.md` — the original product requirements (copied verbatim).

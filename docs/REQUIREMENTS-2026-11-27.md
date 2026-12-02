@@ -379,7 +379,7 @@
 - **与 KIT-4 的关系**：KIT-4 的「不实施」清单（diff / dock-layout / FILES·SCM·SEARCH 行 / 文本框 / 终端渲染）是 0.x 现状下的取舍，KIT-5 落地前需重新立项评估，不默认推翻；复核项与风险见 [GPUI-KIT.md](GPUI-KIT.md) §四 KIT-5。
 - **前置条件**：主题双轨映射（`ThemeSnapshot` / `Tone` ↔ gpui-kit Theme）、毛玻璃 `kit::fill`、IME 与光标几何、revision 缓存 / prepaint / 虚拟化等性能契约、键盘所有权与 `rem_scope::dialog`、动效 `FrameBudget`；另有 Apache-2.0 NOTICE 与 gpui-fast 版本联动。
 - **验收（立项后细化）**：功能与观感不回退；主题（含毛玻璃、浅色）一致；终端、编辑器、列表的帧预算不退化；`cargo test --workspace` 与 `check-layers` 全绿。
-- **状态**：待办（2026-12-01 记录）。迁移顺序、阶段划分与哪些自建组件保留，待立项确定。
+- **状态**：进行中。2026-12-02 已在 `feat/1.0-gpui-kit` 落地 P0（`apps/desktop-v1` 第一版真实工作区，见 [GPUI-KIT.md](GPUI-KIT.md) KIT-5-v1）；阶段、组件对照、待办与验收标准见 [1.0-REFACTOR.md](1.0-REFACTOR.md)。
 
 ## 十二、工作区分组与会话视图（2026-11-28 追加）
 

@@ -1,42 +1,36 @@
-//! Read-only file viewer for the first 1.0 shell.
+//! File viewer built on the gpui-kit code editor.
 //!
-//! Editing, diffs, find and the drawer are deliberately out of the v1 scope;
-//! this pane proves the tab model and the themed text surface. It renders one
-//! virtualized uniform list, so large files stay scrollable.
-
-use std::ops::Range;
+//! `EditorState` owns the buffer, selection, scrolling, line numbers, find and
+//! the context menu; this pane only supplies the file header and the read-only
+//! policy. Editing plus save/dirty/etag handling is the next step, not part of
+//! the first version.
 
 use cob_fs::FileContent;
-use gpui_kit::component::{ActiveTheme as _, h_flex, label::Label, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, h_flex,
+    input::{Editor, EditorState},
+    label::Label,
+    v_flex,
+};
 use gpui_kit::prelude::*;
-use gpui_kit::{Render, SharedString, UniformListScrollHandle, Window, div, px, uniform_list};
+use gpui_kit::{Entity, Render, SharedString, Window, div, px, relative};
 
 pub struct EditorPane {
     path: SharedString,
     title: SharedString,
-    lines: Vec<SharedString>,
+    state: Entity<EditorState>,
     detail: SharedString,
     truncated: bool,
-    scroll: UniformListScrollHandle,
 }
 
 impl EditorPane {
-    pub fn new(content: &FileContent) -> Self {
-        let mut lines: Vec<SharedString> = content
-            .text
-            .split('\n')
-            .map(|line| SharedString::from(line.trim_end_matches('\r')))
-            .collect();
-        // A file ending in a newline has an empty final line; `split` already
-        // produced it, so only the fully empty file needs a row.
-        if lines.is_empty() {
-            lines.push("".into());
-        }
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, content: &FileContent) -> Self {
         let name = content
             .path
             .rsplit(['/', '\\'])
             .next()
-            .unwrap_or(&content.path);
+            .unwrap_or(&content.path)
+            .to_string();
         let detail = if content.binary {
             "二进制".to_string()
         } else {
@@ -48,13 +42,31 @@ impl EditorPane {
                 content.eol.as_str()
             )
         };
+        // syntect resolves both names and extensions; the extension is the
+        // most reliable token (`rs` for Rust, `toml`, `json`, ...).
+        let language = content
+            .path
+            .rsplit_once('.')
+            .map(|(_, extension)| extension.to_string())
+            .unwrap_or_else(|| content.language.clone());
+        let text = content.text.clone();
+        let state_language = language.clone();
+        let state = cx.new(move |cx| {
+            let mut state = EditorState::new(window, cx)
+                .default_value(text)
+                .language(state_language);
+            // The first version deliberately cannot mutate the file. The
+            // styled `Editor` is also rendered with `.readonly(true)`; the
+            // state flag additionally suppresses edit-producing commands.
+            state.set_readonly(true, cx);
+            state
+        });
         Self {
             path: content.path.clone().into(),
-            title: name.to_string().into(),
-            lines,
+            title: name.into(),
+            state,
             detail: detail.into(),
             truncated: content.truncated,
-            scroll: UniformListScrollHandle::default(),
         }
     }
 
@@ -72,48 +84,13 @@ impl Render for EditorPane {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let bg = cx.theme().background;
-        let line_count = self.lines.len();
+        let fg = cx.theme().foreground;
         let truncated = self.truncated;
-        let line_height = px(20.0);
-        let gutter_width = px(52.0);
-
-        let processor = cx.processor(move |this: &mut Self, range: Range<usize>, _window, cx| {
-            let muted = cx.theme().muted_foreground;
-            let mono = cx.theme().mono_font_family.clone();
-            range
-                .filter_map(|ix| {
-                    let line = this.lines.get(ix)?;
-                    Some(
-                        h_flex()
-                            .id(ix)
-                            .h(line_height)
-                            .w_full()
-                            .items_center()
-                            .child(
-                                div()
-                                    .w(gutter_width)
-                                    .flex_shrink_0()
-                                    .pr_2()
-                                    .text_right()
-                                    .text_size(px(11.0))
-                                    .text_color(muted)
-                                    .child(format!("{}", ix + 1)),
-                            )
-                            .child(
-                                Label::new(line.clone())
-                                    .text_size(px(12.0))
-                                    .font_family(mono.clone())
-                                    .whitespace_nowrap(),
-                            )
-                            .into_any_element(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        });
 
         v_flex()
             .size_full()
             .bg(bg)
+            .text_color(fg)
             .child(
                 h_flex()
                     .h(px(32.0))
@@ -134,17 +111,15 @@ impl Render for EditorPane {
                     .py_1()
                     .text_xs()
                     .text_color(muted)
-                    .child("文件较大，仅显示前半部分")
+                    .child("文件较大，仅加载前半部分")
             }))
             .child(
                 div().flex_1().min_h_0().child(
-                    uniform_list(
-                        SharedString::from(format!("editor-lines-{}", self.path)),
-                        line_count,
-                        processor,
-                    )
-                    .size_full()
-                    .track_scroll(&self.scroll),
+                    Editor::new(&self.state)
+                        .readonly(true)
+                        .bordered(false)
+                        .appearance(false)
+                        .h(relative(1.0)),
                 ),
             )
     }

@@ -19,6 +19,10 @@ gpui-kit = { version = "0.11", default-features = false, features = [
     "gpui-fast",
     "component",
     "assets",
+    # Syntax colours come from syntect (~200 TextMate languages, a few MB).
+    # 1.0 only needs colouring, not a syntax tree; the highlighter factory
+    # stays replaceable if structural editing later needs tree-sitter.
+    "syntect",
 ] }
 cob-brand.workspace = true
 cob-term.workspace = true

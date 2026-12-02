@@ -129,12 +129,15 @@
 - **状态**：已完成第一版。分支 `feat/1.0-gpui-kit` 新增 `apps/desktop-v1`（二进制 `cobdeck-v1`），是一个**真实可用**的本地终端工作区，不再是 mock demo；`apps/kit-demo` 保留作纯视觉对照。
 - **复用**：`cob-term` / `cob-session` 提供真实 PTY 与不可变帧；`cob-fs` 提供文件树与文件名搜索；`cob-git` 提供状态；`cob-workspace` 提供工作区列表与持久化；`cob-persist` 负责原子写。
 - **共享渲染器**：把 `apps/desktop/src/ui/terminal.rs` 提取为 `crates/cob-terminal-ui`（依赖 `cob-term` + `gpui-fast`，不含 0.x 的 app 状态）。0.x 的 `ui::terminal` 改为重导出，1.0 的 `TerminalPane` 直接使用同一个 `TerminalElement`；终端绘制只有一份实现。
-- **第一版覆盖**：真实本地终端标签、IME 提交与 Ctrl+Shift+V 粘贴、窗口缩放 reflow；本地工作区新建/切换；FILES 懒加载树；SEARCH 文件名模糊查找（后台线程 + 代际取消）；GIT 状态与“暂存全部”；只读文件查看器；命令面板；设置（深浅主题、终端/界面字号）；状态栏；七组快捷键。
-- **ui 组件**：`TitleBar`、`Sidebar` 系列、`TabBar`/`Tab`、`Tree`/`TreeState`、`ListItem`、`Input`/`InputState`、`Button`、`Settings`/`SettingField`、`StatusBar`，全部来自 `gpui-kit 0.11`；图标使用 `AllAssets`。
+- **第一版覆盖**：真实本地终端标签、IME 提交与 Ctrl+Shift+V 粘贴、窗口缩放 reflow；本地工作区新建/切换；FILES 懒加载树；SEARCH 文件名模糊查找（后台线程 + 代际取消）；GIT 状态与“暂存全部”；基于 gpui-kit `Editor` 的只读文件标签；命令面板；设置（深浅主题、终端/界面字号）；状态栏；七组快捷键。
+- **ui 组件**：`TitleBar`、`Sidebar` 系列、`TabBar`/`Tab`、`Tree`/`TreeState`、`ListItem`、`Input`/`InputState`、`Editor`/`EditorState`、`Button`、`Settings`/`SettingField`、`StatusBar`，全部来自 `gpui-kit 0.11`；图标使用 `AllAssets`。
+- **文件查看**：不再手写只读列表，改用 gpui-kit 的 `Editor` / `EditorState`（只读模式），行号、软换行、选区、查找与右键菜单由组件提供；`gpui-kit` 启用 `syntect` feature，≤64 KiB 的文件有语法着色。可编辑 + 保存/脏标记/etag 冲突/关闭保护仍属于后续阶段。
+- **已知限制**：gpui-kit 的 syntect 后端对 >64 KiB 文档走后台解析，解析完成后的通知不会让只读编辑器重新排版着色；>64 KiB 文件当前只显示文本，P1 修复。
 - **状态隔离**：1.0 默认写 `%APPDATA%\cobdeck-v1`（`COBDECK_V1_STATE_DIR` 可覆盖，`scripts/v1-dev.ps1` 默认写 `target\v1-state`），不会碰 0.x 的 `.cobdeck`。
 - **实测**：真实窗口中终端执行 `echo abc123` 正确回显；FILES 展开真实目录并列出子项；点击文件打开只读标签（已打开 `Cargo.lock`、`Cargo.toml`、`CLAUDE.md`）；GIT 显示真实分支与改动数。截图见 `target\v1-state`。
 - **第一版边界**：无 SSH/远程、无分屏与 `cob-layout`、无可编辑编辑器/diff、无内容搜索、无 Git 提交输入、无工作区删除/分组、无标签与会话持久化、无终端选区/鼠标上报/滚动条、无毛玻璃、无中英文切换。逐项见 `apps/desktop-v1/README.md`。
 - **运行**：`.\scripts\v1-dev.ps1`（`-BuildOnly` / `-Release` / `-NoBuild` / `-StateDir`）。
+- **后续计划**：阶段、组件对照、待办与验收标准见 [1.0-REFACTOR.md](1.0-REFACTOR.md)。
 
 ## 五、风险与依赖
 

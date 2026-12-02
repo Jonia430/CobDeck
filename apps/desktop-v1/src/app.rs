@@ -651,7 +651,7 @@ impl DeckApp {
         }
         match space.fs.read_file(path) {
             Ok(content) => {
-                let editor = cx.new(|_| EditorPane::new(&content));
+                let editor = cx.new(|cx| EditorPane::new(window, cx, &content));
                 space.tabs.push(TabItem {
                     kind: TabKind::Editor(editor),
                     _sub: None,
