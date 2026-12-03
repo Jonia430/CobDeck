@@ -897,6 +897,156 @@ impl FileDiff {
     }
 }
 
+/// Unified patch text for one whole-file [`FileDiff`].
+///
+/// The 1.0 shell renders diffs with a patch-based viewer, while hunk actions
+/// are driven by this `FileDiff`. Generating the display patch from the same
+/// model keeps a hunk's viewer index equal to its index in
+/// [`FileDiff::hunks`], and gives added, deleted and renamed files the same
+/// view Git would produce. Returns `None` when there is nothing to show
+/// (unchanged, binary, or truncated) so callers can pick their own message.
+pub fn unified_patch(diff: &FileDiff) -> Option<String> {
+    if diff.binary || diff.truncated || diff.hunks.is_empty() {
+        return None;
+    }
+    let old_name = if diff.old_exists {
+        patch_path_bytes("a/", &decode_status_path(&diff.old_path))
+    } else {
+        "/dev/null".to_string()
+    };
+    let new_name = if diff.new_exists {
+        patch_path_bytes("b/", &decode_status_path(&diff.path))
+    } else {
+        "/dev/null".to_string()
+    };
+
+    let mut patch = String::new();
+    // A plain `---`/`+++` pair is enough for the viewer's parser and avoids
+    // the ambiguity a `diff --git` line has for paths containing spaces.
+    patch.push_str(&format!("--- {old_name}\n+++ {new_name}\n"));
+    for hunk in &diff.hunks {
+        let rows = diff
+            .rows
+            .get(hunk.first_row()..hunk.last_row())
+            .filter(|rows| !rows.is_empty())?;
+        let mut body = String::new();
+        let mut old_lines = 0usize;
+        let mut new_lines = 0usize;
+        for row in rows {
+            match row.kind {
+                DiffRowKind::Context => {
+                    let text = row.old_text.as_deref().or(row.new_text.as_deref())?;
+                    body.push(' ');
+                    body.push_str(text);
+                    body.push('\n');
+                    old_lines += 1;
+                    new_lines += 1;
+                }
+                DiffRowKind::Removed => {
+                    let text = row.old_text.as_deref()?;
+                    body.push('-');
+                    body.push_str(text);
+                    body.push('\n');
+                    old_lines += 1;
+                }
+                DiffRowKind::Added => {
+                    let text = row.new_text.as_deref()?;
+                    body.push('+');
+                    body.push_str(text);
+                    body.push('\n');
+                    new_lines += 1;
+                }
+                DiffRowKind::Modified => {
+                    let old = row.old_text.as_deref()?;
+                    let new = row.new_text.as_deref()?;
+                    body.push('-');
+                    body.push_str(old);
+                    body.push('\n');
+                    body.push('+');
+                    body.push_str(new);
+                    body.push('\n');
+                    old_lines += 1;
+                    new_lines += 1;
+                }
+            }
+        }
+        // A side that does not exist names line zero, matching `git diff`'s
+        // `-0,0` / `+0,0` convention; a present side is one-based.
+        let old_start = if diff.old_exists {
+            hunk.old_start() + 1
+        } else {
+            0
+        };
+        let new_start = if diff.new_exists {
+            hunk.new_start() + 1
+        } else {
+            0
+        };
+        patch.push_str(&format!(
+            "@@ -{old_start},{old_lines} +{new_start},{new_lines} @@\n"
+        ));
+        patch.push_str(&body);
+    }
+    Some(patch)
+}
+
+#[cfg(test)]
+mod unified_patch_tests {
+    use super::*;
+
+    fn patch(old: Option<&[u8]>, new: Option<&[u8]>) -> Option<String> {
+        let diff = FileDiff::build("src/a.txt", "src/a.txt", false, old, new, false);
+        unified_patch(&diff)
+    }
+
+    #[test]
+    fn a_modified_line_becomes_a_delete_plus_insert() {
+        let patch = patch(Some(b"keep\nold\n"), Some(b"keep\nnew\n")).unwrap();
+        assert!(patch.contains("--- a/src/a.txt"), "{patch}");
+        assert!(patch.contains("+++ b/src/a.txt"), "{patch}");
+        assert!(patch.contains("@@ -1,2 +1,2 @@"), "{patch}");
+        assert!(patch.contains(" keep\n-old\n+new\n"), "{patch}");
+    }
+
+    #[test]
+    fn an_added_file_has_no_original_side() {
+        let patch = patch(None, Some(b"one\ntwo\n")).unwrap();
+        assert!(patch.contains("--- /dev/null"), "{patch}");
+        assert!(patch.contains("+++ b/src/a.txt"), "{patch}");
+        assert!(patch.contains("@@ -0,0 +1,2 @@"), "{patch}");
+        assert!(patch.contains("+one\n+two\n"), "{patch}");
+    }
+
+    #[test]
+    fn a_deleted_file_has_no_modified_side() {
+        let patch = patch(Some(b"one\ntwo\n"), None).unwrap();
+        assert!(patch.contains("--- a/src/a.txt"), "{patch}");
+        assert!(patch.contains("+++ /dev/null"), "{patch}");
+        assert!(patch.contains("@@ -1,2 +0,0 @@"), "{patch}");
+        assert!(patch.contains("-one\n-two\n"), "{patch}");
+    }
+
+    #[test]
+    fn separated_edits_produce_separate_hunks_with_context() {
+        let old: String = (1..=20).map(|line| format!("line {line}\n")).collect();
+        let mut new = old.clone();
+        new = new.replace("line 2\n", "LINE 2\n");
+        new = new.replace("line 18\n", "LINE 18\n");
+        let patch = patch(Some(old.as_bytes()), Some(new.as_bytes())).unwrap();
+        assert_eq!(patch.matches("@@ -").count(), 2, "{patch}");
+        assert!(
+            patch.contains(" line 1\n-line 2\n+LINE 2\n line 3\n"),
+            "{patch}"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_or_binary_file_has_no_patch() {
+        assert!(patch(Some(b"same\n"), Some(b"same\n")).is_none());
+        assert!(patch(Some(&[0xff, 0x00, 0xfe]), Some(&[0xff, 0x00, 0xfe])).is_none());
+    }
+}
+
 #[derive(Default)]
 struct DecodedText {
     lines: Vec<String>,
@@ -905,6 +1055,7 @@ struct DecodedText {
     bom: bool,
 }
 
+#[derive(Debug)]
 enum RawSide {
     Missing,
     Data(Vec<u8>),

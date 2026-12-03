@@ -45,13 +45,16 @@ impl Render for PaneDragGhost {
 /// pre-built action buttons; activation and drop stay shell callbacks. This
 /// keeps the visual unit together without moving layout knowledge into the
 /// terminal element.
+type ActivateHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
+type DropHandler = Box<dyn Fn(&PaneDrag, &mut Window, &mut App) + 'static>;
+
 pub(crate) struct PaneFrame {
     pane_id: SharedString,
     title: SharedString,
     active: bool,
     drag: Option<PaneDrag>,
-    on_activate: Option<Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>>,
-    on_drop: Option<Box<dyn Fn(&PaneDrag, &mut Window, &mut App) + 'static>>,
+    on_activate: Option<ActivateHandler>,
+    on_drop: Option<DropHandler>,
     actions: Option<AnyElement>,
     content: AnyElement,
 }

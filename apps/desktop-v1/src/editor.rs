@@ -11,9 +11,14 @@
 //! - an external change reloads a clean buffer and asks a dirty one;
 //! - a failed etag check surfaces Reload / Force instead of overwriting.
 
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use cob_fs::{FileContent, FsError, LocalFs};
+use gpui_kit::assets::IconName;
+use gpui_kit::base::text::{TextView, TextViewStyle};
+use gpui_kit::component::Theme;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -24,10 +29,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Entity, EventEmitter, Render, SharedString, Subscription, Window, div, px, relative,
+    AnyElement, App, ElementId, Entity, EventEmitter, ObjectFit, Render, SharedString,
+    Subscription, Window, div, px, relative,
 };
 
 use crate::editor_model::{DiskVerdict, OpenBuffer};
+use crate::markdown::{self, ImageBases, MAX_PREVIEW_BYTES};
 
 /// Signals the shell that the buffer's saved/clean state changed. The dirty
 /// flag drives the tab title, which the shell renders, so the pane must tell
@@ -53,6 +60,19 @@ pub struct EditorPane {
     dirty: bool,
     /// Binary, image or truncated content cannot be written back safely.
     read_only: bool,
+    /// The file is a raster/SVG image: render it instead of text.
+    image: bool,
+    /// Non-image binary content: show a hint instead of an empty editor.
+    binary: bool,
+    /// Absolute path of the file on disk, used by the image element.
+    abs_path: PathBuf,
+    /// Directory relative image links in a Markdown preview resolve from.
+    base_dir: Option<PathBuf>,
+    /// The workspace root that bounds those image links.
+    root: Option<PathBuf>,
+    /// A `.md`/`.markdown` file can switch between editing and preview.
+    markdown: bool,
+    preview: bool,
     detail: SharedString,
     truncated: bool,
     /// The disk moved while the buffer was dirty; the user chooses Reload or
@@ -97,6 +117,15 @@ impl EditorPane {
         // A truncated read holds only the first TEXT_LIMIT bytes; saving it
         // back would destroy the rest of the file, so it is never writable.
         let read_only = content.binary || content.truncated;
+        let markdown = matches!(
+            content
+                .path
+                .rsplit_once('.')
+                .map(|(_, extension)| extension.to_ascii_lowercase())
+                .as_deref(),
+            Some("md" | "markdown" | "mdx")
+        );
+        let base_dir = content.abs_path.parent().map(std::path::Path::to_path_buf);
         let text = content.text.clone();
         let state_language = language.clone();
         let state = {
@@ -130,6 +159,13 @@ impl EditorPane {
             buffer: OpenBuffer::from_content(content),
             dirty: false,
             read_only,
+            image: content.image,
+            binary: content.binary && !content.image,
+            abs_path: content.abs_path.clone(),
+            base_dir,
+            root: content.root.clone(),
+            markdown,
+            preview: false,
             detail: detail.into(),
             truncated: content.truncated,
             external_dirty: false,
@@ -297,8 +333,10 @@ impl EditorPane {
 }
 
 fn describe(content: &FileContent) -> String {
-    if content.binary {
-        "二进制".to_string()
+    if content.image {
+        format!("图片 · {}", human_size(content.size))
+    } else if content.binary {
+        format!("二进制文件 · {}", human_size(content.size))
     } else {
         format!(
             "{} · {} 行 · {} · {}",
@@ -307,6 +345,21 @@ fn describe(content: &FileContent) -> String {
             content.encoding.label(),
             eol_label(content.eol)
         )
+    }
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
 
@@ -324,6 +377,61 @@ fn clamp_char_boundary(text: &str, offset: usize) -> usize {
         offset -= 1;
     }
     offset
+}
+
+impl EditorPane {
+    /// Map gpui-kit's theme tokens onto the preview's rich-text roles.
+    fn preview_style(&self, theme: &Theme) -> TextViewStyle {
+        TextViewStyle::default()
+            .with_foreground(theme.foreground)
+            .with_muted_foreground(theme.muted_foreground)
+            .with_link(theme.primary)
+            .with_selection(theme.selection)
+            .with_code_background(theme.accent)
+            .with_border(theme.border)
+    }
+
+    /// The rendered Markdown body. The source is the live editor buffer, so a
+    /// preview reflects unsaved edits; images are rewritten here (not by
+    /// `TextView`) so remote URLs never turn into a network request.
+    fn markdown_preview(&self, cx: &mut Context<Self>) -> AnyElement {
+        let text = self.state.read(cx).text().to_string();
+        if text.len() > MAX_PREVIEW_BYTES {
+            return v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(Label::new("文件过大，已跳过预览").text_sm())
+                .child(
+                    Label::new(format!("预览上限为 {} KiB", MAX_PREVIEW_BYTES / 1024))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                )
+                .into_any_element();
+        }
+        let (source, images) = markdown::rewrite_images(
+            &text,
+            ImageBases {
+                base_dir: self.base_dir.as_deref(),
+                root: self.root.as_deref(),
+            },
+        );
+        TextView::markdown(
+            ElementId::Name(SharedString::from(format!("v1-md-preview-{}", self.path))),
+            SharedString::from(source),
+        )
+        .style(self.preview_style(cx.theme()))
+        .image_source(markdown::resolver(Arc::new(images)))
+        .selectable(true)
+        .scrollable(true)
+        .text_sm()
+        .p_4()
+        .w_full()
+        .flex_1()
+        .min_h(px(0.0))
+        .into_any_element()
+    }
 }
 
 impl Render for EditorPane {
@@ -377,6 +485,27 @@ impl Render for EditorPane {
                     .child(Label::new(self.path.clone()).text_xs())
                     .child(div().flex_1())
                     .child(Label::new(self.detail.clone()).text_xs().text_color(muted))
+                    .children(self.markdown.then(|| {
+                        let preview = self.preview;
+                        Button::new("v1-editor-preview")
+                            .ghost()
+                            .xsmall()
+                            .icon(if preview {
+                                IconName::FileText
+                            } else {
+                                IconName::Eye
+                            })
+                            .tooltip(if preview {
+                                "编辑 Markdown"
+                            } else {
+                                "预览 Markdown"
+                            })
+                            .label(if preview { "编辑" } else { "预览" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.preview = !this.preview;
+                                cx.notify();
+                            }))
+                    }))
                     .children(state_label.map(|label| {
                         Label::new(label).text_xs().text_color(if read_only {
                             muted
@@ -481,18 +610,52 @@ impl Render for EditorPane {
             );
         }
 
-        content
-            .child(
-                div().flex_1().min_h_0().child(
+        let body = if self.image {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .child(
+                    gpui_kit::img(self.abs_path.clone())
+                        .object_fit(ObjectFit::Contain)
+                        .size_full()
+                        .with_fallback(|| {
+                            Label::new("无法预览此图片").text_sm().into_any_element()
+                        }),
+                )
+                .into_any_element()
+        } else if self.binary {
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(Label::new("二进制文件，无法以文本显示").text_sm())
+                .child(
+                    Label::new("该文件类型没有内置预览")
+                        .text_xs()
+                        .text_color(muted),
+                )
+                .into_any_element()
+        } else if self.preview {
+            self.markdown_preview(cx)
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(
                     Editor::new(&self.state)
                         .readonly(read_only)
                         .bordered(false)
                         .appearance(false)
                         .h(relative(1.0)),
-                ),
-            )
-            .size_full()
-            .bg(bg)
-            .text_color(fg)
+                )
+                .into_any_element()
+        };
+
+        content.child(body).size_full().bg(bg).text_color(fg)
     }
 }

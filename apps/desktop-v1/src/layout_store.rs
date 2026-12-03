@@ -21,6 +21,7 @@ pub const MAX_TOOL_WIDTH: f32 = 560.0;
 pub enum PaneKind {
     Terminal,
     Editor,
+    Diff,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -32,6 +33,13 @@ pub struct PaneRecord {
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Diff tabs: whether the shown side is the index (`true`) or the working
+    /// tree (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged: Option<bool>,
+    /// Diff tabs for renames: the path on the other side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orig_path: Option<String>,
 }
 
 impl PaneRecord {
@@ -41,6 +49,8 @@ impl PaneRecord {
             title: title.into(),
             path: None,
             cwd: Some(cwd.into()),
+            staged: None,
+            orig_path: None,
         }
     }
 
@@ -50,6 +60,24 @@ impl PaneRecord {
             title: title.into(),
             path: Some(path.into()),
             cwd: None,
+            staged: None,
+            orig_path: None,
+        }
+    }
+
+    pub fn diff(
+        title: impl Into<String>,
+        path: impl Into<String>,
+        staged: bool,
+        orig_path: Option<String>,
+    ) -> Self {
+        Self {
+            kind: PaneKind::Diff,
+            title: title.into(),
+            path: Some(path.into()),
+            cwd: None,
+            staged: Some(staged),
+            orig_path,
         }
     }
 }

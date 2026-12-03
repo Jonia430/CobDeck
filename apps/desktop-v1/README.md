@@ -28,7 +28,9 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 标签页 | 新建 / 关闭 / 切换；关闭标签会结束对应 shell；进程退出后可“重新启动” |
 | FILES / Dock | FILES/SEARCH/GIT 使用 gpui-kit `DockArea`：可折叠、可调整宽度、重启恢复可见性与宽度；内容仍是真实 `cob-*` 数据 |
 | SEARCH | 按文件名模糊查找（后台线程 + 取消/代际保护），点击结果打开文件 |
-| GIT | 真实 `cob-git` 状态：分支、ahead/behind、改动列表、“暂存全部”、刷新 |
+| GIT | 真实 `cob-git` 状态：分支、ahead/behind、“已暂存 / 更改”两段、“暂存全部”、 “取消暂存全部”、刷新 |
+| diff | gpui-kit `diff::{Diff, DiffState}` 只读展示，统一/并排切换；点击 GIT 行打开对应侧；每块的暂存/取消暂存/丢弃由 `cob-git::FileDiff` 驱动，丢弃可撤销；冲突文件禁用 hunk 操作 |
+| Markdown / 图片 | `.md` 标签头部可切换 `TextView` 预览（512 KiB 上限，图片仅限工作区内本地文件）；图片直接渲染；非图片二进制给出提示 |
 | 编辑器 | gpui-kit `Editor` / `EditorState` 可编辑：行号、软换行、选区、查找、右键、撤销；`syntect` 语法着色（含 >64 KiB 的后台解析重绘） |
 | 保存 | `Ctrl+S`（仅编辑器焦点内）；临时文件 + rename，保留 UTF-8/BOM/UTF-16 LE/BE 与 LF/CRLF/CR；标签显示 `•` 脏标记 |
 | 关闭保护 | 关闭脏标签弹出 gpui-kit `Dialog`：取消保留、不保存丢弃、保存成功后才关闭 |
@@ -52,9 +54,11 @@ apps/desktop-v1
   src/main.rs          入口：初始化日志、gpui-kit、主题、快捷键、窗口
   src/app.rs           工作区 / 标签 / dock / 命令面板 / 关闭保护 / 设置 / 状态栏
   src/terminal_pane.rs 一个真实 shell：帧消费、按键、IME、滚轮、resize
-  src/editor.rs        文件标签：gpui-kit `Editor` / `EditorState` + 保存/冲突/外部改动
+  src/editor.rs        文件标签：gpui-kit `Editor` / `EditorState` + 保存/冲突/外部改动 + Markdown 预览/图片
   src/editor_model.rs  每个缓冲的磁盘基线：dirty、etag、编码、行尾（纯函数 + 单测）
-  src/layout_store.rs  1.0 layouts.json schema、损坏回退与单测
+  src/diff_pane.rs     Git diff 标签：gpui-kit `Diff` 显示 + `cob-git` hunk 暂存/撤销/丢弃
+  src/markdown.rs      Markdown 预览桥接：图片重写（仅工作区内本地文件）与纯函数单测
+  src/layout_store.rs  1.0 layouts.json schema（终端/编辑器/diff）、损坏回退与单测
   src/tool_panel.rs    DockArea 工具面板快照（FILES/SEARCH/GIT）
   src/palette.rs       终端 ANSI 调色板（chrome 颜色来自 gpui-kit 主题）
   src/prefs.rs         1.0 状态目录与偏好持久化
@@ -90,12 +94,25 @@ crates/cob-terminal-ui
 - **自动化**：`cargo test -p cobdeck-v1` 12 项全绿；`cargo check -p cobdeck-v1`、`cargo clippy -p cobdeck-v1 --no-deps -- -D warnings`、`check-layers.ps1` 通过。
 - **workspace 测试环境**：全量编译通过后，`cob-agent` 有 9 个测试因沿用的测试目录 `create_dir_all` 返回 Windows `ACCESS_DENIED` 失败；同一轮其余 101 项通过，失败点不在本次 P2 依赖链。
 
+## 验证记录（2026-12-03，P5 第一段：diff 与预览）
+
+本阶段在无交互桌面的 Linux 环境完成，真实窗口回归待 Windows 补做。
+
+- **diff 数据一致**：显示补丁由 `cob_git::unified_patch` 从 `cob-git::FileDiff` 生成，新增 5 个单测覆盖修改/新增/删除/多 hunk/无改动；`cargo test -p cob-git` 73 项全绿。
+- **hunk 操作**：暂存/取消暂存走 `apply_index_hunk_patch`；丢弃走 `revert_worktree_hunk` / `revert_index_hunk`，成功后保留正向补丁供“撤销上一次丢弃”；冲突文件检测来自 `GitRepo::status` 并禁用操作。
+- **GIT 面板**：按 staged/unstaged 分成两段，点击行通过 `open_diff` 打开对应侧（已存在则聚焦并刷新）。
+- **持久化**：`PaneRecord` 新增可选 `staged` / `orig_path` 与 `PaneKind::Diff`，旧布局文件仍可加载。
+- **Markdown/图片/二进制**：预览走 `TextView`，图片重写与“不发起网络请求”由 `markdown.rs` 的纯函数保证（含本地/越界/符号链接/代码块单测）；图片文件直接渲染，非图片二进制显示提示。
+- **自动化**：`cargo check -p cobdeck-v1`、`cargo clippy -p cobdeck-v1 -p cob-git --no-deps -- -D warnings`、`cargo fmt --all -- --check` 通过。
+- **环境备注**：本机内存不足以链接 `cobdeck-v1` 的测试二进制（rustc OOM），v1 单测需在 Windows/大内存机器运行；同时给 `cob-git::RawSide` 补了 `#[derive(Debug)]`，使 Linux 下已有的 `#[cfg(unix)]` 权限测试可编译。
+
 ## 尚未实现（明确的 1.0 边界）
 
 - SSH / 远程窗口、多主机、端口转发（P4，发布阻断项）；
-- diff / Markdown 预览、文件操作、工作区删除/分组（P5）；
+- 文件操作：新建/重命名/复制/删除（回收站/永久删除确认）、拖入移动、撤销栈（P5）；
+- 工作区删除、重命名、分组、移动到新窗口（P5）；
 - 文件内容搜索（目前只有文件名，P5）；
-- Git 提交输入框、hunk 暂存、discard（P5）；
+- Git 提交输入框（P5）；
 - 窗口关闭时的脏缓冲保护（P3 之前需补；当前只保护标签/窗格关闭）；
 - 终端选区/复制、鼠标上报、滚动条、链接、终端内搜索（P3）；
 - 毛玻璃背景、`FrameBudget` 降级、reduced-motion（P6）；

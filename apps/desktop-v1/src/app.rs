@@ -39,6 +39,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use crate::diff_pane::{DiffEvent, DiffPane};
 use crate::editor::{EditorEvent, EditorPane};
 use crate::layout_store::{
     LayoutStore, PaneKind as PersistedPaneKind, PaneRecord, WorkspaceLayout,
@@ -204,6 +205,7 @@ fn command_icon(cmd: Cmd) -> IconName {
 enum PaneKind {
     Terminal(Entity<TerminalPane>),
     Editor(Entity<EditorPane>),
+    Diff(Entity<DiffPane>),
 }
 
 struct PaneItem {
@@ -216,6 +218,7 @@ impl PaneItem {
         match &self.kind {
             PaneKind::Terminal(pane) => pane.read(cx).title(),
             PaneKind::Editor(editor) => editor.read(cx).title(),
+            PaneKind::Diff(diff) => diff.read(cx).title(),
         }
     }
 
@@ -223,20 +226,28 @@ impl PaneItem {
         match self.kind {
             PaneKind::Terminal(_) => IconName::SquareTerminal,
             PaneKind::Editor(_) => IconName::FileText,
+            PaneKind::Diff(_) => IconName::GitBranch,
         }
     }
 
     fn terminal(&self) -> Option<&Entity<TerminalPane>> {
         match &self.kind {
             PaneKind::Terminal(pane) => Some(pane),
-            PaneKind::Editor(_) => None,
+            PaneKind::Editor(_) | PaneKind::Diff(_) => None,
         }
     }
 
     fn editor(&self) -> Option<&Entity<EditorPane>> {
         match &self.kind {
             PaneKind::Editor(editor) => Some(editor),
-            PaneKind::Terminal(_) => None,
+            PaneKind::Terminal(_) | PaneKind::Diff(_) => None,
+        }
+    }
+
+    fn diff(&self) -> Option<&Entity<DiffPane>> {
+        match &self.kind {
+            PaneKind::Diff(diff) => Some(diff),
+            PaneKind::Terminal(_) | PaneKind::Editor(_) => None,
         }
     }
 
@@ -259,6 +270,10 @@ struct GitFileRow {
     name: String,
     folder: String,
     code: char,
+    orig_path: Option<String>,
+    /// The row belongs to the staged section (`git diff --cached`) rather than
+    /// the working-tree section.
+    staged: bool,
 }
 
 struct GitInfo {
@@ -301,22 +316,32 @@ fn load_git(root: &Path) -> GitInfo {
             files: status
                 .files
                 .iter()
-                .map(|file| {
-                    let code = if file.index != ' ' {
-                        file.index
-                    } else {
-                        file.worktree
-                    };
+                .flat_map(|file| {
                     let (folder, name) = match file.path.rsplit_once('/') {
                         Some((folder, name)) => (folder.to_string(), name.to_string()),
                         None => (String::new(), file.path.clone()),
                     };
-                    GitFileRow {
+                    let conflict = file.kind == "conflict";
+                    // A file with changes on both sides appears in both
+                    // sections, exactly as the staged and working-tree diffs
+                    // are two separate views of it.
+                    let staged = file.staged.then(|| GitFileRow {
+                        path: file.path.clone(),
+                        name: name.clone(),
+                        folder: folder.clone(),
+                        code: if conflict { '!' } else { file.index },
+                        orig_path: file.orig_path.clone(),
+                        staged: true,
+                    });
+                    let unstaged = file.unstaged.then(|| GitFileRow {
                         path: file.path.clone(),
                         name,
                         folder,
-                        code,
-                    }
+                        code: if conflict { '!' } else { file.worktree },
+                        orig_path: file.orig_path.clone(),
+                        staged: false,
+                    });
+                    staged.into_iter().chain(unstaged)
                 })
                 .collect(),
             error: None,
@@ -731,6 +756,37 @@ impl DeckApp {
         );
     }
 
+    fn install_diff(
+        space: &mut Space,
+        pane_id: String,
+        diff: Entity<DiffPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.subscribe_in(
+            &diff,
+            window,
+            |_this, _diff, event: &DiffEvent, window, cx| {
+                if matches!(event, DiffEvent::GitChanged) {
+                    // The pane emits while it is still being updated, so the
+                    // status reload runs on the next effect cycle; refreshing
+                    // it inline would re-enter that pane's own update.
+                    cx.defer_in(window, |this, _window, cx| {
+                        this.reload_git_info(cx);
+                    });
+                }
+                cx.notify();
+            },
+        );
+        space.panes.insert(
+            pane_id,
+            PaneItem {
+                kind: PaneKind::Diff(diff),
+                _sub: Some(sub),
+            },
+        );
+    }
+
     fn restore_space_layout(
         &mut self,
         space: &mut Space,
@@ -807,6 +863,15 @@ impl DeckApp {
                             editor.read(cx).title().to_string(),
                             editor.read(cx).path().to_string(),
                         ),
+                        PaneKind::Diff(diff) => {
+                            let diff = diff.read(cx);
+                            PaneRecord::diff(
+                                diff.title().to_string(),
+                                diff.path(),
+                                diff.staged(),
+                                diff.orig_path().map(str::to_string),
+                            )
+                        }
                     };
                     panes.insert(pane_id.to_string(), record);
                 }
@@ -1110,6 +1175,9 @@ impl DeckApp {
                 terminal.update(cx, |pane, cx| pane.grab_focus(window, cx));
             }
             PaneKind::Editor(editor) => editor.update(cx, |pane, cx| pane.focus(window, cx)),
+            // A diff tab has no editable focus; the shell keeps the root focus
+            // so the global shortcuts stay live.
+            PaneKind::Diff(_) => self.root_focus.focus(window, cx),
         }
     }
 
@@ -1349,6 +1417,77 @@ impl DeckApp {
         }
     }
 
+    /// Open (or focus) the diff tab for one side of a changed file. Reusing an
+    /// existing tab keeps `Ctrl+Shift+R` from stacking refreshes of the same
+    /// file, and matches how clicking a SCM row behaves in 0.x.
+    pub(crate) fn open_diff(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        orig_path: Option<&str>,
+        staged: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self.spaces.get(ws_id).and_then(|space| {
+            space.panes.iter().find_map(|(pane_id, pane)| {
+                pane.diff()
+                    .filter(|diff| {
+                        let diff = diff.read(cx);
+                        diff.path() == path
+                            && diff.staged() == staged
+                            && diff.orig_path() == orig_path
+                    })
+                    .map(|diff| (pane_id.clone(), diff.clone()))
+            })
+        });
+        if let Some((pane_id, diff)) = existing {
+            let tab_id = self
+                .spaces
+                .get(ws_id)
+                .and_then(|space| space.layout.pane_tab(&pane_id))
+                .map(|tab| tab.id.clone());
+            if let Some(tab_id) = tab_id {
+                if self.active_ws == ws_id {
+                    self.activate_pane(&tab_id, &pane_id, window, cx);
+                } else if let Some(space) = self.spaces.get_mut(ws_id) {
+                    space.layout.activate_tab(&tab_id);
+                    space.layout.set_active_pane(&tab_id, &pane_id);
+                    self.persist_layouts(cx);
+                }
+            }
+            diff.update(cx, |pane, cx| pane.load(cx));
+            return;
+        }
+
+        let Some(space) = self.spaces.get(ws_id) else {
+            return;
+        };
+        let root = space.root.clone();
+        let diff = cx.new(|cx| {
+            DiffPane::new(
+                root,
+                path.to_string(),
+                orig_path.map(str::to_string),
+                staged,
+                cx,
+            )
+        });
+        let title = diff.read(cx).title().to_string();
+        let pane_id = self.fresh_id('p');
+        let tab_id = self.fresh_id('t');
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return;
+        };
+        Self::install_diff(space, pane_id.clone(), diff, window, cx);
+        space.layout.add_tab(TabLayout::new(tab_id, title, pane_id));
+        if self.active_ws == ws_id {
+            self.focus_active_tab(window, cx);
+        }
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
     // -- SEARCH ----------------------------------------------------------
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
@@ -1407,13 +1546,39 @@ impl DeckApp {
 
     // -- GIT -------------------------------------------------------------
 
-    fn refresh_git(&mut self, cx: &mut Context<Self>) {
+    /// Reload only the status the GIT panel shows. Diff panes that emitted a
+    /// change already reloaded themselves.
+    fn reload_git_info(&mut self, cx: &mut Context<Self>) {
         let Some(space) = self.current_space_mut() else {
             return;
         };
         space.git = load_git(&space.root);
         self.refresh_tool_panels(cx);
         cx.notify();
+    }
+
+    /// Reload the status and every open diff in the active workspace. Used
+    /// when something outside a diff tab may have changed repository state.
+    fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        self.reload_git_info(cx);
+        self.reload_open_diffs(cx);
+    }
+
+    fn reload_open_diffs(&mut self, cx: &mut Context<Self>) {
+        let diffs: Vec<Entity<DiffPane>> = self
+            .current_space()
+            .map(|space| {
+                space
+                    .panes
+                    .values()
+                    .filter_map(PaneItem::diff)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for diff in diffs {
+            diff.update(cx, |pane, cx| pane.load(cx));
+        }
     }
 
     pub(crate) fn stage_all(&mut self, cx: &mut Context<Self>) {
@@ -1425,6 +1590,19 @@ impl DeckApp {
         };
         if let Err(error) = repo.stage_all() {
             log::warn!("1.0 git: stage all failed: {error}");
+        }
+        self.refresh_git(cx);
+    }
+
+    pub(crate) fn unstage_all(&mut self, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let Ok(repo) = GitRepo::new(&space.root) else {
+            return;
+        };
+        if let Err(error) = repo.unstage_all() {
+            log::warn!("1.0 git: unstage all failed: {error}");
         }
         self.refresh_git(cx);
     }
@@ -1638,6 +1816,17 @@ fn master_record_restore(
     window: &mut Window,
     cx: &mut Context<DeckApp>,
 ) {
+    if record.kind == PersistedPaneKind::Diff
+        && let Some(path) = record.path.clone()
+    {
+        let root = space.root.clone();
+        let staged = record.staged.unwrap_or(false);
+        let orig_path = record.orig_path.clone();
+        let diff = cx.new(|cx| DiffPane::new(root, path, orig_path, staged, cx));
+        DeckApp::install_diff(space, pane_id.to_string(), diff, window, cx);
+        return;
+    }
+
     if record.kind == PersistedPaneKind::Editor
         && let Some(path) = record.path.as_deref()
         && let Ok(content) = space.fs.read_file(path)
@@ -2206,6 +2395,7 @@ impl DeckApp {
         let content = match &pane.kind {
             PaneKind::Terminal(terminal) => terminal.clone().into_any_element(),
             PaneKind::Editor(editor) => editor.clone().into_any_element(),
+            PaneKind::Diff(diff) => diff.clone().into_any_element(),
         };
         let is_terminal = matches!(&pane.kind, PaneKind::Terminal(_));
 
@@ -2396,6 +2586,8 @@ impl DeckApp {
                     name: file.name.clone(),
                     folder: file.folder.clone(),
                     code: file.code,
+                    orig_path: file.orig_path.clone(),
+                    staged: file.staged,
                 })
                 .collect(),
             error: space.git.error.clone(),

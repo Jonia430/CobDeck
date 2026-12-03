@@ -46,6 +46,10 @@ pub(crate) struct GitToolFile {
     pub name: String,
     pub folder: String,
     pub code: char,
+    pub orig_path: Option<String>,
+    /// The row belongs to the staged section; clicking opens the HEAD → index
+    /// diff instead of the index → working-tree one.
+    pub staged: bool,
 }
 
 #[derive(Clone)]
@@ -242,51 +246,94 @@ impl ToolPanel {
         let ahead = data.ahead;
         let behind = data.behind;
 
-        let rows = data.files.iter().enumerate().map(|(ix, file)| {
-            let color = match file.code {
-                'A' | '?' => success,
-                'D' => danger,
-                _ => warning,
-            };
-            let weak = weak.clone();
-            let ws_id = ws_id.clone();
-            let path = file.path.clone();
-            ListItem::new(("v1-git-row", ix))
-                .h(px(30.0))
-                .px_3()
+        let staged: Vec<&GitToolFile> = data.files.iter().filter(|file| file.staged).collect();
+        let changes: Vec<&GitToolFile> = data.files.iter().filter(|file| !file.staged).collect();
+
+        let rows = |files: &[&GitToolFile], section_staged: bool| {
+            files
+                .iter()
+                .enumerate()
+                .map(|(ix, file)| {
+                    let color = match file.code {
+                        'A' | 'U' | '?' => success,
+                        'D' => danger,
+                        '!' => danger,
+                        _ => warning,
+                    };
+                    let weak = weak.clone();
+                    let ws_id = ws_id.clone();
+                    let path = file.path.clone();
+                    let orig_path = file.orig_path.clone();
+                    ListItem::new(SharedString::from(format!(
+                        "v1-git-row-{}-{ix}",
+                        if section_staged { "staged" } else { "changes" }
+                    )))
+                    .h(px(30.0))
+                    .px_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Label::new(file.code.to_string())
+                                    .text_xs()
+                                    .text_color(color),
+                            )
+                            .child(
+                                Icon::new(gpui_kit::assets::IconName::FileText)
+                                    .xsmall()
+                                    .text_color(muted),
+                            )
+                            .child(Label::new(file.name.clone()).text_xs())
+                            .child(div().flex_1())
+                            .child(Label::new(file.folder.clone()).text_xs().text_color(muted)),
+                    )
+                    .on_click(move |_, window, cx| {
+                        let Some(weak) = weak.upgrade() else {
+                            return;
+                        };
+                        let ws_id = ws_id.clone();
+                        let path = path.clone();
+                        let orig_path = orig_path.clone();
+                        window.defer(cx, move |window, cx| {
+                            weak.update(cx, |this, cx| {
+                                this.open_diff(
+                                    &ws_id,
+                                    &path,
+                                    orig_path.as_deref(),
+                                    section_staged,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let section = |title: &'static str, count: usize, rows: Vec<ListItem>| {
+            v_flex()
+                .gap_0p5()
                 .child(
                     h_flex()
-                        .w_full()
+                        .px_3()
+                        .py_1()
                         .gap_2()
                         .items_center()
                         .child(
-                            Label::new(file.code.to_string())
+                            Label::new(title)
                                 .text_xs()
-                                .text_color(color),
-                        )
-                        .child(
-                            Icon::new(gpui_kit::assets::IconName::FileText)
-                                .xsmall()
+                                .font_semibold()
                                 .text_color(muted),
                         )
-                        .child(Label::new(file.name.clone()).text_xs())
-                        .child(div().flex_1())
-                        .child(Label::new(file.folder.clone()).text_xs().text_color(muted)),
+                        .child(Label::new(count.to_string()).text_xs().text_color(muted)),
                 )
-                .on_click(move |_, window, cx| {
-                    let Some(weak) = weak.upgrade() else {
-                        return;
-                    };
-                    let ws_id = ws_id.clone();
-                    let path = path.clone();
-                    window.defer(cx, move |window, cx| {
-                        weak.update(cx, |this, cx| {
-                            this.open_file(&ws_id, &path, window, cx);
-                        });
-                    });
-                })
-        });
+                .children(rows)
+        };
 
+        let has_files = !data.files.is_empty();
         v_flex()
             .size_full()
             .child(
@@ -335,12 +382,20 @@ impl ToolPanel {
                     .child("当前工作区不是 Git 仓库")
             }))
             .child(
-                div()
+                v_flex()
                     .id("v1-git-rows")
                     .flex_1()
                     .min_h_0()
+                    .gap_1()
                     .overflow_y_scroll()
-                    .children(rows.collect::<Vec<_>>()),
+                    .children(
+                        (!staged.is_empty())
+                            .then(|| section("已暂存", staged.len(), rows(&staged, true))),
+                    )
+                    .children(
+                        (!changes.is_empty())
+                            .then(|| section("更改", changes.len(), rows(&changes, false))),
+                    ),
             )
             .child(
                 h_flex()
@@ -355,12 +410,32 @@ impl ToolPanel {
                             .small()
                             .icon(gpui_kit::assets::IconName::GitBranch)
                             .label("暂存全部")
-                            .disabled(data.files.is_empty())
-                            .on_click(move |_, window, cx| {
+                            .disabled(!has_files)
+                            .on_click({
                                 let weak = weak.clone();
-                                window.defer(cx, move |_, cx| {
-                                    let _ = weak.update(cx, |this, cx| this.stage_all(cx));
-                                });
+                                move |_, window, cx| {
+                                    let weak = weak.clone();
+                                    window.defer(cx, move |_, cx| {
+                                        let _ = weak.update(cx, |this, cx| this.stage_all(cx));
+                                    });
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("v1-unstage-all")
+                            .secondary()
+                            .small()
+                            .icon(gpui_kit::assets::IconName::Undo2)
+                            .label("取消暂存全部")
+                            .disabled(staged.is_empty())
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, window, cx| {
+                                    let weak = weak.clone();
+                                    window.defer(cx, move |_, cx| {
+                                        let _ = weak.update(cx, |this, cx| this.unstage_all(cx));
+                                    });
+                                }
                             }),
                     )
                     .child(div().flex_1()),
