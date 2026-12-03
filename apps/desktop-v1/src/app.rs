@@ -498,10 +498,6 @@ impl Space {
     fn pane_in_tab(&self, tab: &TabLayout) -> Option<&PaneItem> {
         tab.active_pane.as_deref().and_then(|id| self.panes.get(id))
     }
-
-    fn active_terminal(&self) -> Option<&Entity<TerminalPane>> {
-        self.active_pane().and_then(PaneItem::terminal)
-    }
 }
 
 pub struct DeckApp {
@@ -661,9 +657,9 @@ impl DeckApp {
         let Some(space) = self.current_space_mut() else {
             return;
         };
-        let title = format!("终端 {}", space.layout.tabs.len() + 1);
         let cwd = space.root.clone();
-        Self::install_terminal(space, pane_id.clone(), title.clone(), cwd, window, cx);
+        let pane = Self::install_terminal(space, pane_id.clone(), cwd, window, cx);
+        let title = pane.read(cx).title().to_string();
         let tab = TabLayout::new(tab_id, title, pane_id);
         space.layout.add_tab(tab);
         self.focus_active_tab(window, cx);
@@ -696,14 +692,13 @@ impl DeckApp {
     fn install_terminal(
         space: &mut Space,
         pane_id: String,
-        title: String,
         cwd: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalPane> {
         let palette = terminal_palette(cx.theme());
         let font_size = px(cx.global::<Prefs>().terminal_font_size);
-        let pane = cx.new(|cx| TerminalPane::new(cx, cwd, title, font_size, palette));
+        let pane = cx.new(|cx| TerminalPane::new(cx, cwd, font_size, palette));
         let pane_for_activation = pane_id.clone();
         let sub = cx.subscribe_in(
             &pane,
@@ -781,6 +776,23 @@ impl DeckApp {
                 });
             master_record_restore(space, &pane_id, record, window, cx);
         }
+        let shell_titles: Vec<(String, String)> = space
+            .layout
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let title = space
+                    .pane_in_tab(tab)
+                    .and_then(PaneItem::terminal)?
+                    .read(cx)
+                    .title()
+                    .to_string();
+                Some((tab.id.clone(), title))
+            })
+            .collect();
+        for (tab_id, title) in shell_titles {
+            space.layout.rename_tab(&tab_id, title);
+        }
         // The layout deserializer already normalized ids and active fields.
         // A missing editor file falls back to a terminal so the saved split
         // remains usable instead of becoming a hole.
@@ -791,9 +803,9 @@ impl DeckApp {
         }) {
             space.layout = Layout::new();
             let pane_id = self.fresh_id('p');
-            let title = "终端 1".to_string();
             let cwd = space.root.clone();
-            Self::install_terminal(space, pane_id.clone(), title.clone(), cwd, window, cx);
+            let pane = Self::install_terminal(space, pane_id.clone(), cwd, window, cx);
+            let title = pane.read(cx).title().to_string();
             space
                 .layout
                 .add_tab(TabLayout::new(self.fresh_id('t'), title, pane_id));
@@ -968,8 +980,7 @@ impl DeckApp {
         let Some(space) = self.current_space_mut() else {
             return;
         };
-        let title = format!("终端 {}", space.panes.len() + 1);
-        Self::install_terminal(space, pane.clone(), title, cwd, window, cx);
+        Self::install_terminal(space, pane.clone(), cwd, window, cx);
         if !space
             .layout
             .split_pane(tab_id, pane_id, direction, split, pane.clone(), 0.5)
@@ -1057,7 +1068,7 @@ impl DeckApp {
         self.split_drag_active = true;
         for space in self.spaces.values() {
             for pane in space.panes.values().filter_map(PaneItem::terminal) {
-                pane.read(cx).hold_resize(true);
+                pane.read(cx).hold_pty(true);
             }
         }
     }
@@ -1069,7 +1080,7 @@ impl DeckApp {
         self.split_drag_active = false;
         for space in self.spaces.values() {
             for pane in space.panes.values().filter_map(PaneItem::terminal) {
-                pane.read(cx).hold_resize(false);
+                pane.read(cx).hold_pty(false);
             }
         }
     }
@@ -1642,20 +1653,6 @@ impl DeckApp {
         self.persist_layouts(cx);
         cx.notify();
     }
-
-    fn active_status_text(&self, cx: &App) -> Option<(String, Hsla)> {
-        let space = self.current_space()?;
-        let pane = space.active_terminal()?;
-        let (status, agent) = pane.read(cx).status();
-        let agent = agent?;
-        let color = match status {
-            SessionStatus::Working | SessionStatus::Thinking => cx.theme().success,
-            SessionStatus::Waiting | SessionStatus::Blocked => cx.theme().warning,
-            SessionStatus::Error => cx.theme().danger,
-            _ => cx.theme().muted_foreground,
-        };
-        Some((format!("{agent} · {}", status.label()), color))
-    }
 }
 
 fn master_record_restore(
@@ -1681,12 +1678,7 @@ fn master_record_restore(
         .map(PathBuf::from)
         .filter(|path| path.is_dir())
         .unwrap_or_else(|| space.root.clone());
-    let title = if record.title.trim().is_empty() {
-        "终端".to_string()
-    } else {
-        record.title
-    };
-    DeckApp::install_terminal(space, pane_id.to_string(), title, cwd, window, cx);
+    DeckApp::install_terminal(space, pane_id.to_string(), cwd, window, cx);
 }
 
 impl Render for DeckApp {
@@ -1782,8 +1774,7 @@ impl Render for DeckApp {
                                     .min_h_0()
                                     .overflow_hidden()
                                     .child(self.main_area(window, cx)),
-                            )
-                            .child(self.terminal_status(cx)),
+                            ),
                     )
                     .children(self.tool_visible.then(|| self.tools(cx))),
             )
@@ -2255,6 +2246,7 @@ impl DeckApp {
             PaneKind::Terminal(terminal) => terminal.clone().into_any_element(),
             PaneKind::Editor(editor) => editor.clone().into_any_element(),
         };
+        let is_terminal = matches!(&pane.kind, PaneKind::Terminal(_));
         let header_border = if active {
             cx.theme().primary
         } else {
@@ -2273,7 +2265,7 @@ impl DeckApp {
                     this.swap_panes(&drop_tab, &drag.pane_id, &drop_target, window, cx);
                 }
             }))
-            .child(
+            .children(is_terminal.then(|| {
                 h_flex()
                     .id(SharedString::from(format!("v1-pane-header-{pane_id}")))
                     .h(px(27.0))
@@ -2290,7 +2282,6 @@ impl DeckApp {
                             this.activate_pane(&activate_tab, &activate_pane, window, cx);
                         }),
                     )
-                    .child(Icon::new(pane.icon()).xsmall())
                     .child(
                         div()
                             .id(SharedString::from(format!("v1-pane-drag-{pane_id}")))
@@ -2316,31 +2307,31 @@ impl DeckApp {
                             }),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("v1-pane-left-{pane_id}")))
+                        Button::new(SharedString::from(format!("v1-pane-zoom-{pane_id}")))
                             .ghost()
                             .xsmall()
-                            .label("←")
-                            .on_click(cx.listener({
-                                let tab = split_tab.clone();
-                                let pane = split_pane.clone();
-                                move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.split_pane(
-                                        &tab,
-                                        &pane,
-                                        SplitDirection::Row,
-                                        true,
-                                        window,
-                                        cx,
-                                    );
-                                }
+                            .icon(if zoomed {
+                                IconName::Minimize2
+                            } else {
+                                IconName::Maximize2
+                            })
+                            .tooltip(if zoomed {
+                                "还原窗格"
+                            } else {
+                                "最大化窗格"
+                            })
+                            .disabled(!can_zoom)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_pane_zoom(&zoom_tab, &zoom_pane, cx);
                             })),
                     )
                     .child(
                         Button::new(SharedString::from(format!("v1-pane-right-{pane_id}")))
                             .ghost()
                             .xsmall()
-                            .label("→")
+                            .icon(IconName::Columns2)
+                            .tooltip("向右分屏")
                             .on_click(cx.listener({
                                 let tab = split_tab.clone();
                                 let pane = split_pane.clone();
@@ -2358,31 +2349,11 @@ impl DeckApp {
                             })),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("v1-pane-up-{pane_id}")))
-                            .ghost()
-                            .xsmall()
-                            .label("↑")
-                            .on_click(cx.listener({
-                                let tab = split_tab.clone();
-                                let pane = split_pane.clone();
-                                move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.split_pane(
-                                        &tab,
-                                        &pane,
-                                        SplitDirection::Column,
-                                        true,
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            })),
-                    )
-                    .child(
                         Button::new(SharedString::from(format!("v1-pane-down-{pane_id}")))
                             .ghost()
                             .xsmall()
-                            .label("↓")
+                            .icon(IconName::Rows2)
+                            .tooltip("向下分屏")
                             .on_click(cx.listener({
                                 let tab = split_tab;
                                 let pane = split_pane;
@@ -2400,17 +2371,6 @@ impl DeckApp {
                             })),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("v1-pane-zoom-{pane_id}")))
-                            .ghost()
-                            .xsmall()
-                            .label(if zoomed { "Z" } else { "□" })
-                            .disabled(!can_zoom)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_pane_zoom(&zoom_tab, &zoom_pane, cx);
-                            })),
-                    )
-                    .child(
                         Button::new(SharedString::from(format!("v1-pane-close-{pane_id}")))
                             .ghost()
                             .xsmall()
@@ -2419,8 +2379,8 @@ impl DeckApp {
                                 cx.stop_propagation();
                                 this.close_pane(&close_pane, window, cx);
                             })),
-                    ),
-            )
+                    )
+            }))
             .child(
                 div()
                     .flex_1()
@@ -2440,44 +2400,6 @@ impl DeckApp {
             self.persist_layouts(cx);
             cx.notify();
         }
-    }
-
-    fn terminal_status(&self, cx: &Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let bg = cx.theme().tab_bar;
-        let border = cx.theme().border;
-        let status = self.active_status_text(cx);
-        let has_status = status.is_some();
-        let cwd = self
-            .current_space()
-            .and_then(|space| space.active_terminal())
-            .map(|pane| pane.read(cx).cwd().display().to_string())
-            .unwrap_or_default();
-
-        h_flex()
-            .h(px(26.0))
-            .flex_shrink_0()
-            .px_3()
-            .gap_2()
-            .items_center()
-            .bg(bg)
-            .border_t_1()
-            .border_color(border)
-            .children(status.map(|(label, color)| {
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().size(px(6.0)).rounded_full().bg(color))
-                    .child(Label::new(label).text_xs())
-            }))
-            .children((!has_status).then(|| Label::new("本地终端").text_xs().text_color(muted)))
-            .child(Label::new(cwd).text_xs().text_color(muted))
-            .child(div().flex_1())
-            .child(
-                Label::new("CobDeck 1.0 · 第一版")
-                    .text_xs()
-                    .text_color(muted),
-            )
     }
 
     fn tools(&self, _cx: &Context<Self>) -> AnyElement {

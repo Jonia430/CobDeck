@@ -84,6 +84,7 @@ crates/cob-terminal-ui
 
 - **DockArea**：FILES/SEARCH/GIT 由三个 gpui-kit Dock 面板组成，标题栏提供拖拽/折叠控制；截图 `target\v1-p2\startup.png`。
 - **右分屏**：快捷键创建第二个真实 shell，pane 标题、活动边框和分隔条正常，截图 `target\v1-p2\split-right.png`。
+- **拖动跟手**：分隔条移动时本地网格按新 pane 宽度实时 reflow，PTY 只保持拖动前尺寸；松手后同步最终列/行数。尺寸探针覆盖整个 pane 内容区，resize 在绘制结束后应用。
 - **重启恢复**：关闭后使用同一状态目录重启，恢复为两个 pane、`active_pane` 指向右侧 shell，截图 `target\v1-p2\restored.png`；`layouts.json` 同时保存每个 pane 的终端类型和 cwd。
 - **重入修复**：连续窗口操作发现工具面板渲染期更新根实体、终端点击事件与容器激活顺序冲突；现已分别改为工作区快照和 `PaneEvent::Activated` + `window.defer`。修复后的连续点击/四向真实窗口回归仍待交互桌面恢复后补做。
 - **自动化**：`cargo test -p cobdeck-v1` 12 项全绿；`cargo check -p cobdeck-v1`、`cargo clippy -p cobdeck-v1 --no-deps -- -D warnings`、`check-layers.ps1` 通过。

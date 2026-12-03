@@ -88,17 +88,23 @@ actor:      feed A,B,C   →   term.resize(40,24) → pty/ssh.resize
   网格（grid）：实时跟随 pane 宽度，reflow 可逆，内容始终填满 pane
   PTY/程序：    只在尺寸“稳定”后才同步一次
 
-分割线拖动：
+0.x 分割线拖动：
   UI 每帧:           Resize{cols,rows} → 仅合并进 pending（只留最新值）
   App 拖动开始:      HoldResize(true) + HoldPty(true)
   App 拖动结束:      HoldResize(false) → 应用最新 grid → HoldPty(false) → flush PTY
   actor 2s 无新 resize: 自动解除两种 hold，尺寸不会永久卡住
+
+1.0-v1 分割线拖动（2026-12-03 调整）：
+  UI 每帧:           Resize{cols,rows} → actor 每 tick 应用最新 grid
+  App 拖动开始:      HoldPty(true)
+  App 拖动结束:      HoldPty(false) → flush 最终 PTY 尺寸
+  grid 实时 reflow；PTY 不接收中间尺寸
 ```
 
 - **网格 resize 与输出同队列**的不变量不变：应用时先消化已到达的输出（512 KiB 上限）。
 - **PTY 同步是纯尺寸下发**，不改变网格；输出在同步前按网格宽度解析，同步后程序一次重排。普通窗口尺寸变化走同一条 150ms PTY 稳定路径。
 - **PTY 最小 20 列**：pane 比 20 列窄时，网格照常跟随（软折行、可回弹），程序保持 20 列可用宽度，避免 TUI 在 2 列下重排出的垃圾进入 scrollback。
-- 拖动期间 pane 可能裁切旧 grid 或暂时留白，松手后一次 reflow 到最终尺寸；这避免当前 prompt 在中间宽度上持续重排。
+- 1.0-v1 拖动期间当前可见 prompt/普通终端内容跟随 pane 宽度实时 reflow，但启动的程序仍按拖动前的 PTY 宽度输出；松手后才让程序按最终尺寸重排。这样 UI 跟手，同时避免 TUI 把每个中间宽度写入 scrollback。
 - 每次 `Command::Resize` 都会刷新两种 hold 的计时，所以长拖动不会因为 2 秒无操作而中途失效；只有真的不再收到 resize 时才按超时兜底。
 - **程序 repaint 之后的一次性修复**：PTY/SSH resize 成功后 `Terminal::note_pty_resize` 武装一个 one-shot；等程序对 SIGWINCH 的 repaint 安静下来（至少 150ms、且 60ms 无新输出，2s 截止），actor 再调用 `settle_post_resize_repaint` 查看顶部折行。若程序 repaint 把 prompt 前缀推回 scrollback，就再执行一次同一套可见性修复。hold 期间不执行该修复。
 - 实现位置：`crates/cob-session/src/actor.rs`（`pending_resize`/`pending_sync`/`PTY_SYNC_SETTLE`/`PTY_MIN_COLS`/`HOLD_TIMEOUT`/`HoldResize`/`HoldPty`）、`crates/cob-term/src/terminal.rs`（`note_pty_resize`/`settle_post_resize_repaint`）与 `apps/desktop/src/app/shell.rs`（`begin_split_drag`/`end_split_drag`）。

@@ -53,17 +53,16 @@ impl TerminalPane {
     pub fn new(
         cx: &mut Context<Self>,
         cwd: PathBuf,
-        title: impl Into<SharedString>,
         font_size: Pixels,
         palette: cob_term::Palette,
     ) -> Self {
-        let title = title.into();
-        let (session, task) = Self::start_session(&cwd, &title, palette, cx);
+        let (session, task) = Self::start_session(&cwd, palette, cx);
+        let base_title = SharedString::from(session.label().to_string());
         Self {
             session,
             frame: None,
             focus: cx.focus_handle(),
-            base_title: title,
+            base_title,
             font_size,
             palette,
             paint_cache: Rc::new(RefCell::new(TerminalPaintCache::default())),
@@ -79,7 +78,6 @@ impl TerminalPane {
 
     fn start_session(
         cwd: &Path,
-        title: &SharedString,
         palette: cob_term::Palette,
         cx: &mut Context<Self>,
     ) -> (Rc<SessionHandle>, gpui_kit::Task<()>) {
@@ -88,7 +86,7 @@ impl TerminalPane {
             cols: 120,
             rows: 32,
             palette,
-            label: title.to_string(),
+            label: String::new(),
             ..Default::default()
         };
         let session = Rc::new(
@@ -106,17 +104,7 @@ impl TerminalPane {
     }
 
     pub fn title(&self) -> SharedString {
-        let meta = self.session.meta();
-        match meta.title.as_deref() {
-            Some(title) if !title.trim().is_empty() => {
-                let mut short: String = title.trim().chars().take(48).collect();
-                if title.trim().chars().count() > 48 {
-                    short.push('…');
-                }
-                short.into()
-            }
-            _ => self.base_title.clone(),
-        }
+        self.base_title.clone()
     }
 
     pub fn status(&self) -> (SessionStatus, Option<String>) {
@@ -131,10 +119,9 @@ impl TerminalPane {
         &self.cwd
     }
 
-    /// Freeze both the grid reflow and the PTY size while a splitter moves.
-    /// Releasing applies the newest held grid size before flushing the PTY.
-    pub fn hold_resize(&self, held: bool) {
-        self.session.hold_resize(held);
+    /// Keep the program's PTY size stable while a splitter moves. The local
+    /// grid continues to reflow against the live pane bounds.
+    pub fn hold_pty(&self, held: bool) {
         self.session.hold_pty(held);
     }
 
@@ -190,8 +177,9 @@ impl TerminalPane {
     }
 
     fn restart(&mut self, cx: &mut Context<Self>) {
-        let (session, task) = Self::start_session(&self.cwd, &self.base_title, self.palette, cx);
+        let (session, task) = Self::start_session(&self.cwd, self.palette, cx);
         self.session = session;
+        self.base_title = SharedString::from(self.session.label().to_string());
         self._task = task;
         self.frame = None;
         self.exit = None;
@@ -387,24 +375,31 @@ impl Render for TerminalPane {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_scroll(cx.listener(Self::on_wheel))
             .child(element)
-            .child(canvas(
-                |_, _, _| (),
-                move |bounds, (), window, cx| {
-                    window.handle_input(
-                        &focus,
-                        ElementInputHandler::new(bounds, entity.clone()),
-                        cx,
-                    );
-                    if !pane_is_measurable(bounds, cell_width, line_height, padding) {
-                        return;
-                    }
-                    let (cols, rows) = grid_size(bounds, cell_width, line_height, padding);
-                    if last_grid.get() != Some((cols, rows)) {
-                        last_grid.set(Some((cols, rows)));
-                        session.resize(cols, rows);
-                    }
-                },
-            ))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        window.handle_input(
+                            &focus,
+                            ElementInputHandler::new(bounds, entity.clone()),
+                            cx,
+                        );
+                        if !pane_is_measurable(bounds, cell_width, line_height, padding) {
+                            return;
+                        }
+                        let (cols, rows) = grid_size(bounds, cell_width, line_height, padding);
+                        if last_grid.get() != Some((cols, rows)) {
+                            last_grid.set(Some((cols, rows)));
+                            let session = session.clone();
+                            window.defer(cx, move |_window, _cx| {
+                                session.resize(cols, rows);
+                            });
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .children(bell.then(|| div().absolute().inset_0().border_1().border_color(accent)))
             .children((!preedit.is_empty()).then(|| {
                 div()
