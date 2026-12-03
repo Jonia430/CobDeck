@@ -52,12 +52,25 @@ fn main() {
             prefs::install(cx);
             app::bind_keys(cx);
 
+            // The window opens where the last run left it: the 0.x shell keeps
+            // a saved size, and a 1.0 window that always starts at the default
+            // makes every split far narrower than the one the user works in.
+            let display = Bounds::maximized(None, cx);
+            let prefs = cx.global::<prefs::Prefs>().clone();
+            let (width, height) = prefs::initial_window_size(
+                &prefs,
+                f32::from(display.size.width),
+                f32::from(display.size.height),
+            );
             let bounds =
-                WindowBounds::Windowed(Bounds::centered(None, size(px(1440.0), px(900.0)), cx));
+                WindowBounds::Windowed(Bounds::centered(None, size(px(width), px(height)), cx));
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
-                    window_min_size: Some(size(px(980.0), px(620.0))),
+                    window_min_size: Some(size(
+                        px(prefs::MIN_WINDOW_SIZE.0),
+                        px(prefs::MIN_WINDOW_SIZE.1),
+                    )),
                     ..TitleBar::window_options()
                 },
                 cx,

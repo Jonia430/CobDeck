@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cob_agent::SessionStatus;
 use cob_fs::{Entry, EntryKind, FindHit, LocalFs};
@@ -526,6 +526,12 @@ pub struct DeckApp {
     _prefs_sub: Subscription,
     _activation_sub: Subscription,
     _tool_sub: Option<Subscription>,
+    /// When the window size was last sampled; the platform is read at a
+    /// readable rate instead of once per frame.
+    last_window_size_check: Instant,
+    /// The windowed size last seen, so an unchanged window writes nothing.
+    last_window_size: Option<(f32, f32)>,
+    last_window_save: Instant,
     next_id: u64,
 }
 
@@ -584,6 +590,9 @@ impl DeckApp {
             _prefs_sub: prefs_sub,
             _activation_sub: activation_sub,
             _tool_sub: None,
+            last_window_size_check: Instant::now(),
+            last_window_size: None,
+            last_window_save: Instant::now(),
             next_id: 1,
         };
         app.init_tool_dock(window, cx);
@@ -1846,10 +1855,43 @@ fn master_record_restore(
     DeckApp::install_terminal(space, pane_id.to_string(), cwd, window, cx);
 }
 
+impl DeckApp {
+    /// Remember the windowed size so the next launch reopens at it, the way
+    /// the 0.x shell does. A maximized window records nothing: the user's
+    /// *windowed* size is what should come back, not the screen size.
+    fn remember_window_size(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Sample at a readable rate instead of once per rendered frame; a
+        // resize drag still persists within ~700 ms of settling.
+        if self.last_window_size_check.elapsed() < Duration::from_millis(700) {
+            return;
+        }
+        self.last_window_size_check = Instant::now();
+        if window.is_maximized() {
+            return;
+        }
+        let bounds = window.bounds();
+        let width = f32::from(bounds.size.width);
+        let height = f32::from(bounds.size.height);
+        if width < 700.0 || height < 400.0 {
+            return;
+        }
+        let changed = self.last_window_size.is_none_or(|(old_width, old_height)| {
+            (old_width - width).abs() > 2.0 || (old_height - height).abs() > 2.0
+        });
+        if !changed || self.last_window_save.elapsed() < Duration::from_millis(700) {
+            return;
+        }
+        self.last_window_size = Some((width, height));
+        self.last_window_save = Instant::now();
+        prefs::save_window_size(cx, width, height);
+    }
+}
+
 impl Render for DeckApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
+        self.remember_window_size(window, cx);
 
         let mut root = v_flex()
             .size_full()

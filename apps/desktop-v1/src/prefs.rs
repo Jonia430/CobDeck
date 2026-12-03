@@ -41,6 +41,16 @@ pub fn layouts_path() -> PathBuf {
     ensure_state_dir().join("layouts.json")
 }
 
+/// The workbench size a fresh install opens at. A saved size from a previous
+/// run replaces it, like the 0.x shell.
+pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1440.0, 900.0);
+
+/// Below this the layout is unusable; also the platform's minimum size.
+pub const MIN_WINDOW_SIZE: (f32, f32) = (980.0, 620.0);
+
+/// Margin kept free around a restored window on the current display.
+const WINDOW_MARGIN: f32 = 24.0;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedPrefs {
     #[serde(default = "default_theme")]
@@ -49,6 +59,11 @@ struct PersistedPrefs {
     terminal_font_size: f32,
     #[serde(default = "default_ui_font_size")]
     ui_font_size: f32,
+    /// The windowed size the last run left; `None` before the first save.
+    #[serde(default)]
+    window_width: Option<f32>,
+    #[serde(default)]
+    window_height: Option<f32>,
 }
 
 fn default_theme() -> String {
@@ -69,6 +84,8 @@ impl Default for PersistedPrefs {
             theme: default_theme(),
             terminal_font_size: default_terminal_font_size(),
             ui_font_size: default_ui_font_size(),
+            window_width: None,
+            window_height: None,
         }
     }
 }
@@ -80,6 +97,9 @@ pub struct Prefs {
     pub theme: SharedString,
     pub terminal_font_size: f32,
     pub ui_font_size: f32,
+    /// The windowed size the last run left; `None` before the first save.
+    pub window_width: Option<f32>,
+    pub window_height: Option<f32>,
 }
 
 impl Global for Prefs {}
@@ -90,6 +110,8 @@ impl Default for Prefs {
             theme: default_theme().into(),
             terminal_font_size: default_terminal_font_size(),
             ui_font_size: default_ui_font_size(),
+            window_width: None,
+            window_height: None,
         }
     }
 }
@@ -117,6 +139,12 @@ fn load() -> Prefs {
         theme: persisted.theme.into(),
         terminal_font_size: persisted.terminal_font_size.clamp(8.0, 32.0),
         ui_font_size: persisted.ui_font_size.clamp(11.0, 22.0),
+        window_width: persisted
+            .window_width
+            .filter(|size| size.is_finite() && *size > 0.0),
+        window_height: persisted
+            .window_height
+            .filter(|size| size.is_finite() && *size > 0.0),
     }
 }
 
@@ -125,6 +153,8 @@ fn save(prefs: &Prefs) {
         theme: prefs.theme.to_string(),
         terminal_font_size: prefs.terminal_font_size,
         ui_font_size: prefs.ui_font_size,
+        window_width: prefs.window_width,
+        window_height: prefs.window_height,
     };
     let Ok(bytes) = serde_json::to_vec_pretty(&persisted) else {
         return;
@@ -153,6 +183,40 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Prefs)) {
     cx.set_global(prefs);
 }
 
+/// The size the window opens at: the size the last run left, clamped so a
+/// window saved on a bigger display still fits this one.
+pub fn initial_window_size(prefs: &Prefs, display_width: f32, display_height: f32) -> (f32, f32) {
+    let max_width = (display_width - WINDOW_MARGIN).max(1.0);
+    let max_height = (display_height - WINDOW_MARGIN).max(1.0);
+    let min_width = MIN_WINDOW_SIZE.0.min(max_width);
+    let min_height = MIN_WINDOW_SIZE.1.min(max_height);
+    let width = prefs.window_width.unwrap_or(DEFAULT_WINDOW_SIZE.0);
+    let height = prefs.window_height.unwrap_or(DEFAULT_WINDOW_SIZE.1);
+    (
+        width.clamp(min_width, max_width),
+        height.clamp(min_height, max_height),
+    )
+}
+
+/// Record the windowed size for the next launch. The theme and the fonts are
+/// untouched, so no window needs restyling; only a real change is written.
+pub fn save_window_size(cx: &mut App, width: f32, height: f32) {
+    let mut prefs = cx.global::<Prefs>().clone();
+    let unchanged = prefs
+        .window_width
+        .is_some_and(|saved| (saved - width).abs() <= 2.0)
+        && prefs
+            .window_height
+            .is_some_and(|saved| (saved - height).abs() <= 2.0);
+    if unchanged {
+        return;
+    }
+    prefs.window_width = Some(width);
+    prefs.window_height = Some(height);
+    save(&prefs);
+    cx.set_global(prefs);
+}
+
 /// Apply the theme and interface scale to the gpui-kit globals.
 pub fn apply_theme(prefs: &Prefs, cx: &mut App) {
     Theme::change(prefs.mode(), None, cx);
@@ -160,4 +224,46 @@ pub fn apply_theme(prefs: &Prefs, cx: &mut App) {
         theme.font_size = px(prefs.ui_font_size);
     });
     cx.refresh_windows();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fresh_install_opens_at_the_workbench_size() {
+        let prefs = Prefs::default();
+        assert_eq!(
+            initial_window_size(&prefs, 2560.0, 1440.0),
+            DEFAULT_WINDOW_SIZE
+        );
+    }
+
+    /// Splitting a window that always reopens at the default size is what
+    /// makes every pane far narrower than the one the user works in, so the
+    /// saved size must survive the next launch.
+    #[test]
+    fn the_saved_size_is_kept_when_it_fits() {
+        let prefs = Prefs {
+            window_width: Some(2100.0),
+            window_height: Some(1180.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            initial_window_size(&prefs, 2560.0, 1440.0),
+            (2100.0, 1180.0)
+        );
+    }
+
+    #[test]
+    fn a_saved_size_from_a_bigger_display_is_clamped() {
+        let prefs = Prefs {
+            window_width: Some(3000.0),
+            window_height: Some(1800.0),
+            ..Default::default()
+        };
+        let (width, height) = initial_window_size(&prefs, 1600.0, 1000.0);
+        assert!(width <= 1600.0 && height <= 1000.0);
+        assert!(width >= MIN_WINDOW_SIZE.0 && height >= MIN_WINDOW_SIZE.1);
+    }
 }
