@@ -44,6 +44,7 @@ use crate::layout_store::{
     LayoutStore, PaneKind as PersistedPaneKind, PaneRecord, WorkspaceLayout,
 };
 use crate::palette::terminal_palette;
+use crate::pane_frame::{PaneDrag, PaneDragGhost, PaneFrame};
 use crate::prefs::{self, Prefs};
 use crate::terminal_pane::{PaneEvent, TerminalPane};
 use crate::tool_panel::{FilesToolData, GitToolData, GitToolFile, SearchToolData, ToolPanel};
@@ -251,32 +252,7 @@ struct SplitDrag {
     split_id: String,
 }
 
-#[derive(Clone)]
-struct PaneDrag {
-    tab_id: String,
-    pane_id: String,
-    label: SharedString,
-}
-
 static LAYOUT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct PaneDragGhost {
-    label: SharedString,
-}
-
-impl Render for PaneDragGhost {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_3()
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().tab_bar)
-            .text_xs()
-            .child(self.label.clone())
-    }
-}
 
 struct GitFileRow {
     path: String,
@@ -2227,31 +2203,44 @@ impl DeckApp {
         let zoomed = tab.zoomed_pane() == Some(pane_id);
         let can_zoom = tab.can_zoom();
         let title = pane.title(cx);
-        let drag = PaneDrag {
-            tab_id: tab_id.to_string(),
-            pane_id: pane_id.to_string(),
-            label: title.clone(),
-        };
-        let filler_drag = drag.clone();
-        let activate_tab = tab_id.to_string();
-        let activate_pane = pane_id.to_string();
-        let split_tab = tab_id.to_string();
-        let split_pane = pane_id.to_string();
-        let close_pane = pane_id.to_string();
-        let zoom_tab = tab_id.to_string();
-        let zoom_pane = pane_id.to_string();
-        let drop_tab = tab_id.to_string();
-        let drop_target = pane_id.to_string();
         let content = match &pane.kind {
             PaneKind::Terminal(terminal) => terminal.clone().into_any_element(),
             PaneKind::Editor(editor) => editor.clone().into_any_element(),
         };
         let is_terminal = matches!(&pane.kind, PaneKind::Terminal(_));
-        let header_border = if active {
-            cx.theme().primary
-        } else {
-            cx.theme().border
-        };
+
+        // A terminal pane is one surface: `PaneFrame` draws the title bar and
+        // the terminal body together. The editor still carries its own
+        // in-content header, so it keeps the plain wrapper for now.
+        if is_terminal {
+            let drag = PaneDrag {
+                tab_id: tab_id.to_string(),
+                pane_id: pane_id.to_string(),
+                label: title.clone(),
+            };
+            let activate_tab = tab_id.to_string();
+            let activate_pane = pane_id.to_string();
+            let drop_tab = tab_id.to_string();
+            let drop_target = pane_id.to_string();
+            let actions = self.pane_actions(tab_id, pane_id, zoomed, can_zoom, cx);
+            return PaneFrame::new(pane_id.to_string(), content)
+                .title(title)
+                .active(active)
+                .draggable(drag)
+                .on_activate(cx.listener(move |this, _, window, cx| {
+                    this.activate_pane(&activate_tab, &activate_pane, window, cx);
+                }))
+                .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
+                    if drag.tab_id == drop_tab {
+                        this.swap_panes(&drop_tab, &drag.pane_id, &drop_target, window, cx);
+                    }
+                }))
+                .actions(actions)
+                .into_any_element();
+        }
+
+        let drop_tab = tab_id.to_string();
+        let drop_target = pane_id.to_string();
         div()
             .id(SharedString::from(format!("v1-pane-{pane_id}")))
             .flex()
@@ -2265,122 +2254,6 @@ impl DeckApp {
                     this.swap_panes(&drop_tab, &drag.pane_id, &drop_target, window, cx);
                 }
             }))
-            .children(is_terminal.then(|| {
-                h_flex()
-                    .id(SharedString::from(format!("v1-pane-header-{pane_id}")))
-                    .h(px(27.0))
-                    .flex_shrink_0()
-                    .px_2()
-                    .gap_1()
-                    .items_center()
-                    .bg(cx.theme().tab_bar)
-                    .border_b_1()
-                    .border_color(header_border)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.activate_pane(&activate_tab, &activate_pane, window, cx);
-                        }),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("v1-pane-drag-{pane_id}")))
-                            .max_w(relative(0.5))
-                            .truncate()
-                            .text_xs()
-                            .on_drag(drag, |drag, _, _, cx| {
-                                cx.new(|_| PaneDragGhost {
-                                    label: drag.label.clone(),
-                                })
-                            })
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("v1-pane-drag-area-{pane_id}")))
-                            .flex_1()
-                            .h_full()
-                            .on_drag(filler_drag, |drag, _, _, cx| {
-                                cx.new(|_| PaneDragGhost {
-                                    label: drag.label.clone(),
-                                })
-                            }),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("v1-pane-zoom-{pane_id}")))
-                            .ghost()
-                            .xsmall()
-                            .icon(if zoomed {
-                                IconName::Minimize2
-                            } else {
-                                IconName::Maximize2
-                            })
-                            .tooltip(if zoomed {
-                                "还原窗格"
-                            } else {
-                                "最大化窗格"
-                            })
-                            .disabled(!can_zoom)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_pane_zoom(&zoom_tab, &zoom_pane, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("v1-pane-right-{pane_id}")))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Columns2)
-                            .tooltip("向右分屏")
-                            .on_click(cx.listener({
-                                let tab = split_tab.clone();
-                                let pane = split_pane.clone();
-                                move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.split_pane(
-                                        &tab,
-                                        &pane,
-                                        SplitDirection::Row,
-                                        false,
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("v1-pane-down-{pane_id}")))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Rows2)
-                            .tooltip("向下分屏")
-                            .on_click(cx.listener({
-                                let tab = split_tab;
-                                let pane = split_pane;
-                                move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.split_pane(
-                                        &tab,
-                                        &pane,
-                                        SplitDirection::Column,
-                                        false,
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("v1-pane-close-{pane_id}")))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.close_pane(&close_pane, window, cx);
-                            })),
-                    )
-            }))
             .child(
                 div()
                     .flex_1()
@@ -2388,6 +2261,85 @@ impl DeckApp {
                     .min_w_0()
                     .overflow_hidden()
                     .child(content),
+            )
+            .into_any_element()
+    }
+
+    fn pane_actions(
+        &self,
+        tab_id: &str,
+        pane_id: &str,
+        zoomed: bool,
+        can_zoom: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let split_tab = tab_id.to_string();
+        let split_pane = pane_id.to_string();
+        let close_pane = pane_id.to_string();
+        let zoom_tab = tab_id.to_string();
+        let zoom_pane = pane_id.to_string();
+        h_flex()
+            .gap_1()
+            .items_center()
+            .child(
+                Button::new(SharedString::from(format!("v1-pane-zoom-{pane_id}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(if zoomed {
+                        IconName::Minimize2
+                    } else {
+                        IconName::Maximize2
+                    })
+                    .tooltip(if zoomed {
+                        "还原窗格"
+                    } else {
+                        "最大化窗格"
+                    })
+                    .disabled(!can_zoom)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_pane_zoom(&zoom_tab, &zoom_pane, cx);
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("v1-pane-right-{pane_id}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Columns2)
+                    .tooltip("向右分屏")
+                    .on_click(cx.listener({
+                        let tab = split_tab.clone();
+                        let pane = split_pane.clone();
+                        move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.split_pane(&tab, &pane, SplitDirection::Row, false, window, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("v1-pane-down-{pane_id}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Rows2)
+                    .tooltip("向下分屏")
+                    .on_click(cx.listener({
+                        let tab = split_tab;
+                        let pane = split_pane;
+                        move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.split_pane(&tab, &pane, SplitDirection::Column, false, window, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("v1-pane-close-{pane_id}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_pane(&close_pane, window, cx);
+                    })),
             )
             .into_any_element()
     }
