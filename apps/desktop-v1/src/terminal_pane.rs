@@ -388,11 +388,16 @@ impl Render for TerminalPane {
                             return;
                         }
                         let (cols, rows) = grid_size(bounds, cell_width, line_height, padding);
-                        if last_grid.get() != Some((cols, rows)) {
+                        let previous = last_grid.get();
+                        if previous != Some((cols, rows)) {
                             last_grid.set(Some((cols, rows)));
                             let session = session.clone();
                             window.defer(cx, move |_window, _cx| {
-                                session.resize(cols, rows);
+                                if previous.is_none() {
+                                    session.resize_initial(cols, rows);
+                                } else {
+                                    session.resize(cols, rows);
+                                }
                             });
                         }
                     },

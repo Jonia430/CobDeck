@@ -278,6 +278,10 @@ pub struct TerminalView {
     metrics_cache: RefCell<Option<(SharedString, f32, Pixels, Pixels)>>,
     /// Cell grid last sent to the session actor.
     last_size: (u16, u16),
+    /// Whether the first real pane measurement has reached the program. A
+    /// session starts at a placeholder size, so the first accurate size must
+    /// skip the PTY settle delay before the shell formats any user output.
+    initial_size_sent: bool,
     /// Cell metrics last sent to the session actor, in device-independent
     /// pixels. Programs query them with CSI 14 t / 16 t.
     last_cell_size: (u16, u16),
@@ -503,6 +507,7 @@ impl TerminalView {
             style: TerminalStyle::process_default(),
             metrics_cache: RefCell::new(None),
             last_size: (0, 0),
+            initial_size_sent: false,
             last_cell_size: (0, 0),
             bell_until: None,
             exit: None,
@@ -636,7 +641,12 @@ impl TerminalView {
             self.last_size = (cols, rows);
             // Ordered command: the actor applies this after draining output
             // that arrived before the resize.
-            self.session.resize(cols, rows);
+            if self.initial_size_sent {
+                self.session.resize(cols, rows);
+            } else {
+                self.initial_size_sent = true;
+                self.session.resize_initial(cols, rows);
+            }
             // Reflow moved the prompt; the grid anchor no longer names it.
             self.input.clear_anchor();
         }

@@ -273,7 +273,24 @@ impl SessionHandle {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
-        let _ = self.cmd.send(Command::Resize { cols, rows });
+        let _ = self.cmd.send(Command::Resize {
+            cols,
+            rows,
+            immediate: false,
+        });
+    }
+
+    /// Apply the first real layout immediately instead of waiting for the PTY
+    /// settle window. Startup sessions begin with a placeholder size; a shell
+    /// that formats its first command before the settled resize arrives leaves
+    /// width-dependent output (PowerShell tables, for example) at the wrong
+    /// width. Later resizes keep the ordinary coalescing path.
+    pub fn resize_initial(&self, cols: u16, rows: u16) {
+        let _ = self.cmd.send(Command::Resize {
+            cols,
+            rows,
+            immediate: true,
+        });
     }
 
     /// Hold PTY size syncs (a splitter drag is active). Releasing the hold
@@ -433,6 +450,10 @@ enum Command {
     Resize {
         cols: u16,
         rows: u16,
+        /// The first real layout after session startup is forwarded to the
+        /// program without the settle delay. Interactive resizes stay
+        /// coalesced and wait for a stable size.
+        immediate: bool,
     },
     /// The grid keeps resizing freely; only the PTY size sync is paused
     /// (splitter drag). Releasing the hold flushes a pending settled size.
@@ -1260,7 +1281,11 @@ impl Actor {
                 self.write_pty(&bytes);
                 true
             }
-            Command::Resize { cols, rows } => {
+            Command::Resize {
+                cols,
+                rows,
+                immediate,
+            } => {
                 // Coalesce: rapid resizes overwrite each other and the newest
                 // one is applied on the next tick after draining output that
                 // arrived before it. One reflow per tick instead of one per
@@ -1275,7 +1300,14 @@ impl Actor {
                 if self.pty_hold {
                     self.pty_hold_since = Instant::now();
                 }
-                self.pending_resize = Some((cols, rows));
+                if immediate && !self.resize_hold && !self.pty_hold {
+                    if let Some(code) = self.apply_resize(cols, rows, feed_rx) {
+                        return self.finish(code, false);
+                    }
+                    self.flush_pty_sync();
+                } else {
+                    self.pending_resize = Some((cols, rows));
+                }
                 true
             }
             Command::HoldPty(held) => {
@@ -2374,6 +2406,22 @@ mod tests {
         assert!(
             peer.commands.try_recv().is_err(),
             "more than one pty resize was sent"
+        );
+    }
+
+    #[test]
+    fn the_initial_layout_reaches_the_pty_without_waiting_for_settle() {
+        let (handle, mut peer) =
+            spawn_stream(120, 32, 1000, "initial-size".to_string()).expect("spawn");
+
+        handle.resize_initial(73, 19);
+        // If resize_initial fell back to the ordinary settle path, this hold
+        // would overtake the delayed sync and the resize would time out.
+        handle.hold_pty(true);
+
+        assert_eq!(
+            recv_resize(&mut peer, "initial pty resize never arrived"),
+            (73, 19)
         );
     }
 
