@@ -37,6 +37,10 @@ pub fn workspaces_path() -> PathBuf {
     ensure_state_dir().join("workspaces.json")
 }
 
+pub fn layouts_path() -> PathBuf {
+    ensure_state_dir().join("layouts.json")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedPrefs {
     #[serde(default = "default_theme")]

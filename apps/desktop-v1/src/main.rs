@@ -9,9 +9,11 @@
 mod app;
 mod editor;
 mod editor_model;
+mod layout_store;
 mod palette;
 mod prefs;
 mod terminal_pane;
+mod tool_panel;
 
 use std::io::Write;
 

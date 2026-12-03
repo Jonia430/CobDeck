@@ -27,6 +27,7 @@ use gpui_kit::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaneEvent {
     Changed,
+    Activated,
 }
 
 impl EventEmitter<PaneEvent> for TerminalPane {}
@@ -128,6 +129,13 @@ impl TerminalPane {
 
     pub fn cwd(&self) -> &std::path::Path {
         &self.cwd
+    }
+
+    /// Freeze both the grid reflow and the PTY size while a splitter moves.
+    /// Releasing applies the newest held grid size before flushing the PTY.
+    pub fn hold_resize(&self, held: bool) {
+        self.session.hold_resize(held);
+        self.session.hold_pty(held);
     }
 
     pub fn grab_focus(&self, window: &mut Window, cx: &mut App) {
@@ -294,7 +302,7 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) {
         self.focus.focus(window, cx);
-        cx.emit(PaneEvent::Changed);
+        cx.emit(PaneEvent::Activated);
     }
 
     fn on_wheel(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {

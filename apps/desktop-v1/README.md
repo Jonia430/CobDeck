@@ -22,11 +22,11 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 
 | 区域 | 实现 |
 |------|------|
-| 终端 | 真实本地 PTY（`cob-session`），每个标签一个 shell；不可变 `Frame` 渲染（`cob-terminal-ui`）；窗口/面板尺寸变化会重新测量并 reflow |
+| 终端/分屏 | 真实本地 PTY（`cob-session`）；`cob-layout` 递归 pane 树支持左/右/上/下分屏、关闭、拖动分隔条、标题区拖动交换和 zoom；不可变 `Frame` 渲染（`cob-terminal-ui`） |
 | 输入 | 普通按键、方向键/功能键、IME 提交（走 `ElementInputHandler`）、Ctrl+Shift+V 粘贴、滚轮回滚 / alternate-screen 滚轮 |
 | 工作区 | 本地目录列表，新建（输入路径）、切换、持久化到 `workspaces.json` |
 | 标签页 | 新建 / 关闭 / 切换；关闭标签会结束对应 shell；进程退出后可“重新启动” |
-| FILES | 真实文件树（`cob-fs`），目录懒加载、展开状态保留、点击文件用 gpui-kit `Editor` 打开 |
+| FILES / Dock | FILES/SEARCH/GIT 使用 gpui-kit `DockArea`：可折叠、可调整宽度、重启恢复可见性与宽度；内容仍是真实 `cob-*` 数据 |
 | SEARCH | 按文件名模糊查找（后台线程 + 取消/代际保护），点击结果打开文件 |
 | GIT | 真实 `cob-git` 状态：分支、ahead/behind、改动列表、“暂存全部”、刷新 |
 | 编辑器 | gpui-kit `Editor` / `EditorState` 可编辑：行号、软换行、选区、查找、右键、撤销；`syntect` 语法着色（含 >64 KiB 的后台解析重绘） |
@@ -35,8 +35,9 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 外部改动 | 切换标签 / 窗口激活时 `stat`；干净缓冲自动重载，脏缓冲给出“重新加载 / 保留编辑”；保存用 etag 复核，冲突给出“重新加载 / 强制保存” |
 | 命令面板 | gpui-kit `command::Command` + `CommandState`：查询过滤、方向键选择、Enter 执行、Esc 关闭均由组件处理 |
 | 设置 | gpui-kit `Settings`：深/浅主题、终端字号、界面字号；修改立即保存并应用到已打开的终端 |
+| 布局持久化 | `layouts.json` 按工作区保存 tab、分屏、比例、活动 pane、终端 cwd、编辑器路径和 Dock 宽度/可见性；损坏布局回退为空布局，不影响 `workspaces.json` |
 | 状态栏 | 分支、工作区、标签数、终端/agent 状态 |
-| 快捷键 | `Ctrl+Shift+P` 命令面板、`Ctrl+Shift+T` 新标签、`Ctrl+Shift+W` 关标签、`Ctrl+Shift+E` 右侧面板、`Ctrl+Shift+B` 侧栏、`Ctrl+Shift+O` 设置、`Ctrl+Shift+R` 刷新 |
+| 快捷键 | `Ctrl+Shift+P` 命令面板、`Ctrl+Shift+T` 新标签、`Ctrl+Shift+W` 关标签、`Ctrl+Shift+E` 右侧面板、`Ctrl+Shift+B` 侧栏、`Ctrl+Shift+O` 设置、`Ctrl+Shift+R` 刷新；`Ctrl+Alt+Shift+方向键` 四向分屏、`Ctrl+Alt+Shift+W` 关窗格、`Ctrl+Alt+Tab` 切换窗格 |
 
 ## 组件
 
@@ -53,6 +54,8 @@ apps/desktop-v1
   src/terminal_pane.rs 一个真实 shell：帧消费、按键、IME、滚轮、resize
   src/editor.rs        文件标签：gpui-kit `Editor` / `EditorState` + 保存/冲突/外部改动
   src/editor_model.rs  每个缓冲的磁盘基线：dirty、etag、编码、行尾（纯函数 + 单测）
+  src/layout_store.rs  1.0 layouts.json schema、损坏回退与单测
+  src/tool_panel.rs    DockArea 工具面板快照（FILES/SEARCH/GIT）
   src/palette.rs       终端 ANSI 调色板（chrome 颜色来自 gpui-kit 主题）
   src/prefs.rs         1.0 状态目录与偏好持久化
 crates/cob-terminal-ui
@@ -75,14 +78,24 @@ crates/cob-terminal-ui
 
 单元测试：`cargo test -p cobdeck-v1` 7 项全绿（dirty/保存基线/编码往返/etag 冲突/磁盘变更分类）；`cargo test --workspace` 全绿（顺带修正了 0.x `diff_gap_and_flat_row_follow_the_flattened_list` 的过期测试夹具，算法未改动）。
 
+## 验证记录（2026-12-03，P2）
+
+真实窗口以 `COBDECK_V1_STATE_DIR=target\v1-p2` 启动：
+
+- **DockArea**：FILES/SEARCH/GIT 由三个 gpui-kit Dock 面板组成，标题栏提供拖拽/折叠控制；截图 `target\v1-p2\startup.png`。
+- **右分屏**：快捷键创建第二个真实 shell，pane 标题、活动边框和分隔条正常，截图 `target\v1-p2\split-right.png`。
+- **重启恢复**：关闭后使用同一状态目录重启，恢复为两个 pane、`active_pane` 指向右侧 shell，截图 `target\v1-p2\restored.png`；`layouts.json` 同时保存每个 pane 的终端类型和 cwd。
+- **重入修复**：连续窗口操作发现工具面板渲染期更新根实体、终端点击事件与容器激活顺序冲突；现已分别改为工作区快照和 `PaneEvent::Activated` + `window.defer`。修复后的连续点击/四向真实窗口回归仍待交互桌面恢复后补做。
+- **自动化**：`cargo test -p cobdeck-v1` 12 项全绿；`cargo check -p cobdeck-v1`、`cargo clippy -p cobdeck-v1 --no-deps -- -D warnings`、`check-layers.ps1` 通过。
+- **workspace 测试环境**：全量编译通过后，`cob-agent` 有 9 个测试因沿用的测试目录 `create_dir_all` 返回 Windows `ACCESS_DENIED` 失败；同一轮其余 101 项通过，失败点不在本次 P2 依赖链。
+
 ## 尚未实现（明确的 1.0 边界）
 
 - SSH / 远程窗口、多主机、端口转发（P4，发布阻断项）；
-- 分屏与 `cob-layout` 布局拖拽（P2）；
 - diff / Markdown 预览、文件操作、工作区删除/分组（P5）；
 - 文件内容搜索（目前只有文件名，P5）；
 - Git 提交输入框、hunk 暂存、discard（P5）；
-- 标签与会话持久化、窗口关闭时的脏缓冲保护（P2；当前只保护标签关闭）；
+- 窗口关闭时的脏缓冲保护（P3 之前需补；当前只保护标签/窗格关闭）；
 - 终端选区/复制、鼠标上报、滚动条、链接、终端内搜索（P3）；
 - 毛玻璃背景、`FrameBudget` 降级、reduced-motion（P6）；
 - 中英文切换（P6；第一版界面文案为中文，gpui-kit 自带文案仍为英文）。

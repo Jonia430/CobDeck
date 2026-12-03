@@ -6,11 +6,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use cob_agent::SessionStatus;
 use cob_fs::{Entry, EntryKind, FindHit, LocalFs};
 use cob_git::GitRepo;
+use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use cob_workspace::WorkspaceSet;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -19,10 +21,10 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     command::{Command, CommandItem, CommandState},
     dialog::DialogFooter,
+    dock::{DockArea, DockEvent, DockPlacement, DockSkin, panel_handle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
-    list::ListItem,
     notification::Notification,
     setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
     sidebar::{
@@ -31,16 +33,20 @@ use gpui_kit::component::{
     },
     status_bar::StatusBar,
     tab::{Tab, TabBar},
-    tree::{Tree, TreeEntry, TreeEvent, TreeItem, TreeState},
+    tree::{TreeEvent, TreeItem, TreeState},
     v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::editor::{EditorEvent, EditorPane};
+use crate::layout_store::{
+    LayoutStore, PaneKind as PersistedPaneKind, PaneRecord, WorkspaceLayout,
+};
 use crate::palette::terminal_palette;
 use crate::prefs::{self, Prefs};
 use crate::terminal_pane::{PaneEvent, TerminalPane};
+use crate::tool_panel::{FilesToolData, GitToolData, GitToolFile, SearchToolData, ToolPanel};
 
 // ---------------------------------------------------------------------------
 // Actions and shortcuts
@@ -56,7 +62,13 @@ gpui_kit::actions!(
         ToggleDock,
         ToggleSidebar,
         RefreshGit,
-        SaveFile
+        SaveFile,
+        SplitPaneLeft,
+        SplitPaneRight,
+        SplitPaneUp,
+        SplitPaneDown,
+        ClosePane,
+        FocusNextPane
     ]
 );
 
@@ -69,6 +81,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-e", ToggleDock, None),
         KeyBinding::new("ctrl-shift-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-shift-r", RefreshGit, None),
+        KeyBinding::new("ctrl-alt-shift-left", SplitPaneLeft, None),
+        KeyBinding::new("ctrl-alt-shift-right", SplitPaneRight, None),
+        KeyBinding::new("ctrl-alt-shift-up", SplitPaneUp, None),
+        KeyBinding::new("ctrl-alt-shift-down", SplitPaneDown, None),
+        KeyBinding::new("ctrl-alt-shift-w", ClosePane, None),
+        KeyBinding::new("ctrl-alt-tab", FocusNextPane, None),
         // Only inside the code editor: a terminal's Ctrl+S belongs to the
         // shell, and gpui-kit's editor adds the `mode=editor` context.
         KeyBinding::new("ctrl-s", SaveFile, Some("Input && mode == editor")),
@@ -80,16 +98,48 @@ pub fn bind_keys(cx: &mut App) {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DockTab {
+pub(crate) enum ToolKind {
     Files,
     Search,
     Git,
+}
+
+impl ToolKind {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Files => "FILES",
+            Self::Search => "SEARCH",
+            Self::Git => "GIT",
+        }
+    }
+
+    pub(crate) fn icon(self) -> IconName {
+        match self {
+            Self::Files => IconName::Folder,
+            Self::Search => IconName::Search,
+            Self::Git => IconName::GitBranch,
+        }
+    }
+
+    pub(crate) fn panel_name(self) -> &'static str {
+        match self {
+            Self::Files => "cobdeck-v1-files",
+            Self::Search => "cobdeck-v1-search",
+            Self::Git => "cobdeck-v1-git",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cmd {
     NewTab,
     CloseTab,
+    SplitLeft,
+    SplitRight,
+    SplitUp,
+    SplitDown,
+    ClosePane,
+    FocusNextPane,
     ToggleDock,
     ToggleSidebar,
     ToggleTheme,
@@ -101,6 +151,12 @@ enum Cmd {
 const COMMANDS: &[Cmd] = &[
     Cmd::NewTab,
     Cmd::CloseTab,
+    Cmd::SplitLeft,
+    Cmd::SplitRight,
+    Cmd::SplitUp,
+    Cmd::SplitDown,
+    Cmd::ClosePane,
+    Cmd::FocusNextPane,
     Cmd::ToggleDock,
     Cmd::ToggleSidebar,
     Cmd::ToggleTheme,
@@ -113,6 +169,12 @@ fn command_text(cmd: Cmd) -> (&'static str, &'static str) {
     match cmd {
         Cmd::NewTab => ("新建终端标签页", "Ctrl+Shift+T"),
         Cmd::CloseTab => ("关闭当前标签页", "Ctrl+Shift+W"),
+        Cmd::SplitLeft => ("向左分屏", "Ctrl+Alt+Shift+Left"),
+        Cmd::SplitRight => ("向右分屏", "Ctrl+Alt+Shift+Right"),
+        Cmd::SplitUp => ("向上分屏", "Ctrl+Alt+Shift+Up"),
+        Cmd::SplitDown => ("向下分屏", "Ctrl+Alt+Shift+Down"),
+        Cmd::ClosePane => ("关闭当前窗格", "Ctrl+Alt+Shift+W"),
+        Cmd::FocusNextPane => ("聚焦下一个窗格", "Ctrl+Alt+Tab"),
         Cmd::ToggleDock => ("显示 / 隐藏右侧面板", "Ctrl+Shift+E"),
         Cmd::ToggleSidebar => ("折叠 / 展开工作区侧栏", "Ctrl+Shift+B"),
         Cmd::ToggleTheme => ("切换深色 / 浅色主题", ""),
@@ -126,6 +188,9 @@ fn command_icon(cmd: Cmd) -> IconName {
     match cmd {
         Cmd::NewTab => IconName::SquareTerminal,
         Cmd::CloseTab => IconName::Close,
+        Cmd::SplitLeft | Cmd::SplitRight | Cmd::SplitUp | Cmd::SplitDown => IconName::PanelLeft,
+        Cmd::ClosePane => IconName::Close,
+        Cmd::FocusNextPane => IconName::SquareTerminal,
         Cmd::ToggleDock => IconName::PanelLeft,
         Cmd::ToggleSidebar => IconName::PanelLeft,
         Cmd::ToggleTheme => IconName::Sun,
@@ -135,48 +200,81 @@ fn command_icon(cmd: Cmd) -> IconName {
     }
 }
 
-enum TabKind {
+enum PaneKind {
     Terminal(Entity<TerminalPane>),
     Editor(Entity<EditorPane>),
 }
 
-struct TabItem {
-    kind: TabKind,
+struct PaneItem {
+    kind: PaneKind,
     _sub: Option<Subscription>,
 }
 
-impl TabItem {
+impl PaneItem {
     fn title(&self, cx: &App) -> SharedString {
         match &self.kind {
-            TabKind::Terminal(pane) => pane.read(cx).title(),
-            TabKind::Editor(editor) => editor.read(cx).title(),
+            PaneKind::Terminal(pane) => pane.read(cx).title(),
+            PaneKind::Editor(editor) => editor.read(cx).title(),
         }
     }
 
     fn icon(&self) -> IconName {
         match self.kind {
-            TabKind::Terminal(_) => IconName::SquareTerminal,
-            TabKind::Editor(_) => IconName::FileText,
+            PaneKind::Terminal(_) => IconName::SquareTerminal,
+            PaneKind::Editor(_) => IconName::FileText,
         }
     }
 
     fn terminal(&self) -> Option<&Entity<TerminalPane>> {
         match &self.kind {
-            TabKind::Terminal(pane) => Some(pane),
-            TabKind::Editor(_) => None,
+            PaneKind::Terminal(pane) => Some(pane),
+            PaneKind::Editor(_) => None,
         }
     }
 
     fn editor(&self) -> Option<&Entity<EditorPane>> {
         match &self.kind {
-            TabKind::Editor(editor) => Some(editor),
-            TabKind::Terminal(_) => None,
+            PaneKind::Editor(editor) => Some(editor),
+            PaneKind::Terminal(_) => None,
         }
     }
 
     fn is_dirty(&self, cx: &App) -> bool {
         self.editor()
             .is_some_and(|editor| editor.read(cx).is_dirty())
+    }
+}
+
+#[derive(Clone)]
+struct SplitDrag {
+    tab_id: String,
+    split_id: String,
+}
+
+#[derive(Clone)]
+struct PaneDrag {
+    tab_id: String,
+    pane_id: String,
+    label: SharedString,
+}
+
+static LAYOUT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct PaneDragGhost {
+    label: SharedString,
+}
+
+impl Render for PaneDragGhost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().tab_bar)
+            .text_xs()
+            .child(self.label.clone())
     }
 }
 
@@ -319,8 +417,8 @@ impl FileTree {
 struct Space {
     root: PathBuf,
     fs: LocalFs,
-    tabs: Vec<TabItem>,
-    active: usize,
+    layout: Layout,
+    panes: HashMap<String, PaneItem>,
     files: FileTree,
     git: GitInfo,
     search_hits: Vec<FindHit>,
@@ -377,49 +475,32 @@ impl Space {
         Some(Self {
             root,
             fs,
-            tabs: Vec::new(),
-            active: 0,
+            layout: Layout::new(),
+            panes: HashMap::new(),
             files,
             git: GitInfo::default(),
             search_hits: Vec::new(),
         })
     }
 
-    fn add_terminal(&mut self, window: &mut Window, cx: &mut Context<DeckApp>) {
-        let palette = terminal_palette(cx.theme());
-        let font_size = px(cx.global::<Prefs>().terminal_font_size);
-        let title = format!("终端 {}", self.tabs.len() + 1);
-        let cwd = self.root.clone();
-        let pane = cx.new(|cx| TerminalPane::new(cx, cwd, title, font_size, palette));
-        let sub = cx.subscribe_in(
-            &pane,
-            window,
-            |_this, _pane, _event: &PaneEvent, _window, cx| {
-                cx.notify();
-            },
-        );
-        pane.update(cx, |pane, cx| pane.grab_focus(window, cx));
-        let pane_for_focus = pane.clone();
-        cx.defer_in(window, move |_this, window, cx| {
-            pane_for_focus.update(cx, |pane, cx| pane.grab_focus(window, cx));
-        });
-        self.tabs.push(TabItem {
-            kind: TabKind::Terminal(pane),
-            _sub: Some(sub),
-        });
-        self.active = self.tabs.len() - 1;
+    fn active_tab(&self) -> Option<&TabLayout> {
+        self.layout.active()
     }
 
-    fn focus_active(&self, window: &mut Window, cx: &mut App) {
-        if let Some(tab) = self.tabs.get(self.active)
-            && let TabKind::Terminal(pane) = &tab.kind
-        {
-            pane.update(cx, |pane, cx| pane.grab_focus(window, cx));
-        }
+    fn active_pane_id(&self) -> Option<&str> {
+        self.active_tab()?.active_pane.as_deref()
+    }
+
+    fn active_pane(&self) -> Option<&PaneItem> {
+        self.active_pane_id().and_then(|id| self.panes.get(id))
+    }
+
+    fn pane_in_tab(&self, tab: &TabLayout) -> Option<&PaneItem> {
+        tab.active_pane.as_deref().and_then(|id| self.panes.get(id))
     }
 
     fn active_terminal(&self) -> Option<&Entity<TerminalPane>> {
-        self.tabs.get(self.active).and_then(TabItem::terminal)
+        self.active_pane().and_then(PaneItem::terminal)
     }
 }
 
@@ -427,9 +508,13 @@ pub struct DeckApp {
     workspaces: WorkspaceSet,
     active_ws: String,
     spaces: HashMap<String, Space>,
+    layouts: LayoutStore,
     root_focus: FocusHandle,
-    dock: DockTab,
-    dock_visible: bool,
+    tool_dock: Option<Entity<DockArea>>,
+    tool_panels: Vec<Entity<ToolPanel>>,
+    tool_width: f32,
+    tool_visible: bool,
+    split_drag_active: bool,
     sidebar_collapsed: bool,
     search: Entity<InputState>,
     search_generation: u64,
@@ -443,6 +528,7 @@ pub struct DeckApp {
     _add_ws_sub: Option<Subscription>,
     _prefs_sub: Subscription,
     _activation_sub: Subscription,
+    _tool_sub: Option<Subscription>,
     next_id: u64,
 }
 
@@ -457,6 +543,7 @@ impl DeckApp {
         let mut workspaces = WorkspaceSet::load_or_default(&state_path, fallback);
         workspaces.validate_active();
         let active_ws = workspaces.active_id().unwrap_or_default().to_string();
+        let layouts = LayoutStore::load(&prefs::layouts_path());
 
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件名…"));
         let search_sub = cx.subscribe_in(
@@ -481,9 +568,13 @@ impl DeckApp {
             workspaces,
             active_ws,
             spaces: HashMap::new(),
+            layouts: layouts.clone(),
             root_focus: cx.focus_handle(),
-            dock: DockTab::Files,
-            dock_visible: true,
+            tool_dock: None,
+            tool_panels: Vec::new(),
+            tool_width: layouts.tool.width,
+            tool_visible: layouts.tool.visible,
+            split_drag_active: false,
             sidebar_collapsed: false,
             search,
             search_generation: 0,
@@ -495,8 +586,10 @@ impl DeckApp {
             _add_ws_sub: None,
             _prefs_sub: prefs_sub,
             _activation_sub: activation_sub,
+            _tool_sub: None,
             next_id: 1,
         };
+        app.init_tool_dock(window, cx);
         let active = app.active_ws.clone();
         app.activate_workspace(&active, window, cx);
         app
@@ -519,9 +612,9 @@ impl DeckApp {
         self.ensure_space(id, window, cx);
         let needs_tab = self
             .current_space()
-            .is_none_or(|space| space.tabs.is_empty());
-        if needs_tab && let Some(space) = self.current_space_mut() {
-            space.add_terminal(window, cx);
+            .is_none_or(|space| space.layout.tabs.is_empty());
+        if needs_tab {
+            self.new_tab(window, cx);
         }
         self.refresh_git(cx);
         self.focus_active_tab(window, cx);
@@ -539,13 +632,16 @@ impl DeckApp {
         else {
             return;
         };
-        let Some(space) = Space::new(window, cx, id.to_string(), root.clone()) else {
+        let Some(mut space) = Space::new(window, cx, id.to_string(), root.clone()) else {
             window.push_notification(
                 Notification::error(format!("无法打开工作区 {}", root.display())),
                 cx,
             );
             return;
         };
+        if let Some(stored) = self.layouts.workspaces.get(id).cloned() {
+            self.restore_space_layout(&mut space, stored, window, cx);
+        }
         self.spaces.insert(id.to_string(), space);
     }
 
@@ -560,25 +656,216 @@ impl DeckApp {
     // -- tabs ------------------------------------------------------------
 
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pane_id = self.fresh_id('p');
+        let tab_id = self.fresh_id('t');
         let Some(space) = self.current_space_mut() else {
             return;
         };
-        space.add_terminal(window, cx);
+        let title = format!("终端 {}", space.layout.tabs.len() + 1);
+        let cwd = space.root.clone();
+        Self::install_terminal(space, pane_id.clone(), title.clone(), cwd, window, cx);
+        let tab = TabLayout::new(tab_id, title, pane_id);
+        space.layout.add_tab(tab);
+        self.focus_active_tab(window, cx);
+        self.persist_layouts(cx);
         cx.notify();
+    }
+
+    fn fresh_id(&self, prefix: char) -> String {
+        let mut serial = LAYOUT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        loop {
+            let id = format!("{prefix}{now:x}_{serial:x}");
+            let occupied = self.spaces.values().any(|space| {
+                space.layout.tabs.iter().any(|tab| {
+                    tab.id == id
+                        || tab.contains(&id)
+                        || tab.split_ids().into_iter().any(|split| split == id)
+                })
+            });
+            if !occupied {
+                return id;
+            }
+            serial = LAYOUT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn install_terminal(
+        space: &mut Space,
+        pane_id: String,
+        title: String,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalPane> {
+        let palette = terminal_palette(cx.theme());
+        let font_size = px(cx.global::<Prefs>().terminal_font_size);
+        let pane = cx.new(|cx| TerminalPane::new(cx, cwd, title, font_size, palette));
+        let pane_for_activation = pane_id.clone();
+        let sub = cx.subscribe_in(
+            &pane,
+            window,
+            move |_this, _pane, event: &PaneEvent, window, cx| match event {
+                PaneEvent::Changed => cx.notify(),
+                PaneEvent::Activated => {
+                    let pane_id = pane_for_activation.clone();
+                    cx.defer_in(window, move |this, window, cx| {
+                        let tab_id = this
+                            .current_space()
+                            .and_then(|space| space.layout.pane_tab(&pane_id))
+                            .map(|tab| tab.id.clone());
+                        if let Some(tab_id) = tab_id {
+                            this.activate_pane(&tab_id, &pane_id, window, cx);
+                        }
+                    });
+                }
+            },
+        );
+        space.panes.insert(
+            pane_id,
+            PaneItem {
+                kind: PaneKind::Terminal(pane.clone()),
+                _sub: Some(sub),
+            },
+        );
+        pane
+    }
+
+    fn install_editor(
+        space: &mut Space,
+        pane_id: String,
+        editor: Entity<EditorPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.subscribe_in(
+            &editor,
+            window,
+            |this, _editor, event: &EditorEvent, _window, cx| {
+                if matches!(event, EditorEvent::Saved) {
+                    this.refresh_git(cx);
+                }
+                cx.notify();
+            },
+        );
+        space.panes.insert(
+            pane_id,
+            PaneItem {
+                kind: PaneKind::Editor(editor),
+                _sub: Some(sub),
+            },
+        );
+    }
+
+    fn restore_space_layout(
+        &mut self,
+        space: &mut Space,
+        stored: WorkspaceLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        space.layout = stored.layout;
+        let leaf_ids: Vec<String> = space
+            .layout
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.leaves().into_iter().map(str::to_string))
+            .collect();
+        for pane_id in leaf_ids {
+            let record =
+                stored.panes.get(&pane_id).cloned().unwrap_or_else(|| {
+                    PaneRecord::terminal("终端", space.root.display().to_string())
+                });
+            master_record_restore(space, &pane_id, record, window, cx);
+        }
+        // The layout deserializer already normalized ids and active fields.
+        // A missing editor file falls back to a terminal so the saved split
+        // remains usable instead of becoming a hole.
+        if space.layout.tabs.iter().all(|tab| {
+            tab.leaves()
+                .iter()
+                .all(|pane_id| !space.panes.contains_key(*pane_id))
+        }) {
+            space.layout = Layout::new();
+            let pane_id = self.fresh_id('p');
+            let title = "终端 1".to_string();
+            let cwd = space.root.clone();
+            Self::install_terminal(space, pane_id.clone(), title.clone(), cwd, window, cx);
+            space
+                .layout
+                .add_tab(TabLayout::new(self.fresh_id('t'), title, pane_id));
+        }
+    }
+
+    fn persist_layouts(&mut self, cx: &App) {
+        self.sync_tool_state(cx);
+        let mut workspaces = std::collections::BTreeMap::new();
+        for (id, space) in &self.spaces {
+            let mut panes = std::collections::BTreeMap::new();
+            for tab in &space.layout.tabs {
+                for pane_id in tab.leaves() {
+                    let Some(pane) = space.panes.get(pane_id) else {
+                        continue;
+                    };
+                    let record = match &pane.kind {
+                        PaneKind::Terminal(terminal) => PaneRecord::terminal(
+                            terminal.read(cx).title().to_string(),
+                            terminal.read(cx).cwd().display().to_string(),
+                        ),
+                        PaneKind::Editor(editor) => PaneRecord::editor(
+                            editor.read(cx).title().to_string(),
+                            editor.read(cx).path().to_string(),
+                        ),
+                    };
+                    panes.insert(pane_id.to_string(), record);
+                }
+            }
+            workspaces.insert(
+                id.clone(),
+                WorkspaceLayout {
+                    layout: space.layout.clone(),
+                    panes,
+                },
+            );
+        }
+        self.layouts.update_open_workspaces(workspaces);
+        self.layouts.tool.width = self.tool_width;
+        self.layouts.tool.visible = self.tool_visible;
+        if let Err(error) = self.layouts.save(&prefs::layouts_path()) {
+            log::warn!("1.0 layouts: save failed: {error}");
+        }
+    }
+
+    fn sync_tool_state(&mut self, cx: &App) {
+        if let Some(area) = &self.tool_dock {
+            let area = area.read(cx);
+            self.tool_width = area
+                .dock_size(DockPlacement::Right)
+                .map(f32::from)
+                .unwrap_or(self.tool_width);
+            self.tool_visible = area.is_dock_open(DockPlacement::Right);
+        }
     }
 
     /// Close a tab, refusing to drop unsaved edits without an explicit choice.
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let editor = self
             .current_space()
-            .and_then(|space| space.tabs.get(index))
-            .and_then(|tab| match &tab.kind {
-                TabKind::Editor(editor) => Some(editor.clone()),
-                TabKind::Terminal(_) => None,
+            .and_then(|space| space.layout.tabs.get(index))
+            .and_then(|tab| {
+                tab.leaves().into_iter().find_map(|pane_id| {
+                    self.current_space()?
+                        .panes
+                        .get(pane_id)?
+                        .editor()
+                        .filter(|editor| editor.read(cx).is_dirty())
+                        .cloned()
+                })
             });
-        if let Some(editor) = editor
-            && editor.read(cx).is_dirty()
-        {
+        if let Some(editor) = editor {
             // A second close command while the dialog is open must not stack
             // another dialog on top of the same decision.
             if !window.has_active_dialog(cx) {
@@ -595,19 +882,196 @@ impl DeckApp {
         let Some(space) = self.current_space_mut() else {
             return;
         };
-        if index >= space.tabs.len() {
+        if index >= space.layout.tabs.len() {
             return;
         }
-        space.tabs.remove(index);
-        if space.tabs.is_empty() {
-            space.active = 0;
-        } else if space.active >= space.tabs.len() {
-            space.active = space.tabs.len() - 1;
-        } else if index < space.active {
-            space.active -= 1;
+        let tab_id = space.layout.tabs[index].id.clone();
+        let Some(removed) = space.layout.remove_tab(&tab_id) else {
+            return;
+        };
+        for pane_id in removed.leaves() {
+            space.panes.remove(pane_id);
         }
         self.focus_active_tab(window, cx);
+        self.persist_layouts(cx);
         cx.notify();
+    }
+
+    fn close_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let dirty_editor = self
+            .current_space()
+            .and_then(|space| space.panes.get(pane_id))
+            .and_then(PaneItem::editor)
+            .filter(|editor| editor.read(cx).is_dirty())
+            .cloned();
+        if let Some(editor) = dirty_editor {
+            if !window.has_active_dialog(cx) {
+                self.confirm_close_dirty(editor, window, cx);
+            }
+            return;
+        }
+        self.close_pane_now(pane_id, window, cx);
+    }
+
+    fn close_pane_now(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        let Some(tab_id) = space.layout.pane_tab(pane_id).map(|tab| tab.id.clone()) else {
+            return;
+        };
+        space.layout.remove_pane(&tab_id, pane_id);
+        space.panes.remove(pane_id);
+        if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
+            space.layout.remove_tab(&tab_id);
+        }
+        self.focus_active_tab(window, cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    fn split_active(
+        &mut self,
+        direction: SplitDirection,
+        new_first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((tab_id, pane_id)) = self.current_space().and_then(|space| {
+            let tab = space.active_tab()?;
+            Some((tab.id.clone(), tab.active_pane.clone()?))
+        }) else {
+            return;
+        };
+        self.split_pane(&tab_id, &pane_id, direction, new_first, window, cx);
+    }
+
+    fn split_pane(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        direction: SplitDirection,
+        new_first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cwd) = self
+            .current_space()
+            .and_then(|space| space.panes.get(pane_id))
+            .and_then(PaneItem::terminal)
+            .map(|terminal| terminal.read(cx).cwd().to_path_buf())
+        else {
+            return;
+        };
+        let pane = self.fresh_id('p');
+        let split = self.fresh_id('s');
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        let title = format!("终端 {}", space.panes.len() + 1);
+        Self::install_terminal(space, pane.clone(), title, cwd, window, cx);
+        if !space
+            .layout
+            .split_pane(tab_id, pane_id, direction, split, pane.clone(), 0.5)
+        {
+            space.panes.remove(&pane);
+            return;
+        }
+        if new_first {
+            space.layout.swap_panes(tab_id, pane_id, &pane);
+        }
+        space.layout.set_active_pane(tab_id, &pane);
+        self.focus_active_tab(window, cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    fn activate_pane(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        if !space.layout.activate_tab(tab_id) || !space.layout.set_active_pane(tab_id, pane_id) {
+            return;
+        }
+        if let Some(editor) = space.panes.get(pane_id).and_then(PaneItem::editor).cloned() {
+            editor.update(cx, |pane, cx| pane.check_external(window, cx));
+        }
+        self.focus_active_tab(window, cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    fn focus_next_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let Some(tab) = space.active_tab() else {
+            return;
+        };
+        let leaves: Vec<String> = tab.leaves().into_iter().map(str::to_string).collect();
+        if leaves.is_empty() {
+            return;
+        }
+        let current = tab
+            .active_pane
+            .as_ref()
+            .and_then(|active| leaves.iter().position(|pane| pane == active))
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % leaves.len()
+        } else {
+            (current + leaves.len() - 1) % leaves.len()
+        };
+        let tab_id = tab.id.clone();
+        let pane_id = leaves[next].clone();
+        self.activate_pane(&tab_id, &pane_id, window, cx);
+    }
+
+    fn swap_panes(
+        &mut self,
+        tab_id: &str,
+        source: &str,
+        target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        if source == target || !space.layout.swap_panes(tab_id, source, target) {
+            return;
+        }
+        space.layout.set_active_pane(tab_id, source);
+        self.focus_active_tab(window, cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    fn begin_split_drag(&mut self, cx: &App) {
+        self.split_drag_active = true;
+        for space in self.spaces.values() {
+            for pane in space.panes.values().filter_map(PaneItem::terminal) {
+                pane.read(cx).hold_resize(true);
+            }
+        }
+    }
+
+    fn end_split_drag(&mut self, cx: &App) {
+        if !self.split_drag_active {
+            return;
+        }
+        self.split_drag_active = false;
+        for space in self.spaces.values() {
+            for pane in space.panes.values().filter_map(PaneItem::terminal) {
+                pane.read(cx).hold_resize(false);
+            }
+        }
     }
 
     /// Close the tab that shows `editor`, identified by entity rather than
@@ -618,27 +1082,31 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(index) = self.current_space().and_then(|space| {
-            space.tabs.iter().position(|tab| {
-                tab.editor()
+        let Some(pane_id) = self.current_space().and_then(|space| {
+            space.panes.iter().find_map(|(pane_id, pane)| {
+                pane.editor()
                     .is_some_and(|open| open.entity_id() == editor.entity_id())
+                    .then(|| pane_id.clone())
             })
         }) else {
             return;
         };
-        self.close_tab_now(index, window, cx);
+        self.close_pane_now(&pane_id, window, cx);
     }
 
     fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(space) = self.current_space_mut() else {
             return;
         };
-        if index < space.tabs.len() {
-            space.active = index;
-            if let Some(editor) = space.tabs[index].editor().cloned() {
+        let Some(tab) = space.layout.tabs.get(index).cloned() else {
+            return;
+        };
+        if space.layout.activate_tab(&tab.id) {
+            if let Some(editor) = space.pane_in_tab(&tab).and_then(PaneItem::editor).cloned() {
                 editor.update(cx, |pane, cx| pane.check_external(window, cx));
             }
             self.focus_active_tab(window, cx);
+            self.persist_layouts(cx);
             cx.notify();
         }
     }
@@ -646,20 +1114,15 @@ impl DeckApp {
     /// Give focus to the active control: the terminal, the editor, or the
     /// shell itself when no tab is open.
     fn focus_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self
-            .current_space()
-            .and_then(|space| space.tabs.get(space.active))
-        else {
+        let Some(pane) = self.current_space().and_then(Space::active_pane) else {
             self.root_focus.focus(window, cx);
             return;
         };
-        match &tab.kind {
-            TabKind::Terminal(_) => {
-                if let Some(space) = self.current_space() {
-                    space.focus_active(window, cx);
-                }
+        match &pane.kind {
+            PaneKind::Terminal(terminal) => {
+                terminal.update(cx, |pane, cx| pane.grab_focus(window, cx));
             }
-            TabKind::Editor(editor) => editor.update(cx, |pane, cx| pane.focus(window, cx)),
+            PaneKind::Editor(editor) => editor.update(cx, |pane, cx| pane.focus(window, cx)),
         }
     }
 
@@ -667,8 +1130,8 @@ impl DeckApp {
     fn save_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(editor) = self
             .current_space()
-            .and_then(|space| space.tabs.get(space.active))
-            .and_then(TabItem::editor)
+            .and_then(Space::active_pane)
+            .and_then(PaneItem::editor)
             .cloned()
         else {
             return false;
@@ -683,9 +1146,10 @@ impl DeckApp {
             .current_space()
             .map(|space| {
                 space
-                    .tabs
-                    .iter()
-                    .filter_map(|tab| tab.editor().cloned())
+                    .panes
+                    .values()
+                    .filter_map(PaneItem::editor)
+                    .cloned()
                     .collect()
             })
             .unwrap_or_default();
@@ -770,29 +1234,33 @@ impl DeckApp {
         if let Some(fs) = fs {
             space.files.reload(&fs, cx);
         }
+        self.refresh_tool_panels(cx);
         cx.notify();
     }
 
     fn on_tree_event(&mut self, ws_id: &str, event: &TreeEvent, cx: &mut Context<Self>) {
-        let Some(space) = self.spaces.get_mut(ws_id) else {
-            return;
-        };
-        match event {
-            TreeEvent::Expanded(id) => {
-                space.files.expanded.insert(id.to_string());
-                let path = id.to_string();
-                if !space.files.children.contains_key(&path) {
-                    let fs = space.fs.clone();
-                    if let Ok(listing) = fs.list(&path, false) {
-                        space.files.insert_children(&path, listing.entries);
-                        space.files.rebuild(cx);
+        {
+            let Some(space) = self.spaces.get_mut(ws_id) else {
+                return;
+            };
+            match event {
+                TreeEvent::Expanded(id) => {
+                    space.files.expanded.insert(id.to_string());
+                    let path = id.to_string();
+                    if !space.files.children.contains_key(&path) {
+                        let fs = space.fs.clone();
+                        if let Ok(listing) = fs.list(&path, false) {
+                            space.files.insert_children(&path, listing.entries);
+                            space.files.rebuild(cx);
+                        }
                     }
                 }
-            }
-            TreeEvent::Collapsed(id) => {
-                space.files.expanded.remove(id.as_ref());
+                TreeEvent::Collapsed(id) => {
+                    space.files.expanded.remove(id.as_ref());
+                }
             }
         }
+        self.refresh_tool_panels(cx);
         cx.notify();
     }
 
@@ -808,51 +1276,66 @@ impl DeckApp {
             Ok(listing) => {
                 space.files.insert_children(path, listing.entries);
                 space.files.rebuild(cx);
-                cx.notify();
             }
             Err(error) => {
                 log::warn!("1.0 files: cannot list {path}: {error:?}");
             }
         }
+        self.refresh_tool_panels(cx);
+        cx.notify();
     }
 
-    fn open_file(&mut self, ws_id: &str, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(space) = self.spaces.get_mut(ws_id) else {
+    pub(crate) fn open_file(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self.spaces.get(ws_id).and_then(|space| {
+            space.panes.iter().find_map(|(pane_id, pane)| {
+                pane.editor()
+                    .filter(|editor| editor.read(cx).path().as_ref() == path)
+                    .map(|editor| (pane_id.clone(), editor.clone()))
+            })
+        });
+        if let Some((pane_id, editor)) = existing {
+            let tab_id = self
+                .spaces
+                .get(ws_id)
+                .and_then(|space| space.layout.pane_tab(&pane_id))
+                .map(|tab| tab.id.clone());
+            if let Some(tab_id) = tab_id {
+                if self.active_ws == ws_id {
+                    self.activate_pane(&tab_id, &pane_id, window, cx);
+                } else if let Some(space) = self.spaces.get_mut(ws_id) {
+                    space.layout.activate_tab(&tab_id);
+                    space.layout.set_active_pane(&tab_id, &pane_id);
+                    self.persist_layouts(cx);
+                }
+            }
+            editor.update(cx, |pane, cx| pane.check_external(window, cx));
+            return;
+        }
+
+        let Some(fs) = self.spaces.get(ws_id).map(|space| space.fs.clone()) else {
             return;
         };
-        for (index, tab) in space.tabs.iter().enumerate() {
-            if let TabKind::Editor(editor) = &tab.kind
-                && editor.read(cx).path().as_ref() == path
-            {
-                space.active = index;
-                let editor = editor.clone();
-                editor.update(cx, |pane, cx| pane.check_external(window, cx));
-                self.focus_active_tab(window, cx);
-                cx.notify();
-                return;
-            }
-        }
-        let fs = space.fs.clone();
-        match space.fs.read_file(path) {
+        match fs.read_file(path) {
             Ok(content) => {
                 let editor = cx.new(|cx| EditorPane::new(window, cx, &content, fs));
-                let sub = cx.subscribe_in(
-                    &editor,
-                    window,
-                    |this, _editor, event: &EditorEvent, _window, cx| {
-                        if matches!(event, EditorEvent::Saved) {
-                            this.refresh_git(cx);
-                        }
-                        // The tab title paints the dirty marker here.
-                        cx.notify();
-                    },
-                );
-                space.tabs.push(TabItem {
-                    kind: TabKind::Editor(editor),
-                    _sub: Some(sub),
-                });
-                space.active = space.tabs.len() - 1;
-                self.focus_active_tab(window, cx);
+                let title = editor.read(cx).title().to_string();
+                let pane_id = self.fresh_id('p');
+                let tab_id = self.fresh_id('t');
+                let Some(space) = self.spaces.get_mut(ws_id) else {
+                    return;
+                };
+                Self::install_editor(space, pane_id.clone(), editor, window, cx);
+                space.layout.add_tab(TabLayout::new(tab_id, title, pane_id));
+                if self.active_ws == ws_id {
+                    self.focus_active_tab(window, cx);
+                }
+                self.persist_layouts(cx);
                 cx.notify();
             }
             Err(error) => {
@@ -864,7 +1347,7 @@ impl DeckApp {
         }
     }
 
-    fn activate_path(
+    pub(crate) fn activate_path(
         &mut self,
         ws_id: &str,
         path: &str,
@@ -888,6 +1371,7 @@ impl DeckApp {
             if let Some(space) = self.spaces.get_mut(&ws_id) {
                 space.search_hits.clear();
             }
+            self.refresh_tool_panels(cx);
             cx.notify();
             return;
         }
@@ -914,6 +1398,7 @@ impl DeckApp {
                 if let Some(space) = this.spaces.get_mut(&ws_id) {
                     space.search_hits = hits;
                 }
+                this.refresh_tool_panels(cx);
                 cx.notify();
             });
         })
@@ -940,10 +1425,11 @@ impl DeckApp {
             return;
         };
         space.git = load_git(&space.root);
+        self.refresh_tool_panels(cx);
         cx.notify();
     }
 
-    fn stage_all(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stage_all(&mut self, cx: &mut Context<Self>) {
         let Some(space) = self.current_space() else {
             return;
         };
@@ -962,12 +1448,10 @@ impl DeckApp {
         let palette = terminal_palette(cx.theme());
         let font_size = px(cx.global::<Prefs>().terminal_font_size);
         for space in self.spaces.values() {
-            for tab in &space.tabs {
-                if let Some(pane) = tab.terminal() {
-                    pane.update(cx, |pane, cx| {
-                        pane.set_style(font_size, palette, cx);
-                    });
-                }
+            for pane in space.panes.values().filter_map(PaneItem::terminal) {
+                pane.update(cx, |pane, cx| {
+                    pane.set_style(font_size, palette, cx);
+                });
             }
         }
         cx.notify();
@@ -1059,13 +1543,30 @@ impl DeckApp {
         match cmd {
             Cmd::NewTab => self.new_tab(window, cx),
             Cmd::CloseTab => {
-                let index = self.current_space().map(|space| space.active).unwrap_or(0);
+                let index = self
+                    .current_space()
+                    .and_then(|space| {
+                        let active = space.layout.active_tab.as_deref()?;
+                        space.layout.tabs.iter().position(|tab| tab.id == active)
+                    })
+                    .unwrap_or(0);
                 self.close_tab(index, window, cx);
             }
-            Cmd::ToggleDock => {
-                self.dock_visible = !self.dock_visible;
-                cx.notify();
+            Cmd::SplitLeft => self.split_active(SplitDirection::Row, true, window, cx),
+            Cmd::SplitRight => self.split_active(SplitDirection::Row, false, window, cx),
+            Cmd::SplitUp => self.split_active(SplitDirection::Column, true, window, cx),
+            Cmd::SplitDown => self.split_active(SplitDirection::Column, false, window, cx),
+            Cmd::ClosePane => {
+                let pane_id = self
+                    .current_space()
+                    .and_then(Space::active_pane_id)
+                    .map(str::to_string);
+                if let Some(pane_id) = pane_id {
+                    self.close_pane(&pane_id, window, cx);
+                }
             }
+            Cmd::FocusNextPane => self.focus_next_pane(true, window, cx),
+            Cmd::ToggleDock => self.toggle_tool_dock(window, cx),
             Cmd::ToggleSidebar => {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
                 cx.notify();
@@ -1104,10 +1605,7 @@ impl DeckApp {
         let space = self.spaces.get(id)?;
         let mut best = 0u8;
         let mut found = false;
-        for tab in &space.tabs {
-            let Some(pane) = tab.terminal() else {
-                continue;
-            };
+        for pane in space.panes.values().filter_map(PaneItem::terminal) {
             let (status, agent) = pane.read(cx).status();
             if agent.is_none() {
                 continue;
@@ -1133,6 +1631,18 @@ impl DeckApp {
         })
     }
 
+    fn toggle_tool_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(area) = self.tool_dock.clone() else {
+            return;
+        };
+        area.update(cx, |area, cx| {
+            area.toggle_dock(DockPlacement::Right, window, cx);
+        });
+        self.sync_tool_state(cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
     fn active_status_text(&self, cx: &App) -> Option<(String, Hsla)> {
         let space = self.current_space()?;
         let pane = space.active_terminal()?;
@@ -1146,6 +1656,37 @@ impl DeckApp {
         };
         Some((format!("{agent} · {}", status.label()), color))
     }
+}
+
+fn master_record_restore(
+    space: &mut Space,
+    pane_id: &str,
+    record: PaneRecord,
+    window: &mut Window,
+    cx: &mut Context<DeckApp>,
+) {
+    if record.kind == PersistedPaneKind::Editor
+        && let Some(path) = record.path.as_deref()
+        && let Ok(content) = space.fs.read_file(path)
+    {
+        let fs = space.fs.clone();
+        let editor = cx.new(|cx| EditorPane::new(window, cx, &content, fs));
+        DeckApp::install_editor(space, pane_id.to_string(), editor, window, cx);
+        return;
+    }
+
+    let cwd = record
+        .cwd
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(|| space.root.clone());
+    let title = if record.title.trim().is_empty() {
+        "终端".to_string()
+    } else {
+        record.title
+    };
+    DeckApp::install_terminal(space, pane_id.to_string(), title, cwd, window, cx);
 }
 
 impl Render for DeckApp {
@@ -1175,12 +1716,41 @@ impl Render for DeckApp {
             }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                let index = this.current_space().map(|space| space.active).unwrap_or(0);
+                let index = this
+                    .current_space()
+                    .and_then(|space| {
+                        let active = space.layout.active_tab.as_deref()?;
+                        space.layout.tabs.iter().position(|tab| tab.id == active)
+                    })
+                    .unwrap_or(0);
                 this.close_tab(index, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleDock, _window, cx| {
-                this.dock_visible = !this.dock_visible;
-                cx.notify();
+            .on_action(cx.listener(|this, _: &ToggleDock, window, cx| {
+                this.toggle_tool_dock(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitPaneLeft, window, cx| {
+                this.split_active(SplitDirection::Row, true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitPaneRight, window, cx| {
+                this.split_active(SplitDirection::Row, false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitPaneUp, window, cx| {
+                this.split_active(SplitDirection::Column, true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitPaneDown, window, cx| {
+                this.split_active(SplitDirection::Column, false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ClosePane, window, cx| {
+                let pane_id = this
+                    .current_space()
+                    .and_then(Space::active_pane_id)
+                    .map(str::to_string);
+                if let Some(pane_id) = pane_id {
+                    this.close_pane(&pane_id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusNextPane, window, cx| {
+                this.focus_next_pane(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _window, cx| {
                 this.sidebar_collapsed = !this.sidebar_collapsed;
@@ -1205,10 +1775,17 @@ impl Render for DeckApp {
                             .min_w_0()
                             .h_full()
                             .child(self.tab_bar(window, cx))
-                            .child(self.main_area(window, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .child(self.main_area(window, cx)),
+                            )
                             .child(self.terminal_status(cx)),
                     )
-                    .children(self.dock_visible.then(|| self.dock(cx))),
+                    .children(self.tool_visible.then(|| self.tools(cx))),
             )
             .child(self.status_bar(cx));
 
@@ -1326,24 +1903,41 @@ impl DeckApp {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let dark = cx.theme().is_dark();
-        let active_index = self.current_space().map(|space| space.active).unwrap_or(0);
+        let active_index = self
+            .current_space()
+            .and_then(|space| {
+                let active = space.layout.active_tab.as_deref()?;
+                space.layout.tabs.iter().position(|tab| tab.id == active)
+            })
+            .unwrap_or(0);
 
         let tabs: Vec<Tab> = self
             .current_space()
             .map(|space| {
                 space
+                    .layout
                     .tabs
                     .iter()
                     .enumerate()
                     .map(|(index, tab)| {
-                        let title = if tab.is_dirty(cx) {
-                            SharedString::from(format!("{} •", tab.title(cx)))
+                        let dirty = tab.leaves().into_iter().any(|pane_id| {
+                            space
+                                .panes
+                                .get(pane_id)
+                                .is_some_and(|pane| pane.is_dirty(cx))
+                        });
+                        let title = if dirty {
+                            SharedString::from(format!("{} ●", tab.title))
                         } else {
-                            tab.title(cx)
+                            SharedString::from(tab.title.clone())
                         };
+                        let icon = space
+                            .pane_in_tab(tab)
+                            .map(PaneItem::icon)
+                            .unwrap_or(IconName::SquareTerminal);
                         Tab::new()
                             .label(title)
-                            .prefix(Icon::new(tab.icon()).xsmall())
+                            .prefix(Icon::new(icon).xsmall())
                             .suffix(
                                 Button::new(("v1-close-tab", index))
                                     .ghost()
@@ -1421,9 +2015,8 @@ impl DeckApp {
                                     .xsmall()
                                     .icon(IconName::PanelLeft)
                                     .tooltip("显示 / 隐藏右侧面板（Ctrl+Shift+E）")
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.dock_visible = !this.dock_visible;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_tool_dock(window, cx);
                                     })),
                             )
                             .child(
@@ -1452,7 +2045,7 @@ impl DeckApp {
         let Some(space) = self.current_space() else {
             return div().flex_1().into_any_element();
         };
-        let Some(tab) = space.tabs.get(space.active) else {
+        let Some(tab) = space.layout.active() else {
             let muted = cx.theme().muted_foreground;
             return v_flex()
                 .flex_1()
@@ -1468,17 +2061,384 @@ impl DeckApp {
                 )
                 .into_any_element();
         };
-        match &tab.kind {
-            TabKind::Terminal(pane) => div()
-                .flex_1()
-                .min_h_0()
-                .child(pane.clone())
-                .into_any_element(),
-            TabKind::Editor(editor) => div()
-                .flex_1()
-                .min_h_0()
-                .child(editor.clone())
-                .into_any_element(),
+        if let Some(pane_id) = tab.zoomed_pane() {
+            self.render_pane(tab.id.as_str(), pane_id, cx)
+        } else if let Some(root) = &tab.root {
+            self.render_pane_node(tab.id.as_str(), root, cx)
+        } else {
+            div().flex_1().into_any_element()
+        }
+    }
+
+    fn render_pane_node(
+        &self,
+        tab_id: &str,
+        node: &PaneNode,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            PaneNode::Leaf { pane_id } => self.render_pane(tab_id, pane_id, cx),
+            PaneNode::Split {
+                split_id,
+                direction,
+                ratio,
+                first,
+                second,
+            } => {
+                let first = self.render_pane_node(tab_id, first, cx);
+                let second = self.render_pane_node(tab_id, second, cx);
+                let drag = SplitDrag {
+                    tab_id: tab_id.to_string(),
+                    split_id: split_id.clone(),
+                };
+                let owner = cx.entity().downgrade();
+                let hold_owner = owner.clone();
+                let listen_tab = tab_id.to_string();
+                let listen_split = split_id.clone();
+                let listen_direction = *direction;
+                let handle = div()
+                    .id(SharedString::from(format!("v1-split-handle-{split_id}")))
+                    .occlude()
+                    .cursor(match direction {
+                        SplitDirection::Row => gpui_kit::CursorStyle::ResizeLeftRight,
+                        SplitDirection::Column => gpui_kit::CursorStyle::ResizeUpDown,
+                    })
+                    .on_drag(drag, move |_drag, _, _, cx| {
+                        let _ = hold_owner.update(cx, |this, cx| this.begin_split_drag(cx));
+                        cx.new(|_| PaneDragGhost {
+                            label: "Resize".into(),
+                        })
+                    })
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.end_split_drag(cx);
+                            this.persist_layouts(cx);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.end_split_drag(cx);
+                            this.persist_layouts(cx);
+                            cx.notify();
+                        }),
+                    );
+
+                let container = match direction {
+                    SplitDirection::Row => div()
+                        .relative()
+                        .flex()
+                        .flex_row()
+                        .size_full()
+                        .child(
+                            div()
+                                .w(relative(*ratio))
+                                .h_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(first),
+                        )
+                        .child(div().w(px(1.0)).h_full().bg(cx.theme().border))
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(second),
+                        )
+                        .child(
+                            handle
+                                .absolute()
+                                .top_0()
+                                .left(relative(*ratio))
+                                .w(px(7.0))
+                                .h_full(),
+                        ),
+                    SplitDirection::Column => div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .child(
+                            div()
+                                .h(relative(*ratio))
+                                .w_full()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(first),
+                        )
+                        .child(div().h(px(1.0)).w_full().bg(cx.theme().border))
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(second),
+                        )
+                        .child(
+                            handle
+                                .absolute()
+                                .top(relative(*ratio))
+                                .left_0()
+                                .w_full()
+                                .h(px(7.0)),
+                        ),
+                };
+                let entity = cx.entity();
+                container
+                    .on_drag_move::<SplitDrag>(move |event, _window, cx| {
+                        let drag = event.drag(cx).clone();
+                        if drag.tab_id != listen_tab || drag.split_id != listen_split {
+                            return;
+                        }
+                        let next = match listen_direction {
+                            SplitDirection::Row => {
+                                (event.event.position.x - event.bounds.origin.x)
+                                    / event.bounds.size.width
+                            }
+                            SplitDirection::Column => {
+                                (event.event.position.y - event.bounds.origin.y)
+                                    / event.bounds.size.height
+                            }
+                        }
+                        .clamp(cob_layout::MIN_RATIO, cob_layout::MAX_RATIO);
+                        entity.update(cx, |this, cx| {
+                            let Some(space) = this.current_space_mut() else {
+                                return;
+                            };
+                            if space.layout.split_ratio(&drag.tab_id, &drag.split_id) != Some(next)
+                            {
+                                space.layout.set_ratio(&drag.tab_id, &drag.split_id, next);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_pane(&self, tab_id: &str, pane_id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let Some(space) = self.current_space() else {
+            return div().into_any_element();
+        };
+        let Some(pane) = space.panes.get(pane_id) else {
+            return div().into_any_element();
+        };
+        let Some(tab) = space.layout.tab(tab_id) else {
+            return div().into_any_element();
+        };
+        let active = tab.active_pane.as_deref() == Some(pane_id);
+        let zoomed = tab.zoomed_pane() == Some(pane_id);
+        let can_zoom = tab.can_zoom();
+        let title = pane.title(cx);
+        let drag = PaneDrag {
+            tab_id: tab_id.to_string(),
+            pane_id: pane_id.to_string(),
+            label: title.clone(),
+        };
+        let filler_drag = drag.clone();
+        let activate_tab = tab_id.to_string();
+        let activate_pane = pane_id.to_string();
+        let split_tab = tab_id.to_string();
+        let split_pane = pane_id.to_string();
+        let close_pane = pane_id.to_string();
+        let zoom_tab = tab_id.to_string();
+        let zoom_pane = pane_id.to_string();
+        let drop_tab = tab_id.to_string();
+        let drop_target = pane_id.to_string();
+        let content = match &pane.kind {
+            PaneKind::Terminal(terminal) => terminal.clone().into_any_element(),
+            PaneKind::Editor(editor) => editor.clone().into_any_element(),
+        };
+        let header_border = if active {
+            cx.theme().primary
+        } else {
+            cx.theme().border
+        };
+        div()
+            .id(SharedString::from(format!("v1-pane-{pane_id}")))
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
+                if drag.tab_id == drop_tab {
+                    this.swap_panes(&drop_tab, &drag.pane_id, &drop_target, window, cx);
+                }
+            }))
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!("v1-pane-header-{pane_id}")))
+                    .h(px(27.0))
+                    .flex_shrink_0()
+                    .px_2()
+                    .gap_1()
+                    .items_center()
+                    .bg(cx.theme().tab_bar)
+                    .border_b_1()
+                    .border_color(header_border)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.activate_pane(&activate_tab, &activate_pane, window, cx);
+                        }),
+                    )
+                    .child(Icon::new(pane.icon()).xsmall())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("v1-pane-drag-{pane_id}")))
+                            .max_w(relative(0.5))
+                            .truncate()
+                            .text_xs()
+                            .on_drag(drag, |drag, _, _, cx| {
+                                cx.new(|_| PaneDragGhost {
+                                    label: drag.label.clone(),
+                                })
+                            })
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("v1-pane-drag-area-{pane_id}")))
+                            .flex_1()
+                            .h_full()
+                            .on_drag(filler_drag, |drag, _, _, cx| {
+                                cx.new(|_| PaneDragGhost {
+                                    label: drag.label.clone(),
+                                })
+                            }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("v1-pane-left-{pane_id}")))
+                            .ghost()
+                            .xsmall()
+                            .label("←")
+                            .on_click(cx.listener({
+                                let tab = split_tab.clone();
+                                let pane = split_pane.clone();
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.split_pane(
+                                        &tab,
+                                        &pane,
+                                        SplitDirection::Row,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("v1-pane-right-{pane_id}")))
+                            .ghost()
+                            .xsmall()
+                            .label("→")
+                            .on_click(cx.listener({
+                                let tab = split_tab.clone();
+                                let pane = split_pane.clone();
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.split_pane(
+                                        &tab,
+                                        &pane,
+                                        SplitDirection::Row,
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("v1-pane-up-{pane_id}")))
+                            .ghost()
+                            .xsmall()
+                            .label("↑")
+                            .on_click(cx.listener({
+                                let tab = split_tab.clone();
+                                let pane = split_pane.clone();
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.split_pane(
+                                        &tab,
+                                        &pane,
+                                        SplitDirection::Column,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("v1-pane-down-{pane_id}")))
+                            .ghost()
+                            .xsmall()
+                            .label("↓")
+                            .on_click(cx.listener({
+                                let tab = split_tab;
+                                let pane = split_pane;
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.split_pane(
+                                        &tab,
+                                        &pane,
+                                        SplitDirection::Column,
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("v1-pane-zoom-{pane_id}")))
+                            .ghost()
+                            .xsmall()
+                            .label(if zoomed { "Z" } else { "□" })
+                            .disabled(!can_zoom)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_pane_zoom(&zoom_tab, &zoom_pane, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("v1-pane-close-{pane_id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_pane(&close_pane, window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
+    fn toggle_pane_zoom(&mut self, tab_id: &str, pane_id: &str, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        if space.layout.toggle_zoom(tab_id, pane_id) || space.layout.tab(tab_id).is_some() {
+            self.persist_layouts(cx);
+            cx.notify();
         }
     }
 
@@ -1520,330 +2480,103 @@ impl DeckApp {
             )
     }
 
-    fn dock(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().sidebar;
-        let border = cx.theme().border;
-        v_flex()
-            .w(px(330.0))
+    fn tools(&self, _cx: &Context<Self>) -> AnyElement {
+        let Some(area) = &self.tool_dock else {
+            return div().into_any_element();
+        };
+        div()
+            .w(px(self.tool_width))
             .h_full()
             .flex_shrink_0()
-            .bg(bg)
-            .border_l_1()
-            .border_color(border)
-            .child(self.dock_tabs(cx))
-            .child(match self.dock {
-                DockTab::Files => self.files_panel(cx).into_any_element(),
-                DockTab::Search => self.search_panel(cx).into_any_element(),
-                DockTab::Git => self.git_panel(cx).into_any_element(),
-            })
-    }
-
-    fn dock_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        h_flex()
-            .h(px(38.0))
-            .flex_shrink_0()
-            .items_center()
-            .gap_0p5()
-            .px_2()
-            .border_b_1()
-            .border_color(border)
-            .children(
-                [
-                    (DockTab::Files, "FILES"),
-                    (DockTab::Search, "SEARCH"),
-                    (DockTab::Git, "GIT"),
-                ]
-                .into_iter()
-                .map(|(tab, label)| {
-                    Button::new(SharedString::from(format!("v1-dock-{label}")))
-                        .ghost()
-                        .xsmall()
-                        .label(label)
-                        .when(self.dock == tab, |this| this.secondary())
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.dock = tab;
-                            if tab == DockTab::Git {
-                                this.refresh_git(cx);
-                            }
-                            cx.notify();
-                        }))
-                }),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("v1-dock-refresh")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::RefreshCw)
-                    .on_click(cx.listener(|this, _, _window, cx| match this.dock {
-                        DockTab::Files => this.reload_files(cx),
-                        DockTab::Git => this.refresh_git(cx),
-                        DockTab::Search => this.run_search(cx),
-                    })),
-            )
-    }
-
-    fn files_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(space) = self.current_space() else {
-            return div().flex_1().into_any_element();
-        };
-        let ws_id = self.active_ws.clone();
-        let weak = cx.entity().downgrade();
-        let dirs = space.files.dirs.clone();
-        let tree = space.files.tree.clone();
-        div()
-            .flex_1()
-            .min_h_0()
-            .py_2()
-            .child(Tree::new(
-                &tree,
-                move |_ix, entry: &TreeEntry, selected, _window, cx| {
-                    let path = entry.item().id.to_string();
-                    let is_dir = dirs.contains(&path);
-                    let icon = if is_dir {
-                        if entry.is_expanded() {
-                            IconName::FolderOpen
-                        } else {
-                            IconName::Folder
-                        }
-                    } else if has_code_extension(&entry.item().label) {
-                        IconName::FileCode
-                    } else {
-                        IconName::FileText
-                    };
-                    let color = if is_dir {
-                        cx.theme().primary
-                    } else {
-                        cx.theme().muted_foreground
-                    };
-                    let weak = weak.clone();
-                    let ws_id = ws_id.clone();
-                    let path_for_click = path.clone();
-                    ListItem::new(entry.item().id.clone())
-                        .selected(selected)
-                        .h(px(26.0))
-                        .pl(px(10.0 + entry.depth() as f32 * 14.0))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .items_center()
-                                .child(Icon::new(icon).xsmall().text_color(color))
-                                .child(Label::new(entry.item().label.clone()).text_xs()),
-                        )
-                        .on_click(move |_, window, cx| {
-                            let ws_id = ws_id.clone();
-                            let path = path_for_click.clone();
-                            let _ = weak.update(cx, |this, cx| {
-                                this.activate_path(&ws_id, &path, is_dir, window, cx);
-                            });
-                        })
-                },
-            ))
+            .min_w_0()
+            .child(area.clone())
             .into_any_element()
     }
 
-    fn search_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let theme = cx.theme();
-        let accent = theme.accent;
-        let hits = self
-            .current_space()
-            .map(|space| space.search_hits.clone())
-            .unwrap_or_default();
-        let ws_id = self.active_ws.clone();
-        let weak = cx.entity().downgrade();
-
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .p_3()
-            .gap_3()
-            .child(
-                v_flex().gap_2().child(Input::new(&self.search)).child(
-                    Label::new(format!("{} 个匹配（按文件名）", hits.len()))
-                        .text_xs()
-                        .text_color(muted),
-                ),
-            )
-            .child(
-                v_flex()
-                    .id("v1-search-hits")
-                    .flex_1()
-                    .min_h_0()
-                    .gap_1()
-                    .overflow_y_scroll()
-                    .children(hits.into_iter().enumerate().map(|(ix, hit)| {
-                        let weak = weak.clone();
-                        let ws_id = ws_id.clone();
-                        let path = hit.path.clone();
-                        let name = hit.name.clone();
-                        let folder = hit.path.rsplit_once('/').map(|(f, _)| f.to_string());
-                        v_flex()
-                            .id(("v1-hit", ix))
-                            .px_2()
-                            .py_1()
-                            .gap_0p5()
-                            .rounded_md()
-                            .hover(move |this| this.bg(accent))
-                            .cursor_pointer()
-                            .child(
-                                Label::new(folder.unwrap_or_default())
-                                    .text_xs()
-                                    .text_color(muted),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .child(Icon::new(IconName::FileCode).xsmall())
-                                    .child(Label::new(name).text_sm()),
-                            )
-                            .on_click(move |_, window, cx| {
-                                let ws_id = ws_id.clone();
-                                let path = path.clone();
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.open_file(&ws_id, &path, window, cx);
-                                });
-                            })
-                    })),
-            )
-            .into_any_element()
-    }
-
-    fn git_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let success = cx.theme().success;
-        let danger = cx.theme().danger;
-        let warning = cx.theme().warning;
-        let accent = cx.theme().accent;
+    fn refresh_tool_panels(&mut self, cx: &mut Context<Self>) {
         let Some(space) = self.current_space() else {
-            return div().flex_1().into_any_element();
+            return;
         };
-        let git = &space.git;
-        let ws_id = self.active_ws.clone();
-        let weak = cx.entity().downgrade();
-        let branch = git.branch.clone();
-        let ahead = git.ahead;
-        let behind = git.behind;
-
-        let rows = git.files.iter().enumerate().map(|(ix, file)| {
-            let color = match file.code {
-                'A' | '?' => success,
-                'D' => danger,
-                _ => warning,
-            };
-            let weak = weak.clone();
-            let ws_id = ws_id.clone();
-            let path = file.path.clone();
-            ListItem::new(("v1-git-row", ix))
-                .h(px(30.0))
-                .px_3()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            Label::new(file.code.to_string())
-                                .text_xs()
-                                .text_color(color),
-                        )
-                        .child(Icon::new(IconName::FileText).xsmall().text_color(muted))
-                        .child(Label::new(file.name.clone()).text_xs())
-                        .child(div().flex_1())
-                        .child(Label::new(file.folder.clone()).text_xs().text_color(muted)),
-                )
-                .on_click(move |_, window, cx| {
-                    let ws_id = ws_id.clone();
-                    let path = path.clone();
-                    let _ = weak.update(cx, |this, cx| {
-                        this.open_file(&ws_id, &path, window, cx);
-                    });
+        let files = FilesToolData {
+            ws_id: self.active_ws.clone(),
+            tree: space.files.tree.clone(),
+            dirs: space.files.dirs.clone(),
+        };
+        let search = SearchToolData {
+            ws_id: self.active_ws.clone(),
+            input: self.search.clone(),
+            hits: space.search_hits.clone(),
+        };
+        let git = GitToolData {
+            ws_id: self.active_ws.clone(),
+            repo: space.git.repo,
+            branch: space.git.branch.clone(),
+            ahead: space.git.ahead,
+            behind: space.git.behind,
+            files: space
+                .git
+                .files
+                .iter()
+                .map(|file| GitToolFile {
+                    path: file.path.clone(),
+                    name: file.name.clone(),
+                    folder: file.folder.clone(),
+                    code: file.code,
                 })
-        });
+                .collect(),
+            error: space.git.error.clone(),
+        };
+        for (panel, kind) in
+            self.tool_panels
+                .iter()
+                .zip([ToolKind::Files, ToolKind::Search, ToolKind::Git])
+        {
+            panel.update(cx, |panel, cx| match kind {
+                ToolKind::Files => panel.set_files(files.clone(), cx),
+                ToolKind::Search => panel.set_search(search.clone(), cx),
+                ToolKind::Git => panel.set_git(git.clone(), cx),
+            });
+        }
+    }
 
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .child(
-                h_flex()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .child(Icon::new(IconName::GitBranch).xsmall().text_color(muted))
-                    .child(Label::new(branch).text_xs().font_semibold())
-                    .children((ahead > 0).then(|| {
-                        Label::new(format!("↑{ahead}"))
-                            .text_xs()
-                            .text_color(success)
-                    }))
-                    .children((behind > 0).then(|| {
-                        Label::new(format!("↓{behind}"))
-                            .text_xs()
-                            .text_color(warning)
-                    }))
-                    .child(div().flex_1())
-                    .child(
-                        Label::new(format!("更改 ({})", git.files.len()))
-                            .text_xs()
-                            .text_color(muted),
-                    ),
-            )
-            .children(git.error.as_ref().map(|error| {
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_xs()
-                    .text_color(danger)
-                    .child(error.clone())
-            }))
-            .children((!git.repo).then(|| {
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("当前工作区不是 Git 仓库")
-            }))
-            .child(
-                div()
-                    .id("v1-git-rows")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(rows.collect::<Vec<_>>()),
-            )
-            .child(
-                h_flex()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(border)
-                    .child(
-                        Button::new("v1-stage-all")
-                            .primary()
-                            .small()
-                            .icon(IconName::GitBranch)
-                            .label("暂存全部")
-                            .disabled(git.files.is_empty())
-                            .on_click(cx.listener(|this, _, _window, cx| this.stage_all(cx))),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("v1-git-refresh")
-                            .ghost()
-                            .small()
-                            .icon(IconName::RefreshCw)
-                            .on_click(cx.listener(|this, _, _window, cx| this.refresh_git(cx))),
-                    ),
-            )
-            .child(div().h(px(1.0)).bg(accent).opacity(0.0))
-            .into_any_element()
+    fn init_tool_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner = cx.weak_entity();
+        let (area, _skin) = DockSkin::dock_area("v1-tools", Some(1), window, cx);
+        for kind in [ToolKind::Files, ToolKind::Search, ToolKind::Git] {
+            let panel = cx.new(|cx| ToolPanel::new(owner.clone(), kind, cx));
+            self.tool_panels.push(panel.clone());
+            let handle = panel_handle(panel);
+            area.update(cx, |area, cx| {
+                area.add_panel_view(
+                    handle,
+                    DockPlacement::Right,
+                    Some(px(self.tool_width)),
+                    window,
+                    cx,
+                );
+            });
+        }
+        let width = self.tool_width;
+        let visible = self.tool_visible;
+        area.update(cx, |area, cx| {
+            area.set_dock_size(DockPlacement::Right, px(width), window, cx);
+            if !visible && area.is_dock_open(DockPlacement::Right) {
+                area.toggle_dock(DockPlacement::Right, window, cx);
+            }
+        });
+        let sub = cx.subscribe_in(
+            &area,
+            window,
+            |this, _area, event: &DockEvent, _window, cx| {
+                if matches!(event, DockEvent::LayoutChanged) {
+                    this.sync_tool_state(cx);
+                    this.persist_layouts(cx);
+                    cx.notify();
+                }
+            },
+        );
+        self.tool_dock = Some(area);
+        self._tool_sub = Some(sub);
     }
 
     fn status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -1859,7 +2592,7 @@ impl DeckApp {
             .unwrap_or_default();
         let terminal_count = self
             .current_space()
-            .map(|space| space.tabs.len())
+            .map(|space| space.layout.tabs.len())
             .unwrap_or(0);
 
         StatusBar::new()
@@ -2074,15 +2807,6 @@ impl DeckApp {
             )
             .into_any_element()
     }
-}
-
-fn has_code_extension(name: &SharedString) -> bool {
-    const EXTENSIONS: &[&str] = &[
-        "rs", "toml", "json", "md", "ts", "tsx", "js", "jsx", "py", "go", "c", "h", "cpp", "hpp",
-        "java", "kt", "swift", "sh", "ps1", "css", "html", "yml", "yaml", "sql",
-    ];
-    name.rsplit_once('.')
-        .is_some_and(|(_, extension)| EXTENSIONS.contains(&extension.to_lowercase().as_str()))
 }
 
 fn settings_view() -> Settings {

@@ -1449,6 +1449,7 @@ dependencies = [
  "cob-brand",
  "cob-fs",
  "cob-git",
+ "cob-layout",
  "cob-persist",
  "cob-session",
  "cob-term",

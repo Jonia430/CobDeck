@@ -1,6 +1,6 @@
 # gpui-kit 复用评估
 
-更新于 2026-12-01。**KIT-1 已落地**：`gpui-base 0.11.0` 已接入，Markdown 预览改由 `TextView` 渲染；KIT-2/KIT-3 仍是计划；KIT-5（1.0 UI 层全面改用 gpui-kit）2026-12-01 记入待办。状态约定沿用 [REQUIREMENTS-2026-11-27.md](REQUIREMENTS-2026-11-27.md)：`待确认` / `待办` / `进行中` / `已完成` / `不实施` / `待讨论`。
+更新于 2026-12-03。**KIT-1 已落地**：`gpui-base 0.11.0` 已接入，Markdown 预览改由 `TextView` 渲染；KIT-2/KIT-3 仍是计划；KIT-5 的 1.0 第一版、P1 编辑器闭环与 P2 DockArea/分屏已在 `apps/desktop-v1` 落地。状态约定沿用 [REQUIREMENTS-2026-11-27.md](REQUIREMENTS-2026-11-27.md)：`待确认` / `待办` / `进行中` / `已完成` / `不实施` / `待讨论`。
 
 结论先行：
 
@@ -8,7 +8,7 @@
 - **编辑器语法高亮已有扫描器实现**（ED-4，2026-11-28）；跨行状态或 LSP 成为瓶颈时，再只借 highlighter（KIT-2），不动 buffer / undo / cursor。
 - **编辑器整体迁移可做但属于立项评估**（KIT-3），换的是模型，不是控件。
 - **diff、dock/layout、FILES/SCM/SEARCH 行、文本框不替换**（KIT-4，0.x 现状）。
-- **1.0 方向（KIT-5，第一版与 P1 已完成）**：用户 2026-12-01 提出 1.0 版本 UI 层全面改用 gpui-kit 现有组件；2026-12-02 在 `feat/1.0-gpui-kit` 落地 `apps/desktop-v1`，是真实本地终端工作区，不再是 mock demo（见 KIT-5-v1）；2026-12-03 完成 P1 编辑器闭环（见 KIT-5-v1-P1）。
+- **1.0 方向（KIT-5，第一版、P1 与 P2 已实现）**：用户 2026-12-01 提出 1.0 版本 UI 层全面改用 gpui-kit 现有组件；2026-12-02 在 `feat/1.0-gpui-kit` 落地 `apps/desktop-v1`，是真实本地终端工作区，不再是 mock demo（见 KIT-5-v1）；2026-12-03 完成 P1 编辑器闭环与 P2 DockArea/终端分屏（见 KIT-5-v1-P1、KIT-5-v1-P2）。
 
 ## 一、当前状况
 
@@ -44,7 +44,7 @@
 | 编辑器语法高亮 | **已有扫描器；升级为可选**（KIT-2） | ED-4 已用零依赖扫描器落地；只有跨行状态 / 语言覆盖成为问题时，才借 highlighter 产出 token，保留现有行渲染与 `OpenFile` |
 | 编辑器整体 | **可嵌入，需迁移模型**（KIT-3，待确认） | `EditorState`（rope + undo + 选区 + LSP）接管缓冲区，现有 `OpenFile` 状态机与保存链路要桥接 |
 | Diff | **不替换**（KIT-4） | gpui-kit 的 diff 自述为 "Readonly, virtualized patch display"，没有 hunk 暂存与可编辑右侧 |
-| Dock / layout | **不替换** | `cob-layout` + 拖拽/交换 + 撤销是产品资产，换掉等于重做工作区 |
+| Dock / layout | **分层复用** | 工具面板使用 `DockArea`；终端 pane 树、拖拽交换与持久化继续用 `cob-layout`，避免两套布局互相覆盖 |
 | FILES/SCM/SEARCH 行 | **不替换** | 行模型按 revision 缓存、prepaint 取命中边界、`kit::fill` 玻璃规则；通用行组件会绕过这些契约 |
 | 文本框 | **不替换** | `ui/text_field.rs` 的 IME 规则（composition generation、`WM_IME_ENDCOMPOSITION` 对齐、不拦截终端按键）是回归修复的产物 |
 | 叶子控件（日期/颜色选择器、通知、Toast、Popover…） | **按需引入** | 当前没有同类实现，经 `ui/kit` 适配器包装、主题映射后可单独使用 |
@@ -150,6 +150,17 @@
   5. `syntect` >64 KiB：后台解析完成会调用 `apply_highlighter_fold_candidates` 并 `cx.notify()`，编辑器重绘后着色；256 KB 文件 250 ms 内可见颜色，首帧日志 1 ms。
 - **验收**：`cargo check --workspace`、`cargo fmt --all --check`、`cobdeck-v1` clippy 无警告、`cargo test -p cobdeck-v1` 7 项、`cargo test -p cob-fs` 53 项、`check-layers` 全部通过；明暗两套真实窗口截图见 `target\v1-p1`。
 - **仍未覆盖**：窗口关闭时的脏缓冲保护（当前只保护标签关闭）、热退备份、远端编辑器保存（P4）。
+
+### KIT-5-v1-P2 DockArea 与终端分屏（已实现，2026-12-03）
+
+- **范围**：FILES/SEARCH/GIT 迁入 gpui-kit `DockArea`；终端 tab 接入 `cob-layout`，补充四向分屏、关闭、拖动交换、分隔条与 zoom；新增 1.0 独立 `layouts.json`。
+- **组件实测**：
+  1. `DockSkin::dock_area` + `panel_handle` 可直接承载应用侧 Panel 实体；`add_panel_view` 创建右侧 Dock，`DockSkin` 提供折叠、拖拽和分隔条。
+  2. Dock 面板不能在自己的 `render` 中 `WeakEntity::update` 根 shell；gpui-fast 会报 `cannot update DeckApp while it is already being updated`。1.0 改为面板持有工作区快照，用户输入事件才回调根实体。
+  3. 终端正文点击也不能在子实体事件链中同步激活父 shell；改为 `PaneEvent::Activated` 后用 `window.defer` 更新 active pane。分隔条 mouse-up 直接使用 listener 的 `this`，禁止在 `cx.listener` 内再 `WeakEntity::update` 同一实体。
+  4. `cob-layout` 的分屏新增固定把 pane 加成 second；左/上分屏通过 split 后交换实现，复用现有比例、交换和序列化测试。
+- **验收**：`cargo test -p cobdeck-v1` 12 项、`cargo check -p cobdeck-v1`、`cargo clippy -p cobdeck-v1 --no-deps -- -D warnings`、`check-layers.ps1` 通过；真实窗口截图验证 DockArea、右分屏与同状态目录重启恢复。最终点击修复后的连续窗口回归待补。
+- **数据边界**：`layouts.json` schema v1 与 `workspaces.json` 分离；布局损坏只回退布局，不清工作区列表。
 
 ## 五、风险与依赖
 

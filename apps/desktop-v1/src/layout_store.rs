@@ -1,0 +1,270 @@
+//! Persisted terminal layouts for the 1.0 shell.
+//!
+//! Layout data is isolated from 0.x and from the workspace registry. A broken
+//! layout file therefore costs the user their pane arrangement, not their
+//! workspace list: this loader returns an empty store and the caller creates
+//! one fresh terminal tab.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use cob_layout::Layout;
+use serde::{Deserialize, Serialize};
+
+pub const LAYOUT_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_TOOL_WIDTH: f32 = 330.0;
+pub const MIN_TOOL_WIDTH: f32 = 240.0;
+pub const MAX_TOOL_WIDTH: f32 = 560.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneKind {
+    Terminal,
+    Editor,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PaneRecord {
+    pub kind: PaneKind,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+impl PaneRecord {
+    pub fn terminal(title: impl Into<String>, cwd: impl Into<String>) -> Self {
+        Self {
+            kind: PaneKind::Terminal,
+            title: title.into(),
+            path: None,
+            cwd: Some(cwd.into()),
+        }
+    }
+
+    pub fn editor(title: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            kind: PaneKind::Editor,
+            title: title.into(),
+            path: Some(path.into()),
+            cwd: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceLayout {
+    pub layout: Layout,
+    #[serde(default)]
+    pub panes: BTreeMap<String, PaneRecord>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolDockLayout {
+    #[serde(default = "default_tool_width")]
+    pub width: f32,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+}
+
+fn default_tool_width() -> f32 {
+    DEFAULT_TOOL_WIDTH
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for ToolDockLayout {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_TOOL_WIDTH,
+            visible: true,
+        }
+    }
+}
+
+impl ToolDockLayout {
+    pub fn clamped(mut self) -> Self {
+        self.width = self.width.clamp(MIN_TOOL_WIDTH, MAX_TOOL_WIDTH);
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LayoutStore {
+    #[serde(default = "default_schema_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub tool: ToolDockLayout,
+    #[serde(default)]
+    pub workspaces: BTreeMap<String, WorkspaceLayout>,
+}
+
+fn default_schema_version() -> u32 {
+    LAYOUT_SCHEMA_VERSION
+}
+
+impl Default for LayoutStore {
+    fn default() -> Self {
+        Self {
+            version: LAYOUT_SCHEMA_VERSION,
+            tool: ToolDockLayout::default(),
+            workspaces: BTreeMap::new(),
+        }
+    }
+}
+
+impl LayoutStore {
+    pub fn load(path: &Path) -> Self {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Self::default();
+        };
+        let Ok(mut store) = serde_json::from_slice::<Self>(&bytes) else {
+            log::warn!("1.0 layouts: ignoring unreadable {}", path.display());
+            return Self::default();
+        };
+        if store.version != LAYOUT_SCHEMA_VERSION {
+            log::warn!(
+                "1.0 layouts: ignoring schema {}, expected {}",
+                store.version,
+                LAYOUT_SCHEMA_VERSION
+            );
+            return Self::default();
+        }
+        store.tool = store.tool.clamped();
+        // `Layout` normalizes its own tab, pane, split and active ids during
+        // deserialization. Drop entries with no tab left after that repair.
+        store
+            .workspaces
+            .retain(|_, workspace| !workspace.layout.tabs.is_empty());
+        store
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
+        cob_persist::write_atomic(path, &bytes).map_err(|error| error.to_string())
+    }
+
+    /// Merge layouts for workspaces that are live in this process. Entries for
+    /// workspaces that have not been opened yet must survive a save.
+    pub fn update_open_workspaces(
+        &mut self,
+        opened: impl IntoIterator<Item = (String, WorkspaceLayout)>,
+    ) {
+        for (id, layout) in opened {
+            self.workspaces.insert(id, layout);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cob_layout::{Layout, TabLayout};
+
+    #[test]
+    fn round_trip_keeps_layouts_and_pane_metadata() {
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "shell", "p1"));
+        let mut panes = BTreeMap::new();
+        panes.insert(
+            "p1".to_string(),
+            PaneRecord::terminal("PowerShell", "D:/work"),
+        );
+        let store = LayoutStore {
+            workspaces: BTreeMap::from([("w1".to_string(), WorkspaceLayout { layout, panes })]),
+            tool: ToolDockLayout {
+                width: 401.0,
+                visible: false,
+            },
+            ..LayoutStore::default()
+        };
+        let bytes = serde_json::to_vec(&store).unwrap();
+        let restored: LayoutStore = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored, store);
+    }
+
+    #[test]
+    fn tool_width_is_clamped_and_missing_fields_use_defaults() {
+        let mut store: LayoutStore = serde_json::from_str(
+            r#"{
+                "version": 1,
+                "tool": {"width": 10.0},
+                "workspaces": {}
+            }"#,
+        )
+        .unwrap();
+        store.tool = store.tool.clamped();
+        assert_eq!(store.tool.width, MIN_TOOL_WIDTH);
+        assert!(store.tool.visible);
+    }
+
+    #[test]
+    fn empty_layouts_are_dropped_without_touching_other_entries() {
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "shell", "p1"));
+        let mut store = LayoutStore::default();
+        store.workspaces.insert(
+            "good".into(),
+            WorkspaceLayout {
+                layout,
+                panes: BTreeMap::new(),
+            },
+        );
+        store.workspaces.insert(
+            "empty".into(),
+            WorkspaceLayout {
+                layout: Layout::new(),
+                panes: BTreeMap::new(),
+            },
+        );
+        store
+            .workspaces
+            .retain(|_, workspace| !workspace.layout.tabs.is_empty());
+        assert!(store.workspaces.contains_key("good"));
+        assert!(!store.workspaces.contains_key("empty"));
+    }
+
+    #[test]
+    fn a_corrupt_file_falls_back_to_an_empty_store() {
+        let path = std::env::temp_dir().join(format!(
+            "cobdeck-v1-layouts-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"{ this is not a layout").unwrap();
+        let store = LayoutStore::load(&path);
+        let _ = std::fs::remove_file(path);
+        assert!(store.workspaces.is_empty());
+        assert_eq!(store.tool, ToolDockLayout::default());
+    }
+
+    #[test]
+    fn saving_open_workspaces_keeps_layouts_for_unopened_workspaces() {
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "shell", "p1"));
+        let mut store = LayoutStore::default();
+        store.workspaces.insert(
+            "saved".into(),
+            WorkspaceLayout {
+                layout: layout.clone(),
+                panes: BTreeMap::new(),
+            },
+        );
+        store.update_open_workspaces([(
+            "opened".into(),
+            WorkspaceLayout {
+                layout,
+                panes: BTreeMap::new(),
+            },
+        )]);
+        assert!(store.workspaces.contains_key("saved"));
+        assert!(store.workspaces.contains_key("opened"));
+    }
+}
