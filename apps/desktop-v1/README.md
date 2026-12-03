@@ -24,7 +24,8 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 |------|------|
 | 终端/分屏 | 真实本地 PTY（`cob-session`）；`cob-layout` 递归 pane 树支持左/右/上/下分屏、关闭、拖动分隔条、标题区拖动交换和 zoom；不可变 `Frame` 渲染（`cob-terminal-ui`） |
 | 输入 | 普通按键、方向键/功能键、IME 提交（走 `ElementInputHandler`）、Ctrl+Shift+V 粘贴、滚轮回滚 / alternate-screen 滚轮 |
-| 工作区 | 本地目录列表，新建（输入路径）、切换、持久化到 `workspaces.json` |
+| 工作区 | 本地目录列表，新建（输入路径）、切换、持久化到 `workspaces.json`；远程窗口的目录列表与布局存放在 `remote/<user>@<host>-<port>/` |
+| SSH / 远程 | 命令面板 “连接 SSH…”：主机/端口/用户名/密码（掩码）+ 信任新主机密钥；每台主机独立窗口；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态与暂存、文件名搜索 |
 | 标签页 | 新建 / 关闭 / 切换；关闭标签会结束对应 shell；进程退出后可“重新启动” |
 | FILES / Dock | FILES/SEARCH/GIT 使用 gpui-kit `DockArea`：可折叠、可调整宽度、重启恢复可见性与宽度；内容仍是真实 `cob-*` 数据 |
 | SEARCH | 按文件名模糊查找（后台线程 + 取消/代际保护），点击结果打开文件 |
@@ -53,7 +54,10 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 apps/desktop-v1
   src/main.rs          入口：初始化日志、gpui-kit、主题、快捷键、窗口
   src/app.rs           工作区 / 标签 / dock / 命令面板 / 关闭保护 / 设置 / 状态栏
-  src/terminal_pane.rs 一个真实 shell：帧消费、按键、IME、滚轮、resize
+  src/backend.rs       本地与 SFTP 文件后端的统一入口（list/read/write/stat/find）
+  src/remote.rs        SSH 表单数据、连接与登录目录/登录 shell 探测、远程窗口身份
+  src/runtime.rs       进程级 Tokio 运行时（所有 SSH/SFTP 工作在这里执行）
+  src/terminal_pane.rs 一个真实 shell（本地 PTY 或 SSH）：帧消费、按键、IME、滚轮、resize
   src/editor.rs        文件标签：gpui-kit `Editor` / `EditorState` + 保存/冲突/外部改动 + Markdown 预览/图片
   src/editor_model.rs  每个缓冲的磁盘基线：dirty、etag、编码、行尾（纯函数 + 单测）
   src/diff_pane.rs     Git diff 标签：gpui-kit `Diff` 显示 + `cob-git` hunk 暂存/撤销/丢弃
@@ -106,9 +110,19 @@ crates/cob-terminal-ui
 - **自动化**：`cargo check -p cobdeck-v1`、`cargo clippy -p cobdeck-v1 -p cob-git --no-deps -- -D warnings`、`cargo fmt --all -- --check` 通过。
 - **环境备注**：本机内存不足以链接 `cobdeck-v1` 的测试二进制（rustc OOM），v1 单测需在 Windows/大内存机器运行；同时给 `cob-git::RawSide` 补了 `#[derive(Debug)]`，使 Linux 下已有的 `#[cfg(unix)]` 权限测试可编译。
 
+## 验证记录（2026-12-04，P4.1 单主机远程窗口）
+
+本环境没有可连接的 SSH 服务器，端到端远程流程需在用户主机补验；以下为代码级与启动级证据。
+
+- **编译/测试**：`cargo clippy -p cobdeck-v1 --no-deps -- -D warnings`、`cargo fmt --all -- --check`、`cargo test -p cobdeck-v1`（20 项全绿）、`scripts/check-layers.ps1` 通过。
+- **启动**：`COBDECK_V1_STATE_DIR=target\v1-p4` 启动 `cobdeck-v1.exe`，窗口正常打开并写入 `workspaces.json` / `layouts.json`；日志只有 GPUI 的 DXGI 调试提示。
+- **已实现**：SSH 表单（密码/信任新主机密钥/known_hosts 回退/别名解析）、每主机独立窗口与状态目录、每 tab 独立 SSH 终端（连接中/失败重试/cd 到工作区）、远程 FILES 懒加载、远程编辑器异步保存与 etag 冲突、远程 GIT 状态/暂存全部/取消暂存、远程文件名搜索。
+- **待真实主机验证**：首次连接与 known_hosts、远程终端输入/IME/resize、远程编辑器保存与冲突、GIT 暂存、断线重连、切换工作区后的 SFTP 重试。
+
 ## 尚未实现（明确的 1.0 边界）
 
-- SSH / 远程窗口、多主机、端口转发（P4，发布阻断项）；
+- 多主机窗口（主机注册表/侧栏主机行/移动主机到新窗口）、`last-session.json` 恢复、已保存 SSH 会话/私钥/OneKey、远程文件夹选择器（P4 剩余）；
+- 远程 diff 标签与 hunk 操作、远程内容搜索、远程图片预览、远程文件操作、远程 agent 状态探测（P4 剩余）；
 - 文件操作：新建/重命名/复制/删除（回收站/永久删除确认）、拖入移动、撤销栈（P5）；
 - 工作区删除、重命名、分组、移动到新窗口（P5）；
 - 文件内容搜索（目前只有文件名，P5）；

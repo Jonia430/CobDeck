@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use cob_fs::{FileContent, FsError, LocalFs};
+use cob_fs::{FileContent, FsError, WriteResult};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::Theme;
@@ -33,6 +33,7 @@ use gpui_kit::{
     Subscription, Window, div, px, relative,
 };
 
+use crate::backend::Backend;
 use crate::editor_model::{DiskVerdict, OpenBuffer};
 use crate::markdown::{self, ImageBases, MAX_PREVIEW_BYTES};
 
@@ -45,6 +46,17 @@ pub enum EditorEvent {
     Changed,
     /// The file was written; Git and the status bar should refresh.
     Saved,
+    /// A save finished without writing (conflict or I/O error); a close that
+    /// was waiting for the write must be abandoned.
+    SaveFailed,
+}
+
+/// What happened to a save request. A remote write finishes on a later frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved,
+    Failed,
+    Pending,
 }
 
 impl EventEmitter<EditorEvent> for EditorPane {}
@@ -53,7 +65,7 @@ pub struct EditorPane {
     path: SharedString,
     title: SharedString,
     state: Entity<EditorState>,
-    fs: LocalFs,
+    backend: Backend,
     buffer: OpenBuffer,
     /// Cached [`OpenBuffer::is_dirty`] so the tab title does not walk the text
     /// every frame.
@@ -88,6 +100,9 @@ pub struct EditorPane {
     conflict: bool,
     error: Option<SharedString>,
     bytes: u64,
+    /// A remote save is in flight; another request is ignored instead of
+    /// racing the first one.
+    saving: bool,
     opened_at: Instant,
     first_paint_logged: bool,
     _state_sub: Subscription,
@@ -98,7 +113,7 @@ impl EditorPane {
         window: &mut Window,
         cx: &mut Context<Self>,
         content: &FileContent,
-        fs: LocalFs,
+        backend: Backend,
     ) -> Self {
         let name = content
             .path
@@ -155,7 +170,7 @@ impl EditorPane {
             path: content.path.clone().into(),
             title: name.into(),
             state,
-            fs,
+            backend,
             buffer: OpenBuffer::from_content(content),
             dirty: false,
             read_only,
@@ -174,6 +189,7 @@ impl EditorPane {
             conflict: false,
             error: None,
             bytes: content.size,
+            saving: false,
             opened_at: Instant::now(),
             first_paint_logged: false,
             _state_sub: state_sub,
@@ -209,15 +225,25 @@ impl EditorPane {
 
     /// Write the buffer back. `force` skips the etag precondition after the
     /// user picked Force on a conflict. Returns whether the file was written.
-    pub fn save(&mut self, _window: &mut Window, cx: &mut Context<Self>, force: bool) -> bool {
+    pub fn save(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+        force: bool,
+    ) -> SaveOutcome {
         if self.read_only {
-            return true;
+            return SaveOutcome::Saved;
+        }
+        // A remote write is already in flight; do not let a second dialog or
+        // a Ctrl+S race it.
+        if self.saving {
+            return SaveOutcome::Pending;
         }
         let text = self.state.read(cx).text().to_string();
         let encoding = self.buffer.encoding;
         let eol = self.buffer.eol;
         let expected = self.buffer.etag.clone();
-        let result = self.fs.write_file_encoded(
+        let reply = self.backend.write_file_encoded(
             &self.path,
             &text,
             encoding,
@@ -225,8 +251,34 @@ impl EditorPane {
             expected.as_deref(),
             force,
         );
+        match reply {
+            crate::backend::FsReply::Ready(result) => self.finish_save(result, cx),
+            crate::backend::FsReply::Pending(receiver) => {
+                self.saving = true;
+                cx.spawn(async move |this, cx| {
+                    let result = receiver
+                        .recv()
+                        .await
+                        .unwrap_or_else(|_| Err(FsError::Io("保存结束但没有结果".to_string())));
+                    let _ = this.update(cx, |this, cx| {
+                        this.finish_save(result, cx);
+                    });
+                })
+                .detach();
+                SaveOutcome::Pending
+            }
+        }
+    }
+
+    fn finish_save(
+        &mut self,
+        result: Result<WriteResult, FsError>,
+        cx: &mut Context<Self>,
+    ) -> SaveOutcome {
+        self.saving = false;
         match result {
             Ok(written) => {
+                let text = self.state.read(cx).text().to_string();
                 self.buffer.adopt_saved(&text, &written);
                 self.dirty = false;
                 self.conflict = false;
@@ -236,17 +288,19 @@ impl EditorPane {
                 self.error = None;
                 cx.emit(EditorEvent::Saved);
                 cx.notify();
-                true
+                SaveOutcome::Saved
             }
             Err(FsError::Conflict { .. }) => {
                 self.conflict = true;
+                cx.emit(EditorEvent::SaveFailed);
                 cx.notify();
-                false
+                SaveOutcome::Failed
             }
             Err(error) => {
                 self.error = Some(format!("保存失败：{error}").into());
+                cx.emit(EditorEvent::SaveFailed);
                 cx.notify();
-                false
+                SaveOutcome::Failed
             }
         }
     }
@@ -254,7 +308,33 @@ impl EditorPane {
     /// Replace the buffer with the file on disk, discarding unsaved edits.
     /// A failed read keeps the buffer and reports the error instead.
     pub fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.fs.read_file(&self.path) {
+        let reply = self.backend.read_file(&self.path);
+        match reply {
+            crate::backend::FsReply::Ready(result) => {
+                self.apply_read(result, window, cx);
+            }
+            crate::backend::FsReply::Pending(receiver) => {
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = receiver
+                        .recv()
+                        .await
+                        .unwrap_or_else(|_| Err(FsError::Io("读取结束但没有结果".to_string())));
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.apply_read(result, window, cx);
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn apply_read(
+        &mut self,
+        result: Result<FileContent, FsError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
             // A file that turned binary cannot be represented as text; keep
             // the buffer instead of replacing it with an empty one.
             Ok(content) if content.binary => {
@@ -304,11 +384,27 @@ impl EditorPane {
         if self.read_only {
             return;
         }
-        let Ok(entry) = self.fs.stat(&self.path) else {
-            // Missing during a save's rename window is not an orphan signal
-            // this phase acts on; leave the buffer alone.
-            return;
-        };
+        let reply = self.backend.stat(&self.path);
+        match reply {
+            crate::backend::FsReply::Ready(Ok(entry)) => self.apply_stat(entry, window, cx),
+            crate::backend::FsReply::Ready(Err(_)) => {
+                // Missing during a save's rename window is not an orphan
+                // signal this phase acts on; leave the buffer alone.
+            }
+            crate::backend::FsReply::Pending(receiver) => {
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Ok(Ok(entry)) = receiver.recv().await {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.apply_stat(entry, window, cx);
+                        });
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn apply_stat(&mut self, entry: cob_fs::Entry, window: &mut Window, cx: &mut Context<Self>) {
         let mtime = entry.mtime.unwrap_or(0);
         let size = entry.size.unwrap_or(0);
         match self.buffer.disk_verdict(mtime, size, self.dirty) {

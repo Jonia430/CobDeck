@@ -7,6 +7,7 @@
 //! scope and the known gaps.
 
 mod app;
+mod backend;
 mod diff_pane;
 mod editor;
 mod editor_model;
@@ -15,6 +16,8 @@ mod markdown;
 mod palette;
 mod pane_frame;
 mod prefs;
+mod remote;
+mod runtime;
 mod terminal_pane;
 mod tool_panel;
 

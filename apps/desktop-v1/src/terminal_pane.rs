@@ -1,6 +1,13 @@
-//! One real local shell, rendered through the shared `cob-terminal-ui`
-//! element. The pane owns the session handle, consumes immutable frames, and
-//! routes keyboard, IME, wheel and clipboard input to the session actor.
+//! One real shell — local PTY or SSH channel — rendered through the shared
+//! `cob-terminal-ui` element. The pane owns the session handle, consumes
+//! immutable frames, and routes keyboard, IME, wheel and clipboard input to
+//! the session actor.
+//!
+//! A remote pane opens its own SSH connection (one connection, one login
+//! shell) and shows a connecting state until `cob-ssh` attaches the stream
+//! session. The window's control connection is only used for SFTP and GitHub;
+//! keeping the shells separate is what lets agent probing see its own login
+//! shell.
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -11,16 +18,18 @@ use std::time::{Duration, Instant};
 
 use cob_agent::SessionStatus;
 use cob_session::{SessionConfig, SessionEvent, SessionHandle, spawn_local};
+use cob_ssh::SshConfig;
 use cob_term::{Frame, Key, Modifiers, encode_key};
 use cob_terminal_ui::{
     TerminalElement, TerminalPaintCache, grid_size, metrics, pane_is_measurable,
 };
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, button::Button, label::Label, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
-    EventEmitter, FocusHandle, Font, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
-    Render, ScrollDelta, ScrollEvent, SharedString, UTF16Selection, Window, canvas, div, px,
+    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler,
+    EntityInputHandler, EventEmitter, FocusHandle, Font, KeyDownEvent, MouseButton, MouseDownEvent,
+    Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, UTF16Selection, Window, canvas,
+    div, px,
 };
 
 /// Signal to the shell: the pane's title/status changed, or the process exited.
@@ -32,8 +41,24 @@ pub enum PaneEvent {
 
 impl EventEmitter<PaneEvent> for TerminalPane {}
 
+/// Where a pane's shell comes from.
+#[derive(Clone)]
+enum Transport {
+    Local {
+        cwd: PathBuf,
+    },
+    Remote {
+        config: SshConfig,
+        /// Directory the login shell should enter after connecting; `None`
+        /// leaves it in the login directory.
+        start_dir: Option<String>,
+    },
+}
+
 pub struct TerminalPane {
-    session: Rc<SessionHandle>,
+    /// `None` while a remote connection is still opening.
+    session: Option<Rc<SessionHandle>>,
+    transport: Transport,
     frame: Option<Arc<Frame>>,
     focus: FocusHandle,
     base_title: SharedString,
@@ -45,7 +70,8 @@ pub struct TerminalPane {
     ime_selection: Option<Range<usize>>,
     exit: Option<Option<i32>>,
     bell_until: Option<Instant>,
-    cwd: PathBuf,
+    connecting: bool,
+    connect_error: Option<SharedString>,
     _task: gpui_kit::Task<()>,
 }
 
@@ -59,7 +85,8 @@ impl TerminalPane {
         let (session, task) = Self::start_session(&cwd, palette, cx);
         let base_title = SharedString::from(session.label().to_string());
         Self {
-            session,
+            session: Some(session),
+            transport: Transport::Local { cwd },
             frame: None,
             focus: cx.focus_handle(),
             base_title,
@@ -71,7 +98,80 @@ impl TerminalPane {
             ime_selection: None,
             exit: None,
             bell_until: None,
-            cwd,
+            connecting: false,
+            connect_error: None,
+            _task: task,
+        }
+    }
+
+    /// Open a remote pane. The SSH handshake runs on the Tokio runtime; the
+    /// pane paints its connecting state until the session arrives.
+    pub fn new_remote(
+        cx: &mut Context<Self>,
+        config: SshConfig,
+        start_dir: Option<String>,
+        font_size: Pixels,
+        palette: cob_term::Palette,
+    ) -> Self {
+        let transport = Transport::Remote { config, start_dir };
+        let base_title = SharedString::from(match &transport {
+            Transport::Remote { config, .. } => config.label(),
+            Transport::Local { .. } => String::new(),
+        });
+        let task = Self::start_remote(&transport, palette, cx);
+        Self {
+            session: None,
+            transport,
+            frame: None,
+            focus: cx.focus_handle(),
+            base_title,
+            font_size,
+            palette,
+            paint_cache: Rc::new(RefCell::new(TerminalPaintCache::default())),
+            last_grid: Rc::new(Cell::new(None)),
+            ime_preedit: String::new(),
+            ime_selection: None,
+            exit: None,
+            bell_until: None,
+            connecting: true,
+            connect_error: None,
+            _task: task,
+        }
+    }
+
+    /// Adopt the window's startup SSH shell instead of opening a second
+    /// connection for the active pane.
+    pub fn from_remote_session(
+        cx: &mut Context<Self>,
+        config: SshConfig,
+        start_dir: Option<String>,
+        session: cob_ssh::SshSession,
+        font_size: Pixels,
+        palette: cob_term::Palette,
+    ) -> Self {
+        let handle = Rc::new(session.terminal);
+        handle.set_palette(palette);
+        let task = Self::wake_task(&handle, cx);
+        let base_title = SharedString::from(handle.label().to_string());
+        if let Some(dir) = start_dir.as_deref().filter(|dir| dir.starts_with('/')) {
+            handle.write_text(format!("cd -- {}\r", cob_session::posix_quote(dir)));
+        }
+        Self {
+            session: Some(handle),
+            transport: Transport::Remote { config, start_dir },
+            frame: None,
+            focus: cx.focus_handle(),
+            base_title,
+            font_size,
+            palette,
+            paint_cache: Rc::new(RefCell::new(TerminalPaintCache::default())),
+            last_grid: Rc::new(Cell::new(None)),
+            ime_preedit: String::new(),
+            ime_selection: None,
+            exit: None,
+            bell_until: None,
+            connecting: false,
+            connect_error: None,
             _task: task,
         }
     }
@@ -92,15 +192,90 @@ impl TerminalPane {
         let session = Rc::new(
             spawn_local(config).expect("failed to start a local shell for the 1.0 workspace"),
         );
+        let task = Self::wake_task(&session, cx);
+        (session, task)
+    }
+
+    fn wake_task(session: &Rc<SessionHandle>, cx: &mut Context<Self>) -> gpui_kit::Task<()> {
         let wake = session.wake().clone();
-        let task = cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             while wake.recv().await.is_ok() {
                 if this.update(cx, |this, cx| this.on_wake(cx)).is_err() {
                     return;
                 }
             }
+        })
+    }
+
+    /// Connect on the Tokio runtime and hand the session back on its own
+    /// channel. GPUI's executor has no reactor, so the connect future must
+    /// never run on it.
+    fn start_remote(
+        transport: &Transport,
+        palette: cob_term::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Task<()> {
+        let Transport::Remote { config, .. } = transport else {
+            unreachable!("start_remote is only used by a remote pane");
+        };
+        let config = config.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let result = tokio::time::timeout(
+                crate::remote::SSH_CONNECT_TIMEOUT,
+                cob_ssh::connect_session(config),
+            )
+            .await;
+            let _ = tx.send(result).await;
         });
-        (session, task)
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| this.finish_remote(result, palette, cx));
+        })
+    }
+
+    fn finish_remote(
+        &mut self,
+        result: Result<Result<cob_ssh::SshSession, anyhow::Error>, tokio::time::error::Elapsed>,
+        palette: cob_term::Palette,
+        cx: &mut Context<Self>,
+    ) {
+        self.connecting = false;
+        let session = match result {
+            Ok(Ok(session)) => session,
+            Ok(Err(error)) => {
+                self.connect_error = Some(format!("连接失败：{error:#}").into());
+                cx.notify();
+                cx.emit(PaneEvent::Changed);
+                return;
+            }
+            Err(_) => {
+                self.connect_error = Some("连接超时".into());
+                cx.notify();
+                cx.emit(PaneEvent::Changed);
+                return;
+            }
+        };
+        let handle = Rc::new(session.terminal);
+        handle.set_palette(palette);
+        self.session = Some(handle.clone());
+        self.base_title = SharedString::from(handle.label().to_string());
+        self.connect_error = None;
+        self.exit = None;
+        self.last_grid.set(None);
+        self._task = Self::wake_task(&handle, cx);
+        if let Transport::Remote {
+            start_dir: Some(dir),
+            ..
+        } = &self.transport
+            && dir.starts_with('/')
+        {
+            handle.write_text(format!("cd -- {}\r", cob_session::posix_quote(dir)));
+        }
+        cx.notify();
+        cx.emit(PaneEvent::Changed);
     }
 
     pub fn title(&self) -> SharedString {
@@ -108,21 +283,31 @@ impl TerminalPane {
     }
 
     pub fn status(&self) -> (SessionStatus, Option<String>) {
-        let meta = self.session.meta();
+        let Some(session) = &self.session else {
+            return (SessionStatus::Starting, None);
+        };
+        let meta = session.meta();
         (
             meta.status,
             meta.agent.as_ref().map(|agent| agent.name.clone()),
         )
     }
 
-    pub fn cwd(&self) -> &std::path::Path {
-        &self.cwd
+    /// The directory a new split should start in, in the form the backend
+    /// understands: an OS path locally, a POSIX string remotely.
+    pub fn cwd_display(&self) -> String {
+        match &self.transport {
+            Transport::Local { cwd } => cwd.display().to_string(),
+            Transport::Remote { start_dir, .. } => start_dir.clone().unwrap_or_default(),
+        }
     }
 
     /// Keep the program's PTY size stable while a splitter moves. The local
     /// grid continues to reflow against the live pane bounds.
     pub fn hold_pty(&self, held: bool) {
-        self.session.hold_pty(held);
+        if let Some(session) = &self.session {
+            session.hold_pty(held);
+        }
     }
 
     pub fn grab_focus(&self, window: &mut Window, cx: &mut App) {
@@ -138,18 +323,21 @@ impl TerminalPane {
         let palette_changed = self.palette != palette;
         self.font_size = font_size;
         self.palette = palette;
-        if palette_changed {
-            self.session.set_palette(self.palette);
+        if palette_changed && let Some(session) = &self.session {
+            session.set_palette(self.palette);
         }
         cx.notify();
     }
 
     fn on_wake(&mut self, cx: &mut Context<Self>) {
-        if let Some(frame) = self.session.frames().take() {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        if let Some(frame) = session.frames().take() {
             self.frame = Some(frame);
         }
         let mut changed = false;
-        while let Ok(event) = self.session.events().try_recv() {
+        while let Ok(event) = session.events().try_recv() {
             match event {
                 SessionEvent::Clipboard(text) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -177,14 +365,25 @@ impl TerminalPane {
     }
 
     fn restart(&mut self, cx: &mut Context<Self>) {
-        let (session, task) = Self::start_session(&self.cwd, self.palette, cx);
-        self.session = session;
-        self.base_title = SharedString::from(self.session.label().to_string());
-        self._task = task;
         self.frame = None;
         self.exit = None;
+        self.connecting = false;
+        self.connect_error = None;
         self.last_grid.set(None);
         *self.paint_cache.borrow_mut() = TerminalPaintCache::default();
+        match self.transport.clone() {
+            Transport::Local { cwd } => {
+                let (session, task) = Self::start_session(&cwd, self.palette, cx);
+                self.base_title = SharedString::from(session.label().to_string());
+                self.session = Some(session);
+                self._task = task;
+            }
+            Transport::Remote { .. } => {
+                self.session = None;
+                self.connecting = true;
+                self._task = Self::start_remote(&self.transport, self.palette, cx);
+            }
+        }
         cx.notify();
         cx.emit(PaneEvent::Changed);
     }
@@ -203,11 +402,18 @@ impl TerminalPane {
             meta: keystroke.modifiers.platform,
         };
 
+        // While a remote connection is still opening there is no session to
+        // write to; the pane shows its connecting state.
+        let Some(session) = self.session.clone() else {
+            cx.stop_propagation();
+            return;
+        };
+
         // Ctrl+Shift+V: paste. Plain Ctrl+V stays with the shell because
         // readline uses it for quoted insert.
         if mods.ctrl && mods.shift && keystroke.key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.session.paste(text);
+                session.paste(text);
             }
             cx.stop_propagation();
             return;
@@ -245,25 +451,25 @@ impl TerminalPane {
             if plain {
                 match keystroke.key.as_str() {
                     "up" => {
-                        self.session.scroll(1);
+                        session.scroll(1);
                         cx.stop_propagation();
                         cx.notify();
                         return;
                     }
                     "down" => {
-                        self.session.scroll_to_bottom();
+                        session.scroll_to_bottom();
                         cx.stop_propagation();
                         cx.notify();
                         return;
                     }
                     "pageup" => {
-                        self.session.scroll(rows.saturating_sub(1).max(1));
+                        session.scroll(rows.saturating_sub(1).max(1));
                         cx.stop_propagation();
                         cx.notify();
                         return;
                     }
                     "pagedown" => {
-                        self.session.scroll(-rows.saturating_sub(1).max(1));
+                        session.scroll(-rows.saturating_sub(1).max(1));
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -271,14 +477,14 @@ impl TerminalPane {
                     _ => {}
                 }
             }
-            self.session.scroll_to_bottom();
+            session.scroll_to_bottom();
         }
 
         let Some((key, mods)) = translate_key(keystroke) else {
             return;
         };
         if let Some(bytes) = encode_key(key, mods, modes) {
-            self.session.write(bytes);
+            session.write(bytes);
         }
         cx.stop_propagation();
     }
@@ -294,6 +500,9 @@ impl TerminalPane {
     }
 
     fn on_wheel(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
         let modes = self
             .frame
             .as_ref()
@@ -313,11 +522,11 @@ impl TerminalPane {
             let key = if lines > 0 { Key::Up } else { Key::Down };
             for _ in 0..lines.unsigned_abs().min(10) {
                 if let Some(bytes) = encode_key(key, Modifiers::NONE, modes) {
-                    self.session.write(bytes);
+                    session.write(bytes);
                 }
             }
         } else {
-            self.session.scroll(lines * 3);
+            session.scroll(lines * 3);
         }
         cx.stop_propagation();
         cx.notify();
@@ -325,7 +534,51 @@ impl TerminalPane {
 }
 
 impl Render for TerminalPane {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    #[allow(refining_impl_trait)]
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // A remote pane has no session until the SSH handshake completes.
+        // Paint the connecting state instead of an empty grid so the pane
+        // explains why keystrokes do nothing yet, and offer a retry on error.
+        if self.session.is_none() {
+            let muted = cx.theme().muted_foreground;
+            let danger = cx.theme().danger;
+            let error = self.connect_error.clone();
+            let had_error = error.is_some();
+            let connecting = self.connecting;
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .track_focus(&self.focus)
+                .child(
+                    Label::new(if connecting {
+                        format!("正在连接 {}…", self.base_title)
+                    } else {
+                        format!("{} 未连接", self.base_title)
+                    })
+                    .text_sm(),
+                )
+                .children(error.map(|error| {
+                    Label::new(error)
+                        .text_xs()
+                        .text_color(danger)
+                        .max_w(px(460.0))
+                }))
+                .children((!connecting).then(|| {
+                    Button::new("v1-remote-retry")
+                        .xsmall()
+                        .label("重新连接")
+                        .on_click(cx.listener(|this, _, _, cx| this.restart(cx)))
+                }))
+                .children((connecting && !had_error).then(|| {
+                    Label::new("SSH 连接在后台打开，完成后自动进入终端")
+                        .text_xs()
+                        .text_color(muted)
+                }))
+                .into_any_element();
+        }
+
         let font = Font {
             family: cx.theme().mono_font_family.clone(),
             ..Default::default()
@@ -393,6 +646,9 @@ impl Render for TerminalPane {
                             last_grid.set(Some((cols, rows)));
                             let session = session.clone();
                             window.defer(cx, move |_window, _cx| {
+                                let Some(session) = session.as_ref() else {
+                                    return;
+                                };
                                 if previous.is_none() {
                                     session.resize_initial(cols, rows);
                                 } else {
@@ -450,6 +706,7 @@ impl Render for TerminalPane {
                             ),
                     )
             }))
+            .into_any_element()
     }
 }
 
@@ -512,17 +769,19 @@ impl EntityInputHandler for TerminalPane {
         cx: &mut Context<Self>,
     ) {
         let preedit_drawn = !self.ime_preedit.is_empty();
-        if !text.is_empty() {
+        if !text.is_empty()
+            && let Some(session) = &self.session
+        {
             if self
                 .frame
                 .as_ref()
                 .is_some_and(|frame| frame.display_offset > 0)
             {
-                self.session.scroll_to_bottom();
+                session.scroll_to_bottom();
             }
             // The actor encodes the text for the terminal mode in force,
             // including the Win32 input record path (DECSET 9001).
-            self.session.write_text(text.to_string());
+            session.write_text(text.to_string());
         }
         self.ime_preedit.clear();
         self.ime_selection = None;

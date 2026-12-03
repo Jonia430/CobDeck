@@ -41,6 +41,30 @@ pub fn layouts_path() -> PathBuf {
     ensure_state_dir().join("layouts.json")
 }
 
+/// Known-hosts fallback used when `~/.ssh/known_hosts` is not writable, the
+/// same policy as 0.x: the app-owned file keeps a trusted key across runs.
+pub fn known_hosts_fallback() -> PathBuf {
+    ensure_state_dir().join("known_hosts")
+}
+
+/// Per-host state directory. A remote window owns its workspace list and
+/// layouts here, separate from every other host and from the local window.
+pub fn remote_state_dir(user: &str, host: &str, port: u16) -> PathBuf {
+    let dir = ensure_state_dir()
+        .join("remote")
+        .join(format!("{user}@{host}-{port}"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn remote_workspaces_path(user: &str, host: &str, port: u16) -> PathBuf {
+    remote_state_dir(user, host, port).join("workspaces.json")
+}
+
+pub fn remote_layouts_path(user: &str, host: &str, port: u16) -> PathBuf {
+    remote_state_dir(user, host, port).join("layouts.json")
+}
+
 /// The workbench size a fresh install opens at. A saved size from a previous
 /// run replaces it, like the 0.x shell.
 pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1440.0, 900.0);

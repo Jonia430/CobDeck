@@ -10,15 +10,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cob_agent::SessionStatus;
-use cob_fs::{Entry, EntryKind, FindHit, LocalFs};
-use cob_git::GitRepo;
+use cob_fs::{Entry, EntryKind, FindHit};
+use cob_git::{GitRepo, GitStatus, parse_status};
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
+use cob_ssh::{SshConfig, SshSession};
 use cob_workspace::WorkspaceSet;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
     WindowExt as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     command::{Command, CommandItem, CommandState},
     dialog::DialogFooter,
     dock::{DockArea, DockEvent, DockPlacement, DockSkin, panel_handle},
@@ -38,15 +40,18 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
 
+use crate::backend::Backend;
 use crate::diff_pane::{DiffEvent, DiffPane};
-use crate::editor::{EditorEvent, EditorPane};
+use crate::editor::{EditorEvent, EditorPane, SaveOutcome};
 use crate::layout_store::{
     LayoutStore, PaneKind as PersistedPaneKind, PaneRecord, WorkspaceLayout,
 };
 use crate::palette::terminal_palette;
 use crate::pane_frame::{PaneDrag, PaneDragGhost, PaneFrame};
 use crate::prefs::{self, Prefs};
+use crate::remote::{RemoteWindow, SshFormData};
 use crate::terminal_pane::{PaneEvent, TerminalPane};
 use crate::tool_panel::{FilesToolData, GitToolData, GitToolFile, SearchToolData, ToolPanel};
 
@@ -147,6 +152,7 @@ enum Cmd {
     ToggleTheme,
     Settings,
     AddWorkspace,
+    ConnectSsh,
     Refresh,
 }
 
@@ -164,6 +170,7 @@ const COMMANDS: &[Cmd] = &[
     Cmd::ToggleTheme,
     Cmd::Settings,
     Cmd::AddWorkspace,
+    Cmd::ConnectSsh,
     Cmd::Refresh,
 ];
 
@@ -182,6 +189,7 @@ fn command_text(cmd: Cmd) -> (&'static str, &'static str) {
         Cmd::ToggleTheme => ("切换深色 / 浅色主题", ""),
         Cmd::Settings => ("打开设置", "Ctrl+Shift+O"),
         Cmd::AddWorkspace => ("添加工作区…", ""),
+        Cmd::ConnectSsh => ("连接 SSH…", ""),
         Cmd::Refresh => ("刷新文件树与 Git 状态", "Ctrl+Shift+R"),
     }
 }
@@ -198,6 +206,7 @@ fn command_icon(cmd: Cmd) -> IconName {
         Cmd::ToggleTheme => IconName::Sun,
         Cmd::Settings => IconName::Settings,
         Cmd::AddWorkspace => IconName::Folder,
+        Cmd::ConnectSsh => IconName::Globe,
         Cmd::Refresh => IconName::RefreshCw,
     }
 }
@@ -304,7 +313,20 @@ fn load_git(root: &Path) -> GitInfo {
         Err(_) => return GitInfo::default(),
     };
     match repo.status() {
-        Ok(status) => GitInfo {
+        Ok(status) => GitInfo::from_status(status),
+        Err(error) => GitInfo {
+            repo: true,
+            error: Some(error.message().to_string().into()),
+            ..GitInfo::default()
+        },
+    }
+}
+
+impl GitInfo {
+    /// One mapping for the local `GitRepo` and the remote text status, so the
+    /// GIT panel is identical on both backends.
+    fn from_status(status: GitStatus) -> Self {
+        Self {
             repo: true,
             branch: if status.branch.is_empty() {
                 "HEAD".into()
@@ -345,12 +367,7 @@ fn load_git(root: &Path) -> GitInfo {
                 })
                 .collect(),
             error: None,
-        },
-        Err(error) => GitInfo {
-            repo: true,
-            error: Some(error.message().to_string().into()),
-            ..GitInfo::default()
-        },
+        }
     }
 }
 
@@ -403,21 +420,18 @@ impl FileTree {
         }
         self.children.insert(path.to_string(), entries);
     }
-
-    fn reload(&mut self, fs: &LocalFs, cx: &mut App) {
-        self.children.clear();
-        self.dirs.clear();
-        self.expanded.clear();
-        if let Ok(listing) = fs.list("", false) {
-            self.insert_children("", listing.entries);
-        }
-        self.rebuild(cx);
-    }
 }
 
 struct Space {
+    /// Workspace root. A remote root is kept as a string in
+    /// [`Self::remote_root`]; this path is then display-only and must never be
+    /// handed to a local filesystem or Git call.
     root: PathBuf,
-    fs: LocalFs,
+    remote_root: Option<String>,
+    /// `None` while a remote workspace's SFTP handle is still resolving.
+    backend: Option<Backend>,
+    /// An SFTP connect is in flight; a second activation must not open one.
+    backend_connecting: bool,
     layout: Layout,
     panes: HashMap<String, PaneItem>,
     files: FileTree,
@@ -426,13 +440,13 @@ struct Space {
 }
 
 impl Space {
-    fn new(
+    fn new_local(
         window: &mut Window,
         cx: &mut Context<DeckApp>,
         id: String,
         root: PathBuf,
     ) -> Option<Self> {
-        let fs = LocalFs::new(&root).ok()?;
+        let backend = Backend::local(&root).ok()?;
         let root_label: SharedString = root
             .file_name()
             .and_then(|name| name.to_str())
@@ -442,7 +456,9 @@ impl Space {
 
         let mut children = HashMap::new();
         let mut dirs = HashSet::new();
-        if let Ok(listing) = fs.list("", false) {
+        if let Backend::Local(fs) = &backend
+            && let Ok(listing) = fs.list("", false)
+        {
             for entry in &listing.entries {
                 if entry.kind == EntryKind::Dir {
                     dirs.insert(entry.path.clone());
@@ -467,21 +483,86 @@ impl Space {
         let sub = cx.subscribe_in(
             &files.tree,
             window,
-            move |this, _tree, event: &TreeEvent, _window, cx| {
-                this.on_tree_event(&event_id, event, cx);
+            move |this, _tree, event: &TreeEvent, window, cx| {
+                this.on_tree_event(&event_id, event, window, cx);
             },
         );
         files._sub = Some(sub);
 
         Some(Self {
             root,
-            fs,
+            remote_root: None,
+            backend: Some(backend),
+            backend_connecting: false,
             layout: Layout::new(),
             panes: HashMap::new(),
             files,
             git: GitInfo::default(),
             search_hits: Vec::new(),
         })
+    }
+
+    /// A remote workspace starts without a file backend; the window resolves
+    /// one SFTP handle and installs it, then loads the root listing.
+    fn new_remote(
+        window: &mut Window,
+        cx: &mut Context<DeckApp>,
+        id: String,
+        root: String,
+    ) -> Self {
+        let root_label: SharedString = root
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("workspace")
+            .to_string()
+            .into();
+        let mut files = FileTree {
+            tree: cx.new(|cx| TreeState::new(cx)),
+            children: HashMap::new(),
+            dirs: HashSet::new(),
+            expanded: HashSet::new(),
+            root_label,
+            _sub: None,
+        };
+        files.tree.update(cx, |state, cx| {
+            state.set_items(vec![TreeItem::new("", files.root_label.to_string())], cx)
+        });
+        let event_id = id.clone();
+        let sub = cx.subscribe_in(
+            &files.tree,
+            window,
+            move |this, _tree, event: &TreeEvent, window, cx| {
+                this.on_tree_event(&event_id, event, window, cx);
+            },
+        );
+        files._sub = Some(sub);
+        Self {
+            root: PathBuf::from(&root),
+            remote_root: Some(root),
+            backend: None,
+            backend_connecting: false,
+            layout: Layout::new(),
+            panes: HashMap::new(),
+            files,
+            git: GitInfo::default(),
+            search_hits: Vec::new(),
+        }
+    }
+
+    fn is_remote(&self) -> bool {
+        self.remote_root.is_some()
+    }
+
+    fn root_display(&self) -> String {
+        self.remote_root
+            .clone()
+            .unwrap_or_else(|| self.root.display().to_string())
+    }
+
+    fn backend(&self) -> Option<&Backend> {
+        self.backend.as_ref()
     }
 
     fn active_tab(&self) -> Option<&TabLayout> {
@@ -501,11 +582,30 @@ impl Space {
     }
 }
 
+/// One SSH form. The fields are gpui-kit inputs; the window owns them while
+/// the overlay is open.
+struct SshForm {
+    host: Entity<InputState>,
+    port: Entity<InputState>,
+    user: Entity<InputState>,
+    password: Entity<InputState>,
+    trust_new: bool,
+    connecting: bool,
+    error: Option<SharedString>,
+}
+
 pub struct DeckApp {
     workspaces: WorkspaceSet,
     active_ws: String,
     spaces: HashMap<String, Space>,
     layouts: LayoutStore,
+    /// Per-window state files: the local pair by default, the host's own
+    /// directory in a remote window.
+    workspaces_path: PathBuf,
+    layouts_path: PathBuf,
+    /// `None` for a local window. A window is either local or remote and never
+    /// mixes the two backends.
+    remote: Option<RemoteWindow>,
     root_focus: FocusHandle,
     tool_dock: Option<Entity<DockArea>>,
     tool_panels: Vec<Entity<ToolPanel>>,
@@ -521,6 +621,17 @@ pub struct DeckApp {
     settings_open: bool,
     add_ws_open: bool,
     add_ws_input: Option<Entity<InputState>>,
+    ssh_form: Option<SshForm>,
+    /// Guards a late SSH connection result from opening a window after the
+    /// form was cancelled.
+    ssh_generation: u64,
+    git_generation: u64,
+    /// An editor save started by the close dialog; the tab closes when the
+    /// save lands, and stays open when it fails.
+    pending_close: Option<Entity<EditorPane>>,
+    /// The window's first SSH shell, consumed by the active workspace's first
+    /// restored pane (or by a new tab when the layout is empty).
+    pending_session: Option<SshSession>,
     _search_sub: Subscription,
     _add_ws_sub: Option<Subscription>,
     _prefs_sub: Subscription,
@@ -537,17 +648,79 @@ pub struct DeckApp {
 
 impl DeckApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let state_path = prefs::workspaces_path();
+        let workspaces_path = prefs::workspaces_path();
+        let layouts_path = prefs::layouts_path();
         let fallback = std::env::current_dir()
             .ok()
             .filter(|dir| dir.is_dir())
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
-        let mut workspaces = WorkspaceSet::load_or_default(&state_path, fallback);
+        let mut workspaces = WorkspaceSet::load_or_default(&workspaces_path, fallback);
         workspaces.validate_active();
-        let active_ws = workspaces.active_id().unwrap_or_default().to_string();
-        let layouts = LayoutStore::load(&prefs::layouts_path());
+        let layouts = LayoutStore::load(&layouts_path);
+        let mut app = Self::assemble(
+            window,
+            cx,
+            workspaces,
+            layouts,
+            workspaces_path,
+            layouts_path,
+            None,
+        );
+        app.init_tool_dock(window, cx);
+        let active = app.active_ws.clone();
+        app.activate_workspace(&active, window, cx);
+        app
+    }
 
+    /// A window for one SSH host. Its workspaces and layouts live under
+    /// `remote/<user>@<host>-<port>/`; the initial shell becomes the active
+    /// workspace's first pane instead of a second connection.
+    pub fn new_remote(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        remote: RemoteWindow,
+        initial: SshSession,
+    ) -> Self {
+        let workspaces_path =
+            prefs::remote_workspaces_path(&remote.user, &remote.host, remote.port);
+        let layouts_path = prefs::remote_layouts_path(&remote.user, &remote.host, remote.port);
+        let mut workspaces = WorkspaceSet::load_remote(&workspaces_path).unwrap_or_default();
+        if workspaces.is_empty() {
+            // A host with no saved workspace opens its login directory.
+            if let Ok(workspace) = workspaces.add_remote(remote.home.clone()) {
+                log::info!("1.0 remote: first workspace {}", workspace.id);
+                let _ = workspaces.save(&workspaces_path);
+            }
+        }
+        workspaces.validate_active();
+        let layouts = LayoutStore::load(&layouts_path);
+        let mut app = Self::assemble(
+            window,
+            cx,
+            workspaces,
+            layouts,
+            workspaces_path,
+            layouts_path,
+            Some(remote),
+        );
+        app.pending_session = Some(initial);
+        app.init_tool_dock(window, cx);
+        let active = app.active_ws.clone();
+        app.activate_workspace(&active, window, cx);
+        app
+    }
+
+    fn assemble(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        workspaces: WorkspaceSet,
+        layouts: LayoutStore,
+        workspaces_path: PathBuf,
+        layouts_path: PathBuf,
+        remote: Option<RemoteWindow>,
+    ) -> Self {
+        let active_ws = workspaces.active_id().unwrap_or_default().to_string();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件名…"));
         let search_sub = cx.subscribe_in(
             &search,
@@ -567,11 +740,14 @@ impl DeckApp {
             }
         });
 
-        let mut app = Self {
+        Self {
             workspaces,
             active_ws,
             spaces: HashMap::new(),
             layouts: layouts.clone(),
+            workspaces_path,
+            layouts_path,
+            remote,
             root_focus: cx.focus_handle(),
             tool_dock: None,
             tool_panels: Vec::new(),
@@ -585,6 +761,11 @@ impl DeckApp {
             settings_open: false,
             add_ws_open: false,
             add_ws_input: None,
+            ssh_form: None,
+            ssh_generation: 0,
+            git_generation: 0,
+            pending_close: None,
+            pending_session: None,
             _search_sub: search_sub,
             _add_ws_sub: None,
             _prefs_sub: prefs_sub,
@@ -594,17 +775,21 @@ impl DeckApp {
             last_window_size: None,
             last_window_save: Instant::now(),
             next_id: 1,
-        };
-        app.init_tool_dock(window, cx);
-        let active = app.active_ws.clone();
-        app.activate_workspace(&active, window, cx);
-        app
+        }
+    }
+
+    fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    fn remote_config(&self) -> Option<&SshConfig> {
+        self.remote.as_ref().map(|remote| &remote.config)
     }
 
     // -- workspaces ------------------------------------------------------
 
     fn save_workspaces(&self) {
-        if let Err(error) = self.workspaces.save(&prefs::workspaces_path()) {
+        if let Err(error) = self.workspaces.save(&self.workspaces_path) {
             log::warn!("1.0 workspaces: save failed: {error}");
         }
     }
@@ -622,6 +807,17 @@ impl DeckApp {
         if needs_tab {
             self.new_tab(window, cx);
         }
+        // A previous SFTP handshake may have failed or been dropped while the
+        // workspace was in the background; opening it retries the backend.
+        if self.is_remote()
+            && let Some(root) = self
+                .current_space()
+                .filter(|space| space.backend.is_none())
+                .and_then(|space| space.remote_root.clone())
+        {
+            let ws_id = self.active_ws.clone();
+            self.connect_remote_backend(ws_id, root, window, cx);
+        }
         self.refresh_git(cx);
         self.focus_active_tab(window, cx);
         cx.notify();
@@ -631,6 +827,22 @@ impl DeckApp {
         if self.spaces.contains_key(id) {
             return;
         }
+        if self.is_remote() {
+            let Some(root) = self
+                .workspaces
+                .get(id)
+                .and_then(|workspace| workspace.remote_root().map(str::to_string))
+            else {
+                return;
+            };
+            let mut space = Space::new_remote(window, cx, id.to_string(), root.clone());
+            if let Some(stored) = self.layouts.workspaces.get(id).cloned() {
+                self.restore_space_layout(&mut space, stored, window, cx);
+            }
+            self.spaces.insert(id.to_string(), space);
+            self.connect_remote_backend(id.to_string(), root, window, cx);
+            return;
+        }
         let Some(root) = self
             .workspaces
             .get(id)
@@ -638,7 +850,7 @@ impl DeckApp {
         else {
             return;
         };
-        let Some(mut space) = Space::new(window, cx, id.to_string(), root.clone()) else {
+        let Some(mut space) = Space::new_local(window, cx, id.to_string(), root.clone()) else {
             window.push_notification(
                 Notification::error(format!("无法打开工作区 {}", root.display())),
                 cx,
@@ -649,6 +861,69 @@ impl DeckApp {
             self.restore_space_layout(&mut space, stored, window, cx);
         }
         self.spaces.insert(id.to_string(), space);
+    }
+
+    /// Resolve the workspace's SFTP backend and load the FILES root. Results
+    /// are dropped when another workspace took over while the channel opened.
+    fn connect_remote_backend(
+        &mut self,
+        ws_id: String,
+        root: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(remote) = self.remote.clone() else {
+            return;
+        };
+        let control = remote.control.clone();
+        let Some(space) = self.spaces.get_mut(&ws_id) else {
+            return;
+        };
+        if space.backend.is_some() || space.backend_connecting {
+            return;
+        }
+        space.backend_connecting = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let backend = match Backend::connect_remote(control, root.clone()).await {
+                Ok(backend) => backend,
+                Err(error) => {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if let Some(space) = this.spaces.get_mut(&ws_id) {
+                            space.backend_connecting = false;
+                        }
+                        window.push_notification(
+                            Notification::error(format!("无法打开远程工作区 {root}：{error:#}")),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+            };
+            let listing = backend.list("", false).resolve().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(space) = this.spaces.get_mut(&ws_id) else {
+                    return;
+                };
+                space.backend_connecting = false;
+                match listing {
+                    Ok(listing) => {
+                        space.files.insert_children("", listing.entries);
+                        space.files.rebuild(cx);
+                    }
+                    Err(error) => {
+                        window.push_notification(
+                            Notification::error(format!("无法列出远程目录：{error}")),
+                            cx,
+                        );
+                    }
+                }
+                space.backend = Some(backend);
+                this.refresh_tool_panels(cx);
+                this.refresh_git(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn current_space(&self) -> Option<&Space> {
@@ -664,11 +939,29 @@ impl DeckApp {
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pane_id = self.fresh_id('p');
         let tab_id = self.fresh_id('t');
+        let pending = self.pending_session.take();
+        let remote = self.remote.clone();
         let Some(space) = self.current_space_mut() else {
             return;
         };
-        let cwd = space.root.clone();
-        let pane = Self::install_terminal(space, pane_id.clone(), cwd, window, cx);
+        let pane = if let Some(config) = remote.map(|remote| (remote.config, remote.home)) {
+            let start = space.remote_root.clone().filter(|root| root != &config.1);
+            Self::install_remote_terminal(
+                space,
+                pane_id.clone(),
+                config.0,
+                start,
+                pending,
+                window,
+                cx,
+            )
+        } else {
+            if let Some(session) = pending {
+                session.terminal.kill();
+            }
+            let cwd = space.root.clone();
+            Self::install_local_terminal(space, pane_id.clone(), cwd, window, cx)
+        };
         let title = pane.read(cx).title().to_string();
         let tab = TabLayout::new(tab_id, title, pane_id);
         space.layout.add_tab(tab);
@@ -699,7 +992,7 @@ impl DeckApp {
         }
     }
 
-    fn install_terminal(
+    fn install_local_terminal(
         space: &mut Space,
         pane_id: String,
         cwd: PathBuf,
@@ -709,6 +1002,40 @@ impl DeckApp {
         let palette = terminal_palette(cx.theme());
         let font_size = px(cx.global::<Prefs>().terminal_font_size);
         let pane = cx.new(|cx| TerminalPane::new(cx, cwd, font_size, palette));
+        Self::add_terminal_item(space, pane_id, pane.clone(), window, cx);
+        pane
+    }
+
+    /// A remote pane. `session` is the window's first connection on startup;
+    /// every later tab opens its own.
+    fn install_remote_terminal(
+        space: &mut Space,
+        pane_id: String,
+        config: SshConfig,
+        start_dir: Option<String>,
+        session: Option<SshSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalPane> {
+        let palette = terminal_palette(cx.theme());
+        let font_size = px(cx.global::<Prefs>().terminal_font_size);
+        let pane = cx.new(|cx| match session {
+            Some(session) => TerminalPane::from_remote_session(
+                cx, config, start_dir, session, font_size, palette,
+            ),
+            None => TerminalPane::new_remote(cx, config, start_dir, font_size, palette),
+        });
+        Self::add_terminal_item(space, pane_id, pane.clone(), window, cx);
+        pane
+    }
+
+    fn add_terminal_item(
+        space: &mut Space,
+        pane_id: String,
+        pane: Entity<TerminalPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let pane_for_activation = pane_id.clone();
         let sub = cx.subscribe_in(
             &pane,
@@ -732,11 +1059,10 @@ impl DeckApp {
         space.panes.insert(
             pane_id,
             PaneItem {
-                kind: PaneKind::Terminal(pane.clone()),
+                kind: PaneKind::Terminal(pane),
                 _sub: Some(sub),
             },
         );
-        pane
     }
 
     fn install_editor(
@@ -749,9 +1075,34 @@ impl DeckApp {
         let sub = cx.subscribe_in(
             &editor,
             window,
-            |this, _editor, event: &EditorEvent, _window, cx| {
-                if matches!(event, EditorEvent::Saved) {
-                    this.refresh_git(cx);
+            |this, editor, event: &EditorEvent, window, cx| {
+                match event {
+                    EditorEvent::Saved => {
+                        this.refresh_git(cx);
+                        // The close dialog asked for this save; the tab closes
+                        // only now that the write actually landed.
+                        let waiting = this
+                            .pending_close
+                            .as_ref()
+                            .is_some_and(|pending| pending.entity_id() == editor.entity_id());
+                        if waiting {
+                            this.pending_close = None;
+                            let editor = editor.clone();
+                            cx.defer_in(window, move |this, window, cx| {
+                                this.close_editor_tab(&editor, window, cx);
+                            });
+                        }
+                    }
+                    EditorEvent::SaveFailed => {
+                        if this
+                            .pending_close
+                            .as_ref()
+                            .is_some_and(|pending| pending.entity_id() == editor.entity_id())
+                        {
+                            this.pending_close = None;
+                        }
+                    }
+                    EditorEvent::Changed => {}
                 }
                 cx.notify();
             },
@@ -810,12 +1161,22 @@ impl DeckApp {
             .iter()
             .flat_map(|tab| tab.leaves().into_iter().map(str::to_string))
             .collect();
+        let remote_config = self.remote_config().cloned();
         for pane_id in leaf_ids {
-            let record =
-                stored.panes.get(&pane_id).cloned().unwrap_or_else(|| {
-                    PaneRecord::terminal("终端", space.root.display().to_string())
-                });
-            master_record_restore(space, &pane_id, record, window, cx);
+            let record = stored
+                .panes
+                .get(&pane_id)
+                .cloned()
+                .unwrap_or_else(|| PaneRecord::terminal("终端", space.root_display()));
+            master_record_restore(
+                space,
+                &pane_id,
+                record,
+                remote_config.clone(),
+                &mut self.pending_session,
+                window,
+                cx,
+            );
         }
         let shell_titles: Vec<(String, String)> = space
             .layout
@@ -844,8 +1205,22 @@ impl DeckApp {
         }) {
             space.layout = Layout::new();
             let pane_id = self.fresh_id('p');
-            let cwd = space.root.clone();
-            let pane = Self::install_terminal(space, pane_id.clone(), cwd, window, cx);
+            let pane = if let Some(config) = self.remote_config().cloned() {
+                let start = space.remote_root.clone();
+                let session = self.pending_session.take();
+                Self::install_remote_terminal(
+                    space,
+                    pane_id.clone(),
+                    config,
+                    start,
+                    session,
+                    window,
+                    cx,
+                )
+            } else {
+                let cwd = space.root.clone();
+                Self::install_local_terminal(space, pane_id.clone(), cwd, window, cx)
+            };
             let title = pane.read(cx).title().to_string();
             space
                 .layout
@@ -866,7 +1241,7 @@ impl DeckApp {
                     let record = match &pane.kind {
                         PaneKind::Terminal(terminal) => PaneRecord::terminal(
                             terminal.read(cx).title().to_string(),
-                            terminal.read(cx).cwd().display().to_string(),
+                            terminal.read(cx).cwd_display(),
                         ),
                         PaneKind::Editor(editor) => PaneRecord::editor(
                             editor.read(cx).title().to_string(),
@@ -896,7 +1271,7 @@ impl DeckApp {
         self.layouts.update_open_workspaces(workspaces);
         self.layouts.tool.width = self.tool_width;
         self.layouts.tool.visible = self.tool_visible;
-        if let Err(error) = self.layouts.save(&prefs::layouts_path()) {
+        if let Err(error) = self.layouts.save(&self.layouts_path) {
             log::warn!("1.0 layouts: save failed: {error}");
         }
     }
@@ -1021,16 +1396,33 @@ impl DeckApp {
             .current_space()
             .and_then(|space| space.panes.get(pane_id))
             .and_then(PaneItem::terminal)
-            .map(|terminal| terminal.read(cx).cwd().to_path_buf())
+            .map(|terminal| terminal.read(cx).cwd_display())
         else {
             return;
         };
+        let remote = self.remote.clone();
         let pane = self.fresh_id('p');
         let split = self.fresh_id('s');
         let Some(space) = self.current_space_mut() else {
             return;
         };
-        Self::install_terminal(space, pane.clone(), cwd, window, cx);
+        if let Some(remote) = remote {
+            let start = cwd
+                .starts_with('/')
+                .then_some(cwd)
+                .or_else(|| space.remote_root.clone());
+            Self::install_remote_terminal(
+                space,
+                pane.clone(),
+                remote.config,
+                start,
+                None,
+                window,
+                cx,
+            );
+        } else {
+            Self::install_local_terminal(space, pane.clone(), PathBuf::from(cwd), window, cx);
+        }
         if !space
             .layout
             .split_pane(tab_id, pane_id, direction, split, pane.clone(), 0.5)
@@ -1200,7 +1592,7 @@ impl DeckApp {
         else {
             return false;
         };
-        editor.update(cx, |pane, cx| pane.save(window, cx, false))
+        editor.update(cx, |pane, cx| pane.save(window, cx, false)) == SaveOutcome::Saved
     }
 
     /// `stat` every editor tab in the active workspace after the window
@@ -1268,14 +1660,21 @@ impl DeckApp {
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let _ = save.update(cx, |this, cx| {
-                                        let saved = save_editor
+                                        let outcome = save_editor
                                             .update(cx, |pane, cx| pane.save(window, cx, false));
-                                        if saved {
-                                            this.close_editor_tab(&save_editor, window, cx);
-                                        } else {
-                                            // A conflict or I/O error leaves
-                                            // the tab open with its banner.
-                                            this.refresh_git(cx);
+                                        match outcome {
+                                            SaveOutcome::Saved => {
+                                                this.close_editor_tab(&save_editor, window, cx);
+                                            }
+                                            SaveOutcome::Pending => {
+                                                // Close when the remote write
+                                                // reports back; a failure keeps
+                                                // the tab open with its banner.
+                                                this.pending_close = Some(save_editor.clone());
+                                            }
+                                            SaveOutcome::Failed => {
+                                                this.refresh_git(cx);
+                                            }
                                         }
                                     });
                                 }),
@@ -1286,67 +1685,131 @@ impl DeckApp {
 
     // -- FILES -----------------------------------------------------------
 
-    fn reload_files(&mut self, cx: &mut Context<Self>) {
+    fn reload_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let skip = self
             .current_space()
             .map_or(HashSet::new(), |space| space.files.expanded.clone());
-        let fs = self.current_space().map(|space| space.fs.clone());
-        let Some(space) = self.current_space_mut() else {
+        let Some(backend) = self.current_space().and_then(Space::backend).cloned() else {
+            // A failed SFTP handshake leaves the workspace without a backend;
+            // Refresh retries it instead of leaving FILES empty forever.
+            if self.is_remote()
+                && let Some(root) = self
+                    .current_space()
+                    .and_then(|space| space.remote_root.clone())
+            {
+                let ws_id = self.active_ws.clone();
+                self.connect_remote_backend(ws_id, root, window, cx);
+            }
             return;
         };
-        space.files.expanded = skip;
-        if let Some(fs) = fs {
-            space.files.reload(&fs, cx);
+        let ws_id = self.active_ws.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = backend.list("", false).resolve().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(space) = this.spaces.get_mut(&ws_id) else {
+                    return;
+                };
+                space.files.expanded = skip;
+                match result {
+                    Ok(listing) => {
+                        space.files.children.clear();
+                        space.files.dirs.clear();
+                        space.files.insert_children("", listing.entries);
+                        space.files.rebuild(cx);
+                    }
+                    Err(error) => {
+                        window.push_notification(
+                            Notification::error(format!("无法刷新文件树：{error}")),
+                            cx,
+                        );
+                    }
+                }
+                this.refresh_tool_panels(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_tree_event(
+        &mut self,
+        ws_id: &str,
+        event: &TreeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = match event {
+            TreeEvent::Expanded(id) => {
+                if let Some(space) = self.spaces.get_mut(ws_id) {
+                    space.files.expanded.insert(id.to_string());
+                    if space.files.children.contains_key(id.as_ref()) {
+                        None
+                    } else {
+                        Some(id.to_string())
+                    }
+                } else {
+                    None
+                }
+            }
+            TreeEvent::Collapsed(id) => {
+                if let Some(space) = self.spaces.get_mut(ws_id) {
+                    space.files.expanded.remove(id.as_ref());
+                }
+                None
+            }
+        };
+        if let Some(path) = path {
+            self.load_children(ws_id.to_string(), path, window, cx);
         }
         self.refresh_tool_panels(cx);
         cx.notify();
     }
 
-    fn on_tree_event(&mut self, ws_id: &str, event: &TreeEvent, cx: &mut Context<Self>) {
-        {
-            let Some(space) = self.spaces.get_mut(ws_id) else {
-                return;
-            };
-            match event {
-                TreeEvent::Expanded(id) => {
-                    space.files.expanded.insert(id.to_string());
-                    let path = id.to_string();
-                    if !space.files.children.contains_key(&path) {
-                        let fs = space.fs.clone();
-                        if let Ok(listing) = fs.list(&path, false) {
+    /// List one directory into the FILES tree. Both backends resolve through
+    /// `FsReply`; a remote listing lands on a later frame.
+    fn load_children(
+        &mut self,
+        ws_id: String,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.spaces.get(&ws_id).and_then(Space::backend).cloned() else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = backend.list(&path, false).resolve().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(listing) => {
+                        if let Some(space) = this.spaces.get_mut(&ws_id) {
                             space.files.insert_children(&path, listing.entries);
                             space.files.rebuild(cx);
                         }
                     }
+                    Err(error) => {
+                        window.push_notification(
+                            Notification::error(format!("无法列出 {path}：{error}")),
+                            cx,
+                        );
+                    }
                 }
-                TreeEvent::Collapsed(id) => {
-                    space.files.expanded.remove(id.as_ref());
-                }
-            }
-        }
-        self.refresh_tool_panels(cx);
-        cx.notify();
+                this.refresh_tool_panels(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    fn load_dir(&mut self, ws_id: &str, path: &str, cx: &mut Context<Self>) {
-        let Some(space) = self.spaces.get_mut(ws_id) else {
-            return;
-        };
-        if space.files.children.contains_key(path) {
+    fn load_dir(&mut self, ws_id: &str, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let loaded = self
+            .spaces
+            .get(ws_id)
+            .is_some_and(|space| space.files.children.contains_key(path));
+        if loaded {
             return;
         }
-        let fs = space.fs.clone();
-        match fs.list(path, false) {
-            Ok(listing) => {
-                space.files.insert_children(path, listing.entries);
-                space.files.rebuild(cx);
-            }
-            Err(error) => {
-                log::warn!("1.0 files: cannot list {path}: {error:?}");
-            }
-        }
-        self.refresh_tool_panels(cx);
-        cx.notify();
+        self.load_children(ws_id.to_string(), path.to_string(), window, cx);
     }
 
     pub(crate) fn open_file(
@@ -1382,33 +1845,43 @@ impl DeckApp {
             return;
         }
 
-        let Some(fs) = self.spaces.get(ws_id).map(|space| space.fs.clone()) else {
+        let Some(backend) = self.spaces.get(ws_id).and_then(Space::backend).cloned() else {
+            window.push_notification(
+                Notification::info("工作区正在连接远程文件系统，请稍候…"),
+                cx,
+            );
             return;
         };
-        match fs.read_file(path) {
-            Ok(content) => {
-                let editor = cx.new(|cx| EditorPane::new(window, cx, &content, fs));
-                let title = editor.read(cx).title().to_string();
-                let pane_id = self.fresh_id('p');
-                let tab_id = self.fresh_id('t');
-                let Some(space) = self.spaces.get_mut(ws_id) else {
-                    return;
-                };
-                Self::install_editor(space, pane_id.clone(), editor, window, cx);
-                space.layout.add_tab(TabLayout::new(tab_id, title, pane_id));
-                if self.active_ws == ws_id {
-                    self.focus_active_tab(window, cx);
+        let path = path.to_string();
+        let ws_id = ws_id.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = backend.read_file(&path).resolve().await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(content) => {
+                    let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
+                    let title = editor.read(cx).title().to_string();
+                    let pane_id = this.fresh_id('p');
+                    let tab_id = this.fresh_id('t');
+                    let Some(space) = this.spaces.get_mut(&ws_id) else {
+                        return;
+                    };
+                    Self::install_editor(space, pane_id.clone(), editor, window, cx);
+                    space.layout.add_tab(TabLayout::new(tab_id, title, pane_id));
+                    if this.active_ws == ws_id {
+                        this.focus_active_tab(window, cx);
+                    }
+                    this.persist_layouts(cx);
+                    cx.notify();
                 }
-                self.persist_layouts(cx);
-                cx.notify();
-            }
-            Err(error) => {
-                window.push_notification(
-                    Notification::error(format!("无法打开 {path}：{error}")),
-                    cx,
-                );
-            }
-        }
+                Err(error) => {
+                    window.push_notification(
+                        Notification::error(format!("无法打开 {path}：{error}")),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn activate_path(
@@ -1420,7 +1893,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         if is_dir {
-            self.load_dir(ws_id, path, cx);
+            self.load_dir(ws_id, path, window, cx);
         } else {
             self.open_file(ws_id, path, window, cx);
         }
@@ -1438,6 +1911,15 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.spaces.get(ws_id).is_some_and(Space::is_remote) {
+            // The remote diff reads the HEAD blob with `git show` and the
+            // working side over SFTP; that path is the next P4 slice.
+            window.push_notification(
+                Notification::info("远程 diff 尚未接入 1.0，暂可通过 FILES 打开文件"),
+                cx,
+            );
+            return;
+        }
         let existing = self.spaces.get(ws_id).and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
                 pane.diff()
@@ -1510,22 +1992,31 @@ impl DeckApp {
             cx.notify();
             return;
         }
-        let Some(space) = self.spaces.get(&ws_id) else {
+        let Some(backend) = self.spaces.get(&ws_id).and_then(Space::backend).cloned() else {
             return;
         };
-        let fs = space.fs.clone();
         let generation = self.next_id;
         self.next_id += 1;
         self.search_generation = generation;
         cx.spawn(async move |this, cx| {
-            let query_for_walk = query.clone();
-            let hits = cx
-                .background_executor()
-                .spawn(async move {
-                    fs.find_with_timeout(&query_for_walk, 80, Duration::from_millis(800))
-                        .unwrap_or_default()
-                })
-                .await;
+            let hits = if backend.is_remote() {
+                backend
+                    .find_names(&query, 80, Duration::from_millis(800))
+                    .resolve()
+                    .await
+                    .unwrap_or_default()
+            } else {
+                let query_for_walk = query.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        backend
+                            .find_names(&query_for_walk, 80, Duration::from_millis(800))
+                            .resolve()
+                            .await
+                            .unwrap_or_default()
+                    })
+                    .await
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.search_generation != generation {
                     return;
@@ -1558,12 +2049,97 @@ impl DeckApp {
     /// Reload only the status the GIT panel shows. Diff panes that emitted a
     /// change already reloaded themselves.
     fn reload_git_info(&mut self, cx: &mut Context<Self>) {
+        if self.is_remote() {
+            self.refresh_remote_git(cx);
+            return;
+        }
         let Some(space) = self.current_space_mut() else {
             return;
         };
         space.git = load_git(&space.root);
         self.refresh_tool_panels(cx);
         cx.notify();
+    }
+
+    /// Remote status runs `git -C <root> status --porcelain=v2` over an exec
+    /// channel and parses it with the same `cob-git` parser as the local
+    /// backend, so both GIT panels show one model.
+    fn refresh_remote_git(&mut self, cx: &mut Context<Self>) {
+        let Some(remote) = self
+            .current_space()
+            .and_then(Space::backend)
+            .and_then(Backend::remote)
+            .cloned()
+        else {
+            return;
+        };
+        let root = remote.root().to_string();
+        let control = remote.control().clone();
+        self.git_generation = self.git_generation.wrapping_add(1);
+        let generation = self.git_generation;
+        let root_for_task = root.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let command = cob_gitcmd::status(&root_for_task).shell(cob_session::posix_quote);
+            let output = control
+                .exec(&command, Duration::from_secs(8), 2 * 1024 * 1024)
+                .await;
+            let _ = tx.send(output).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(output) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.git_generation != generation {
+                    return;
+                }
+                let Some(space) = this.current_space_mut() else {
+                    return;
+                };
+                match output {
+                    Ok(output)
+                        if output.exit_status == Some(0)
+                            && !output.rejected
+                            && !output.timed_out =>
+                    {
+                        space.git = GitInfo::from_status(parse_status(
+                            &output.stdout_text(),
+                            PathBuf::from(&root),
+                        ));
+                        if !output.stderr.is_empty() {
+                            space.git.error = Some(output.stderr_text().into());
+                        }
+                    }
+                    Ok(output) => {
+                        let stderr = output.stderr_text();
+                        if stderr.to_ascii_lowercase().contains("not a git repository") {
+                            space.git = GitInfo::default();
+                        } else {
+                            space.git = GitInfo {
+                                repo: true,
+                                error: Some(if stderr.trim().is_empty() {
+                                    "远程 Git 命令失败".into()
+                                } else {
+                                    stderr.into()
+                                }),
+                                ..GitInfo::default()
+                            };
+                        }
+                    }
+                    Err(error) => {
+                        space.git = GitInfo {
+                            repo: true,
+                            error: Some(format!("{error:#}").into()),
+                            ..GitInfo::default()
+                        };
+                    }
+                }
+                this.refresh_tool_panels(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Reload the status and every open diff in the active workspace. Used
@@ -1591,6 +2167,10 @@ impl DeckApp {
     }
 
     pub(crate) fn stage_all(&mut self, cx: &mut Context<Self>) {
+        if self.is_remote() {
+            self.remote_git_command(cob_gitcmd::stage_all, cx);
+            return;
+        }
         let Some(space) = self.current_space() else {
             return;
         };
@@ -1604,6 +2184,13 @@ impl DeckApp {
     }
 
     pub(crate) fn unstage_all(&mut self, cx: &mut Context<Self>) {
+        if self.is_remote() {
+            self.remote_git_command(
+                |root| cob_gitcmd::GitCommand::new(root).literal("reset"),
+                cx,
+            );
+            return;
+        }
         let Some(space) = self.current_space() else {
             return;
         };
@@ -1614,6 +2201,54 @@ impl DeckApp {
             log::warn!("1.0 git: unstage all failed: {error}");
         }
         self.refresh_git(cx);
+    }
+
+    /// Run one fire-and-forget Git mutation on the remote and reload status.
+    fn remote_git_command(
+        &mut self,
+        build: impl FnOnce(&str) -> cob_gitcmd::GitCommand,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(remote) = self
+            .current_space()
+            .and_then(Space::backend)
+            .and_then(Backend::remote)
+            .cloned()
+        else {
+            return;
+        };
+        let root = remote.root().to_string();
+        let control = remote.control().clone();
+        let command = build(&root).shell(cob_session::posix_quote);
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let output = control
+                .exec(&command, Duration::from_secs(15), 256 * 1024)
+                .await;
+            let _ = tx.send(output).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(output) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(output) = output
+                    && (output.exit_status != Some(0) || !output.stderr.is_empty())
+                {
+                    let message = output.stderr_text();
+                    log::warn!(
+                        "1.0 remote git: command failed: {}",
+                        if message.trim().is_empty() {
+                            "no stderr"
+                        } else {
+                            message.trim()
+                        }
+                    );
+                }
+                this.refresh_git(cx);
+            });
+        })
+        .detach();
     }
 
     // -- preferences -----------------------------------------------------
@@ -1655,7 +2290,12 @@ impl DeckApp {
     }
 
     fn open_add_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("工作区目录的绝对路径…"));
+        let placeholder = if self.is_remote() {
+            "远程目录的绝对路径（例如 /srv/app）…"
+        } else {
+            "工作区目录的绝对路径…"
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let sub = cx.subscribe_in(
             &input,
             window,
@@ -1671,7 +2311,157 @@ impl DeckApp {
         self.add_ws_open = true;
         self.palette = None;
         self.settings_open = false;
+        self.dismiss_ssh();
         cx.notify();
+    }
+
+    fn open_ssh_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = cx.new(|cx| InputState::new(window, cx).placeholder("主机名或 IP"));
+        let port = cx.new(|cx| InputState::new(window, cx).placeholder("22"));
+        let user = cx.new(|cx| InputState::new(window, cx).placeholder("用户名"));
+        let password = cx.new(|cx| InputState::new(window, cx).placeholder("密码"));
+        password.update(cx, |state, cx| state.set_masked(true, window, cx));
+        host.update(cx, |state, cx| state.focus(window, cx));
+        self.ssh_form = Some(SshForm {
+            host,
+            port,
+            user,
+            password,
+            trust_new: false,
+            connecting: false,
+            error: None,
+        });
+        self.settings_open = false;
+        self.palette = None;
+        self.add_ws_open = false;
+        self.add_ws_input = None;
+        self._add_ws_sub = None;
+        cx.notify();
+    }
+
+    /// Drop the SSH form and invalidate any connection still opening for it.
+    fn dismiss_ssh(&mut self) {
+        if self.ssh_form.take().is_some() {
+            self.ssh_generation = self.ssh_generation.wrapping_add(1);
+        }
+    }
+
+    fn connect_ssh(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.ssh_form else {
+            return;
+        };
+        if form.connecting {
+            return;
+        }
+        let data = SshFormData {
+            host: form.host.read(cx).value().to_string(),
+            port: form.port.read(cx).value().to_string(),
+            user: form.user.read(cx).value().to_string(),
+            password: form.password.read(cx).value().to_string(),
+            trust_new: form.trust_new,
+        };
+        if data.trimmed_host().is_empty() || data.trimmed_user().is_empty() {
+            form.error = Some("请填写主机和用户名".into());
+            cx.notify();
+            return;
+        }
+        if data.password.is_empty() {
+            form.error = Some("请输入密码（当前版本只支持密码认证）".into());
+            cx.notify();
+            return;
+        }
+        let mut config = crate::remote::config_from_form(&data, prefs::known_hosts_fallback());
+        // An OpenSSH `Host` alias resolves to the real host name before the
+        // connection and the known_hosts check.
+        config.resolve_alias();
+        form.connecting = true;
+        form.error = None;
+        self.ssh_generation = self.ssh_generation.wrapping_add(1);
+        let generation = self.ssh_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let _ = tx.send(crate::remote::connect(config).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            match result {
+                Ok(start) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.ssh_generation != generation {
+                            return;
+                        }
+                        if let Some(form) = &mut this.ssh_form {
+                            form.connecting = false;
+                        }
+                        if let Err(error) = this.open_remote_window(start, cx)
+                            && let Some(form) = &mut this.ssh_form
+                        {
+                            form.error = Some(error.into());
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.ssh_generation != generation {
+                            return;
+                        }
+                        if let Some(form) = &mut this.ssh_form {
+                            form.connecting = false;
+                            form.error = Some(error.into());
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Open the host in its own window. A remote window never mixes local
+    /// panes; the first SSH shell fills its active workspace.
+    fn open_remote_window(
+        &mut self,
+        start: crate::remote::RemoteStart,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let remote = RemoteWindow {
+            user: start.config.user.clone(),
+            host: start.config.host.clone(),
+            port: start.config.port,
+            home: start.home.clone(),
+            shell: start.shell.clone(),
+            config: start.config.clone(),
+            control: start.session.control.clone(),
+        };
+        log::info!("1.0 remote: opening {} ({})", remote.label(), remote.home);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(
+                    px(prefs::DEFAULT_WINDOW_SIZE.0),
+                    px(prefs::DEFAULT_WINDOW_SIZE.1),
+                ),
+                cx,
+            ))),
+            window_min_size: Some(size(
+                px(prefs::MIN_WINDOW_SIZE.0),
+                px(prefs::MIN_WINDOW_SIZE.1),
+            )),
+            ..TitleBar::window_options()
+        };
+        let session = start.session;
+        let handle = cx
+            .open_window(options, move |window, cx| {
+                cx.new(|cx| DeckApp::new_remote(window, cx, remote, session))
+            })
+            .map_err(|error| format!("无法打开 SSH 窗口：{error}"))?;
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+        self.dismiss_ssh();
+        Ok(())
     }
 
     fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1680,6 +2470,7 @@ impl DeckApp {
         self.add_ws_open = false;
         self.add_ws_input = None;
         self._add_ws_sub = None;
+        self.dismiss_ssh();
         self.focus_active_tab(window, cx);
         cx.notify();
     }
@@ -1692,11 +2483,20 @@ impl DeckApp {
         if raw.is_empty() {
             return;
         }
-        let mut path = PathBuf::from(&raw);
-        if path.is_relative() {
-            path = std::env::current_dir().unwrap_or_default().join(path);
-        }
-        match self.workspaces.add_local(path) {
+        let result = if self.is_remote() {
+            self.workspaces
+                .add_remote(raw)
+                .map_err(|error| error.to_string())
+        } else {
+            let mut path = PathBuf::from(&raw);
+            if path.is_relative() {
+                path = std::env::current_dir().unwrap_or_default().join(path);
+            }
+            self.workspaces
+                .add_local(path)
+                .map_err(|error| error.to_string())
+        };
+        match result {
             Ok(workspace) => {
                 let id = workspace.id.clone();
                 self.save_workspaces();
@@ -1756,8 +2556,9 @@ impl DeckApp {
             }
             Cmd::Settings => self.open_settings(window, cx),
             Cmd::AddWorkspace => self.open_add_workspace(window, cx),
+            Cmd::ConnectSsh => self.open_ssh_form(window, cx),
             Cmd::Refresh => {
-                self.reload_files(cx);
+                self.reload_files(window, cx);
                 self.refresh_git(cx);
             }
         }
@@ -1769,7 +2570,9 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.key == "escape" && (self.settings_open || self.add_ws_open) {
+        if event.keystroke.key == "escape"
+            && (self.settings_open || self.add_ws_open || self.ssh_form.is_some())
+        {
             self.close_overlays(window, cx);
             cx.stop_propagation();
         }
@@ -1822,9 +2625,33 @@ fn master_record_restore(
     space: &mut Space,
     pane_id: &str,
     record: PaneRecord,
+    remote_config: Option<SshConfig>,
+    pending: &mut Option<SshSession>,
     window: &mut Window,
     cx: &mut Context<DeckApp>,
 ) {
+    // Remote editor/diff tabs are not restored yet: their content lives on
+    // the host and would need an SFTP read per tab. A terminal at the same
+    // directory keeps the saved split usable and connects lazily.
+    if let Some(config) = remote_config {
+        let start = record
+            .cwd
+            .clone()
+            .filter(|cwd| cwd.starts_with('/'))
+            .or_else(|| space.remote_root.clone());
+        let session = pending.take();
+        DeckApp::install_remote_terminal(
+            space,
+            pane_id.to_string(),
+            config,
+            start,
+            session,
+            window,
+            cx,
+        );
+        return;
+    }
+
     if record.kind == PersistedPaneKind::Diff
         && let Some(path) = record.path.clone()
     {
@@ -1838,10 +2665,10 @@ fn master_record_restore(
 
     if record.kind == PersistedPaneKind::Editor
         && let Some(path) = record.path.as_deref()
-        && let Ok(content) = space.fs.read_file(path)
+        && let Some(backend) = space.backend.clone()
+        && let crate::backend::FsReply::Ready(Ok(content)) = backend.read_file(path)
     {
-        let fs = space.fs.clone();
-        let editor = cx.new(|cx| EditorPane::new(window, cx, &content, fs));
+        let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
         DeckApp::install_editor(space, pane_id.to_string(), editor, window, cx);
         return;
     }
@@ -1852,7 +2679,7 @@ fn master_record_restore(
         .map(PathBuf::from)
         .filter(|path| path.is_dir())
         .unwrap_or_else(|| space.root.clone());
-    DeckApp::install_terminal(space, pane_id.to_string(), cwd, window, cx);
+    DeckApp::install_local_terminal(space, pane_id.to_string(), cwd, window, cx);
 }
 
 impl DeckApp {
@@ -1860,6 +2687,11 @@ impl DeckApp {
     /// the 0.x shell does. A maximized window records nothing: the user's
     /// *windowed* size is what should come back, not the screen size.
     fn remember_window_size(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // The saved size belongs to the local startup window; resizing a
+        // remote window must not change where the next launch opens.
+        if self.is_remote() {
+            return;
+        }
         // Sample at a readable rate instead of once per rendered frame; a
         // resize drag still persists within ~700 ms of settling.
         if self.last_window_size_check.elapsed() < Duration::from_millis(700) {
@@ -1955,8 +2787,8 @@ impl Render for DeckApp {
                 this.sidebar_collapsed = !this.sidebar_collapsed;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &RefreshGit, _window, cx| {
-                this.reload_files(cx);
+            .on_action(cx.listener(|this, _: &RefreshGit, window, cx| {
+                this.reload_files(window, cx);
                 this.refresh_git(cx);
             }))
             .on_action(cx.listener(|this, _: &SaveFile, window, cx| {
@@ -1996,6 +2828,9 @@ impl Render for DeckApp {
         if self.add_ws_open {
             root = root.child(self.overlay_layer(Overlay::AddWorkspace, window, cx));
         }
+        if self.ssh_form.is_some() {
+            root = root.child(self.overlay_layer(Overlay::SshForm, window, cx));
+        }
         root
     }
 }
@@ -2009,6 +2844,7 @@ enum Overlay {
     Settings,
     Palette,
     AddWorkspace,
+    SshForm,
 }
 
 impl DeckApp {
@@ -2030,6 +2866,11 @@ impl DeckApp {
                 .child(Label::new("CobDeck").text_sm().font_semibold())
                 .child(Label::new("1.0").text_xs().text_color(muted))
                 .child(div().w(px(1.0)).h(px(14.0)).bg(cx.theme().border))
+                .children(
+                    self.remote
+                        .as_ref()
+                        .map(|remote| Label::new(remote.label()).text_xs().text_color(primary)),
+                )
                 .child(Label::new(current).text_xs().text_color(muted))
                 .child(div().flex_1()),
         )
@@ -2080,8 +2921,16 @@ impl DeckApp {
                 ),
             )
             .child(
-                SidebarGroup::<SidebarMenu>::new("本机").child(SidebarMenu::new().children(rows)),
+                SidebarGroup::<SidebarMenu>::new(if self.is_remote() {
+                    "远程"
+                } else {
+                    "本机"
+                })
+                .child(SidebarMenu::new().children(rows)),
             )
+            // The rail bottom stays Settings only; SSH is reached from the
+            // command palette (and later the workspace header menu), matching
+            // the product entry rule in CLAUDE.md.
             .footer(
                 SidebarFooter::new().child(
                     Button::new("v1-settings-footer")
@@ -2727,6 +3576,11 @@ impl DeckApp {
                     .gap_3()
                     .items_center()
                     .child(Label::new("UTF-8").text_xs().text_color(muted))
+                    .children(
+                        self.remote.as_ref().map(|remote| {
+                            Label::new(remote.shell.clone()).text_xs().text_color(muted)
+                        }),
+                    )
                     .child(Label::new("gpui-kit 0.11").text_xs().text_color(muted))
                     .child(Label::new("v1.0.0").text_xs().text_color(muted)),
             )
@@ -2742,6 +3596,7 @@ impl DeckApp {
             Overlay::Settings => self.settings_card(cx).into_any_element(),
             Overlay::Palette => self.palette_card(window, cx).into_any_element(),
             Overlay::AddWorkspace => self.add_workspace_card(cx).into_any_element(),
+            Overlay::SshForm => self.ssh_form_card(window, cx).into_any_element(),
         };
         div()
             .absolute()
@@ -2912,6 +3767,113 @@ impl DeckApp {
                             this.add_workspace_from_input(window, cx);
                         })),
                 ),
+            )
+            .into_any_element()
+    }
+
+    fn ssh_form_card(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let bg = cx.theme().background;
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let Some(form) = &self.ssh_form else {
+            return div().into_any_element();
+        };
+        let connecting = form.connecting;
+        let error = form.error.clone();
+        let trust_new = form.trust_new;
+        v_flex()
+            .id("v1-ssh-card")
+            .occlude()
+            .w(px(520.0))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .rounded_lg()
+            .p_4()
+            .gap_3()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new("连接 SSH").text_lg().font_semibold())
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("v1-ssh-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_overlays(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_1()
+                            .child(Label::new("主机").text_xs())
+                            .child(Input::new(&form.host)),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(90.0))
+                            .gap_1()
+                            .child(Label::new("端口").text_xs())
+                            .child(Input::new(&form.port)),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(Label::new("用户名").text_xs())
+                    .child(Input::new(&form.user)),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(Label::new("密码").text_xs())
+                    .child(Input::new(&form.password).mask_toggle()),
+            )
+            .child(
+                Checkbox::new("v1-ssh-trust")
+                    .checked(trust_new)
+                    .label("信任并记住新的主机密钥")
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        if let Some(form) = &mut this.ssh_form {
+                            form.trust_new = *checked;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .children(error.map(|error| Label::new(error).text_xs().text_color(danger)))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Label::new(if connecting {
+                            "正在连接…"
+                        } else {
+                            "密码认证；首次连接需信任主机密钥"
+                        })
+                        .text_xs()
+                        .text_color(muted),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("v1-ssh-connect")
+                            .primary()
+                            .small()
+                            .label("连接")
+                            .disabled(connecting)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.connect_ssh(window, cx);
+                            })),
+                    ),
             )
             .into_any_element()
     }

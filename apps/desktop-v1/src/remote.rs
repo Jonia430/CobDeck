@@ -1,0 +1,169 @@
+//! SSH connection setup for the 1.0 shell.
+//!
+//! The form is chrome; this module owns the parts worth testing without a
+//! window: turning the fields into an [`SshConfig`], connecting on the Tokio
+//! runtime, and probing the login directory and shell that name the remote
+//! window and decide where its first tab starts.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use cob_secret::SecretString;
+use cob_ssh::{SshAuth, SshConfig, SshControl, SshSession};
+
+/// How long the form waits for a TCP/SSH handshake before reporting a
+/// timeout. Authentication and channel setup are bounded inside `cob-ssh`.
+pub(crate) const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Initial grid until the first frame measures the pane. SSH needs a PTY size
+/// at connect time; the measured grid replaces it immediately.
+pub(crate) const DEFAULT_COLS: u16 = 120;
+pub(crate) const DEFAULT_ROWS: u16 = 32;
+pub(crate) const SCROLLBACK: usize = 10_000;
+
+/// The values typed into the SSH form.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SshFormData {
+    pub host: String,
+    pub port: String,
+    pub user: String,
+    pub password: String,
+    /// Trust an unknown host key and append it to known_hosts.
+    pub trust_new: bool,
+}
+
+impl SshFormData {
+    pub(crate) fn port_number(&self) -> u16 {
+        self.port.trim().parse().unwrap_or(22)
+    }
+
+    pub(crate) fn trimmed_host(&self) -> &str {
+        self.host.trim()
+    }
+
+    pub(crate) fn trimmed_user(&self) -> &str {
+        self.user.trim()
+    }
+}
+
+/// A live connection plus everything the remote window needs to open more
+/// tabs on the same host.
+pub(crate) struct RemoteStart {
+    pub(crate) session: SshSession,
+    /// Resolved config (aliases expanded) used for every later tab.
+    pub(crate) config: SshConfig,
+    /// The login directory the shell reported.
+    pub(crate) home: String,
+    /// Basename of the login shell (`bash`, `zsh`, …) for the status bar.
+    pub(crate) shell: String,
+}
+
+/// Build the connection config from the form. The password lives in a
+/// [`SecretString`] that wipes itself and never appears in `Debug`.
+pub(crate) fn config_from_form(data: &SshFormData, fallback_known_hosts: PathBuf) -> SshConfig {
+    SshConfig {
+        host: data.trimmed_host().to_string(),
+        port: data.port_number(),
+        user: data.trimmed_user().to_string(),
+        auth: SshAuth::Password(SecretString::new(data.password.clone())),
+        cols: DEFAULT_COLS,
+        rows: DEFAULT_ROWS,
+        scrollback: SCROLLBACK,
+        accept_unknown_host_key: data.trust_new,
+        known_hosts_path: None,
+        known_hosts_fallback_path: Some(fallback_known_hosts),
+        // Keepalive still detects a dead link; a healthy idle session may
+        // stay open indefinitely.
+        inactivity_timeout: None,
+    }
+}
+
+/// Connect, then read `pwd` and the login shell in parallel so the window
+/// opens after one round trip instead of two.
+pub(crate) async fn connect(config: SshConfig) -> Result<RemoteStart, String> {
+    let session = tokio::time::timeout(
+        SSH_CONNECT_TIMEOUT,
+        cob_ssh::connect_session(config.clone()),
+    )
+    .await
+    .map_err(|_| "SSH 连接超时".to_string())?
+    .map_err(|error| format!("{error:#}"))?;
+    let control = session.control.clone();
+    let shell_control = control.clone();
+    let (pwd, shell) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(6),
+            control.exec("pwd", Duration::from_secs(6), 4096),
+        ),
+        probe_remote_shell(&shell_control),
+    );
+    let pwd = match pwd {
+        Ok(Ok(output)) => output.stdout_text().trim().to_string(),
+        Ok(Err(error)) => return Err(format!("{error:#}")),
+        Err(_) => return Err("读取远程目录超时".to_string()),
+    };
+    if !pwd.starts_with('/') {
+        return Err("远程 pwd 没有返回绝对路径".to_string());
+    }
+    Ok(RemoteStart {
+        session,
+        config,
+        home: pwd,
+        shell,
+    })
+}
+
+/// `printf '%s\n' "$SHELL"`, shortened to the binary name.
+pub(crate) async fn probe_remote_shell(control: &SshControl) -> String {
+    let output = control
+        .exec("printf '%s\\n' \"$SHELL\"", Duration::from_secs(6), 4096)
+        .await;
+    let Ok(output) = output else {
+        return "sh".to_string();
+    };
+    let path = output.stdout_text();
+    let path = path.lines().map(str::trim).find(|line| !line.is_empty());
+    match path {
+        Some(path) => shell_basename(path),
+        None => "sh".to_string(),
+    }
+}
+
+/// `bash` from `/bin/bash`; a login shell reported as `-bash` keeps its name.
+fn shell_basename(path: &str) -> String {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('-');
+    if name.is_empty() {
+        "sh".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// A remote window's identity and transport. Every terminal tab opens its own
+/// SSH connection, but the window keeps one control connection for SFTP,
+/// Git, search and its workspace state.
+#[derive(Clone)]
+pub(crate) struct RemoteWindow {
+    pub(crate) user: String,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    /// Login directory reported by `pwd`.
+    pub(crate) home: String,
+    pub(crate) shell: String,
+    /// Resolved connection config used for every new shell.
+    pub(crate) config: SshConfig,
+    pub(crate) control: SshControl,
+}
+
+impl RemoteWindow {
+    pub(crate) fn label(&self) -> String {
+        if self.port == 22 {
+            format!("{}@{}", self.user, self.host)
+        } else {
+            format!("{}@{}:{}", self.user, self.host, self.port)
+        }
+    }
+}

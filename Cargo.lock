@@ -1445,13 +1445,20 @@ dependencies = [
 name = "cobdeck-v1"
 version = "0.1.16"
 dependencies = [
+ "anyhow",
+ "async-channel",
  "cob-agent",
  "cob-brand",
  "cob-fs",
  "cob-git",
+ "cob-gitcmd",
  "cob-layout",
  "cob-persist",
+ "cob-remote",
+ "cob-search",
+ "cob-secret",
  "cob-session",
+ "cob-ssh",
  "cob-term",
  "cob-terminal-ui",
  "cob-workspace",
@@ -1461,6 +1468,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
