@@ -149,7 +149,7 @@
   4. **`KeyBinding` 上下文坑**：第三个参数是 predicate，语法为 `Input && mode == editor`；直接写元素上下文 `key_context("Input mode=editor")` 会在 `bind_keys` 启动时 panic（`unexpected character 'm'`）。
   5. `syntect` >64 KiB：后台解析完成会调用 `apply_highlighter_fold_candidates` 并 `cx.notify()`，编辑器重绘后着色；256 KB 文件 250 ms 内可见颜色，首帧日志 1 ms。
 - **验收**：`cargo check --workspace`、`cargo fmt --all --check`、`cobdeck-v1` clippy 无警告、`cargo test -p cobdeck-v1` 7 项、`cargo test -p cob-fs` 53 项、`check-layers` 全部通过；明暗两套真实窗口截图见 `target\v1-p1`。
-- **仍未覆盖**：窗口关闭时的脏缓冲保护（当前只保护标签关闭）、热退备份、远端编辑器保存（P4）。
+- **仍未覆盖**：热退备份、远端编辑器保存（P4）；原生窗口关闭的脏缓冲保护已于 2026-12-04 补齐。
 
 ### KIT-5-v1-P2 DockArea 与终端分屏（已实现，2026-12-03）
 

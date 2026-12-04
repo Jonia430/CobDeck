@@ -67,6 +67,7 @@ use crate::tool_panel::{FilesToolData, GitToolData, GitToolFile, SearchToolData,
 use crate::ui::motion::{StatusMotion, reduced_motion, software_renderer};
 use crate::ui::status::{self, Flags, Indicator, StatusTone};
 use crate::ui::status_mark::{StatusMarkSpec, StatusMarkView};
+use crate::window_close::window_close_message;
 
 // ---------------------------------------------------------------------------
 // Actions and shortcuts
@@ -1088,6 +1089,9 @@ pub struct DeckApp {
     /// An editor save started by the close dialog; the tab closes when the
     /// save lands, and stays open when it fails.
     pending_close: Option<Entity<EditorPane>>,
+    /// The native window close was blocked while the unsaved-buffer
+    /// confirmation is open.
+    pending_window_close: bool,
     /// The window's first SSH shell, consumed by the active workspace's first
     /// restored pane (or by a new tab when the layout is empty).
     pending_session: Option<SshSession>,
@@ -2218,7 +2222,7 @@ impl DeckApp {
             .map(|host| vec![host.id()])
             .unwrap_or_default();
 
-        Self {
+        let app = Self {
             workspaces,
             active_ws,
             spaces: HashMap::new(),
@@ -2264,6 +2268,7 @@ impl DeckApp {
             startup_started: false,
             git_generation: 0,
             pending_close: None,
+            pending_window_close: false,
             pending_session: None,
             _search_sub: search_sub,
             _add_ws_sub: None,
@@ -2275,11 +2280,124 @@ impl DeckApp {
             last_window_size: None,
             last_window_save: Instant::now(),
             next_id: 1,
-        }
+        };
+        app.install_close_guard(window, cx);
+        app
     }
 
     fn is_remote(&self) -> bool {
         self.remote_window
+    }
+
+    /// Keep the native close button from dropping dirty editors in any
+    /// workspace or host owned by this window. A clean window closes
+    /// immediately; a dirty one opens one explicit confirmation.
+    fn install_close_guard(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            view.update(cx, |this, cx| {
+                // A restore window is a loading screen that replaces itself.
+                if this.startup_remote.is_some() {
+                    return true;
+                }
+                // The native close callback can fire again while the
+                // confirmation is open. Keep the window open until the user
+                // chooses a button.
+                if this.pending_window_close {
+                    return false;
+                }
+                let titles = this.dirty_editor_titles(cx);
+                if titles.is_empty() {
+                    return true;
+                }
+                // Never stack this confirmation over another modal decision.
+                // Closing again after that modal is gone will retry.
+                if window.has_active_dialog(cx) {
+                    return false;
+                }
+                this.pending_window_close = true;
+                let view = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.confirm_window_close(titles, window, cx);
+                    });
+                });
+                cx.notify();
+                false
+            })
+            .unwrap_or(true)
+        });
+    }
+
+    fn dirty_editor_titles(&self, cx: &App) -> Vec<SharedString> {
+        let mut titles = Vec::new();
+        for space in self.spaces.values() {
+            titles.extend(
+                space
+                    .panes
+                    .values()
+                    .filter_map(PaneItem::editor)
+                    .filter(|editor| editor.read(cx).is_dirty())
+                    .map(|editor| editor.read(cx).title()),
+            );
+        }
+        for slot in self.hosts.values() {
+            for space in slot.state.spaces.values() {
+                titles.extend(
+                    space
+                        .panes
+                        .values()
+                        .filter_map(PaneItem::editor)
+                        .filter(|editor| editor.read(cx).is_dirty())
+                        .map(|editor| editor.read(cx).title()),
+                );
+            }
+        }
+        titles
+    }
+
+    fn confirm_window_close(
+        &mut self,
+        titles: Vec<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let body = window_close_message(&titles);
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let view = view.clone();
+            dialog
+                .title("未保存的更改")
+                .w(px(520.0))
+                .child(Label::new(body.clone()).text_sm())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("v1-window-close-cancel")
+                                .label("取消")
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("v1-window-close-discard")
+                                .danger()
+                                .label("不保存并退出")
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                    window.defer(cx, |window, _| window.remove_window());
+                                }),
+                        ),
+                )
+                .on_close(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if this.pending_window_close {
+                            this.pending_window_close = false;
+                            cx.notify();
+                        }
+                    });
+                })
+        });
     }
 
     fn remote_config(&self) -> Option<&SshConfig> {

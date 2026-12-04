@@ -25,6 +25,7 @@ mod search_model;
 mod terminal_pane;
 mod tool_panel;
 mod ui;
+mod window_close;
 
 use std::io::Write;
 
