@@ -10,11 +10,16 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use cob_term::{Frame, FrameCell, Palette, Rgb};
+use cob_term::{CursorShape, Frame, FrameCell, Palette, Rgb};
+
+mod interaction;
+
 use gpui::{
-    Bounds, Element, Font, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Point,
-    ShapedLine, SharedString, Style, TextAlign, TextRun, UnderlineStyle, Window, point, px, size,
+    BorderStyle, Bounds, Element, Font, GlobalElementId, Hsla, InspectorElementId, LayoutId,
+    Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, UnderlineStyle, Window,
+    point, px, size,
 };
+pub use interaction::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
@@ -115,6 +120,12 @@ pub struct TerminalElement {
     /// The fill painted behind selected cells (`0xRRGGBB`), from the theme and
     /// strengthened when the pane is opaque.
     pub selection_bg: u32,
+    /// Whether the blinking cursor is currently lit. A steady cursor ignores
+    /// this and is always drawn.
+    pub cursor_shown: bool,
+    /// Draw the cursor as an outline instead of a filled block (an unfocused
+    /// pane, like Ghostty and ELYTerminal).
+    pub cursor_hollow: bool,
     /// When set, the pane well behind the terminal already paints a
     /// translucent surface, so the terminal must not fill its own background
     /// and default-background cells stay clear. Explicit SGR backgrounds are
@@ -370,6 +381,7 @@ impl Element for TerminalElement {
             // character.
             if self.ime_preedit.as_deref().is_none_or(str::is_empty)
                 && frame.cursor.visible
+                && self.cursor_shown
                 && frame.cursor.row as usize == row
             {
                 let col = frame.cursor.col as usize;
@@ -389,7 +401,27 @@ impl Element for TerminalElement {
                     b: self.palette.cursor.b as f32 / 255.0,
                     a: 0.75,
                 });
-                window.paint_quad(gpui::fill(rect, color));
+                let quad = match frame.cursor.shape {
+                    CursorShape::Underline => {
+                        let thickness = (line_h * 0.12).max(px(1.0));
+                        gpui::fill(
+                            Bounds::new(
+                                point(rect.origin.x, y + line_h - thickness),
+                                size(rect.size.width, thickness),
+                            ),
+                            color,
+                        )
+                    }
+                    CursorShape::Beam => {
+                        let width = (cell_w * 0.12).max(px(1.0));
+                        gpui::fill(Bounds::new(rect.origin, size(width, line_h)), color)
+                    }
+                    CursorShape::Block if self.cursor_hollow => {
+                        gpui::outline(rect, color, BorderStyle::Solid)
+                    }
+                    CursorShape::Block => gpui::fill(rect, color),
+                };
+                window.paint_quad(quad);
             }
 
             // Paint the row in grid-aligned segments. A single shaped line for

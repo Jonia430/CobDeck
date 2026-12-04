@@ -1368,6 +1368,7 @@ dependencies = [
  "cob-term",
  "gpui-fast",
  "log",
+ "regex",
 ]
 
 [[package]]

@@ -1,50 +1,13 @@
 //! Shared state for custom-painted scrollbars.
 //!
-//! GPUI does not provide a common scrollbar base for the terminal and the
-//! virtualized editor lists, so both embed this small state machine. Keeping
-//! the visibility rule here prevents their hover, drag, and activity behavior
-//! from drifting apart.
+//! The state machine now lives in `cob-terminal-ui` so the 1.0 shell uses the
+//! same hover/drag/activity rule as the 0.x terminal and editor lists.
+//! Re-exported here to keep the 0.x module path.
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ScrollbarBase {
-    hovered: bool,
-    dragging: bool,
-    /// The represented axis changed recently. The owner schedules the timer
-    /// that clears this flag so a wheel gesture does not hide the thumb before
-    /// the user can read its position.
-    active: bool,
-}
+pub(crate) use cob_terminal_ui::ScrollbarBase;
 
-impl ScrollbarBase {
-    pub(crate) fn is_visible(self) -> bool {
-        self.hovered || self.dragging || self.active
-    }
-
-    pub(crate) fn set_hovered(&mut self, hovered: bool) -> bool {
-        if self.hovered == hovered {
-            return false;
-        }
-        self.hovered = hovered;
-        true
-    }
-
-    pub(crate) fn set_dragging(&mut self, dragging: bool) -> bool {
-        if self.dragging == dragging {
-            return false;
-        }
-        self.dragging = dragging;
-        true
-    }
-
-    pub(crate) fn set_active(&mut self, active: bool) -> bool {
-        if self.active == active {
-            return false;
-        }
-        self.active = active;
-        true
-    }
-}
-
+/// Which axis an editor scrollbar represents. The editor keeps its own axis
+/// type because the state machine itself is shared, not the list semantics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScrollbarAxis {
     Vertical,

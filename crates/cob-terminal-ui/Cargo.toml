@@ -11,4 +11,5 @@ publish = false
 cob-term.workspace = true
 cob-brand.workspace = true
 log.workspace = true
+regex.workspace = true
 gpui = { package = "gpui-fast", version = "=0.1.19", default-features = false }

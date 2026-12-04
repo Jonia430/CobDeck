@@ -20,17 +20,27 @@ use std::time::{Duration, Instant};
 use cob_agent::{SessionStatus, resolve_registry};
 use cob_session::{ProcessActivity, SessionConfig, SessionEvent, SessionHandle, spawn_local};
 use cob_ssh::{SshConfig, SshControl};
-use cob_term::{Frame, Key, Modifiers, encode_key};
-use cob_terminal_ui::{
-    TerminalElement, TerminalPaintCache, grid_size, metrics, pane_is_measurable,
+use cob_term::{
+    Frame, Key, Modifiers, MouseButton as TermMouseButton, MouseKind, SearchMatch, encode_key,
+    encode_mouse,
 };
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, button::Button, label::Label, v_flex};
+use cob_terminal_ui::{
+    ScrollbarBase, Selection, TerminalElement, TerminalPaintCache, caret_move, grid_size,
+    line_bounds, link_at, match_scroll_offset, metrics, pane_is_measurable, scrollbar_hit,
+    scrollbar_offset, scrollbar_thumb, selected_text, selection_for_match, word_bounds,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    label::Label,
+    v_flex,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler,
-    EntityInputHandler, EventEmitter, FocusHandle, Font, KeyDownEvent, MouseButton, MouseDownEvent,
-    Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, UTF16Selection, Window, canvas,
-    div, px,
+    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
+    ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, Font, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollDelta,
+    ScrollEvent, SharedString, UTF16Selection, Window, WindowId, canvas, div, px, relative,
 };
 
 /// Signal to the shell: the pane's title/status changed, the process exited,
@@ -60,6 +70,20 @@ pub struct PaneStatus {
 }
 
 impl EventEmitter<PaneEvent> for TerminalPane {}
+
+/// The theme's terminal inset and scrollbar band, shared by painting and
+/// pointer hit testing so the two cannot disagree.
+const TERMINAL_PADDING: f32 = 4.0;
+const SCROLLBAR_WIDTH: f32 = 8.0;
+const CURSOR_BLINK: Duration = Duration::from_millis(600);
+
+/// Keeps the focus/activation listeners alive; dropping them removes the
+/// callbacks. A pane moved into another window registers them again there.
+struct FocusWatch {
+    _focus: gpui_kit::Subscription,
+    _blur: gpui_kit::Subscription,
+    _activation: gpui_kit::Subscription,
+}
 
 /// Where a pane's shell comes from.
 #[derive(Clone)]
@@ -92,12 +116,48 @@ pub struct TerminalPane {
     bell_until: Option<Instant>,
     connecting: bool,
     connect_error: Option<SharedString>,
+    /// Scrollback-stable selection. The anchor survives scrolling and output.
+    selection: Option<Selection>,
+    /// A mouse-down started a selection drag.
+    selecting: bool,
+    /// The cell under a plain press, kept so mouse-up can move the shell's
+    /// caret there when the press did not become a drag.
+    click_cell: Option<(usize, usize, bool)>,
+    scrollbar: ScrollbarBase,
+    /// Pointer offset inside the grabbed thumb while it is being dragged.
+    scrollbar_grab: Option<f32>,
+    /// Bounds measured by the paint probe. Pointer events resolve cells
+    /// against the last painted pane instead of re-measuring layout.
+    painted_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Cell metrics measured by the last paint, so pointer hit testing uses
+    /// exactly the grid that is on screen.
+    cell_size: Rc<Cell<Option<(Pixels, Pixels)>>>,
+    /// Whether the blinking cursor is currently lit.
+    cursor_blink_shown: bool,
+    _blink_task: gpui_kit::Task<()>,
+    /// Focus state last reported to the session actor (DECSET 1004).
+    reported_focus: Option<bool>,
+    /// This pane currently has keyboard focus in an active window.
+    view_focused: bool,
+    /// Last observed DECSET 1004 mode, so a program that enables it while the
+    /// pane is already focused still receives one focus-in.
+    focus_events_on: bool,
+    focus_watch: Option<(WindowId, FocusWatch)>,
+    /// Terminal scrollback search. The input is created when the bar opens and
+    /// dropped when it closes.
+    search_open: bool,
+    search_query: String,
+    search_matches: Vec<SearchMatch>,
+    search_index: usize,
     /// The pane is painted in the active tab of the active workspace.
     visible: bool,
     /// Last observed `finished_unread`, so the Finished event fires once per
     /// turn rather than on every wake.
     finished_unread: bool,
     _task: gpui_kit::Task<()>,
+    /// Session events have exactly one consumer. Search and metadata arrive
+    /// without a frame wake, so a dedicated task drains them.
+    _events_task: Option<gpui_kit::Task<()>>,
 }
 
 impl TerminalPane {
@@ -108,6 +168,8 @@ impl TerminalPane {
         palette: cob_term::Palette,
     ) -> Self {
         let (session, task) = Self::start_session(&cwd, palette, cx);
+        let events = Self::events_task(&session, cx);
+        let blink = Self::blink_task(cx);
         let base_title = SharedString::from(session.label().to_string());
         Self {
             session: Some(session),
@@ -121,6 +183,22 @@ impl TerminalPane {
             last_grid: Rc::new(Cell::new(None)),
             ime_preedit: String::new(),
             ime_selection: None,
+            selection: None,
+            selecting: false,
+            click_cell: None,
+            scrollbar: ScrollbarBase::default(),
+            scrollbar_grab: None,
+            painted_bounds: Rc::new(Cell::new(None)),
+            cell_size: Rc::new(Cell::new(None)),
+            cursor_blink_shown: true,
+            reported_focus: None,
+            view_focused: false,
+            focus_events_on: false,
+            focus_watch: None,
+            search_open: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_index: 0,
             exit: None,
             bell_until: None,
             connecting: false,
@@ -128,6 +206,8 @@ impl TerminalPane {
             visible: false,
             finished_unread: false,
             _task: task,
+            _events_task: Some(events),
+            _blink_task: blink,
         }
     }
 
@@ -146,6 +226,7 @@ impl TerminalPane {
             Transport::Local { .. } => String::new(),
         });
         let task = Self::start_remote(&transport, palette, cx);
+        let blink = Self::blink_task(cx);
         Self {
             session: None,
             transport,
@@ -158,6 +239,22 @@ impl TerminalPane {
             last_grid: Rc::new(Cell::new(None)),
             ime_preedit: String::new(),
             ime_selection: None,
+            selection: None,
+            selecting: false,
+            click_cell: None,
+            scrollbar: ScrollbarBase::default(),
+            scrollbar_grab: None,
+            painted_bounds: Rc::new(Cell::new(None)),
+            cell_size: Rc::new(Cell::new(None)),
+            cursor_blink_shown: true,
+            reported_focus: None,
+            view_focused: false,
+            focus_events_on: false,
+            focus_watch: None,
+            search_open: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_index: 0,
             exit: None,
             bell_until: None,
             connecting: true,
@@ -165,6 +262,8 @@ impl TerminalPane {
             visible: false,
             finished_unread: false,
             _task: task,
+            _events_task: None,
+            _blink_task: blink,
         }
     }
 
@@ -187,6 +286,8 @@ impl TerminalPane {
         if let Some(dir) = start_dir.as_deref().filter(|dir| dir.starts_with('/')) {
             handle.write_text(format!("cd -- {}\r", cob_session::posix_quote(dir)));
         }
+        let events = Self::events_task(&handle, cx);
+        let blink = Self::blink_task(cx);
         Self {
             session: Some(handle),
             transport: Transport::Remote { config, start_dir },
@@ -199,6 +300,22 @@ impl TerminalPane {
             last_grid: Rc::new(Cell::new(None)),
             ime_preedit: String::new(),
             ime_selection: None,
+            selection: None,
+            selecting: false,
+            click_cell: None,
+            scrollbar: ScrollbarBase::default(),
+            scrollbar_grab: None,
+            painted_bounds: Rc::new(Cell::new(None)),
+            cell_size: Rc::new(Cell::new(None)),
+            cursor_blink_shown: true,
+            reported_focus: None,
+            view_focused: false,
+            focus_events_on: false,
+            focus_watch: None,
+            search_open: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_index: 0,
             exit: None,
             bell_until: None,
             connecting: false,
@@ -206,6 +323,8 @@ impl TerminalPane {
             visible: false,
             finished_unread: false,
             _task: task,
+            _events_task: Some(events),
+            _blink_task: blink,
         }
     }
 
@@ -238,6 +357,111 @@ impl TerminalPane {
                 }
             }
         })
+    }
+
+    /// Toggle the cursor while the program asks for a blinking cursor and the
+    /// pane is focused. A steady cursor leaves the task waking but repainting
+    /// nothing.
+    fn blink_task(cx: &mut Context<Self>) -> gpui_kit::Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CURSOR_BLINK).await;
+                let ticked = this.update(cx, |this, cx| {
+                    if this.blink_active() {
+                        this.cursor_blink_shown = !this.cursor_blink_shown;
+                        cx.notify();
+                    } else if !this.cursor_blink_shown {
+                        this.cursor_blink_shown = true;
+                    }
+                });
+                if ticked.is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    fn blink_active(&self) -> bool {
+        self.view_focused
+            && self
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.cursor.visible && frame.cursor.blinking)
+    }
+
+    /// Drain the session's lifecycle events. `Search` and `Meta` do not wake
+    /// the frame channel, so they need this consumer; the handle is cloned so
+    /// the receiver stays owned by the task.
+    fn events_task(session: &Arc<SessionHandle>, cx: &mut Context<Self>) -> gpui_kit::Task<()> {
+        let session = session.clone();
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = session.events().recv().await {
+                if this
+                    .update(cx, |this, cx| this.on_session_event(event, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+    }
+
+    fn on_session_event(&mut self, event: SessionEvent, cx: &mut Context<Self>) {
+        match event {
+            SessionEvent::Clipboard(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            SessionEvent::Bell => {
+                self.bell_until = Some(Instant::now() + Duration::from_millis(140));
+                cx.notify();
+            }
+            SessionEvent::Meta => {
+                self.sync_finished(cx);
+                cx.notify();
+                cx.emit(PaneEvent::Changed);
+            }
+            SessionEvent::Search => {
+                let snapshot = self
+                    .session
+                    .as_ref()
+                    .map(|session| session.search_results())
+                    .unwrap_or_default();
+                self.apply_search_results(snapshot, cx);
+            }
+            SessionEvent::Exited { code } => {
+                self.exit = Some(code);
+                cx.notify();
+                cx.emit(PaneEvent::Changed);
+            }
+            SessionEvent::Error(message) => {
+                log::warn!("terminal session error: {message}");
+            }
+        }
+    }
+
+    /// Raise the one-per-turn finished event and acknowledge a result the user
+    /// is already looking at.
+    fn sync_finished(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let meta = session.meta();
+        if meta.finished_unread && !self.finished_unread {
+            self.finished_unread = true;
+            let agent = meta
+                .agent
+                .as_ref()
+                .map(|agent| agent.name.clone())
+                .unwrap_or_else(|| self.base_title.to_string());
+            cx.emit(PaneEvent::Finished {
+                agent: SharedString::from(agent),
+            });
+        } else if !meta.finished_unread {
+            self.finished_unread = false;
+        }
+        if self.visible && meta.finished_unread {
+            session.mark_seen();
+        }
     }
 
     /// Connect on the Tokio runtime and hand the session back on its own
@@ -297,9 +521,17 @@ impl TerminalPane {
         Self::spawn_remote_agent_watch(handle.clone(), control);
         handle.set_visible(self.visible);
         self.session = Some(handle.clone());
+        self._events_task = Some(Self::events_task(&handle, cx));
         self.base_title = SharedString::from(handle.label().to_string());
         self.connect_error = None;
         self.exit = None;
+        self.selection = None;
+        self.search_open = false;
+        self.search_query.clear();
+        self.search_matches.clear();
+        self.search_index = 0;
+        self.reported_focus = None;
+        self.focus_events_on = false;
         self.last_grid.set(None);
         self._task = Self::wake_task(&handle, cx);
         if let Transport::Remote {
@@ -478,6 +710,626 @@ impl TerminalPane {
         cx.notify();
     }
 
+    /// Report pane/window focus transitions to the program as DECSET 1004
+    /// events. Agent TUIs hide their real cursor while they believe the
+    /// terminal is unfocused and draw their own caret instead; following every
+    /// transition keeps their idea of focus (and the IME anchor) truthful.
+    fn sync_session_focus(&mut self, window: &Window) {
+        let focused = self.focus.is_focused(window) && window.is_window_active();
+        self.view_focused = focused;
+        if self.reported_focus != Some(focused) {
+            self.reported_focus = Some(focused);
+            if let Some(session) = &self.session {
+                session.focus(focused);
+            }
+        }
+    }
+
+    /// The program started (or stopped) asking for focus events. A focus-in
+    /// queued before DECSET 1004 was on never reached it, so replay the current
+    /// state once when the mode turns on and this pane is focused.
+    fn note_focus_mode(&mut self, enabled: bool) {
+        if enabled && !self.focus_events_on && self.view_focused {
+            self.reported_focus = Some(true);
+            if let Some(session) = &self.session {
+                session.focus(true);
+            }
+        }
+        self.focus_events_on = enabled;
+    }
+
+    /// Cell under the pointer plus which half of it was hit. The half matters
+    /// for click-to-position, which is not part of this slice yet but keeps
+    /// the helper ready for it.
+    fn hit_cell(&self, position: Point<Pixels>) -> Option<(usize, usize, bool)> {
+        let bounds = self.painted_bounds.get()?;
+        let (cell_width, line_height) = self.cell_size.get()?;
+        let x = position.x - bounds.origin.x - px(TERMINAL_PADDING);
+        let y = position.y - bounds.origin.y - px(TERMINAL_PADDING);
+        if x < px(0.0) || y < px(0.0) {
+            return None;
+        }
+        let col = (x / cell_width).floor() as usize;
+        let row = (y / line_height).floor() as usize;
+        let frame = self.frame.as_ref()?;
+        if col >= frame.cols as usize || row >= frame.rows as usize {
+            return None;
+        }
+        let right_half = (x - cell_width * col as f32) * 2.0 > cell_width;
+        Some((row, col, right_half))
+    }
+
+    fn pointer_inside(&self, position: Point<Pixels>) -> bool {
+        self.painted_bounds
+            .get()
+            .is_some_and(|bounds| bounds.contains(&position))
+    }
+
+    /// Window-space scrollbar geometry: `(pane bounds, thumb top, thumb
+    /// height, history size)`. Full-screen and mouse-reporting programs have
+    /// no scrollback of their own, so they show no thumb.
+    fn scrollbar_geometry(&self) -> Option<(Bounds<Pixels>, f32, f32, usize)> {
+        let bounds = self.painted_bounds.get()?;
+        let frame = self.frame.as_ref()?;
+        if frame.modes.mouse_reporting() || frame.modes.alternate_screen {
+            return None;
+        }
+        let (top, height) = scrollbar_thumb(frame.history_size, frame.display_offset, frame.rows)?;
+        let track_top = f32::from(bounds.origin.y);
+        let track_height = f32::from(bounds.size.height);
+        Some((
+            bounds,
+            track_top + top * track_height,
+            height * track_height,
+            frame.history_size,
+        ))
+    }
+
+    fn scrollbar_hover_at(&self, position: Point<Pixels>) -> bool {
+        let Some((bounds, thumb_top, thumb_height, _)) = self.scrollbar_geometry() else {
+            return false;
+        };
+        let right = f32::from(bounds.origin.x + bounds.size.width);
+        let x = f32::from(position.x);
+        let y = f32::from(position.y);
+        scrollbar_hit(x, right, SCROLLBAR_WIDTH) && y >= thumb_top && y <= thumb_top + thumb_height
+    }
+
+    /// Move the thumb so `grab` stays under the pointer.
+    fn scrollbar_scroll_to(&mut self, pointer: Point<Pixels>, grab: f32) {
+        let Some((bounds, _, thumb_height, history)) = self.scrollbar_geometry() else {
+            return;
+        };
+        let offset = scrollbar_offset(
+            f32::from(pointer.y),
+            f32::from(bounds.origin.y),
+            f32::from(bounds.size.height),
+            thumb_height,
+            grab,
+            history,
+        );
+        if let Some(session) = &self.session {
+            session.scroll_to(offset);
+        }
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(window, cx);
+        cx.emit(PaneEvent::Activated);
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let plain = !(event.modifiers.control
+            || event.modifiers.platform
+            || event.modifiers.shift
+            || event.modifiers.alt);
+        // The band overlays the last column, so a modified click (Ctrl for a
+        // link, Shift to extend) always goes to the terminal instead.
+        if plain && let Some((bounds, thumb_top, thumb_height, _)) = self.scrollbar_geometry() {
+            let x = f32::from(event.position.x);
+            let right = f32::from(bounds.origin.x + bounds.size.width);
+            if x >= right - SCROLLBAR_WIDTH {
+                let pointer = f32::from(event.position.y);
+                let on_thumb = pointer >= thumb_top && pointer <= thumb_top + thumb_height;
+                let grab = if on_thumb {
+                    pointer - thumb_top
+                } else {
+                    thumb_height / 2.0
+                };
+                self.scrollbar_grab = Some(grab);
+                self.scrollbar.set_dragging(true);
+                if !on_thumb {
+                    self.scrollbar_scroll_to(event.position, grab);
+                }
+                self.selecting = false;
+                self.click_cell = None;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+        let Some((row, col, right_half)) = self.hit_cell(event.position) else {
+            return;
+        };
+        let (modes, display_offset, history_size) = self
+            .frame
+            .as_ref()
+            .map(|frame| (frame.modes, frame.display_offset, frame.history_size))
+            .unwrap_or_default();
+        if (event.modifiers.control || event.modifiers.platform)
+            && let Some(url) = self
+                .frame
+                .as_deref()
+                .and_then(|frame| link_at(frame, row, col))
+        {
+            cx.open_url(&url);
+            return;
+        }
+        if modes.mouse_reporting() {
+            if let Some(button) = translate_mouse_button(event.button)
+                && let Some(bytes) = encode_mouse(
+                    button,
+                    MouseKind::Press,
+                    col as u16,
+                    row as u16,
+                    translate_modifiers(event.modifiers),
+                    modes,
+                )
+            {
+                session.write_pointer(bytes);
+            }
+            self.selecting = false;
+            self.click_cell = None;
+            cx.stop_propagation();
+            return;
+        }
+        let content_row = Selection::viewport_row(row, display_offset, history_size);
+        if event.modifiers.shift
+            && let Some(selection) = self.selection.as_mut()
+        {
+            selection.end = (content_row, col);
+            self.selecting = true;
+            self.click_cell = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        match event.click_count {
+            2 => {
+                if let Some((start, end)) = self
+                    .frame
+                    .as_deref()
+                    .and_then(|frame| word_bounds(frame, row, col))
+                {
+                    self.selection = Some(Selection {
+                        start: (content_row, start),
+                        end: (content_row, end),
+                    });
+                }
+                self.selecting = false;
+                self.click_cell = None;
+            }
+            3 => {
+                if let Some((start, end)) = self
+                    .frame
+                    .as_deref()
+                    .and_then(|frame| line_bounds(frame, row))
+                {
+                    self.selection = Some(Selection {
+                        start: (content_row, start),
+                        end: (content_row, end),
+                    });
+                }
+                self.selecting = false;
+                self.click_cell = None;
+            }
+            _ => {
+                self.selection = Some(Selection {
+                    start: (content_row, col),
+                    end: (content_row, col),
+                });
+                self.selecting = true;
+                self.click_cell = Some((row, col, right_half));
+            }
+        }
+        cx.notify();
+        cx.stop_propagation();
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hovered = self.scrollbar_grab.is_none() && self.scrollbar_hover_at(event.position);
+        if self.scrollbar.set_hovered(hovered) {
+            cx.notify();
+        }
+        if let Some(grab) = self.scrollbar_grab {
+            self.scrollbar_scroll_to(event.position, grab);
+            cx.notify();
+            return;
+        }
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        if modes.mouse_reporting() {
+            let motion = match event.pressed_button.and_then(translate_mouse_button) {
+                Some(button) => Some((button, MouseKind::Drag)),
+                // DECSET 1003 also reports motion with no button held.
+                None if modes.mouse_mode == cob_term::MouseMode::Motion => {
+                    Some((TermMouseButton::Left, MouseKind::Motion))
+                }
+                None => None,
+            };
+            if let Some((button, kind)) = motion
+                && let Some((row, col, _)) = self.hit_cell(event.position)
+                && let Some(session) = &self.session
+                && let Some(bytes) = encode_mouse(
+                    button,
+                    kind,
+                    col as u16,
+                    row as u16,
+                    translate_modifiers(event.modifiers),
+                    modes,
+                )
+            {
+                session.write_pointer(bytes);
+            }
+            return;
+        }
+        if !self.selecting {
+            return;
+        }
+        if let Some((row, col, _)) = self.hit_cell(event.position)
+            && let Some(frame) = self.frame.as_ref()
+        {
+            let content_row =
+                Selection::viewport_row(row, frame.display_offset, frame.history_size);
+            if let Some(selection) = self.selection.as_mut()
+                && selection.end != (content_row, col)
+            {
+                selection.end = (content_row, col);
+                self.click_cell = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.scrollbar_grab.take().is_some() {
+            self.scrollbar.set_dragging(false);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        if modes.mouse_reporting() {
+            if let Some(button) = translate_mouse_button(event.button)
+                && let Some((row, col, _)) = self.hit_cell(event.position)
+                && let Some(session) = &self.session
+                && let Some(bytes) = encode_mouse(
+                    button,
+                    MouseKind::Release,
+                    col as u16,
+                    row as u16,
+                    translate_modifiers(event.modifiers),
+                    modes,
+                )
+            {
+                session.write_pointer(bytes);
+            }
+            self.selecting = false;
+            self.click_cell = None;
+            return;
+        }
+        self.selecting = false;
+        let click = self.click_cell.take();
+        let single = self
+            .selection
+            .is_some_and(|selection| selection.start == selection.end);
+        // A plain click (no drag, no modifiers) inside the shell's editable
+        // line moves its caret there, like Ghostty's click-to-move.
+        if let Some((row, col, right_half)) = click
+            && single
+            && event.click_count == 1
+            && !event.modifiers.control
+            && !event.modifiers.alt
+            && !event.modifiers.shift
+            && !event.modifiers.platform
+            && self.ime_preedit.is_empty()
+            && self.exit.is_none()
+        {
+            self.move_caret_to(row, col, right_half);
+        }
+        // A single-cell selection is only the press anchor, never text the
+        // user asked to keep.
+        if single && self.selection.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// A drag may end outside the pane. The regular mouse-up listener only runs
+    /// while the pane is hovered, so finish the gesture here as well.
+    fn on_mouse_up_out(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scrollbar_grab.take().is_some() {
+            self.scrollbar.set_dragging(false);
+        }
+        self.selecting = false;
+        self.click_cell = None;
+        if self
+            .selection
+            .is_some_and(|selection| selection.start == selection.end)
+            && self.selection.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    /// Move the shell line editor's caret to a clicked cell by sending it the
+    /// arrow presses it already understands. This is what makes clicking
+    /// inside the command line work for PowerShell, bash, zsh and cmd; the
+    /// shell clamps the motion at its own buffer edges.
+    fn move_caret_to(&mut self, row: usize, col: usize, right_half: bool) {
+        let Some(frame) = self.frame.as_deref() else {
+            return;
+        };
+        let Some((forward, steps)) = caret_move(frame, row, col, right_half) else {
+            return;
+        };
+        let key = if forward { Key::Right } else { Key::Left };
+        let Some(arrow) = encode_key(key, Modifiers::NONE, frame.modes) else {
+            return;
+        };
+        let mut bytes = Vec::with_capacity(arrow.len() * steps);
+        for _ in 0..steps {
+            bytes.extend_from_slice(&arrow);
+        }
+        if let Some(session) = &self.session {
+            session.write_pointer(bytes);
+        }
+    }
+
+    fn on_aux_mouse_down(
+        &mut self,
+        button: TermMouseButton,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(window, cx);
+        cx.emit(PaneEvent::Activated);
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        if !modes.mouse_reporting() {
+            return;
+        }
+        let Some((row, col, _)) = self.hit_cell(event.position) else {
+            return;
+        };
+        if let Some(session) = &self.session
+            && let Some(bytes) = encode_mouse(
+                button,
+                MouseKind::Press,
+                col as u16,
+                row as u16,
+                translate_modifiers(event.modifiers),
+                modes,
+            )
+        {
+            session.write_pointer(bytes);
+        }
+    }
+
+    fn on_aux_mouse_up(
+        &mut self,
+        button: TermMouseButton,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        if !modes.mouse_reporting() {
+            return;
+        }
+        let Some((row, col, _)) = self.hit_cell(event.position) else {
+            return;
+        };
+        if let Some(session) = &self.session
+            && let Some(bytes) = encode_mouse(
+                button,
+                MouseKind::Release,
+                col as u16,
+                row as u16,
+                translate_modifiers(event.modifiers),
+                modes,
+            )
+        {
+            session.write_pointer(bytes);
+        }
+    }
+
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = true;
+        self.focus.focus(window, cx);
+        if !self.search_query.is_empty() {
+            self.request_search(cx);
+        }
+        cx.notify();
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = false;
+        self.search_query.clear();
+        self.search_matches.clear();
+        self.search_index = 0;
+        self.selection = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn request_search(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if self.search_query.is_empty() {
+            self.search_matches.clear();
+            self.search_index = 0;
+            self.selection = None;
+        } else {
+            session.search(self.search_query.clone(), 2000);
+        }
+        cx.notify();
+    }
+
+    fn apply_search_results(
+        &mut self,
+        snapshot: cob_session::SearchSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.search_open || snapshot.query != self.search_query {
+            return;
+        }
+        self.search_matches = snapshot.matches;
+        if self.search_matches.is_empty() {
+            self.search_index = 0;
+            self.selection = None;
+            cx.notify();
+            return;
+        }
+        self.search_index = self.search_index.min(self.search_matches.len() - 1);
+        self.focus_search_match();
+        cx.notify();
+    }
+
+    fn focus_search_match(&mut self) {
+        let Some(hit) = self.search_matches.get(self.search_index).copied() else {
+            return;
+        };
+        let Some(frame) = self.frame.clone() else {
+            return;
+        };
+        let offset = match_scroll_offset(&frame, hit);
+        if offset != frame.display_offset
+            && let Some(session) = &self.session
+        {
+            session.scroll_to(offset);
+        }
+        self.selection = selection_for_match(&frame, hit, offset);
+    }
+
+    fn step_search(&mut self, forward: bool) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        self.search_index = if forward {
+            (self.search_index + 1) % self.search_matches.len()
+        } else {
+            (self.search_index + self.search_matches.len() - 1) % self.search_matches.len()
+        };
+        self.focus_search_match();
+    }
+
+    fn search_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let count = if self.search_matches.is_empty() {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", self.search_index + 1, self.search_matches.len())
+        };
+        let enabled = !self.search_matches.is_empty();
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let background = cx.theme().background;
+        let empty = self.search_query.is_empty();
+        let query = if empty {
+            SharedString::from("搜索终端内容")
+        } else {
+            SharedString::from(self.search_query.clone())
+        };
+        let query_color = if empty { muted } else { cx.theme().foreground };
+        gpui_kit::component::h_flex()
+            .id("v1-term-search")
+            .occlude()
+            .absolute()
+            .top(px(8.0))
+            .right(px(12.0))
+            .gap_1()
+            .items_center()
+            .p_1()
+            .rounded_md()
+            .bg(background)
+            .border_1()
+            .border_color(border)
+            .child(
+                gpui_kit::component::h_flex()
+                    .w(px(240.0))
+                    .h(px(24.0))
+                    .px_1()
+                    .gap(px(1.0))
+                    .items_center()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(border)
+                    .child(Label::new(query).text_sm().text_color(query_color))
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(cx.theme().primary)),
+            )
+            .child(Label::new(count).text_xs().text_color(muted))
+            .child(
+                Button::new("v1-term-search-prev")
+                    .ghost()
+                    .xsmall()
+                    .label("↑")
+                    .disabled(!enabled)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.step_search(false);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("v1-term-search-next")
+                    .ghost()
+                    .xsmall()
+                    .label("↓")
+                    .disabled(!enabled)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.step_search(true);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("v1-term-search-close")
+                    .ghost()
+                    .xsmall()
+                    .label("×")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_search(window, cx))),
+            )
+            .into_any_element()
+    }
+
     fn on_wake(&mut self, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             return;
@@ -485,55 +1337,13 @@ impl TerminalPane {
         if let Some(frame) = session.frames().take() {
             self.frame = Some(frame);
         }
-        let mut changed = false;
-        while let Ok(event) = session.events().try_recv() {
-            match event {
-                SessionEvent::Clipboard(text) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
-                SessionEvent::Bell => {
-                    self.bell_until = Some(Instant::now() + Duration::from_millis(140));
-                }
-                SessionEvent::Meta => {
-                    changed = true;
-                }
-                SessionEvent::Exited { code } => {
-                    self.exit = Some(code);
-                    changed = true;
-                }
-                SessionEvent::Error(message) => {
-                    log::warn!("terminal session error: {message}");
-                }
-                _ => {}
-            }
+        if let Some(frame) = self.frame.as_ref() {
+            self.note_focus_mode(frame.modes.focus_events);
         }
-
-        // A finished turn raises one event so the shell can notify about a
-        // background tab. A visible pane acknowledges it immediately; the
-        // event still fires first, and the shell's visibility check keeps it
-        // from notifying.
-        let meta = session.meta();
-        if meta.finished_unread && !self.finished_unread {
-            self.finished_unread = true;
-            let agent = meta
-                .agent
-                .as_ref()
-                .map(|agent| agent.name.clone())
-                .unwrap_or_else(|| self.base_title.to_string());
-            cx.emit(PaneEvent::Finished {
-                agent: SharedString::from(agent),
-            });
-        } else if !meta.finished_unread {
-            self.finished_unread = false;
-        }
-        if self.visible && meta.finished_unread {
-            session.mark_seen();
-        }
-
+        // Session events are drained by their own task; a frame wake only has
+        // to refresh the picture and the finished-turn latch.
+        self.sync_finished(cx);
         cx.notify();
-        if changed {
-            cx.emit(PaneEvent::Changed);
-        }
     }
 
     fn restart(&mut self, cx: &mut Context<Self>) {
@@ -542,30 +1352,50 @@ impl TerminalPane {
         self.connecting = false;
         self.connect_error = None;
         self.finished_unread = false;
+        self.selection = None;
+        self.selecting = false;
+        self.scrollbar_grab = None;
+        self.scrollbar = ScrollbarBase::default();
+        self.search_open = false;
+        self.search_query.clear();
+        self.search_matches.clear();
+        self.search_index = 0;
+        self.reported_focus = None;
+        self.focus_events_on = false;
         self.last_grid.set(None);
         *self.paint_cache.borrow_mut() = TerminalPaintCache::default();
         match self.transport.clone() {
             Transport::Local { cwd } => {
                 let (session, task) = Self::start_session(&cwd, self.palette, cx);
+                let events = Self::events_task(&session, cx);
                 session.set_visible(self.visible);
                 self.base_title = SharedString::from(session.label().to_string());
                 self.session = Some(session);
                 self._task = task;
+                self._events_task = Some(events);
             }
             Transport::Remote { .. } => {
                 self.session = None;
                 self.connecting = true;
                 self._task = Self::start_remote(&self.transport, self.palette, cx);
+                self._events_task = None;
             }
         }
         cx.notify();
         cx.emit(PaneEvent::Changed);
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // A key the IME owns never arrives here; typed text reaches the pane
-        // through `ElementInputHandler` below.
+        // through `ElementInputHandler` below. Enter also arrives with
+        // `prefer_character_input` (it has a WM_CHAR), but while search is open
+        // it means "next match", not a character.
         if event.prefer_character_input {
+            if self.search_open && event.keystroke.key == "enter" {
+                self.step_search(!event.keystroke.modifiers.shift);
+                cx.notify();
+                cx.stop_propagation();
+            }
             return;
         }
         let keystroke = &event.keystroke;
@@ -575,6 +1405,64 @@ impl TerminalPane {
             alt: keystroke.modifiers.alt,
             meta: keystroke.modifiers.platform,
         };
+
+        if mods.ctrl && !mods.shift && !mods.alt && !mods.meta && keystroke.key == "f" {
+            self.open_search(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // While the search bar is open it owns the keyboard: typed text reaches
+        // `replace_text_in_range` through WM_CHAR, and everything else is
+        // navigation instead of shell input.
+        if self.search_open {
+            match keystroke.key.as_str() {
+                "escape" => {
+                    self.close_search(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" => {
+                    self.step_search(!mods.shift);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" => {
+                    self.step_search(false);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "down" => {
+                    self.step_search(true);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "backspace" => {
+                    if self.search_query.pop().is_some() {
+                        self.request_search(cx);
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "v" if mods.ctrl && mods.shift => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.search_query.push_str(&text);
+                        self.request_search(cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+            if is_plain_text_key(keystroke, &mods) {
+                return;
+            }
+            cx.stop_propagation();
+            return;
+        }
 
         // While a remote connection is still opening there is no session to
         // write to; the pane shows its connecting state.
@@ -592,9 +1480,16 @@ impl TerminalPane {
             cx.stop_propagation();
             return;
         }
-        // Ctrl+Shift+C: copy the selection. v1 has no terminal selection yet;
-        // the chord is consumed so it cannot reach the shell as Ctrl+C.
+        // Ctrl+Shift+C: copy the selection. The chord is consumed so it cannot
+        // reach the shell as Ctrl+C.
         if mods.ctrl && mods.shift && keystroke.key == "c" {
+            let text = self.frame.as_deref().and_then(|frame| {
+                self.selection
+                    .and_then(|selection| selected_text(frame, selection))
+            });
+            if let Some(text) = text {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
             cx.stop_propagation();
             return;
         }
@@ -626,24 +1521,28 @@ impl TerminalPane {
                 match keystroke.key.as_str() {
                     "up" => {
                         session.scroll(1);
+                        self.selection = None;
                         cx.stop_propagation();
                         cx.notify();
                         return;
                     }
                     "down" => {
                         session.scroll_to_bottom();
+                        self.selection = None;
                         cx.stop_propagation();
                         cx.notify();
                         return;
                     }
                     "pageup" => {
                         session.scroll(rows.saturating_sub(1).max(1));
+                        self.selection = None;
                         cx.stop_propagation();
                         cx.notify();
                         return;
                     }
                     "pagedown" => {
                         session.scroll(-rows.saturating_sub(1).max(1));
+                        self.selection = None;
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -657,20 +1556,15 @@ impl TerminalPane {
         let Some((key, mods)) = translate_key(keystroke) else {
             return;
         };
+        let had_selection = self.selection.is_some();
         if let Some(bytes) = encode_key(key, mods, modes) {
             session.write(bytes);
+            self.selection = None;
+            if had_selection {
+                cx.notify();
+            }
         }
         cx.stop_propagation();
-    }
-
-    fn on_mouse_down(
-        &mut self,
-        _event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.focus.focus(window, cx);
-        cx.emit(PaneEvent::Activated);
     }
 
     fn on_wheel(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -690,7 +1584,27 @@ impl TerminalPane {
         if lines == 0 {
             return;
         }
-        if modes.alternate_screen {
+        if modes.mouse_reporting() {
+            // One notch is one button event whatever line distance the platform
+            // reports; only the direction matters.
+            let button = if lines > 0 {
+                TermMouseButton::WheelUp
+            } else {
+                TermMouseButton::WheelDown
+            };
+            if let Some((row, col, _)) = self.hit_cell(event.position)
+                && let Some(bytes) = encode_mouse(
+                    button,
+                    MouseKind::Press,
+                    col as u16,
+                    row as u16,
+                    Modifiers::NONE,
+                    modes,
+                )
+            {
+                session.write_pointer(bytes);
+            }
+        } else if modes.alternate_screen {
             // Full-screen programs have no scrollback of their own; turn the
             // wheel into cursor keys, like xterm's alternateScroll.
             let key = if lines > 0 { Key::Up } else { Key::Down };
@@ -753,19 +1667,41 @@ impl Render for TerminalPane {
                 .into_any_element();
         }
 
+        let window_id = window.window_handle().window_id();
+        if self.focus_watch.as_ref().map(|(id, _)| *id) != Some(window_id) {
+            let handle = self.focus.clone();
+            self.focus_watch = Some((
+                window_id,
+                FocusWatch {
+                    _focus: cx.on_focus(&handle, window, |this, window, _cx| {
+                        this.sync_session_focus(window);
+                    }),
+                    _blur: cx.on_blur(&handle, window, |this, window, _cx| {
+                        this.sync_session_focus(window);
+                    }),
+                    _activation: cx.observe_window_activation(window, |this, window, _cx| {
+                        this.sync_session_focus(window);
+                    }),
+                },
+            ));
+        }
+        self.sync_session_focus(window);
+
         let font = Font {
             family: cx.theme().mono_font_family.clone(),
             ..Default::default()
         };
         let font_size = self.font_size;
         let (cell_width, line_height) = metrics(window, &font, font_size);
-        let padding = px(4.0);
+        self.cell_size.set(Some((cell_width, line_height)));
+        let padding = px(TERMINAL_PADDING);
         let palette = self.palette;
         let frame = self
             .frame
             .clone()
             .unwrap_or_else(|| Arc::new(Frame::empty(120, 32)));
 
+        let blink_active = self.blink_active();
         let element = TerminalElement {
             frame,
             font,
@@ -774,8 +1710,10 @@ impl Render for TerminalPane {
             line_height,
             padding,
             palette,
-            selection: None,
-            selection_bg: 0,
+            selection: self.selection,
+            selection_bg: crate::palette::selection_fill(cx.theme()),
+            cursor_shown: !blink_active || self.cursor_blink_shown,
+            cursor_hollow: !self.view_focused,
             frosted: false,
             behind: None,
             cache: self.paint_cache.clone(),
@@ -783,10 +1721,47 @@ impl Render for TerminalPane {
             suggestion: None,
         };
 
+        // The thumb is read from the live frame; the terminal element owns the
+        // frame only for painting.
+        let dragging = self.scrollbar_grab.is_some();
+        self.scrollbar.set_dragging(dragging);
+        let hovered = !dragging
+            && window.is_window_hovered()
+            && self.scrollbar_hover_at(window.mouse_position());
+        self.scrollbar.set_hovered(hovered);
+        let scrollbar = self
+            .scrollbar
+            .is_visible()
+            .then(|| {
+                self.frame
+                    .as_ref()
+                    .filter(|frame| !frame.modes.mouse_reporting() && !frame.modes.alternate_screen)
+                    .and_then(|frame| {
+                        scrollbar_thumb(frame.history_size, frame.display_offset, frame.rows)
+                    })
+            })
+            .flatten()
+            .map(|(top, height)| {
+                let color = if dragging {
+                    cx.theme().scrollbar_thumb_hover
+                } else {
+                    cx.theme().scrollbar_thumb
+                };
+                div()
+                    .absolute()
+                    .top(relative(top))
+                    .right(px(0.0))
+                    .w(px(SCROLLBAR_WIDTH))
+                    .h(relative(height))
+                    .rounded_full()
+                    .bg(color)
+            });
+
         let entity = cx.entity();
         let focus = self.focus.clone();
         let session = self.session.clone();
         let last_grid = self.last_grid.clone();
+        let painted_bounds = self.painted_bounds.clone();
         let accent = cx.theme().primary;
         let bell = self.bell_until.is_some_and(|until| until > Instant::now());
         let preedit = self.ime_preedit.clone();
@@ -800,12 +1775,40 @@ impl Render for TerminalPane {
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event, window, cx| {
+                    this.on_aux_mouse_down(TermMouseButton::Right, event, window, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, event, window, cx| {
+                    this.on_aux_mouse_up(TermMouseButton::Right, event, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, event, window, cx| {
+                    this.on_aux_mouse_down(TermMouseButton::Middle, event, window, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, event, window, cx| {
+                    this.on_aux_mouse_up(TermMouseButton::Middle, event, window, cx);
+                }),
+            )
             .on_scroll(cx.listener(Self::on_wheel))
             .child(element)
             .child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
+                        painted_bounds.set(Some(bounds));
                         window.handle_input(
                             &focus,
                             ElementInputHandler::new(bounds, entity.clone()),
@@ -830,11 +1833,53 @@ impl Render for TerminalPane {
                                 }
                             });
                         }
+                        // A grabbed thumb keeps following the pointer after it
+                        // leaves the pane; the per-element move events stop at
+                        // the hitbox edge, the platform does not.
+                        if dragging {
+                            window.on_mouse_event({
+                                let entity = entity.clone();
+                                move |event: &MouseUpEvent, phase, _, cx| {
+                                    if phase != DispatchPhase::Bubble {
+                                        return;
+                                    }
+                                    entity.update(cx, |this, cx| {
+                                        if this.pointer_inside(event.position) {
+                                            return;
+                                        }
+                                        if this.scrollbar_grab.take().is_some() {
+                                            this.scrollbar.set_dragging(false);
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            });
+                            window.on_mouse_event({
+                                let entity = entity.clone();
+                                move |event: &MouseMoveEvent, phase, _, cx| {
+                                    if phase != DispatchPhase::Bubble {
+                                        return;
+                                    }
+                                    let position = event.position;
+                                    entity.update(cx, |this, cx| {
+                                        if this.pointer_inside(position) {
+                                            return;
+                                        }
+                                        if let Some(grab) = this.scrollbar_grab {
+                                            this.scrollbar_scroll_to(position, grab);
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            });
+                        }
                     },
                 )
                 .absolute()
                 .inset_0(),
             )
+            .when_some(scrollbar, |this, bar| this.child(bar))
+            .children(self.search_open.then(|| self.search_card(cx)))
             .children(bell.then(|| div().absolute().inset_0().border_1().border_color(accent)))
             .children((!preedit.is_empty()).then(|| {
                 div()
@@ -943,6 +1988,26 @@ impl EntityInputHandler for TerminalPane {
         cx: &mut Context<Self>,
     ) {
         let preedit_drawn = !self.ime_preedit.is_empty();
+        if self.search_open {
+            // On Windows Enter can reach the pane as committed text instead of
+            // a key; in search mode it steps to the next match.
+            if text.contains(['\r', '\n']) {
+                self.step_search(true);
+                self.ime_preedit.clear();
+                self.ime_selection = None;
+                cx.notify();
+                return;
+            }
+            let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
+            if !text.is_empty() {
+                self.search_query.push_str(&text);
+                self.request_search(cx);
+            }
+            self.ime_preedit.clear();
+            self.ime_selection = None;
+            cx.notify();
+            return;
+        }
         if !text.is_empty()
             && let Some(session) = &self.session
         {
@@ -1079,4 +2144,22 @@ fn translate_key(keystroke: &gpui_kit::Keystroke) -> Option<(Key, Modifiers)> {
         return Some((Key::Char(ch), mods));
     }
     Some((base, mods))
+}
+
+fn translate_mouse_button(button: MouseButton) -> Option<TermMouseButton> {
+    match button {
+        MouseButton::Left => Some(TermMouseButton::Left),
+        MouseButton::Middle => Some(TermMouseButton::Middle),
+        MouseButton::Right => Some(TermMouseButton::Right),
+        _ => None,
+    }
+}
+
+fn translate_modifiers(modifiers: gpui_kit::Modifiers) -> Modifiers {
+    Modifiers {
+        shift: modifiers.shift,
+        ctrl: modifiers.control,
+        alt: modifiers.alt,
+        meta: modifiers.platform,
+    }
 }

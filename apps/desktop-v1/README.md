@@ -185,10 +185,31 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 - **panic 日志**：`main` 安装 panic hook，把消息与 backtrace 追加到状态目录的 `panic.log`（Windows GUI 子系统没有可用的 stderr）。
 - **自动化**：`cargo fmt --all -- --check`、`cargo clippy -p cobdeck-v1 --no-deps -- -D warnings`、`cargo test -p cobdeck-v1`（48 项）、`check-layers.ps1` 通过。
 
+## 验证记录（2026-12-04，P3 第一段：选区、滚动条、鼠标上报、链接）
+
+- **选区与复制**：拖选、双击选词、三击选行、Shift+点击扩展；选区锚点按 scrollback 行保存，滚动和输出后仍指向同一段文本；`Ctrl+Shift+C` 复制（行尾空白逐行裁掉，宽字符只取一次）。发送按键或滚动历史时清除选区。
+- **滚动条**：悬停显示、拖动拇指、点击轨道跳转；拖动离开 pane 后仍跟随指针，直到松开。alternate screen 与鼠标上报程序不显示滚动条。
+- **鼠标上报**：按下/拖动/释放/滚轮经 `encode_mouse` 发给程序，覆盖 DECSET 1000/1002/1003；程序上报时不再启动选区。
+- **focus events**：DECSET 1004 在点击、键盘焦点变化与窗口激活之间发送一次切换，程序在已聚焦时开启该模式仍会补发 focus-in。
+- **链接**：OSC 8 优先，其次行内 `http(s)://`；`Ctrl+点击` 用系统浏览器打开。
+- **共享实现**：选区文本、URL 命中、词/行边界、滚动条几何与 `ScrollbarBase` 移入 `cob-terminal-ui`，0.x `TerminalView` 改为引用同一份实现。
+- **终端内搜索**：`Ctrl+F` 打开搜索条；输入即时搜索（`SessionHandle::search`，上限 2000），`Enter`/`↓` 下一个、`Shift+Enter`/`↑` 上一个、`Esc` 关闭；当前匹配高亮并自动滚入视口，显示 `当前/总数`。搜索期间键盘留在 pane 内，由 pane 自己处理编辑与导航。
+- **事件消费**：`Meta` 与 `Search` 不经过帧 wake；pane 改为独立 events task 消费 `SessionHandle::events()`，修复 1.0 收不到搜索与后台元数据事件的问题。
+- **点击定位**：在 shell 正在读取的输入行上单击（无拖动、无修饰键）时发送 Left/Right，shell 把光标移到点击列；双击/三击/拖动/鼠标上报程序不触发。
+- **光标形状/闪烁**：按 `frame.cursor.shape` 绘制 Block/Underline/Beam，未聚焦 pane 画空心块；程序请求闪烁且 pane 聚焦时按 600 ms 周期重绘，稳定光标不重绘。
+- **验证**：`cargo test -p cob-terminal-ui`（19 项）、`cargo test -p cobdeck-v1`（48 项）、`cargo test -p cobdeck terminal_view`（35 项）、`cobdeck-v1` 严格 clippy、`check-layers` 通过；真实窗口在 PowerShell 提示行拖选后出现蓝色选区（`target\v1-p3-smoke\selected3.png`），`Ctrl+F` 输入 `PS` 后显示 `1/1` 且匹配文本高亮（`target\v1-p3-smoke4\crop.png`）。点击定位/闪烁的自动复测受本机 IME 与 SendKeys 影响未完成，列入真实窗口回归。
+
+## 验证记录（2026-12-04，ELY 风格顶栏与右侧面板）
+
+- **顶栏**：标签行只保留标签；命令面板、主题、右侧面板开关、设置移到标题栏，侧栏开关在标题栏最左；新建终端 `+` 保留在标签行末尾；窗口按钮保留 `WindowControlArea`（最小/最大/关闭的系统行为）。`TitleBar` 的整条拖动区在 Windows 上会让子按钮拿到 HTCAPTION、点击被系统吞掉，因此标题栏改为自绘：只有品牌/路径与两块按钮之间的空白承担 `WindowControlArea::Drag`，按钮保持 client 区域；`Window::start_window_move` 在 Windows 是空实现，不能用来拖窗。
+- **右侧面板**：DockArea 换成自绘的三个标签 + 左边缘 splitter；省略号菜单与其 Zoom In 一并删除；宽度/可见性仍写入 `layouts.json`。GIT 标签切换已在真实窗口截图验证。
+- **真实窗口验证**：按住标题栏中段拖动，窗口从 `829,454` 移到 `529,729`（跟手）；标题栏设置齿轮打开设置、右侧面板开关隐藏面板；标签行末尾 `+` 新建了第二个终端标签。构建、clippy、48 项单测、分层检查通过。
+- **gpui-kit 版本**：0.11（依赖 gpui-fast 0.1.19）。0.12.0 已发布但要求 gpui-fast 0.1.20，且其 DockArea 仍绘制同样的省略号菜单；升级需要连同 0.x 与 `cob-terminal-ui` 的 `=0.1.19` 一起迁移，作为独立任务处理。
+
 ## 尚未实现（明确的 1.0 边界）
 
 - 后台主机工作区仍以导航列表显示，尚未提供活动主机同等的分组头和右键菜单；
-- 终端选区/复制、鼠标上报、滚动条、链接、终端内搜索（P3）；
+- 复制即选设置、文件拖入终端插入路径、终端字体族与每窗口缩放（P3 剩余；选区/复制、滚动条、鼠标上报、focus events、链接、终端内搜索、点击定位与光标形状/闪烁已完成）；
 - 毛玻璃背景与 `FrameBudget` P95 自动降级（P6 剩余；状态动效的 reduced-motion 已接入）；
 - 中英文切换（P6 剩余；第一版界面文案为中文，gpui-kit 自带文案仍为英文）。
 

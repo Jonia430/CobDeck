@@ -32,6 +32,21 @@ fn to_rgb(color: Hsla) -> Rgb {
     )
 }
 
+/// The fill behind selected terminal cells. gpui-kit's `selection` token can
+/// be translucent; the grid paints an opaque `u32`, so blend it over the pane
+/// background first. This keeps the selection readable on both themes.
+pub fn selection_fill(theme: &Theme) -> u32 {
+    let selection = Rgba::from(theme.selection);
+    let background = Rgba::from(theme.background);
+    let alpha = selection.a.clamp(0.0, 1.0);
+    let blend = |fg: f32, bg: f32| {
+        ((fg * alpha + bg * (1.0 - alpha)).clamp(0.0, 1.0) * 255.0).round() as u32
+    };
+    (blend(selection.r, background.r) << 16)
+        | (blend(selection.g, background.g) << 8)
+        | blend(selection.b, background.b)
+}
+
 pub fn terminal_palette(theme: &Theme) -> Palette {
     let ansi = if theme.is_dark() {
         DARK_ANSI
