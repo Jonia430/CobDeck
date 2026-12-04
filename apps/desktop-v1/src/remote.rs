@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::i18n::tr;
 use cob_secret::SecretString;
 use cob_ssh::{SshAuth, SshConfig, SshControl, SshSession};
 
@@ -110,7 +111,7 @@ pub(crate) async fn connect(config: SshConfig) -> Result<RemoteStart, String> {
         cob_ssh::connect_session(config.clone()),
     )
     .await
-    .map_err(|_| "SSH 连接超时".to_string())?
+    .map_err(|_| tr("SSH 连接超时").to_string())?
     .map_err(|error| format!("{error:#}"))?;
     let control = session.control.clone();
     let shell_control = control.clone();
@@ -124,10 +125,10 @@ pub(crate) async fn connect(config: SshConfig) -> Result<RemoteStart, String> {
     let pwd = match pwd {
         Ok(Ok(output)) => output.stdout_text().trim().to_string(),
         Ok(Err(error)) => return Err(format!("{error:#}")),
-        Err(_) => return Err("读取远程目录超时".to_string()),
+        Err(_) => return Err(tr("读取远程目录超时").to_string()),
     };
     if !pwd.starts_with('/') {
-        return Err("远程 pwd 没有返回绝对路径".to_string());
+        return Err(tr("远程 pwd 没有返回绝对路径").to_string());
     }
     Ok(RemoteStart {
         session,

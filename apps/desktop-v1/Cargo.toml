@@ -42,6 +42,9 @@ cob-fs.workspace = true
 cob-git.workspace = true
 dirs.workspace = true
 anyhow.workspace = true
+# Runtime UI locale; the same crate gpui-kit uses for component copy, so
+# `set_locale` switches both in one call.
+rust-i18n.workspace = true
 async-channel.workspace = true
 tokio.workspace = true
 serde.workspace = true

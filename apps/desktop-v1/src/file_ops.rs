@@ -9,6 +9,9 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{IntoElement, Render, SharedString, Window, div};
 
+use crate::i18n::tr;
+use cob_agent::ShellKind;
+
 /// Files copied or cut in the FILES panel.
 ///
 /// The clipboard belongs to one backend: a local path copied in a local
@@ -108,24 +111,24 @@ pub(crate) fn is_within(path: &str, ancestor: &str) -> bool {
 pub(crate) fn validate_component(name: &str, remote: bool) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("名称不能为空".into());
+        return Err(tr("名称不能为空"));
     }
     if name == "." || name == ".." {
-        return Err("名称不能是 . 或 ..".into());
+        return Err(tr("名称不能是 . 或 .."));
     }
     if name.chars().any(char::is_control) {
-        return Err("名称包含控制字符".into());
+        return Err(tr("名称包含控制字符"));
     }
     if remote {
         if name.contains('/') {
-            return Err("名称不能包含 /".into());
+            return Err(tr("名称不能包含 /"));
         }
         Ok(())
     } else {
         if name.contains('/') || name.contains('\\') {
-            return Err("名称不能包含路径分隔符".into());
+            return Err(tr("名称不能包含路径分隔符"));
         }
-        cob_fs::validate_name(name).map_err(|_| "名称不符合文件系统规则".to_string())
+        cob_fs::validate_name(name).map_err(|_| tr("名称不符合文件系统规则").to_string())
     }
 }
 
@@ -134,7 +137,7 @@ pub(crate) fn validate_component(name: &str, remote: bool) -> Result<(), String>
 pub(crate) fn validate_rel_path(raw: &str, remote: bool) -> Result<String, String> {
     let raw = raw.trim();
     if raw.is_empty() {
-        return Err("路径不能为空".into());
+        return Err(tr("路径不能为空"));
     }
     let text = if remote {
         raw.to_string()
@@ -142,7 +145,7 @@ pub(crate) fn validate_rel_path(raw: &str, remote: bool) -> Result<String, Strin
         raw.replace('\\', "/")
     };
     if text.starts_with('/') {
-        return Err("请输入工作区内的相对路径".into());
+        return Err(tr("请输入工作区内的相对路径"));
     }
     let mut parts = Vec::new();
     for part in text.split('/') {
@@ -150,13 +153,13 @@ pub(crate) fn validate_rel_path(raw: &str, remote: bool) -> Result<String, Strin
             continue;
         }
         if part == ".." {
-            return Err("路径不能包含 ..".into());
+            return Err(tr("路径不能包含 .."));
         }
         validate_component(part, remote)?;
         parts.push(part);
     }
     if parts.is_empty() {
-        return Err("路径不能为空".into());
+        return Err(tr("路径不能为空"));
     }
     Ok(parts.join("/"))
 }
@@ -182,6 +185,66 @@ pub(crate) fn copy_name(name: &str, attempt: usize) -> String {
         Some((stem, extension)) if !stem.is_empty() => format!("{stem}{suffix}.{extension}"),
         _ => format!("{name}{suffix}"),
     }
+}
+
+/// The shell family a local pane starts on this platform. `cob-session`
+/// prefers PowerShell on Windows, so path quoting follows PowerShell rules
+/// there; every non-Windows local shell and every SSH pane is POSIX.
+pub(crate) fn local_shell_kind() -> ShellKind {
+    if cfg!(windows) {
+        ShellKind::PowerShell
+    } else {
+        ShellKind::Posix
+    }
+}
+
+pub(crate) fn shell_kind_for(ssh: bool) -> ShellKind {
+    if ssh {
+        ShellKind::Posix
+    } else {
+        local_shell_kind()
+    }
+}
+
+/// Shell-ready text for FILES paths dropped on a terminal: absolute, quoted
+/// and followed by a space so the user can keep typing.
+///
+/// A dropped path is a hand-off to the shell, so it never moves or copies the
+/// files. The absolute form is built from the root of the backend the drag came
+/// from: local roots join as an OS path, remote roots stay POSIX strings.
+pub(crate) fn dropped_path_line(
+    paths: &[String],
+    root: &str,
+    remote: bool,
+    shell: ShellKind,
+) -> String {
+    let mut line = String::new();
+    for path in paths {
+        let absolute = if remote {
+            if root.is_empty() {
+                path.clone()
+            } else {
+                format!(
+                    "{}/{}",
+                    root.trim_end_matches('/'),
+                    path.trim_start_matches('/')
+                )
+            }
+        } else {
+            std::path::Path::new(root)
+                .join(path)
+                .to_string_lossy()
+                .into_owned()
+        };
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(&cob_agent::quote_shell_token(&absolute, shell));
+    }
+    if !line.is_empty() {
+        line.push(' ');
+    }
+    line
 }
 
 #[cfg(test)]
@@ -241,5 +304,54 @@ mod tests {
         assert_eq!(copy_name("notes.txt", 1), "notes copy 2.txt");
         assert_eq!(copy_name(".env", 0), ".env copy");
         assert_eq!(copy_name("archive.tar.gz", 0), "archive.tar copy.gz");
+    }
+
+    #[test]
+    fn dropped_remote_paths_are_absolute_and_quoted() {
+        let paths = vec!["src/main.rs".to_string()];
+        assert_eq!(
+            dropped_path_line(&paths, "/home/u/proj/", true, ShellKind::Posix),
+            "/home/u/proj/src/main.rs "
+        );
+
+        let paths = vec!["src/a b.rs".to_string(), "it's".to_string()];
+        assert_eq!(
+            dropped_path_line(&paths, "/home/u/proj", true, ShellKind::Posix),
+            "'/home/u/proj/src/a b.rs' '/home/u/proj/it'\\''s' "
+        );
+
+        assert_eq!(
+            dropped_path_line(&[], "/home/u/proj", true, ShellKind::Posix),
+            ""
+        );
+
+        // A drag without a resolved root still inserts its relative paths.
+        assert_eq!(
+            dropped_path_line(&paths, "", true, ShellKind::Posix),
+            "'src/a b.rs' 'it'\\''s' "
+        );
+    }
+
+    #[test]
+    fn dropped_local_paths_are_absolute_for_the_target_shell() {
+        let expected = {
+            let absolute = std::path::Path::new("root").join("a b.rs");
+            format!("'{}' ", absolute.display())
+        };
+        assert_eq!(
+            dropped_path_line(
+                &["a b.rs".to_string()],
+                "root",
+                false,
+                ShellKind::PowerShell
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn ssh_panes_use_posix_quoting() {
+        assert_eq!(shell_kind_for(true), ShellKind::Posix);
+        assert_eq!(shell_kind_for(false), local_shell_kind());
     }
 }

@@ -56,6 +56,9 @@ portable-pty = "0.9"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "fs"] }
 russh = { version = "0.64", default-features = false, features = ["ring", "rsa", "flate2"] }
 dirs = "6.0"
+# Matches the version gpui-kit already links, so `set_locale` switches the
+# component copy and the 1.0 shell's catalog through one store.
+rust-i18n = "4.2"
 gpui-base = { version = "0.11", default-features = false, features = ["gpui-fast"] }
 notify = "8"
 trash = "5"

@@ -23,7 +23,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 区域 | 实现 |
 |------|------|
 | 终端/分屏 | 真实本地 PTY（`cob-session`）；`cob-layout` 递归 pane 树支持左/右/上/下分屏、关闭、拖动分隔条、标题区拖动交换和 zoom；不可变 `Frame` 渲染（`cob-terminal-ui`） |
-| 输入 | 普通按键、方向键/功能键、IME 提交（走 `ElementInputHandler`）、Ctrl+Shift+V 粘贴、滚轮回滚 / alternate-screen 滚轮 |
+| 输入 | 普通按键、方向键/功能键、IME 提交（走 `ElementInputHandler`）、Ctrl+Shift+V 粘贴、滚轮回滚 / alternate-screen 滚轮、FILES 行拖入终端插入绝对路径（本地/SSH 各自引号） |
 | 工作区 | 本地目录列表，新建（输入路径）、切换、持久化到 `workspaces.json`；右键重命名/删除/分组/移动到新窗口；分组行可展开、新建工作区与解散；远程窗口的目录列表与布局存放在 `remote/<user>@<host>-<port>/` |
 | SSH / 远程 | “连接 SSH…” 有三处入口：侧栏头部 `+` 下拉、侧栏空白处右键、命令面板；表单支持主机/端口/用户名 + 密码、私钥或 OneKey 认证 + 信任新主机密钥；默认每台主机独立窗口，`multi_host_window` 开启时远程窗口可加入多台主机（侧栏主机行、后台状态点、断开/关闭全部/移动到新窗口）；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态/暂存/diff、文件名与内容搜索；密码、私钥口令和 OneKey 经 DPAPI 保存，后台主机可自动重连，`last-session.json` 在下次启动恢复上次窗口 |
 | 标签页 | 新建 / 关闭 / 切换；关闭标签会结束对应 shell；进程退出后可“重新启动” |
@@ -39,7 +39,9 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 关闭保护 | 脏标签可取消、不保存丢弃或保存后关闭；原生窗口关闭会扫描当前及后台工作区/主机的脏缓冲，列出文件，只有明确选择“不保存并退出”才关闭 |
 | 外部改动 | 切换标签 / 窗口激活时 `stat`；干净缓冲自动重载，脏缓冲给出“重新加载 / 保留编辑”；保存用 etag 复核，冲突给出“重新加载 / 强制保存” |
 | 命令面板 | gpui-kit `command::Command` + `CommandState`：查询过滤、方向键选择、Enter 执行、Esc 关闭均由组件处理 |
-| 设置 | gpui-kit `Settings`：深/浅主题、终端/界面/代码字号、Agent 状态动效与完成通知、连接（记住 SSH 会话、多主机窗口）、只读快捷键列表；修改立即保存并应用到已打开的终端 |
+| 设置 | gpui-kit `Settings`：深/浅主题、界面语言（中文 / English）、终端/界面/代码字号、Agent 状态动效与完成通知、连接（记住 SSH 会话、多主机窗口）、只读快捷键列表；修改立即保存并应用到已打开的终端 |
+| 多语言 | `rust-i18n` + `locales/ui.yml`（构建时嵌入）：应用文案与 gpui-kit 自带对话框/设置搜索/输入框 placeholder 一起切换；中文源文案即键，未翻译时回退为源文案；`locales_cover_every_ui_string` 防止漏翻 |
+| 帧预算 | 根渲染构造耗时按 300 帧统计 P95，超过 8 ms 自动关闭状态点脉动（进程级粘滞）；`COBDECK_FRAME_BUDGET=1` + `RUST_LOG=cobdeck_v1=debug` 输出滚动统计，`COBDECK_FRAME_TRACE=1` 每帧一行 |
 | 布局持久化 | `layouts.json` 按工作区保存 tab、分屏、比例、活动 pane、终端 cwd、编辑器路径和 Dock 宽度/可见性；损坏布局回退为空布局，不影响 `workspaces.json` |
 | 状态栏 | 分支、工作区、标签数、活动 pane 的 Agent 名称与状态 |
 | Agent 状态 | 复用 0.x 的 `cob-agent`/`cob-session` 进程探测与 `finished_unread`；标签状态点（红阻塞 > 绿完成未读 > 黄工作脉动 > 灰安静）、后台完成通知、访问工作区即已读；隐藏 pane 不再构建帧；远程 pane 通过自身 SSH 控制通道探测远端进程、Agent 版本与 shell cwd |
@@ -70,7 +72,10 @@ apps/desktop-v1
   src/editor_model.rs  每个缓冲的磁盘基线：dirty、etag、编码、行尾（纯函数 + 单测）
   src/diff_pane.rs     Git diff 标签：`cob-git::unified_patch` → gpui-kit `Diff` 只读显示
   src/markdown.rs      Markdown 预览桥接：图片重写（仅工作区内本地文件）与纯函数单测
-  src/file_ops.rs      FILES 剪贴板、撤销栈、名称/相对路径校验（纯函数 + 单测）
+  src/file_ops.rs      FILES 剪贴板、撤销栈、名称/相对路径校验、拖入终端的路径行（纯函数 + 单测）
+  src/frame_budget.rs  根渲染耗时滚动窗口与 8 ms 动效降级门槛（纯函数 + 单测）
+  src/i18n.rs          rust-i18n 初始化、`tr`/`tr_args`、语言切换与文案覆盖测试
+  locales/ui.yml       中英文案表（构建时嵌入）
   src/search_model.rs  SEARCH 内容命中的分组模型（本地/远程共用，含单测）
   src/ui/              状态点实体、状态优先级规则与动效降级
   src/layout_store.rs  1.0 layouts.json schema（终端/编辑器/diff）、合并写入与单测
@@ -214,6 +219,14 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 - **缩放**：`Ctrl+=` 两次后提示行字号变大。
 - **未验证**：链接的实际打开（会拉起系统浏览器，回归时不执行）；`less` 不可用，alternate screen 用 Python 探针代替。
 
+## 验证记录（2026-12-05，文件拖入终端）
+
+- **投放目标**：整个终端 pane（标题栏与正文）接受 FILES 行的 `FileDrag`；投放时先激活该 pane，再把路径写入 shell，不回车、不移动/复制文件。
+- **路径形式**：本地用工作区根拼接绝对路径并按 PowerShell 引号，SSH pane 与所有 POSIX shell 用 POSIX 引号，末尾补一个空格便于继续输入。跨后端投放（本地行 → SSH pane 或反向）拒绝并提示。
+- **纯函数**：`file_ops::dropped_path_line` / `shell_kind_for` / `local_shell_kind`，3 个新增单测；`cargo test -p cobdeck-v1` 51 项全绿。
+- **真实窗口**：隔离实例从 FILES 把 `package.json` 拖到终端，提示行得到 `'D:\workspace\cob-deck\package.json' `（绝对、带引号、尾随空格、未回车），截图 `target\v1-p3-drop-after.png`。
+- **未验证**：远程 pane 投放（无可用 SSH 主机）；链接 `Ctrl+点击` 实际打开。
+
 ## 验证记录（2026-12-04，ELY 风格顶栏与右侧面板）
 
 - **顶栏**：标签行只保留标签；命令面板、主题、右侧面板开关、设置移到标题栏，侧栏开关在标题栏最左；新建终端 `+` 保留在标签行末尾；窗口按钮保留 `WindowControlArea`（最小/最大/关闭的系统行为）。`TitleBar` 的整条拖动区在 Windows 上会让子按钮拿到 HTCAPTION、点击被系统吞掉，因此标题栏改为自绘：只有品牌/路径与两块按钮之间的空白承担 `WindowControlArea::Drag`，按钮保持 client 区域；`Window::start_window_move` 在 Windows 是空实现，不能用来拖窗。
@@ -221,11 +234,20 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 - **真实窗口验证**：按住标题栏中段拖动，窗口从 `829,454` 移到 `529,729`（跟手）；标题栏设置齿轮打开设置、右侧面板开关隐藏面板；标签行末尾 `+` 新建了第二个终端标签。构建、clippy、48 项单测、分层检查通过。
 - **gpui-kit 版本**：0.11（依赖 gpui-fast 0.1.19）。0.12.0 已发布但要求 gpui-fast 0.1.20，且其 DockArea 仍绘制同样的省略号菜单；升级需要连同 0.x 与 `cob-terminal-ui` 的 `=0.1.19` 一起迁移，作为独立任务处理。
 
+## 验证记录（2026-12-05，P6：FrameBudget 与 i18n）
+
+- **FrameBudget**：`src/frame_budget.rs` 记录每次根渲染的构造耗时，300 帧为一窗；窗口结束时输出 `frame budget: render avg … P95 … max …; frame interval avg …`（debug 或 `COBDECK_FRAME_BUDGET=1`，`RUST_LOG=cobdeck_v1=debug`）。P95 超过 8 ms 时置粘滞 `motion_degraded`，状态点脉动关闭并重绘一次；已关闭动效或系统 reduced-motion 时不再判定。
+- **真实窗口（隔离实例 + 400 次滚轮）**：`render avg 0.12 ms, P95 0.13 ms, max 2.72 ms over 300 frames`，与 i18n 前基线（P95 0.14 ms）持平。
+- **i18n**：`rust-i18n` 文案表 `locales/ui.yml` 构建时嵌入；中文源文案即键，`tr`/`tr_args` 查询当前 locale，`set_language` 同时切换 gpui-kit 组件文案。共 331 个键（应用文案 + 模板 + 组件文案），`locales_cover_every_ui_string` 扫描源码并在缺英文时失败。
+- **真实窗口**：以 `language: en` 的 `prefs.json` 启动，侧栏为 `Workspace`、底栏为 `Settings`、状态栏为 `1 tabs`；打开设置后标题 `Settings`、搜索框 `Search…`、页签 `Appearance / Language / Connect / Agent / Shortcuts` 均为英文，语言页下拉显示 `English`；选择 `Chinese` 后整窗立即恢复中文（`工作区 / 设置 / 搜索… / 外观 / 语言 / 连接 / 快捷键`），`prefs.json` 写回 `"language": "zh-CN"`。截图 `target\v1-p6-i18n-en.png`、`target\v1-p6-i18n-settings2.png`、`target\v1-p6-i18n-zh.png`。
+- **自动化**：`cargo test -p cobdeck-v1` 56 项、严格 clippy、`cargo fmt --check`、`check-layers` 通过。
+
 ## 尚未实现（明确的 1.0 边界）
 
 - 后台主机工作区仍以导航列表显示，尚未提供活动主机同等的分组头和右键菜单；
-- 文件拖入终端插入路径（P3 剩余；选区/复制、滚动条、鼠标上报、focus events、链接、终端内搜索、点击定位、光标形状/闪烁、复制即选、终端字体与缩放已完成）；
-- 毛玻璃背景与 `FrameBudget` P95 自动降级（P6 剩余；状态动效的 reduced-motion 已接入）；
-- 中英文切换（P6 剩余；第一版界面文案为中文，gpui-kit 自带文案仍为英文）。
+- 链接 `Ctrl+点击` 实际打开尚未在真实窗口确认（会拉起系统浏览器，自动化回归不执行）；远程 pane 的文件投放需真实 SSH 主机验收；
+- 多主题（1.0 发布要求）：当前只有深色/浅色，`Prefs.theme`、设置页配色下拉与 `palette.rs` 的 ANSI 双表按两态写死；P6 需要抽离主题系统，新增主题只加数据、不改代码；
+- 毛玻璃背景（P6 剩余；状态动效的 reduced-motion 与 FrameBudget 降级已接入）；
+- 设置“窗口”页签与 0.x 完整对齐；侧栏分组折叠尚未写回 `state.json`。
 
 这些是 1.0 后续阶段的工作。阶段计划、组件对照与逐项验收标准见 [`docs/1.0-REFACTOR.md`](../../docs/1.0-REFACTOR.md)。

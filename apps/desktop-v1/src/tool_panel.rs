@@ -27,6 +27,7 @@ use gpui_kit::{
 
 use crate::app::{DeckApp, ToolKind};
 use crate::file_ops::{FileClipboard, FileDrag, FileDragGhost, parent_of};
+use crate::i18n::{tr, tr_args};
 use crate::search_model::{ContentFileRow, SearchMode};
 
 #[derive(Clone)]
@@ -160,7 +161,7 @@ impl ToolPanel {
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(gpui_kit::assets::IconName::Undo2))
-                        .label(format!("撤销：{label}"))
+                        .label(tr_args("撤销：{label}", &[("label", label.to_string())]))
                         .on_click(move |_, window, cx| {
                             let weak = weak.clone();
                             let ws = ws.clone();
@@ -273,8 +274,8 @@ impl ToolPanel {
             // New file / new directory land in the clicked directory, or in
             // the parent of a clicked file.
             for (label, is_new_dir, icon) in [
-                ("新建文件", false, gpui_kit::assets::IconName::FilePlus),
-                ("新建目录", true, gpui_kit::assets::IconName::FolderPlus),
+                (tr("新建文件"), false, gpui_kit::assets::IconName::FilePlus),
+                (tr("新建目录"), true, gpui_kit::assets::IconName::FolderPlus),
             ] {
                 let weak = menu_weak.clone();
                 let ws = menu_ws.clone();
@@ -295,7 +296,7 @@ impl ToolPanel {
 
             menu = menu.item(PopupMenuItem::separator());
 
-            for (label, cut) in [("复制", false), ("剪切", true)] {
+            for (label, cut) in [(tr("复制"), false), (tr("剪切"), true)] {
                 let weak = menu_weak.clone();
                 let ws = menu_ws.clone();
                 let path = path.clone();
@@ -317,18 +318,20 @@ impl ToolPanel {
                 let weak = menu_weak.clone();
                 let ws = menu_ws.clone();
                 let dir = target_dir.clone();
-                menu = menu.item(PopupMenuItem::new("粘贴").disabled(!can_paste).on_click(
-                    move |_, window, cx| {
-                        let weak = weak.clone();
-                        let ws = ws.clone();
-                        let dir = dir.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.paste_clipboard(&ws, &dir, window, cx);
+                menu = menu.item(
+                    PopupMenuItem::new(tr("粘贴"))
+                        .disabled(!can_paste)
+                        .on_click(move |_, window, cx| {
+                            let weak = weak.clone();
+                            let ws = ws.clone();
+                            let dir = dir.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.paste_clipboard(&ws, &dir, window, cx);
+                                });
                             });
-                        });
-                    },
-                ));
+                        }),
+                );
             }
 
             menu = menu.item(PopupMenuItem::separator());
@@ -338,7 +341,7 @@ impl ToolPanel {
                 let ws = menu_ws.clone();
                 let path = path.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("重命名…")
+                    PopupMenuItem::new(tr("重命名…"))
                         .icon(Icon::new(gpui_kit::assets::IconName::Pencil))
                         .disabled(root)
                         .on_click(move |_, window, cx| {
@@ -358,7 +361,7 @@ impl ToolPanel {
                 let ws = menu_ws.clone();
                 let path = path.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("复制到…")
+                    PopupMenuItem::new(tr("复制到…"))
                         .icon(Icon::new(gpui_kit::assets::IconName::Copy))
                         .disabled(root)
                         .on_click(move |_, window, cx| {
@@ -378,7 +381,7 @@ impl ToolPanel {
                 let ws = menu_ws.clone();
                 let path = path.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("删除…")
+                    PopupMenuItem::new(tr("删除…"))
                         .icon(Icon::new(gpui_kit::assets::IconName::Trash))
                         .disabled(root)
                         .on_click(move |_, window, cx| {
@@ -401,7 +404,7 @@ impl ToolPanel {
                 let ws = menu_ws.clone();
                 let dir = target_dir.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("刷新")
+                    PopupMenuItem::new(tr("刷新"))
                         .icon(Icon::new(gpui_kit::assets::IconName::RefreshCw))
                         .on_click(move |_, window, cx| {
                             let weak = weak.clone();
@@ -439,7 +442,7 @@ impl ToolPanel {
         let input = data.input.clone();
         let mode = data.mode;
 
-        let mode_button = |label: &'static str, target: SearchMode, id: &'static str| {
+        let mode_button = |label: SharedString, target: SearchMode, id: &'static str| {
             let weak = weak.clone();
             let button = Button::new(id)
                 .xsmall()
@@ -530,9 +533,12 @@ impl ToolPanel {
                                 .font_semibold(),
                             )
                             .child(
-                                Label::new(format!("{count} 个匹配"))
-                                    .text_xs()
-                                    .text_color(muted),
+                                Label::new(tr_args(
+                                    "{count} 个匹配",
+                                    &[("count", count.to_string())],
+                                ))
+                                .text_xs()
+                                .text_color(muted),
                             )
                             .on_click({
                                 // The rows below still need `weak` and
@@ -608,12 +614,12 @@ impl ToolPanel {
                     .gap_1()
                     .items_center()
                     .child(mode_button(
-                        SearchMode::Names.label(),
+                        SearchMode::Names.label().into(),
                         SearchMode::Names,
                         "v1-search-mode-names",
                     ))
                     .child(mode_button(
-                        SearchMode::Content.label(),
+                        SearchMode::Content.label().into(),
                         SearchMode::Content,
                         "v1-search-mode-content",
                     )),
@@ -712,7 +718,7 @@ impl ToolPanel {
                 .collect::<Vec<_>>()
         };
 
-        let section = |title: &'static str, count: usize, rows: Vec<ListItem>| {
+        let section = |title: SharedString, count: usize, rows: Vec<ListItem>| {
             v_flex()
                 .gap_0p5()
                 .child(
@@ -760,9 +766,12 @@ impl ToolPanel {
                     }))
                     .child(div().flex_1())
                     .child(
-                        Label::new(format!("更改 ({})", data.files.len()))
-                            .text_xs()
-                            .text_color(muted),
+                        Label::new(tr_args(
+                            "更改 ({count})",
+                            &[("count", data.files.len().to_string())],
+                        ))
+                        .text_xs()
+                        .text_color(muted),
                     ),
             )
             .children(data.error.as_ref().map(|error| {
@@ -779,7 +788,7 @@ impl ToolPanel {
                     .py_2()
                     .text_xs()
                     .text_color(muted)
-                    .child("当前工作区不是 Git 仓库")
+                    .child(tr("当前工作区不是 Git 仓库"))
             }))
             .child(
                 v_flex()
@@ -800,7 +809,7 @@ impl ToolPanel {
                                 Button::new("v1-git-commit")
                                     .primary()
                                     .small()
-                                    .label("提交")
+                                    .label(tr("提交"))
                                     .disabled(committing)
                                     .on_click({
                                         let weak = weak.clone();
@@ -818,7 +827,7 @@ impl ToolPanel {
                                 Button::new("v1-git-commit-push")
                                     .secondary()
                                     .small()
-                                    .label("提交并推送")
+                                    .label(tr("提交并推送"))
                                     .disabled(committing)
                                     .on_click({
                                         let weak = weak.clone();
@@ -834,7 +843,7 @@ impl ToolPanel {
                             )
                             .children(
                                 committing
-                                    .then(|| Label::new("提交中…").text_xs().text_color(muted)),
+                                    .then(|| Label::new(tr("提交中…")).text_xs().text_color(muted)),
                             ),
                     ),
             )
@@ -846,12 +855,14 @@ impl ToolPanel {
                     .gap_1()
                     .overflow_y_scroll()
                     .children(
-                        (!staged.is_empty())
-                            .then(|| section("已暂存", staged.len(), rows(&staged, true))),
+                        (!staged.is_empty()).then(|| {
+                            section(tr("已暂存").into(), staged.len(), rows(&staged, true))
+                        }),
                     )
                     .children(
-                        (!changes.is_empty())
-                            .then(|| section("更改", changes.len(), rows(&changes, false))),
+                        (!changes.is_empty()).then(|| {
+                            section(tr("更改").into(), changes.len(), rows(&changes, false))
+                        }),
                     ),
             )
             .child(
@@ -866,7 +877,7 @@ impl ToolPanel {
                             .primary()
                             .small()
                             .icon(gpui_kit::assets::IconName::GitBranch)
-                            .label("暂存全部")
+                            .label(tr("暂存全部"))
                             .disabled(!has_files)
                             .on_click({
                                 let weak = weak.clone();
@@ -883,7 +894,7 @@ impl ToolPanel {
                             .secondary()
                             .small()
                             .icon(gpui_kit::assets::IconName::Undo2)
-                            .label("取消暂存全部")
+                            .label(tr("取消暂存全部"))
                             .disabled(staged.is_empty())
                             .on_click({
                                 let weak = weak.clone();

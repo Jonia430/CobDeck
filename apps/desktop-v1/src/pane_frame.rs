@@ -12,6 +12,8 @@ use gpui_kit::{
     Window, div, px, relative,
 };
 
+use crate::file_ops::FileDrag;
+
 /// Payload dragged from a pane title to swap panes inside one tab.
 #[derive(Clone)]
 pub(crate) struct PaneDrag {
@@ -47,6 +49,7 @@ impl Render for PaneDragGhost {
 /// terminal element.
 type ActivateHandler = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App) + 'static>;
 type DropHandler = Box<dyn Fn(&PaneDrag, &mut Window, &mut App) + 'static>;
+type FileDropHandler = Box<dyn Fn(&FileDrag, &mut Window, &mut App) + 'static>;
 
 pub(crate) struct PaneFrame {
     pane_id: SharedString,
@@ -55,6 +58,7 @@ pub(crate) struct PaneFrame {
     drag: Option<PaneDrag>,
     on_activate: Option<ActivateHandler>,
     on_drop: Option<DropHandler>,
+    on_file_drop: Option<FileDropHandler>,
     actions: Option<AnyElement>,
     content: AnyElement,
 }
@@ -68,6 +72,7 @@ impl PaneFrame {
             drag: None,
             on_activate: None,
             on_drop: None,
+            on_file_drop: None,
             actions: None,
             content: content.into_any_element(),
         }
@@ -101,6 +106,17 @@ impl PaneFrame {
         listener: impl Fn(&PaneDrag, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_drop = Some(Box::new(listener));
+        self
+    }
+
+    /// A FILES row dropped on the pane hands its path to the shell. The whole
+    /// pane (title bar included) is the target: the title bar is part of the
+    /// same surface for the user.
+    pub(crate) fn on_file_drop(
+        mut self,
+        listener: impl Fn(&FileDrag, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_file_drop = Some(Box::new(listener));
         self
     }
 
@@ -181,6 +197,9 @@ impl RenderOnce for PaneFrame {
             );
         if let Some(on_drop) = self.on_drop {
             root = root.on_drop::<PaneDrag>(on_drop);
+        }
+        if let Some(on_file_drop) = self.on_file_drop {
+            root = root.on_drop::<FileDrag>(on_file_drop);
         }
         root
     }

@@ -51,9 +51,11 @@ use crate::connections::{SavedLogin, SavedLoginAuth};
 use crate::diff_pane::DiffPane;
 use crate::editor::{EditorEvent, EditorPane, SaveOutcome};
 use crate::file_ops::{
-    FileClipboard, FileDrag, FileUndo, FileUndoKind, base_name, copy_name, is_within, join_rel,
-    parent_of, validate_component, validate_rel_path,
+    FileClipboard, FileDrag, FileUndo, FileUndoKind, base_name, copy_name, dropped_path_line,
+    is_within, join_rel, parent_of, shell_kind_for, validate_component, validate_rel_path,
 };
+use crate::frame_budget::{FrameBudget, collects_stats, should_degrade, traces_frames};
+use crate::i18n::{tr, tr_args};
 use crate::last_session::{self, HostRef, LastSession};
 use crate::layout_store::{
     LayoutStore, PaneKind as PersistedPaneKind, PaneRecord, WorkspaceLayout,
@@ -208,25 +210,25 @@ const COMMANDS: &[Cmd] = &[
     Cmd::ToggleNotifications,
 ];
 
-fn command_text(cmd: Cmd) -> (&'static str, &'static str) {
+fn command_text(cmd: Cmd) -> (String, &'static str) {
     match cmd {
-        Cmd::NewTab => ("新建终端标签页", "Ctrl+Shift+T"),
-        Cmd::CloseTab => ("关闭当前标签页", "Ctrl+Shift+W"),
-        Cmd::SplitLeft => ("向左分屏", "Ctrl+Alt+Shift+Left"),
-        Cmd::SplitRight => ("向右分屏", "Ctrl+Alt+Shift+Right"),
-        Cmd::SplitUp => ("向上分屏", "Ctrl+Alt+Shift+Up"),
-        Cmd::SplitDown => ("向下分屏", "Ctrl+Alt+Shift+Down"),
-        Cmd::ClosePane => ("关闭当前窗格", "Ctrl+Alt+Shift+W"),
-        Cmd::FocusNextPane => ("聚焦下一个窗格", "Ctrl+Alt+Tab"),
-        Cmd::ToggleDock => ("显示 / 隐藏右侧面板", "Ctrl+Shift+E"),
-        Cmd::ToggleSidebar => ("折叠 / 展开工作区侧栏", "Ctrl+Shift+B"),
-        Cmd::ToggleTheme => ("切换深色 / 浅色主题", ""),
-        Cmd::Settings => ("打开设置", "Ctrl+Shift+O"),
-        Cmd::AddWorkspace => ("添加工作区…", ""),
-        Cmd::ConnectSsh => ("连接 SSH…", ""),
-        Cmd::Refresh => ("刷新文件树与 Git 状态", "Ctrl+Shift+R"),
-        Cmd::ToggleStatusMotion => ("切换 Agent 状态动效", ""),
-        Cmd::ToggleNotifications => ("切换 Agent 完成通知", ""),
+        Cmd::NewTab => (tr("新建终端标签页"), "Ctrl+Shift+T"),
+        Cmd::CloseTab => (tr("关闭当前标签页"), "Ctrl+Shift+W"),
+        Cmd::SplitLeft => (tr("向左分屏"), "Ctrl+Alt+Shift+Left"),
+        Cmd::SplitRight => (tr("向右分屏"), "Ctrl+Alt+Shift+Right"),
+        Cmd::SplitUp => (tr("向上分屏"), "Ctrl+Alt+Shift+Up"),
+        Cmd::SplitDown => (tr("向下分屏"), "Ctrl+Alt+Shift+Down"),
+        Cmd::ClosePane => (tr("关闭当前窗格"), "Ctrl+Alt+Shift+W"),
+        Cmd::FocusNextPane => (tr("聚焦下一个窗格"), "Ctrl+Alt+Tab"),
+        Cmd::ToggleDock => (tr("显示 / 隐藏右侧面板"), "Ctrl+Shift+E"),
+        Cmd::ToggleSidebar => (tr("折叠 / 展开工作区侧栏"), "Ctrl+Shift+B"),
+        Cmd::ToggleTheme => (tr("切换深色 / 浅色主题"), ""),
+        Cmd::Settings => (tr("打开设置"), "Ctrl+Shift+O"),
+        Cmd::AddWorkspace => (tr("添加工作区…"), ""),
+        Cmd::ConnectSsh => (tr("连接 SSH…"), ""),
+        Cmd::Refresh => (tr("刷新文件树与 Git 状态"), "Ctrl+Shift+R"),
+        Cmd::ToggleStatusMotion => (tr("切换 Agent 状态动效"), ""),
+        Cmd::ToggleNotifications => (tr("切换 Agent 完成通知"), ""),
     }
 }
 
@@ -591,7 +593,7 @@ fn workspace_area_menu(menu: PopupMenu, weak: WeakEntity<DeckApp>) -> PopupMenu 
     let new_group = weak.clone();
     let ssh = weak;
     menu.item(menu_action(
-        "新建工作区…",
+        tr("新建工作区…"),
         true,
         move |window, cx| {
             let weak = new_workspace.clone();
@@ -600,14 +602,18 @@ fn workspace_area_menu(menu: PopupMenu, weak: WeakEntity<DeckApp>) -> PopupMenu 
             });
         },
     ))
-    .item(menu_action("新建分组…", true, move |window, cx| {
-        let weak = new_group.clone();
-        window.defer(cx, move |window, cx| {
-            let _ = weak.update(cx, |this, cx| this.begin_new_group(None, window, cx));
-        });
-    }))
+    .item(menu_action(
+        tr("新建分组…"),
+        true,
+        move |window, cx| {
+            let weak = new_group.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |this, cx| this.begin_new_group(None, window, cx));
+            });
+        },
+    ))
     .item(PopupMenuItem::separator())
-    .item(menu_action("连接 SSH…", true, move |window, cx| {
+    .item(menu_action(tr("连接 SSH…"), true, move |window, cx| {
         let weak = ssh.clone();
         window.defer(cx, move |window, cx| {
             let _ = weak.update(cx, |this, cx| this.open_ssh_form(window, cx));
@@ -617,26 +623,29 @@ fn workspace_area_menu(menu: PopupMenu, weak: WeakEntity<DeckApp>) -> PopupMenu 
 
 fn search_status(space: &Space, mode: SearchMode) -> SharedString {
     if space.search.query.is_empty() {
-        return "输入查询开始搜索".into();
+        return tr("输入查询开始搜索").into();
     }
     if space.search.mode != Some(mode) {
-        return "切换模式后重新搜索".into();
+        return tr("切换模式后重新搜索").into();
     }
     match mode {
-        SearchMode::Names => {
-            SharedString::from(format!("{} 个匹配（按文件名）", space.search.names.len()))
-        }
+        SearchMode::Names => SharedString::from(tr_args(
+            "{count} 个匹配（按文件名）",
+            &[("count", space.search.names.len().to_string())],
+        )),
         SearchMode::Content => {
-            let mut text = format!(
-                "{} 个文件 · {} 个匹配",
-                space.search.content.len(),
-                hit_count(&space.search.content)
+            let mut text = tr_args(
+                "{files} 个文件 · {matches} 个匹配",
+                &[
+                    ("files", space.search.content.len().to_string()),
+                    ("matches", hit_count(&space.search.content).to_string()),
+                ],
             );
             if space.search.truncated {
-                text.push_str("（已截断）");
+                text.push_str(&tr("（已截断）"));
             }
             if space.search.timed_out {
-                text.push_str("（超时）");
+                text.push_str(&tr("（超时）"));
             }
             text.into()
         }
@@ -1202,6 +1211,12 @@ pub struct DeckApp {
     /// The windowed size last seen, so an unchanged window writes nothing.
     last_window_size: Option<(f32, f32)>,
     last_window_save: Instant,
+    /// Rolling root-render construction cost; its P95 drives the motion gate.
+    frame_budget: FrameBudget,
+    /// Motion was turned off because the measured P95 missed the budget.
+    /// Sticky for the process: a threshold missed once is not re-tested every
+    /// window.
+    motion_degraded: bool,
     next_id: u64,
 }
 
@@ -1398,13 +1413,16 @@ impl DeckApp {
                 self.start_saved_host_reconnect(identity.clone(), config, window, cx);
                 return;
             }
-            Err(error) => Some(format!("无法读取已保存的凭据：{error}")),
+            Err(error) => Some(tr_args(
+                "无法读取已保存的凭据：{error}",
+                &[("error", error.to_string())],
+            )),
             Ok(None) => None,
         };
         let error = saved_error
             .or_else(|| self.hosts.get(host_id).and_then(|slot| slot.error.clone()))
             .or_else(|| self.active_host_error.clone())
-            .unwrap_or_else(|| "主机已断开，没有可用的已保存凭据".to_string());
+            .unwrap_or_else(|| tr("主机已断开，没有可用的已保存凭据").to_string());
         self.fill_ssh_account(
             &identity.user,
             &identity.host,
@@ -1560,7 +1578,7 @@ impl DeckApp {
             self.pending_session = Some(session);
             let active = match self.ensure_host_workspace(&home) {
                 Some(id) => id,
-                None => return Err("无法打开远程工作区".to_string()),
+                None => return Err(tr("无法打开远程工作区").to_string()),
             };
             self.activate_workspace(&active, window, cx);
             self.record_last_session();
@@ -1615,7 +1633,7 @@ impl DeckApp {
     fn disconnect_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.host_has_dirty_editors(host_id, cx) {
             window.push_notification(
-                Notification::error("断开该主机前，请先保存或关闭其中未保存的文件"),
+                Notification::error(tr("断开该主机前，请先保存或关闭其中未保存的文件")),
                 cx,
             );
             return;
@@ -1675,7 +1693,7 @@ impl DeckApp {
     fn close_all_on_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.host_has_dirty_editors(host_id, cx) {
             window.push_notification(
-                Notification::error("关闭这些工作区前，请先保存或关闭其中未保存的文件"),
+                Notification::error(tr("关闭这些工作区前，请先保存或关闭其中未保存的文件")),
                 cx,
             );
             return;
@@ -1766,7 +1784,7 @@ impl DeckApp {
     fn pop_out_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.host_has_dirty_editors(host_id, cx) {
             window.push_notification(
-                Notification::error("移动该主机前，请先保存或关闭其中未保存的文件"),
+                Notification::error(tr("移动该主机前，请先保存或关闭其中未保存的文件")),
                 cx,
             );
             return;
@@ -1862,7 +1880,7 @@ impl DeckApp {
                     }
                 }
                 window.push_notification(
-                    Notification::error("无法打开新窗口，主机保留在当前窗口"),
+                    Notification::error(tr("无法打开新窗口，主机保留在当前窗口")),
                     cx,
                 );
                 cx.notify();
@@ -1899,19 +1917,28 @@ impl DeckApp {
         }
         let (title, body, confirm) = match action {
             HostAction::Disconnect => (
-                "断开主机",
-                format!("断开「{name}」？正在运行的终端会被关闭，工作区与布局会保留。"),
-                "断开",
+                tr("断开主机"),
+                tr_args(
+                    "断开「{name}」？正在运行的终端会被关闭，工作区与布局会保留。",
+                    &[("name", name.clone())],
+                ),
+                tr("断开"),
             ),
             HostAction::CloseAll => (
-                "关闭所有工作区",
-                format!("关闭「{name}」的全部工作区？磁盘上的文件不会被删除。"),
-                "关闭全部",
+                tr("关闭所有工作区"),
+                tr_args(
+                    "关闭「{name}」的全部工作区？磁盘上的文件不会被删除。",
+                    &[("name", name.clone())],
+                ),
+                tr("关闭全部"),
             ),
             HostAction::PopOut => (
-                "移动到新窗口",
-                format!("把「{name}」及其终端、编辑器移动到新窗口？"),
-                "移动",
+                tr("移动到新窗口"),
+                tr_args(
+                    "把「{name}」及其终端、编辑器移动到新窗口？",
+                    &[("name", name.clone())],
+                ),
+                tr("移动"),
             ),
         };
         let weak = cx.entity().downgrade();
@@ -1919,20 +1946,20 @@ impl DeckApp {
             let weak = weak.clone();
             let host_id = host_id.clone();
             dialog
-                .title(title)
+                .title(title.clone())
                 .w(px(480.0))
                 .child(Label::new(body.clone()).text_sm())
                 .footer(
                     DialogFooter::new()
                         .child(
                             Button::new("v1-host-action-cancel")
-                                .label("取消")
+                                .label(tr("取消"))
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                         .child(
                             Button::new("v1-host-action-confirm")
                                 .danger()
-                                .label(confirm)
+                                .label(confirm.clone())
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let weak = weak.clone();
@@ -2019,9 +2046,9 @@ impl DeckApp {
                 Vec::new()
             };
             let detail = match connection {
-                HostConnection::Connected => "已连接",
-                HostConnection::Disconnected => "已断开",
-                HostConnection::Connecting => "连接中…",
+                HostConnection::Connected => tr("已连接"),
+                HostConnection::Disconnected => tr("已断开"),
+                HostConnection::Connecting => tr("连接中…"),
             };
             let background_indicator = (!is_active)
                 .then(|| {
@@ -2055,7 +2082,7 @@ impl DeckApp {
                             .when(background_tone.is_some(), |row| {
                                 row.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
                             })
-                            .child(Label::new(detail).text_xs().text_color(color))
+                            .child(Label::new(detail.clone()).text_xs().text_color(color))
                     }
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2070,7 +2097,7 @@ impl DeckApp {
                     let weak = weak.clone();
                     let host = menu_host.clone();
                     menu = menu.item(menu_action(
-                        "新建工作区…",
+                        tr("新建工作区…"),
                         true,
                         move |window, cx| {
                             let weak = weak.clone();
@@ -2093,25 +2120,29 @@ impl DeckApp {
                 {
                     let weak = weak.clone();
                     let host = menu_host.clone();
-                    menu = menu.item(menu_action("新建分组…", true, move |window, cx| {
-                        let weak = weak.clone();
-                        let host = host.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                if this.active_host_id().as_deref() != Some(host.as_str()) {
-                                    this.switch_host(&host, window, cx);
-                                }
-                                this.begin_new_group(None, window, cx);
+                    menu = menu.item(menu_action(
+                        tr("新建分组…"),
+                        true,
+                        move |window, cx| {
+                            let weak = weak.clone();
+                            let host = host.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.active_host_id().as_deref() != Some(host.as_str()) {
+                                        this.switch_host(&host, window, cx);
+                                    }
+                                    this.begin_new_group(None, window, cx);
+                                });
                             });
-                        });
-                    }));
+                        },
+                    ));
                 }
                 menu = menu.item(PopupMenuItem::separator());
                 {
                     let weak = weak.clone();
                     let host = menu_host.clone();
                     let name = menu_name.clone();
-                    menu = menu.item(menu_action("断开连接", true, move |window, cx| {
+                    menu = menu.item(menu_action(tr("断开连接"), true, move |window, cx| {
                         let weak = weak.clone();
                         let host = host.clone();
                         let name = name.clone();
@@ -2133,7 +2164,7 @@ impl DeckApp {
                     let host = menu_host.clone();
                     let name = menu_name.clone();
                     menu = menu.item(menu_action(
-                        "关闭所有工作区",
+                        tr("关闭所有工作区"),
                         true,
                         move |window, cx| {
                             let weak = weak.clone();
@@ -2158,7 +2189,7 @@ impl DeckApp {
                     let host = menu_host.clone();
                     let name = menu_name.clone();
                     menu = menu.item(menu_action(
-                        "移动到新窗口",
+                        tr("移动到新窗口"),
                         true,
                         move |window, cx| {
                             let weak = weak.clone();
@@ -2369,7 +2400,7 @@ impl DeckApp {
         remote: Option<RemoteWindow>,
     ) -> Self {
         let active_ws = workspaces.active_id().unwrap_or_default().to_string();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件名…"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索文件名…")));
         let search_sub = cx.subscribe_in(
             &search,
             window,
@@ -2380,7 +2411,7 @@ impl DeckApp {
             },
         );
         let commit_message =
-            cx.new(|cx| InputState::new(window, cx).placeholder("提交信息（Enter 提交）"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("提交信息（Enter 提交）")));
         let commit_sub = cx.subscribe_in(
             &commit_message,
             window,
@@ -2466,6 +2497,8 @@ impl DeckApp {
             last_window_size_check: Instant::now(),
             last_window_size: None,
             last_window_save: Instant::now(),
+            frame_budget: FrameBudget::default(),
+            motion_degraded: false,
             next_id: 1,
         };
         app.install_close_guard(window, cx);
@@ -2554,14 +2587,14 @@ impl DeckApp {
         window.open_dialog(cx, move |dialog, _window, _cx| {
             let view = view.clone();
             dialog
-                .title("未保存的更改")
+                .title(tr("未保存的更改"))
                 .w(px(520.0))
                 .child(Label::new(body.clone()).text_sm())
                 .footer(
                     DialogFooter::new()
                         .child(
                             Button::new("v1-window-close-cancel")
-                                .label("取消")
+                                .label(tr("取消"))
                                 .on_click(|_, window, cx| {
                                     window.close_dialog(cx);
                                 }),
@@ -2569,7 +2602,7 @@ impl DeckApp {
                         .child(
                             Button::new("v1-window-close-discard")
                                 .danger()
-                                .label("不保存并退出")
+                                .label(tr("不保存并退出"))
                                 .on_click(|_, window, cx| {
                                     window.close_dialog(cx);
                                     window.defer(cx, |window, _| window.remove_window());
@@ -2729,7 +2762,10 @@ impl DeckApp {
         };
         let Some(mut space) = Space::new_local(window, cx, id.to_string(), root.clone()) else {
             window.push_notification(
-                Notification::error(format!("无法打开工作区 {}", root.display())),
+                Notification::error(tr_args(
+                    "无法打开工作区 {path}",
+                    &[("path", root.display().to_string())],
+                )),
                 cx,
             );
             return;
@@ -2786,7 +2822,10 @@ impl DeckApp {
                             space.backend_connecting = false;
                         }
                         window.push_notification(
-                            Notification::error(format!("无法打开远程工作区 {root}：{error:#}")),
+                            Notification::error(tr_args(
+                                "无法打开远程工作区 {root}：{error}",
+                                &[("root", root.to_string()), ("error", format!("{error:#}"))],
+                            )),
                             cx,
                         );
                     });
@@ -2809,7 +2848,10 @@ impl DeckApp {
                     }
                     Err(error) => {
                         window.push_notification(
-                            Notification::error(format!("无法列出远程目录：{error}")),
+                            Notification::error(tr_args(
+                                "无法列出远程目录：{error}",
+                                &[("error", error.to_string())],
+                            )),
                             cx,
                         );
                     }
@@ -2904,8 +2946,12 @@ impl DeckApp {
                                 }
                                 Err(error) => {
                                     window.push_notification(
-                                        Notification::error(format!(
-                                            "无法恢复远程文件 {path_for_task}：{error}"
+                                        Notification::error(tr_args(
+                                            "无法恢复远程文件 {path}：{error}",
+                                            &[
+                                                ("path", path_for_task.to_string()),
+                                                ("error", error.to_string()),
+                                            ],
                                         )),
                                         cx,
                                     );
@@ -2959,8 +3005,8 @@ impl DeckApp {
         };
         self.open_prompt(
             PromptKind::RenameWorkspace { id: id.to_string() },
-            "重命名工作区",
-            "工作区名称",
+            tr("重命名工作区"),
+            tr("工作区名称"),
             name,
             window,
             cx,
@@ -2975,8 +3021,8 @@ impl DeckApp {
     ) {
         self.open_prompt(
             PromptKind::NewGroup { member },
-            "新建分组",
-            "分组名称",
+            tr("新建分组"),
+            tr("分组名称"),
             String::new(),
             window,
             cx,
@@ -2989,8 +3035,8 @@ impl DeckApp {
         };
         self.open_prompt(
             PromptKind::RenameGroup { id: id.to_string() },
-            "重命名分组",
-            "分组名称",
+            tr("重命名分组"),
+            tr("分组名称"),
             name,
             window,
             cx,
@@ -3042,7 +3088,7 @@ impl DeckApp {
             .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
             .count();
         if visible <= 1 {
-            window.push_notification(Notification::error("至少保留一个工作区"), cx);
+            window.push_notification(Notification::error(tr("至少保留一个工作区")), cx);
             return;
         }
         let Some(name) = self
@@ -3060,7 +3106,7 @@ impl DeckApp {
             .is_some_and(|space| space.panes.values().any(|pane| pane.is_dirty(cx)))
         {
             window.push_notification(
-                Notification::error("工作区还有未保存的更改，请先保存或关闭"),
+                Notification::error(tr("工作区还有未保存的更改，请先保存或关闭")),
                 cx,
             );
             return;
@@ -3074,22 +3120,28 @@ impl DeckApp {
             let weak = this.clone();
             let id = id_owned.clone();
             dialog
-                .title("删除工作区")
+                .title(tr("删除工作区"))
                 .w(px(460.0))
                 .child(
-                    Label::new(format!("从侧栏删除「{name}」？磁盘上的文件不会被删除。")).text_sm(),
+                    Label::new(tr_args(
+                        "从侧栏删除「{name}」？磁盘上的文件不会被删除。",
+                        &[("name", name.clone())],
+                    ))
+                    .text_sm(),
                 )
                 .footer(
                     DialogFooter::new()
-                        .child(Button::new("v1-ws-delete-cancel").label("取消").on_click(
-                            move |_, window, cx| {
-                                window.close_dialog(cx);
-                            },
-                        ))
+                        .child(
+                            Button::new("v1-ws-delete-cancel")
+                                .label(tr("取消"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
                         .child(
                             Button::new("v1-ws-delete-confirm")
                                 .danger()
-                                .label("删除")
+                                .label(tr("删除"))
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let weak = weak.clone();
@@ -3141,7 +3193,7 @@ impl DeckApp {
             .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
             .count();
         if visible <= 1 {
-            window.push_notification(Notification::error("至少保留一个工作区"), cx);
+            window.push_notification(Notification::error(tr("至少保留一个工作区")), cx);
             return;
         }
         self.ensure_space(id, window, cx);
@@ -3232,7 +3284,7 @@ impl DeckApp {
                     self.spaces.insert(id.to_string(), space);
                 }
                 window.push_notification(
-                    Notification::error("无法打开新窗口，工作区保留在当前窗口"),
+                    Notification::error(tr("无法打开新窗口，工作区保留在当前窗口")),
                     cx,
                 );
             }
@@ -3426,7 +3478,13 @@ impl DeckApp {
                     let looking =
                         this.pane_is_visible(&pane_for_activation) && window.is_window_active();
                     if !looking && cx.global::<Prefs>().agent_notifications {
-                        window.push_notification(Notification::info(format!("{agent} 已完成")), cx);
+                        window.push_notification(
+                            Notification::info(tr_args(
+                                "{agent} 已完成",
+                                &[("agent", agent.to_string())],
+                            )),
+                            cx,
+                        );
                     }
                     cx.notify();
                 }
@@ -3530,7 +3588,7 @@ impl DeckApp {
                 .panes
                 .get(&pane_id)
                 .cloned()
-                .unwrap_or_else(|| PaneRecord::terminal("终端", space.root_display()));
+                .unwrap_or_else(|| PaneRecord::terminal(tr("终端"), space.root_display()));
             master_record_restore(
                 space,
                 &pane_id,
@@ -3830,6 +3888,57 @@ impl DeckApp {
         cx.notify();
     }
 
+    /// Drop a FILES row on a terminal: hand the row's absolute path to that
+    /// shell. The file itself is never moved or copied; quoting follows the
+    /// target pane, so an SSH pane gets POSIX quoting.
+    fn insert_dropped_paths(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        drag: &FileDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if drag.path.is_empty() {
+            return;
+        }
+        let terminal = self
+            .current_space()
+            .and_then(|space| space.panes.get(pane_id))
+            .and_then(|pane| pane.terminal().cloned());
+        let Some(terminal) = terminal else {
+            return;
+        };
+        let remote_pane = terminal.read(cx).is_remote();
+        // A local path typed into a remote shell (or the reverse) points at a
+        // file that does not exist on the other side.
+        if drag.remote != remote_pane {
+            window.push_notification(
+                Notification::error(tr("本地路径只能拖入本地终端，远程路径只能拖入远程终端")),
+                cx,
+            );
+            return;
+        }
+        let Some(root) = self
+            .workspaces
+            .get(&drag.ws)
+            .map(|workspace| workspace.root_display())
+        else {
+            return;
+        };
+        let line = dropped_path_line(
+            std::slice::from_ref(&drag.path),
+            &root,
+            drag.remote,
+            shell_kind_for(remote_pane),
+        );
+        if line.is_empty() {
+            return;
+        }
+        self.activate_pane(tab_id, pane_id, window, cx);
+        terminal.read(cx).write_text(&line);
+    }
+
     fn focus_next_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(space) = self.current_space() else {
             return;
@@ -4008,12 +4117,18 @@ impl DeckApp {
             let save_editor = editor.clone();
             let title = title.clone();
             dialog
-                .title("未保存的更改")
+                .title(tr("未保存的更改"))
                 .w(px(460.0))
-                .child(Label::new(format!("「{title}」有未保存的更改。")).text_sm())
+                .child(
+                    Label::new(tr_args(
+                        "「{title}」有未保存的更改。",
+                        &[("title", title.to_string())],
+                    ))
+                    .text_sm(),
+                )
                 .footer(
                     DialogFooter::new()
-                        .child(Button::new("v1-close-cancel").label("取消").on_click(
+                        .child(Button::new("v1-close-cancel").label(tr("取消")).on_click(
                             move |_, window, cx| {
                                 window.close_dialog(cx);
                             },
@@ -4021,7 +4136,7 @@ impl DeckApp {
                         .child(
                             Button::new("v1-close-discard")
                                 .danger()
-                                .label("不保存")
+                                .label(tr("不保存"))
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let _ = discard.update(cx, |this, cx| {
@@ -4032,7 +4147,7 @@ impl DeckApp {
                         .child(
                             Button::new("v1-close-save")
                                 .primary()
-                                .label("保存")
+                                .label(tr("保存"))
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let _ = save.update(cx, |this, cx| {
@@ -4099,7 +4214,10 @@ impl DeckApp {
                     }
                     Err(error) => {
                         window.push_notification(
-                            Notification::error(format!("无法刷新文件树：{error}")),
+                            Notification::error(tr_args(
+                                "无法刷新文件树：{error}",
+                                &[("error", error.to_string())],
+                            )),
                             cx,
                         );
                     }
@@ -4173,7 +4291,10 @@ impl DeckApp {
                     }
                     Err(error) => {
                         window.push_notification(
-                            Notification::error(format!("无法列出 {path}：{error}")),
+                            Notification::error(tr_args(
+                                "无法列出 {path}：{error}",
+                                &[("path", path.to_string()), ("error", error.to_string())],
+                            )),
                             cx,
                         );
                     }
@@ -4231,7 +4352,7 @@ impl DeckApp {
 
         let Some(backend) = self.spaces.get(ws_id).and_then(Space::backend).cloned() else {
             window.push_notification(
-                Notification::info("工作区正在连接远程文件系统，请稍候…"),
+                Notification::info(tr("工作区正在连接远程文件系统，请稍候…")),
                 cx,
             );
             return;
@@ -4285,7 +4406,10 @@ impl DeckApp {
                     }
                     Err(error) => {
                         window.push_notification(
-                            Notification::error(format!("无法打开 {path}：{error}")),
+                            Notification::error(tr_args(
+                                "无法打开 {path}：{error}",
+                                &[("path", path.to_string()), ("error", error.to_string())],
+                            )),
                             cx,
                         );
                     }
@@ -4358,7 +4482,7 @@ impl DeckApp {
         };
         let Some(backend) = space.backend.clone() else {
             window.push_notification(
-                Notification::info("文件后端仍在连接，请稍后再打开 diff"),
+                Notification::info(tr("文件后端仍在连接，请稍后再打开 diff")),
                 cx,
             );
             return;
@@ -4566,8 +4690,8 @@ impl DeckApp {
         }
         self.search_mode = mode;
         let placeholder = match mode {
-            SearchMode::Names => "搜索文件名…",
-            SearchMode::Content => "搜索文件内容…",
+            SearchMode::Names => tr("搜索文件名…"),
+            SearchMode::Content => tr("搜索文件内容…"),
         };
         self.search.update(cx, |state, cx| {
             state.set_placeholder(placeholder, window, cx);
@@ -4682,9 +4806,9 @@ impl DeckApp {
             }
         };
         let (title, hint) = if is_dir {
-            ("新建目录", "目录名（可包含子路径）")
+            (tr("新建目录"), tr("目录名（可包含子路径）"))
         } else {
-            ("新建文件", "文件名（可包含子路径）")
+            (tr("新建文件"), tr("文件名（可包含子路径）"))
         };
         self.open_prompt(kind, title, hint, String::new(), window, cx);
     }
@@ -4701,8 +4825,8 @@ impl DeckApp {
                 ws: ws_id.to_string(),
                 from: from.to_string(),
             },
-            "重命名",
-            "新的名称",
+            tr("重命名"),
+            tr("新的名称"),
             base_name(from).to_string(),
             window,
             cx,
@@ -4722,8 +4846,8 @@ impl DeckApp {
                 ws: ws_id.to_string(),
                 from: from.to_string(),
             },
-            "复制到",
-            "目标路径（相对工作区）",
+            tr("复制到"),
+            tr("目标路径（相对工作区）"),
             value,
             window,
             cx,
@@ -4738,7 +4862,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let Some(backend) = self.workspace_backend(ws_id) else {
-            window.push_notification(Notification::error("工作区还没有文件后端"), cx);
+            window.push_notification(Notification::error(tr("工作区还没有文件后端")), cx);
             return;
         };
         let remote = backend.is_remote();
@@ -4749,24 +4873,34 @@ impl DeckApp {
         let path_owned = path.to_string();
         let (message, destructive) = if remote {
             (
-                format!("永久删除「{name}」？远程文件没有回收站，此操作不可撤销。"),
-                "永久删除",
+                tr_args(
+                    "永久删除「{name}」？远程文件没有回收站，此操作不可撤销。",
+                    &[("name", name.clone())],
+                ),
+                tr("永久删除"),
             )
         } else if can_recycle {
-            (format!("将「{name}」移到回收站？"), "永久删除")
+            (
+                tr_args("将「{name}」移到回收站？", &[("name", name.clone())]),
+                tr("永久删除"),
+            )
         } else {
             (
-                format!("系统回收站不可用，将永久删除「{name}」。此操作不可撤销。"),
-                "永久删除",
+                tr_args(
+                    "系统回收站不可用，将永久删除「{name}」。此操作不可撤销。",
+                    &[("name", name.clone())],
+                ),
+                tr("永久删除"),
             )
         };
         window.open_dialog(cx, move |dialog, _window, _cx| {
-            let mut footer =
-                DialogFooter::new().child(Button::new("v1-delete-cancel").label("取消").on_click(
-                    move |_, window, cx| {
+            let mut footer = DialogFooter::new().child(
+                Button::new("v1-delete-cancel")
+                    .label(tr("取消"))
+                    .on_click(move |_, window, cx| {
                         window.close_dialog(cx);
-                    },
-                ));
+                    }),
+            );
             if !remote && can_recycle {
                 let weak = this.clone();
                 let ws = ws_owned.clone();
@@ -4774,7 +4908,7 @@ impl DeckApp {
                 footer = footer.child(
                     Button::new("v1-delete-trash")
                         .primary()
-                        .label("移到回收站")
+                        .label(tr("移到回收站"))
                         .on_click(move |_, window, cx| {
                             window.close_dialog(cx);
                             let weak = weak.clone();
@@ -4794,7 +4928,7 @@ impl DeckApp {
             footer = footer.child(
                 Button::new("v1-delete-permanent")
                     .danger()
-                    .label(destructive)
+                    .label(destructive.clone())
                     .on_click(move |_, window, cx| {
                         window.close_dialog(cx);
                         let weak = weak.clone();
@@ -4808,7 +4942,7 @@ impl DeckApp {
                     }),
             );
             dialog
-                .title("删除")
+                .title(tr("删除"))
                 .w(px(480.0))
                 .child(Label::new(message.clone()).text_sm())
                 .footer(footer)
@@ -4828,7 +4962,10 @@ impl DeckApp {
         let dirty = self.dirty_paths_under(ws_id, path, cx);
         if !dirty.is_empty() {
             window.push_notification(
-                Notification::error(format!("删除前请先保存或关闭：{}", dirty.join(", "))),
+                Notification::error(tr_args(
+                    "删除前请先保存或关闭：{files}",
+                    &[("files", dirty.join(", "))],
+                )),
                 cx,
             );
             return;
@@ -4871,12 +5008,15 @@ impl DeckApp {
                                 &ws,
                                 FileUndo {
                                     kind: FileUndoKind::Trashed { path: path.clone() },
-                                    label: format!("删除 {label}"),
+                                    label: tr_args("删除 {label}", &[("label", label.to_string())]),
                                 },
                             );
                         } else {
                             window.push_notification(
-                                Notification::info(format!("已永久删除 {label}")),
+                                Notification::info(tr_args(
+                                    "已永久删除 {label}",
+                                    &[("label", label.to_string())],
+                                )),
                                 cx,
                             );
                         }
@@ -4884,8 +5024,13 @@ impl DeckApp {
                         this.refresh_git(cx);
                         cx.notify();
                     }
-                    Err(error) => window
-                        .push_notification(Notification::error(format!("删除失败：{error}")), cx),
+                    Err(error) => window.push_notification(
+                        Notification::error(tr_args(
+                            "删除失败：{error}",
+                            &[("error", error.to_string())],
+                        )),
+                        cx,
+                    ),
                 }
             });
         })
@@ -4900,19 +5045,19 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let Some(clipboard) = self.file_clipboard.clone() else {
-            window.push_notification(Notification::info("剪贴板是空的"), cx);
+            window.push_notification(Notification::info(tr("剪贴板是空的")), cx);
             return;
         };
         if clipboard.ws != ws_id {
             window.push_notification(
-                Notification::error("剪贴板来自另一个工作区，路径含义不同，不能粘贴"),
+                Notification::error(tr("剪贴板来自另一个工作区，路径含义不同，不能粘贴")),
                 cx,
             );
             return;
         }
         if clipboard.remote != self.workspace_is_remote(ws_id) {
             window.push_notification(
-                Notification::error("剪贴板属于另一个后端，不能跨本机与远程粘贴"),
+                Notification::error(tr("剪贴板属于另一个后端，不能跨本机与远程粘贴")),
                 cx,
             );
             return;
@@ -4930,18 +5075,18 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         if drag.ws != ws_id {
-            window.push_notification(Notification::error("拖动来自另一个工作区，已忽略"), cx);
+            window.push_notification(Notification::error(tr("拖动来自另一个工作区，已忽略")), cx);
             return;
         }
         if drag.remote != self.workspace_is_remote(ws_id) {
             window.push_notification(
-                Notification::error("不能在本机与远程工作区之间拖动文件"),
+                Notification::error(tr("不能在本机与远程工作区之间拖动文件")),
                 cx,
             );
             return;
         }
         if drag.is_dir && is_within(target_dir, &drag.path) {
-            window.push_notification(Notification::error("不能把目录移动到自身内部"), cx);
+            window.push_notification(Notification::error(tr("不能把目录移动到自身内部")), cx);
             return;
         }
         self.spawn_transfer(
@@ -4967,7 +5112,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let Some(backend) = self.workspace_backend(ws_id) else {
-            window.push_notification(Notification::error("工作区还没有文件后端"), cx);
+            window.push_notification(Notification::error(tr("工作区还没有文件后端")), cx);
             return;
         };
         let ws = ws_id.to_string();
@@ -5032,7 +5177,7 @@ impl DeckApp {
                                 from: from.clone(),
                                 to: to.clone(),
                             },
-                            label: format!("移动 {}", base_name(to)),
+                            label: tr_args("移动 {name}", &[("name", base_name(to).to_string())]),
                         },
                     );
                 }
@@ -5041,7 +5186,7 @@ impl DeckApp {
                         &ws,
                         FileUndo {
                             kind: FileUndoKind::Copied { to: dest.clone() },
-                            label: format!("复制 {}", base_name(dest)),
+                            label: tr_args("复制 {name}", &[("name", base_name(dest).to_string())]),
                         },
                     );
                 }
@@ -5055,7 +5200,13 @@ impl DeckApp {
                 }
                 this.refresh_git(cx);
                 for error in errors {
-                    window.push_notification(Notification::error(format!("操作失败：{error}")), cx);
+                    window.push_notification(
+                        Notification::error(tr_args(
+                            "操作失败：{error}",
+                            &[("error", error.to_string())],
+                        )),
+                        cx,
+                    );
                 }
                 cx.notify();
             });
@@ -5102,7 +5253,7 @@ impl DeckApp {
             .get_mut(ws_id)
             .and_then(|space| space.undo.pop())
         else {
-            window.push_notification(Notification::info("没有可撤销的文件操作"), cx);
+            window.push_notification(Notification::info(tr("没有可撤销的文件操作")), cx);
             return;
         };
         // Undoing a delete or copy removes/restores the entry on disk, so a
@@ -5119,7 +5270,10 @@ impl DeckApp {
                     space.undo.push(undo);
                 }
                 window.push_notification(
-                    Notification::error(format!("撤销会影响未保存的文件：{}", dirty.join(", "))),
+                    Notification::error(tr_args(
+                        "撤销会影响未保存的文件：{files}",
+                        &[("files", dirty.join(", "))],
+                    )),
                     cx,
                 );
                 return;
@@ -5172,8 +5326,13 @@ impl DeckApp {
                         this.refresh_git(cx);
                         cx.notify();
                     }
-                    Err(error) => window
-                        .push_notification(Notification::error(format!("撤销失败：{error}")), cx),
+                    Err(error) => window.push_notification(
+                        Notification::error(tr_args(
+                            "撤销失败：{error}",
+                            &[("error", error.to_string())],
+                        )),
+                        cx,
+                    ),
                 }
             });
         })
@@ -5185,12 +5344,13 @@ impl DeckApp {
     fn open_prompt(
         &mut self,
         kind: PromptKind,
-        title: &str,
-        hint: &str,
+        title: impl Into<SharedString>,
+        hint: impl Into<SharedString>,
         value: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let title: SharedString = title.into();
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
         input.update(cx, |state, cx| {
             state.set_value(value, window, cx);
@@ -5206,7 +5366,7 @@ impl DeckApp {
             },
         );
         self.prompt = Some(PromptState {
-            title: title.into(),
+            title,
             kind,
             input,
             error: None,
@@ -5254,7 +5414,7 @@ impl DeckApp {
             }
         };
         let Some(backend) = self.workspace_backend(&ws) else {
-            self.prompt_error("工作区还没有文件后端");
+            self.prompt_error(tr("工作区还没有文件后端"));
             return;
         };
         let path = join_rel(&dir, &rel);
@@ -5277,15 +5437,23 @@ impl DeckApp {
                             &ws,
                             FileUndo {
                                 kind: FileUndoKind::Created { path: path.clone() },
-                                label: format!("新建 {}", base_name(&path)),
+                                label: tr_args(
+                                    "新建 {name}",
+                                    &[("name", base_name(&path).to_string())],
+                                ),
                             },
                         );
                         this.reload_dir(&ws, &reload, window, cx);
                         this.refresh_git(cx);
                         cx.notify();
                     }
-                    Err(error) => window
-                        .push_notification(Notification::error(format!("新建失败：{error}")), cx),
+                    Err(error) => window.push_notification(
+                        Notification::error(tr_args(
+                            "新建失败：{error}",
+                            &[("error", error.to_string())],
+                        )),
+                        cx,
+                    ),
                 }
             });
         })
@@ -5308,11 +5476,11 @@ impl DeckApp {
         match kind {
             PromptKind::RenameWorkspace { id } => {
                 if raw.is_empty() {
-                    self.prompt_error("名称不能为空");
+                    self.prompt_error(tr("名称不能为空"));
                     return;
                 }
                 if !self.workspaces.rename(&id, raw) {
-                    self.prompt_error("重命名失败");
+                    self.prompt_error(tr("重命名失败"));
                     return;
                 }
                 self.save_workspaces();
@@ -5321,7 +5489,7 @@ impl DeckApp {
             }
             PromptKind::NewGroup { member } => {
                 let name = if raw.is_empty() {
-                    "新分组".to_string()
+                    tr("新分组").to_string()
                 } else {
                     raw.clone()
                 };
@@ -5336,11 +5504,11 @@ impl DeckApp {
             }
             PromptKind::RenameGroup { id } => {
                 if raw.is_empty() {
-                    self.prompt_error("名称不能为空");
+                    self.prompt_error(tr("名称不能为空"));
                     return;
                 }
                 if !self.workspaces.rename_group(&id, raw) {
-                    self.prompt_error("重命名失败");
+                    self.prompt_error(tr("重命名失败"));
                     return;
                 }
                 self.save_workspaces();
@@ -5365,7 +5533,7 @@ impl DeckApp {
                     return;
                 }
                 let Some(backend) = self.workspace_backend(&ws) else {
-                    self.prompt_error("工作区还没有文件后端");
+                    self.prompt_error(tr("工作区还没有文件后端"));
                     return;
                 };
                 self.close_prompt(window, cx);
@@ -5389,7 +5557,10 @@ impl DeckApp {
                                             from: from.clone(),
                                             to: to.clone(),
                                         },
-                                        label: format!("重命名 {}", base_name(&to)),
+                                        label: tr_args(
+                                            "重命名 {name}",
+                                            &[("name", base_name(&to).to_string())],
+                                        ),
                                     },
                                 );
                                 this.reload_dir(&ws, &parent, window, cx);
@@ -5400,7 +5571,10 @@ impl DeckApp {
                                 cx.notify();
                             }
                             Err(error) => window.push_notification(
-                                Notification::error(format!("重命名失败：{error}")),
+                                Notification::error(tr_args(
+                                    "重命名失败：{error}",
+                                    &[("error", error.to_string())],
+                                )),
                                 cx,
                             ),
                         }
@@ -5417,11 +5591,11 @@ impl DeckApp {
                     }
                 };
                 if to == from {
-                    self.prompt_error("目标路径与原路径相同");
+                    self.prompt_error(tr("目标路径与原路径相同"));
                     return;
                 }
                 let Some(backend) = self.workspace_backend(&ws) else {
-                    self.prompt_error("工作区还没有文件后端");
+                    self.prompt_error(tr("工作区还没有文件后端"));
                     return;
                 };
                 self.close_prompt(window, cx);
@@ -5438,7 +5612,10 @@ impl DeckApp {
                                     &ws,
                                     FileUndo {
                                         kind: FileUndoKind::Copied { to: to.clone() },
-                                        label: format!("复制 {}", base_name(&to)),
+                                        label: tr_args(
+                                            "复制 {name}",
+                                            &[("name", base_name(&to).to_string())],
+                                        ),
                                     },
                                 );
                                 this.reload_dir(&ws, parent_of(&to), window, cx);
@@ -5446,7 +5623,10 @@ impl DeckApp {
                                 cx.notify();
                             }
                             Err(error) => window.push_notification(
-                                Notification::error(format!("复制失败：{error}")),
+                                Notification::error(tr_args(
+                                    "复制失败：{error}",
+                                    &[("error", error.to_string())],
+                                )),
                                 cx,
                             ),
                         }
@@ -5532,7 +5712,7 @@ impl DeckApp {
                             space.git = GitInfo {
                                 repo: true,
                                 error: Some(if stderr.trim().is_empty() {
-                                    "远程 Git 命令失败".into()
+                                    tr("远程 Git 命令失败").into()
                                 } else {
                                     stderr.into()
                                 }),
@@ -5671,7 +5851,7 @@ impl DeckApp {
         let message = self.commit_message.read(cx).value().trim().to_string();
         if message.is_empty() {
             if let Some(space) = self.spaces.get_mut(&self.active_ws) {
-                space.git_message_error = Some("提交信息为空".into());
+                space.git_message_error = Some(tr("提交信息为空").into());
             }
             self.refresh_tool_panels(cx);
             cx.notify();
@@ -5716,9 +5896,9 @@ impl DeckApp {
                 }
                 window.push_notification(
                     Notification::info(if push {
-                        "已提交并推送"
+                        tr("已提交并推送")
                     } else {
-                        "已提交"
+                        tr("已提交")
                     }),
                     cx,
                 );
@@ -5745,7 +5925,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let Some(root) = self.spaces.get(&ws).map(|space| space.root.clone()) else {
-            self.finish_commit(&ws, Err("工作区不存在".into()), push, window, cx);
+            self.finish_commit(&ws, Err(tr("工作区不存在")), push, window, cx);
             return;
         };
         let host_generation = self.host_generation;
@@ -5756,8 +5936,12 @@ impl DeckApp {
                 repo.commit_with(&message, CommitOptions::default())
                     .map_err(|error| error.to_string())?;
                 if push {
-                    repo.push()
-                        .map_err(|error| format!("提交已完成，推送失败：{error}"))?;
+                    repo.push().map_err(|error| {
+                        tr_args(
+                            "提交已完成，推送失败：{error}",
+                            &[("error", error.to_string())],
+                        )
+                    })?;
                 }
                 Ok(())
             })();
@@ -5792,7 +5976,7 @@ impl DeckApp {
             .and_then(Backend::remote)
             .cloned()
         else {
-            self.finish_commit(&ws, Err("远程文件后端尚未就绪".into()), push, window, cx);
+            self.finish_commit(&ws, Err(tr("远程文件后端尚未就绪")), push, window, cx);
             return;
         };
         let root = remote.root().to_string();
@@ -5824,7 +6008,7 @@ impl DeckApp {
                 Ok(output) => {
                     let stderr = output.stderr_text();
                     Err(if stderr.trim().is_empty() {
-                        "远程 Git 提交失败".to_string()
+                        tr("远程 Git 提交失败").to_string()
                     } else {
                         stderr.trim().to_string()
                     })
@@ -5892,9 +6076,9 @@ impl DeckApp {
 
     fn open_add_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let placeholder = if self.is_remote() {
-            "远程目录的绝对路径（例如 /srv/app）…"
+            tr("远程目录的绝对路径（例如 /srv/app）…")
         } else {
-            "工作区目录的绝对路径…"
+            tr("工作区目录的绝对路径…")
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let sub = cx.subscribe_in(
@@ -5924,7 +6108,7 @@ impl DeckApp {
                     path: String::new(),
                     entries: Vec::new(),
                     loading: false,
-                    error: Some("工作区文件后端仍在连接，请稍后重试".into()),
+                    error: Some(tr("工作区文件后端仍在连接，请稍后重试").into()),
                 });
             }
         }
@@ -5942,7 +6126,7 @@ impl DeckApp {
                 path,
                 entries: Vec::new(),
                 loading: false,
-                error: Some("工作区文件后端仍在连接，请稍后重试".into()),
+                error: Some(tr("工作区文件后端仍在连接，请稍后重试").into()),
             });
             cx.notify();
             return;
@@ -5979,7 +6163,12 @@ impl DeckApp {
                             left.name.to_lowercase().cmp(&right.name.to_lowercase())
                         });
                     }
-                    Err(error) => browser.error = Some(format!("无法列出目录：{error}").into()),
+                    Err(error) => {
+                        browser.error = Some(
+                            tr_args("无法列出目录：{error}", &[("error", error.to_string())])
+                                .into(),
+                        )
+                    }
                 }
                 cx.notify();
             });
@@ -5989,18 +6178,20 @@ impl DeckApp {
     }
 
     fn open_ssh_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let host = cx.new(|cx| InputState::new(window, cx).placeholder("主机名或 IP"));
+        let host = cx.new(|cx| InputState::new(window, cx).placeholder(tr("主机名或 IP")));
         let port = cx.new(|cx| InputState::new(window, cx).placeholder("22"));
-        let user = cx.new(|cx| InputState::new(window, cx).placeholder("用户名"));
-        let password = cx.new(|cx| InputState::new(window, cx).placeholder("密码"));
+        let user = cx.new(|cx| InputState::new(window, cx).placeholder(tr("用户名")));
+        let password = cx.new(|cx| InputState::new(window, cx).placeholder(tr("密码")));
         password.update(cx, |state, cx| state.set_masked(true, window, cx));
         let key_path = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("私钥路径（例如 ~/.ssh/id_ed25519）")
+            InputState::new(window, cx).placeholder(tr("私钥路径（例如 ~/.ssh/id_ed25519）"))
         });
-        let passphrase = cx.new(|cx| InputState::new(window, cx).placeholder("私钥口令（可选）"));
+        let passphrase =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("私钥口令（可选）")));
         passphrase.update(cx, |state, cx| state.set_masked(true, window, cx));
-        let one_key_label =
-            cx.new(|cx| InputState::new(window, cx).placeholder("OneKey 名称（例如 公司跳板机）"));
+        let one_key_label = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("OneKey 名称（例如 公司跳板机）"))
+        });
         host.update(cx, |state, cx| state.focus(window, cx));
         self.ssh_form = Some(SshForm {
             host,
@@ -6084,7 +6275,7 @@ impl DeckApp {
                 Ok(Some(saved)) => saved,
                 Ok(None) => {
                     self.finish_remote_restore_failure(
-                        "没有此主机的已保存会话。请输入密码后重新连接。",
+                        tr("没有此主机的已保存会话。请输入密码后重新连接。"),
                         window,
                         cx,
                     );
@@ -6092,7 +6283,10 @@ impl DeckApp {
                 }
                 Err(error) => {
                     self.finish_remote_restore_failure(
-                        &format!("无法读取已保存的凭据：{error}"),
+                        tr_args(
+                            "无法读取已保存的凭据：{error}",
+                            &[("error", error.to_string())],
+                        ),
                         window,
                         cx,
                     );
@@ -6145,7 +6339,7 @@ impl DeckApp {
     /// with the SSH form prefilled and focused on the password field.
     fn finish_remote_restore_failure(
         &mut self,
-        error: &str,
+        error: impl Into<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -6159,7 +6353,7 @@ impl DeckApp {
             &startup.user,
             &startup.host,
             startup.port,
-            Some(error.to_string()),
+            Some(error.into()),
             window,
             cx,
         );
@@ -6174,7 +6368,7 @@ impl DeckApp {
         self.startup_generation = self.startup_generation.wrapping_add(1);
         self.ensure_local_shell(window, cx);
         self.record_last_session();
-        window.push_notification(Notification::info("已取消恢复远程窗口"), cx);
+        window.push_notification(Notification::info(tr("已取消恢复远程窗口")), cx);
         cx.notify();
     }
 
@@ -6232,19 +6426,22 @@ impl DeckApp {
             },
             SshAuthChoice::OneKey => {
                 let Some(id) = selected_one_key.as_deref() else {
-                    form.error = Some("请选择一个 OneKey".into());
+                    form.error = Some(tr("请选择一个 OneKey").into());
                     cx.notify();
                     return;
                 };
                 let login = match crate::connections::one_key_login(id) {
                     Ok(Some(login)) => login,
                     Ok(None) => {
-                        form.error = Some("所选 OneKey 已不存在或没有可用的密码".into());
+                        form.error = Some(tr("所选 OneKey 已不存在或没有可用的密码").into());
                         cx.notify();
                         return;
                     }
                     Err(error) => {
-                        form.error = Some(format!("无法读取 OneKey：{error}").into());
+                        form.error = Some(
+                            tr_args("无法读取 OneKey：{error}", &[("error", error.to_string())])
+                                .into(),
+                        );
                         cx.notify();
                         return;
                     }
@@ -6261,7 +6458,7 @@ impl DeckApp {
             trust_new,
         };
         if data.trimmed_host().is_empty() || data.trimmed_user().is_empty() {
-            form.error = Some("请填写主机和用户名".into());
+            form.error = Some(tr("请填写主机和用户名").into());
             cx.notify();
             return;
         }
@@ -6271,17 +6468,17 @@ impl DeckApp {
                 if password.is_empty()
         );
         if needs_password {
-            form.error = Some("请输入密码".into());
+            form.error = Some(tr("请输入密码").into());
             cx.notify();
             return;
         }
         if save_as_one_key && one_key_label.trim().is_empty() {
-            form.error = Some("请填写 OneKey 名称".into());
+            form.error = Some(tr("请填写 OneKey 名称").into());
             cx.notify();
             return;
         }
         if matches!(&data.auth, SshFormAuth::Key { path, .. } if path.as_os_str().is_empty()) {
-            form.error = Some("请填写私钥路径".into());
+            form.error = Some(tr("请填写私钥路径").into());
             cx.notify();
             return;
         }
@@ -6325,8 +6522,9 @@ impl DeckApp {
                                     Ok(id) => Some(cob_connections::SavedAuth::one_key(id)),
                                     Err(error) => {
                                         window.push_notification(
-                                            Notification::error(format!(
-                                                "OneKey 保存失败：{error}"
+                                            Notification::error(tr_args(
+                                                "OneKey 保存失败：{error}",
+                                                &[("error", error.to_string())],
                                             )),
                                             cx,
                                         );
@@ -6437,7 +6635,12 @@ impl DeckApp {
             .open_window(options, move |window, cx| {
                 cx.new(|cx| DeckApp::new_remote(window, cx, remote, session, other_hosts.clone()))
             })
-            .map_err(|error| format!("无法打开 SSH 窗口：{error}"))?;
+            .map_err(|error| {
+                tr_args(
+                    "无法打开 SSH 窗口：{error}",
+                    &[("error", error.to_string())],
+                )
+            })?;
         let _ = handle.update(cx, |_, window, _| window.activate_window());
         self.dismiss_ssh();
         Ok(())
@@ -6492,8 +6695,13 @@ impl DeckApp {
             }
             Err(error) => {
                 self.pending_workspace_group = None;
-                window
-                    .push_notification(Notification::error(format!("无法添加工作区：{error}")), cx);
+                window.push_notification(
+                    Notification::error(tr_args(
+                        "无法添加工作区：{error}",
+                        &[("error", error.to_string())],
+                    )),
+                    cx,
+                );
             }
         }
     }
@@ -6649,7 +6857,7 @@ impl DeckApp {
     }
 
     fn status_motion_enabled(&self, cx: &App) -> bool {
-        cx.global::<Prefs>().status_motion && !reduced_motion()
+        cx.global::<Prefs>().status_motion && !reduced_motion() && !self.motion_degraded
     }
 
     fn indicator_for<'a>(&self, panes: impl Iterator<Item = &'a PaneItem>, cx: &App) -> Flags {
@@ -6844,6 +7052,49 @@ impl DeckApp {
     /// Remember the windowed size so the next launch reopens at it, the way
     /// the 0.x shell does. A maximized window records nothing: the user's
     /// *windowed* size is what should come back, not the screen size.
+    /// Record how long building the root element tree took and run the
+    /// motion-budget gate once per sample window. Returns `true` when motion
+    /// was degraded, so the caller repaints once without the pulse.
+    ///
+    /// Construction is only part of a frame: layout, paint and the present
+    /// happen inside GPUI after `render` returns. The wall gap between
+    /// consecutive renders (logged with `COBDECK_FRAME_BUDGET=1` or a debug
+    /// build under `RUST_LOG=debug`) is the closest in-app view of the whole
+    /// frame; the construction P95 is the gate, matching the 0.x shell.
+    fn record_frame_time(&mut self, started: Instant, cx: &App) -> bool {
+        let elapsed = started.elapsed();
+        if traces_frames() {
+            log::debug!("frame trace: build {elapsed:?}");
+        }
+        let Some(summary) = self.frame_budget.record(started, elapsed) else {
+            return false;
+        };
+        if collects_stats() {
+            log::debug!(
+                "frame budget: render avg {:.2} ms, P95 {:.2} ms, max {:.2} ms over {} frames; frame interval avg {:.2} ms",
+                summary.average_ms,
+                summary.p95_ms,
+                summary.max_ms,
+                summary.frames,
+                summary.interval_average_ms,
+            );
+        }
+        if !should_degrade(
+            summary.p95_ms,
+            self.status_motion_enabled(cx),
+            self.motion_degraded,
+        ) {
+            return false;
+        }
+        self.motion_degraded = true;
+        log::warn!(
+            "frame budget: render P95 {:.2} ms exceeds {:.0} ms, motion disabled",
+            summary.p95_ms,
+            crate::frame_budget::FRAME_BUDGET_MS,
+        );
+        true
+    }
+
     fn remember_window_size(&mut self, window: &Window, cx: &mut Context<Self>) {
         // The saved size belongs to the local startup window; resizing a
         // remote window must not change where the next launch opens.
@@ -6901,20 +7152,29 @@ impl DeckApp {
                     .items_center()
                     .justify_center()
                     .gap_4()
-                    .child(Label::new(format!("正在恢复远程窗口：{target}")).text_lg())
                     .child(
-                        Label::new("正在使用已保存的凭据重新连接…")
+                        Label::new(tr_args(
+                            "正在恢复远程窗口：{target}",
+                            &[("target", target.clone())],
+                        ))
+                        .text_lg(),
+                    )
+                    .child(
+                        Label::new(tr("正在使用已保存的凭据重新连接…"))
                             .text_sm()
                             .text_color(cx.theme().muted_foreground),
                     )
                     .children((startup.hosts.len() > 1).then(|| {
-                        Label::new(format!("该窗口保存了 {} 台主机", startup.hosts.len()))
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                        Label::new(tr_args(
+                            "该窗口保存了 {count} 台主机",
+                            &[("count", startup.hosts.len().to_string())],
+                        ))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
                     }))
                     .child(
                         Button::new("v1-cancel-restore")
-                            .label("取消并打开本地窗口")
+                            .label(tr("取消并打开本地窗口"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.cancel_remote_restore(window, cx);
                             })),
@@ -6926,6 +7186,7 @@ impl DeckApp {
 
 impl Render for DeckApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame_started = Instant::now();
         if self.startup_remote.is_some() {
             if !self.startup_started {
                 self.startup_started = true;
@@ -6936,7 +7197,9 @@ impl Render for DeckApp {
                     this.start_remote_restore(window, cx);
                 });
             }
-            return self.restoring_overlay(window, cx);
+            let overlay = self.restoring_overlay(window, cx);
+            let _ = self.record_frame_time(frame_started, cx);
+            return overlay;
         }
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
@@ -7074,6 +7337,11 @@ impl Render for DeckApp {
         }
         if self.prompt.is_some() {
             root = root.child(self.overlay_layer(Overlay::Prompt, window, cx));
+        }
+        if self.record_frame_time(frame_started, cx) {
+            // Motion was degraded; repaint once so the frame without the pulse
+            // is what the user sees next.
+            cx.notify();
         }
         root.into_any_element()
     }
@@ -7240,7 +7508,7 @@ impl DeckApp {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Command)
-                                    .tooltip("命令面板（Ctrl+Shift+P）")
+                                    .tooltip(tr("命令面板（Ctrl+Shift+P）"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_palette(window, cx);
                                     })),
@@ -7250,7 +7518,7 @@ impl DeckApp {
                                     .ghost()
                                     .xsmall()
                                     .icon(if dark { IconName::Sun } else { IconName::Moon })
-                                    .tooltip("切换主题")
+                                    .tooltip(tr("切换主题"))
                                     .on_click(cx.listener(|_this, _, _window, cx| {
                                         prefs::update(cx, |prefs| {
                                             prefs.theme = if prefs.mode()
@@ -7269,7 +7537,7 @@ impl DeckApp {
                                     .xsmall()
                                     .icon(IconName::PanelLeft)
                                     .selected(self.tool_visible)
-                                    .tooltip("显示 / 隐藏右侧面板（Ctrl+Shift+E）")
+                                    .tooltip(tr("显示 / 隐藏右侧面板（Ctrl+Shift+E）"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_tool_dock(window, cx);
                                     })),
@@ -7279,7 +7547,7 @@ impl DeckApp {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Settings)
-                                    .tooltip("设置（Ctrl+Shift+O）")
+                                    .tooltip(tr("设置（Ctrl+Shift+O）"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_settings(window, cx);
                                     })),
@@ -7364,7 +7632,7 @@ impl DeckApp {
                                     let weak = weak.clone();
                                     let id = group_id.clone();
                                     menu = menu.item(menu_action(
-                                        "重命名分组…",
+                                        tr("重命名分组…"),
                                         true,
                                         move |window, cx| {
                                             let weak = weak.clone();
@@ -7381,7 +7649,7 @@ impl DeckApp {
                                     let weak = weak.clone();
                                     let id = group_id.clone();
                                     menu = menu.item(menu_action(
-                                        "新建工作区…",
+                                        tr("新建工作区…"),
                                         true,
                                         move |window, cx| {
                                             let weak = weak.clone();
@@ -7401,7 +7669,7 @@ impl DeckApp {
                                     let weak = weak.clone();
                                     let id = group_id.clone();
                                     menu = menu.item(menu_action(
-                                        "解散分组",
+                                        tr("解散分组"),
                                         true,
                                         move |window, cx| {
                                             let weak = weak.clone();
@@ -7453,13 +7721,13 @@ impl DeckApp {
                                 .w_full()
                                 .items_center()
                                 .justify_between()
-                                .child(Label::new("工作区").text_xs().text_color(muted))
+                                .child(Label::new(tr("工作区")).text_xs().text_color(muted))
                                 .child(
                                     Button::new("v1-add-workspace")
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::Plus)
-                                        .tooltip("新建工作区 / 分组，或连接 SSH")
+                                        .tooltip(tr("新建工作区 / 分组，或连接 SSH"))
                                         .dropdown_menu(move |menu, _window, _cx| {
                                             workspace_area_menu(menu, header_weak.clone())
                                         }),
@@ -7474,7 +7742,7 @@ impl DeckApp {
                                 .ghost()
                                 .small()
                                 .icon(IconName::Settings)
-                                .label("设置")
+                                .label(tr("设置"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_settings(window, cx);
                                 })),
@@ -7546,7 +7814,7 @@ impl DeckApp {
             {
                 let weak = weak.clone();
                 let id = id.clone();
-                menu = menu.item(menu_action("重命名…", true, move |window, cx| {
+                menu = menu.item(menu_action(tr("重命名…"), true, move |window, cx| {
                     let weak = weak.clone();
                     let id = id.clone();
                     window.defer(cx, move |window, cx| {
@@ -7561,7 +7829,7 @@ impl DeckApp {
                 let weak = weak.clone();
                 let id = id.clone();
                 menu = menu.item(menu_action(
-                    "新建分组并移入…",
+                    tr("新建分组并移入…"),
                     true,
                     move |window, cx| {
                         let weak = weak.clone();
@@ -7582,7 +7850,10 @@ impl DeckApp {
                 let id = id.clone();
                 let group_id = group_id.clone();
                 menu = menu.item(menu_action(
-                    SharedString::from(format!("移入分组「{group_name}」")),
+                    SharedString::from(tr_args(
+                        "移入分组「{group_name}」",
+                        &[("group_name", group_name.clone())],
+                    )),
                     true,
                     move |window, cx| {
                         let weak = weak.clone();
@@ -7599,7 +7870,7 @@ impl DeckApp {
             if in_group {
                 let weak = weak.clone();
                 let id = id.clone();
-                menu = menu.item(menu_action("移出分组", true, move |window, cx| {
+                menu = menu.item(menu_action(tr("移出分组"), true, move |window, cx| {
                     let weak = weak.clone();
                     let id = id.clone();
                     window.defer(cx, move |_window, cx| {
@@ -7614,7 +7885,7 @@ impl DeckApp {
                 let weak = weak.clone();
                 let id = id.clone();
                 menu = menu.item(menu_action(
-                    "移动到新窗口",
+                    tr("移动到新窗口"),
                     can_pop_out,
                     move |window, cx| {
                         let weak = weak.clone();
@@ -7631,7 +7902,7 @@ impl DeckApp {
                 let weak = weak.clone();
                 let id = id.clone();
                 menu = menu.item(menu_action(
-                    "删除工作区…",
+                    tr("删除工作区…"),
                     visible_count > 1,
                     move |window, cx| {
                         let weak = weak.clone();
@@ -7736,14 +8007,14 @@ impl DeckApp {
                 let split_right = menu_split_right.clone();
                 let split_down = menu_split_down.clone();
                 menu.item(
-                    PopupMenuItem::new("新建终端标签页")
+                    PopupMenuItem::new(tr("新建终端标签页"))
                         .icon(IconName::Plus)
                         .on_click(move |_, window, cx| {
                             let _ = new_tab.update(cx, |this, cx| this.new_tab(window, cx));
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("关闭当前标签页")
+                    PopupMenuItem::new(tr("关闭当前标签页"))
                         .icon(IconName::Close)
                         .on_click(move |_, window, cx| {
                             let _ = close_tab.update(cx, |this, cx| {
@@ -7760,7 +8031,7 @@ impl DeckApp {
                 )
                 .item(PopupMenuItem::separator())
                 .item(
-                    PopupMenuItem::new("向右分屏")
+                    PopupMenuItem::new(tr("向右分屏"))
                         .icon(IconName::Columns2)
                         .on_click(move |_, window, cx| {
                             let _ = split_right.update(cx, |this, cx| {
@@ -7769,7 +8040,7 @@ impl DeckApp {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("向下分屏")
+                    PopupMenuItem::new(tr("向下分屏"))
                         .icon(IconName::Rows2)
                         .on_click(move |_, window, cx| {
                             let _ = split_down.update(cx, |this, cx| {
@@ -7792,7 +8063,7 @@ impl DeckApp {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Plus)
-                                .tooltip("新建终端（Ctrl+Shift+T）")
+                                .tooltip(tr("新建终端（Ctrl+Shift+T）"))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.new_tab(window, cx);
                                 })),
@@ -7813,9 +8084,9 @@ impl DeckApp {
                 .items_center()
                 .justify_center()
                 .gap_3()
-                .child(Label::new("这个工作区还没有标签页").text_sm())
+                .child(Label::new(tr("这个工作区还没有标签页")).text_sm())
                 .child(
-                    Label::new("按 Ctrl+Shift+T 打开一个新的终端")
+                    Label::new(tr("按 Ctrl+Shift+T 打开一个新的终端"))
                         .text_xs()
                         .text_color(muted),
                 )
@@ -7993,7 +8264,7 @@ impl DeckApp {
                     .items_center()
                     .justify_center()
                     .child(
-                        Label::new("正在恢复远程文件…")
+                        Label::new(tr("正在恢复远程文件…"))
                             .text_sm()
                             .text_color(cx.theme().muted_foreground),
                     )
@@ -8028,6 +8299,8 @@ impl DeckApp {
             let activate_pane = pane_id.to_string();
             let drop_tab = tab_id.to_string();
             let drop_target = pane_id.to_string();
+            let file_drop_tab = tab_id.to_string();
+            let file_drop_pane = pane_id.to_string();
             let actions = self.pane_actions(tab_id, pane_id, zoomed, can_zoom, cx);
             return PaneFrame::new(pane_id.to_string(), content)
                 .title(title)
@@ -8040,6 +8313,9 @@ impl DeckApp {
                     if drag.tab_id == drop_tab {
                         this.swap_panes(&drop_tab, &drag.pane_id, &drop_target, window, cx);
                     }
+                }))
+                .on_file_drop(cx.listener(move |this, drag: &FileDrag, window, cx| {
+                    this.insert_dropped_paths(&file_drop_tab, &file_drop_pane, drag, window, cx);
                 }))
                 .actions(actions)
                 .into_any_element();
@@ -8097,9 +8373,9 @@ impl DeckApp {
                         IconName::Maximize2
                     })
                     .tooltip(if zoomed {
-                        "还原窗格"
+                        tr("还原窗格")
                     } else {
-                        "最大化窗格"
+                        tr("最大化窗格")
                     })
                     .disabled(!can_zoom)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -8112,7 +8388,7 @@ impl DeckApp {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Columns2)
-                    .tooltip("向右分屏")
+                    .tooltip(tr("向右分屏"))
                     .on_click(cx.listener({
                         let tab = split_tab.clone();
                         let pane = split_pane.clone();
@@ -8127,7 +8403,7 @@ impl DeckApp {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Rows2)
-                    .tooltip("向下分屏")
+                    .tooltip(tr("向下分屏"))
                     .on_click(cx.listener({
                         let tab = split_tab;
                         let pane = split_pane;
@@ -8202,9 +8478,9 @@ impl DeckApp {
                 .label(kind.title())
                 .selected(self.tool_tab == kind)
                 .tooltip(match kind {
-                    ToolKind::Files => "文件",
-                    ToolKind::Search => "搜索",
-                    ToolKind::Git => "Git",
+                    ToolKind::Files => tr("文件"),
+                    ToolKind::Search => tr("搜索"),
+                    ToolKind::Git => "Git".to_string(),
                 })
                 .on_click(cx.listener(move |this, _, _window, cx| {
                     this.set_tool_tab(kind, cx);
@@ -8367,9 +8643,12 @@ impl DeckApp {
                     )
                     .child(Label::new(workspace).text_xs())
                     .child(
-                        Label::new(format!("{terminal_count} 个标签"))
-                            .text_xs()
-                            .text_color(muted),
+                        Label::new(tr_args(
+                            "{count} 个标签",
+                            &[("count", terminal_count.to_string())],
+                        ))
+                        .text_xs()
+                        .text_color(muted),
                     )
                     .children(agent_status.map(|status| {
                         let agent = status.agent.clone().unwrap_or_default();
@@ -8463,7 +8742,7 @@ impl DeckApp {
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(Label::new("设置").text_lg().font_semibold())
+                    .child(Label::new(tr("设置")).text_lg().font_semibold())
                     .child(div().flex_1())
                     .child(
                         Button::new("v1-settings-close")
@@ -8512,7 +8791,7 @@ impl DeckApp {
                 Command::new(state)
                     .bordered(false)
                     .max_h(px(420.0))
-                    .placeholder("输入命令…")
+                    .placeholder(tr("输入命令…"))
                     .items(items)
                     .on_confirm(move |path, window, cx| {
                         if let Some(cmd) = COMMANDS.get(path.row).copied() {
@@ -8606,7 +8885,7 @@ impl DeckApp {
                             Button::new("v1-remote-folder-up")
                                 .ghost()
                                 .xsmall()
-                                .label("上一级")
+                                .label(tr("上一级"))
                                 .disabled(up_path == "/")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.start_remote_folder_browser(up_path.clone(), window, cx);
@@ -8616,7 +8895,7 @@ impl DeckApp {
                             Button::new("v1-remote-folder-refresh")
                                 .ghost()
                                 .xsmall()
-                                .label("刷新")
+                                .label(tr("刷新"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.start_remote_folder_browser(
                                         refresh_path.clone(),
@@ -8628,7 +8907,7 @@ impl DeckApp {
                 )
                 .children((loading || error.is_some()).then(|| {
                     Label::new(if loading {
-                        "正在读取目录…".to_string()
+                        tr("正在读取目录…").to_string()
                     } else {
                         error.unwrap_or_default().to_string()
                     })
@@ -8646,7 +8925,7 @@ impl DeckApp {
                         Button::new("v1-remote-folder-select")
                             .primary()
                             .xsmall()
-                            .label("使用此目录")
+                            .label(tr("使用此目录"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 select_input.update(cx, |state, cx| {
                                     state.set_value(select_path.clone(), window, cx)
@@ -8671,7 +8950,7 @@ impl DeckApp {
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(Label::new("添加工作区").text_lg().font_semibold())
+                    .child(Label::new(tr("添加工作区")).text_lg().font_semibold())
                     .child(div().flex_1())
                     .child(
                         Button::new("v1-add-ws-close")
@@ -8686,9 +8965,9 @@ impl DeckApp {
             .child(Input::new(&input))
             .child(
                 Label::new(if self.is_remote() {
-                    "浏览或输入远程绝对路径；Enter 添加并打开"
+                    tr("浏览或输入远程绝对路径；Enter 添加并打开")
                 } else {
-                    "输入一个存在的本地目录；Enter 添加并打开"
+                    tr("输入一个存在的本地目录；Enter 添加并打开")
                 })
                 .text_xs()
                 .text_color(muted),
@@ -8699,7 +8978,7 @@ impl DeckApp {
                     Button::new("v1-add-ws-confirm")
                         .primary()
                         .small()
-                        .label("添加")
+                        .label(tr("添加"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.add_workspace_from_input(window, cx);
                         })),
@@ -8751,14 +9030,14 @@ impl DeckApp {
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("v1-prompt-cancel").label("取消").on_click(
+                        Button::new("v1-prompt-cancel").label(tr("取消")).on_click(
                             cx.listener(|this, _, window, cx| this.close_prompt(window, cx)),
                         ),
                     )
                     .child(
                         Button::new("v1-prompt-confirm")
                             .primary()
-                            .label("确定")
+                            .label(tr("确定"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_prompt(window, cx);
                             })),
@@ -8793,7 +9072,7 @@ impl DeckApp {
             .map(|key| (key.id.clone(), key.user.clone()));
         let one_key_rows: Vec<AnyElement> = if one_keys.is_empty() {
             vec![
-                Label::new("还没有 OneKey。可先用密码登录并开启“保存为 OneKey”。")
+                Label::new(tr("还没有 OneKey。可先用密码登录并开启“保存为 OneKey”。"))
                     .text_xs()
                     .text_color(muted)
                     .into_any_element(),
@@ -8826,7 +9105,7 @@ impl DeckApp {
         let auth_fields = match auth {
             SshAuthChoice::Password => v_flex()
                 .gap_1()
-                .child(Label::new("密码").text_xs())
+                .child(Label::new(tr("密码")).text_xs())
                 .child(Input::new(&form.password).mask_toggle())
                 .into_any_element(),
             SshAuthChoice::Key => v_flex()
@@ -8834,19 +9113,19 @@ impl DeckApp {
                 .child(
                     v_flex()
                         .gap_1()
-                        .child(Label::new("私钥路径").text_xs())
+                        .child(Label::new(tr("私钥路径")).text_xs())
                         .child(Input::new(&form.key_path)),
                 )
                 .child(
                     v_flex()
                         .gap_1()
-                        .child(Label::new("私钥口令（可选）").text_xs())
+                        .child(Label::new(tr("私钥口令（可选）")).text_xs())
                         .child(Input::new(&form.passphrase).mask_toggle()),
                 )
                 .into_any_element(),
             SshAuthChoice::OneKey => v_flex()
                 .gap_1()
-                .child(Label::new("选择 OneKey").text_xs())
+                .child(Label::new(tr("选择 OneKey")).text_xs())
                 .child(
                     v_flex()
                         .max_h(px(190.0))
@@ -8857,9 +9136,9 @@ impl DeckApp {
                 .into_any_element(),
         };
         let hint = match auth {
-            SshAuthChoice::Password => "密码认证；首次连接需信任主机密钥",
-            SshAuthChoice::Key => "私钥认证；支持无口令或带口令的 OpenSSH 私钥",
-            SshAuthChoice::OneKey => "复用已加密保存的账号与密码",
+            SshAuthChoice::Password => tr("密码认证；首次连接需信任主机密钥"),
+            SshAuthChoice::Key => tr("私钥认证；支持无口令或带口令的 OpenSSH 私钥"),
+            SshAuthChoice::OneKey => tr("复用已加密保存的账号与密码"),
         };
 
         let card = v_flex()
@@ -8876,7 +9155,7 @@ impl DeckApp {
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(Label::new("连接 SSH").text_lg().font_semibold())
+                    .child(Label::new(tr("连接 SSH")).text_lg().font_semibold())
                     .child(div().flex_1())
                     .child(
                         Button::new("v1-ssh-close")
@@ -8895,14 +9174,14 @@ impl DeckApp {
                         v_flex()
                             .flex_1()
                             .gap_1()
-                            .child(Label::new("主机").text_xs())
+                            .child(Label::new(tr("主机")).text_xs())
                             .child(Input::new(&form.host)),
                     )
                     .child(
                         v_flex()
                             .w(px(90.0))
                             .gap_1()
-                            .child(Label::new("端口").text_xs())
+                            .child(Label::new(tr("端口")).text_xs())
                             .child(Input::new(&form.port)),
                     ),
             )
@@ -8910,7 +9189,7 @@ impl DeckApp {
                 card.child(
                     v_flex()
                         .gap_1()
-                        .child(Label::new("用户名").text_xs())
+                        .child(Label::new(tr("用户名")).text_xs())
                         .child(Input::new(&form.user)),
                 )
             })
@@ -8922,7 +9201,7 @@ impl DeckApp {
                             .small()
                             .when(auth == SshAuthChoice::Password, |button| button.primary())
                             .when(auth != SshAuthChoice::Password, |button| button.ghost())
-                            .label("密码")
+                            .label(tr("密码"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(form) = &mut this.ssh_form {
                                     form.auth = SshAuthChoice::Password;
@@ -8936,7 +9215,7 @@ impl DeckApp {
                             .small()
                             .when(auth == SshAuthChoice::Key, |button| button.primary())
                             .when(auth != SshAuthChoice::Key, |button| button.ghost())
-                            .label("私钥")
+                            .label(tr("私钥"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(form) = &mut this.ssh_form {
                                     form.auth = SshAuthChoice::Key;
@@ -8973,7 +9252,7 @@ impl DeckApp {
                 card.child(
                     Checkbox::new("v1-ssh-save-one-key")
                         .checked(save_as_one_key)
-                        .label("同时保存为 OneKey")
+                        .label(tr("同时保存为 OneKey"))
                         .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             if let Some(form) = &mut this.ssh_form {
                                 form.save_as_one_key = *checked;
@@ -8985,7 +9264,7 @@ impl DeckApp {
                     card.child(
                         v_flex()
                             .gap_1()
-                            .child(Label::new("OneKey 名称").text_xs())
+                            .child(Label::new(tr("OneKey 名称")).text_xs())
                             .child(Input::new(&form.one_key_label)),
                     )
                 })
@@ -8993,7 +9272,7 @@ impl DeckApp {
             .child(
                 Checkbox::new("v1-ssh-trust")
                     .checked(trust_new)
-                    .label("信任并记住新的主机密钥")
+                    .label(tr("信任并记住新的主机密钥"))
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         if let Some(form) = &mut this.ssh_form {
                             form.trust_new = *checked;
@@ -9007,16 +9286,20 @@ impl DeckApp {
                     .items_center()
                     .gap_2()
                     .child(
-                        Label::new(if connecting { "正在连接…" } else { hint })
-                            .text_xs()
-                            .text_color(muted),
+                        Label::new(if connecting {
+                            tr("正在连接…")
+                        } else {
+                            hint
+                        })
+                        .text_xs()
+                        .text_color(muted),
                     )
                     .child(div().flex_1())
                     .child(
                         Button::new("v1-ssh-connect")
                             .primary()
                             .small()
-                            .label("连接")
+                            .label(tr("连接"))
                             .disabled(connecting)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.connect_ssh(window, cx);
@@ -9030,18 +9313,18 @@ impl DeckApp {
 fn settings_view() -> Settings {
     Settings::new("v1-settings")
         .page(
-            SettingPage::new("外观")
+            SettingPage::new(tr("外观"))
                 .icon(IconName::Settings)
-                .description("主题与字号；修改立即保存")
+                .description(tr("主题与字号；修改立即保存"))
                 .default_open(true)
                 .group(
-                    SettingGroup::new().title("主题").items([
+                    SettingGroup::new().title(tr("主题")).items([
                         SettingItem::new(
-                            "配色模式",
+                            tr("配色模式"),
                             SettingField::dropdown(
                                 vec![
-                                    (SharedString::from("深色"), SharedString::from("深色")),
-                                    (SharedString::from("浅色"), SharedString::from("浅色")),
+                                    (SharedString::from("深色"), SharedString::from(tr("深色"))),
+                                    (SharedString::from("浅色"), SharedString::from(tr("浅色"))),
                                 ],
                                 |cx| cx.global::<Prefs>().theme.clone(),
                                 |name, cx| {
@@ -9050,7 +9333,7 @@ fn settings_view() -> Settings {
                             ),
                         ),
                         SettingItem::new(
-                            "终端字号",
+                            tr("终端字号"),
                             SettingField::number_input(
                                 NumberFieldOptions {
                                     min: 8.0,
@@ -9065,9 +9348,9 @@ fn settings_view() -> Settings {
                                 },
                             ),
                         )
-                        .description("只影响终端网格"),
+                        .description(tr("只影响终端网格")),
                         SettingItem::new(
-                            "终端字体",
+                            tr("终端字体"),
                             SettingField::dropdown(
                                 terminal_font_options(),
                                 |cx| {
@@ -9089,7 +9372,7 @@ fn settings_view() -> Settings {
                             ),
                         ),
                         SettingItem::new(
-                            "复制即选",
+                            tr("复制即选"),
                             SettingField::switch(
                                 |cx| cx.global::<Prefs>().copy_on_select,
                                 |value, cx| {
@@ -9098,7 +9381,7 @@ fn settings_view() -> Settings {
                             ),
                         ),
                         SettingItem::new(
-                            "界面字号",
+                            tr("界面字号"),
                             SettingField::number_input(
                                 NumberFieldOptions {
                                     min: 11.0,
@@ -9113,9 +9396,9 @@ fn settings_view() -> Settings {
                                 },
                             ),
                         )
-                        .description("16 为设计基准，界面按 rem 缩放"),
+                        .description(tr("16 为设计基准，界面按 rem 缩放")),
                         SettingItem::new(
-                            "代码字号",
+                            tr("代码字号"),
                             SettingField::number_input(
                                 NumberFieldOptions {
                                     min: 8.0,
@@ -9130,18 +9413,41 @@ fn settings_view() -> Settings {
                                 },
                             ),
                         )
-                        .description("编辑器与 diff 的等宽字号"),
+                        .description(tr("编辑器与 diff 的等宽字号")),
                     ]),
                 ),
         )
         .page(
-            SettingPage::new("连接")
+            SettingPage::new(crate::i18n::tr("语言"))
                 .icon(IconName::Globe)
-                .description("SSH 会话的保存与恢复")
+                .group(SettingGroup::new().items([SettingItem::new(
+                    crate::i18n::tr("界面语言"),
+                    SettingField::dropdown(
+                        vec![
+                            (
+                                SharedString::from(crate::i18n::ZH_CN),
+                                SharedString::from(tr("中文")),
+                            ),
+                            (
+                                SharedString::from(crate::i18n::EN),
+                                SharedString::from("English"),
+                            ),
+                        ],
+                        |cx| SharedString::from(cx.global::<Prefs>().language.clone()),
+                        |value, cx| {
+                            prefs::update(cx, |prefs| prefs.language = value.to_string());
+                        },
+                    ),
+                )])),
+        )
+        .page(
+            SettingPage::new(tr("连接"))
+                .icon(IconName::Globe)
+                .description(tr("SSH 会话的保存与恢复"))
                 .group(
                     SettingGroup::new().title("SSH").items([
                         SettingItem::new(
-                            "记住 SSH 会话",
+                            tr("记住 SSH 会话"),
                             SettingField::switch(
                                 |cx| cx.global::<Prefs>().remember_ssh_sessions,
                                 |value, cx| {
@@ -9149,11 +9455,11 @@ fn settings_view() -> Settings {
                                 },
                             ),
                         )
-                        .description(
+                        .description(tr(
                             "密码以系统加密存储（Windows DPAPI）；启动时用保存的会话恢复远程窗口",
-                        ),
+                        )),
                         SettingItem::new(
-                            "多主机窗口",
+                            tr("多主机窗口"),
                             SettingField::switch(
                                 |cx| cx.global::<Prefs>().multi_host_window,
                                 |value, cx| {
@@ -9161,18 +9467,20 @@ fn settings_view() -> Settings {
                                 },
                             ),
                         )
-                        .description("在远程窗口中连接新主机时加入当前窗口，而不是再开一个窗口"),
+                        .description(tr(
+                            "在远程窗口中连接新主机时加入当前窗口，而不是再开一个窗口",
+                        )),
                     ]),
                 ),
         )
         .page(
             SettingPage::new("Agent")
                 .icon(IconName::SquareTerminal)
-                .description("状态点与完成通知；状态本身由进程探测，始终开启")
+                .description(tr("状态点与完成通知；状态本身由进程探测，始终开启"))
                 .group(
-                    SettingGroup::new().title("状态").items([
+                    SettingGroup::new().title(tr("状态")).items([
                         SettingItem::new(
-                            "状态动效",
+                            tr("状态动效"),
                             SettingField::switch(
                                 |cx| cx.global::<Prefs>().status_motion,
                                 |value, cx| {
@@ -9180,9 +9488,9 @@ fn settings_view() -> Settings {
                                 },
                             ),
                         )
-                        .description("工作中的 Agent 状态点脉动；关闭后保持静止"),
+                        .description(tr("工作中的 Agent 状态点脉动；关闭后保持静止")),
                         SettingItem::new(
-                            "完成通知",
+                            tr("完成通知"),
                             SettingField::switch(
                                 |cx| cx.global::<Prefs>().agent_notifications,
                                 |value, cx| {
@@ -9190,29 +9498,29 @@ fn settings_view() -> Settings {
                                 },
                             ),
                         )
-                        .description("后台标签的 Agent 回合结束时弹出通知"),
+                        .description(tr("后台标签的 Agent 回合结束时弹出通知")),
                     ]),
                 ),
         )
         .page(
-            SettingPage::new("快捷键")
+            SettingPage::new(tr("快捷键"))
                 .icon(IconName::Command)
-                .description("只读列表；绑定在 app::bind_keys")
-                .group(SettingGroup::new().title("全局").items([
-                    shortcut_item("命令面板", "Ctrl+Shift+P"),
-                    shortcut_item("设置", "Ctrl+Shift+O"),
-                    shortcut_item("新建标签页", "Ctrl+Shift+T"),
-                    shortcut_item("关闭标签页", "Ctrl+Shift+W"),
-                    shortcut_item("显示 / 隐藏右侧面板", "Ctrl+Shift+E"),
-                    shortcut_item("折叠 / 展开侧栏", "Ctrl+Shift+B"),
-                    shortcut_item("刷新文件树与 Git", "Ctrl+Shift+R"),
-                    shortcut_item("四向分屏", "Ctrl+Alt+Shift+方向键"),
-                    shortcut_item("关闭窗格", "Ctrl+Alt+Shift+W"),
-                    shortcut_item("切换窗格", "Ctrl+Alt+Tab"),
-                    shortcut_item("终端放大", "Ctrl+="),
-                    shortcut_item("终端缩小", "Ctrl+-"),
-                    shortcut_item("终端缩放复位", "Ctrl+0"),
-                    shortcut_item("保存（编辑器内）", "Ctrl+S"),
+                .description(tr("只读列表；绑定在 app::bind_keys"))
+                .group(SettingGroup::new().title(tr("全局")).items([
+                    shortcut_item(tr("命令面板"), "Ctrl+Shift+P"),
+                    shortcut_item(tr("设置"), "Ctrl+Shift+O"),
+                    shortcut_item(tr("新建标签页"), "Ctrl+Shift+T"),
+                    shortcut_item(tr("关闭标签页"), "Ctrl+Shift+W"),
+                    shortcut_item(tr("显示 / 隐藏右侧面板"), "Ctrl+Shift+E"),
+                    shortcut_item(tr("折叠 / 展开侧栏"), "Ctrl+Shift+B"),
+                    shortcut_item(tr("刷新文件树与 Git"), "Ctrl+Shift+R"),
+                    shortcut_item(tr("四向分屏"), tr("Ctrl+Alt+Shift+方向键")),
+                    shortcut_item(tr("关闭窗格"), "Ctrl+Alt+Shift+W"),
+                    shortcut_item(tr("切换窗格"), "Ctrl+Alt+Tab"),
+                    shortcut_item(tr("终端放大"), "Ctrl+="),
+                    shortcut_item(tr("终端缩小"), "Ctrl+-"),
+                    shortcut_item(tr("终端缩放复位"), "Ctrl+0"),
+                    shortcut_item(tr("保存（编辑器内）"), "Ctrl+S"),
                 ])),
         )
 }
@@ -9247,13 +9555,22 @@ fn terminal_font_options() -> Vec<(SharedString, SharedString)> {
     ];
     std::iter::once(SYSTEM_FONT)
         .chain(FONTS.iter().copied())
-        .map(|font| (SharedString::from(font), SharedString::from(font)))
+        .map(|font| {
+            // The value stays the sentinel; only the label is localized.
+            let label = if font == SYSTEM_FONT {
+                tr(font)
+            } else {
+                font.to_string()
+            };
+            (SharedString::from(font), SharedString::from(label))
+        })
         .collect()
 }
 
-fn shortcut_item(label: &'static str, keys: &'static str) -> SettingItem {
+fn shortcut_item(label: impl Into<SharedString>, keys: impl Into<SharedString>) -> SettingItem {
+    let keys: SharedString = keys.into();
     SettingItem::new(
         label,
-        SettingField::<SharedString>::render(move |_, _, _| Label::new(keys)),
+        SettingField::<SharedString>::render(move |_, _, _| Label::new(keys.clone())),
     )
 }

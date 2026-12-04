@@ -13,6 +13,8 @@ mod diff_pane;
 mod editor;
 mod editor_model;
 mod file_ops;
+mod frame_budget;
+mod i18n;
 mod image_cache;
 mod last_session;
 mod layout_store;

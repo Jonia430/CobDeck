@@ -16,6 +16,7 @@
 use cob_agent::SessionStatus;
 
 use super::motion::StatusMotion;
+use crate::i18n::tr;
 
 /// The semantic colour of an indicator. Resolved against the gpui-kit theme at
 /// paint time, so the model holds no `Hsla`.
@@ -124,18 +125,18 @@ pub fn workspace_indicator(flags: Flags) -> Option<Indicator> {
 }
 
 /// Short label for the status bar. Only shown when an agent is attached.
-pub fn status_label(status: SessionStatus, finished_unread: bool) -> &'static str {
+pub fn status_label(status: SessionStatus, finished_unread: bool) -> String {
     match status {
-        SessionStatus::Starting => "启动中",
-        SessionStatus::Unknown => "未知",
-        SessionStatus::Working => "工作中",
-        SessionStatus::Thinking => "思考中",
-        SessionStatus::Waiting => "等待确认",
-        SessionStatus::Blocked => "已阻塞",
-        SessionStatus::Idle if finished_unread => "已完成",
-        SessionStatus::Idle => "空闲",
-        SessionStatus::Exited => "已退出",
-        SessionStatus::Error => "错误",
+        SessionStatus::Starting => tr("启动中"),
+        SessionStatus::Unknown => tr("未知"),
+        SessionStatus::Working => tr("工作中"),
+        SessionStatus::Thinking => tr("思考中"),
+        SessionStatus::Waiting => tr("等待确认"),
+        SessionStatus::Blocked => tr("已阻塞"),
+        SessionStatus::Idle if finished_unread => tr("已完成"),
+        SessionStatus::Idle => tr("空闲"),
+        SessionStatus::Exited => tr("已退出"),
+        SessionStatus::Error => tr("错误"),
     }
 }
 
@@ -147,6 +148,7 @@ mod tests {
         Flags, Indicator, StatusTone, session_tone, status_label, tab_indicator,
         workspace_indicator,
     };
+    use crate::i18n::tr;
     use crate::ui::motion::StatusMotion;
 
     fn flags(has_agent: bool, status: SessionStatus, finished: bool, exited: bool) -> Flags {
@@ -169,7 +171,7 @@ mod tests {
         let indicator = tab_indicator(flags(true, SessionStatus::Idle, true, false));
         assert_eq!(indicator.tone, StatusTone::Success);
         assert_eq!(indicator.motion, StatusMotion::Steady);
-        assert_eq!(status_label(SessionStatus::Idle, true), "已完成");
+        assert_eq!(status_label(SessionStatus::Idle, true), tr("已完成"));
     }
 
     #[test]

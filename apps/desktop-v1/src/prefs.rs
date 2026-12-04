@@ -116,11 +116,18 @@ struct PersistedPrefs {
     /// Whether a connection made from a remote window joins that window.
     #[serde(default)]
     multi_host_window: bool,
+    /// UI locale: `zh-CN` or `en`.
+    #[serde(default = "default_language")]
+    language: String,
     /// The windowed size the last run left; `None` before the first save.
     #[serde(default)]
     window_width: Option<f32>,
     #[serde(default)]
     window_height: Option<f32>,
+}
+
+fn default_language() -> String {
+    crate::i18n::ZH_CN.to_string()
 }
 
 fn default_theme() -> String {
@@ -156,6 +163,7 @@ impl Default for PersistedPrefs {
             agent_notifications: true,
             remember_ssh_sessions: true,
             multi_host_window: false,
+            language: default_language(),
             window_width: None,
             window_height: None,
         }
@@ -183,6 +191,8 @@ pub struct Prefs {
     pub remember_ssh_sessions: bool,
     /// Whether a connection made from a remote window joins that window.
     pub multi_host_window: bool,
+    /// UI locale: `zh-CN` or `en`.
+    pub language: String,
     /// The windowed size the last run left; `None` before the first save.
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
@@ -203,6 +213,7 @@ impl Default for Prefs {
             agent_notifications: true,
             remember_ssh_sessions: true,
             multi_host_window: false,
+            language: default_language(),
             window_width: None,
             window_height: None,
         }
@@ -272,6 +283,7 @@ fn load() -> Prefs {
         agent_notifications: persisted.agent_notifications,
         remember_ssh_sessions: persisted.remember_ssh_sessions,
         multi_host_window: persisted.multi_host_window,
+        language: crate::i18n::normalize(&persisted.language).to_string(),
         window_width: persisted
             .window_width
             .filter(|size| size.is_finite() && *size > 0.0),
@@ -293,6 +305,7 @@ fn save(prefs: &Prefs) {
         agent_notifications: prefs.agent_notifications,
         remember_ssh_sessions: prefs.remember_ssh_sessions,
         multi_host_window: prefs.multi_host_window,
+        language: prefs.language.clone(),
         window_width: prefs.window_width,
         window_height: prefs.window_height,
     };
@@ -307,6 +320,7 @@ fn save(prefs: &Prefs) {
 /// Load the prefs, install them as the global and apply the gpui-kit theme.
 pub fn install(cx: &mut App) {
     let prefs = load();
+    crate::i18n::set_language(&prefs.language);
     apply_theme(&prefs, cx);
     cx.set_global(prefs);
     cx.set_global(TerminalZoom::default());
@@ -320,7 +334,9 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Prefs)) {
     prefs.terminal_font_size = prefs.terminal_font_size.clamp(8.0, 32.0);
     prefs.ui_font_size = prefs.ui_font_size.clamp(11.0, 22.0);
     prefs.code_font_size = prefs.code_font_size.clamp(8.0, 32.0);
+    prefs.language = crate::i18n::normalize(&prefs.language).to_string();
     save(&prefs);
+    crate::i18n::set_language(&prefs.language);
     apply_theme(&prefs, cx);
     cx.set_global(prefs);
 }

@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use cob_connections::{SavedAuth, SavedOneKey, SavedSessions};
 use cob_ssh::{SshAuth, SshConfig};
 
+use crate::i18n::tr;
 use crate::prefs;
 
 /// A profile that can be replayed without user input.
@@ -80,7 +81,7 @@ pub(crate) fn remember(config: &SshConfig, ip: Option<&str>, auth_override: Opti
 
 pub(crate) fn save_one_key(label: &str, user: &str, password: &str) -> Result<String, String> {
     if !cob_secret::is_available() {
-        return Err("当前平台没有可用的系统加密存储".to_string());
+        return Err(tr("当前平台没有可用的系统加密存储").to_string());
     }
     let path = prefs::ssh_sessions_path();
     let mut store = SavedSessions::load_or_default(&path);

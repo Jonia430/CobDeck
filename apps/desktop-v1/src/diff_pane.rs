@@ -24,6 +24,7 @@ use gpui_kit::{
 };
 
 use crate::backend::Backend;
+use crate::i18n::{tr, tr_args};
 use crate::runtime;
 
 const REMOTE_DIFF_LIMIT: usize = 2 * 1024 * 1024;
@@ -115,7 +116,13 @@ impl DiffPane {
                 let repo = match GitRepo::new(fs.root()) {
                     Ok(repo) => repo,
                     Err(error) => {
-                        self.error = Some(format!("无法打开 Git 仓库：{error}").into());
+                        self.error = Some(
+                            tr_args(
+                                "无法打开 Git 仓库：{error}",
+                                &[("error", error.to_string())],
+                            )
+                            .into(),
+                        );
                         cx.notify();
                         return;
                     }
@@ -123,7 +130,10 @@ impl DiffPane {
                 match repo.file_diff(&self.path, self.orig_path.as_deref(), self.staged) {
                     Ok(diff) => self.apply_diff(Some(diff), cx),
                     Err(error) => {
-                        self.error = Some(format!("无法读取改动：{error}").into());
+                        self.error = Some(
+                            tr_args("无法读取改动：{error}", &[("error", error.to_string())])
+                                .into(),
+                        );
                         cx.notify();
                     }
                 }
@@ -171,12 +181,12 @@ impl DiffPane {
             return;
         };
         if diff.binary {
-            self.error = Some("二进制文件，无法显示文本 diff".into());
+            self.error = Some(tr("二进制文件，无法显示文本 diff").into());
             cx.notify();
             return;
         }
         if diff.truncated {
-            self.error = Some("文件过大，已跳过 diff 显示".into());
+            self.error = Some(tr("文件过大，已跳过 diff 显示").into());
             cx.notify();
             return;
         }
@@ -193,7 +203,8 @@ impl DiffPane {
         let files = match DiffFile::parse(&patch) {
             Ok(files) => files,
             Err(error) => {
-                self.error = Some(format!("无法解析 diff：{error}").into());
+                self.error =
+                    Some(tr_args("无法解析 diff：{error}", &[("error", error.to_string())]).into());
                 cx.notify();
                 return;
             }
@@ -216,7 +227,7 @@ async fn load_remote_diff(
     let remote = backend
         .remote()
         .cloned()
-        .ok_or_else(|| "远程 diff 缺少 SFTP 后端".to_string())?;
+        .ok_or_else(|| tr("远程 diff 缺少 SFTP 后端").to_string())?;
     let old_path = orig_path.as_deref().unwrap_or(&path);
     let (old, old_truncated) = remote_show(
         remote.control(),
@@ -254,7 +265,7 @@ async fn remote_show(
         .await
         .map_err(|error| format!("{error:#}"))?;
     if output.timed_out || output.rejected {
-        return Err("读取远程 Git blob 超时或被拒绝".to_string());
+        return Err(tr("读取远程 Git blob 超时或被拒绝").to_string());
     }
     let stderr = output.stderr_text();
     if stderr.is_empty() {
@@ -321,9 +332,9 @@ impl Render for DiffPane {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .child(Label::new("这个文件没有可显示的改动").text_sm())
+                .child(Label::new(tr("这个文件没有可显示的改动")).text_sm())
                 .child(
-                    Label::new("工作区与暂存区的这一侧内容一致")
+                    Label::new(tr("工作区与暂存区的这一侧内容一致"))
                         .text_xs()
                         .text_color(muted),
                 )
@@ -333,7 +344,11 @@ impl Render for DiffPane {
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .child(Label::new("正在读取 diff…").text_sm().text_color(warning))
+                .child(
+                    Label::new(tr("正在读取 diff…"))
+                        .text_sm()
+                        .text_color(warning),
+                )
                 .into_any_element()
         } else {
             div().flex_1().into_any_element()

@@ -5,6 +5,7 @@
 //! panel paints. Grouping happens once when a result lands and is stored in
 //! the workspace's search state, so the per-frame path never regroups hits.
 
+use crate::i18n::tr;
 use cob_search::SearchHit;
 use cob_search::plan::RemoteContentHit;
 
@@ -18,10 +19,10 @@ pub(crate) enum SearchMode {
 }
 
 impl SearchMode {
-    pub(crate) fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> String {
         match self {
-            Self::Names => "文件名",
-            Self::Content => "内容",
+            Self::Names => tr("文件名"),
+            Self::Content => tr("内容"),
         }
     }
 }

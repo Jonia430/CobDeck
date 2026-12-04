@@ -35,6 +35,7 @@ use gpui_kit::{
 
 use crate::backend::Backend;
 use crate::editor_model::{DiskVerdict, OpenBuffer};
+use crate::i18n::{tr, tr_args};
 use crate::markdown::{self, ImageBases, MAX_PREVIEW_BYTES};
 
 /// Signals the shell that the buffer's saved/clean state changed. The dirty
@@ -304,7 +305,7 @@ impl EditorPane {
                     let result = receiver
                         .recv()
                         .await
-                        .unwrap_or_else(|_| Err(FsError::Io("保存结束但没有结果".to_string())));
+                        .unwrap_or_else(|_| Err(FsError::Io(tr("保存结束但没有结果").to_string())));
                     let _ = this.update(cx, |this, cx| {
                         this.finish_save(result, cx);
                     });
@@ -342,7 +343,8 @@ impl EditorPane {
                 SaveOutcome::Failed
             }
             Err(error) => {
-                self.error = Some(format!("保存失败：{error}").into());
+                self.error =
+                    Some(tr_args("保存失败：{error}", &[("error", error.to_string())]).into());
                 cx.emit(EditorEvent::SaveFailed);
                 cx.notify();
                 SaveOutcome::Failed
@@ -363,7 +365,7 @@ impl EditorPane {
                     let result = receiver
                         .recv()
                         .await
-                        .unwrap_or_else(|_| Err(FsError::Io("读取结束但没有结果".to_string())));
+                        .unwrap_or_else(|_| Err(FsError::Io(tr("读取结束但没有结果").to_string())));
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.apply_read(result, window, cx);
                     });
@@ -383,12 +385,13 @@ impl EditorPane {
             // A file that turned binary cannot be represented as text; keep
             // the buffer instead of replacing it with an empty one.
             Ok(content) if content.binary => {
-                self.error = Some("重新加载失败：文件现在是二进制".into());
+                self.error = Some(tr("重新加载失败：文件现在是二进制").into());
                 cx.notify();
             }
             Ok(content) => self.apply_content(content, window, cx),
             Err(error) => {
-                self.error = Some(format!("重新加载失败：{error}").into());
+                self.error =
+                    Some(tr_args("重新加载失败：{error}", &[("error", error.to_string())]).into());
                 cx.notify();
             }
         }
@@ -475,16 +478,18 @@ impl EditorPane {
 
 fn describe(content: &FileContent) -> String {
     if content.image {
-        format!("图片 · {}", human_size(content.size))
+        tr_args("图片 · {size}", &[("size", human_size(content.size))])
     } else if content.binary {
-        format!("二进制文件 · {}", human_size(content.size))
+        tr_args("二进制文件 · {size}", &[("size", human_size(content.size))])
     } else {
-        format!(
-            "{} · {} 行 · {} · {}",
-            content.language,
-            content.line_count,
-            content.encoding.label(),
-            eol_label(content.eol)
+        tr_args(
+            "{language} · {lines} 行 · {encoding} · {eol}",
+            &[
+                ("language", content.language.clone()),
+                ("lines", content.line_count.to_string()),
+                ("encoding", content.encoding.label().to_string()),
+                ("eol", eol_label(content.eol).to_string()),
+            ],
         )
     }
 }
@@ -543,11 +548,14 @@ impl EditorPane {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .child(Label::new("文件过大，已跳过预览").text_sm())
+                .child(Label::new(tr("文件过大，已跳过预览")).text_sm())
                 .child(
-                    Label::new(format!("预览上限为 {} KiB", MAX_PREVIEW_BYTES / 1024))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
+                    Label::new(tr_args(
+                        "预览上限为 {limit} KiB",
+                        &[("limit", (MAX_PREVIEW_BYTES / 1024).to_string())],
+                    ))
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
                 )
                 .into_any_element();
         }
@@ -604,9 +612,9 @@ impl Render for EditorPane {
         let error = self.error.clone();
 
         let state_label = if read_only {
-            Some("只读")
+            Some(tr("只读"))
         } else if dirty {
-            Some("已修改")
+            Some(tr("已修改"))
         } else {
             None
         };
@@ -637,11 +645,11 @@ impl Render for EditorPane {
                                 IconName::Eye
                             })
                             .tooltip(if preview {
-                                "编辑 Markdown"
+                                tr("编辑 Markdown")
                             } else {
-                                "预览 Markdown"
+                                tr("预览 Markdown")
                             })
-                            .label(if preview { "编辑" } else { "预览" })
+                            .label(if preview { tr("编辑") } else { tr("预览") })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.preview = !this.preview;
                                 cx.notify();
@@ -661,7 +669,7 @@ impl Render for EditorPane {
                     .py_1()
                     .text_xs()
                     .text_color(muted)
-                    .child("文件较大，仅加载前半部分")
+                    .child(tr("文件较大，仅加载前半部分"))
             }));
 
         if let Some(error) = error {
@@ -690,13 +698,13 @@ impl Render for EditorPane {
                             .flex_1()
                             .text_xs()
                             .text_color(warning)
-                            .child("文件已在磁盘上修改；重新加载会丢弃当前编辑。"),
+                            .child(tr("文件已在磁盘上修改；重新加载会丢弃当前编辑。")),
                     )
                     .child(
                         Button::new("v1-editor-reload-external")
                             .secondary()
                             .xsmall()
-                            .label("重新加载")
+                            .label(tr("重新加载"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.reload_from_disk(window, cx);
                             })),
@@ -705,7 +713,7 @@ impl Render for EditorPane {
                         Button::new("v1-editor-keep-external")
                             .ghost()
                             .xsmall()
-                            .label("保留编辑")
+                            .label(tr("保留编辑"))
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.keep_external_edits(cx);
                             })),
@@ -728,13 +736,13 @@ impl Render for EditorPane {
                             .flex_1()
                             .text_xs()
                             .text_color(danger)
-                            .child("保存冲突：文件已在磁盘上修改，未保存的内容仍保留。"),
+                            .child(tr("保存冲突：文件已在磁盘上修改，未保存的内容仍保留。")),
                     )
                     .child(
                         Button::new("v1-editor-conflict-reload")
                             .secondary()
                             .xsmall()
-                            .label("重新加载")
+                            .label(tr("重新加载"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.reload_from_disk(window, cx);
                             })),
@@ -743,7 +751,7 @@ impl Render for EditorPane {
                         Button::new("v1-editor-conflict-force")
                             .danger()
                             .xsmall()
-                            .label("强制保存")
+                            .label(tr("强制保存"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.save(window, cx, true);
                             })),
@@ -763,7 +771,9 @@ impl Render for EditorPane {
                         .object_fit(ObjectFit::Contain)
                         .size_full()
                         .with_fallback(|| {
-                            Label::new("无法预览此图片").text_sm().into_any_element()
+                            Label::new(tr("无法预览此图片"))
+                                .text_sm()
+                                .into_any_element()
                         }),
                 )
                 .into_any_element()
@@ -774,9 +784,9 @@ impl Render for EditorPane {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .child(Label::new("二进制文件，无法以文本显示").text_sm())
+                .child(Label::new(tr("二进制文件，无法以文本显示")).text_sm())
                 .child(
-                    Label::new("该文件类型没有内置预览")
+                    Label::new(tr("该文件类型没有内置预览"))
                         .text_xs()
                         .text_color(muted),
                 )

@@ -1468,6 +1468,7 @@ dependencies = [
  "env_logger",
  "gpui-kit",
  "log",
+ "rust-i18n",
  "serde",
  "serde_json",
  "tokio",

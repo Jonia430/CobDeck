@@ -44,6 +44,8 @@ use gpui_kit::{
     ScrollEvent, SharedString, UTF16Selection, Window, WindowId, canvas, div, px, relative,
 };
 
+use crate::i18n::{tr, tr_args};
+
 /// Signal to the shell: the pane's title/status changed, the process exited,
 /// or an agent turn finished while the pane was not being looked at.
 #[derive(Clone, Debug, PartialEq)]
@@ -506,13 +508,14 @@ impl TerminalPane {
         let session = match result {
             Ok(Ok(session)) => session,
             Ok(Err(error)) => {
-                self.connect_error = Some(format!("连接失败：{error:#}").into());
+                self.connect_error =
+                    Some(tr_args("连接失败：{error}", &[("error", format!("{error:#}"))]).into());
                 cx.notify();
                 cx.emit(PaneEvent::Changed);
                 return;
             }
             Err(_) => {
-                self.connect_error = Some("连接超时".into());
+                self.connect_error = Some(tr("连接超时").into());
                 cx.notify();
                 cx.emit(PaneEvent::Changed);
                 return;
@@ -684,6 +687,32 @@ impl TerminalPane {
             Transport::Local { cwd } => cwd.display().to_string(),
             Transport::Remote { start_dir, .. } => start_dir.clone().unwrap_or_default(),
         }
+    }
+
+    /// The pane's shell lives on an SSH host. A path dropped from a remote
+    /// workspace only means something in this pane's shell.
+    pub fn is_remote(&self) -> bool {
+        matches!(self.transport, Transport::Remote { .. })
+    }
+
+    /// Send text straight to the shell (a dropped file path). Mirrors the IME
+    /// commit path: scrolled-back panes jump to the bottom first, and the
+    /// session actor encodes the text for the terminal mode in force.
+    pub fn write_text(&self, text: &str) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        if self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.display_offset > 0)
+        {
+            session.scroll_to_bottom();
+        }
+        session.write_text(text.to_string());
     }
 
     /// Keep the program's PTY size stable while a splitter moves. The local
@@ -1286,7 +1315,7 @@ impl TerminalPane {
         let background = cx.theme().background;
         let empty = self.search_query.is_empty();
         let query = if empty {
-            SharedString::from("搜索终端内容")
+            SharedString::from(tr("搜索终端内容"))
         } else {
             SharedString::from(self.search_query.clone())
         };
@@ -1668,9 +1697,12 @@ impl Render for TerminalPane {
                 .track_focus(&self.focus)
                 .child(
                     Label::new(if connecting {
-                        format!("正在连接 {}…", self.base_title)
+                        tr_args(
+                            "正在连接 {label}…",
+                            &[("label", self.base_title.to_string())],
+                        )
                     } else {
-                        format!("{} 未连接", self.base_title)
+                        tr_args("{label} 未连接", &[("label", self.base_title.to_string())])
                     })
                     .text_sm(),
                 )
@@ -1683,11 +1715,11 @@ impl Render for TerminalPane {
                 .children((!connecting).then(|| {
                     Button::new("v1-remote-retry")
                         .xsmall()
-                        .label("重新连接")
+                        .label(tr("重新连接"))
                         .on_click(cx.listener(|this, _, _, cx| this.restart(cx)))
                 }))
                 .children((connecting && !had_error).then(|| {
-                    Label::new("SSH 连接在后台打开，完成后自动进入终端")
+                    Label::new(tr("SSH 连接在后台打开，完成后自动进入终端"))
                         .text_xs()
                         .text_color(muted)
                 }))
@@ -1939,8 +1971,11 @@ impl Render for TerminalPane {
                             .gap_2()
                             .child(
                                 gpui_kit::component::label::Label::new(match code {
-                                    Some(code) => format!("进程已退出（{code}）"),
-                                    None => "进程已退出".to_string(),
+                                    Some(code) => tr_args(
+                                        "进程已退出（{code}）",
+                                        &[("code", code.to_string())],
+                                    ),
+                                    None => tr("进程已退出").to_string(),
                                 })
                                 .text_xs(),
                             )
@@ -1948,7 +1983,7 @@ impl Render for TerminalPane {
                             .child(
                                 gpui_kit::component::button::Button::new("restart-pane")
                                     .xsmall()
-                                    .label("重新启动")
+                                    .label(tr("重新启动"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.restart(cx);
                                     })),

@@ -1,0 +1,996 @@
+_version: 2
+# Keys are the Chinese source text; an untranslated string falls back to it.
+# Both locales are required by `locales_cover_every_ui_string`.
+"16 为设计基准，界面按 rem 缩放":
+  en: "16 is the reference; the interface scales in rem"
+  zh-CN: "16 为设计基准，界面按 rem 缩放"
+"Ctrl+Alt+Shift+方向键":
+  en: "Ctrl+Alt+Shift+Arrow keys"
+  zh-CN: "Ctrl+Alt+Shift+方向键"
+"OneKey 保存失败：{error}":
+  en: "Saving OneKey failed: {error}"
+  zh-CN: "OneKey 保存失败：{error}"
+"OneKey 名称":
+  en: "OneKey name"
+  zh-CN: "OneKey 名称"
+"OneKey 名称（例如 公司跳板机）":
+  en: "OneKey name (e.g. Company bastion)"
+  zh-CN: "OneKey 名称（例如 公司跳板机）"
+"SSH 会话的保存与恢复":
+  en: "Saving and restoring SSH sessions"
+  zh-CN: "SSH 会话的保存与恢复"
+"SSH 连接在后台打开，完成后自动进入终端":
+  en: "The SSH connection opens in the background and enters the terminal when ready"
+  zh-CN: "SSH 连接在后台打开，完成后自动进入终端"
+"SSH 连接超时":
+  en: "SSH connection timed out"
+  zh-CN: "SSH 连接超时"
+"{agent} 已完成":
+  en: "{agent} finished"
+  zh-CN: "{agent} 已完成"
+"{count} 个匹配":
+  en: "Matches: {count}"
+  zh-CN: "{count} 个匹配"
+"{count} 个匹配（按文件名）":
+  en: "Name matches: {count}"
+  zh-CN: "{count} 个匹配（按文件名）"
+"{count} 个标签":
+  en: "Tabs: {count}"
+  zh-CN: "{count} 个标签"
+"{files} 个文件 · {matches} 个匹配":
+  en: "Files: {files} · Matches: {matches}"
+  zh-CN: "{files} 个文件 · {matches} 个匹配"
+"{label} 未连接":
+  en: "{label} is not connected"
+  zh-CN: "{label} 未连接"
+"{language} · {lines} 行 · {encoding} · {eol}":
+  en: "{language} · {lines} lines · {encoding} · {eol}"
+  zh-CN: "{language} · {lines} 行 · {encoding} · {eol}"
+"…另有 {count} 个文件":
+  en: "…plus {count} more files"
+  zh-CN: "…另有 {count} 个文件"
+"「{title}」有未保存的更改。":
+  en: "“{title}” has unsaved changes."
+  zh-CN: "「{title}」有未保存的更改。"
+"上一级":
+  en: "Parent folder"
+  zh-CN: "上一级"
+"不保存":
+  en: "Don't save"
+  zh-CN: "不保存"
+"不保存并退出":
+  en: "Quit without saving"
+  zh-CN: "不保存并退出"
+"不能在本机与远程工作区之间拖动文件":
+  en: "Files cannot be dragged between local and remote workspaces"
+  zh-CN: "不能在本机与远程工作区之间拖动文件"
+"不能把目录移动到自身内部":
+  en: "A folder cannot be moved inside itself"
+  zh-CN: "不能把目录移动到自身内部"
+"中文":
+  en: "Chinese"
+  zh-CN: "中文"
+"主机":
+  en: "Host"
+  zh-CN: "主机"
+"主机名或 IP":
+  en: "Host name or IP"
+  zh-CN: "主机名或 IP"
+"主机已断开，没有可用的已保存凭据":
+  en: "Host is disconnected and no saved credentials are available"
+  zh-CN: "主机已断开，没有可用的已保存凭据"
+"主题":
+  en: "Theme"
+  zh-CN: "主题"
+"主题与字号；修改立即保存":
+  en: "Theme and font sizes; changes save immediately"
+  zh-CN: "主题与字号；修改立即保存"
+"二进制文件 · {size}":
+  en: "Binary · {size}"
+  zh-CN: "二进制文件 · {size}"
+"二进制文件，无法以文本显示":
+  en: "Binary file, cannot be shown as text"
+  zh-CN: "二进制文件，无法以文本显示"
+"二进制文件，无法显示文本 diff":
+  en: "Binary file, text diff unavailable"
+  zh-CN: "二进制文件，无法显示文本 diff"
+"从侧栏删除「{name}」？磁盘上的文件不会被删除。":
+  en: "Remove “{name}” from the sidebar? Files on disk are kept."
+  zh-CN: "从侧栏删除「{name}」？磁盘上的文件不会被删除。"
+"代码字号":
+  en: "Code font size"
+  zh-CN: "代码字号"
+"使用此目录":
+  en: "Use this folder"
+  zh-CN: "使用此目录"
+"保存":
+  en: "Save"
+  zh-CN: "保存"
+"保存冲突：文件已在磁盘上修改，未保存的内容仍保留。":
+  en: "Save conflict: the file changed on disk; unsaved content is kept."
+  zh-CN: "保存冲突：文件已在磁盘上修改，未保存的内容仍保留。"
+"保存失败：{error}":
+  en: "Save failed: {error}"
+  zh-CN: "保存失败：{error}"
+"保存结束但没有结果":
+  en: "The save finished without a result"
+  zh-CN: "保存结束但没有结果"
+"保存（编辑器内）":
+  en: "Save (editor)"
+  zh-CN: "保存（编辑器内）"
+"保留编辑":
+  en: "Keep editing"
+  zh-CN: "保留编辑"
+"信任并记住新的主机密钥":
+  en: "Trust and remember the new host key"
+  zh-CN: "信任并记住新的主机密钥"
+"全局":
+  en: "Global"
+  zh-CN: "全局"
+"关闭「{name}」的全部工作区？磁盘上的文件不会被删除。":
+  en: "Close all workspaces in “{name}”? Files on disk are kept."
+  zh-CN: "关闭「{name}」的全部工作区？磁盘上的文件不会被删除。"
+"关闭全部":
+  en: "Close all"
+  zh-CN: "关闭全部"
+"关闭当前标签页":
+  en: "Close current tab"
+  zh-CN: "关闭当前标签页"
+"关闭当前窗格":
+  en: "Close current pane"
+  zh-CN: "关闭当前窗格"
+"关闭所有工作区":
+  en: "Close all workspaces"
+  zh-CN: "关闭所有工作区"
+"关闭标签页":
+  en: "Close tab"
+  zh-CN: "关闭标签页"
+"关闭窗口将丢失 {count} 个文件中的未保存更改：":
+  en: "Closing the window discards unsaved changes in {count} files:"
+  zh-CN: "关闭窗口将丢失 {count} 个文件中的未保存更改："
+"关闭窗格":
+  en: "Close pane"
+  zh-CN: "关闭窗格"
+"关闭这些工作区前，请先保存或关闭其中未保存的文件":
+  en: "Save or close unsaved files in these workspaces before closing them"
+  zh-CN: "关闭这些工作区前，请先保存或关闭其中未保存的文件"
+"内容":
+  en: "Content"
+  zh-CN: "内容"
+"分组名称":
+  en: "Group name"
+  zh-CN: "分组名称"
+"切换 Agent 完成通知":
+  en: "Toggle agent completion notifications"
+  zh-CN: "切换 Agent 完成通知"
+"切换 Agent 状态动效":
+  en: "Toggle agent status motion"
+  zh-CN: "切换 Agent 状态动效"
+"切换主题":
+  en: "Switch theme"
+  zh-CN: "切换主题"
+"切换模式后重新搜索":
+  en: "Search again after switching modes"
+  zh-CN: "切换模式后重新搜索"
+"切换深色 / 浅色主题":
+  en: "Switch dark / light theme"
+  zh-CN: "切换深色 / 浅色主题"
+"切换窗格":
+  en: "Switch pane"
+  zh-CN: "切换窗格"
+"删除":
+  en: "Delete"
+  zh-CN: "删除"
+"删除 {label}":
+  en: "Delete {label}"
+  zh-CN: "删除 {label}"
+"删除…":
+  en: "Delete…"
+  zh-CN: "删除…"
+"删除前请先保存或关闭：{files}":
+  en: "Save or close these first: {files}"
+  zh-CN: "删除前请先保存或关闭：{files}"
+"删除失败：{error}":
+  en: "Delete failed: {error}"
+  zh-CN: "删除失败：{error}"
+"删除工作区":
+  en: "Delete workspace"
+  zh-CN: "删除工作区"
+"删除工作区…":
+  en: "Delete workspace…"
+  zh-CN: "删除工作区…"
+"刷新":
+  en: "Refresh"
+  zh-CN: "刷新"
+"刷新文件树与 Git":
+  en: "Refresh file tree and Git"
+  zh-CN: "刷新文件树与 Git"
+"刷新文件树与 Git 状态":
+  en: "Refresh file tree and Git status"
+  zh-CN: "刷新文件树与 Git 状态"
+"剪切":
+  en: "Cut"
+  zh-CN: "剪切"
+"剪贴板属于另一个后端，不能跨本机与远程粘贴":
+  en: "The clipboard belongs to another backend; paste across local and remote is not allowed"
+  zh-CN: "剪贴板属于另一个后端，不能跨本机与远程粘贴"
+"剪贴板是空的":
+  en: "The clipboard is empty"
+  zh-CN: "剪贴板是空的"
+"剪贴板来自另一个工作区，路径含义不同，不能粘贴":
+  en: "The clipboard comes from another workspace; its paths mean something else here"
+  zh-CN: "剪贴板来自另一个工作区，路径含义不同，不能粘贴"
+"取消":
+  en: "Cancel"
+  zh-CN: "取消"
+"取消后可逐个保存；只有明确选择“不保存并退出”才会关闭窗口。":
+  en: "Save or close them individually after cancelling; only the explicit “Quit without saving” choice closes the window."
+  zh-CN: "取消后可逐个保存；只有明确选择“不保存并退出”才会关闭窗口。"
+"取消并打开本地窗口":
+  en: "Cancel and open a local window"
+  zh-CN: "取消并打开本地窗口"
+"取消暂存全部":
+  en: "Unstage all"
+  zh-CN: "取消暂存全部"
+"只影响终端网格":
+  en: "Affects the terminal grid only"
+  zh-CN: "只影响终端网格"
+"只读":
+  en: "Read-only"
+  zh-CN: "只读"
+"只读列表；绑定在 app::bind_keys":
+  en: "Read-only list; bindings live in app::bind_keys"
+  zh-CN: "只读列表；绑定在 app::bind_keys"
+"同时保存为 OneKey":
+  en: "Also save as OneKey"
+  zh-CN: "同时保存为 OneKey"
+"名称不符合文件系统规则":
+  en: "The name does not follow filesystem rules"
+  zh-CN: "名称不符合文件系统规则"
+"名称不能为空":
+  en: "The name cannot be empty"
+  zh-CN: "名称不能为空"
+"名称不能包含 /":
+  en: "The name cannot contain /"
+  zh-CN: "名称不能包含 /"
+"名称不能包含路径分隔符":
+  en: "The name cannot contain a path separator"
+  zh-CN: "名称不能包含路径分隔符"
+"名称不能是 . 或 ..":
+  en: "The name cannot be . or .."
+  zh-CN: "名称不能是 . 或 .."
+"名称包含控制字符":
+  en: "The name contains control characters"
+  zh-CN: "名称包含控制字符"
+"后台标签的 Agent 回合结束时弹出通知":
+  en: "Notify when an agent turn ends in a background tab"
+  zh-CN: "后台标签的 Agent 回合结束时弹出通知"
+"向上分屏":
+  en: "Split up"
+  zh-CN: "向上分屏"
+"向下分屏":
+  en: "Split down"
+  zh-CN: "向下分屏"
+"向右分屏":
+  en: "Split right"
+  zh-CN: "向右分屏"
+"向左分屏":
+  en: "Split left"
+  zh-CN: "向左分屏"
+"启动中":
+  en: "Starting"
+  zh-CN: "启动中"
+"命令面板":
+  en: "Command palette"
+  zh-CN: "命令面板"
+"命令面板（Ctrl+Shift+P）":
+  en: "Command palette (Ctrl+Shift+P)"
+  zh-CN: "命令面板（Ctrl+Shift+P）"
+"四向分屏":
+  en: "Split in any direction"
+  zh-CN: "四向分屏"
+"图片 · {size}":
+  en: "Image · {size}"
+  zh-CN: "图片 · {size}"
+"在远程窗口中连接新主机时加入当前窗口，而不是再开一个窗口":
+  en: "When connecting to a new host from a remote window, join the current window instead of opening another"
+  zh-CN: "在远程窗口中连接新主机时加入当前窗口，而不是再开一个窗口"
+"复制":
+  en: "Copy"
+  zh-CN: "复制"
+"复制 {name}":
+  en: "Copy {name}"
+  zh-CN: "复制 {name}"
+"复制到":
+  en: "Copy to"
+  zh-CN: "复制到"
+"复制到…":
+  en: "Copy to…"
+  zh-CN: "复制到…"
+"复制即选":
+  en: "Copy on select"
+  zh-CN: "复制即选"
+"复制失败：{error}":
+  en: "Copy failed: {error}"
+  zh-CN: "复制失败：{error}"
+"复用已加密保存的账号与密码":
+  en: "Reuse the encrypted saved account and password"
+  zh-CN: "复用已加密保存的账号与密码"
+"外观":
+  en: "Appearance"
+  zh-CN: "外观"
+"多主机窗口":
+  en: "Multi-host window"
+  zh-CN: "多主机窗口"
+"完成通知":
+  en: "Completion notifications"
+  zh-CN: "完成通知"
+"密码":
+  en: "Password"
+  zh-CN: "密码"
+"密码以系统加密存储（Windows DPAPI）；启动时用保存的会话恢复远程窗口":
+  en: "Passwords are stored with system encryption (Windows DPAPI); a saved session restores the remote window at startup"
+  zh-CN: "密码以系统加密存储（Windows DPAPI）；启动时用保存的会话恢复远程窗口"
+"密码认证；首次连接需信任主机密钥":
+  en: "Password authentication; the host key must be trusted on first connect"
+  zh-CN: "密码认证；首次连接需信任主机密钥"
+"将「{name}」移到回收站？":
+  en: "Move “{name}” to the trash?"
+  zh-CN: "将「{name}」移到回收站？"
+"工作中":
+  en: "Working"
+  zh-CN: "工作中"
+"工作中的 Agent 状态点脉动；关闭后保持静止":
+  en: "The working agent's status dot pulses; off keeps it still"
+  zh-CN: "工作中的 Agent 状态点脉动；关闭后保持静止"
+"工作区":
+  en: "Workspace"
+  zh-CN: "工作区"
+"工作区不存在":
+  en: "The workspace does not exist"
+  zh-CN: "工作区不存在"
+"工作区与暂存区的这一侧内容一致":
+  en: "This side matches between the working tree and the index"
+  zh-CN: "工作区与暂存区的这一侧内容一致"
+"工作区名称":
+  en: "Workspace name"
+  zh-CN: "工作区名称"
+"工作区文件后端仍在连接，请稍后重试":
+  en: "The workspace file backend is still connecting; try again shortly"
+  zh-CN: "工作区文件后端仍在连接，请稍后重试"
+"工作区正在连接远程文件系统，请稍候…":
+  en: "The workspace is connecting to the remote filesystem; please wait…"
+  zh-CN: "工作区正在连接远程文件系统，请稍候…"
+"工作区目录的绝对路径…":
+  en: "Absolute path of the workspace folder…"
+  zh-CN: "工作区目录的绝对路径…"
+"工作区还有未保存的更改，请先保存或关闭":
+  en: "The workspace has unsaved changes; save or close them first"
+  zh-CN: "工作区还有未保存的更改，请先保存或关闭"
+"工作区还没有文件后端":
+  en: "The workspace has no file backend yet"
+  zh-CN: "工作区还没有文件后端"
+"已修改":
+  en: "Modified"
+  zh-CN: "已修改"
+"已取消恢复远程窗口":
+  en: "Remote window restore cancelled"
+  zh-CN: "已取消恢复远程窗口"
+"已完成":
+  en: "Finished"
+  zh-CN: "已完成"
+"已提交":
+  en: "Committed"
+  zh-CN: "已提交"
+"已提交并推送":
+  en: "Committed and pushed"
+  zh-CN: "已提交并推送"
+"已断开":
+  en: "Disconnected"
+  zh-CN: "已断开"
+"已暂存":
+  en: "Staged"
+  zh-CN: "已暂存"
+"已永久删除 {label}":
+  en: "Deleted {label} permanently"
+  zh-CN: "已永久删除 {label}"
+"已连接":
+  en: "Connected"
+  zh-CN: "已连接"
+"已退出":
+  en: "Exited"
+  zh-CN: "已退出"
+"已阻塞":
+  en: "Blocked"
+  zh-CN: "已阻塞"
+"强制保存":
+  en: "Force save"
+  zh-CN: "强制保存"
+"当前工作区不是 Git 仓库":
+  en: "The current workspace is not a Git repository"
+  zh-CN: "当前工作区不是 Git 仓库"
+"当前平台没有可用的系统加密存储":
+  en: "This platform has no system credential storage"
+  zh-CN: "当前平台没有可用的系统加密存储"
+"快捷键":
+  en: "Shortcuts"
+  zh-CN: "快捷键"
+"思考中":
+  en: "Thinking"
+  zh-CN: "思考中"
+"所选 OneKey 已不存在或没有可用的密码":
+  en: "The selected OneKey no longer exists or has no usable password"
+  zh-CN: "所选 OneKey 已不存在或没有可用的密码"
+"打开设置":
+  en: "Open settings"
+  zh-CN: "打开设置"
+"把「{name}」及其终端、编辑器移动到新窗口？":
+  en: "Move “{name}” with its terminals and editors to a new window?"
+  zh-CN: "把「{name}」及其终端、编辑器移动到新窗口？"
+"折叠 / 展开侧栏":
+  en: "Collapse / expand sidebar"
+  zh-CN: "折叠 / 展开侧栏"
+"折叠 / 展开工作区侧栏":
+  en: "Collapse / expand the workspace sidebar"
+  zh-CN: "折叠 / 展开工作区侧栏"
+"拖动来自另一个工作区，已忽略":
+  en: "Ignored: the drag came from another workspace"
+  zh-CN: "拖动来自另一个工作区，已忽略"
+"按 Ctrl+Shift+T 打开一个新的终端":
+  en: "Press Ctrl+Shift+T to open a new terminal"
+  zh-CN: "按 Ctrl+Shift+T 打开一个新的终端"
+"提交":
+  en: "Commit"
+  zh-CN: "提交"
+"提交中…":
+  en: "Committing…"
+  zh-CN: "提交中…"
+"提交信息为空":
+  en: "The commit message is empty"
+  zh-CN: "提交信息为空"
+"提交信息（Enter 提交）":
+  en: "Commit message (Enter to commit)"
+  zh-CN: "提交信息（Enter 提交）"
+"提交已完成，推送失败：{error}":
+  en: "The commit succeeded but the push failed: {error}"
+  zh-CN: "提交已完成，推送失败：{error}"
+"提交并推送":
+  en: "Commit and push"
+  zh-CN: "提交并推送"
+"搜索":
+  en: "Search"
+  zh-CN: "搜索"
+"搜索文件内容…":
+  en: "Search file contents…"
+  zh-CN: "搜索文件内容…"
+"搜索文件名…":
+  en: "Search file names…"
+  zh-CN: "搜索文件名…"
+"搜索终端内容":
+  en: "Search terminal contents"
+  zh-CN: "搜索终端内容"
+"撤销会影响未保存的文件：{files}":
+  en: "Undo affects unsaved files: {files}"
+  zh-CN: "撤销会影响未保存的文件：{files}"
+"撤销失败：{error}":
+  en: "Undo failed: {error}"
+  zh-CN: "撤销失败：{error}"
+"撤销：{label}":
+  en: "Undo: {label}"
+  zh-CN: "撤销：{label}"
+"操作失败：{error}":
+  en: "Operation failed: {error}"
+  zh-CN: "操作失败：{error}"
+"文件":
+  en: "Files"
+  zh-CN: "文件"
+"文件名":
+  en: "File names"
+  zh-CN: "文件名"
+"文件名（可包含子路径）":
+  en: "File name (may include a subpath)"
+  zh-CN: "文件名（可包含子路径）"
+"文件后端仍在连接，请稍后再打开 diff":
+  en: "The file backend is still connecting; open the diff again shortly"
+  zh-CN: "文件后端仍在连接，请稍后再打开 diff"
+"文件已在磁盘上修改；重新加载会丢弃当前编辑。":
+  en: "The file changed on disk; reloading discards the current edits."
+  zh-CN: "文件已在磁盘上修改；重新加载会丢弃当前编辑。"
+"文件较大，仅加载前半部分":
+  en: "The file is large; only the first half is loaded"
+  zh-CN: "文件较大，仅加载前半部分"
+"文件过大，已跳过 diff 显示":
+  en: "The file is too large; the diff was skipped"
+  zh-CN: "文件过大，已跳过 diff 显示"
+"文件过大，已跳过预览":
+  en: "The file is too large; the preview was skipped"
+  zh-CN: "文件过大，已跳过预览"
+"断开":
+  en: "Disconnect"
+  zh-CN: "断开"
+"断开「{name}」？正在运行的终端会被关闭，工作区与布局会保留。":
+  en: "Disconnect “{name}”? Running terminals close; workspaces and layouts are kept."
+  zh-CN: "断开「{name}」？正在运行的终端会被关闭，工作区与布局会保留。"
+"断开主机":
+  en: "Disconnect host"
+  zh-CN: "断开主机"
+"断开该主机前，请先保存或关闭其中未保存的文件":
+  en: "Save or close unsaved files in this host before disconnecting"
+  zh-CN: "断开该主机前，请先保存或关闭其中未保存的文件"
+"断开连接":
+  en: "Disconnect"
+  zh-CN: "断开连接"
+"新分组":
+  en: "New group"
+  zh-CN: "新分组"
+"新建 {name}":
+  en: "New {name}"
+  zh-CN: "新建 {name}"
+"新建分组":
+  en: "New group"
+  zh-CN: "新建分组"
+"新建分组…":
+  en: "New group…"
+  zh-CN: "新建分组…"
+"新建分组并移入…":
+  en: "New group and move into it…"
+  zh-CN: "新建分组并移入…"
+"新建失败：{error}":
+  en: "Create failed: {error}"
+  zh-CN: "新建失败：{error}"
+"新建工作区 / 分组，或连接 SSH":
+  en: "New workspace / group, or connect over SSH"
+  zh-CN: "新建工作区 / 分组，或连接 SSH"
+"新建工作区…":
+  en: "New workspace…"
+  zh-CN: "新建工作区…"
+"新建文件":
+  en: "New file"
+  zh-CN: "新建文件"
+"新建标签页":
+  en: "New tab"
+  zh-CN: "新建标签页"
+"新建目录":
+  en: "New folder"
+  zh-CN: "新建目录"
+"新建终端标签页":
+  en: "New terminal tab"
+  zh-CN: "新建终端标签页"
+"新建终端（Ctrl+Shift+T）":
+  en: "New terminal (Ctrl+Shift+T)"
+  zh-CN: "新建终端（Ctrl+Shift+T）"
+"新的名称":
+  en: "New name"
+  zh-CN: "新的名称"
+"无法列出 {path}：{error}":
+  en: "Could not list {path}: {error}"
+  zh-CN: "无法列出 {path}：{error}"
+"无法列出目录：{error}":
+  en: "Could not list the folder: {error}"
+  zh-CN: "无法列出目录：{error}"
+"无法列出远程目录：{error}":
+  en: "Could not list the remote folder: {error}"
+  zh-CN: "无法列出远程目录：{error}"
+"无法刷新文件树：{error}":
+  en: "Could not refresh the file tree: {error}"
+  zh-CN: "无法刷新文件树：{error}"
+"无法恢复远程文件 {path}：{error}":
+  en: "Could not restore remote file {path}: {error}"
+  zh-CN: "无法恢复远程文件 {path}：{error}"
+"无法打开 Git 仓库：{error}":
+  en: "Could not open the Git repository: {error}"
+  zh-CN: "无法打开 Git 仓库：{error}"
+"无法打开 SSH 窗口：{error}":
+  en: "Could not open the SSH window: {error}"
+  zh-CN: "无法打开 SSH 窗口：{error}"
+"无法打开 {path}：{error}":
+  en: "Could not open {path}: {error}"
+  zh-CN: "无法打开 {path}：{error}"
+"无法打开工作区 {path}":
+  en: "Could not open workspace {path}"
+  zh-CN: "无法打开工作区 {path}"
+"无法打开新窗口，主机保留在当前窗口":
+  en: "Could not open a new window; the host stays in this window"
+  zh-CN: "无法打开新窗口，主机保留在当前窗口"
+"无法打开新窗口，工作区保留在当前窗口":
+  en: "Could not open a new window; the workspace stays in this window"
+  zh-CN: "无法打开新窗口，工作区保留在当前窗口"
+"无法打开远程工作区":
+  en: "Could not open the remote workspace"
+  zh-CN: "无法打开远程工作区"
+"无法打开远程工作区 {root}：{error}":
+  en: "Could not open remote workspace {root}: {error}"
+  zh-CN: "无法打开远程工作区 {root}：{error}"
+"无法添加工作区：{error}":
+  en: "Could not add the workspace: {error}"
+  zh-CN: "无法添加工作区：{error}"
+"无法解析 diff：{error}":
+  en: "Could not parse the diff: {error}"
+  zh-CN: "无法解析 diff：{error}"
+"无法读取 OneKey：{error}":
+  en: "Could not read OneKey: {error}"
+  zh-CN: "无法读取 OneKey：{error}"
+"无法读取已保存的凭据：{error}":
+  en: "Could not read the saved credentials: {error}"
+  zh-CN: "无法读取已保存的凭据：{error}"
+"无法读取改动：{error}":
+  en: "Could not read the changes: {error}"
+  zh-CN: "无法读取改动：{error}"
+"无法预览此图片":
+  en: "This image cannot be previewed"
+  zh-CN: "无法预览此图片"
+"显示 / 隐藏右侧面板":
+  en: "Show / hide the right panel"
+  zh-CN: "显示 / 隐藏右侧面板"
+"显示 / 隐藏右侧面板（Ctrl+Shift+E）":
+  en: "Show / hide the right panel (Ctrl+Shift+E)"
+  zh-CN: "显示 / 隐藏右侧面板（Ctrl+Shift+E）"
+"暂存全部":
+  en: "Stage all"
+  zh-CN: "暂存全部"
+"更改":
+  en: "Changes"
+  zh-CN: "更改"
+"更改 ({count})":
+  en: "Changes ({count})"
+  zh-CN: "更改 ({count})"
+"最大化窗格":
+  en: "Maximize pane"
+  zh-CN: "最大化窗格"
+"未保存的更改":
+  en: "Unsaved changes"
+  zh-CN: "未保存的更改"
+"未知":
+  en: "Unknown"
+  zh-CN: "未知"
+"本地路径只能拖入本地终端，远程路径只能拖入远程终端":
+  en: "Local paths can only be dropped into local terminals; remote paths into remote terminals"
+  zh-CN: "本地路径只能拖入本地终端，远程路径只能拖入远程终端"
+"正在使用已保存的凭据重新连接…":
+  en: "Reconnecting with saved credentials…"
+  zh-CN: "正在使用已保存的凭据重新连接…"
+"正在恢复远程文件…":
+  en: "Restoring remote files…"
+  zh-CN: "正在恢复远程文件…"
+"正在恢复远程窗口：{target}":
+  en: "Restoring remote window: {target}"
+  zh-CN: "正在恢复远程窗口：{target}"
+"正在读取 diff…":
+  en: "Reading diff…"
+  zh-CN: "正在读取 diff…"
+"正在读取目录…":
+  en: "Reading folder…"
+  zh-CN: "正在读取目录…"
+"正在连接 {label}…":
+  en: "Connecting to {label}…"
+  zh-CN: "正在连接 {label}…"
+"正在连接…":
+  en: "Connecting…"
+  zh-CN: "正在连接…"
+"永久删除":
+  en: "Delete permanently"
+  zh-CN: "永久删除"
+"永久删除「{name}」？远程文件没有回收站，此操作不可撤销。":
+  en: "Delete “{name}” permanently? Remote files have no trash; this cannot be undone."
+  zh-CN: "永久删除「{name}」？远程文件没有回收站，此操作不可撤销。"
+"没有可撤销的文件操作":
+  en: "No file operation to undo"
+  zh-CN: "没有可撤销的文件操作"
+"没有此主机的已保存会话。请输入密码后重新连接。":
+  en: "No saved session for this host. Enter the password and reconnect."
+  zh-CN: "没有此主机的已保存会话。请输入密码后重新连接。"
+"浅色":
+  en: "Light"
+  zh-CN: "浅色"
+"浏览或输入远程绝对路径；Enter 添加并打开":
+  en: "Browse or type an absolute remote path; Enter adds and opens it"
+  zh-CN: "浏览或输入远程绝对路径；Enter 添加并打开"
+"深色":
+  en: "Dark"
+  zh-CN: "深色"
+"添加":
+  en: "Add"
+  zh-CN: "添加"
+"添加工作区":
+  en: "Add workspace"
+  zh-CN: "添加工作区"
+"添加工作区…":
+  en: "Add workspace…"
+  zh-CN: "添加工作区…"
+"状态":
+  en: "Status"
+  zh-CN: "状态"
+"状态动效":
+  en: "Status motion"
+  zh-CN: "状态动效"
+"状态点与完成通知；状态本身由进程探测，始终开启":
+  en: "Status dot and completion notifications; status itself comes from process probing and is always on"
+  zh-CN: "状态点与完成通知；状态本身由进程探测，始终开启"
+"用户名":
+  en: "User name"
+  zh-CN: "用户名"
+"界面字号":
+  en: "Interface font size"
+  zh-CN: "界面字号"
+"界面语言":
+  en: "Interface language"
+  zh-CN: "界面语言"
+"目录名（可包含子路径）":
+  en: "Folder name (may include a subpath)"
+  zh-CN: "目录名（可包含子路径）"
+"目标路径与原路径相同":
+  en: "The destination matches the source path"
+  zh-CN: "目标路径与原路径相同"
+"目标路径（相对工作区）":
+  en: "Destination (relative to the workspace)"
+  zh-CN: "目标路径（相对工作区）"
+"确定":
+  en: "OK"
+  zh-CN: "确定"
+"私钥":
+  en: "Private key"
+  zh-CN: "私钥"
+"私钥口令（可选）":
+  en: "Key passphrase (optional)"
+  zh-CN: "私钥口令（可选）"
+"私钥认证；支持无口令或带口令的 OpenSSH 私钥":
+  en: "Private-key authentication; supports OpenSSH keys with or without a passphrase"
+  zh-CN: "私钥认证；支持无口令或带口令的 OpenSSH 私钥"
+"私钥路径":
+  en: "Private key path"
+  zh-CN: "私钥路径"
+"私钥路径（例如 ~/.ssh/id_ed25519）":
+  en: "Private key path (e.g. ~/.ssh/id_ed25519)"
+  zh-CN: "私钥路径（例如 ~/.ssh/id_ed25519）"
+"移入分组「{group_name}」":
+  en: "Move into group “{group_name}”"
+  zh-CN: "移入分组「{group_name}」"
+"移出分组":
+  en: "Remove from group"
+  zh-CN: "移出分组"
+"移到回收站":
+  en: "Move to trash"
+  zh-CN: "移到回收站"
+"移动":
+  en: "Move"
+  zh-CN: "移动"
+"移动 {name}":
+  en: "Move {name}"
+  zh-CN: "移动 {name}"
+"移动到新窗口":
+  en: "Move to new window"
+  zh-CN: "移动到新窗口"
+"移动该主机前，请先保存或关闭其中未保存的文件":
+  en: "Save or close unsaved files in this host before moving it"
+  zh-CN: "移动该主机前，请先保存或关闭其中未保存的文件"
+"空闲":
+  en: "Idle"
+  zh-CN: "空闲"
+"端口":
+  en: "Port"
+  zh-CN: "端口"
+"等待确认":
+  en: "Waiting for approval"
+  zh-CN: "等待确认"
+"粘贴":
+  en: "Paste"
+  zh-CN: "粘贴"
+"系统回收站不可用，将永久删除「{name}」。此操作不可撤销。":
+  en: "The system trash is unavailable; “{name}” will be deleted permanently. This cannot be undone."
+  zh-CN: "系统回收站不可用，将永久删除「{name}」。此操作不可撤销。"
+"系统默认":
+  en: "System default"
+  zh-CN: "系统默认"
+"终端":
+  en: "Terminal"
+  zh-CN: "终端"
+"终端字体":
+  en: "Terminal font"
+  zh-CN: "终端字体"
+"终端字号":
+  en: "Terminal font size"
+  zh-CN: "终端字号"
+"终端放大":
+  en: "Zoom in terminal"
+  zh-CN: "终端放大"
+"终端缩小":
+  en: "Zoom out terminal"
+  zh-CN: "终端缩小"
+"终端缩放复位":
+  en: "Reset terminal zoom"
+  zh-CN: "终端缩放复位"
+"编辑":
+  en: "Edit"
+  zh-CN: "编辑"
+"编辑 Markdown":
+  en: "Edit Markdown"
+  zh-CN: "编辑 Markdown"
+"编辑器与 diff 的等宽字号":
+  en: "Monospace size for the editor and diff"
+  zh-CN: "编辑器与 diff 的等宽字号"
+"聚焦下一个窗格":
+  en: "Focus next pane"
+  zh-CN: "聚焦下一个窗格"
+"至少保留一个工作区":
+  en: "Keep at least one workspace"
+  zh-CN: "至少保留一个工作区"
+"解散分组":
+  en: "Dissolve group"
+  zh-CN: "解散分组"
+"记住 SSH 会话":
+  en: "Remember SSH sessions"
+  zh-CN: "记住 SSH 会话"
+"设置":
+  en: "Settings"
+  zh-CN: "设置"
+"设置（Ctrl+Shift+O）":
+  en: "Settings (Ctrl+Shift+O)"
+  zh-CN: "设置（Ctrl+Shift+O）"
+"该文件类型没有内置预览":
+  en: "No built-in preview for this file type"
+  zh-CN: "该文件类型没有内置预览"
+"该窗口保存了 {count} 台主机":
+  en: "This window has {count} hosts saved"
+  zh-CN: "该窗口保存了 {count} 台主机"
+"语言":
+  en: "Language"
+  zh-CN: "语言"
+"请填写 OneKey 名称":
+  en: "Enter a OneKey name"
+  zh-CN: "请填写 OneKey 名称"
+"请填写主机和用户名":
+  en: "Enter a host and user name"
+  zh-CN: "请填写主机和用户名"
+"请填写私钥路径":
+  en: "Enter a private key path"
+  zh-CN: "请填写私钥路径"
+"请输入密码":
+  en: "Enter the password"
+  zh-CN: "请输入密码"
+"请输入工作区内的相对路径":
+  en: "Enter a path relative to the workspace"
+  zh-CN: "请输入工作区内的相对路径"
+"请选择一个 OneKey":
+  en: "Choose a OneKey"
+  zh-CN: "请选择一个 OneKey"
+"读取结束但没有结果":
+  en: "The read finished without a result"
+  zh-CN: "读取结束但没有结果"
+"读取远程 Git blob 超时或被拒绝":
+  en: "Reading the remote Git blob timed out or was refused"
+  zh-CN: "读取远程 Git blob 超时或被拒绝"
+"读取远程目录超时":
+  en: "Reading the remote folder timed out"
+  zh-CN: "读取远程目录超时"
+"路径不能为空":
+  en: "The path cannot be empty"
+  zh-CN: "路径不能为空"
+"路径不能包含 ..":
+  en: "The path cannot contain .."
+  zh-CN: "路径不能包含 .."
+"输入一个存在的本地目录；Enter 添加并打开":
+  en: "Enter an existing local folder; Enter adds and opens it"
+  zh-CN: "输入一个存在的本地目录；Enter 添加并打开"
+"输入命令…":
+  en: "Type a command…"
+  zh-CN: "输入命令…"
+"输入查询开始搜索":
+  en: "Type a query to search"
+  zh-CN: "输入查询开始搜索"
+"还原窗格":
+  en: "Restore pane"
+  zh-CN: "还原窗格"
+"还没有 OneKey。可先用密码登录并开启“保存为 OneKey”。":
+  en: "No OneKey yet. Sign in with a password and enable “Save as OneKey”."
+  zh-CN: "还没有 OneKey。可先用密码登录并开启“保存为 OneKey”。"
+"这个工作区还没有标签页":
+  en: "This workspace has no tabs yet"
+  zh-CN: "这个工作区还没有标签页"
+"这个文件没有可显示的改动":
+  en: "This file has no changes to show"
+  zh-CN: "这个文件没有可显示的改动"
+"进程已退出":
+  en: "The process exited"
+  zh-CN: "进程已退出"
+"进程已退出（{code}）":
+  en: "Process exited ({code})"
+  zh-CN: "进程已退出（{code}）"
+"远程 Git 命令失败":
+  en: "Remote Git command failed"
+  zh-CN: "远程 Git 命令失败"
+"远程 Git 提交失败":
+  en: "Remote Git commit failed"
+  zh-CN: "远程 Git 提交失败"
+"远程 diff 缺少 SFTP 后端":
+  en: "The remote diff has no SFTP backend"
+  zh-CN: "远程 diff 缺少 SFTP 后端"
+"远程 pwd 没有返回绝对路径":
+  en: "Remote pwd did not return an absolute path"
+  zh-CN: "远程 pwd 没有返回绝对路径"
+"远程文件后端尚未就绪":
+  en: "The remote file backend is not ready yet"
+  zh-CN: "远程文件后端尚未就绪"
+"远程目录的绝对路径（例如 /srv/app）…":
+  en: "Absolute path of the remote folder (e.g. /srv/app)…"
+  zh-CN: "远程目录的绝对路径（例如 /srv/app）…"
+"连接":
+  en: "Connect"
+  zh-CN: "连接"
+"连接 SSH":
+  en: "Connect SSH"
+  zh-CN: "连接 SSH"
+"连接 SSH…":
+  en: "Connect SSH…"
+  zh-CN: "连接 SSH…"
+"连接中…":
+  en: "Connecting…"
+  zh-CN: "连接中…"
+"连接失败：{error}":
+  en: "Connection failed: {error}"
+  zh-CN: "连接失败：{error}"
+"连接超时":
+  en: "Connection timed out"
+  zh-CN: "连接超时"
+"选择 OneKey":
+  en: "Choose OneKey"
+  zh-CN: "选择 OneKey"
+"配色模式":
+  en: "Color mode"
+  zh-CN: "配色模式"
+"重命名":
+  en: "Rename"
+  zh-CN: "重命名"
+"重命名 {name}":
+  en: "Rename {name}"
+  zh-CN: "重命名 {name}"
+"重命名…":
+  en: "Rename…"
+  zh-CN: "重命名…"
+"重命名分组":
+  en: "Rename group"
+  zh-CN: "重命名分组"
+"重命名分组…":
+  en: "Rename group…"
+  zh-CN: "重命名分组…"
+"重命名失败":
+  en: "Rename failed"
+  zh-CN: "重命名失败"
+"重命名失败：{error}":
+  en: "Rename failed: {error}"
+  zh-CN: "重命名失败：{error}"
+"重命名工作区":
+  en: "Rename workspace"
+  zh-CN: "重命名工作区"
+"重新加载":
+  en: "Reload"
+  zh-CN: "重新加载"
+"重新加载失败：{error}":
+  en: "Reload failed: {error}"
+  zh-CN: "重新加载失败：{error}"
+"重新加载失败：文件现在是二进制":
+  en: "Reload failed: the file is now binary"
+  zh-CN: "重新加载失败：文件现在是二进制"
+"重新启动":
+  en: "Restart"
+  zh-CN: "重新启动"
+"重新连接":
+  en: "Reconnect"
+  zh-CN: "重新连接"
+"错误":
+  en: "Error"
+  zh-CN: "错误"
+"预览":
+  en: "Preview"
+  zh-CN: "预览"
+"预览 Markdown":
+  en: "Preview Markdown"
+  zh-CN: "预览 Markdown"
+"预览上限为 {limit} KiB":
+  en: "Preview is limited to {limit} KiB"
+  zh-CN: "预览上限为 {limit} KiB"
+"（已截断）":
+  en: " (truncated)"
+  zh-CN: "（已截断）"
+"（超时）":
+  en: " (timed out)"
+  zh-CN: "（超时）"
