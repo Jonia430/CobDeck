@@ -3228,6 +3228,10 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if drag.ws != ws_id {
+            window.push_notification(Notification::error("拖动来自另一个工作区，已忽略"), cx);
+            return;
+        }
         if drag.remote != self.workspace_is_remote(ws_id) {
             window.push_notification(
                 Notification::error("不能在本机与远程工作区之间拖动文件"),
@@ -4545,14 +4549,6 @@ impl DeckApp {
         status::workspace_indicator(self.indicator_for(space.panes.values(), cx))
     }
 
-    /// Static colour for the sidebar row while the P5 group-aware row builder
-    /// is being written; the entity-backed dot replaces it afterwards.
-    fn workspace_dot(&self, id: &str, cx: &App) -> Option<Hsla> {
-        let space = self.spaces.get(id)?;
-        let indicator = self.space_indicator(space, cx)?;
-        Some(indicator_color(cx, indicator.tone))
-    }
-
     fn tab_indicator_for(&self, space: &Space, tab: &TabLayout, cx: &App) -> Indicator {
         status::tab_indicator(
             self.indicator_for(
@@ -5044,7 +5040,10 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) -> SidebarMenuItem {
         let active = id == self.active_ws;
-        let dot = self.workspace_dot(&id, cx);
+        let indicator = self
+            .spaces
+            .get(&id)
+            .and_then(|space| self.space_indicator(space, cx));
         let weak = cx.entity().downgrade();
         let activate_id = id.clone();
         let mut item = SidebarMenuItem::new(name)
@@ -5053,8 +5052,18 @@ impl DeckApp {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.activate_workspace(&activate_id, window, cx);
             }));
-        if let Some(color) = dot {
-            item = item.suffix(move |_, _| div().size(px(6.0)).rounded_full().bg(color));
+        if let Some(indicator) = indicator {
+            let fallback = indicator_color(cx, indicator.tone);
+            let dot = self
+                .mark_element(&self.workspace_marks, &id, indicator, cx)
+                .unwrap_or_else(|| {
+                    div()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(fallback)
+                        .into_any_element()
+                });
+            item = item.suffix(move |_, _| dot);
         }
         let groups: Vec<(String, String)> = self
             .workspaces

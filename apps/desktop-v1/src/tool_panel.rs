@@ -192,6 +192,7 @@ impl ToolPanel {
                 let ws_id = row_ws.clone();
                 let path_for_click = path.clone();
                 let drag = FileDrag {
+                    ws: ws_id.clone(),
                     path: path.clone(),
                     label: entry.item().label.clone(),
                     is_dir,

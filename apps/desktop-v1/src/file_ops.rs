@@ -44,6 +44,9 @@ pub(crate) struct FileUndo {
 /// `PaneDrag`, so a pane drag can never move files and vice versa.
 #[derive(Clone)]
 pub(crate) struct FileDrag {
+    /// The workspace the row belongs to; a drop into another workspace must be
+    /// refused because the relative path would address a different file.
+    pub ws: String,
     pub path: String,
     pub label: SharedString,
     pub is_dir: bool,

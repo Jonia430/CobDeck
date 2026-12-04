@@ -67,8 +67,11 @@ apps/desktop-v1
   src/editor_model.rs  每个缓冲的磁盘基线：dirty、etag、编码、行尾（纯函数 + 单测）
   src/diff_pane.rs     Git diff 标签：gpui-kit `Diff` 显示 + `cob-git` hunk 暂存/撤销/丢弃
   src/markdown.rs      Markdown 预览桥接：图片重写（仅工作区内本地文件）与纯函数单测
-  src/layout_store.rs  1.0 layouts.json schema（终端/编辑器/diff）、损坏回退与单测
-  src/tool_panel.rs    DockArea 工具面板快照（FILES/SEARCH/GIT）
+  src/file_ops.rs      FILES 剪贴板、撤销栈、名称/相对路径校验（纯函数 + 单测）
+  src/search_model.rs  SEARCH 内容命中的分组模型（本地/远程共用，含单测）
+  src/ui/              状态点实体、状态优先级规则与动效降级
+  src/layout_store.rs  1.0 layouts.json schema（终端/编辑器/diff）、合并写入与单测
+  src/tool_panel.rs    DockArea 工具面板快照（FILES/SEARCH/GIT + 右键菜单/拖放/提交框）
   src/palette.rs       终端 ANSI 调色板（chrome 颜色来自 gpui-kit 主题）
   src/prefs.rs         1.0 状态目录与偏好持久化
 crates/cob-terminal-ui
@@ -130,7 +133,7 @@ crates/cob-terminal-ui
 
 - **复用而非重写**：状态来自 `cob-session::SessionHandle::meta()`（`cob-agent::StatusTracker`），1.0 只读取 `status`/`agent`/`finished_unread`；没有第二套追踪器或屏幕解析。
 - **纯规则单测**：`src/ui/status.rs` 覆盖 idle 无未读、完成未读绿色常亮、working 脉动、thinking 常亮、attention 压过 working、完成压过 working、无 agent 全退出为红、工作区无 agent 不显示点；`src/ui/motion.rs` 覆盖脉动采样周期与软件渲染降级。
-- **状态面**：标签栏每个标签一个状态点（状态点实体只有脉动时重绘自身）；状态栏显示活动 pane 的 agent 名称与状态文本；侧栏先保留静态颜色，等工作区分组重写落地后换成实体点。
+- **状态面**：标签栏每个标签一个状态点、侧栏工作区行使用同一实体点（状态点实体只有脉动时重绘自身，缺实体时静态颜色兜底）；状态栏显示活动 pane 的 agent 名称与状态文本。
 - **完成未读/通知**：访问工作区对该工作区的终端 `mark_seen`；可见 pane 在 `on_wake` 与可见性同步中确认；后台完成发通知，可见 pane 不发。
 - **降级**：`COBDECK_REDUCE_MOTION`、Windows“显示动画”开关或设置里的“状态动效”关闭脉动；`COBDECK_FORCE_SOFTWARE` 用 150 ms 采样；隐藏 pane 通过 `SessionHandle::set_visible(false)` 停止构建帧。
 - **设置**：新增代码字号、状态动效、完成通知，均写入 `prefs.json`；命令面板新增两个开关命令。
