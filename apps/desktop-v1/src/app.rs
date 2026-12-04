@@ -90,7 +90,10 @@ gpui_kit::actions!(
         SplitPaneUp,
         SplitPaneDown,
         ClosePane,
-        FocusNextPane
+        FocusNextPane,
+        ZoomTerminalIn,
+        ZoomTerminalOut,
+        ZoomTerminalReset
     ]
 );
 
@@ -109,6 +112,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-alt-shift-down", SplitPaneDown, None),
         KeyBinding::new("ctrl-alt-shift-w", ClosePane, None),
         KeyBinding::new("ctrl-alt-tab", FocusNextPane, None),
+        KeyBinding::new("ctrl-=", ZoomTerminalIn, None),
+        KeyBinding::new("ctrl-+", ZoomTerminalIn, None),
+        KeyBinding::new("ctrl--", ZoomTerminalOut, None),
+        KeyBinding::new("ctrl-0", ZoomTerminalReset, None),
         // Only inside the code editor: a terminal's Ctrl+S belongs to the
         // shell, and gpui-kit's editor adds the `mode=editor` context.
         KeyBinding::new("ctrl-s", SaveFile, Some("Input && mode == editor")),
@@ -3349,7 +3356,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) -> Entity<TerminalPane> {
         let palette = terminal_palette(cx.theme());
-        let font_size = px(cx.global::<Prefs>().terminal_font_size);
+        let font_size = px(prefs::terminal_size(cx));
         let pane = cx.new(|cx| TerminalPane::new(cx, cwd, font_size, palette));
         Self::add_terminal_item(space, pane_id, pane.clone(), window, cx);
         pane
@@ -3367,7 +3374,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) -> Entity<TerminalPane> {
         let palette = terminal_palette(cx.theme());
-        let font_size = px(cx.global::<Prefs>().terminal_font_size);
+        let font_size = px(prefs::terminal_size(cx));
         let pane = cx.new(|cx| match session {
             Some(session) => TerminalPane::from_remote_session(
                 cx, config, start_dir, session, font_size, palette,
@@ -3391,6 +3398,12 @@ impl DeckApp {
             window,
             move |this, _pane, event: &PaneEvent, window, cx| match event {
                 PaneEvent::Changed => cx.notify(),
+                PaneEvent::Zoom(step) => {
+                    let step = *step as f32;
+                    cx.defer_in(window, move |this, _window, cx| {
+                        this.zoom_terminal(step, cx);
+                    });
+                }
                 PaneEvent::Activated => {
                     let pane_id = pane_for_activation.clone();
                     cx.defer_in(window, move |this, window, cx| {
@@ -5830,9 +5843,19 @@ impl DeckApp {
 
     // -- preferences -----------------------------------------------------
 
+    fn zoom_terminal(&mut self, step: f32, cx: &mut Context<Self>) {
+        prefs::zoom_terminal(cx, step);
+        self.apply_prefs(cx);
+    }
+
+    fn reset_terminal_zoom(&mut self, cx: &mut Context<Self>) {
+        prefs::reset_terminal_zoom(cx);
+        self.apply_prefs(cx);
+    }
+
     fn apply_prefs(&mut self, cx: &mut Context<Self>) {
         let palette = terminal_palette(cx.theme());
-        let font_size = px(cx.global::<Prefs>().terminal_font_size);
+        let font_size = px(prefs::terminal_size(cx));
         for space in self.spaces.values() {
             for pane in space.panes.values().filter_map(PaneItem::terminal) {
                 pane.update(cx, |pane, cx| {
@@ -6988,6 +7011,15 @@ impl Render for DeckApp {
             }))
             .on_action(cx.listener(|this, _: &SaveFile, window, cx| {
                 this.save_active_editor(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomTerminalIn, _window, cx| {
+                this.zoom_terminal(1.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomTerminalOut, _window, cx| {
+                this.zoom_terminal(-1.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomTerminalReset, _window, cx| {
+                this.reset_terminal_zoom(cx);
             }))
             .child(self.title_bar(window, cx))
             .child(
@@ -9035,6 +9067,37 @@ fn settings_view() -> Settings {
                         )
                         .description("只影响终端网格"),
                         SettingItem::new(
+                            "终端字体",
+                            SettingField::dropdown(
+                                terminal_font_options(),
+                                |cx| {
+                                    let family = &cx.global::<Prefs>().terminal_font_family;
+                                    if family.trim().is_empty() {
+                                        SharedString::from(SYSTEM_FONT)
+                                    } else {
+                                        SharedString::from(family.clone())
+                                    }
+                                },
+                                |name, cx| {
+                                    let value = if name.as_ref() == SYSTEM_FONT {
+                                        String::new()
+                                    } else {
+                                        name.to_string()
+                                    };
+                                    prefs::update(cx, |prefs| prefs.terminal_font_family = value);
+                                },
+                            ),
+                        ),
+                        SettingItem::new(
+                            "复制即选",
+                            SettingField::switch(
+                                |cx| cx.global::<Prefs>().copy_on_select,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| prefs.copy_on_select = value);
+                                },
+                            ),
+                        ),
+                        SettingItem::new(
                             "界面字号",
                             SettingField::number_input(
                                 NumberFieldOptions {
@@ -9146,9 +9209,46 @@ fn settings_view() -> Settings {
                     shortcut_item("四向分屏", "Ctrl+Alt+Shift+方向键"),
                     shortcut_item("关闭窗格", "Ctrl+Alt+Shift+W"),
                     shortcut_item("切换窗格", "Ctrl+Alt+Tab"),
+                    shortcut_item("终端放大", "Ctrl+="),
+                    shortcut_item("终端缩小", "Ctrl+-"),
+                    shortcut_item("终端缩放复位", "Ctrl+0"),
                     shortcut_item("保存（编辑器内）", "Ctrl+S"),
                 ])),
         )
+}
+
+const SYSTEM_FONT: &str = "系统默认";
+
+/// Monospace families a terminal plausibly ships with. A free-form family list
+/// from gpui's text system is hundreds of entries and rebuilds every frame, so
+/// the common terminal fonts are offered explicitly.
+fn terminal_font_options() -> Vec<(SharedString, SharedString)> {
+    const FONTS: &[&str] = &[
+        "Cascadia Mono",
+        "Cascadia Code",
+        "Consolas",
+        "Courier New",
+        "JetBrains Mono",
+        "Fira Code",
+        "Source Code Pro",
+        "IBM Plex Mono",
+        "Noto Sans Mono",
+        "Sarasa Mono SC",
+        "Sarasa Term SC",
+        "Menlo",
+        "Monaco",
+        "DejaVu Sans Mono",
+        "Ubuntu Mono",
+        "Hack",
+        "Inconsolata",
+        "Victor Mono",
+        "Iosevka",
+        "SF Mono",
+    ];
+    std::iter::once(SYSTEM_FONT)
+        .chain(FONTS.iter().copied())
+        .map(|font| (SharedString::from(font), SharedString::from(font)))
+        .collect()
 }
 
 fn shortcut_item(label: &'static str, keys: &'static str) -> SettingItem {

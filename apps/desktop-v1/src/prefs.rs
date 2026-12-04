@@ -92,11 +92,17 @@ struct PersistedPrefs {
     theme: String,
     #[serde(default = "default_terminal_font_size")]
     terminal_font_size: f32,
+    /// Empty means the gpui-kit theme's mono family.
+    #[serde(default)]
+    terminal_font_family: String,
     #[serde(default = "default_ui_font_size")]
     ui_font_size: f32,
     /// Editor / code font size (gpui-kit's `mono_font_size`).
     #[serde(default = "default_code_font_size")]
     code_font_size: f32,
+    /// Whether finishing a text selection copies it to the clipboard.
+    #[serde(default)]
+    copy_on_select: bool,
     /// Whether a working agent's status dot pulses.
     #[serde(default = "default_true")]
     status_motion: bool,
@@ -142,8 +148,10 @@ impl Default for PersistedPrefs {
         Self {
             theme: default_theme(),
             terminal_font_size: default_terminal_font_size(),
+            terminal_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
             code_font_size: default_code_font_size(),
+            copy_on_select: false,
             status_motion: true,
             agent_notifications: true,
             remember_ssh_sessions: true,
@@ -160,9 +168,13 @@ impl Default for PersistedPrefs {
 pub struct Prefs {
     pub theme: SharedString,
     pub terminal_font_size: f32,
+    /// Empty means the gpui-kit theme's mono family.
+    pub terminal_font_family: String,
     pub ui_font_size: f32,
     /// Editor / code font size (gpui-kit's `mono_font_size`).
     pub code_font_size: f32,
+    /// Whether finishing a text selection copies it to the clipboard.
+    pub copy_on_select: bool,
     /// Whether a working agent's status dot pulses.
     pub status_motion: bool,
     /// Whether a turn that finishes in a background tab raises a notification.
@@ -183,8 +195,10 @@ impl Default for Prefs {
         Self {
             theme: default_theme().into(),
             terminal_font_size: default_terminal_font_size(),
+            terminal_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
             code_font_size: default_code_font_size(),
+            copy_on_select: false,
             status_motion: true,
             agent_notifications: true,
             remember_ssh_sessions: true,
@@ -192,6 +206,39 @@ impl Default for Prefs {
             window_width: None,
             window_height: None,
         }
+    }
+}
+
+/// Runtime-only terminal font offset, shared by the window like ELYTerminal's
+/// zoom. It is deliberately not persisted: Ctrl+/- adjust the session, the
+/// settings page owns the saved size.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TerminalZoom(pub f32);
+
+impl Global for TerminalZoom {}
+
+/// The terminal font size after the runtime zoom, clamped to the same range as
+/// the setting.
+pub fn terminal_size(cx: &App) -> f32 {
+    (cx.global::<Prefs>().terminal_font_size + cx.global::<TerminalZoom>().0).clamp(8.0, 32.0)
+}
+
+pub fn zoom_terminal(cx: &mut App, step: f32) {
+    let zoom = cx.global::<TerminalZoom>().0 + step;
+    cx.set_global(TerminalZoom(zoom.clamp(-16.0, 24.0)));
+}
+
+pub fn reset_terminal_zoom(cx: &mut App) {
+    cx.set_global(TerminalZoom::default());
+}
+
+/// The terminal's font family: the user's choice, otherwise the gpui-kit
+/// theme's mono family.
+pub fn terminal_font_family(prefs: &Prefs, default: SharedString) -> SharedString {
+    if prefs.terminal_font_family.trim().is_empty() {
+        default
+    } else {
+        SharedString::from(prefs.terminal_font_family.clone())
     }
 }
 
@@ -217,8 +264,10 @@ fn load() -> Prefs {
     Prefs {
         theme: persisted.theme.into(),
         terminal_font_size: persisted.terminal_font_size.clamp(8.0, 32.0),
+        terminal_font_family: persisted.terminal_font_family,
         ui_font_size: persisted.ui_font_size.clamp(11.0, 22.0),
         code_font_size: persisted.code_font_size.clamp(8.0, 32.0),
+        copy_on_select: persisted.copy_on_select,
         status_motion: persisted.status_motion,
         agent_notifications: persisted.agent_notifications,
         remember_ssh_sessions: persisted.remember_ssh_sessions,
@@ -236,8 +285,10 @@ fn save(prefs: &Prefs) {
     let persisted = PersistedPrefs {
         theme: prefs.theme.to_string(),
         terminal_font_size: prefs.terminal_font_size,
+        terminal_font_family: prefs.terminal_font_family.clone(),
         ui_font_size: prefs.ui_font_size,
         code_font_size: prefs.code_font_size,
+        copy_on_select: prefs.copy_on_select,
         status_motion: prefs.status_motion,
         agent_notifications: prefs.agent_notifications,
         remember_ssh_sessions: prefs.remember_ssh_sessions,
@@ -258,6 +309,7 @@ pub fn install(cx: &mut App) {
     let prefs = load();
     apply_theme(&prefs, cx);
     cx.set_global(prefs);
+    cx.set_global(TerminalZoom::default());
 }
 
 /// Change one preference, persist it and publish the new global so the shell's

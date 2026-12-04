@@ -25,9 +25,10 @@ use cob_term::{
     encode_mouse,
 };
 use cob_terminal_ui::{
-    ScrollbarBase, Selection, TerminalElement, TerminalPaintCache, caret_move, grid_size,
-    line_bounds, link_at, match_scroll_offset, metrics, pane_is_measurable, scrollbar_hit,
-    scrollbar_offset, scrollbar_thumb, selected_text, selection_for_match, word_bounds,
+    ScrollbarBase, Selection, TerminalElement, TerminalPaintCache, caret_move,
+    copyable_selection_text, grid_size, line_bounds, link_at, match_scroll_offset, metrics,
+    pane_is_measurable, scrollbar_hit, scrollbar_offset, scrollbar_thumb, selected_text,
+    selection_for_match, word_bounds,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -54,6 +55,8 @@ pub enum PaneEvent {
     Finished {
         agent: SharedString,
     },
+    /// Ctrl+wheel: a per-window terminal zoom step (+1 in, -1 out).
+    Zoom(i32),
 }
 
 /// The snapshot the shell uses for status dots and the status bar.
@@ -1054,6 +1057,7 @@ impl TerminalPane {
         {
             self.move_caret_to(row, col, right_half);
         }
+        self.copy_selection_if_configured(cx);
         // A single-cell selection is only the press anchor, never text the
         // user asked to keep.
         if single && self.selection.take().is_some() {
@@ -1074,12 +1078,28 @@ impl TerminalPane {
         }
         self.selecting = false;
         self.click_cell = None;
+        self.copy_selection_if_configured(cx);
         if self
             .selection
             .is_some_and(|selection| selection.start == selection.end)
             && self.selection.take().is_some()
         {
             cx.notify();
+        }
+    }
+
+    /// Copy-on-select: finishing a drag, word or line selection places its
+    /// text on the clipboard when the setting is on.
+    fn copy_selection_if_configured(&self, cx: &mut Context<Self>) {
+        if !cx.global::<crate::prefs::Prefs>().copy_on_select {
+            return;
+        }
+        let text = self
+            .frame
+            .as_deref()
+            .and_then(|frame| copyable_selection_text(frame, self.selection));
+        if let Some(text) = text {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
@@ -1584,6 +1604,13 @@ impl TerminalPane {
         if lines == 0 {
             return;
         }
+        // Ctrl+wheel zooms the window's terminal font, like ELYTerminal.
+        if event.modifiers.control {
+            cx.emit(PaneEvent::Zoom(if lines > 0 { 1 } else { -1 }));
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if modes.mouse_reporting() {
             // One notch is one button event whatever line distance the platform
             // reports; only the direction matters.
@@ -1688,7 +1715,10 @@ impl Render for TerminalPane {
         self.sync_session_focus(window);
 
         let font = Font {
-            family: cx.theme().mono_font_family.clone(),
+            family: crate::prefs::terminal_font_family(
+                cx.global::<crate::prefs::Prefs>(),
+                cx.theme().mono_font_family.clone(),
+            ),
             ..Default::default()
         };
         let font_size = self.font_size;

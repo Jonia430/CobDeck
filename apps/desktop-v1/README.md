@@ -197,6 +197,8 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 - **事件消费**：`Meta` 与 `Search` 不经过帧 wake；pane 改为独立 events task 消费 `SessionHandle::events()`，修复 1.0 收不到搜索与后台元数据事件的问题。
 - **点击定位**：在 shell 正在读取的输入行上单击（无拖动、无修饰键）时发送 Left/Right，shell 把光标移到点击列；双击/三击/拖动/鼠标上报程序不触发。
 - **光标形状/闪烁**：按 `frame.cursor.shape` 绘制 Block/Underline/Beam，未聚焦 pane 画空心块；程序请求闪烁且 pane 聚焦时按 600 ms 周期重绘，稳定光标不重绘。
+- **复制即选**：设置“外观 → 复制即选”开启后，拖选、双击选词、三击选行结束时把文本放入剪贴板；单击仍只定位光标。
+- **字体与缩放**：设置“终端字体”从常用等宽字体中选择（默认跟随 gpui-kit 主题等宽字体）；`Ctrl+=`/`Ctrl+-`/`Ctrl+0` 与 `Ctrl+滚轮` 调整终端字号（运行期偏移，不写入设置，与 ELYTerminal 一致）。
 - **验证**：`cargo test -p cob-terminal-ui`（19 项）、`cargo test -p cobdeck-v1`（48 项）、`cargo test -p cobdeck terminal_view`（35 项）、`cobdeck-v1` 严格 clippy、`check-layers` 通过；真实窗口在 PowerShell 提示行拖选后出现蓝色选区（`target\v1-p3-smoke\selected3.png`），`Ctrl+F` 输入 `PS` 后显示 `1/1` 且匹配文本高亮（`target\v1-p3-smoke4\crop.png`）。点击定位/闪烁的自动复测受本机 IME 与 SendKeys 影响未完成，列入真实窗口回归。
 
 ## 验证记录（2026-12-04，ELY 风格顶栏与右侧面板）
@@ -209,7 +211,7 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 ## 尚未实现（明确的 1.0 边界）
 
 - 后台主机工作区仍以导航列表显示，尚未提供活动主机同等的分组头和右键菜单；
-- 复制即选设置、文件拖入终端插入路径、终端字体族与每窗口缩放（P3 剩余；选区/复制、滚动条、鼠标上报、focus events、链接、终端内搜索、点击定位与光标形状/闪烁已完成）；
+- 文件拖入终端插入路径（P3 剩余；选区/复制、滚动条、鼠标上报、focus events、链接、终端内搜索、点击定位、光标形状/闪烁、复制即选、终端字体与缩放已完成）；
 - 毛玻璃背景与 `FrameBudget` P95 自动降级（P6 剩余；状态动效的 reduced-motion 已接入）；
 - 中英文切换（P6 剩余；第一版界面文案为中文，gpui-kit 自带文案仍为英文）。
 
