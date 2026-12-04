@@ -6053,14 +6053,17 @@ impl DeckApp {
 
     /// Update a mark's spec and render the entity. An unchanged spec costs no
     /// repaint; a pulse then repaints only the dot.
-    fn mark_element(
+    /// The mark entity plus the spec this frame paints. `set` is applied here
+    /// so a suffix closure — which must be an `Fn` and cannot move a captured
+    /// element out — can rebuild its element on every call.
+    fn mark_parts(
         &self,
         marks: &HashMap<String, Entity<StatusMarkView>>,
         key: &str,
         indicator: Indicator,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let mark = marks.get(key)?;
+    ) -> Option<(Entity<StatusMarkView>, StatusMarkSpec, bool)> {
+        let mark = marks.get(key)?.clone();
         let animate = self.status_motion_enabled(cx);
         let motion = if !animate {
             StatusMotion::Steady
@@ -6075,7 +6078,18 @@ impl DeckApp {
             diameter: 6.0,
         };
         mark.update(cx, |view, cx| view.set(spec, animate, cx));
-        Some(div().flex_shrink_0().child(mark.clone()).into_any_element())
+        Some((mark, spec, animate))
+    }
+
+    fn mark_element(
+        &self,
+        marks: &HashMap<String, Entity<StatusMarkView>>,
+        key: &str,
+        indicator: Indicator,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (mark, _, _) = self.mark_parts(marks, key, indicator, cx)?;
+        Some(div().flex_shrink_0().child(mark).into_any_element())
     }
 
     fn toggle_tool_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6618,16 +6632,28 @@ impl DeckApp {
             }));
         if let Some(indicator) = indicator {
             let fallback = indicator_color(cx, indicator.tone);
-            let dot = self
-                .mark_element(&self.workspace_marks, &id, indicator, cx)
-                .unwrap_or_else(|| {
-                    div()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(fallback)
-                        .into_any_element()
-                });
-            item = item.suffix(move |_, _| dot);
+            match self.mark_parts(&self.workspace_marks, &id, indicator, cx) {
+                Some((mark, spec, animate)) => {
+                    // `suffix` takes an `Fn`, so the element is built on each
+                    // call instead of moving one captured element out.
+                    item = item.suffix(move |_, cx| {
+                        mark.update(cx, |view, cx| view.set(spec, animate, cx));
+                        div()
+                            .flex_shrink_0()
+                            .child(mark.clone())
+                            .into_any_element()
+                    });
+                }
+                None => {
+                    item = item.suffix(move |_, _| {
+                        div()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(fallback)
+                            .into_any_element()
+                    });
+                }
+            }
         }
         let groups: Vec<(String, String)> = self
             .workspaces
