@@ -47,7 +47,7 @@ use gpui_kit::*;
 use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
 
 use crate::backend::Backend;
-use crate::diff_pane::{DiffEvent, DiffPane};
+use crate::diff_pane::DiffPane;
 use crate::editor::{EditorEvent, EditorPane, SaveOutcome};
 use crate::file_ops::{
     FileClipboard, FileDrag, FileUndo, FileUndoKind, base_name, copy_name, is_within, join_rel,
@@ -3025,33 +3025,20 @@ impl DeckApp {
         );
     }
 
+    /// The diff tab is read-only: the kit component owns all interaction, so
+    /// the pane needs no event subscription of its own.
     fn install_diff(
         space: &mut Space,
         pane_id: String,
         diff: Entity<DiffPane>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
     ) {
-        let sub = cx.subscribe_in(
-            &diff,
-            window,
-            |_this, _diff, event: &DiffEvent, window, cx| {
-                if matches!(event, DiffEvent::GitChanged) {
-                    // The pane emits while it is still being updated, so the
-                    // status reload runs on the next effect cycle; refreshing
-                    // it inline would re-enter that pane's own update.
-                    cx.defer_in(window, |this, _window, cx| {
-                        this.reload_git_info(cx);
-                    });
-                }
-                cx.notify();
-            },
-        );
         space.panes.insert(
             pane_id,
             PaneItem {
                 kind: PaneKind::Diff(diff),
-                _sub: Some(sub),
+                _sub: None,
             },
         );
     }
@@ -3502,9 +3489,14 @@ impl DeckApp {
                 terminal.update(cx, |pane, cx| pane.grab_focus(window, cx));
             }
             PaneKind::Editor(editor) => editor.update(cx, |pane, cx| pane.focus(window, cx)),
-            // A diff tab has no editable focus; the shell keeps the root focus
-            // so the global shortcuts stay live.
-            PaneKind::Diff(_) => self.root_focus.focus(window, cx),
+            // The kit viewer owns the keyboard: focus it so its native
+            // scroll/selection/copy keys work. Without a viewer (loading or
+            // error) the shell keeps the root focus.
+            PaneKind::Diff(diff) => {
+                if !diff.update(cx, |pane, cx| pane.focus(window, cx)) {
+                    self.root_focus.focus(window, cx);
+                }
+            }
         }
     }
 
