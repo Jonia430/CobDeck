@@ -8,10 +8,12 @@
 
 mod app;
 mod backend;
+mod connections;
 mod diff_pane;
 mod editor;
 mod editor_model;
 mod file_ops;
+mod last_session;
 mod layout_store;
 mod markdown;
 mod palette;
@@ -70,6 +72,19 @@ fn main() {
             );
             let bounds =
                 WindowBounds::Windowed(Bounds::centered(None, size(px(width), px(height)), cx));
+            // Reopen the previous mode. A remote session first shows a loading
+            // window, reconnects with the saved credentials, then replaces
+            // itself with the remote window; a failed restore falls back to
+            // the local window with the SSH form prefilled.
+            let last_session = last_session::load(&prefs::last_session_path());
+            // A remote window whose last host was closed removes itself; the
+            // process must exit when no window is left.
+            cx.on_window_closed(|cx, _window_id| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
@@ -80,7 +95,24 @@ fn main() {
                     ..TitleBar::window_options()
                 },
                 cx,
-                |window, cx| cx.new(|cx| app::DeckApp::new(window, cx)),
+                move |window, cx| {
+                    cx.new(|cx| match &last_session {
+                        Some(last_session::LastSession::Remote {
+                            user,
+                            host,
+                            port,
+                            hosts,
+                        }) => app::DeckApp::new_restoring_remote(
+                            window,
+                            cx,
+                            user.clone(),
+                            host.clone(),
+                            *port,
+                            hosts.clone(),
+                        ),
+                        _ => app::DeckApp::new(window, cx),
+                    })
+                },
             )
             .expect("failed to open the CobDeck 1.0 window");
             cx.activate(true);

@@ -31,6 +31,7 @@ cob-session.workspace = true
 cob-agent.workspace = true
 cob-ssh.workspace = true
 cob-secret.workspace = true
+cob-connections.workspace = true
 cob-remote.workspace = true
 cob-search.workspace = true
 cob-gitcmd.workspace = true

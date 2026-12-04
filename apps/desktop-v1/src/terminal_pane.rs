@@ -313,6 +313,16 @@ impl TerminalPane {
         self.base_title.clone()
     }
 
+    /// Close the shell now. Dropping the pane also kills it eventually, but a
+    /// host disconnect clears the panes before the render tree drops them, so
+    /// the shell must stop here.
+    pub fn kill(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.session.take() {
+            session.kill();
+            cx.notify();
+        }
+    }
+
     pub fn status(&self) -> PaneStatus {
         let Some(session) = &self.session else {
             return PaneStatus {

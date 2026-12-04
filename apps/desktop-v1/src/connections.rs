@@ -1,0 +1,110 @@
+//! Saved SSH profiles for the 1.0 shell.
+//!
+//! A successful password login is remembered so the startup restore can
+//! reconnect without asking again. The password is stored through
+//! [`cob_secret`] as ciphertext; on a platform without secure storage (only
+//! Windows has DPAPI today) the profile is skipped and the next launch asks
+//! for the password instead. Nothing here ever logs or echoes a secret.
+
+use cob_connections::{SavedAuth, SavedSessions};
+use cob_ssh::{SshAuth, SshConfig};
+
+use crate::prefs;
+
+/// A profile that can be replayed without user input.
+pub(crate) struct SavedLogin {
+    pub(crate) password: String,
+    pub(crate) accept_unknown_host_key: bool,
+}
+
+/// Remember a successful password login. The store is re-read before the
+/// write so a profile another window saved in the meantime survives.
+pub(crate) fn remember(config: &SshConfig, ip: Option<&str>) {
+    if !cob_secret::is_available() {
+        return;
+    }
+    let SshAuth::Password(password) = &config.auth else {
+        return;
+    };
+    if password.is_empty() {
+        return;
+    }
+    let path = prefs::ssh_sessions_path();
+    let mut store = SavedSessions::load_or_default(&path);
+    let saved = match store.upsert(
+        &config.host,
+        config.port,
+        &config.user,
+        config.accept_unknown_host_key,
+        ip,
+        SavedAuth::password(),
+    ) {
+        Ok(id) => store.set_secret(&id, password.as_str()),
+        Err(error) => Err(error),
+    };
+    match saved {
+        Ok(()) => {
+            if let Err(error) = store.save(&path) {
+                log::warn!("1.0 connections: saving the SSH profile failed: {error}");
+            }
+        }
+        Err(error) => log::warn!("1.0 connections: the SSH profile was not saved: {error}"),
+    }
+}
+
+/// The password (and host-key policy) for a host this app saved earlier.
+/// `Ok(None)` means no profile, a non-password profile, or no stored secret;
+/// an unreadable ciphertext is an error so the restore can say why it fell
+/// back.
+pub(crate) fn saved_login(
+    user: &str,
+    host: &str,
+    port: u16,
+) -> Result<Option<SavedLogin>, String> {
+    let store = SavedSessions::load_or_default(&prefs::ssh_sessions_path());
+    let Some(session) = store.find(host, port, user) else {
+        return Ok(None);
+    };
+    if !matches!(session.auth, SavedAuth::Password { .. }) {
+        return Ok(None);
+    }
+    let password = store.secret(&session.id).map_err(|error| error.to_string())?;
+    Ok(password.map(|password| SavedLogin {
+        password,
+        accept_unknown_host_key: session.accept_unknown_host_key,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without a platform secret store a profile must never be written in
+    /// plaintext form; `saved_login` then reports no profile.
+    #[test]
+    fn a_platform_without_secret_storage_never_offers_a_saved_password() {
+        if cob_secret::is_available() {
+            return;
+        }
+        let host = format!("unavailable-secret-store-{}", std::process::id());
+        let config = SshConfig {
+            host: host.clone(),
+            port: 22,
+            user: "deploy".into(),
+            auth: SshAuth::Password(cob_secret::SecretString::new("hunter2")),
+            cols: 80,
+            rows: 24,
+            scrollback: 1000,
+            accept_unknown_host_key: false,
+            known_hosts_path: None,
+            known_hosts_fallback_path: None,
+            inactivity_timeout: None,
+        };
+        remember(&config, None);
+        assert!(
+            saved_login("deploy", &host, 22)
+                .expect("no store is not an error")
+                .is_none()
+        );
+    }
+}

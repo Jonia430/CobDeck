@@ -120,6 +120,15 @@ impl ToolPanel {
         cx.notify();
     }
 
+    /// Drop the painted data. Used when the window switches to a host with no
+    /// live workspace, so the previous host's rows cannot be clicked.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.files = None;
+        self.search = None;
+        self.git = None;
+        cx.notify();
+    }
+
     fn files_panel(&self, _cx: &mut Context<Self>) -> AnyElement {
         let Some(data) = &self.files else {
             return div().size_full().into_any_element();

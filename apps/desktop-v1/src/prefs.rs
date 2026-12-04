@@ -41,6 +41,17 @@ pub fn layouts_path() -> PathBuf {
     ensure_state_dir().join("layouts.json")
 }
 
+/// Saved SSH profiles (password ciphertext only) for one-click reconnects and
+/// the startup restore.
+pub fn ssh_sessions_path() -> PathBuf {
+    ensure_state_dir().join("ssh-sessions.json")
+}
+
+/// The window mode the last run left, read before any window exists.
+pub fn last_session_path() -> PathBuf {
+    ensure_state_dir().join("last-session.json")
+}
+
 /// Known-hosts fallback used when `~/.ssh/known_hosts` is not writable, the
 /// same policy as 0.x: the app-owned file keeps a trusted key across runs.
 pub fn known_hosts_fallback() -> PathBuf {
@@ -92,6 +103,13 @@ struct PersistedPrefs {
     /// Whether a turn that finishes in a background tab raises a notification.
     #[serde(default = "default_true")]
     agent_notifications: bool,
+    /// Whether a successful SSH login is remembered so the next launch can
+    /// restore the remote window without asking for the password again.
+    #[serde(default = "default_true")]
+    remember_ssh_sessions: bool,
+    /// Whether a connection made from a remote window joins that window.
+    #[serde(default)]
+    multi_host_window: bool,
     /// The windowed size the last run left; `None` before the first save.
     #[serde(default)]
     window_width: Option<f32>,
@@ -128,6 +146,8 @@ impl Default for PersistedPrefs {
             code_font_size: default_code_font_size(),
             status_motion: true,
             agent_notifications: true,
+            remember_ssh_sessions: true,
+            multi_host_window: false,
             window_width: None,
             window_height: None,
         }
@@ -147,6 +167,10 @@ pub struct Prefs {
     pub status_motion: bool,
     /// Whether a turn that finishes in a background tab raises a notification.
     pub agent_notifications: bool,
+    /// Whether a successful SSH login is remembered for the next launch.
+    pub remember_ssh_sessions: bool,
+    /// Whether a connection made from a remote window joins that window.
+    pub multi_host_window: bool,
     /// The windowed size the last run left; `None` before the first save.
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
@@ -163,6 +187,8 @@ impl Default for Prefs {
             code_font_size: default_code_font_size(),
             status_motion: true,
             agent_notifications: true,
+            remember_ssh_sessions: true,
+            multi_host_window: false,
             window_width: None,
             window_height: None,
         }
@@ -195,6 +221,8 @@ fn load() -> Prefs {
         code_font_size: persisted.code_font_size.clamp(8.0, 32.0),
         status_motion: persisted.status_motion,
         agent_notifications: persisted.agent_notifications,
+        remember_ssh_sessions: persisted.remember_ssh_sessions,
+        multi_host_window: persisted.multi_host_window,
         window_width: persisted
             .window_width
             .filter(|size| size.is_finite() && *size > 0.0),
@@ -212,6 +240,8 @@ fn save(prefs: &Prefs) {
         code_font_size: prefs.code_font_size,
         status_motion: prefs.status_motion,
         agent_notifications: prefs.agent_notifications,
+        remember_ssh_sessions: prefs.remember_ssh_sessions,
+        multi_host_window: prefs.multi_host_window,
         window_width: prefs.window_width,
         window_height: prefs.window_height,
     };

@@ -25,7 +25,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 终端/分屏 | 真实本地 PTY（`cob-session`）；`cob-layout` 递归 pane 树支持左/右/上/下分屏、关闭、拖动分隔条、标题区拖动交换和 zoom；不可变 `Frame` 渲染（`cob-terminal-ui`） |
 | 输入 | 普通按键、方向键/功能键、IME 提交（走 `ElementInputHandler`）、Ctrl+Shift+V 粘贴、滚轮回滚 / alternate-screen 滚轮 |
 | 工作区 | 本地目录列表，新建（输入路径）、切换、持久化到 `workspaces.json`；右键重命名/删除/分组/移动到新窗口；分组行可展开、新建工作区与解散；远程窗口的目录列表与布局存放在 `remote/<user>@<host>-<port>/` |
-| SSH / 远程 | 命令面板 “连接 SSH…”：主机/端口/用户名/密码（掩码）+ 信任新主机密钥；每台主机独立窗口；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态与暂存、文件名搜索 |
+| SSH / 远程 | 命令面板 “连接 SSH…”：主机/端口/用户名/密码（掩码）+ 信任新主机密钥；默认每台主机独立窗口，`multi_host_window` 开启时远程窗口可加入多台主机（侧栏主机行、断开/关闭全部/移动到新窗口）；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态与暂存、文件名搜索；登录成功后可记住会话（DPAPI），`last-session.json` 在下次启动恢复上次窗口 |
 | 标签页 | 新建 / 关闭 / 切换；关闭标签会结束对应 shell；进程退出后可“重新启动” |
 | FILES / Dock | FILES/SEARCH/GIT 使用 gpui-kit `DockArea`：可折叠、可调整宽度、重启恢复可见性与宽度；内容仍是真实 `cob-*` 数据 |
 | FILES 操作 | 右键新建文件/目录、复制/剪切/粘贴、重命名、复制到…、删除；拖放移动、`Ctrl` 拖放复制；本机优先回收站，远程/不可回收时确认永久删除；最近 20 条操作可撤销；目标下有脏缓冲时拒绝删除/撤销 |
@@ -39,7 +39,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 关闭保护 | 关闭脏标签弹出 gpui-kit `Dialog`：取消保留、不保存丢弃、保存成功后才关闭 |
 | 外部改动 | 切换标签 / 窗口激活时 `stat`；干净缓冲自动重载，脏缓冲给出“重新加载 / 保留编辑”；保存用 etag 复核，冲突给出“重新加载 / 强制保存” |
 | 命令面板 | gpui-kit `command::Command` + `CommandState`：查询过滤、方向键选择、Enter 执行、Esc 关闭均由组件处理 |
-| 设置 | gpui-kit `Settings`：深/浅主题、终端/界面/代码字号、Agent 状态动效与完成通知；修改立即保存并应用到已打开的终端 |
+| 设置 | gpui-kit `Settings`：深/浅主题、终端/界面/代码字号、Agent 状态动效与完成通知、连接（记住 SSH 会话、多主机窗口）、只读快捷键列表；修改立即保存并应用到已打开的终端 |
 | 布局持久化 | `layouts.json` 按工作区保存 tab、分屏、比例、活动 pane、终端 cwd、编辑器路径和 Dock 宽度/可见性；损坏布局回退为空布局，不影响 `workspaces.json` |
 | 状态栏 | 分支、工作区、标签数、活动 pane 的 Agent 名称与状态 |
 | Agent 状态 | 复用 0.x 的 `cob-agent`/`cob-session` 进程探测与 `finished_unread`；标签状态点（红阻塞 > 绿完成未读 > 黄工作脉动 > 灰安静）、后台完成通知、访问工作区即已读；隐藏 pane 不再构建帧。远程 pane 的 SSH 进程探测仍是 P4 缺口 |
@@ -61,6 +61,8 @@ apps/desktop-v1
   src/app.rs           工作区 / 标签 / dock / 命令面板 / 关闭保护 / 设置 / 状态栏
   src/backend.rs       本地与 SFTP 文件后端的统一入口（list/read/write/stat/find）
   src/remote.rs        SSH 表单数据、连接与登录目录/登录 shell 探测、远程窗口身份
+  src/connections.rs   已保存 SSH 会话（DPAPI 密文）的读取/写入，供恢复与重连使用
+  src/last_session.rs  上次窗口模式（local/remote + 主机列表）的读写（含单测）
   src/runtime.rs       进程级 Tokio 运行时（所有 SSH/SFTP 工作在这里执行）
   src/terminal_pane.rs 一个真实 shell（本地 PTY 或 SSH）：帧消费、按键、IME、滚轮、resize
   src/editor.rs        文件标签：gpui-kit `Editor` / `EditorState` + 保存/冲突/外部改动 + Markdown 预览/图片
@@ -152,9 +154,20 @@ crates/cob-terminal-ui
 - **纯函数单测**：`src/file_ops.rs`（名称校验、路径包含、复制命名）、`src/search_model.rs`（本地/远程命中分组）、`src/layout_store.rs`（合并写入保留其他窗口条目并应用删除）。
 - **待真实窗口验证**：右键菜单、拖放、删除确认、撤销、分组操作、内容搜索结果与取消、移动到新窗口的终端交接、Git 提交成功/失败。
 
+## 验证记录（2026-12-04，P4.2 已保存会话、会话恢复、多主机窗口）
+
+Linux 开发机只做代码修改，未编译；以下为代码级证据，Windows 编译/运行与真实 SSH 主机验收待补。
+
+- **已保存会话**：登录成功后密码经 `cob_secret`（Windows DPAPI）写入 `ssh-sessions.json`，写前重读合并；无 DPAPI 的平台跳过保存。
+- **会话恢复**：`last-session.json` 记录 `local` 或 `remote{user,host,port,hosts}`；启动时远程记录打开恢复窗口，用已保存密码重连，成功后替换为远程窗口（沿用主机活动工作区/布局），失败或缺失凭据回退本机窗口并预填 SSH 表单；加载页可取消。
+- **多主机窗口**：活动主机状态留在扁平字段，其余主机按 `HostSlot`/`HostState` 换入换出；侧栏多主机时按主机行渲染（活动主机保留分组与完整菜单）；主机右键菜单提供新建工作区/分组、断开、关闭全部、移动到新窗口（均先确认）；`multi_host_window` 开关在设置“连接”页。
+- **代际校验**：切主机/断开/关闭全部递增 `host_generation`（并递增 git/search 代际），SFTP 后端、FILES、文件操作、Git 提交的迟到结果被丢弃；后台 pane 停止出帧。
+- **移出主机**：`DeckApp::new_host_handover` 交接活的终端/编辑器/SFTP 后端，失败时主机放回原窗口。
+- **待 Windows 验证**：编译与 clippy、恢复流程、真实主机连接/断线/重连、多主机切换与移出、无 DPAPI 平台回退。
+
 ## 尚未实现（明确的 1.0 边界）
 
-- 多主机窗口（主机注册表/侧栏主机行/移动主机到新窗口）、`last-session.json` 恢复、已保存 SSH 会话/私钥/OneKey、远程文件夹选择器（P4 剩余）；
+- 私钥/OneKey 认证、远程文件夹选择器（多主机、`last-session.json` 与已保存密码会话已完成，见上）；
 - 远程 diff 标签与 hunk 操作、远程内容搜索、远程图片预览、远程文件操作、远程 agent 状态探测（P4 剩余）；
 - 窗口关闭时的脏缓冲保护（P3 之前需补；当前只保护标签/窗格关闭）；
 - 终端选区/复制、鼠标上报、滚动条、链接、终端内搜索（P3）；

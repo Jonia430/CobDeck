@@ -4,8 +4,10 @@
 //! All chrome is gpui-kit (`Sidebar`, `TabBar`, `Tree`, `Input`, `StatusBar`,
 //! `Settings`, `Button`); all data is real and comes from the `cob-*` crates.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -13,7 +15,8 @@ use cob_fs::{Cancellation, DeleteOutcome, Entry, EntryKind, FindHit, FsError};
 use cob_git::{CommitOptions, GitRepo, GitStatus, parse_status};
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use cob_search::SearchOptions;
-use cob_ssh::{SshConfig, SshSession};
+use cob_secret::SecretString;
+use cob_ssh::{SshAuth, SshConfig, SshSession};
 use cob_workspace::{SidebarNode, WorkspaceSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -50,6 +53,7 @@ use crate::file_ops::{
     FileClipboard, FileDrag, FileUndo, FileUndoKind, base_name, copy_name, is_within, join_rel,
     parent_of, validate_component, validate_rel_path,
 };
+use crate::last_session::{self, HostRef, LastSession};
 use crate::layout_store::{
     LayoutStore, PaneKind as PersistedPaneKind, PaneRecord, WorkspaceLayout,
 };
@@ -780,6 +784,14 @@ impl Space {
     }
 }
 
+/// A host menu action that must be confirmed before it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostAction {
+    Disconnect,
+    CloseAll,
+    PopOut,
+}
+
 /// What a text prompt will do with the typed value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PromptKind {
@@ -814,6 +826,186 @@ struct SshForm {
     error: Option<SharedString>,
 }
 
+/// A remote window being restored at startup. While this is present the
+/// window paints a full-screen restoring overlay instead of its local tabs;
+/// success replaces it with the real remote window, failure falls back to the
+/// local shell with the SSH form prefilled.
+#[derive(Clone)]
+struct StartupRemote {
+    user: String,
+    host: String,
+    port: u16,
+    /// The other hosts the saved window had. Restored as the window's rows
+    /// once multi-host reconnects them; a single-host file leaves this empty.
+    hosts: Vec<HostRef>,
+}
+
+/// One SSH host in a remote window. The id is `user@host:port`; it survives a
+/// disconnect, so an offline row keeps its identity and its saved workspaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostIdentity {
+    user: String,
+    host: String,
+    port: u16,
+}
+
+impl HostIdentity {
+    fn new(user: impl Into<String>, host: impl Into<String>, port: u16) -> Self {
+        Self {
+            user: user.into(),
+            host: host.into(),
+            port,
+        }
+    }
+
+    fn from_remote(remote: &RemoteWindow) -> Self {
+        Self::new(remote.user.clone(), remote.host.clone(), remote.port)
+    }
+
+    fn from_ref(reference: &HostRef) -> Self {
+        Self::new(reference.user.clone(), reference.host.clone(), reference.port)
+    }
+
+    fn id(&self) -> String {
+        format!("{}@{}:{}", self.user, self.host, self.port)
+    }
+
+    fn label(&self) -> String {
+        if self.port == 22 {
+            format!("{}@{}", self.user, self.host)
+        } else {
+            format!("{}@{}:{}", self.user, self.host, self.port)
+        }
+    }
+
+    fn host_ref(&self) -> HostRef {
+        HostRef {
+            user: self.user.clone(),
+            host: self.host.clone(),
+            port: self.port,
+        }
+    }
+}
+
+/// Connection lifecycle of one host in a remote window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostConnection {
+    Connected,
+    Disconnected,
+    Connecting,
+}
+
+impl HostConnection {
+    fn is_connected(self) -> bool {
+        matches!(self, Self::Connected)
+    }
+}
+
+/// Everything a window remembers for one host that is not the active host.
+/// The active host's copies live in the flat `DeckApp` fields, exactly as in a
+/// single-host window; switching takes this struct out and installs the next
+/// host's, so every existing code path keeps reading `self.workspaces`,
+/// `self.spaces`, `self.remote`, … unchanged.
+struct HostState {
+    /// `None` while the host is disconnected: its panes and control channel
+    /// are dropped, while workspaces and layouts stay in memory and on disk.
+    remote: Option<RemoteWindow>,
+    workspaces: WorkspaceSet,
+    active_ws: String,
+    spaces: HashMap<String, Space>,
+    layouts: LayoutStore,
+    workspaces_path: PathBuf,
+    layouts_path: PathBuf,
+    workspaces_baseline: WorkspaceSet,
+    hidden_workspaces: HashSet<String>,
+    removed_layouts: Vec<String>,
+    /// A connection that opened this host but has not filled its first pane.
+    pending_session: Option<SshSession>,
+}
+
+impl HostState {
+    /// Load a host that is not connected yet from its own state subtree.
+    fn load(identity: &HostIdentity) -> Self {
+        let workspaces_path =
+            prefs::remote_workspaces_path(&identity.user, &identity.host, identity.port);
+        let layouts_path =
+            prefs::remote_layouts_path(&identity.user, &identity.host, identity.port);
+        let mut workspaces = WorkspaceSet::load_remote(&workspaces_path).unwrap_or_default();
+        workspaces.validate_active();
+        let active_ws = workspaces.active_id().unwrap_or_default().to_string();
+        let layouts = LayoutStore::load(&layouts_path);
+        Self {
+            remote: None,
+            workspaces_baseline: workspaces.clone(),
+            workspaces,
+            active_ws,
+            spaces: HashMap::new(),
+            layouts,
+            workspaces_path,
+            layouts_path,
+            hidden_workspaces: HashSet::new(),
+            removed_layouts: Vec::new(),
+            pending_session: None,
+        }
+    }
+
+    /// Move the active host's state out of the shell. The active workspace's
+    /// live `Space` is already in `spaces`; nothing has to be stashed.
+    fn take_active(app: &mut DeckApp) -> Self {
+        Self {
+            remote: app.remote.take(),
+            workspaces: std::mem::take(&mut app.workspaces),
+            active_ws: std::mem::take(&mut app.active_ws),
+            spaces: std::mem::take(&mut app.spaces),
+            layouts: std::mem::take(&mut app.layouts),
+            workspaces_path: std::mem::take(&mut app.workspaces_path),
+            layouts_path: std::mem::take(&mut app.layouts_path),
+            workspaces_baseline: std::mem::take(&mut app.workspaces_baseline),
+            hidden_workspaces: std::mem::take(&mut app.hidden_workspaces),
+            removed_layouts: std::mem::take(&mut app.removed_layouts),
+            pending_session: app.pending_session.take(),
+        }
+    }
+
+    /// Put this host's state back into the flat fields. The caller activates
+    /// its workspace, which opens the SFTP backend and consumes any pending
+    /// session.
+    fn install(self, app: &mut DeckApp) {
+        app.remote = self.remote;
+        app.workspaces = self.workspaces;
+        app.active_ws = self.active_ws;
+        app.spaces = self.spaces;
+        app.layouts = self.layouts;
+        app.workspaces_path = self.workspaces_path;
+        app.layouts_path = self.layouts_path;
+        app.workspaces_baseline = self.workspaces_baseline;
+        app.hidden_workspaces = self.hidden_workspaces;
+        app.removed_layouts = self.removed_layouts;
+        app.pending_session = self.pending_session;
+    }
+
+    /// Drop every live pane and the control channel, keeping the saved
+    /// workspaces and layouts. Background work in flight is discarded by the
+    /// host generation check.
+    fn kill_sessions(&mut self) {
+        self.spaces.clear();
+        self.pending_session = None;
+        self.remote = None;
+    }
+}
+
+/// A host in the window's registry while another host is active.
+struct HostSlot {
+    identity: HostIdentity,
+    connection: HostConnection,
+    /// Last connection failure, shown in the row's tooltip until a retry.
+    error: Option<String>,
+    /// Whether this window ever had live panes for the host. A never-connected
+    /// row shows no workspace children.
+    ever_connected: bool,
+    state: HostState,
+}
+
 pub struct DeckApp {
     workspaces: WorkspaceSet,
     active_ws: String,
@@ -823,9 +1015,24 @@ pub struct DeckApp {
     /// directory in a remote window.
     workspaces_path: PathBuf,
     layouts_path: PathBuf,
-    /// `None` for a local window. A window is either local or remote and never
-    /// mixes the two backends.
+    /// The active host's connection. `None` for a local window and while the
+    /// active remote host is disconnected.
     remote: Option<RemoteWindow>,
+    /// The active host in a remote window. Set for the window's lifetime, also
+    /// while the host is offline; `None` in a local window.
+    active_host: Option<HostIdentity>,
+    /// Every host that is not the active one, keyed by `HostIdentity::id`.
+    hosts: HashMap<String, HostSlot>,
+    /// Paint order of all hosts, the active one included.
+    host_order: Vec<String>,
+    /// True for the life of a remote window, even while the active host is
+    /// disconnected. Never derive this from `remote.is_some()`.
+    remote_window: bool,
+    /// Last connection failure of the active host, for the host row's tooltip.
+    active_host_error: Option<String>,
+    /// Bumped on every host switch. An async result that would mutate the
+    /// flat per-host state compares it and drops itself.
+    host_generation: u64,
     root_focus: FocusHandle,
     tool_dock: Option<Entity<DockArea>>,
     tool_panels: Vec<Entity<ToolPanel>>,
@@ -870,6 +1077,13 @@ pub struct DeckApp {
     /// Guards a late SSH connection result from opening a window after the
     /// form was cancelled.
     ssh_generation: u64,
+    /// The remote window this launch is restoring; `None` after it succeeds,
+    /// fails or is cancelled.
+    startup_remote: Option<StartupRemote>,
+    /// Guards a late automatic-reconnect result after the user cancelled.
+    startup_generation: u64,
+    /// The reconnect is started from the first paint, once the entity exists.
+    startup_started: bool,
     git_generation: u64,
     /// An editor save started by the close dialog; the tab closes when the
     /// save lands, and stays open when it fails.
@@ -894,6 +1108,38 @@ pub struct DeckApp {
 
 impl DeckApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let app = Self::new_local_shell(window, cx, true);
+        app.record_last_session();
+        app
+    }
+
+    /// A window that first shows a "restoring" overlay and reconnects the
+    /// saved remote host. Local panes are deliberately not started yet: the
+    /// loading window may only paint the overlay, and a failed restore
+    /// initializes the local shell at that point.
+    pub fn new_restoring_remote(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        user: String,
+        host: String,
+        port: u16,
+        hosts: Vec<HostRef>,
+    ) -> Self {
+        let mut app = Self::new_local_shell(window, cx, false);
+        app.startup_remote = Some(StartupRemote {
+            user,
+            host,
+            port,
+            hosts,
+        });
+        app
+    }
+
+    fn new_local_shell(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        initialize: bool,
+    ) -> Self {
         let workspaces_path = prefs::workspaces_path();
         let layouts_path = prefs::layouts_path();
         let fallback = std::env::current_dir()
@@ -914,10 +1160,838 @@ impl DeckApp {
             None,
         );
         app.reconcile_marks(cx);
-        app.init_tool_dock(window, cx);
-        let active = app.active_ws.clone();
-        app.activate_workspace(&active, window, cx);
+        if initialize {
+            app.init_tool_dock(window, cx);
+            let active = app.active_ws.clone();
+            app.activate_workspace(&active, window, cx);
+        }
         app
+    }
+
+    /// Start the local shell of a window that was waiting on a remote
+    /// restore. Called once, after the restore fails or is cancelled.
+    fn ensure_local_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tool_dock.is_some() {
+            return;
+        }
+        self.reconcile_marks(cx);
+        self.init_tool_dock(window, cx);
+        let active = self.active_ws.clone();
+        self.activate_workspace(&active, window, cx);
+    }
+
+    // -- hosts -----------------------------------------------------------
+
+    fn active_host_id(&self) -> Option<String> {
+        self.active_host.as_ref().map(HostIdentity::id)
+    }
+
+    fn host_identity(&self, host_id: &str) -> Option<HostIdentity> {
+        if self.active_host_id().as_deref() == Some(host_id) {
+            return self.active_host.clone();
+        }
+        self.hosts.get(host_id).map(|slot| slot.identity.clone())
+    }
+
+    fn host_connection(&self, host_id: &str) -> Option<HostConnection> {
+        if self.active_host_id().as_deref() == Some(host_id) {
+            return Some(if self.remote.is_some() {
+                HostConnection::Connected
+            } else {
+                HostConnection::Disconnected
+            });
+        }
+        self.hosts.get(host_id).map(|slot| slot.connection)
+    }
+
+    /// `true` when the host already has a live control channel in this window,
+    /// active or stashed.
+    fn host_is_connected(&self, host_id: &str) -> bool {
+        if self.active_host_id().as_deref() == Some(host_id) {
+            return self.remote.is_some();
+        }
+        self.hosts
+            .get(host_id)
+            .is_some_and(|slot| slot.connection.is_connected() && slot.state.remote.is_some())
+    }
+
+    /// Switch the window's active host. The outgoing host keeps its sessions
+    /// running in `hosts`; only its frames stop until it is shown again.
+    fn switch_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_host_id().as_deref() == Some(host_id) {
+            return;
+        }
+        // Results that belong to the host being left must not land in the
+        // next host's flat state, even when both use `w1` ids.
+        self.host_generation = self.host_generation.wrapping_add(1);
+        self.git_generation = self.git_generation.wrapping_add(1);
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.persist_layouts(cx);
+        // Background hosts keep their sessions alive but stop painting; the
+        // next `sync_pane_visibility` only sees the host that is installed.
+        for space in self.spaces.values() {
+            for pane in space.panes.values() {
+                if let Some(terminal) = pane.terminal() {
+                    terminal.update(cx, |pane, cx| pane.set_visible(false, cx));
+                }
+            }
+        }
+        let was_connected = self.remote.is_some();
+        if let Some(identity) = self.active_host.take() {
+            let mut state = HostState::take_active(self);
+            // An SFTP handshake still in flight is dropped by the generation
+            // check; clear its flag so switching back retries immediately.
+            for space in state.spaces.values_mut() {
+                space.backend_connecting = false;
+                // The commit itself continues on the old host; its result is
+                // dropped, so the panel must not stay disabled forever.
+                space.git_committing = false;
+            }
+            let error = self.active_host_error.take();
+            self.hosts.insert(
+                identity.id(),
+                HostSlot {
+                    identity,
+                    connection: if was_connected {
+                        HostConnection::Connected
+                    } else {
+                        HostConnection::Disconnected
+                    },
+                    error,
+                    ever_connected: true,
+                    state,
+                },
+            );
+        }
+        let Some(mut target) = self.hosts.remove(host_id) else {
+            return;
+        };
+        self.active_host = Some(target.identity.clone());
+        self.active_host_error = target.error.take();
+        target.state.install(self);
+        let active = self.active_ws.clone();
+        self.reconcile_marks(cx);
+        self.activate_workspace(&active, window, cx);
+        self.refresh_tool_panels(cx);
+        self.sync_pane_visibility(cx);
+        self.focus_active_tab(window, cx);
+        self.record_last_session();
+        cx.notify();
+    }
+
+    /// Open a host row: switch when it has a live connection, otherwise ask
+    /// for the password again and reconnect into this window.
+    fn open_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_is_connected(host_id) {
+            self.switch_host(host_id, window, cx);
+            return;
+        }
+        let Some(identity) = self.host_identity(host_id) else {
+            return;
+        };
+        if !self.hosts.contains_key(host_id)
+            && self.active_host_id().as_deref() != Some(host_id)
+        {
+            return;
+        }
+        if self.active_host_id().as_deref() != Some(host_id) {
+            self.switch_host(host_id, window, cx);
+        }
+        let error = self
+            .hosts
+            .get(host_id)
+            .and_then(|slot| slot.error.clone())
+            .or_else(|| self.active_host_error.clone())
+            .unwrap_or_else(|| "主机已断开，请输入密码重新连接".to_string());
+        self.fill_ssh_account(
+            &identity.user,
+            &identity.host,
+            identity.port,
+            Some(error),
+            window,
+            cx,
+        );
+    }
+
+    /// A workspace row under a host: switch hosts when needed and open it.
+    fn open_workspace_on_host(
+        &mut self,
+        host_id: &str,
+        workspace_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_host_id().as_deref() != Some(host_id) {
+            self.switch_host(host_id, window, cx);
+        }
+        if self.active_host_id().as_deref() != Some(host_id) {
+            return;
+        }
+        if self.remote.is_some() {
+            self.activate_workspace(workspace_id, window, cx);
+        } else if self.workspaces.activate(workspace_id) {
+            // Offline: highlight the row; its panes return after a reconnect.
+            self.active_ws = workspace_id.to_string();
+            self.save_workspaces();
+            self.reconcile_marks(cx);
+            cx.notify();
+        }
+    }
+
+    /// Make room for a host that has no workspace yet and return the id of the
+    /// workspace to open.
+    fn ensure_host_workspace(&mut self, home: &str) -> Option<String> {
+        if let Some(id) = self.workspaces.active_id().map(str::to_string) {
+            return Some(id);
+        }
+        if let Some(first) = self.workspaces.workspaces().first() {
+            let id = first.id.clone();
+            self.workspaces.activate(&id);
+            return Some(id);
+        }
+        match self.workspaces.add_remote(home.to_string()) {
+            Ok(workspace) => {
+                let id = workspace.id.clone();
+                self.save_workspaces();
+                Some(id)
+            }
+            Err(error) => {
+                log::warn!("1.0 remote: cannot add the login directory: {error}");
+                None
+            }
+        }
+    }
+
+    /// Adopt a connection into this window: reconnect the active host, or
+    /// register/refresh another host and switch to it.
+    fn join_host(
+        &mut self,
+        start: crate::remote::RemoteStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let identity = HostIdentity::new(
+            start.config.user.clone(),
+            start.config.host.clone(),
+            start.config.port,
+        );
+        let host_id = identity.id();
+        let remote = RemoteWindow {
+            user: start.config.user.clone(),
+            host: start.config.host.clone(),
+            port: start.config.port,
+            home: start.home.clone(),
+            shell: start.shell.clone(),
+            config: start.config.clone(),
+            control: start.session.control.clone(),
+        };
+        let home = start.home.clone();
+        let session = start.session;
+        if self.active_host_id().as_deref() == Some(host_id.as_str()) {
+            let live = self.remote.is_some()
+                && self
+                    .current_space()
+                    .is_some_and(|space| !space.layout.tabs.is_empty());
+            self.remote = Some(remote);
+            self.active_host_error = None;
+            if live {
+                // The host is already connected and painted; the extra shell
+                // this form opened would have no pane to live in.
+                session.terminal.kill();
+                self.record_last_session();
+                return Ok(());
+            }
+            self.pending_session = Some(session);
+            let active = match self.ensure_host_workspace(&home) {
+                Some(id) => id,
+                None => return Err("无法打开远程工作区".to_string()),
+            };
+            self.activate_workspace(&active, window, cx);
+            self.record_last_session();
+            return Ok(());
+        }
+        let mut slot = match self.hosts.remove(&host_id) {
+            Some(slot) => slot,
+            None => HostSlot {
+                identity: identity.clone(),
+                connection: HostConnection::Connecting,
+                error: None,
+                ever_connected: false,
+                state: HostState::load(&identity),
+            },
+        };
+        let live = slot.state.remote.is_some()
+            && slot
+                .state
+                .spaces
+                .values()
+                .any(|space| !space.layout.tabs.is_empty());
+        slot.state.remote = Some(remote);
+        if live {
+            // Already connected in the background; keep its panes and drop
+            // the redundant shell.
+            session.terminal.kill();
+        } else {
+            slot.state.pending_session = Some(session);
+        }
+        slot.connection = HostConnection::Connected;
+        slot.error = None;
+        slot.ever_connected = true;
+        if slot.state.active_ws.is_empty() {
+            if let Some(id) = slot.state.workspaces.active_id().map(str::to_string) {
+                slot.state.active_ws = id;
+            } else if let Ok(workspace) = slot.state.workspaces.add_remote(home) {
+                slot.state.active_ws = workspace.id.clone();
+                let _ = slot
+                    .state
+                    .workspaces
+                    .save(&slot.state.workspaces_path);
+                slot.state.workspaces_baseline = slot.state.workspaces.clone();
+            }
+        }
+        if !self.host_order.contains(&host_id) {
+            self.host_order.push(host_id.clone());
+        }
+        self.hosts.insert(host_id.clone(), slot);
+        self.switch_host(&host_id, window, cx);
+        Ok(())
+    }
+
+    /// End one host's sessions, drop its control channel and keep its
+    /// workspaces (they stay as a disconnected row).
+    fn disconnect_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_has_dirty_editors(host_id, cx) {
+            window.push_notification(
+                Notification::error("断开该主机前，请先保存或关闭其中未保存的文件"),
+                cx,
+            );
+            return;
+        }
+        self.host_generation = self.host_generation.wrapping_add(1);
+        self.git_generation = self.git_generation.wrapping_add(1);
+        self.search_generation = self.search_generation.wrapping_add(1);
+        if self.active_host_id().as_deref() == Some(host_id) {
+            self.persist_layouts(cx);
+            self.pending_session = None;
+            for space in self.spaces.values() {
+                for pane in space.panes.values() {
+                    if let Some(terminal) = pane.terminal() {
+                        terminal.update(cx, |pane, cx| pane.kill(cx));
+                    }
+                }
+            }
+            self.spaces.clear();
+            self.remote = None;
+            self.active_host_error = None;
+            self.record_last_session();
+            self.refresh_tool_panels(cx);
+            self.sync_pane_visibility(cx);
+        } else if let Some(slot) = self.hosts.get_mut(host_id) {
+            for space in slot.state.spaces.values() {
+                for pane in space.panes.values() {
+                    if let Some(terminal) = pane.terminal() {
+                        terminal.update(cx, |pane, cx| pane.kill(cx));
+                    }
+                }
+            }
+            slot.state.kill_sessions();
+            slot.connection = HostConnection::Disconnected;
+            slot.error = None;
+        }
+        cx.notify();
+    }
+
+    /// Unsaved buffers that belong to one host only; a dirty buffer on another
+    /// host must not block this one.
+    fn host_has_dirty_editors(&self, host_id: &str, cx: &App) -> bool {
+        if self.active_host_id().as_deref() == Some(host_id) {
+            return self
+                .spaces
+                .values()
+                .any(|space| space.panes.values().any(|pane| pane.is_dirty(cx)));
+        }
+        self.hosts.get(host_id).is_some_and(|slot| {
+            slot.state
+                .spaces
+                .values()
+                .any(|space| space.panes.values().any(|pane| pane.is_dirty(cx)))
+        })
+    }
+
+    /// Close every workspace of one host and remove the host from the window.
+    fn close_all_on_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_has_dirty_editors(host_id, cx) {
+            window.push_notification(
+                Notification::error("关闭这些工作区前，请先保存或关闭其中未保存的文件"),
+                cx,
+            );
+            return;
+        }
+        self.host_generation = self.host_generation.wrapping_add(1);
+        self.git_generation = self.git_generation.wrapping_add(1);
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let is_active = self.active_host_id().as_deref() == Some(host_id);
+        if is_active {
+            self.persist_layouts(cx);
+            let ids: Vec<String> = self
+                .workspaces
+                .workspaces()
+                .iter()
+                .map(|workspace| workspace.id.clone())
+                .collect();
+            for space in self.spaces.values() {
+                for pane in space.panes.values() {
+                    if let Some(terminal) = pane.terminal() {
+                        terminal.update(cx, |pane, cx| pane.kill(cx));
+                    }
+                }
+            }
+            for id in &ids {
+                self.layouts.workspaces.remove(id);
+                if !self.removed_layouts.contains(id) {
+                    self.removed_layouts.push(id.clone());
+                }
+                let _ = self.workspaces.remove(id);
+            }
+            self.save_workspaces();
+            self.persist_layouts(cx);
+            self.spaces.clear();
+            self.remote = None;
+            self.active_ws.clear();
+            self.active_host = None;
+            self.active_host_error = None;
+        } else if let Some(mut slot) = self.hosts.remove(host_id) {
+            for space in slot.state.spaces.values() {
+                for pane in space.panes.values() {
+                    if let Some(terminal) = pane.terminal() {
+                        terminal.update(cx, |pane, cx| pane.kill(cx));
+                    }
+                }
+            }
+            slot.state.spaces.clear();
+            let ids: Vec<String> = slot
+                .state
+                .workspaces
+                .workspaces()
+                .iter()
+                .map(|workspace| workspace.id.clone())
+                .collect();
+            for id in &ids {
+                slot.state.layouts.workspaces.remove(id);
+                let _ = slot.state.workspaces.remove(id);
+            }
+            let _ = slot.state.workspaces.save_merging(
+                &slot.state.workspaces_path,
+                &slot.state.workspaces_baseline,
+            );
+            let live = std::collections::BTreeMap::new();
+            let _ = slot
+                .state
+                .layouts
+                .save_merged(&slot.state.layouts_path, &live, &ids);
+        }
+        self.host_order.retain(|id| id != host_id);
+        self.hosts.remove(host_id);
+        if is_active {
+            match self.host_order.first().cloned() {
+                Some(next) => self.switch_host(&next, window, cx),
+                None => {
+                    // The last host left; this window has nothing to show.
+                    self.record_last_session();
+                    window.remove_window();
+                    return;
+                }
+            }
+        }
+        self.reconcile_marks(cx);
+        self.record_last_session();
+        cx.notify();
+    }
+
+    /// Move a whole host to a new window without reconnecting. Live sessions,
+    /// terminal views and editor buffers are handed over as-is.
+    fn pop_out_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_has_dirty_editors(host_id, cx) {
+            window.push_notification(
+                Notification::error("移动该主机前，请先保存或关闭其中未保存的文件"),
+                cx,
+            );
+            return;
+        }
+        let is_active = self.active_host_id().as_deref() == Some(host_id);
+        if is_active {
+            self.persist_layouts(cx);
+        }
+        let Some(identity) = self.host_identity(host_id) else {
+            return;
+        };
+        let state = if is_active {
+            Some(HostState::take_active(self))
+        } else {
+            self.hosts.remove(host_id).map(|slot| slot.state)
+        };
+        let Some(state) = state else {
+            return;
+        };
+        if is_active {
+            // The identity travels with the state to the new window; leaving
+            // it here would make `switch_host` stash an empty old host.
+            self.active_host = None;
+            self.active_host_error = None;
+        }
+        self.host_order.retain(|id| id != host_id);
+        self.hosts.remove(host_id);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(
+                    px(prefs::DEFAULT_WINDOW_SIZE.0),
+                    px(prefs::DEFAULT_WINDOW_SIZE.1),
+                ),
+                cx,
+            ))),
+            window_min_size: Some(size(
+                px(prefs::MIN_WINDOW_SIZE.0),
+                px(prefs::MIN_WINDOW_SIZE.1),
+            )),
+            ..TitleBar::window_options()
+        };
+        let moved_identity = identity.clone();
+        // `open_window` drops its constructor closure when it fails, so keep
+        // the host in a shared slot until the window really exists.
+        let handover = Rc::new(RefCell::new(Some(state)));
+        let handover_for_window = handover.clone();
+        let created = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                let state = handover_for_window
+                    .borrow_mut()
+                    .take()
+                    .expect("host state is handed over once");
+                DeckApp::new_host_handover(window, cx, moved_identity, state)
+            })
+        });
+        match created {
+            Ok(handle) => {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+            Err(error) => {
+                log::warn!("1.0 remote: host handover failed: {error}");
+                if let Some(state) = handover.borrow_mut().take() {
+                    let connected = state.remote.is_some();
+                    if is_active {
+                        let id = identity.id();
+                        if !self.host_order.contains(&id) {
+                            self.host_order.insert(0, id);
+                        }
+                        self.active_host = Some(identity);
+                        state.install(self);
+                        let active = self.active_ws.clone();
+                        self.activate_workspace(&active, window, cx);
+                    } else {
+                        let id = identity.id();
+                        if !self.host_order.contains(&id) {
+                            self.host_order.push(id.clone());
+                        }
+                        self.hosts.insert(
+                            id,
+                            HostSlot {
+                                identity,
+                                connection: if connected {
+                                    HostConnection::Connected
+                                } else {
+                                    HostConnection::Disconnected
+                                },
+                                error: None,
+                                ever_connected: true,
+                                state,
+                            },
+                        );
+                    }
+                }
+                window.push_notification(
+                    Notification::error("无法打开新窗口，主机保留在当前窗口"),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        }
+        if is_active {
+            match self.host_order.first().cloned() {
+                Some(next) => self.switch_host(&next, window, cx),
+                None => {
+                    self.record_last_session();
+                    window.remove_window();
+                    return;
+                }
+            }
+        }
+        self.reconcile_marks(cx);
+        self.record_last_session();
+        cx.notify();
+    }
+
+    /// Ask before a destructive host action. The action is deferred because it
+    /// replaces the active host's state while the dialog is still mounted.
+    fn confirm_host_action(
+        &mut self,
+        action: HostAction,
+        host_id: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let (title, body, confirm) = match action {
+            HostAction::Disconnect => (
+                "断开主机",
+                format!("断开「{name}」？正在运行的终端会被关闭，工作区与布局会保留。"),
+                "断开",
+            ),
+            HostAction::CloseAll => (
+                "关闭所有工作区",
+                format!("关闭「{name}」的全部工作区？磁盘上的文件不会被删除。"),
+                "关闭全部",
+            ),
+            HostAction::PopOut => (
+                "移动到新窗口",
+                format!("把「{name}」及其终端、编辑器移动到新窗口？"),
+                "移动",
+            ),
+        };
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let weak = weak.clone();
+            let host_id = host_id.clone();
+            dialog
+                .title(title)
+                .w(px(480.0))
+                .child(Label::new(body.clone()).text_sm())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("v1-host-action-cancel")
+                                .label("取消")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("v1-host-action-confirm")
+                                .danger()
+                                .label(confirm)
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let weak = weak.clone();
+                                    let host_id = host_id.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = weak.update(cx, |this, cx| match action {
+                                            HostAction::Disconnect => {
+                                                this.disconnect_host(&host_id, window, cx)
+                                            }
+                                            HostAction::CloseAll => {
+                                                this.close_all_on_host(&host_id, window, cx)
+                                            }
+                                            HostAction::PopOut => {
+                                                this.pop_out_host(&host_id, window, cx)
+                                            }
+                                        });
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// The sidebar when the window holds more than one host: a row per host
+    /// with its workspaces beneath. A single host keeps the original grouped
+    /// list, so its groups and their menus are unchanged.
+    fn host_sidebar_rows(&self, cx: &mut Context<Self>) -> Vec<SidebarMenuItem> {
+        let muted = cx.theme().muted_foreground;
+        let active_id = self.active_host_id();
+        let mut rows = Vec::new();
+        for host_id in &self.host_order {
+            let Some(identity) = self.host_identity(host_id) else {
+                continue;
+            };
+            let is_active = active_id.as_deref() == Some(host_id.as_str());
+            let connection = self
+                .host_connection(host_id)
+                .unwrap_or(HostConnection::Disconnected);
+            let workspaces = if is_active {
+                &self.workspaces
+            } else {
+                match self.hosts.get(host_id) {
+                    Some(slot) => &slot.state.workspaces,
+                    None => continue,
+                }
+            };
+            let ever_connected = is_active
+                || self
+                    .hosts
+                    .get(host_id)
+                    .is_some_and(|slot| slot.ever_connected);
+            // The active host keeps its full grouped rows and menus; a
+            // background host lists its workspaces for navigation only, and
+            // a never-connected host shows no children.
+            let children = if is_active && (ever_connected || connection.is_connected()) {
+                self.workspace_rows(cx)
+            } else if ever_connected || connection.is_connected() {
+                workspaces
+                    .workspaces()
+                    .iter()
+                    .filter(|workspace| match self.hosts.get(host_id) {
+                        Some(slot) => !slot.state.hidden_workspaces.contains(&workspace.id),
+                        None => true,
+                    })
+                    .map(|workspace| {
+                        let ws_id = workspace.id.clone();
+                        let row_active = is_active && ws_id == self.active_ws;
+                        let host_for_click = host_id.clone();
+                        let ws_for_click = ws_id.clone();
+                        SidebarMenuItem::new(workspace.name.clone())
+                            .icon(IconName::Folder)
+                            .active(row_active)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_workspace_on_host(
+                                    &host_for_click,
+                                    &ws_for_click,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let detail = match connection {
+                HostConnection::Connected => "已连接",
+                HostConnection::Disconnected => "已断开",
+                HostConnection::Connecting => "连接中…",
+            };
+            let host_for_click = host_id.clone();
+            let mut item = SidebarMenuItem::new(identity.label())
+                .icon(IconName::Globe)
+                .active(is_active)
+                .children(children)
+                .suffix({
+                    let color = muted;
+                    move |_, _| Label::new(detail).text_xs().text_color(color)
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_host(&host_for_click, window, cx);
+                }));
+            let weak = cx.entity().downgrade();
+            let menu_host = host_id.clone();
+            let menu_name = identity.label();
+            item = item.context_menu(move |menu, _window, _cx| {
+                let mut menu = menu;
+                {
+                    let weak = weak.clone();
+                    let host = menu_host.clone();
+                    menu = menu.item(menu_action("新建工作区…", true, move |window, cx| {
+                        let weak = weak.clone();
+                        let host = host.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                if this.active_host_id().as_deref() != Some(host.as_str()) {
+                                    this.switch_host(&host, window, cx);
+                                }
+                                if this.host_is_connected(&host) {
+                                    this.open_add_workspace(window, cx);
+                                } else {
+                                    this.open_host(&host, window, cx);
+                                }
+                            });
+                        });
+                    }));
+                }
+                {
+                    let weak = weak.clone();
+                    let host = menu_host.clone();
+                    menu = menu.item(menu_action("新建分组…", true, move |window, cx| {
+                        let weak = weak.clone();
+                        let host = host.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                if this.active_host_id().as_deref() != Some(host.as_str()) {
+                                    this.switch_host(&host, window, cx);
+                                }
+                                this.begin_new_group(None, window, cx);
+                            });
+                        });
+                    }));
+                }
+                menu = menu.item(PopupMenuItem::separator());
+                {
+                    let weak = weak.clone();
+                    let host = menu_host.clone();
+                    let name = menu_name.clone();
+                    menu = menu.item(menu_action("断开连接", true, move |window, cx| {
+                        let weak = weak.clone();
+                        let host = host.clone();
+                        let name = name.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.confirm_host_action(
+                                    HostAction::Disconnect,
+                                    host.clone(),
+                                    name.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    }));
+                }
+                {
+                    let weak = weak.clone();
+                    let host = menu_host.clone();
+                    let name = menu_name.clone();
+                    menu = menu.item(menu_action("关闭所有工作区", true, move |window, cx| {
+                        let weak = weak.clone();
+                        let host = host.clone();
+                        let name = name.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.confirm_host_action(
+                                    HostAction::CloseAll,
+                                    host.clone(),
+                                    name.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    }));
+                }
+                {
+                    let weak = weak.clone();
+                    let host = menu_host.clone();
+                    let name = menu_name.clone();
+                    menu = menu.item(menu_action("移动到新窗口", true, move |window, cx| {
+                        let weak = weak.clone();
+                        let host = host.clone();
+                        let name = name.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.confirm_host_action(
+                                    HostAction::PopOut,
+                                    host.clone(),
+                                    name.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    }));
+                }
+                menu
+            });
+            rows.push(item);
+        }
+        rows
     }
 
     /// A window for one SSH host. Its workspaces and layouts live under
@@ -928,6 +2002,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
         remote: RemoteWindow,
         initial: SshSession,
+        other_hosts: Vec<HostRef>,
     ) -> Self {
         let workspaces_path =
             prefs::remote_workspaces_path(&remote.user, &remote.host, remote.port);
@@ -952,10 +2027,35 @@ impl DeckApp {
             Some(remote),
         );
         app.pending_session = Some(initial);
+        // The other hosts of a restored window come back as disconnected
+        // rows; only the active host reconnected. They keep their saved
+        // workspaces and layouts in this window's registry.
+        for reference in other_hosts {
+            let identity = HostIdentity::from_ref(&reference);
+            let id = identity.id();
+            if app.active_host.as_ref() == Some(&identity) || app.hosts.contains_key(&id) {
+                continue;
+            }
+            let state = HostState::load(&identity);
+            if !app.host_order.contains(&id) {
+                app.host_order.push(id.clone());
+            }
+            app.hosts.insert(
+                id,
+                HostSlot {
+                    identity,
+                    connection: HostConnection::Disconnected,
+                    error: None,
+                    ever_connected: false,
+                    state,
+                },
+            );
+        }
         app.reconcile_marks(cx);
         app.init_tool_dock(window, cx);
         let active = app.active_ws.clone();
         app.activate_workspace(&active, window, cx);
+        app.record_last_session();
         app
     }
 
@@ -1010,6 +2110,61 @@ impl DeckApp {
         app.refresh_tool_panels(cx);
         app.refresh_git(cx);
         app.focus_active_tab(window, cx);
+        app.record_last_session();
+        app
+    }
+
+    /// A remote window that adopts one whole host from another window ("move
+    /// host to a new window"). Every live session, view, editor buffer and the
+    /// control channel move with the `HostState`; nothing reconnects.
+    fn new_host_handover(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        identity: HostIdentity,
+        state: HostState,
+    ) -> Self {
+        let HostState {
+            remote,
+            workspaces,
+            active_ws,
+            spaces,
+            layouts,
+            workspaces_path,
+            layouts_path,
+            workspaces_baseline: _,
+            hidden_workspaces,
+            removed_layouts,
+            pending_session,
+        } = state;
+        let mut app = Self::assemble(
+            window,
+            cx,
+            workspaces,
+            layouts,
+            workspaces_path,
+            layouts_path,
+            remote,
+        );
+        // A disconnected host has no `remote`, but the window is still a
+        // remote window for the rest of its life.
+        app.remote_window = true;
+        app.active_host = Some(identity.clone());
+        app.host_order = vec![identity.id()];
+        app.active_ws = active_ws.clone();
+        app.spaces = spaces;
+        app.hidden_workspaces = hidden_workspaces;
+        app.removed_layouts = removed_layouts;
+        app.pending_session = pending_session;
+        for (id, space) in app.spaces.iter_mut() {
+            Self::resubscribe_space(space, id, window, cx);
+        }
+        app.reconcile_marks(cx);
+        app.init_tool_dock(window, cx);
+        app.activate_workspace(&active_ws, window, cx);
+        app.refresh_tool_panels(cx);
+        app.sync_pane_visibility(cx);
+        app.focus_active_tab(window, cx);
+        app.record_last_session();
         app
     }
 
@@ -1049,10 +2204,19 @@ impl DeckApp {
         // by a watcher; stat is cheap and only the active workspace is read.
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                // Focus is the authoritative "last active window" signal; a
+                // restoring window writes nothing until it resolves.
+                this.record_last_session();
                 this.check_open_editors(window, cx);
             }
         });
         let workspaces_baseline = workspaces.clone();
+        let remote_window = remote.is_some();
+        let active_host = remote.as_ref().map(HostIdentity::from_remote);
+        let host_order: Vec<String> = active_host
+            .as_ref()
+            .map(|host| vec![host.id()])
+            .unwrap_or_default();
 
         Self {
             workspaces,
@@ -1062,6 +2226,12 @@ impl DeckApp {
             workspaces_path,
             layouts_path,
             remote,
+            active_host,
+            hosts: HashMap::new(),
+            host_order,
+            remote_window,
+            active_host_error: None,
+            host_generation: 0,
             root_focus: cx.focus_handle(),
             tool_dock: None,
             tool_panels: Vec::new(),
@@ -1089,6 +2259,9 @@ impl DeckApp {
             add_ws_input: None,
             ssh_form: None,
             ssh_generation: 0,
+            startup_remote: None,
+            startup_generation: 0,
+            startup_started: false,
             git_generation: 0,
             pending_close: None,
             pending_session: None,
@@ -1106,7 +2279,7 @@ impl DeckApp {
     }
 
     fn is_remote(&self) -> bool {
-        self.remote.is_some()
+        self.remote_window
     }
 
     fn remote_config(&self) -> Option<&SshConfig> {
@@ -1121,6 +2294,9 @@ impl DeckApp {
     /// its own workspaces and groups because only the difference from
     /// `workspaces_baseline` is applied.
     fn save_workspaces(&mut self) {
+        if self.workspaces_path.as_os_str().is_empty() {
+            return;
+        }
         match self
             .workspaces
             .save_merging(&self.workspaces_path, &self.workspaces_baseline)
@@ -1137,10 +2313,12 @@ impl DeckApp {
         self.active_ws = id.to_string();
         self.save_workspaces();
         self.ensure_space(id, window, cx);
+        // A disconnected remote host has no space and must not open a tab; its
+        // saved layout is replayed after the reconnect.
         let needs_tab = self
             .current_space()
             .is_none_or(|space| space.layout.tabs.is_empty());
-        if needs_tab {
+        if needs_tab && (!self.is_remote() || self.remote.is_some()) {
             self.new_tab(window, cx);
         }
         // A previous SFTP handshake may have failed or been dropped while the
@@ -1190,6 +2368,11 @@ impl DeckApp {
             return;
         }
         if self.is_remote() {
+            // A disconnected host keeps its workspaces and layouts but opens
+            // no panes: every remote pane needs a live authenticated channel.
+            if self.remote.is_none() {
+                return;
+            }
             let Some(root) = self
                 .workspaces
                 .get(id)
@@ -1245,11 +2428,15 @@ impl DeckApp {
             return;
         }
         space.backend_connecting = true;
+        let host_generation = self.host_generation;
         cx.spawn_in(window, async move |this, cx| {
             let backend = match Backend::connect_remote(control, root.clone()).await {
                 Ok(backend) => backend,
                 Err(error) => {
                     let _ = this.update_in(cx, |this, window, cx| {
+                        if this.host_generation != host_generation {
+                            return;
+                        }
                         if let Some(space) = this.spaces.get_mut(&ws_id) {
                             space.backend_connecting = false;
                         }
@@ -1263,6 +2450,9 @@ impl DeckApp {
             };
             let listing = backend.list("", false).resolve().await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
                 let Some(space) = this.spaces.get_mut(&ws_id) else {
                     return;
                 };
@@ -1948,6 +3138,11 @@ impl DeckApp {
     }
 
     fn persist_layouts(&mut self, cx: &App) {
+        // A window that just handed its host to another window has no paths
+        // until the next host is installed.
+        if self.layouts_path.as_os_str().is_empty() {
+            return;
+        }
         self.sync_tool_state(cx);
         let mut workspaces = std::collections::BTreeMap::new();
         for (id, space) in &self.spaces {
@@ -2434,9 +3629,13 @@ impl DeckApp {
             return;
         };
         let ws_id = self.active_ws.clone();
+        let host_generation = self.host_generation;
         cx.spawn_in(window, async move |this, cx| {
             let result = backend.list("", false).resolve().await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
                 let Some(space) = this.spaces.get_mut(&ws_id) else {
                     return;
                 };
@@ -2508,9 +3707,13 @@ impl DeckApp {
         let Some(backend) = self.spaces.get(&ws_id).and_then(Space::backend).cloned() else {
             return;
         };
+        let host_generation = self.host_generation;
         cx.spawn_in(window, async move |this, cx| {
             let result = backend.list(&path, false).resolve().await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
                 match result {
                     Ok(listing) => {
                         if let Some(space) = this.spaces.get_mut(&ws_id) {
@@ -2585,9 +3788,14 @@ impl DeckApp {
         };
         let path = path.to_string();
         let ws_id = ws_id.to_string();
+        let host_generation = self.host_generation;
         cx.spawn_in(window, async move |this, cx| {
             let result = backend.read_file(&path).resolve().await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                match result {
                 Ok(content) => {
                     let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
                     let title = editor.read(cx).title().to_string();
@@ -2609,6 +3817,7 @@ impl DeckApp {
                         Notification::error(format!("无法打开 {path}：{error}")),
                         cx,
                     );
+                }
                 }
             });
         })
@@ -3177,9 +4386,14 @@ impl DeckApp {
         let path = path.to_string();
         let parent = parent_of(&path).to_string();
         let label = base_name(&path).to_string();
+        let host_generation = self.host_generation;
         cx.spawn_in(window, async move |this, cx| {
             let result = backend.delete(&path, true, trash).resolve().await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                match result {
                 Ok(outcome) => {
                     if let Some(space) = this.spaces.get_mut(&ws) {
                         space.files.forget_subtree(&path);
@@ -3204,6 +4418,7 @@ impl DeckApp {
                 }
                 Err(error) => {
                     window.push_notification(Notification::error(format!("删除失败：{error}")), cx)
+                }
                 }
             });
         })
@@ -3290,6 +4505,7 @@ impl DeckApp {
         };
         let ws = ws_id.to_string();
         let target = target_dir.to_string();
+        let host_generation = self.host_generation;
         cx.spawn_in(window, async move |this, cx| {
             let mut moves: Vec<(String, String)> = Vec::new();
             let mut copies: Vec<String> = Vec::new();
@@ -3332,6 +4548,9 @@ impl DeckApp {
                 }
             }
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
                 if let Some(space) = this.spaces.get_mut(&ws) {
                     for (from, to) in &moves {
                         space.files.rename_prefix(from, to);
@@ -3444,6 +4663,7 @@ impl DeckApp {
         };
         let ws = ws_id.to_string();
         let kind = undo.kind.clone();
+        let host_generation = self.host_generation;
         cx.spawn_in(window, async move |this, cx| {
             let result: Result<(), FsError> = match &kind {
                 FileUndoKind::Rename { from, to } => backend.rename(to, from).resolve().await,
@@ -3452,7 +4672,11 @@ impl DeckApp {
                 }
                 FileUndoKind::Trashed { path } => backend.restore_trash(path).resolve().await,
             };
-            let _ = this.update_in(cx, |this, window, cx| match result {
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                match result {
                 Ok(()) => {
                     match &kind {
                         FileUndoKind::Rename { from, to } => {
@@ -3483,6 +4707,7 @@ impl DeckApp {
                 }
                 Err(error) => {
                     window.push_notification(Notification::error(format!("撤销失败：{error}")), cx)
+                }
                 }
             });
         })
@@ -3569,13 +4794,18 @@ impl DeckApp {
         let path = join_rel(&dir, &rel);
         let reload = dir;
         self.close_prompt(window, cx);
+        let host_generation = self.host_generation;
         cx.spawn_in(window, async move |this, cx| {
             let result = if is_dir {
                 backend.create_dir(&path).resolve().await
             } else {
                 backend.create_file(&path).resolve().await
             };
-            let _ = this.update_in(cx, |this, window, cx| match result {
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                match result {
                 Ok(()) => {
                     this.push_undo(
                         &ws,
@@ -3590,6 +4820,7 @@ impl DeckApp {
                 }
                 Err(error) => {
                     window.push_notification(Notification::error(format!("新建失败：{error}")), cx)
+                }
                 }
             });
         })
@@ -3673,9 +4904,14 @@ impl DeckApp {
                     return;
                 };
                 self.close_prompt(window, cx);
+                let host_generation = self.host_generation;
                 cx.spawn_in(window, async move |this, cx| {
                     let result = backend.rename(&from, &to).resolve().await;
-                    let _ = this.update_in(cx, |this, window, cx| match result {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.host_generation != host_generation {
+                            return;
+                        }
+                        match result {
                         Ok(()) => {
                             if let Some(space) = this.spaces.get_mut(&ws) {
                                 space.files.rename_prefix(&from, &to);
@@ -3702,6 +4938,7 @@ impl DeckApp {
                             Notification::error(format!("重命名失败：{error}")),
                             cx,
                         ),
+                        }
                     });
                 })
                 .detach();
@@ -3723,9 +4960,14 @@ impl DeckApp {
                     return;
                 };
                 self.close_prompt(window, cx);
+                let host_generation = self.host_generation;
                 cx.spawn_in(window, async move |this, cx| {
                     let result = backend.copy(&from, &to).resolve().await;
-                    let _ = this.update_in(cx, |this, window, cx| match result {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.host_generation != host_generation {
+                            return;
+                        }
+                        match result {
                         Ok(()) => {
                             this.push_undo(
                                 &ws,
@@ -3742,6 +4984,7 @@ impl DeckApp {
                             Notification::error(format!("复制失败：{error}")),
                             cx,
                         ),
+                        }
                     });
                 })
                 .detach();
@@ -4040,6 +5283,7 @@ impl DeckApp {
             self.finish_commit(&ws, Err("工作区不存在".into()), push, window, cx);
             return;
         };
+        let host_generation = self.host_generation;
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn_blocking(move || {
             let result = (|| -> Result<(), String> {
@@ -4059,6 +5303,9 @@ impl DeckApp {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
                 this.finish_commit(&ws, result, push, window, cx);
             });
         })
@@ -4091,6 +5338,7 @@ impl DeckApp {
         } else {
             commit.shell(cob_session::posix_quote)
         };
+        let host_generation = self.host_generation;
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
             let output = control
@@ -4119,6 +5367,9 @@ impl DeckApp {
                 Err(error) => Err(format!("{error:#}")),
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
                 this.finish_commit(&ws, result, push, window, cx);
             });
         })
@@ -4220,7 +5471,195 @@ impl DeckApp {
         }
     }
 
-    fn connect_ssh(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Record this window's mode for the next launch. A window still restoring
+    /// writes nothing: its final mode is only known once the reconnect lands
+    /// (remote) or fails (local).
+    fn record_last_session(&self) {
+        if self.startup_remote.is_some() {
+            return;
+        }
+        // The active host's identity survives a disconnect, so an offline
+        // remote window still records its host and reconnects next launch.
+        let identity = self
+            .remote
+            .as_ref()
+            .map(HostIdentity::from_remote)
+            .or_else(|| self.active_host.clone());
+        let session = match identity {
+            Some(identity) => {
+                // Every host this window had, the active one included, so the
+                // next launch can rebuild the registry rows.
+                let mut hosts: Vec<HostRef> = self
+                    .host_order
+                    .iter()
+                    .filter_map(|id| self.host_identity(id))
+                    .map(|identity| identity.host_ref())
+                    .collect();
+                if !hosts.contains(&identity.host_ref()) {
+                    hosts.push(identity.host_ref());
+                }
+                LastSession::Remote {
+                    user: identity.user,
+                    host: identity.host,
+                    port: identity.port,
+                    hosts,
+                }
+            }
+            None => LastSession::Local,
+        };
+        last_session::save(&prefs::last_session_path(), &session);
+    }
+
+    /// Reconnect the saved host with its stored credentials. The local shell
+    /// is only a loading screen: success opens the remote window and removes
+    /// it, failure keeps the local window and opens the SSH form prefilled.
+    fn start_remote_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(startup) = self.startup_remote.clone() else {
+            return;
+        };
+        let saved = match crate::connections::saved_login(&startup.user, &startup.host, startup.port)
+        {
+            Ok(Some(saved)) => saved,
+            Ok(None) => {
+                self.finish_remote_restore_failure(
+                    "没有此主机的已保存会话。请输入密码后重新连接。",
+                    window,
+                    cx,
+                );
+                return;
+            }
+            Err(error) => {
+                self.finish_remote_restore_failure(
+                    &format!("无法读取已保存的凭据：{error}"),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        };
+        let mut config = SshConfig {
+            host: startup.host.clone(),
+            port: startup.port,
+            user: startup.user.clone(),
+            auth: SshAuth::Password(SecretString::new(saved.password)),
+            cols: crate::remote::DEFAULT_COLS,
+            rows: crate::remote::DEFAULT_ROWS,
+            scrollback: crate::remote::SCROLLBACK,
+            accept_unknown_host_key: saved.accept_unknown_host_key,
+            known_hosts_path: None,
+            known_hosts_fallback_path: Some(prefs::known_hosts_fallback()),
+            inactivity_timeout: None,
+        };
+        config.resolve_alias();
+        self.startup_generation = self.startup_generation.wrapping_add(1);
+        let generation = self.startup_generation;
+        let startup_hosts = startup.hosts.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let _ = tx.send(crate::remote::connect(config).await).await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let current =
+                    this.startup_generation == generation && this.startup_remote.is_some();
+                match result {
+                    Ok(start) => {
+                        if !current {
+                            start.session.terminal.kill();
+                            return;
+                        }
+                        match this.open_remote_window_with_hosts(
+                            start,
+                            startup_hosts.clone(),
+                            cx,
+                        ) {
+                            Ok(()) => {
+                                this.startup_remote = None;
+                                window.remove_window();
+                            }
+                            Err(error) => {
+                                this.finish_remote_restore_failure(&error, window, cx)
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if current {
+                            this.finish_remote_restore_failure(&error, window, cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Fall back to a normal local window after a failed automatic reconnect,
+    /// with the SSH form prefilled and focused on the password field.
+    fn finish_remote_restore_failure(
+        &mut self,
+        error: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(startup) = self.startup_remote.take() else {
+            return;
+        };
+        self.startup_generation = self.startup_generation.wrapping_add(1);
+        self.ensure_local_shell(window, cx);
+        self.record_last_session();
+        self.fill_ssh_account(
+            &startup.user,
+            &startup.host,
+            startup.port,
+            Some(error.to_string()),
+            window,
+            cx,
+        );
+    }
+
+    /// Keep using a local window when the user declines the automatic remote
+    /// restore. The in-flight connection is discarded by its generation.
+    fn cancel_remote_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.startup_remote.take().is_none() {
+            return;
+        }
+        self.startup_generation = self.startup_generation.wrapping_add(1);
+        self.ensure_local_shell(window, cx);
+        self.record_last_session();
+        window.push_notification(Notification::info("已取消恢复远程窗口"), cx);
+        cx.notify();
+    }
+
+    /// Open the SSH form with an account already filled in. Used by the
+    /// restore fallback and the SSH picker's edit action.
+    fn fill_ssh_account(
+        &mut self,
+        user: &str,
+        host: &str,
+        port: u16,
+        error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_ssh_form(window, cx);
+        if let Some(form) = &mut self.ssh_form {
+            form.host
+                .update(cx, |state, cx| state.set_value(host, window, cx));
+            form.port
+                .update(cx, |state, cx| state.set_value(port.to_string(), window, cx));
+            form.user
+                .update(cx, |state, cx| state.set_value(user, window, cx));
+            form.error = error.map(Into::into);
+            form.password.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn connect_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &mut self.ssh_form else {
             return;
         };
@@ -4256,20 +5695,48 @@ impl DeckApp {
         crate::runtime::runtime().spawn(async move {
             let _ = tx.send(crate::remote::connect(config).await).await;
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(result) = rx.recv().await else {
                 return;
             };
             match result {
                 Ok(start) => {
-                    let _ = this.update(cx, |this, cx| {
+                    let _ = this.update_in(cx, |this, window, cx| {
                         if this.ssh_generation != generation {
                             return;
                         }
                         if let Some(form) = &mut this.ssh_form {
                             form.connecting = false;
                         }
-                        if let Err(error) = this.open_remote_window(start, cx)
+                        // Remember the login for the next launch's remote
+                        // restore (a platform without DPAPI skips it).
+                        if cx.global::<Prefs>().remember_ssh_sessions {
+                            crate::connections::remember(
+                                &start.config,
+                                start.session.remote_ip.as_deref(),
+                            );
+                        }
+                        let identity = HostIdentity::new(
+                            start.config.user.clone(),
+                            start.config.host.clone(),
+                            start.config.port,
+                        );
+                        let host_id = identity.id();
+                        // A host that is already one of this window's rows
+                        // always reconnects into it; a brand-new host joins
+                        // when `multi_host_window` is on. A local window
+                        // always opens a remote one.
+                        let join = this.is_remote()
+                            && (this.hosts.contains_key(&host_id)
+                                || this.active_host_id().as_deref()
+                                    == Some(host_id.as_str())
+                                || cx.global::<Prefs>().multi_host_window);
+                        let opened = if join {
+                            this.join_host(start, window, cx)
+                        } else {
+                            this.open_remote_window(start, cx)
+                        };
+                        if let Err(error) = opened
                             && let Some(form) = &mut this.ssh_form
                         {
                             form.error = Some(error.into());
@@ -4278,7 +5745,7 @@ impl DeckApp {
                     });
                 }
                 Err(error) => {
-                    let _ = this.update(cx, |this, cx| {
+                    let _ = this.update_in(cx, |this, _window, cx| {
                         if this.ssh_generation != generation {
                             return;
                         }
@@ -4300,6 +5767,17 @@ impl DeckApp {
     fn open_remote_window(
         &mut self,
         start: crate::remote::RemoteStart,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.open_remote_window_with_hosts(start, Vec::new(), cx)
+    }
+
+    /// Open a remote window that also registers the saved window's other
+    /// hosts as disconnected rows.
+    fn open_remote_window_with_hosts(
+        &mut self,
+        start: crate::remote::RemoteStart,
+        other_hosts: Vec<HostRef>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let remote = RemoteWindow {
@@ -4330,7 +5808,9 @@ impl DeckApp {
         let session = start.session;
         let handle = cx
             .open_window(options, move |window, cx| {
-                cx.new(|cx| DeckApp::new_remote(window, cx, remote, session))
+                cx.new(|cx| {
+                    DeckApp::new_remote(window, cx, remote, session, other_hosts.clone())
+                })
             })
             .map_err(|error| format!("无法打开 SSH 窗口：{error}"))?;
         let _ = handle.update(cx, |_, window, _| window.activate_window());
@@ -4731,8 +6211,67 @@ impl DeckApp {
     }
 }
 
+impl DeckApp {
+    /// The startup window while the saved remote host reconnects. Success
+    /// replaces this window with the remote one; Cancel keeps the local shell
+    /// that is already built underneath.
+    fn restoring_overlay(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(startup) = &self.startup_remote else {
+            return div().into_any_element();
+        };
+        let target = if startup.port == 22 {
+            format!("{}@{}", startup.user, startup.host)
+        } else {
+            format!("{}@{}:{}", startup.user, startup.host, startup.port)
+        };
+        v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(self.title_bar(cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_4()
+                    .child(Label::new(format!("正在恢复远程窗口：{target}")).text_lg())
+                    .child(
+                        Label::new("正在使用已保存的凭据重新连接…")
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .children((startup.hosts.len() > 1).then(|| {
+                        Label::new(format!("该窗口保存了 {} 台主机", startup.hosts.len()))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                    }))
+                    .child(
+                        Button::new("v1-cancel-restore")
+                            .label("取消并打开本地窗口")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_remote_restore(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for DeckApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.startup_remote.is_some() {
+            if !self.startup_started {
+                self.startup_started = true;
+                // Start after the frame: a missing profile falls back to the
+                // local shell synchronously, and creating its entities while
+                // this window renders would re-enter the parent.
+                cx.defer_in(window, |this, window, cx| {
+                    this.start_remote_restore(window, cx);
+                });
+            }
+            return self.restoring_overlay(window, cx);
+        }
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
         self.remember_window_size(window, cx);
@@ -4846,7 +6385,7 @@ impl Render for DeckApp {
         if self.prompt.is_some() {
             root = root.child(self.overlay_layer(Overlay::Prompt, window, cx));
         }
-        root
+        root.into_any_element()
     }
 }
 
@@ -4883,17 +6422,19 @@ impl DeckApp {
                 .child(Label::new("1.0").text_xs().text_color(muted))
                 .child(div().w(px(1.0)).h(px(14.0)).bg(cx.theme().border))
                 .children(
-                    self.remote
+                    self.active_host
                         .as_ref()
-                        .map(|remote| Label::new(remote.label()).text_xs().text_color(primary)),
+                        .map(|host| Label::new(host.label()).text_xs().text_color(primary)),
                 )
                 .child(Label::new(current).text_xs().text_color(muted))
                 .child(div().flex_1()),
         )
     }
 
-    fn sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+    /// The grouped workspace rows of the active host: ungrouped workspaces
+    /// first, then each group as a collapsible row with its members as
+    /// children. Shared by the single-host sidebar and each host row.
+    fn workspace_rows(&self, cx: &mut Context<Self>) -> Vec<SidebarMenuItem> {
         // Ungrouped workspaces first, then each group as a collapsible row
         // with its members as children. `sidebar_nodes` is the saved order.
         let mut rows: Vec<SidebarMenuItem> = Vec::new();
@@ -5009,6 +6550,18 @@ impl DeckApp {
                 }
             }
         }
+        rows
+    }
+
+    fn sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        // A multi-host window lists a row per host with its workspaces
+        // beneath; with one host the original grouped list is unchanged.
+        let rows: Vec<SidebarMenuItem> = if self.host_order.len() > 1 {
+            self.host_sidebar_rows(cx)
+        } else {
+            self.workspace_rows(cx)
+        };
 
         Sidebar::<SidebarMenu>::new("v1-workspaces")
             .collapsible(SidebarCollapsible::Icon)
@@ -5782,6 +7335,11 @@ impl DeckApp {
 
     fn refresh_tool_panels(&mut self, cx: &mut Context<Self>) {
         let Some(space) = self.current_space() else {
+            // A disconnected host has no live workspace; an old host's rows
+            // must not stay clickable with this host's state behind them.
+            for panel in &self.tool_panels {
+                panel.update(cx, |panel, cx| panel.clear(cx));
+            }
             return;
         };
         let files = FilesToolData {
@@ -6391,6 +7949,37 @@ fn settings_view() -> Settings {
                             ),
                         )
                         .description("编辑器与 diff 的等宽字号"),
+                    ]),
+                ),
+        )
+        .page(
+            SettingPage::new("连接")
+                .icon(IconName::Globe)
+                .description("SSH 会话的保存与恢复")
+                .group(
+                    SettingGroup::new().title("SSH").items([
+                        SettingItem::new(
+                            "记住 SSH 会话",
+                            SettingField::switch(
+                                |cx| cx.global::<Prefs>().remember_ssh_sessions,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| prefs.remember_ssh_sessions = value);
+                                },
+                            ),
+                        )
+                        .description(
+                            "密码以系统加密存储（Windows DPAPI）；启动时用保存的会话恢复远程窗口",
+                        ),
+                        SettingItem::new(
+                            "多主机窗口",
+                            SettingField::switch(
+                                |cx| cx.global::<Prefs>().multi_host_window,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| prefs.multi_host_window = value);
+                                },
+                            ),
+                        )
+                        .description("在远程窗口中连接新主机时加入当前窗口，而不是再开一个窗口"),
                     ]),
                 ),
         )
