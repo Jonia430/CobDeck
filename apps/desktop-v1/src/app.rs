@@ -1252,12 +1252,7 @@ impl DeckApp {
     fn new_local_shell(window: &mut Window, cx: &mut Context<Self>, initialize: bool) -> Self {
         let workspaces_path = prefs::workspaces_path();
         let layouts_path = prefs::layouts_path();
-        let fallback = std::env::current_dir()
-            .ok()
-            .filter(|dir| dir.is_dir())
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let mut workspaces = WorkspaceSet::load_or_default(&workspaces_path, fallback);
+        let mut workspaces = WorkspaceSet::load_or_default(&workspaces_path, default_local_root());
         workspaces.validate_active();
         let layouts = LayoutStore::load(&layouts_path);
         let mut app = Self::assemble(
@@ -9523,6 +9518,19 @@ fn settings_view() -> Settings {
                     shortcut_item(tr("保存（编辑器内）"), "Ctrl+S"),
                 ])),
         )
+}
+
+/// The workspace opened when no saved state exists: the user's home directory
+/// on every platform.
+///
+/// Launching the app from another directory (a shell in `System32`, an IDE, a
+/// shortcut with a different start-in) must not silently make that directory
+/// the workspace. `~` is the one path that is always meaningful.
+fn default_local_root() -> PathBuf {
+    dirs::home_dir()
+        .filter(|dir| dir.is_dir())
+        .or_else(|| std::env::current_dir().ok().filter(|dir| dir.is_dir()))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 const SYSTEM_FONT: &str = "系统默认";
