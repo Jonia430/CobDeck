@@ -30,7 +30,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
-    menu::{ContextMenuExt as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
     scroll::ScrollableElement as _,
     setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
@@ -563,6 +563,37 @@ where
         .on_click(move |_, window, cx| action(window, cx))
 }
 
+/// The workspace-area actions shared by the sidebar header `+` dropdown and
+/// the blank-area right-click menu: new workspace, new group and SSH.
+fn workspace_area_menu(menu: PopupMenu, weak: WeakEntity<DeckApp>) -> PopupMenu {
+    let new_workspace = weak.clone();
+    let new_group = weak.clone();
+    let ssh = weak;
+    menu.item(menu_action(
+        "新建工作区…",
+        true,
+        move |window, cx| {
+            let weak = new_workspace.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |this, cx| this.open_add_workspace(window, cx));
+            });
+        },
+    ))
+    .item(menu_action("新建分组…", true, move |window, cx| {
+        let weak = new_group.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| this.begin_new_group(None, window, cx));
+        });
+    }))
+    .item(PopupMenuItem::separator())
+    .item(menu_action("连接 SSH…", true, move |window, cx| {
+        let weak = ssh.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| this.open_ssh_form(window, cx));
+        });
+    }))
+}
+
 fn search_status(space: &Space, mode: SearchMode) -> SharedString {
     if space.search.query.is_empty() {
         return "输入查询开始搜索".into();
@@ -827,7 +858,6 @@ enum PromptKind {
 /// a gpui-kit `InputState`; the shell validates and runs the action.
 struct PromptState {
     title: SharedString,
-    hint: SharedString,
     kind: PromptKind,
     input: Entity<InputState>,
     error: Option<SharedString>,
@@ -2710,8 +2740,21 @@ impl DeckApp {
         }
         space.backend_connecting = true;
         let host_generation = self.host_generation;
+        // `RemoteFs::connect` opens an SFTP channel with `tokio::time::timeout`,
+        // which panics on GPUI's executor (no Tokio reactor). The connect runs
+        // on the process runtime and only its result comes back here.
+        let connect_root = root.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let _ = tx
+                .send(Backend::connect_remote(control, connect_root).await)
+                .await;
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let backend = match Backend::connect_remote(control, root.clone()).await {
+            let Ok(connected) = rx.recv().await else {
+                return;
+            };
+            let backend = match connected {
                 Ok(backend) => backend,
                 Err(error) => {
                     let _ = this.update_in(cx, |this, window, cx| {
@@ -5149,7 +5192,6 @@ impl DeckApp {
         );
         self.prompt = Some(PromptState {
             title: title.into(),
-            hint: hint.into(),
             kind,
             input,
             error: None,
@@ -7157,42 +7199,53 @@ impl DeckApp {
             self.workspace_rows(cx)
         };
 
-        Sidebar::<SidebarMenu>::new("v1-workspaces")
-            .collapsible(SidebarCollapsible::Icon)
-            .collapsed(self.sidebar_collapsed)
-            .header(
-                SidebarHeader::new().child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(Label::new("工作区").text_xs().text_color(muted))
-                        .child(
-                            Button::new("v1-add-workspace")
+        let menu_weak = cx.entity().downgrade();
+        let header_weak = menu_weak.clone();
+        let blank_weak = menu_weak;
+        // The product entry rule puts SSH in the workspace header `+` menu and
+        // in the workspace list's blank-area right-click menu, with the
+        // command palette as the third path (CLAUDE.md, "SSH entry").
+        div()
+            .h_full()
+            .flex_shrink_0()
+            .context_menu(move |menu, _window, _cx| workspace_area_menu(menu, blank_weak.clone()))
+            .child(
+                Sidebar::<SidebarMenu>::new("v1-workspaces")
+                    .collapsible(SidebarCollapsible::Icon)
+                    .collapsed(self.sidebar_collapsed)
+                    .header(
+                        SidebarHeader::new().child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(Label::new("工作区").text_xs().text_color(muted))
+                                .child(
+                                    Button::new("v1-add-workspace")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Plus)
+                                        .tooltip("新建工作区 / 分组，或连接 SSH")
+                                        .dropdown_menu(move |menu, _window, _cx| {
+                                            workspace_area_menu(menu, header_weak.clone())
+                                        }),
+                                ),
+                        ),
+                    )
+                    .child(SidebarMenu::new().children(rows))
+                    // The rail bottom stays Settings only.
+                    .footer(
+                        SidebarFooter::new().child(
+                            Button::new("v1-settings-footer")
                                 .ghost()
-                                .xsmall()
-                                .icon(IconName::Plus)
+                                .small()
+                                .icon(IconName::Settings)
+                                .label("设置")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_add_workspace(window, cx);
+                                    this.open_settings(window, cx);
                                 })),
                         ),
-                ),
-            )
-            .child(SidebarMenu::new().children(rows))
-            // The rail bottom stays Settings only; SSH is reached from the
-            // command palette (and later the workspace header menu), matching
-            // the product entry rule in CLAUDE.md.
-            .footer(
-                SidebarFooter::new().child(
-                    Button::new("v1-settings-footer")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Settings)
-                        .label("设置")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_settings(window, cx);
-                        })),
-                ),
+                    ),
             )
     }
 
@@ -8439,14 +8492,12 @@ impl DeckApp {
     fn prompt_card(&self, cx: &mut Context<Self>) -> AnyElement {
         let bg = cx.theme().background;
         let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
         let Some(prompt) = &self.prompt else {
             return div().into_any_element();
         };
         let input = prompt.input.clone();
         let title = prompt.title.clone();
-        let hint = prompt.hint.clone();
         let error = prompt.error.clone();
         v_flex()
             .id("v1-prompt-card")
@@ -8475,7 +8526,6 @@ impl DeckApp {
                     ),
             )
             .child(Input::new(&input))
-            .child(Label::new(hint).text_xs().text_color(muted))
             .children(error.map(|error| Label::new(error).text_xs().text_color(danger)))
             .child(
                 h_flex()

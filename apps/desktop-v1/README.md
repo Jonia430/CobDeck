@@ -25,7 +25,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 终端/分屏 | 真实本地 PTY（`cob-session`）；`cob-layout` 递归 pane 树支持左/右/上/下分屏、关闭、拖动分隔条、标题区拖动交换和 zoom；不可变 `Frame` 渲染（`cob-terminal-ui`） |
 | 输入 | 普通按键、方向键/功能键、IME 提交（走 `ElementInputHandler`）、Ctrl+Shift+V 粘贴、滚轮回滚 / alternate-screen 滚轮 |
 | 工作区 | 本地目录列表，新建（输入路径）、切换、持久化到 `workspaces.json`；右键重命名/删除/分组/移动到新窗口；分组行可展开、新建工作区与解散；远程窗口的目录列表与布局存放在 `remote/<user>@<host>-<port>/` |
-| SSH / 远程 | 命令面板 “连接 SSH…”：主机/端口/用户名 + 密码、私钥或 OneKey 认证 + 信任新主机密钥；默认每台主机独立窗口，`multi_host_window` 开启时远程窗口可加入多台主机（侧栏主机行、后台状态点、断开/关闭全部/移动到新窗口）；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态/暂存/diff、文件名与内容搜索；密码、私钥口令和 OneKey 经 DPAPI 保存，后台主机可自动重连，`last-session.json` 在下次启动恢复上次窗口 |
+| SSH / 远程 | “连接 SSH…” 有三处入口：侧栏头部 `+` 下拉、侧栏空白处右键、命令面板；表单支持主机/端口/用户名 + 密码、私钥或 OneKey 认证 + 信任新主机密钥；默认每台主机独立窗口，`multi_host_window` 开启时远程窗口可加入多台主机（侧栏主机行、后台状态点、断开/关闭全部/移动到新窗口）；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态/暂存/diff、文件名与内容搜索；密码、私钥口令和 OneKey 经 DPAPI 保存，后台主机可自动重连，`last-session.json` 在下次启动恢复上次窗口 |
 | 标签页 | 新建 / 关闭 / 切换；关闭标签会结束对应 shell；进程退出后可“重新启动” |
 | FILES / Dock | FILES/SEARCH/GIT 使用 gpui-kit `DockArea`：可折叠、可调整宽度、重启恢复可见性与宽度；内容仍是真实 `cob-*` 数据 |
 | FILES 操作 | 右键新建文件/目录、复制/剪切/粘贴、重命名、复制到…、删除；拖放移动、`Ctrl` 拖放复制；本机优先回收站，远程/不可回收时确认永久删除；最近 20 条操作可撤销；目标下有脏缓冲时拒绝删除/撤销 |
@@ -44,7 +44,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 状态栏 | 分支、工作区、标签数、活动 pane 的 Agent 名称与状态 |
 | Agent 状态 | 复用 0.x 的 `cob-agent`/`cob-session` 进程探测与 `finished_unread`；标签状态点（红阻塞 > 绿完成未读 > 黄工作脉动 > 灰安静）、后台完成通知、访问工作区即已读；隐藏 pane 不再构建帧；远程 pane 通过自身 SSH 控制通道探测远端进程、Agent 版本与 shell cwd |
 | 状态动效 | 900 ms/80 ms 脉动；`COBDECK_FORCE_SOFTWARE` 降到 150 ms 采样；`COBDECK_REDUCE_MOTION` 或设置开关完全关闭；状态点是独立实体，脉动只重绘点 |
-| 右键菜单 | 标签栏右键：新建标签、关闭当前标签、向右/向下分屏 |
+| 右键菜单 | 侧栏头部 `+` 下拉与侧栏空白处右键：新建工作区、新建分组、连接 SSH；标签栏右键：新建标签、关闭当前标签、向右/向下分屏 |
 | 快捷键 | `Ctrl+Shift+P` 命令面板、`Ctrl+Shift+T` 新标签、`Ctrl+Shift+W` 关标签、`Ctrl+Shift+E` 右侧面板、`Ctrl+Shift+B` 侧栏、`Ctrl+Shift+O` 设置、`Ctrl+Shift+R` 刷新；`Ctrl+Alt+Shift+方向键` 四向分屏、`Ctrl+Alt+Shift+W` 关窗格、`Ctrl+Alt+Tab` 切换窗格 |
 
 ## 组件
@@ -57,7 +57,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 
 ```text
 apps/desktop-v1
-  src/main.rs          入口：初始化日志、gpui-kit、主题、快捷键、窗口
+  src/main.rs          入口：panic 日志、init 日志、gpui-kit、主题、快捷键、窗口
   src/app.rs           工作区 / 标签 / dock / 命令面板 / 关闭保护 / 设置 / 状态栏
   src/backend.rs       本地与 SFTP 文件后端的统一入口（list/read/write/stat/find）
   src/remote.rs        SSH 表单数据、连接与登录目录/登录 shell 探测、远程窗口身份
@@ -67,7 +67,7 @@ apps/desktop-v1
   src/terminal_pane.rs 一个真实 shell（本地 PTY 或 SSH）：帧消费、按键、IME、滚轮、resize
   src/editor.rs        文件标签：gpui-kit `Editor` / `EditorState` + 保存/冲突/外部改动 + Markdown 预览/图片
   src/editor_model.rs  每个缓冲的磁盘基线：dirty、etag、编码、行尾（纯函数 + 单测）
-  src/diff_pane.rs     Git diff 标签：gpui-kit `Diff` 显示 + `cob-git` hunk 暂存/撤销/丢弃
+  src/diff_pane.rs     Git diff 标签：`cob-git::unified_patch` → gpui-kit `Diff` 只读显示
   src/markdown.rs      Markdown 预览桥接：图片重写（仅工作区内本地文件）与纯函数单测
   src/file_ops.rs      FILES 剪贴板、撤销栈、名称/相对路径校验（纯函数 + 单测）
   src/search_model.rs  SEARCH 内容命中的分组模型（本地/远程共用，含单测）
@@ -114,7 +114,7 @@ crates/cob-terminal-ui
 本阶段在无交互桌面的 Linux 环境完成，真实窗口回归待 Windows 补做。
 
 - **diff 数据一致**：显示补丁由 `cob_git::unified_patch` 从 `cob-git::FileDiff` 生成，新增 5 个单测覆盖修改/新增/删除/多 hunk/无改动；`cargo test -p cob-git` 73 项全绿。
-- **hunk 操作**：暂存/取消暂存走 `apply_index_hunk_patch`；丢弃走 `revert_worktree_hunk` / `revert_index_hunk`，成功后保留正向补丁供“撤销上一次丢弃”；冲突文件检测来自 `GitRepo::status` 并禁用操作。
+- **hunk 操作**：按 2026-12-04 的决定暂不移植；diff 标签只读直用 gpui-kit `Diff`（文件头、折叠、上下文展开、选区复制、键盘滚动），暂存/取消暂存全部与提交仍在 GIT 面板。
 - **GIT 面板**：按 staged/unstaged 分成两段，点击行通过 `open_diff` 打开对应侧（已存在则聚焦并刷新）。
 - **持久化**：`PaneRecord` 新增可选 `staged` / `orig_path` 与 `PaneKind::Diff`，旧布局文件仍可加载。
 - **Markdown/图片/二进制**：预览走 `TextView`，图片重写与“不发起网络请求”由 `markdown.rs` 的纯函数保证（含本地/越界/符号链接/代码块单测）；图片文件直接渲染，非图片二进制显示提示。
@@ -176,6 +176,13 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 - **文件夹选择器**：“添加工作区”弹层直接浏览当前远程 SFTP 目录，支持进入子目录、上一级、刷新和“使用此目录”；仍可手动输入绝对路径。
 - **自动化**：workspace check、fmt、严格 clippy、48 项 v1 单测、分层检查、3 项 `ssh_e2e` 与 1 项 `sftp_e2e` 通过。
 - **验证边界**：仍需真实 SSH 主机验证 known_hosts、私钥口令、OneKey、远程 diff、图片缓存、恢复与断线重连。
+
+## 验证记录（2026-12-04，SSH 入口与连接崩溃修复）
+
+- **SSH 入口**：侧栏头部 `+` 是下拉菜单（新建工作区 / 新建分组 / 连接 SSH…），侧栏工作区列表空白处右键提供同一组动作，命令面板保留；截图验证了菜单展开、新建分组对话框和空白处右键菜单。
+- **连接崩溃**：从命令面板连接真实主机时进程以 `0xc0000409` 退出。根因是 `connect_remote_backend` 在 GPUI 的 executor 里直接 `await Backend::connect_remote`；`RemoteFs::connect` 内部的 `tokio::time::timeout` 需要 Tokio reactor，而 GPUI executor 没有，panic 后不可 unwind，直接 abort。现把连接放到 `runtime::runtime()`，结果经 `async_channel` 回传（`app.rs` 的 `connect_remote_backend`）；用保存的会话在启动恢复路径复现，修复后运行 60 s 无 panic。
+- **panic 日志**：`main` 安装 panic hook，把消息与 backtrace 追加到状态目录的 `panic.log`（Windows GUI 子系统没有可用的 stderr）。
+- **自动化**：`cargo fmt --all -- --check`、`cargo clippy -p cobdeck-v1 --no-deps -- -D warnings`、`cargo test -p cobdeck-v1`（48 项）、`check-layers.ps1` 通过。
 
 ## 尚未实现（明确的 1.0 边界）
 

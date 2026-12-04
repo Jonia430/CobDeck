@@ -34,6 +34,33 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Bounds, WindowBounds, WindowOptions, px, size};
 
+/// A panic on GPUI's executor is non-unwinding and aborts the process, so
+/// stderr is gone for a `windows_subsystem = "windows"` build. Record the
+/// message and backtrace in the state directory before the abort.
+fn install_panic_hook() {
+    let path = prefs::ensure_state_dir().join("panic.log");
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write as _;
+        let message = format!("{info}");
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        eprintln!("{message}\n{backtrace}");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let seconds = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(
+                file,
+                "=== panic at unix {seconds} ===\n{message}\n{backtrace}\n"
+            );
+        }
+    }));
+}
+
 /// Logs go to the 1.0 state directory, never the 0.x installation's log.
 fn init_logging() {
     let path = prefs::ensure_state_dir().join(format!("{}-v1.log", cob_brand::SLUG));
@@ -54,6 +81,7 @@ fn init_logging() {
 }
 
 fn main() {
+    install_panic_hook();
     init_logging();
     image_cache::prune(&image_cache::dir(), image_cache::MAX_AGE);
     gpui_kit::application()
