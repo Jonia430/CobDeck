@@ -199,7 +199,20 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 - **光标形状/闪烁**：按 `frame.cursor.shape` 绘制 Block/Underline/Beam，未聚焦 pane 画空心块；程序请求闪烁且 pane 聚焦时按 600 ms 周期重绘，稳定光标不重绘。
 - **复制即选**：设置“外观 → 复制即选”开启后，拖选、双击选词、三击选行结束时把文本放入剪贴板；单击仍只定位光标。
 - **字体与缩放**：设置“终端字体”从常用等宽字体中选择（默认跟随 gpui-kit 主题等宽字体）；`Ctrl+=`/`Ctrl+-`/`Ctrl+0` 与 `Ctrl+滚轮` 调整终端字号（运行期偏移，不写入设置，与 ELYTerminal 一致）。
-- **验证**：`cargo test -p cob-terminal-ui`（19 项）、`cargo test -p cobdeck-v1`（48 项）、`cargo test -p cobdeck terminal_view`（35 项）、`cobdeck-v1` 严格 clippy、`check-layers` 通过；真实窗口在 PowerShell 提示行拖选后出现蓝色选区（`target\v1-p3-smoke\selected3.png`），`Ctrl+F` 输入 `PS` 后显示 `1/1` 且匹配文本高亮（`target\v1-p3-smoke4\crop.png`）。点击定位/闪烁的自动复测受本机 IME 与 SendKeys 影响未完成，列入真实窗口回归。
+- **验证**：`cargo test -p cob-terminal-ui`（19 项）、`cargo test -p cobdeck-v1`（48 项）、`cargo test -p cobdeck terminal_view`（35 项）、`cobdeck-v1` 严格 clippy、`check-layers` 通过；真实窗口在 PowerShell 提示行拖选后出现蓝色选区（`target\v1-p3-smoke\selected3.png`），`Ctrl+F` 输入 `PS` 后显示 `1/1` 且匹配文本高亮（`target\v1-p3-smoke4\crop.png`）。
+
+### 真实窗口回归（2026-12-04）
+
+用隔离状态目录的真实实例 + `target\regression\` 下的输入探针（WM_CHAR 绕过 IME）逐项验证：
+
+- **点击定位**：输入 `echo abcdef` 后在行中间点击并输入 `X`，输出为 `abcdeXf`，光标确实移到点击列。
+- **搜索跳转**：生成 7 个匹配，`Ctrl+F` 输入后显示 `1/7`，`Enter` 后变成 `2/7`。
+- **复制即选**：开启设置后拖选 `match 1`，剪贴板内容恰好为 `match 1`（测试后恢复原剪贴板）。
+- **光标闪烁**：程序发送 DECSCUSR 1 后，250 ms 间隔连拍 4 帧得到交替两种光标状态。
+- **鼠标上报**：探针收到 SGR 按下/释放序列 `<1b><5b><3c>0;27;15M` 与 `...m`。
+- **alternate screen 滚轮**：探针收到 `ESC[A`（上）与 `ESC[B`（下），即 alternateScroll 行为。
+- **缩放**：`Ctrl+=` 两次后提示行字号变大。
+- **未验证**：链接的实际打开（会拉起系统浏览器，回归时不执行）；`less` 不可用，alternate screen 用 Python 探针代替。
 
 ## 验证记录（2026-12-04，ELY 风格顶栏与右侧面板）
 
