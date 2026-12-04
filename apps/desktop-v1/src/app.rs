@@ -20,13 +20,12 @@ use cob_ssh::{SshAuth, SshConfig, SshSession};
 use cob_workspace::{SidebarNode, WorkspaceSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+    TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     command::{Command, CommandItem, CommandState},
     dialog::DialogFooter,
-    dock::{DockArea, DockEvent, DockPlacement, DockSkin, panel_handle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -149,6 +148,14 @@ impl ToolKind {
             Self::Files => "cobdeck-v1-files",
             Self::Search => "cobdeck-v1-search",
             Self::Git => "cobdeck-v1-git",
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Files => 0,
+            Self::Search => 1,
+            Self::Git => 2,
         }
     }
 }
@@ -295,6 +302,13 @@ struct SplitDrag {
     tab_id: String,
     split_id: String,
 }
+
+/// Dragging the right dock's leading edge. Width comes from the row bounds,
+/// like every other splitter in the shell.
+#[derive(Clone)]
+struct DockDrag;
+
+const MIN_TOOL_WIDTH: f32 = 220.0;
 
 static LAYOUT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -1107,8 +1121,10 @@ pub struct DeckApp {
     /// flat per-host state compares it and drops itself.
     host_generation: u64,
     root_focus: FocusHandle,
-    tool_dock: Option<Entity<DockArea>>,
     tool_panels: Vec<Entity<ToolPanel>>,
+    /// The right panel's visible tab. Runtime-only; the panel always opens on
+    /// FILES.
+    tool_tab: ToolKind,
     tool_width: f32,
     tool_visible: bool,
     /// One status-dot entity per workspace row and per tab, created outside
@@ -1173,7 +1189,6 @@ pub struct DeckApp {
     _commit_sub: Subscription,
     _prefs_sub: Subscription,
     _activation_sub: Subscription,
-    _tool_sub: Option<Subscription>,
     /// When the window size was last sampled; the platform is read at a
     /// readable rate instead of once per frame.
     last_window_size_check: Instant,
@@ -1234,7 +1249,7 @@ impl DeckApp {
         );
         app.reconcile_marks(cx);
         if initialize {
-            app.init_tool_dock(window, cx);
+            app.init_tool_dock(cx);
             let active = app.active_ws.clone();
             app.activate_workspace(&active, window, cx);
         }
@@ -1244,11 +1259,11 @@ impl DeckApp {
     /// Start the local shell of a window that was waiting on a remote
     /// restore. Called once, after the restore fails or is cancelled.
     fn ensure_local_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tool_dock.is_some() {
+        if !self.tool_panels.is_empty() {
             return;
         }
         self.reconcile_marks(cx);
-        self.init_tool_dock(window, cx);
+        self.init_tool_dock(cx);
         let active = self.active_ws.clone();
         self.activate_workspace(&active, window, cx);
     }
@@ -2221,7 +2236,7 @@ impl DeckApp {
             );
         }
         app.reconcile_marks(cx);
-        app.init_tool_dock(window, cx);
+        app.init_tool_dock(cx);
         let active = app.active_ws.clone();
         app.activate_workspace(&active, window, cx);
         app.record_last_session();
@@ -2275,7 +2290,7 @@ impl DeckApp {
         // must recompute it or a hidden pane's session stays frame-paused and
         // the inherited active tab paints blank.
         app.sync_pane_visibility(cx);
-        app.init_tool_dock(window, cx);
+        app.init_tool_dock(cx);
         app.refresh_tool_panels(cx);
         app.refresh_git(cx);
         app.focus_active_tab(window, cx);
@@ -2328,7 +2343,7 @@ impl DeckApp {
             Self::resubscribe_space(space, id, window, cx);
         }
         app.reconcile_marks(cx);
-        app.init_tool_dock(window, cx);
+        app.init_tool_dock(cx);
         app.activate_workspace(&active_ws, window, cx);
         app.refresh_tool_panels(cx);
         app.sync_pane_visibility(cx);
@@ -2402,8 +2417,8 @@ impl DeckApp {
             active_host_error: None,
             host_generation: 0,
             root_focus: cx.focus_handle(),
-            tool_dock: None,
             tool_panels: Vec::new(),
+            tool_tab: ToolKind::Files,
             tool_width: layouts.tool.width,
             tool_visible: layouts.tool.visible,
             workspace_marks: HashMap::new(),
@@ -2441,7 +2456,6 @@ impl DeckApp {
             _commit_sub: commit_sub,
             _prefs_sub: prefs_sub,
             _activation_sub: activation_sub,
-            _tool_sub: None,
             last_window_size_check: Instant::now(),
             last_window_size: None,
             last_window_save: Instant::now(),
@@ -3571,7 +3585,6 @@ impl DeckApp {
         if self.layouts_path.as_os_str().is_empty() {
             return;
         }
-        self.sync_tool_state(cx);
         let mut workspaces = std::collections::BTreeMap::new();
         for (id, space) in &self.spaces {
             let mut panes = std::collections::BTreeMap::new();
@@ -3619,17 +3632,6 @@ impl DeckApp {
         {
             Ok(()) => self.removed_layouts.clear(),
             Err(error) => log::warn!("1.0 layouts: save failed: {error}"),
-        }
-    }
-
-    fn sync_tool_state(&mut self, cx: &App) {
-        if let Some(area) = &self.tool_dock {
-            let area = area.read(cx);
-            self.tool_width = area
-                .dock_size(DockPlacement::Right)
-                .map(f32::from)
-                .unwrap_or(self.tool_width);
-            self.tool_visible = area.is_dock_open(DockPlacement::Right);
         }
     }
 
@@ -6701,18 +6703,23 @@ impl DeckApp {
         Some(div().flex_shrink_0().child(mark).into_any_element())
     }
 
-    fn toggle_tool_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(area) = self.tool_dock.clone() else {
-            return;
-        };
-        area.update(cx, |area, cx| {
-            area.toggle_dock(DockPlacement::Right, window, cx);
-        });
-        self.sync_tool_state(cx);
+    fn toggle_tool_dock(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.tool_visible = !self.tool_visible;
         if !self.tool_visible {
             self.cancel_search();
         }
         self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    fn set_tool_tab(&mut self, kind: ToolKind, cx: &mut Context<Self>) {
+        if self.tool_tab == kind {
+            return;
+        }
+        if self.tool_tab == ToolKind::Search {
+            self.cancel_search();
+        }
+        self.tool_tab = kind;
         cx.notify();
     }
 }
@@ -6851,7 +6858,7 @@ impl DeckApp {
     /// The startup window while the saved remote host reconnects. Success
     /// replaces this window with the remote one; Cancel keeps the local shell
     /// that is already built underneath.
-    fn restoring_overlay(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn restoring_overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(startup) = &self.startup_remote else {
             return div().into_any_element();
         };
@@ -6864,7 +6871,7 @@ impl DeckApp {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.title_bar(cx))
+            .child(self.title_bar(window, cx))
             .child(
                 v_flex()
                     .flex_1()
@@ -6911,6 +6918,7 @@ impl Render for DeckApp {
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
         self.remember_window_size(window, cx);
+        let dock_entity = cx.entity();
 
         let mut root = v_flex()
             .size_full()
@@ -6981,11 +6989,25 @@ impl Render for DeckApp {
             .on_action(cx.listener(|this, _: &SaveFile, window, cx| {
                 this.save_active_editor(window, cx);
             }))
-            .child(self.title_bar(cx))
+            .child(self.title_bar(window, cx))
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
+                    .on_drag_move::<DockDrag>(move |event, _window, cx| {
+                        let width = f32::from(
+                            event.bounds.origin.x + event.bounds.size.width
+                                - event.event.position.x,
+                        );
+                        let max = (f32::from(event.bounds.size.width) * 0.6).max(MIN_TOOL_WIDTH);
+                        let next = width.clamp(MIN_TOOL_WIDTH, max);
+                        dock_entity.update(cx, |this, cx| {
+                            if (this.tool_width - next).abs() > 0.5 {
+                                this.tool_width = next;
+                                cx.notify();
+                            }
+                        });
+                    })
                     .child(self.sidebar(window, cx))
                     .child(
                         v_flex()
@@ -7039,32 +7061,212 @@ enum Overlay {
 }
 
 impl DeckApp {
-    fn title_bar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let primary = cx.theme().primary;
+    fn title_bar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let border = theme.border;
+        let bg = theme.title_bar;
+        let dark = cx.global::<Prefs>().mode() == gpui_kit::component::ThemeMode::Dark;
         let current = self
             .workspaces
             .get(&self.active_ws)
             .map(|workspace| workspace.root_display())
             .unwrap_or_default();
+        let sidebar_toggle = SidebarToggleButton::new()
+            .collapsed(self.sidebar_collapsed)
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.sidebar_collapsed = !this.sidebar_collapsed;
+                cx.notify();
+            }));
 
-        TitleBar::new().child(
-            h_flex()
-                .flex_1()
-                .gap_2()
-                .items_center()
-                .child(Icon::new(IconName::SquareTerminal).text_color(primary))
-                .child(Label::new("CobDeck").text_sm().font_semibold())
-                .child(Label::new("1.0").text_xs().text_color(muted))
-                .child(div().w(px(1.0)).h(px(14.0)).bg(cx.theme().border))
-                .children(
-                    self.active_host
-                        .as_ref()
-                        .map(|host| Label::new(host.label()).text_xs().text_color(primary)),
-                )
-                .child(Label::new(current).text_xs().text_color(muted))
-                .child(div().flex_1()),
-        )
+        // The window buttons are plain control areas: on Windows the OS
+        // answers HTCLOSE / HTMINBUTTON / HTMAXBUTTON, which preserves snap
+        // layouts and the close-request hook. Other platforms get a click.
+        let hover_fg = theme.foreground;
+        let hover_bg = theme.secondary;
+        let danger = theme.danger;
+        let danger_fg = theme.danger_foreground;
+        let minimize = div()
+            .id("v1-window-minimize")
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(46.0))
+            .h_full()
+            .window_control_area(gpui_kit::WindowControlArea::Min)
+            .text_color(muted)
+            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+            .when(!cfg!(target_os = "windows"), |this| {
+                this.on_click(|_, window, _| window.minimize_window())
+            })
+            .child(Icon::new(IconName::WindowMinimize).small());
+        let maximize = div()
+            .id("v1-window-maximize")
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(46.0))
+            .h_full()
+            .window_control_area(gpui_kit::WindowControlArea::Max)
+            .text_color(muted)
+            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+            .when(!cfg!(target_os = "windows"), |this| {
+                this.on_click(|_, window, _| window.zoom_window())
+            })
+            .child(
+                Icon::new(if window.is_maximized() {
+                    IconName::WindowRestore
+                } else {
+                    IconName::WindowMaximize
+                })
+                .small(),
+            );
+        let close = div()
+            .id("v1-window-close")
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(46.0))
+            .h_full()
+            .window_control_area(gpui_kit::WindowControlArea::Close)
+            .text_color(muted)
+            .hover(move |s| s.bg(danger).text_color(danger_fg))
+            .when(!cfg!(target_os = "windows"), |this| {
+                this.on_click(|_, window, _| window.remove_window())
+            })
+            .child(Icon::new(IconName::WindowClose).small());
+
+        // ELY-style top bar: the tab strip carries only tabs; every action
+        // lives here. Only the empty middle is a caption area (`HTCAPTION` on
+        // Windows), so the window drags there while the button groups stay
+        // ordinary client hits. `TitleBar` cannot do this: its drag area wraps
+        // the children and swallows every press, and `start_window_move` is a
+        // no-op on Windows.
+        div()
+            .id("v1-title-bar")
+            .relative()
+            .flex()
+            .items_center()
+            .h(px(34.0))
+            .w_full()
+            .flex_shrink_0()
+            .bg(bg)
+            .border_b_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .relative()
+                    .h_full()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .pl_2()
+                    // macOS draws its traffic lights at the leading edge.
+                    .when(cfg!(target_os = "macos"), |this| this.pl(px(80.0)))
+                    .child(
+                        h_flex()
+                            .occlude()
+                            .h_full()
+                            .gap_1()
+                            .items_center()
+                            .child(sidebar_toggle),
+                    )
+                    // The brand, path and empty middle are the only caption
+                    // area. Windows answers HTCAPTION for this hitbox alone,
+                    // so the window drags here while the button groups stay
+                    // clickable client area. (`Window::start_window_move` is a
+                    // no-op on Windows, and a Drag area over the whole bar
+                    // would swallow the buttons' presses.)
+                    .child(
+                        div()
+                            .id("v1-title-drag")
+                            .flex()
+                            .flex_1()
+                            .h_full()
+                            .items_center()
+                            .gap_1()
+                            .window_control_area(gpui_kit::WindowControlArea::Drag)
+                            .child(div().w(px(1.0)).h(px(14.0)).mx_1().bg(border))
+                            .child(Icon::new(IconName::SquareTerminal).text_color(primary))
+                            .child(Label::new("CobDeck").text_xs().font_semibold())
+                            .children(
+                                self.active_host.as_ref().map(|host| {
+                                    Label::new(host.label()).text_xs().text_color(primary)
+                                }),
+                            )
+                            .child(Label::new(current).text_xs().text_color(muted)),
+                    )
+                    .child(
+                        h_flex()
+                            .occlude()
+                            .h_full()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("v1-palette")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Command)
+                                    .tooltip("命令面板（Ctrl+Shift+P）")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_palette(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("v1-theme")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if dark { IconName::Sun } else { IconName::Moon })
+                                    .tooltip("切换主题")
+                                    .on_click(cx.listener(|_this, _, _window, cx| {
+                                        prefs::update(cx, |prefs| {
+                                            prefs.theme = if prefs.mode()
+                                                == gpui_kit::component::ThemeMode::Light
+                                            {
+                                                "深色".into()
+                                            } else {
+                                                "浅色".into()
+                                            };
+                                        });
+                                    })),
+                            )
+                            .child(
+                                Button::new("v1-dock-toggle")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::PanelLeft)
+                                    .selected(self.tool_visible)
+                                    .tooltip("显示 / 隐藏右侧面板（Ctrl+Shift+E）")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_tool_dock(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("v1-settings")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Settings)
+                                    .tooltip("设置（Ctrl+Shift+O）")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings(window, cx);
+                                    })),
+                            ),
+                    )
+                    // macOS draws its own traffic lights; the other platforms
+                    // get the three window buttons here.
+                    .when(!cfg!(target_os = "macos"), |this| {
+                        this.child(div().w(px(8.0))).child(
+                            h_flex()
+                                .occlude()
+                                .h_full()
+                                .items_center()
+                                .child(minimize)
+                                .child(maximize)
+                                .child(close),
+                        )
+                    }),
+            )
     }
 
     /// The grouped workspace rows of the active host: ungrouped workspaces
@@ -7418,7 +7620,6 @@ impl DeckApp {
         let bg = cx.theme().tab_bar;
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
-        let dark = cx.theme().is_dark();
         let active_index = self
             .current_space()
             .and_then(|space| {
@@ -7554,76 +7755,16 @@ impl DeckApp {
                     }))
                     .children(tabs)
                     .suffix(
-                        h_flex()
-                            .px_2()
-                            .gap_1()
-                            .child(
-                                Button::new("v1-new-tab")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Plus)
-                                    .tooltip("新建终端（Ctrl+Shift+T）")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.new_tab(window, cx);
-                                    })),
-                            )
-                            .child(div().w(px(1.0)).h(px(18.0)).bg(border))
-                            .child(
-                                Button::new("v1-palette")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Command)
-                                    .tooltip("命令面板（Ctrl+Shift+P）")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_palette(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("v1-theme")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(if dark { IconName::Sun } else { IconName::Moon })
-                                    .tooltip("切换主题")
-                                    .on_click(cx.listener(|_this, _, _window, cx| {
-                                        prefs::update(cx, |prefs| {
-                                            prefs.theme = if prefs.mode()
-                                                == gpui_kit::component::ThemeMode::Light
-                                            {
-                                                "深色".into()
-                                            } else {
-                                                "浅色".into()
-                                            };
-                                        });
-                                    })),
-                            )
-                            .child(
-                                Button::new("v1-dock-toggle")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::PanelLeft)
-                                    .tooltip("显示 / 隐藏右侧面板（Ctrl+Shift+E）")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_tool_dock(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("v1-settings")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Settings)
-                                    .tooltip("设置（Ctrl+Shift+O）")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_settings(window, cx);
-                                    })),
-                            )
-                            .child(
-                                SidebarToggleButton::new()
-                                    .collapsed(self.sidebar_collapsed)
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.sidebar_collapsed = !this.sidebar_collapsed;
-                                        cx.notify();
-                                    })),
-                            ),
+                        h_flex().px_2().child(
+                            Button::new("v1-new-tab")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .tooltip("新建终端（Ctrl+Shift+T）")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.new_tab(window, cx);
+                                })),
+                        ),
                     ),
             )
     }
@@ -7988,16 +8129,90 @@ impl DeckApp {
         }
     }
 
-    fn tools(&self, _cx: &Context<Self>) -> AnyElement {
-        let Some(area) = &self.tool_dock else {
+    fn tools(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(panel) = self.tool_panels.get(self.tool_tab.index()).cloned() else {
             return div().into_any_element();
         };
-        div()
-            .w(px(self.tool_width))
+        let border = cx.theme().border;
+        let bg = cx.theme().tab_bar;
+        let handle = div()
+            .id("v1-dock-resize")
+            .occlude()
+            .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+            .w(px(5.0))
             .h_full()
             .flex_shrink_0()
-            .min_w_0()
-            .child(area.clone())
+            .border_l_1()
+            .border_color(border)
+            .on_drag(DockDrag, move |_drag, _, _, cx| {
+                cx.new(|_| PaneDragGhost {
+                    label: "Resize".into(),
+                })
+            })
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.persist_layouts(cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.persist_layouts(cx);
+                    cx.notify();
+                }),
+            );
+        let tab = |kind: ToolKind| {
+            Button::new(("v1-tool-tab", kind.index()))
+                .ghost()
+                .xsmall()
+                .label(kind.title())
+                .selected(self.tool_tab == kind)
+                .tooltip(match kind {
+                    ToolKind::Files => "文件",
+                    ToolKind::Search => "搜索",
+                    ToolKind::Git => "Git",
+                })
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.set_tool_tab(kind, cx);
+                }))
+        };
+
+        h_flex()
+            .h_full()
+            .flex_shrink_0()
+            .child(handle)
+            .child(
+                v_flex()
+                    .w(px(self.tool_width))
+                    .h_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .bg(bg)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_shrink_0()
+                            .justify_end()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(border)
+                            .child(tab(ToolKind::Files))
+                            .child(tab(ToolKind::Search))
+                            .child(tab(ToolKind::Git)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(panel),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -8067,47 +8282,19 @@ impl DeckApp {
         }
     }
 
-    fn init_tool_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Create the three right-dock panels once. The dock is the shell's own
+    /// tab strip and splitter: gpui-kit's `DockArea` always draws an ellipsis
+    /// menu whose only actions here (zoom, close) are either broken or
+    /// unwanted.
+    fn init_tool_dock(&mut self, cx: &mut Context<Self>) {
+        if !self.tool_panels.is_empty() {
+            return;
+        }
         let owner = cx.weak_entity();
-        let (area, _skin) = DockSkin::dock_area("v1-tools", Some(1), window, cx);
         for kind in [ToolKind::Files, ToolKind::Search, ToolKind::Git] {
             let panel = cx.new(|cx| ToolPanel::new(owner.clone(), kind, cx));
-            self.tool_panels.push(panel.clone());
-            let handle = panel_handle(panel);
-            area.update(cx, |area, cx| {
-                area.add_panel_view(
-                    handle,
-                    DockPlacement::Right,
-                    Some(px(self.tool_width)),
-                    window,
-                    cx,
-                );
-            });
+            self.tool_panels.push(panel);
         }
-        let width = self.tool_width;
-        let visible = self.tool_visible;
-        area.update(cx, |area, cx| {
-            area.set_dock_size(DockPlacement::Right, px(width), window, cx);
-            if !visible && area.is_dock_open(DockPlacement::Right) {
-                area.toggle_dock(DockPlacement::Right, window, cx);
-            }
-        });
-        let sub = cx.subscribe_in(
-            &area,
-            window,
-            |this, _area, event: &DockEvent, _window, cx| {
-                if matches!(event, DockEvent::LayoutChanged) {
-                    this.sync_tool_state(cx);
-                    if !this.tool_visible {
-                        this.cancel_search();
-                    }
-                    this.persist_layouts(cx);
-                    cx.notify();
-                }
-            },
-        );
-        self.tool_dock = Some(area);
-        self._tool_sub = Some(sub);
     }
 
     fn status_bar(&self, cx: &Context<Self>) -> impl IntoElement {

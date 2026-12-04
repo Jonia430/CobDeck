@@ -27,7 +27,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 工作区 | 本地目录列表，新建（输入路径）、切换、持久化到 `workspaces.json`；右键重命名/删除/分组/移动到新窗口；分组行可展开、新建工作区与解散；远程窗口的目录列表与布局存放在 `remote/<user>@<host>-<port>/` |
 | SSH / 远程 | “连接 SSH…” 有三处入口：侧栏头部 `+` 下拉、侧栏空白处右键、命令面板；表单支持主机/端口/用户名 + 密码、私钥或 OneKey 认证 + 信任新主机密钥；默认每台主机独立窗口，`multi_host_window` 开启时远程窗口可加入多台主机（侧栏主机行、后台状态点、断开/关闭全部/移动到新窗口）；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态/暂存/diff、文件名与内容搜索；密码、私钥口令和 OneKey 经 DPAPI 保存，后台主机可自动重连，`last-session.json` 在下次启动恢复上次窗口 |
 | 标签页 | 新建 / 关闭 / 切换；关闭标签会结束对应 shell；进程退出后可“重新启动” |
-| FILES / Dock | FILES/SEARCH/GIT 使用 gpui-kit `DockArea`：可折叠、可调整宽度、重启恢复可见性与宽度；内容仍是真实 `cob-*` 数据 |
+| FILES / 右侧面板 | FILES/SEARCH/GIT 是自绘的紧凑面板：顶部三个标签切换、拖动左边缘调整宽度、重启恢复宽度与可见性；没有 DockArea 的缩放/关闭省略号菜单。内容仍是真实 `cob-*` 数据 |
 | FILES 操作 | 右键新建文件/目录、复制/剪切/粘贴、重命名、复制到…、删除；拖放移动、`Ctrl` 拖放复制；本机优先回收站，远程/不可回收时确认永久删除；最近 20 条操作可撤销；目标下有脏缓冲时拒绝删除/撤销 |
 | SEARCH | “文件名 / 内容”两种模式：文件名走后台模糊查找；内容走 `cob-search`（查询变化即取消）或远程 `grep`，结果按文件分组并显示文件数/匹配数/截断/超时 |
 | GIT | 真实 `cob-git` 状态：分支、ahead/behind、“已暂存 / 更改”两段、“暂存全部”、 “取消暂存全部”、刷新；提交信息框（Enter 提交）、“提交 / 提交并推送”，失败保留消息 |
@@ -44,6 +44,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 状态栏 | 分支、工作区、标签数、活动 pane 的 Agent 名称与状态 |
 | Agent 状态 | 复用 0.x 的 `cob-agent`/`cob-session` 进程探测与 `finished_unread`；标签状态点（红阻塞 > 绿完成未读 > 黄工作脉动 > 灰安静）、后台完成通知、访问工作区即已读；隐藏 pane 不再构建帧；远程 pane 通过自身 SSH 控制通道探测远端进程、Agent 版本与 shell cwd |
 | 状态动效 | 900 ms/80 ms 脉动；`COBDECK_FORCE_SOFTWARE` 降到 150 ms 采样；`COBDECK_REDUCE_MOTION` 或设置开关完全关闭；状态点是独立实体，脉动只重绘点 |
+| 标题栏 | ELY 风格：左侧侧栏开关、品牌与路径；右侧命令面板、主题、右侧面板开关、设置，再往右是系统窗口按钮；标签行的末尾保留新建终端 `+` |
 | 右键菜单 | 侧栏头部 `+` 下拉与侧栏空白处右键：新建工作区、新建分组、连接 SSH；标签栏右键：新建标签、关闭当前标签、向右/向下分屏 |
 | 快捷键 | `Ctrl+Shift+P` 命令面板、`Ctrl+Shift+T` 新标签、`Ctrl+Shift+W` 关标签、`Ctrl+Shift+E` 右侧面板、`Ctrl+Shift+B` 侧栏、`Ctrl+Shift+O` 设置、`Ctrl+Shift+R` 刷新；`Ctrl+Alt+Shift+方向键` 四向分屏、`Ctrl+Alt+Shift+W` 关窗格、`Ctrl+Alt+Tab` 切换窗格 |
 
@@ -73,7 +74,7 @@ apps/desktop-v1
   src/search_model.rs  SEARCH 内容命中的分组模型（本地/远程共用，含单测）
   src/ui/              状态点实体、状态优先级规则与动效降级
   src/layout_store.rs  1.0 layouts.json schema（终端/编辑器/diff）、合并写入与单测
-  src/tool_panel.rs    DockArea 工具面板快照（FILES/SEARCH/GIT + 右键菜单/拖放/提交框）
+  src/tool_panel.rs    工具面板内容快照（FILES/SEARCH/GIT + 右键菜单/拖放/提交框）
   src/palette.rs       终端 ANSI 调色板（chrome 颜色来自 gpui-kit 主题）
   src/prefs.rs         1.0 状态目录与偏好持久化
 crates/cob-terminal-ui
