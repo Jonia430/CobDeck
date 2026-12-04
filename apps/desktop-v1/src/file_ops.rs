@@ -7,7 +7,7 @@
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
-use gpui_kit::{IntoElement, Render, SharedString, Window, div, px};
+use gpui_kit::{IntoElement, Render, SharedString, Window, div};
 
 /// Files copied or cut in the FILES panel.
 ///

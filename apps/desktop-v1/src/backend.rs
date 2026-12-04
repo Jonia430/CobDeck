@@ -110,6 +110,26 @@ impl Backend {
         }
     }
 
+    /// Raw bytes for a remote image preview. Local images already have a
+    /// readable absolute path and do not use this path.
+    pub(crate) fn read_remote_image(&self, path: &str) -> FsReply<Vec<u8>> {
+        match self {
+            Self::Local(_) => FsReply::Ready(Err(FsError::Unsupported(
+                "local images are read from their absolute path".to_string(),
+            ))),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move {
+                    fs.read_file(&path)
+                        .await
+                        .map(|file| file.bytes)
+                        .map_err(map_remote_error)
+                })
+            }
+        }
+    }
+
     pub(crate) fn write_file_encoded(
         &self,
         path: &str,

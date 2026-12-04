@@ -15,7 +15,7 @@ use gpui_kit::component::{
     input::{Input, InputState},
     label::Label,
     list::ListItem,
-    menu::{PopupMenu, PopupMenuItem},
+    menu::PopupMenuItem,
     tree::{Tree, TreeEntry, TreeState},
     v_flex,
 };

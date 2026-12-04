@@ -21,12 +21,19 @@ pub(crate) const DEFAULT_ROWS: u16 = 32;
 pub(crate) const SCROLLBACK: usize = 10_000;
 
 /// The values typed into the SSH form.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
+pub(crate) enum SshFormAuth {
+    Password { password: String },
+    Key { path: PathBuf, passphrase: String },
+    OneKey { password: String },
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct SshFormData {
     pub host: String,
     pub port: String,
     pub user: String,
-    pub password: String,
+    pub auth: SshFormAuth,
     /// Trust an unknown host key and append it to known_hosts.
     pub trust_new: bool,
 }
@@ -64,7 +71,15 @@ pub(crate) fn config_from_form(data: &SshFormData, fallback_known_hosts: PathBuf
         host: data.trimmed_host().to_string(),
         port: data.port_number(),
         user: data.trimmed_user().to_string(),
-        auth: SshAuth::Password(SecretString::new(data.password.clone())),
+        auth: match &data.auth {
+            SshFormAuth::Password { password } | SshFormAuth::OneKey { password } => {
+                SshAuth::Password(SecretString::new(password.clone()))
+            }
+            SshFormAuth::Key { path, passphrase } => SshAuth::Key {
+                path: expand_home(path),
+                passphrase: (!passphrase.is_empty()).then(|| SecretString::new(passphrase.clone())),
+            },
+        },
         cols: DEFAULT_COLS,
         rows: DEFAULT_ROWS,
         scrollback: SCROLLBACK,
@@ -75,6 +90,16 @@ pub(crate) fn config_from_form(data: &SshFormData, fallback_known_hosts: PathBuf
         // stay open indefinitely.
         inactivity_timeout: None,
     }
+}
+
+fn expand_home(path: &std::path::Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    path.to_path_buf()
 }
 
 /// Connect, then read `pwd` and the login shell in parallel so the window
@@ -165,5 +190,53 @@ impl RemoteWindow {
         } else {
             format!("{}@{}:{}", self.user, self.host, self.port)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(auth: SshFormAuth) -> SshFormData {
+        SshFormData {
+            host: "example.com".to_string(),
+            port: "2222".to_string(),
+            user: "deploy".to_string(),
+            auth,
+            trust_new: false,
+        }
+    }
+
+    #[test]
+    fn private_key_auth_keeps_the_path_and_optional_passphrase() {
+        let data = form(SshFormAuth::Key {
+            path: PathBuf::from("C:\\keys\\id_ed25519"),
+            passphrase: "secret".to_string(),
+        });
+        let config = config_from_form(&data, PathBuf::from("known_hosts"));
+
+        assert_eq!(config.port, 2222);
+        assert!(matches!(
+            config.auth,
+            SshAuth::Key {
+                ref path,
+                passphrase: Some(ref passphrase),
+            } if path == std::path::Path::new("C:\\keys\\id_ed25519")
+                && passphrase.as_str() == "secret"
+        ));
+    }
+
+    #[test]
+    fn one_key_resolves_to_password_auth_for_the_selected_account() {
+        let data = form(SshFormAuth::OneKey {
+            password: "secret".to_string(),
+        });
+        let config = config_from_form(&data, PathBuf::from("known_hosts"));
+
+        assert_eq!(config.user, "deploy");
+        assert!(matches!(
+            config.auth,
+            SshAuth::Password(ref password) if password.as_str() == "secret"
+        ));
     }
 }

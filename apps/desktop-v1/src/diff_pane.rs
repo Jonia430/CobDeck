@@ -10,9 +10,12 @@
 //! deliberately not reproduced here (see `docs/1.0-REFACTOR.md`, P5). If the
 //! native component is not enough, those actions can be added back later.
 
-use std::path::PathBuf;
+use std::time::Duration;
 
-use cob_git::GitRepo;
+use cob_git::{FileDiff, GitRepo};
+use cob_gitcmd::{PathPlatform, show_file};
+use cob_remote::{RemoteFs, RemoteFsError};
+use cob_ssh::SshControl;
 use gpui_kit::component::diff::{Diff, DiffFile, DiffState};
 use gpui_kit::component::{ActiveTheme as _, label::Label, v_flex};
 use gpui_kit::prelude::*;
@@ -20,8 +23,13 @@ use gpui_kit::{
     AnyElement, Context, Entity, Focusable as _, IntoElement, Render, SharedString, Window, div,
 };
 
+use crate::backend::Backend;
+use crate::runtime;
+
+const REMOTE_DIFF_LIMIT: usize = 2 * 1024 * 1024;
+
 pub struct DiffPane {
-    repo_root: PathBuf,
+    backend: Backend,
     path: String,
     orig_path: Option<String>,
     /// Whether the tab shows HEAD → index (staged) or index → working tree.
@@ -32,11 +40,13 @@ pub struct DiffPane {
     /// change is only a mode bit).
     empty: bool,
     error: Option<SharedString>,
+    /// Guards an older asynchronous remote read from replacing a newer load.
+    load_generation: u64,
 }
 
 impl DiffPane {
     pub fn new(
-        repo_root: PathBuf,
+        backend: Backend,
         path: String,
         orig_path: Option<String>,
         staged: bool,
@@ -49,7 +59,7 @@ impl DiffPane {
             .to_string()
             .into();
         let mut this = Self {
-            repo_root,
+            backend,
             path,
             orig_path,
             staged,
@@ -57,6 +67,7 @@ impl DiffPane {
             state: None,
             empty: false,
             error: None,
+            load_generation: 0,
         };
         this.load(cx);
         this
@@ -97,22 +108,67 @@ impl DiffPane {
         self.error = None;
         self.empty = false;
         self.state = None;
+        self.load_generation = self.load_generation.wrapping_add(1);
 
-        let repo = match GitRepo::new(&self.repo_root) {
-            Ok(repo) => repo,
-            Err(error) => {
-                self.error = Some(format!("无法打开 Git 仓库：{error}").into());
-                cx.notify();
-                return;
+        match &self.backend {
+            Backend::Local(fs) => {
+                let repo = match GitRepo::new(fs.root()) {
+                    Ok(repo) => repo,
+                    Err(error) => {
+                        self.error = Some(format!("无法打开 Git 仓库：{error}").into());
+                        cx.notify();
+                        return;
+                    }
+                };
+                match repo.file_diff(&self.path, self.orig_path.as_deref(), self.staged) {
+                    Ok(diff) => self.apply_diff(Some(diff), cx),
+                    Err(error) => {
+                        self.error = Some(format!("无法读取改动：{error}").into());
+                        cx.notify();
+                    }
+                }
             }
-        };
-        let diff = match repo.file_diff(&self.path, self.orig_path.as_deref(), self.staged) {
-            Ok(diff) => diff,
-            Err(error) => {
-                self.error = Some(format!("无法读取改动：{error}").into());
-                cx.notify();
+            Backend::Remote(_) => self.load_remote(cx),
+        }
+    }
+
+    fn load_remote(&mut self, cx: &mut Context<Self>) {
+        let generation = self.load_generation;
+        let backend = self.backend.clone();
+        let path = self.path.clone();
+        let orig_path = self.orig_path.clone();
+        let staged = self.staged;
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = load_remote_diff(backend, path, orig_path, staged).await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
                 return;
-            }
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.load_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(diff) => this.apply_diff(diff, cx),
+                    Err(error) => {
+                        this.error = Some(error.into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply_diff(&mut self, diff: Option<FileDiff>, cx: &mut Context<Self>) {
+        let Some(diff) = diff else {
+            self.empty = true;
+            cx.notify();
+            return;
         };
         if diff.binary {
             self.error = Some("二进制文件，无法显示文本 diff".into());
@@ -149,6 +205,88 @@ impl DiffPane {
         self.state = Some(cx.new(|cx| DiffState::new(files, cx)));
         cx.notify();
     }
+}
+
+async fn load_remote_diff(
+    backend: Backend,
+    path: String,
+    orig_path: Option<String>,
+    staged: bool,
+) -> Result<Option<FileDiff>, String> {
+    let remote = backend
+        .remote()
+        .cloned()
+        .ok_or_else(|| "远程 diff 缺少 SFTP 后端".to_string())?;
+    let old_path = orig_path.as_deref().unwrap_or(&path);
+    let (old, old_truncated) = remote_show(
+        remote.control(),
+        remote.root(),
+        staged.then_some("HEAD"),
+        old_path,
+    )
+    .await?;
+    let (new, new_truncated) = if staged {
+        remote_show(remote.control(), remote.root(), None, &path).await?
+    } else {
+        read_remote_working(&remote, &path).await?
+    };
+    Ok(Some(FileDiff::build(
+        &path,
+        orig_path.as_deref().unwrap_or(&path),
+        staged,
+        old.as_deref(),
+        new.as_deref(),
+        old_truncated || new_truncated,
+    )))
+}
+
+async fn remote_show(
+    control: &SshControl,
+    root: &str,
+    revision: Option<&str>,
+    path: &str,
+) -> Result<(Option<Vec<u8>>, bool), String> {
+    let command = show_file(root, revision, path, PathPlatform::Posix)
+        .map_err(|error| error.to_string())?
+        .shell(cob_session::posix_quote);
+    let output = control
+        .exec(&command, Duration::from_secs(15), REMOTE_DIFF_LIMIT)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    if output.timed_out || output.rejected {
+        return Err("读取远程 Git blob 超时或被拒绝".to_string());
+    }
+    let stderr = output.stderr_text();
+    if stderr.is_empty() {
+        let truncated = output.truncated || output.stdout.len() >= REMOTE_DIFF_LIMIT;
+        Ok((Some(output.stdout), truncated))
+    } else if remote_show_missing(&stderr) {
+        Ok((None, output.truncated))
+    } else {
+        Err(stderr)
+    }
+}
+
+async fn read_remote_working(
+    remote: &RemoteFs,
+    path: &str,
+) -> Result<(Option<Vec<u8>>, bool), String> {
+    match remote.read_file(path).await {
+        Ok(file) => {
+            let truncated = file.truncated || file.bytes.len() >= REMOTE_DIFF_LIMIT;
+            Ok((Some(file.bytes), truncated))
+        }
+        Err(RemoteFsError::NotFound(_)) => Ok((None, false)),
+        Err(RemoteFsError::TooLarge(_)) => Ok((None, true)),
+        Err(error) => Err(format!("{error:?}")),
+    }
+}
+
+fn remote_show_missing(stderr: &str) -> bool {
+    stderr.contains("does not exist")
+        || stderr.contains("exists on disk, but not in")
+        || stderr.contains("unknown revision")
+        || stderr.contains("not in the working tree")
 }
 
 impl Render for DiffPane {
@@ -202,5 +340,23 @@ impl Render for DiffPane {
         };
 
         body.child(div().flex_1().min_h_0().child(content))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_show_missing_paths_are_treated_as_absent_sides() {
+        for stderr in [
+            "fatal: path 'new.rs' does not exist in 'HEAD'",
+            "fatal: path 'old.rs' exists on disk, but not in 'HEAD'",
+            "fatal: ambiguous argument 'HEAD:missing.rs': unknown revision",
+            "fatal: path 'deleted.rs' is not in the working tree",
+        ] {
+            assert!(remote_show_missing(stderr), "{stderr}");
+        }
+        assert!(!remote_show_missing("fatal: unable to read repository"));
     }
 }

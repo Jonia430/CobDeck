@@ -10,15 +10,16 @@
 //! shell.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cob_agent::SessionStatus;
-use cob_session::{SessionConfig, SessionEvent, SessionHandle, spawn_local};
-use cob_ssh::SshConfig;
+use cob_agent::{SessionStatus, resolve_registry};
+use cob_session::{ProcessActivity, SessionConfig, SessionEvent, SessionHandle, spawn_local};
+use cob_ssh::{SshConfig, SshControl};
 use cob_term::{Frame, Key, Modifiers, encode_key};
 use cob_terminal_ui::{
     TerminalElement, TerminalPaintCache, grid_size, metrics, pane_is_measurable,
@@ -76,7 +77,7 @@ enum Transport {
 
 pub struct TerminalPane {
     /// `None` while a remote connection is still opening.
-    session: Option<Rc<SessionHandle>>,
+    session: Option<Arc<SessionHandle>>,
     transport: Transport,
     frame: Option<Arc<Frame>>,
     focus: FocusHandle,
@@ -177,8 +178,10 @@ impl TerminalPane {
         font_size: Pixels,
         palette: cob_term::Palette,
     ) -> Self {
-        let handle = Rc::new(session.terminal);
+        let control = session.control.clone();
+        let handle = Arc::new(session.terminal);
         handle.set_palette(palette);
+        Self::spawn_remote_agent_watch(handle.clone(), control);
         let task = Self::wake_task(&handle, cx);
         let base_title = SharedString::from(handle.label().to_string());
         if let Some(dir) = start_dir.as_deref().filter(|dir| dir.starts_with('/')) {
@@ -210,7 +213,7 @@ impl TerminalPane {
         cwd: &Path,
         palette: cob_term::Palette,
         cx: &mut Context<Self>,
-    ) -> (Rc<SessionHandle>, gpui_kit::Task<()>) {
+    ) -> (Arc<SessionHandle>, gpui_kit::Task<()>) {
         let config = SessionConfig {
             cwd: Some(cwd.to_path_buf()),
             cols: 120,
@@ -219,14 +222,14 @@ impl TerminalPane {
             label: String::new(),
             ..Default::default()
         };
-        let session = Rc::new(
+        let session = Arc::new(
             spawn_local(config).expect("failed to start a local shell for the 1.0 workspace"),
         );
         let task = Self::wake_task(&session, cx);
         (session, task)
     }
 
-    fn wake_task(session: &Rc<SessionHandle>, cx: &mut Context<Self>) -> gpui_kit::Task<()> {
+    fn wake_task(session: &Arc<SessionHandle>, cx: &mut Context<Self>) -> gpui_kit::Task<()> {
         let wake = session.wake().clone();
         cx.spawn(async move |this, cx| {
             while wake.recv().await.is_ok() {
@@ -288,8 +291,10 @@ impl TerminalPane {
                 return;
             }
         };
-        let handle = Rc::new(session.terminal);
+        let control = session.control.clone();
+        let handle = Arc::new(session.terminal);
         handle.set_palette(palette);
+        Self::spawn_remote_agent_watch(handle.clone(), control);
         handle.set_visible(self.visible);
         self.session = Some(handle.clone());
         self.base_title = SharedString::from(handle.label().to_string());
@@ -307,6 +312,77 @@ impl TerminalPane {
         }
         cx.notify();
         cx.emit(PaneEvent::Changed);
+    }
+
+    fn spawn_remote_agent_watch(session: Arc<SessionHandle>, control: SshControl) {
+        let weak = Arc::downgrade(&session);
+        drop(session);
+        let registry = resolve_registry(&[], &[]);
+        crate::runtime::runtime().spawn(async move {
+            let mut announced = None;
+            let mut versions: HashMap<(String, u32), Option<String>> = HashMap::new();
+            loop {
+                if weak.strong_count() == 0 || !control.is_connected().await {
+                    break;
+                }
+                if let Some(observation) = control
+                    .probe_processes(&registry, Duration::from_secs(4), 512 * 1024)
+                    .await
+                {
+                    let Some(handle) = weak.upgrade() else {
+                        break;
+                    };
+                    if let Some(processes) = observation.running_processes {
+                        handle.observe_process_activity(ProcessActivity::observed(processes));
+                    }
+                    if let Some(mut found) = observation.agent {
+                        if announced.as_deref() != Some(found.agent.id.as_str()) {
+                            log::debug!(
+                                "ssh pane: agent {} attributed from remote process {} (pid {})",
+                                found.agent.id,
+                                found.name,
+                                found.pid
+                            );
+                        }
+                        announced = Some(found.agent.id.clone());
+                        let version_key = (found.agent.id.clone(), found.pid);
+                        if let Some(Some(version)) = versions.get(&version_key) {
+                            found.agent.version = Some(version.clone());
+                        }
+                        handle.set_agent_from_process(Some(found.agent.clone()));
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            versions.entry(version_key)
+                        {
+                            let version = control
+                                .probe_agent_version(
+                                    &found.agent.command,
+                                    Duration::from_secs(4),
+                                    64 * 1024,
+                                )
+                                .await;
+                            entry.insert(version.clone());
+                            if version.is_some()
+                                && let Some(handle) = weak.upgrade()
+                            {
+                                found.agent.version = version;
+                                handle.set_agent_from_process(Some(found.agent));
+                            }
+                        }
+                    } else {
+                        announced = None;
+                        handle.set_agent_from_process(None);
+                    }
+                    if let Some(shell_pid) = observation.shell_pid
+                        && let Some(cwd) = control
+                            .shell_cwd_for_pid(shell_pid, Duration::from_secs(4), 4096)
+                            .await
+                    {
+                        handle.report_cwd(PathBuf::from(cwd));
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
     }
 
     pub fn title(&self) -> SharedString {

@@ -32,6 +32,7 @@ use gpui_kit::component::{
     label::Label,
     menu::{ContextMenuExt as _, PopupMenuItem},
     notification::Notification,
+    scroll::ScrollableElement as _,
     setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
     sidebar::{
         Sidebar, SidebarCollapsible, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuItem,
@@ -47,6 +48,7 @@ use gpui_kit::*;
 use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
 
 use crate::backend::Backend;
+use crate::connections::{SavedLogin, SavedLoginAuth};
 use crate::diff_pane::DiffPane;
 use crate::editor::{EditorEvent, EditorPane, SaveOutcome};
 use crate::file_ops::{
@@ -60,7 +62,7 @@ use crate::layout_store::{
 use crate::palette::terminal_palette;
 use crate::pane_frame::{PaneDrag, PaneDragGhost, PaneFrame};
 use crate::prefs::{self, Prefs};
-use crate::remote::{RemoteWindow, SshFormData};
+use crate::remote::{RemoteWindow, SshFormAuth, SshFormData};
 use crate::search_model::{ContentFileRow, SearchMode, group_search_hits, hit_count};
 use crate::terminal_pane::{PaneEvent, TerminalPane};
 use crate::tool_panel::{FilesToolData, GitToolData, GitToolFile, SearchToolData, ToolPanel};
@@ -613,6 +615,17 @@ async fn unique_copy_destination(
     Err(FsError::Exists(join_rel(dir, name)))
 }
 
+enum PendingRemotePane {
+    Editor {
+        path: String,
+    },
+    Diff {
+        path: String,
+        orig_path: Option<String>,
+        staged: bool,
+    },
+}
+
 struct Space {
     /// Workspace root. A remote root is kept as a string in
     /// [`Self::remote_root`]; this path is then display-only and must never be
@@ -625,6 +638,9 @@ struct Space {
     backend_connecting: bool,
     layout: Layout,
     panes: HashMap<String, PaneItem>,
+    /// Editor and diff panes waiting for the workspace's SFTP backend before
+    /// their remote content can be read.
+    pending_remote_panes: HashMap<String, PendingRemotePane>,
     files: FileTree,
     git: GitInfo,
     search: SearchState,
@@ -693,6 +709,7 @@ impl Space {
             backend_connecting: false,
             layout: Layout::new(),
             panes: HashMap::new(),
+            pending_remote_panes: HashMap::new(),
             files,
             git: GitInfo::default(),
             search: SearchState::default(),
@@ -745,6 +762,7 @@ impl Space {
             backend_connecting: false,
             layout: Layout::new(),
             panes: HashMap::new(),
+            pending_remote_panes: HashMap::new(),
             files,
             git: GitInfo::default(),
             search: SearchState::default(),
@@ -817,13 +835,33 @@ struct PromptState {
 
 /// One SSH form. The fields are gpui-kit inputs; the window owns them while
 /// the overlay is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SshAuthChoice {
+    Password,
+    Key,
+    OneKey,
+}
+
 struct SshForm {
     host: Entity<InputState>,
     port: Entity<InputState>,
     user: Entity<InputState>,
     password: Entity<InputState>,
+    auth: SshAuthChoice,
+    key_path: Entity<InputState>,
+    passphrase: Entity<InputState>,
+    one_key_id: Option<String>,
+    save_as_one_key: bool,
+    one_key_label: Entity<InputState>,
     trust_new: bool,
     connecting: bool,
+    error: Option<SharedString>,
+}
+
+struct RemoteFolderBrowser {
+    path: String,
+    entries: Vec<Entry>,
+    loading: bool,
     error: Option<SharedString>,
 }
 
@@ -864,7 +902,11 @@ impl HostIdentity {
     }
 
     fn from_ref(reference: &HostRef) -> Self {
-        Self::new(reference.user.clone(), reference.host.clone(), reference.port)
+        Self::new(
+            reference.user.clone(),
+            reference.host.clone(),
+            reference.port,
+        )
     }
 
     fn id(&self) -> String {
@@ -1074,6 +1116,7 @@ pub struct DeckApp {
     settings_open: bool,
     add_ws_open: bool,
     add_ws_input: Option<Entity<InputState>>,
+    remote_folder_browser: Option<RemoteFolderBrowser>,
     ssh_form: Option<SshForm>,
     /// Guards a late SSH connection result from opening a window after the
     /// form was cancelled.
@@ -1139,11 +1182,7 @@ impl DeckApp {
         app
     }
 
-    fn new_local_shell(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        initialize: bool,
-    ) -> Self {
+    fn new_local_shell(window: &mut Window, cx: &mut Context<Self>, initialize: bool) -> Self {
         let workspaces_path = prefs::workspaces_path();
         let layouts_path = prefs::layouts_path();
         let fallback = std::env::current_dir()
@@ -1293,20 +1332,27 @@ impl DeckApp {
         let Some(identity) = self.host_identity(host_id) else {
             return;
         };
-        if !self.hosts.contains_key(host_id)
-            && self.active_host_id().as_deref() != Some(host_id)
-        {
+        if !self.hosts.contains_key(host_id) && self.active_host_id().as_deref() != Some(host_id) {
             return;
         }
         if self.active_host_id().as_deref() != Some(host_id) {
             self.switch_host(host_id, window, cx);
         }
-        let error = self
-            .hosts
-            .get(host_id)
-            .and_then(|slot| slot.error.clone())
+        let saved = crate::connections::saved_login(&identity.user, &identity.host, identity.port);
+        let saved_error = match saved {
+            Ok(Some(saved)) => {
+                let mut config = Self::config_for_saved_login(&identity.host, identity.port, saved);
+                config.resolve_alias();
+                self.start_saved_host_reconnect(identity.clone(), config, window, cx);
+                return;
+            }
+            Err(error) => Some(format!("无法读取已保存的凭据：{error}")),
+            Ok(None) => None,
+        };
+        let error = saved_error
+            .or_else(|| self.hosts.get(host_id).and_then(|slot| slot.error.clone()))
             .or_else(|| self.active_host_error.clone())
-            .unwrap_or_else(|| "主机已断开，请输入密码重新连接".to_string());
+            .unwrap_or_else(|| "主机已断开，没有可用的已保存凭据".to_string());
         self.fill_ssh_account(
             &identity.user,
             &identity.host,
@@ -1315,6 +1361,60 @@ impl DeckApp {
             window,
             cx,
         );
+    }
+
+    fn start_saved_host_reconnect(
+        &mut self,
+        identity: HostIdentity,
+        config: SshConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.host_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let _ = tx.send(crate::remote::connect(config).await).await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != generation
+                    || this.host_identity(&identity.id()).is_none()
+                {
+                    if let Ok(ref start) = result {
+                        start.session.terminal.kill();
+                    }
+                    return;
+                }
+                match result {
+                    Ok(start) => {
+                        if let Err(error) = this.join_host(start, window, cx) {
+                            this.fill_ssh_account(
+                                &identity.user,
+                                &identity.host,
+                                identity.port,
+                                Some(error),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(error) => this.fill_ssh_account(
+                        &identity.user,
+                        &identity.host,
+                        identity.port,
+                        Some(error),
+                        window,
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// A workspace row under a host: switch hosts when needed and open it.
@@ -1446,10 +1546,7 @@ impl DeckApp {
                 slot.state.active_ws = id;
             } else if let Ok(workspace) = slot.state.workspaces.add_remote(home) {
                 slot.state.active_ws = workspace.id.clone();
-                let _ = slot
-                    .state
-                    .workspaces
-                    .save(&slot.state.workspaces_path);
+                let _ = slot.state.workspaces.save(&slot.state.workspaces_path);
                 slot.state.workspaces_baseline = slot.state.workspaces.clone();
             }
         }
@@ -1584,10 +1681,10 @@ impl DeckApp {
                 slot.state.layouts.workspaces.remove(id);
                 let _ = slot.state.workspaces.remove(id);
             }
-            let _ = slot.state.workspaces.save_merging(
-                &slot.state.workspaces_path,
-                &slot.state.workspaces_baseline,
-            );
+            let _ = slot
+                .state
+                .workspaces
+                .save_merging(&slot.state.workspaces_path, &slot.state.workspaces_baseline);
             let live = std::collections::BTreeMap::new();
             let _ = slot
                 .state
@@ -1874,14 +1971,40 @@ impl DeckApp {
                 HostConnection::Disconnected => "已断开",
                 HostConnection::Connecting => "连接中…",
             };
+            let background_indicator = (!is_active)
+                .then(|| {
+                    self.hosts.get(host_id).and_then(|slot| {
+                        status::workspace_indicator(
+                            self.indicator_for(
+                                slot.state
+                                    .spaces
+                                    .values()
+                                    .flat_map(|space| space.panes.values()),
+                                cx,
+                            ),
+                        )
+                    })
+                })
+                .flatten();
+            let background_tone = background_indicator.map(|indicator| indicator.tone);
             let host_for_click = host_id.clone();
             let mut item = SidebarMenuItem::new(identity.label())
                 .icon(IconName::Globe)
                 .active(is_active)
                 .children(children)
                 .suffix({
-                    let color = muted;
-                    move |_, _| Label::new(detail).text_xs().text_color(color)
+                    move |_, cx| {
+                        let color = background_tone
+                            .map(|tone| indicator_color(cx, tone))
+                            .unwrap_or(muted);
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .when(background_tone.is_some(), |row| {
+                                row.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
+                            })
+                            .child(Label::new(detail).text_xs().text_color(color))
+                    }
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.open_host(&host_for_click, window, cx);
@@ -1894,22 +2017,26 @@ impl DeckApp {
                 {
                     let weak = weak.clone();
                     let host = menu_host.clone();
-                    menu = menu.item(menu_action("新建工作区…", true, move |window, cx| {
-                        let weak = weak.clone();
-                        let host = host.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                if this.active_host_id().as_deref() != Some(host.as_str()) {
-                                    this.switch_host(&host, window, cx);
-                                }
-                                if this.host_is_connected(&host) {
-                                    this.open_add_workspace(window, cx);
-                                } else {
-                                    this.open_host(&host, window, cx);
-                                }
+                    menu = menu.item(menu_action(
+                        "新建工作区…",
+                        true,
+                        move |window, cx| {
+                            let weak = weak.clone();
+                            let host = host.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.active_host_id().as_deref() != Some(host.as_str()) {
+                                        this.switch_host(&host, window, cx);
+                                    }
+                                    if this.host_is_connected(&host) {
+                                        this.open_add_workspace(window, cx);
+                                    } else {
+                                        this.open_host(&host, window, cx);
+                                    }
+                                });
                             });
-                        });
-                    }));
+                        },
+                    ));
                 }
                 {
                     let weak = weak.clone();
@@ -1953,43 +2080,51 @@ impl DeckApp {
                     let weak = weak.clone();
                     let host = menu_host.clone();
                     let name = menu_name.clone();
-                    menu = menu.item(menu_action("关闭所有工作区", true, move |window, cx| {
-                        let weak = weak.clone();
-                        let host = host.clone();
-                        let name = name.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.confirm_host_action(
-                                    HostAction::CloseAll,
-                                    host.clone(),
-                                    name.clone(),
-                                    window,
-                                    cx,
-                                );
+                    menu = menu.item(menu_action(
+                        "关闭所有工作区",
+                        true,
+                        move |window, cx| {
+                            let weak = weak.clone();
+                            let host = host.clone();
+                            let name = name.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.confirm_host_action(
+                                        HostAction::CloseAll,
+                                        host.clone(),
+                                        name.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
                             });
-                        });
-                    }));
+                        },
+                    ));
                 }
                 {
                     let weak = weak.clone();
                     let host = menu_host.clone();
                     let name = menu_name.clone();
-                    menu = menu.item(menu_action("移动到新窗口", true, move |window, cx| {
-                        let weak = weak.clone();
-                        let host = host.clone();
-                        let name = name.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.confirm_host_action(
-                                    HostAction::PopOut,
-                                    host.clone(),
-                                    name.clone(),
-                                    window,
-                                    cx,
-                                );
+                    menu = menu.item(menu_action(
+                        "移动到新窗口",
+                        true,
+                        move |window, cx| {
+                            let weak = weak.clone();
+                            let host = host.clone();
+                            let name = name.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.confirm_host_action(
+                                        HostAction::PopOut,
+                                        host.clone(),
+                                        name.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
                             });
-                        });
-                    }));
+                        },
+                    ));
                 }
                 menu
             });
@@ -2261,6 +2396,7 @@ impl DeckApp {
             settings_open: false,
             add_ws_open: false,
             add_ws_input: None,
+            remote_folder_browser: None,
             ssh_form: None,
             ssh_generation: 0,
             startup_remote: None,
@@ -2402,6 +2538,33 @@ impl DeckApp {
 
     fn remote_config(&self) -> Option<&SshConfig> {
         self.remote.as_ref().map(|remote| &remote.config)
+    }
+
+    fn config_for_saved_login(host: &str, port: u16, saved: SavedLogin) -> SshConfig {
+        SshConfig {
+            host: host.to_string(),
+            port,
+            user: saved.user,
+            auth: match saved.auth {
+                SavedLoginAuth::Password(password) => {
+                    SshAuth::Password(SecretString::new(password))
+                }
+                SavedLoginAuth::Key { path, passphrase } => SshAuth::Key {
+                    path,
+                    passphrase: passphrase.map(SecretString::new),
+                },
+                SavedLoginAuth::OneKey { password, .. } => {
+                    SshAuth::Password(SecretString::new(password))
+                }
+            },
+            cols: crate::remote::DEFAULT_COLS,
+            rows: crate::remote::DEFAULT_ROWS,
+            scrollback: crate::remote::SCROLLBACK,
+            accept_unknown_host_key: saved.accept_unknown_host_key,
+            known_hosts_path: None,
+            known_hosts_fallback_path: Some(prefs::known_hosts_fallback()),
+            inactivity_timeout: None,
+        }
     }
 
     // -- workspaces ------------------------------------------------------
@@ -2588,12 +2751,128 @@ impl DeckApp {
                     }
                 }
                 space.backend = Some(backend);
+                this.restore_pending_remote_panes(&ws_id, window, cx);
                 this.refresh_tool_panels(cx);
                 this.refresh_git(cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn restore_pending_remote_panes(
+        &mut self,
+        ws_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host_generation = self.host_generation;
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return;
+        };
+        let Some(backend) = space.backend.clone() else {
+            return;
+        };
+        let pending = std::mem::take(&mut space.pending_remote_panes);
+        let mut persist_now = true;
+        for (pane_id, pending) in pending {
+            if space.layout.pane_tab(&pane_id).is_none() {
+                continue;
+            }
+            match pending {
+                PendingRemotePane::Diff {
+                    path,
+                    orig_path,
+                    staged,
+                } => {
+                    let diff =
+                        cx.new(|cx| DiffPane::new(backend.clone(), path, orig_path, staged, cx));
+                    let title = diff.read(cx).title();
+                    if let Some(tab_id) = space.layout.pane_tab(&pane_id).map(|tab| tab.id.clone())
+                    {
+                        space.layout.rename_tab(&tab_id, title.as_ref());
+                    }
+                    Self::install_diff(space, pane_id, diff, window, cx);
+                }
+                PendingRemotePane::Editor { path } => {
+                    persist_now = false;
+                    let reply = backend.read_file(&path);
+                    let ws_id = ws_id.to_string();
+                    let pane_id_for_task = pane_id.clone();
+                    let backend_for_task = backend.clone();
+                    let path_for_task = path.clone();
+                    cx.spawn_in(window, async move |this, cx| {
+                        let result = reply.resolve().await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if this.host_generation != host_generation {
+                                return;
+                            }
+                            let config = this.remote_config().cloned();
+                            let Some(space) = this.spaces.get_mut(&ws_id) else {
+                                return;
+                            };
+                            if space.layout.pane_tab(&pane_id_for_task).is_none() {
+                                return;
+                            }
+                            match result {
+                                Ok(content) => {
+                                    let editor = cx.new(|cx| {
+                                        EditorPane::new(window, cx, &content, backend_for_task)
+                                    });
+                                    let title = editor.read(cx).title();
+                                    let pane_id_for_install = pane_id_for_task.clone();
+                                    Self::install_editor(
+                                        space,
+                                        pane_id_for_install,
+                                        editor,
+                                        window,
+                                        cx,
+                                    );
+                                    if let Some(tab_id) = space
+                                        .layout
+                                        .tabs
+                                        .iter()
+                                        .find(|tab| tab.contains(&pane_id_for_task))
+                                        .map(|tab| tab.id.clone())
+                                    {
+                                        space.layout.rename_tab(&tab_id, title.as_ref());
+                                    }
+                                }
+                                Err(error) => {
+                                    window.push_notification(
+                                        Notification::error(format!(
+                                            "无法恢复远程文件 {path_for_task}：{error}"
+                                        )),
+                                        cx,
+                                    );
+                                    if let Some(config) = config {
+                                        let start = space.remote_root.clone();
+                                        Self::install_remote_terminal(
+                                            space,
+                                            pane_id_for_task,
+                                            config,
+                                            start,
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }
+                            this.sync_pane_visibility(cx);
+                            this.persist_layouts(cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+        }
+        self.sync_pane_visibility(cx);
+        if persist_now {
+            self.persist_layouts(cx);
+        }
+        cx.notify();
     }
 
     fn current_space(&self) -> Option<&Space> {
@@ -3213,9 +3492,10 @@ impl DeckApp {
         // A missing editor file falls back to a terminal so the saved split
         // remains usable instead of becoming a hole.
         if space.layout.tabs.iter().all(|tab| {
-            tab.leaves()
-                .iter()
-                .all(|pane_id| !space.panes.contains_key(*pane_id))
+            tab.leaves().iter().all(|pane_id| {
+                !space.panes.contains_key(*pane_id)
+                    && !space.pending_remote_panes.contains_key(*pane_id)
+            })
         }) {
             space.layout = Layout::new();
             let pane_id = self.fresh_id('p');
@@ -3351,6 +3631,7 @@ impl DeckApp {
         };
         for pane_id in removed.leaves() {
             space.panes.remove(pane_id);
+            space.pending_remote_panes.remove(pane_id);
         }
         self.focus_active_tab(window, cx);
         self.reconcile_marks(cx);
@@ -3384,6 +3665,7 @@ impl DeckApp {
         };
         space.layout.remove_pane(&tab_id, pane_id);
         space.panes.remove(pane_id);
+        space.pending_remote_panes.remove(pane_id);
         if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
             space.layout.remove_tab(&tab_id);
         }
@@ -3900,34 +4182,55 @@ impl DeckApp {
         let ws_id = ws_id.to_string();
         let host_generation = self.host_generation;
         cx.spawn_in(window, async move |this, cx| {
-            let result = backend.read_file(&path).resolve().await;
+            let mut result = backend.read_file(&path).resolve().await;
+            if let Ok(content) = &mut result
+                && content.image
+                && backend.is_remote()
+            {
+                match backend.read_remote_image(&path).resolve().await {
+                    Ok(bytes) => {
+                        match crate::image_cache::write_remote(&content.path, &content.etag, &bytes)
+                        {
+                            Ok(cached) => content.abs_path = cached,
+                            Err(_) => {
+                                content.image = false;
+                                content.binary = true;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        content.image = false;
+                        content.binary = true;
+                    }
+                }
+            }
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.host_generation != host_generation {
                     return;
                 }
                 match result {
-                Ok(content) => {
-                    let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
-                    let title = editor.read(cx).title().to_string();
-                    let pane_id = this.fresh_id('p');
-                    let tab_id = this.fresh_id('t');
-                    let Some(space) = this.spaces.get_mut(&ws_id) else {
-                        return;
-                    };
-                    Self::install_editor(space, pane_id.clone(), editor, window, cx);
-                    space.layout.add_tab(TabLayout::new(tab_id, title, pane_id));
-                    if this.active_ws == ws_id {
-                        this.focus_active_tab(window, cx);
+                    Ok(content) => {
+                        let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
+                        let title = editor.read(cx).title().to_string();
+                        let pane_id = this.fresh_id('p');
+                        let tab_id = this.fresh_id('t');
+                        let Some(space) = this.spaces.get_mut(&ws_id) else {
+                            return;
+                        };
+                        Self::install_editor(space, pane_id.clone(), editor, window, cx);
+                        space.layout.add_tab(TabLayout::new(tab_id, title, pane_id));
+                        if this.active_ws == ws_id {
+                            this.focus_active_tab(window, cx);
+                        }
+                        this.persist_layouts(cx);
+                        cx.notify();
                     }
-                    this.persist_layouts(cx);
-                    cx.notify();
-                }
-                Err(error) => {
-                    window.push_notification(
-                        Notification::error(format!("无法打开 {path}：{error}")),
-                        cx,
-                    );
-                }
+                    Err(error) => {
+                        window.push_notification(
+                            Notification::error(format!("无法打开 {path}：{error}")),
+                            cx,
+                        );
+                    }
                 }
             });
         })
@@ -3961,15 +4264,6 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.spaces.get(ws_id).is_some_and(Space::is_remote) {
-            // The remote diff reads the HEAD blob with `git show` and the
-            // working side over SFTP; that path is the next P4 slice.
-            window.push_notification(
-                Notification::info("远程 diff 尚未接入 1.0，暂可通过 FILES 打开文件"),
-                cx,
-            );
-            return;
-        }
         let existing = self.spaces.get(ws_id).and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
                 pane.diff()
@@ -4004,10 +4298,16 @@ impl DeckApp {
         let Some(space) = self.spaces.get(ws_id) else {
             return;
         };
-        let root = space.root.clone();
+        let Some(backend) = space.backend.clone() else {
+            window.push_notification(
+                Notification::info("文件后端仍在连接，请稍后再打开 diff"),
+                cx,
+            );
+            return;
+        };
         let diff = cx.new(|cx| {
             DiffPane::new(
-                root,
+                backend,
                 path.to_string(),
                 orig_path.map(str::to_string),
                 staged,
@@ -4504,31 +4804,30 @@ impl DeckApp {
                     return;
                 }
                 match result {
-                Ok(outcome) => {
-                    if let Some(space) = this.spaces.get_mut(&ws) {
-                        space.files.forget_subtree(&path);
+                    Ok(outcome) => {
+                        if let Some(space) = this.spaces.get_mut(&ws) {
+                            space.files.forget_subtree(&path);
+                        }
+                        if matches!(outcome, DeleteOutcome::Recycled) {
+                            this.push_undo(
+                                &ws,
+                                FileUndo {
+                                    kind: FileUndoKind::Trashed { path: path.clone() },
+                                    label: format!("删除 {label}"),
+                                },
+                            );
+                        } else {
+                            window.push_notification(
+                                Notification::info(format!("已永久删除 {label}")),
+                                cx,
+                            );
+                        }
+                        this.reload_dir(&ws, &parent, window, cx);
+                        this.refresh_git(cx);
+                        cx.notify();
                     }
-                    if matches!(outcome, DeleteOutcome::Recycled) {
-                        this.push_undo(
-                            &ws,
-                            FileUndo {
-                                kind: FileUndoKind::Trashed { path: path.clone() },
-                                label: format!("删除 {label}"),
-                            },
-                        );
-                    } else {
-                        window.push_notification(
-                            Notification::info(format!("已永久删除 {label}")),
-                            cx,
-                        );
-                    }
-                    this.reload_dir(&ws, &parent, window, cx);
-                    this.refresh_git(cx);
-                    cx.notify();
-                }
-                Err(error) => {
-                    window.push_notification(Notification::error(format!("删除失败：{error}")), cx)
-                }
+                    Err(error) => window
+                        .push_notification(Notification::error(format!("删除失败：{error}")), cx),
                 }
             });
         })
@@ -4787,37 +5086,36 @@ impl DeckApp {
                     return;
                 }
                 match result {
-                Ok(()) => {
-                    match &kind {
-                        FileUndoKind::Rename { from, to } => {
-                            if let Some(space) = this.spaces.get_mut(&ws) {
-                                space.files.rename_prefix(to, from);
+                    Ok(()) => {
+                        match &kind {
+                            FileUndoKind::Rename { from, to } => {
+                                if let Some(space) = this.spaces.get_mut(&ws) {
+                                    space.files.rename_prefix(to, from);
+                                }
+                                this.retarget_editors(&ws, to, from, cx);
+                                this.reload_dir(&ws, parent_of(to), window, cx);
+                                if parent_of(to) != parent_of(from) {
+                                    this.reload_dir(&ws, parent_of(from), window, cx);
+                                }
                             }
-                            this.retarget_editors(&ws, to, from, cx);
-                            this.reload_dir(&ws, parent_of(to), window, cx);
-                            if parent_of(to) != parent_of(from) {
-                                this.reload_dir(&ws, parent_of(from), window, cx);
+                            FileUndoKind::Copied { to } | FileUndoKind::Created { path: to } => {
+                                if let Some(space) = this.spaces.get_mut(&ws) {
+                                    space.files.forget_subtree(to);
+                                }
+                                this.reload_dir(&ws, parent_of(to), window, cx);
+                            }
+                            FileUndoKind::Trashed { path } => {
+                                if let Some(space) = this.spaces.get_mut(&ws) {
+                                    space.files.forget_subtree(path);
+                                }
+                                this.reload_dir(&ws, parent_of(path), window, cx);
                             }
                         }
-                        FileUndoKind::Copied { to } | FileUndoKind::Created { path: to } => {
-                            if let Some(space) = this.spaces.get_mut(&ws) {
-                                space.files.forget_subtree(to);
-                            }
-                            this.reload_dir(&ws, parent_of(to), window, cx);
-                        }
-                        FileUndoKind::Trashed { path } => {
-                            if let Some(space) = this.spaces.get_mut(&ws) {
-                                space.files.forget_subtree(path);
-                            }
-                            this.reload_dir(&ws, parent_of(path), window, cx);
-                        }
+                        this.refresh_git(cx);
+                        cx.notify();
                     }
-                    this.refresh_git(cx);
-                    cx.notify();
-                }
-                Err(error) => {
-                    window.push_notification(Notification::error(format!("撤销失败：{error}")), cx)
-                }
+                    Err(error) => window
+                        .push_notification(Notification::error(format!("撤销失败：{error}")), cx),
                 }
             });
         })
@@ -4861,6 +5159,7 @@ impl DeckApp {
         self.settings_open = false;
         self.add_ws_open = false;
         self.add_ws_input = None;
+        self.remote_folder_browser = None;
         self._add_ws_sub = None;
         self.dismiss_ssh();
         cx.notify();
@@ -4916,21 +5215,20 @@ impl DeckApp {
                     return;
                 }
                 match result {
-                Ok(()) => {
-                    this.push_undo(
-                        &ws,
-                        FileUndo {
-                            kind: FileUndoKind::Created { path: path.clone() },
-                            label: format!("新建 {}", base_name(&path)),
-                        },
-                    );
-                    this.reload_dir(&ws, &reload, window, cx);
-                    this.refresh_git(cx);
-                    cx.notify();
-                }
-                Err(error) => {
-                    window.push_notification(Notification::error(format!("新建失败：{error}")), cx)
-                }
+                    Ok(()) => {
+                        this.push_undo(
+                            &ws,
+                            FileUndo {
+                                kind: FileUndoKind::Created { path: path.clone() },
+                                label: format!("新建 {}", base_name(&path)),
+                            },
+                        );
+                        this.reload_dir(&ws, &reload, window, cx);
+                        this.refresh_git(cx);
+                        cx.notify();
+                    }
+                    Err(error) => window
+                        .push_notification(Notification::error(format!("新建失败：{error}")), cx),
                 }
             });
         })
@@ -5022,32 +5320,32 @@ impl DeckApp {
                             return;
                         }
                         match result {
-                        Ok(()) => {
-                            if let Some(space) = this.spaces.get_mut(&ws) {
-                                space.files.rename_prefix(&from, &to);
-                            }
-                            this.retarget_editors(&ws, &from, &to, cx);
-                            this.push_undo(
-                                &ws,
-                                FileUndo {
-                                    kind: FileUndoKind::Rename {
-                                        from: from.clone(),
-                                        to: to.clone(),
+                            Ok(()) => {
+                                if let Some(space) = this.spaces.get_mut(&ws) {
+                                    space.files.rename_prefix(&from, &to);
+                                }
+                                this.retarget_editors(&ws, &from, &to, cx);
+                                this.push_undo(
+                                    &ws,
+                                    FileUndo {
+                                        kind: FileUndoKind::Rename {
+                                            from: from.clone(),
+                                            to: to.clone(),
+                                        },
+                                        label: format!("重命名 {}", base_name(&to)),
                                     },
-                                    label: format!("重命名 {}", base_name(&to)),
-                                },
-                            );
-                            this.reload_dir(&ws, &parent, window, cx);
-                            if parent_of(&to) != parent.as_str() {
-                                this.reload_dir(&ws, parent_of(&to), window, cx);
+                                );
+                                this.reload_dir(&ws, &parent, window, cx);
+                                if parent_of(&to) != parent.as_str() {
+                                    this.reload_dir(&ws, parent_of(&to), window, cx);
+                                }
+                                this.refresh_git(cx);
+                                cx.notify();
                             }
-                            this.refresh_git(cx);
-                            cx.notify();
-                        }
-                        Err(error) => window.push_notification(
-                            Notification::error(format!("重命名失败：{error}")),
-                            cx,
-                        ),
+                            Err(error) => window.push_notification(
+                                Notification::error(format!("重命名失败：{error}")),
+                                cx,
+                            ),
                         }
                     });
                 })
@@ -5078,22 +5376,22 @@ impl DeckApp {
                             return;
                         }
                         match result {
-                        Ok(()) => {
-                            this.push_undo(
-                                &ws,
-                                FileUndo {
-                                    kind: FileUndoKind::Copied { to: to.clone() },
-                                    label: format!("复制 {}", base_name(&to)),
-                                },
-                            );
-                            this.reload_dir(&ws, parent_of(&to), window, cx);
-                            this.refresh_git(cx);
-                            cx.notify();
-                        }
-                        Err(error) => window.push_notification(
-                            Notification::error(format!("复制失败：{error}")),
-                            cx,
-                        ),
+                            Ok(()) => {
+                                this.push_undo(
+                                    &ws,
+                                    FileUndo {
+                                        kind: FileUndoKind::Copied { to: to.clone() },
+                                        label: format!("复制 {}", base_name(&to)),
+                                    },
+                                );
+                                this.reload_dir(&ws, parent_of(&to), window, cx);
+                                this.refresh_git(cx);
+                                cx.notify();
+                            }
+                            Err(error) => window.push_notification(
+                                Notification::error(format!("复制失败：{error}")),
+                                cx,
+                            ),
                         }
                     });
                 })
@@ -5519,6 +5817,7 @@ impl DeckApp {
         self.palette = None;
         self.add_ws_open = false;
         self.add_ws_input = None;
+        self.remote_folder_browser = None;
         self._add_ws_sub = None;
         self.root_focus.focus(window, cx);
         cx.notify();
@@ -5547,6 +5846,78 @@ impl DeckApp {
         self.palette = None;
         self.settings_open = false;
         self.dismiss_ssh();
+        if self.is_remote() {
+            if let Some(start) = self
+                .current_space()
+                .and_then(|space| space.remote_root.clone())
+            {
+                self.start_remote_folder_browser(start, window, cx);
+            } else {
+                self.remote_folder_browser = Some(RemoteFolderBrowser {
+                    path: String::new(),
+                    entries: Vec::new(),
+                    loading: false,
+                    error: Some("工作区文件后端仍在连接，请稍后重试".into()),
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_remote_folder_browser(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.current_space().and_then(Space::backend).cloned() else {
+            self.remote_folder_browser = Some(RemoteFolderBrowser {
+                path,
+                entries: Vec::new(),
+                loading: false,
+                error: Some("工作区文件后端仍在连接，请稍后重试".into()),
+            });
+            cx.notify();
+            return;
+        };
+        self.remote_folder_browser = Some(RemoteFolderBrowser {
+            path: path.clone(),
+            entries: Vec::new(),
+            loading: true,
+            error: None,
+        });
+        let reply = backend.list(&path, false);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = reply.resolve().await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this
+                    .remote_folder_browser
+                    .as_ref()
+                    .is_none_or(|browser| browser.path != path)
+                {
+                    return;
+                }
+                let Some(browser) = &mut this.remote_folder_browser else {
+                    return;
+                };
+                browser.loading = false;
+                match result {
+                    Ok(listing) => {
+                        browser.entries = listing
+                            .entries
+                            .into_iter()
+                            .filter(|entry| entry.kind == EntryKind::Dir)
+                            .collect();
+                        browser.entries.sort_by(|left, right| {
+                            left.name.to_lowercase().cmp(&right.name.to_lowercase())
+                        });
+                    }
+                    Err(error) => browser.error = Some(format!("无法列出目录：{error}").into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -5556,12 +5927,25 @@ impl DeckApp {
         let user = cx.new(|cx| InputState::new(window, cx).placeholder("用户名"));
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("密码"));
         password.update(cx, |state, cx| state.set_masked(true, window, cx));
+        let key_path = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("私钥路径（例如 ~/.ssh/id_ed25519）")
+        });
+        let passphrase = cx.new(|cx| InputState::new(window, cx).placeholder("私钥口令（可选）"));
+        passphrase.update(cx, |state, cx| state.set_masked(true, window, cx));
+        let one_key_label =
+            cx.new(|cx| InputState::new(window, cx).placeholder("OneKey 名称（例如 公司跳板机）"));
         host.update(cx, |state, cx| state.focus(window, cx));
         self.ssh_form = Some(SshForm {
             host,
             port,
             user,
             password,
+            auth: SshAuthChoice::Password,
+            key_path,
+            passphrase,
+            one_key_id: None,
+            save_as_one_key: false,
+            one_key_label,
             trust_new: false,
             connecting: false,
             error: None,
@@ -5570,6 +5954,7 @@ impl DeckApp {
         self.palette = None;
         self.add_ws_open = false;
         self.add_ws_input = None;
+        self.remote_folder_browser = None;
         self._add_ws_sub = None;
         cx.notify();
     }
@@ -5627,39 +6012,27 @@ impl DeckApp {
         let Some(startup) = self.startup_remote.clone() else {
             return;
         };
-        let saved = match crate::connections::saved_login(&startup.user, &startup.host, startup.port)
-        {
-            Ok(Some(saved)) => saved,
-            Ok(None) => {
-                self.finish_remote_restore_failure(
-                    "没有此主机的已保存会话。请输入密码后重新连接。",
-                    window,
-                    cx,
-                );
-                return;
-            }
-            Err(error) => {
-                self.finish_remote_restore_failure(
-                    &format!("无法读取已保存的凭据：{error}"),
-                    window,
-                    cx,
-                );
-                return;
-            }
-        };
-        let mut config = SshConfig {
-            host: startup.host.clone(),
-            port: startup.port,
-            user: startup.user.clone(),
-            auth: SshAuth::Password(SecretString::new(saved.password)),
-            cols: crate::remote::DEFAULT_COLS,
-            rows: crate::remote::DEFAULT_ROWS,
-            scrollback: crate::remote::SCROLLBACK,
-            accept_unknown_host_key: saved.accept_unknown_host_key,
-            known_hosts_path: None,
-            known_hosts_fallback_path: Some(prefs::known_hosts_fallback()),
-            inactivity_timeout: None,
-        };
+        let saved =
+            match crate::connections::saved_login(&startup.user, &startup.host, startup.port) {
+                Ok(Some(saved)) => saved,
+                Ok(None) => {
+                    self.finish_remote_restore_failure(
+                        "没有此主机的已保存会话。请输入密码后重新连接。",
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                Err(error) => {
+                    self.finish_remote_restore_failure(
+                        &format!("无法读取已保存的凭据：{error}"),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+            };
+        let mut config = Self::config_for_saved_login(&startup.host, startup.port, saved);
         config.resolve_alias();
         self.startup_generation = self.startup_generation.wrapping_add(1);
         let generation = self.startup_generation;
@@ -5681,18 +6054,12 @@ impl DeckApp {
                             start.session.terminal.kill();
                             return;
                         }
-                        match this.open_remote_window_with_hosts(
-                            start,
-                            startup_hosts.clone(),
-                            cx,
-                        ) {
+                        match this.open_remote_window_with_hosts(start, startup_hosts.clone(), cx) {
                             Ok(()) => {
                                 this.startup_remote = None;
                                 window.remove_window();
                             }
-                            Err(error) => {
-                                this.finish_remote_restore_failure(&error, window, cx)
-                            }
+                            Err(error) => this.finish_remote_restore_failure(&error, window, cx),
                         }
                     }
                     Err(error) => {
@@ -5759,12 +6126,14 @@ impl DeckApp {
         if let Some(form) = &mut self.ssh_form {
             form.host
                 .update(cx, |state, cx| state.set_value(host, window, cx));
-            form.port
-                .update(cx, |state, cx| state.set_value(port.to_string(), window, cx));
+            form.port.update(cx, |state, cx| {
+                state.set_value(port.to_string(), window, cx)
+            });
             form.user
                 .update(cx, |state, cx| state.set_value(user, window, cx));
             form.error = error.map(Into::into);
-            form.password.update(cx, |state, cx| state.focus(window, cx));
+            form.password
+                .update(cx, |state, cx| state.focus(window, cx));
         }
         cx.notify();
     }
@@ -5776,23 +6145,84 @@ impl DeckApp {
         if form.connecting {
             return;
         }
+        let host = form.host.read(cx).value().to_string();
+        let port = form.port.read(cx).value().to_string();
+        let mut user = form.user.read(cx).value().to_string();
+        let password = form.password.read(cx).value().to_string();
+        let key_path = form.key_path.read(cx).value().to_string();
+        let passphrase = form.passphrase.read(cx).value().to_string();
+        let selected_one_key = form.one_key_id.clone();
+        let save_as_one_key = form.save_as_one_key;
+        let one_key_label = form.one_key_label.read(cx).value().to_string();
+        let trust_new = form.trust_new;
+        let auth = match form.auth {
+            SshAuthChoice::Password => SshFormAuth::Password {
+                password: password.clone(),
+            },
+            SshAuthChoice::Key => SshFormAuth::Key {
+                path: PathBuf::from(key_path.trim()),
+                passphrase: passphrase.clone(),
+            },
+            SshAuthChoice::OneKey => {
+                let Some(id) = selected_one_key.as_deref() else {
+                    form.error = Some("请选择一个 OneKey".into());
+                    cx.notify();
+                    return;
+                };
+                let login = match crate::connections::one_key_login(id) {
+                    Ok(Some(login)) => login,
+                    Ok(None) => {
+                        form.error = Some("所选 OneKey 已不存在或没有可用的密码".into());
+                        cx.notify();
+                        return;
+                    }
+                    Err(error) => {
+                        form.error = Some(format!("无法读取 OneKey：{error}").into());
+                        cx.notify();
+                        return;
+                    }
+                };
+                user = login.0;
+                SshFormAuth::OneKey { password: login.1 }
+            }
+        };
         let data = SshFormData {
-            host: form.host.read(cx).value().to_string(),
-            port: form.port.read(cx).value().to_string(),
-            user: form.user.read(cx).value().to_string(),
-            password: form.password.read(cx).value().to_string(),
-            trust_new: form.trust_new,
+            host,
+            port,
+            user: user.clone(),
+            auth,
+            trust_new,
         };
         if data.trimmed_host().is_empty() || data.trimmed_user().is_empty() {
             form.error = Some("请填写主机和用户名".into());
             cx.notify();
             return;
         }
-        if data.password.is_empty() {
-            form.error = Some("请输入密码（当前版本只支持密码认证）".into());
+        let needs_password = matches!(
+            &data.auth,
+            SshFormAuth::Password { password } | SshFormAuth::OneKey { password }
+                if password.is_empty()
+        );
+        if needs_password {
+            form.error = Some("请输入密码".into());
             cx.notify();
             return;
         }
+        if save_as_one_key && one_key_label.trim().is_empty() {
+            form.error = Some("请填写 OneKey 名称".into());
+            cx.notify();
+            return;
+        }
+        if matches!(&data.auth, SshFormAuth::Key { path, .. } if path.as_os_str().is_empty()) {
+            form.error = Some("请填写私钥路径".into());
+            cx.notify();
+            return;
+        }
+        let one_key_save = (save_as_one_key && matches!(form.auth, SshAuthChoice::Password))
+            .then_some((one_key_label, user, password));
+        let one_key_override = (form.auth == SshAuthChoice::OneKey)
+            .then_some(selected_one_key)
+            .flatten();
         let mut config = crate::remote::config_from_form(&data, prefs::known_hosts_fallback());
         // An OpenSSH `Host` alias resolves to the real host name before the
         // connection and the known_hosts check.
@@ -5821,9 +6251,30 @@ impl DeckApp {
                         // Remember the login for the next launch's remote
                         // restore (a platform without DPAPI skips it).
                         if cx.global::<Prefs>().remember_ssh_sessions {
+                            let auth_override = if let Some((label, user, password)) =
+                                one_key_save.clone()
+                            {
+                                match crate::connections::save_one_key(&label, &user, &password) {
+                                    Ok(id) => Some(cob_connections::SavedAuth::one_key(id)),
+                                    Err(error) => {
+                                        window.push_notification(
+                                            Notification::error(format!(
+                                                "OneKey 保存失败：{error}"
+                                            )),
+                                            cx,
+                                        );
+                                        None
+                                    }
+                                }
+                            } else {
+                                one_key_override
+                                    .clone()
+                                    .map(cob_connections::SavedAuth::one_key)
+                            };
                             crate::connections::remember(
                                 &start.config,
                                 start.session.remote_ip.as_deref(),
+                                auth_override,
                             );
                         }
                         let identity = HostIdentity::new(
@@ -5838,8 +6289,7 @@ impl DeckApp {
                         // always opens a remote one.
                         let join = this.is_remote()
                             && (this.hosts.contains_key(&host_id)
-                                || this.active_host_id().as_deref()
-                                    == Some(host_id.as_str())
+                                || this.active_host_id().as_deref() == Some(host_id.as_str())
                                 || cx.global::<Prefs>().multi_host_window);
                         let opened = if join {
                             this.join_host(start, window, cx)
@@ -5918,9 +6368,7 @@ impl DeckApp {
         let session = start.session;
         let handle = cx
             .open_window(options, move |window, cx| {
-                cx.new(|cx| {
-                    DeckApp::new_remote(window, cx, remote, session, other_hosts.clone())
-                })
+                cx.new(|cx| DeckApp::new_remote(window, cx, remote, session, other_hosts.clone()))
             })
             .map_err(|error| format!("无法打开 SSH 窗口：{error}"))?;
         let _ = handle.update(cx, |_, window, _| window.activate_window());
@@ -5933,6 +6381,7 @@ impl DeckApp {
         self.palette = None;
         self.add_ws_open = false;
         self.add_ws_input = None;
+        self.remote_folder_browser = None;
         self._add_ws_sub = None;
         self.prompt = None;
         self._prompt_sub = None;
@@ -6246,10 +6695,30 @@ fn master_record_restore(
     window: &mut Window,
     cx: &mut Context<DeckApp>,
 ) {
-    // Remote editor/diff tabs are not restored yet: their content lives on
-    // the host and would need an SFTP read per tab. A terminal at the same
-    // directory keeps the saved split usable and connects lazily.
     if let Some(config) = remote_config {
+        match record.kind {
+            PersistedPaneKind::Editor if record.path.is_some() => {
+                space.pending_remote_panes.insert(
+                    pane_id.to_string(),
+                    PendingRemotePane::Editor {
+                        path: record.path.unwrap_or_default(),
+                    },
+                );
+                return;
+            }
+            PersistedPaneKind::Diff if record.path.is_some() => {
+                space.pending_remote_panes.insert(
+                    pane_id.to_string(),
+                    PendingRemotePane::Diff {
+                        path: record.path.unwrap_or_default(),
+                        orig_path: record.orig_path,
+                        staged: record.staged.unwrap_or(false),
+                    },
+                );
+                return;
+            }
+            _ => {}
+        }
         let start = record
             .cwd
             .clone()
@@ -6271,12 +6740,13 @@ fn master_record_restore(
     if record.kind == PersistedPaneKind::Diff
         && let Some(path) = record.path.clone()
     {
-        let root = space.root.clone();
         let staged = record.staged.unwrap_or(false);
-        let orig_path = record.orig_path.clone();
-        let diff = cx.new(|cx| DiffPane::new(root, path, orig_path, staged, cx));
-        DeckApp::install_diff(space, pane_id.to_string(), diff, window, cx);
-        return;
+        if let Some(backend) = space.backend.clone() {
+            let orig_path = record.orig_path.clone();
+            let diff = cx.new(|cx| DiffPane::new(backend, path, orig_path, staged, cx));
+            DeckApp::install_diff(space, pane_id.to_string(), diff, window, cx);
+            return;
+        }
     }
 
     if record.kind == PersistedPaneKind::Editor
@@ -6383,7 +6853,7 @@ impl DeckApp {
 }
 
 impl Render for DeckApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.startup_remote.is_some() {
             if !self.startup_started {
                 self.startup_started = true;
@@ -6756,10 +7226,7 @@ impl DeckApp {
                     // call instead of moving one captured element out.
                     item = item.suffix(move |_, cx| {
                         mark.update(cx, |view, cx| view.set(spec, animate, cx));
-                        div()
-                            .flex_shrink_0()
-                            .child(mark.clone())
-                            .into_any_element()
+                        div().flex_shrink_0().child(mark.clone()).into_any_element()
                     });
                 }
                 None => {
@@ -7294,6 +7761,18 @@ impl DeckApp {
             return div().into_any_element();
         };
         let Some(pane) = space.panes.get(pane_id) else {
+            if space.pending_remote_panes.contains_key(pane_id) {
+                return v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Label::new("正在恢复远程文件…")
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .into_any_element();
+            }
             return div().into_any_element();
         };
         let Some(tab) = space.layout.tab(tab_id) else {
@@ -7796,6 +8275,116 @@ impl DeckApp {
         let Some(input) = self.add_ws_input.clone() else {
             return div().into_any_element();
         };
+        let browser = self.remote_folder_browser.as_ref().map(|browser| {
+            (
+                browser.path.clone(),
+                browser.entries.clone(),
+                browser.loading,
+                browser.error.clone(),
+            )
+        });
+        let browser_view = browser.map(|(path, entries, loading, error)| {
+            let parent = if path == "/" {
+                "/".to_string()
+            } else {
+                path.rsplit_once('/')
+                    .map(|(parent, _)| if parent.is_empty() { "/" } else { parent })
+                    .unwrap_or("/")
+                    .to_string()
+            };
+            let up_path = parent.clone();
+            let refresh_path = path.clone();
+            let select_path = path.clone();
+            let select_input = input.clone();
+            let rows: Vec<AnyElement> = entries
+                .into_iter()
+                .map(|entry| {
+                    let child_path = entry.path.clone();
+                    Button::new(SharedString::from(format!(
+                        "v1-remote-folder-{}",
+                        entry.path
+                    )))
+                    .ghost()
+                    .small()
+                    .icon(IconName::Folder)
+                    .label(entry.name)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_remote_folder_browser(child_path.clone(), window, cx);
+                    }))
+                    .into_any_element()
+                })
+                .collect();
+            v_flex()
+                .gap_2()
+                .p_2()
+                .rounded_md()
+                .bg(cx.theme().sidebar)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Label::new(path)
+                                .text_xs()
+                                .text_color(muted)
+                                .overflow_hidden(),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("v1-remote-folder-up")
+                                .ghost()
+                                .xsmall()
+                                .label("上一级")
+                                .disabled(up_path == "/")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.start_remote_folder_browser(up_path.clone(), window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("v1-remote-folder-refresh")
+                                .ghost()
+                                .xsmall()
+                                .label("刷新")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.start_remote_folder_browser(
+                                        refresh_path.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                )
+                .children((loading || error.is_some()).then(|| {
+                    Label::new(if loading {
+                        "正在读取目录…".to_string()
+                    } else {
+                        error.unwrap_or_default().to_string()
+                    })
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                }))
+                .child(
+                    v_flex()
+                        .max_h(px(220.0))
+                        .overflow_y_scrollbar()
+                        .children(rows),
+                )
+                .child(
+                    h_flex().justify_end().child(
+                        Button::new("v1-remote-folder-select")
+                            .primary()
+                            .xsmall()
+                            .label("使用此目录")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                select_input.update(cx, |state, cx| {
+                                    state.set_value(select_path.clone(), window, cx)
+                                });
+                                this.remote_folder_browser = None;
+                                cx.notify();
+                            })),
+                    ),
+                )
+        });
         v_flex()
             .id("v1-add-workspace-card")
             .occlude()
@@ -7824,10 +8413,15 @@ impl DeckApp {
             )
             .child(Input::new(&input))
             .child(
-                Label::new("输入一个存在的本地目录；Enter 添加并打开")
-                    .text_xs()
-                    .text_color(muted),
+                Label::new(if self.is_remote() {
+                    "浏览或输入远程绝对路径；Enter 添加并打开"
+                } else {
+                    "输入一个存在的本地目录；Enter 添加并打开"
+                })
+                .text_xs()
+                .text_color(muted),
             )
+            .children(browser_view)
             .child(
                 h_flex().justify_end().child(
                     Button::new("v1-add-ws-confirm")
@@ -7915,7 +8509,91 @@ impl DeckApp {
         let connecting = form.connecting;
         let error = form.error.clone();
         let trust_new = form.trust_new;
-        v_flex()
+        let auth = form.auth;
+        let save_as_one_key = form.save_as_one_key;
+        let selected_one_key = form.one_key_id.clone();
+        let mut one_keys = crate::connections::one_keys();
+        one_keys.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
+        });
+        let latest_one_key = one_keys
+            .first()
+            .map(|key| (key.id.clone(), key.user.clone()));
+        let one_key_rows: Vec<AnyElement> = if one_keys.is_empty() {
+            vec![
+                Label::new("还没有 OneKey。可先用密码登录并开启“保存为 OneKey”。")
+                    .text_xs()
+                    .text_color(muted)
+                    .into_any_element(),
+            ]
+        } else {
+            one_keys
+                .into_iter()
+                .map(|key| {
+                    let selected = selected_one_key.as_deref() == Some(key.id.as_str());
+                    let id = key.id.clone();
+                    let user = key.user.clone();
+                    Button::new(SharedString::from(format!("v1-one-key-{}", key.id)))
+                        .small()
+                        .when(selected, |button| button.primary())
+                        .when(!selected, |button| button.ghost())
+                        .label(format!("{} ({})", key.label, key.user))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(form) = &mut this.ssh_form {
+                                form.one_key_id = Some(id.clone());
+                                form.user.update(cx, |state, cx| {
+                                    state.set_value(user.clone(), window, cx)
+                                });
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        };
+        let auth_fields = match auth {
+            SshAuthChoice::Password => v_flex()
+                .gap_1()
+                .child(Label::new("密码").text_xs())
+                .child(Input::new(&form.password).mask_toggle())
+                .into_any_element(),
+            SshAuthChoice::Key => v_flex()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(Label::new("私钥路径").text_xs())
+                        .child(Input::new(&form.key_path)),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(Label::new("私钥口令（可选）").text_xs())
+                        .child(Input::new(&form.passphrase).mask_toggle()),
+                )
+                .into_any_element(),
+            SshAuthChoice::OneKey => v_flex()
+                .gap_1()
+                .child(Label::new("选择 OneKey").text_xs())
+                .child(
+                    v_flex()
+                        .max_h(px(190.0))
+                        .overflow_y_scrollbar()
+                        .gap_1()
+                        .children(one_key_rows),
+                )
+                .into_any_element(),
+        };
+        let hint = match auth {
+            SshAuthChoice::Password => "密码认证；首次连接需信任主机密钥",
+            SshAuthChoice::Key => "私钥认证；支持无口令或带口令的 OpenSSH 私钥",
+            SshAuthChoice::OneKey => "复用已加密保存的账号与密码",
+        };
+
+        let card = v_flex()
             .id("v1-ssh-card")
             .occlude()
             .w(px(520.0))
@@ -7959,18 +8637,90 @@ impl DeckApp {
                             .child(Input::new(&form.port)),
                     ),
             )
+            .when(auth != SshAuthChoice::OneKey, |card| {
+                card.child(
+                    v_flex()
+                        .gap_1()
+                        .child(Label::new("用户名").text_xs())
+                        .child(Input::new(&form.user)),
+                )
+            })
             .child(
-                v_flex()
+                h_flex()
                     .gap_1()
-                    .child(Label::new("用户名").text_xs())
-                    .child(Input::new(&form.user)),
+                    .child(
+                        Button::new("v1-ssh-auth-password")
+                            .small()
+                            .when(auth == SshAuthChoice::Password, |button| button.primary())
+                            .when(auth != SshAuthChoice::Password, |button| button.ghost())
+                            .label("密码")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(form) = &mut this.ssh_form {
+                                    form.auth = SshAuthChoice::Password;
+                                    form.one_key_id = None;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("v1-ssh-auth-key")
+                            .small()
+                            .when(auth == SshAuthChoice::Key, |button| button.primary())
+                            .when(auth != SshAuthChoice::Key, |button| button.ghost())
+                            .label("私钥")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(form) = &mut this.ssh_form {
+                                    form.auth = SshAuthChoice::Key;
+                                    form.one_key_id = None;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("v1-ssh-auth-one-key")
+                            .small()
+                            .when(auth == SshAuthChoice::OneKey, |button| button.primary())
+                            .when(auth != SshAuthChoice::OneKey, |button| button.ghost())
+                            .label("OneKey")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(form) = &mut this.ssh_form {
+                                    form.auth = SshAuthChoice::OneKey;
+                                    form.save_as_one_key = false;
+                                    if form.one_key_id.is_none()
+                                        && let Some((id, user)) = latest_one_key.clone()
+                                    {
+                                        form.one_key_id = Some(id);
+                                        form.user.update(cx, |state, cx| {
+                                            state.set_value(user, window, cx)
+                                        });
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    ),
             )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(Label::new("密码").text_xs())
-                    .child(Input::new(&form.password).mask_toggle()),
-            )
+            .child(auth_fields)
+            .when(auth == SshAuthChoice::Password, |card| {
+                card.child(
+                    Checkbox::new("v1-ssh-save-one-key")
+                        .checked(save_as_one_key)
+                        .label("同时保存为 OneKey")
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            if let Some(form) = &mut this.ssh_form {
+                                form.save_as_one_key = *checked;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .when(save_as_one_key, |card| {
+                    card.child(
+                        v_flex()
+                            .gap_1()
+                            .child(Label::new("OneKey 名称").text_xs())
+                            .child(Input::new(&form.one_key_label)),
+                    )
+                })
+            })
             .child(
                 Checkbox::new("v1-ssh-trust")
                     .checked(trust_new)
@@ -7988,13 +8738,9 @@ impl DeckApp {
                     .items_center()
                     .gap_2()
                     .child(
-                        Label::new(if connecting {
-                            "正在连接…"
-                        } else {
-                            "密码认证；首次连接需信任主机密钥"
-                        })
-                        .text_xs()
-                        .text_color(muted),
+                        Label::new(if connecting { "正在连接…" } else { hint })
+                            .text_xs()
+                            .text_color(muted),
                     )
                     .child(div().flex_1())
                     .child(
@@ -8007,8 +8753,8 @@ impl DeckApp {
                                 this.connect_ssh(window, cx);
                             })),
                     ),
-            )
-            .into_any_element()
+            );
+        card.into_any_element()
     }
 }
 

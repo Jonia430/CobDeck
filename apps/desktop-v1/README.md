@@ -25,7 +25,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 终端/分屏 | 真实本地 PTY（`cob-session`）；`cob-layout` 递归 pane 树支持左/右/上/下分屏、关闭、拖动分隔条、标题区拖动交换和 zoom；不可变 `Frame` 渲染（`cob-terminal-ui`） |
 | 输入 | 普通按键、方向键/功能键、IME 提交（走 `ElementInputHandler`）、Ctrl+Shift+V 粘贴、滚轮回滚 / alternate-screen 滚轮 |
 | 工作区 | 本地目录列表，新建（输入路径）、切换、持久化到 `workspaces.json`；右键重命名/删除/分组/移动到新窗口；分组行可展开、新建工作区与解散；远程窗口的目录列表与布局存放在 `remote/<user>@<host>-<port>/` |
-| SSH / 远程 | 命令面板 “连接 SSH…”：主机/端口/用户名/密码（掩码）+ 信任新主机密钥；默认每台主机独立窗口，`multi_host_window` 开启时远程窗口可加入多台主机（侧栏主机行、断开/关闭全部/移动到新窗口）；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态与暂存、文件名搜索；登录成功后可记住会话（DPAPI），`last-session.json` 在下次启动恢复上次窗口 |
+| SSH / 远程 | 命令面板 “连接 SSH…”：主机/端口/用户名 + 密码、私钥或 OneKey 认证 + 信任新主机密钥；默认每台主机独立窗口，`multi_host_window` 开启时远程窗口可加入多台主机（侧栏主机行、后台状态点、断开/关闭全部/移动到新窗口）；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态/暂存/diff、文件名与内容搜索；密码、私钥口令和 OneKey 经 DPAPI 保存，后台主机可自动重连，`last-session.json` 在下次启动恢复上次窗口 |
 | 标签页 | 新建 / 关闭 / 切换；关闭标签会结束对应 shell；进程退出后可“重新启动” |
 | FILES / Dock | FILES/SEARCH/GIT 使用 gpui-kit `DockArea`：可折叠、可调整宽度、重启恢复可见性与宽度；内容仍是真实 `cob-*` 数据 |
 | FILES 操作 | 右键新建文件/目录、复制/剪切/粘贴、重命名、复制到…、删除；拖放移动、`Ctrl` 拖放复制；本机优先回收站，远程/不可回收时确认永久删除；最近 20 条操作可撤销；目标下有脏缓冲时拒绝删除/撤销 |
@@ -33,7 +33,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | GIT | 真实 `cob-git` 状态：分支、ahead/behind、“已暂存 / 更改”两段、“暂存全部”、 “取消暂存全部”、刷新；提交信息框（Enter 提交）、“提交 / 提交并推送”，失败保留消息 |
 | 多窗口状态 | `workspaces.json` / `layouts.json` 采用合并写入，两个窗口的条目互不覆盖；“移动到新窗口”交接活的终端与编辑器 |
 | diff | 直接使用 gpui-kit `diff::{Diff, DiffState}` 只读组件：原生文件头（名称/状态/+/−）、文件折叠、上下文展开、行选区与复制、键盘滚动；点击 GIT 行打开对应侧。1.0 暂不提供 hunk 暂存/取消暂存/丢弃/撤销（2026-12-04 决定先看原生效果），暂存全部与提交仍在 GIT 面板 |
-| Markdown / 图片 | `.md` 标签头部可切换 `TextView` 预览（512 KiB 上限，图片仅限工作区内本地文件）；图片直接渲染；非图片二进制给出提示 |
+| Markdown / 图片 | `.md` 标签头部可切换 `TextView` 预览（512 KiB 上限，Markdown 图片仅限工作区内本地文件）；本地与远程图片文件直接渲染，远程图片读取到内容寻址临时缓存并在启动时清理；非图片二进制给出提示 |
 | 编辑器 | gpui-kit `Editor` / `EditorState` 可编辑：行号、软换行、选区、查找、右键、撤销；`syntect` 语法着色（含 >64 KiB 的后台解析重绘） |
 | 保存 | `Ctrl+S`（仅编辑器焦点内）；临时文件 + rename，保留 UTF-8/BOM/UTF-16 LE/BE 与 LF/CRLF/CR；标签显示 `•` 脏标记 |
 | 关闭保护 | 脏标签可取消、不保存丢弃或保存后关闭；原生窗口关闭会扫描当前及后台工作区/主机的脏缓冲，列出文件，只有明确选择“不保存并退出”才关闭 |
@@ -42,7 +42,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 设置 | gpui-kit `Settings`：深/浅主题、终端/界面/代码字号、Agent 状态动效与完成通知、连接（记住 SSH 会话、多主机窗口）、只读快捷键列表；修改立即保存并应用到已打开的终端 |
 | 布局持久化 | `layouts.json` 按工作区保存 tab、分屏、比例、活动 pane、终端 cwd、编辑器路径和 Dock 宽度/可见性；损坏布局回退为空布局，不影响 `workspaces.json` |
 | 状态栏 | 分支、工作区、标签数、活动 pane 的 Agent 名称与状态 |
-| Agent 状态 | 复用 0.x 的 `cob-agent`/`cob-session` 进程探测与 `finished_unread`；标签状态点（红阻塞 > 绿完成未读 > 黄工作脉动 > 灰安静）、后台完成通知、访问工作区即已读；隐藏 pane 不再构建帧。远程 pane 的 SSH 进程探测仍是 P4 缺口 |
+| Agent 状态 | 复用 0.x 的 `cob-agent`/`cob-session` 进程探测与 `finished_unread`；标签状态点（红阻塞 > 绿完成未读 > 黄工作脉动 > 灰安静）、后台完成通知、访问工作区即已读；隐藏 pane 不再构建帧；远程 pane 通过自身 SSH 控制通道探测远端进程、Agent 版本与 shell cwd |
 | 状态动效 | 900 ms/80 ms 脉动；`COBDECK_FORCE_SOFTWARE` 降到 150 ms 采样；`COBDECK_REDUCE_MOTION` 或设置开关完全关闭；状态点是独立实体，脉动只重绘点 |
 | 右键菜单 | 标签栏右键：新建标签、关闭当前标签、向右/向下分屏 |
 | 快捷键 | `Ctrl+Shift+P` 命令面板、`Ctrl+Shift+T` 新标签、`Ctrl+Shift+W` 关标签、`Ctrl+Shift+E` 右侧面板、`Ctrl+Shift+B` 侧栏、`Ctrl+Shift+O` 设置、`Ctrl+Shift+R` 刷新；`Ctrl+Alt+Shift+方向键` 四向分屏、`Ctrl+Alt+Shift+W` 关窗格、`Ctrl+Alt+Tab` 切换窗格 |
@@ -166,10 +166,20 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 - **移出主机**：`DeckApp::new_host_handover` 交接活的终端/编辑器/SFTP 后端，失败时主机放回原窗口。
 - **待 Windows 验证**：编译与 clippy、恢复流程、真实主机连接/断线/重连、多主机切换与移出、无 DPAPI 平台回退。
 
+## 验证记录（2026-12-04，P4.3 远程补全）
+
+- **远程 diff**：staged 使用 `git show HEAD` + `git show :index`，未暂存使用 index + SFTP 工作区文件；统一生成 `FileDiff` 并交给 gpui-kit `Diff`。路径不存在视为新增/删除侧，读取限制 2 MiB。
+- **远程恢复**：远程 editor/diff pane 在 SFTP 就绪后恢复；编辑器失败回退同 pane 终端，布局记录在异步读取完成前不会被空状态覆盖。
+- **认证**：SSH 表单支持密码、私钥（路径 + 可选口令）和 OneKey；密码登录可同时创建 OneKey。启动恢复和后台主机重连解析同一份保存认证。
+- **Agent 状态**：远程 shell 每 2 秒探测远端进程；命中 Agent 后写回进程归属、刷新版本缓存，并同步 shell cwd，供分屏和布局恢复使用。
+- **远程图片**：SFTP 图片写入 `<temp>/cobdeck-v1-remote-images`，文件名由路径和 etag 决定；启动清理超过 24 小时的缓存，读取失败时回退为二进制提示。
+- **文件夹选择器**：“添加工作区”弹层直接浏览当前远程 SFTP 目录，支持进入子目录、上一级、刷新和“使用此目录”；仍可手动输入绝对路径。
+- **自动化**：workspace check、fmt、严格 clippy、48 项 v1 单测、分层检查、3 项 `ssh_e2e` 与 1 项 `sftp_e2e` 通过。
+- **验证边界**：仍需真实 SSH 主机验证 known_hosts、私钥口令、OneKey、远程 diff、图片缓存、恢复与断线重连。
+
 ## 尚未实现（明确的 1.0 边界）
 
-- 私钥/OneKey 认证、远程文件夹选择器（多主机、`last-session.json` 与已保存密码会话已完成，见上）；
-- 远程 diff 标签与 hunk 操作、远程内容搜索、远程图片预览、远程文件操作、远程 agent 状态探测（P4 剩余）；
+- 后台主机工作区仍以导航列表显示，尚未提供活动主机同等的分组头和右键菜单；
 - 终端选区/复制、鼠标上报、滚动条、链接、终端内搜索（P3）；
 - 毛玻璃背景与 `FrameBudget` P95 自动降级（P6 剩余；状态动效的 reduced-motion 已接入）；
 - 中英文切换（P6 剩余；第一版界面文案为中文，gpui-kit 自带文案仍为英文）。

@@ -13,6 +13,7 @@ mod diff_pane;
 mod editor;
 mod editor_model;
 mod file_ops;
+mod image_cache;
 mod last_session;
 mod layout_store;
 mod markdown;
@@ -54,6 +55,7 @@ fn init_logging() {
 
 fn main() {
     init_logging();
+    image_cache::prune(&image_cache::dir(), image_cache::MAX_AGE);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx: &mut App| {
