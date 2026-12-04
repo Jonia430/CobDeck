@@ -534,15 +534,23 @@ impl ToolPanel {
                                     .text_xs()
                                     .text_color(muted),
                             )
-                            .on_click(move |_, window, cx| {
+                            .on_click({
+                                // The rows below still need `weak` and
+                                // `ws_id` for their own handlers, so the
+                                // click closure captures copies.
+                                let weak = weak.clone();
                                 let ws_id = ws_id.clone();
                                 let path = path.clone();
-                                let weak = weak.clone();
-                                window.defer(cx, move |window, cx| {
-                                    let _ = weak.update(cx, |this, cx| {
-                                        this.open_file(&ws_id, &path, window, cx);
+                                move |_, window, cx| {
+                                    let ws_id = ws_id.clone();
+                                    let path = path.clone();
+                                    let weak = weak.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.open_file(&ws_id, &path, window, cx);
+                                        });
                                     });
-                                });
+                                }
                             }),
                     );
                     let rows: Vec<_> = file
