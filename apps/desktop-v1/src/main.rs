@@ -11,6 +11,7 @@ mod backend;
 mod diff_pane;
 mod editor;
 mod editor_model;
+mod file_ops;
 mod layout_store;
 mod markdown;
 mod palette;
@@ -18,8 +19,10 @@ mod pane_frame;
 mod prefs;
 mod remote;
 mod runtime;
+mod search_model;
 mod terminal_pane;
 mod tool_panel;
+mod ui;
 
 use std::io::Write;
 

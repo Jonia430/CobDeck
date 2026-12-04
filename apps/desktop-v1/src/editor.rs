@@ -204,6 +204,51 @@ impl EditorPane {
         &self.path
     }
 
+    /// Follow a rename of the file or one of its parent directories.
+    ///
+    /// The buffer, its saved baseline and its etag move with the entry, so a
+    /// dirty tab keeps its text and becomes savable at the new path. Returns
+    /// whether this editor was affected.
+    pub(crate) fn retarget(&mut self, from: &str, to: &str, cx: &mut Context<Self>) -> bool {
+        let path = self.path.to_string();
+        let new_path = if path == from {
+            to.to_string()
+        } else if let Some(rest) = path
+            .strip_prefix(from)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            format!("{to}/{rest}")
+        } else {
+            return false;
+        };
+        if new_path == path {
+            return false;
+        }
+        self.title = new_path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&new_path)
+            .to_string()
+            .into();
+        self.markdown = matches!(
+            new_path
+                .rsplit_once('.')
+                .map(|(_, extension)| extension.to_ascii_lowercase())
+                .as_deref(),
+            Some("md" | "markdown" | "mdx")
+        );
+        self.path = new_path.clone().into();
+        if let Some(root) = &self.root {
+            // `root` only exists for a local workspace; a remote editor keeps
+            // its display-only absolute path untouched.
+            let abs_path = root.join(&new_path);
+            self.base_dir = abs_path.parent().map(std::path::Path::to_path_buf);
+            self.abs_path = abs_path;
+        }
+        cx.notify();
+        true
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }

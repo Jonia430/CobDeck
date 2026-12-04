@@ -47,3 +47,8 @@ serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
 env_logger.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# SPI_GETCLIENTAREAANIMATION: the operating system's reduced-motion switch,
+# which gates the only ambient motion in the 1.0 shell (the status dot).
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

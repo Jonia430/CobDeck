@@ -32,11 +32,30 @@ use gpui_kit::{
     div, px,
 };
 
-/// Signal to the shell: the pane's title/status changed, or the process exited.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Signal to the shell: the pane's title/status changed, the process exited,
+/// or an agent turn finished while the pane was not being looked at.
+#[derive(Clone, Debug, PartialEq)]
 pub enum PaneEvent {
     Changed,
     Activated,
+    /// The tracker raised `finished_unread` for this pane. The shell decides
+    /// whether to notify: a visible pane is already being read.
+    Finished {
+        agent: SharedString,
+    },
+}
+
+/// The snapshot the shell uses for status dots and the status bar.
+#[derive(Clone, Debug)]
+pub struct PaneStatus {
+    pub status: SessionStatus,
+    /// The agent's display name; `None` for a bare shell.
+    pub agent: Option<SharedString>,
+    pub finished_unread: bool,
+    /// The process ended (normal exit or error).
+    pub exited: bool,
+    /// The pane is on screen, so a finished result is being read.
+    pub visible: bool,
 }
 
 impl EventEmitter<PaneEvent> for TerminalPane {}
@@ -72,6 +91,11 @@ pub struct TerminalPane {
     bell_until: Option<Instant>,
     connecting: bool,
     connect_error: Option<SharedString>,
+    /// The pane is painted in the active tab of the active workspace.
+    visible: bool,
+    /// Last observed `finished_unread`, so the Finished event fires once per
+    /// turn rather than on every wake.
+    finished_unread: bool,
     _task: gpui_kit::Task<()>,
 }
 
@@ -100,6 +124,8 @@ impl TerminalPane {
             bell_until: None,
             connecting: false,
             connect_error: None,
+            visible: false,
+            finished_unread: false,
             _task: task,
         }
     }
@@ -135,6 +161,8 @@ impl TerminalPane {
             bell_until: None,
             connecting: true,
             connect_error: None,
+            visible: false,
+            finished_unread: false,
             _task: task,
         }
     }
@@ -172,6 +200,8 @@ impl TerminalPane {
             bell_until: None,
             connecting: false,
             connect_error: None,
+            visible: false,
+            finished_unread: false,
             _task: task,
         }
     }
@@ -260,6 +290,7 @@ impl TerminalPane {
         };
         let handle = Rc::new(session.terminal);
         handle.set_palette(palette);
+        handle.set_visible(self.visible);
         self.session = Some(handle.clone());
         self.base_title = SharedString::from(handle.label().to_string());
         self.connect_error = None;
@@ -282,15 +313,47 @@ impl TerminalPane {
         self.base_title.clone()
     }
 
-    pub fn status(&self) -> (SessionStatus, Option<String>) {
+    pub fn status(&self) -> PaneStatus {
         let Some(session) = &self.session else {
-            return (SessionStatus::Starting, None);
+            return PaneStatus {
+                status: SessionStatus::Starting,
+                agent: None,
+                finished_unread: false,
+                exited: self.exit.is_some(),
+                visible: self.visible,
+            };
         };
         let meta = session.meta();
-        (
-            meta.status,
-            meta.agent.as_ref().map(|agent| agent.name.clone()),
-        )
+        PaneStatus {
+            status: meta.status,
+            agent: meta
+                .agent
+                .as_ref()
+                .map(|agent| SharedString::from(agent.name.clone())),
+            finished_unread: meta.finished_unread,
+            exited: self.exit.is_some() || meta.status.is_terminal(),
+            visible: self.visible,
+        }
+    }
+
+    /// The pane is on screen. The session stops building frames while hidden
+    /// and resumes at once when shown; the finish latch is acknowledged when
+    /// the result is actually visible.
+    pub fn set_visible(&mut self, visible: bool, _cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if let Some(session) = &self.session {
+            session.set_visible(visible);
+        }
+    }
+
+    /// Drop the "finished, unread" latch: the user has seen this pane.
+    pub fn mark_seen(&self) {
+        if let Some(session) = &self.session {
+            session.mark_seen();
+        }
     }
 
     /// The directory a new split should start in, in the form the backend
@@ -358,6 +421,29 @@ impl TerminalPane {
                 _ => {}
             }
         }
+
+        // A finished turn raises one event so the shell can notify about a
+        // background tab. A visible pane acknowledges it immediately; the
+        // event still fires first, and the shell's visibility check keeps it
+        // from notifying.
+        let meta = session.meta();
+        if meta.finished_unread && !self.finished_unread {
+            self.finished_unread = true;
+            let agent = meta
+                .agent
+                .as_ref()
+                .map(|agent| agent.name.clone())
+                .unwrap_or_else(|| self.base_title.to_string());
+            cx.emit(PaneEvent::Finished {
+                agent: SharedString::from(agent),
+            });
+        } else if !meta.finished_unread {
+            self.finished_unread = false;
+        }
+        if self.visible && meta.finished_unread {
+            session.mark_seen();
+        }
+
         cx.notify();
         if changed {
             cx.emit(PaneEvent::Changed);
@@ -369,11 +455,13 @@ impl TerminalPane {
         self.exit = None;
         self.connecting = false;
         self.connect_error = None;
+        self.finished_unread = false;
         self.last_grid.set(None);
         *self.paint_cache.borrow_mut() = TerminalPaintCache::default();
         match self.transport.clone() {
             Transport::Local { cwd } => {
                 let (session, task) = Self::start_session(&cwd, self.palette, cx);
+                session.set_visible(self.visible);
                 self.base_title = SharedString::from(session.label().to_string());
                 self.session = Some(session);
                 self._task = task;

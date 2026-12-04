@@ -162,6 +162,18 @@
 - **验收**：`cargo test -p cobdeck-v1` 12 项、`cargo check -p cobdeck-v1`、`cargo clippy -p cobdeck-v1 --no-deps -- -D warnings`、`check-layers.ps1` 通过；真实窗口截图验证 DockArea、右分屏与同状态目录重启恢复。最终点击修复后的连续窗口回归待补。
 - **数据边界**：`layouts.json` schema v1 与 `workspaces.json` 分离；布局损坏只回退布局，不清工作区列表。
 
+### KIT-5-v1-P6 Agent 状态面与标签右键（进行中，2026-12-04）
+
+- **范围**：标签状态点、状态栏 agent 状态、后台完成通知、状态动效/降级、代码字号与 Agent 设置、标签栏右键菜单；侧栏工作区点复用同一规则。
+- **组件实测**：
+  1. `Tab::prefix(impl IntoElement)` 可放一个实体化的状态点（`Entity<StatusMarkView>`）再拼图标；点只在自身 `cx.notify()` 时重绘，标签条不随脉动重建。
+  2. `menu::{ContextMenuExt, PopupMenu, PopupMenuItem}`：给带 `.id()` 的容器加 `.context_menu(|menu, window, cx| ...)` 即可；builder 每帧可能重跑，回调里只能 clone 已捕获的 `WeakEntity`，不能 `cx.new`。
+  3. `StatusBar::left/right` 接受任意 `IntoElement`，活动 pane 的 agent 名称/状态直接拼进去。
+  4. `Theme::update` 同时设置 `font_size`（界面 rem 基准）与 `mono_font_size`（编辑器/diff）；两者互不影响，终端字号仍只走 `TerminalStyle`。
+  5. `SettingField::switch` 与 `SettingField::render` 可做布尔开关和只读快捷键行；`SettingField::render` 需要显式类型参数（`SettingField::<SharedString>::render`），否则泛型 `T` 无法推断。
+- **仍未覆盖**：i18n、`cob-theme` 毛玻璃/主题包适配、`FrameBudget` P95 自动降级。
+- **验证边界**：本环境无交互桌面且与 P5 并行开发，真实窗口截图与全部单测需在 Windows 合并后补。
+
 ## 五、风险与依赖
 
 - **版本联动**：gpui-kit 要求 `gpui-fast ^0.1.19`，与 `=0.1.19` 的 pin 互相牵制；升级 GPUI 需要 gpui-kit 先发版。

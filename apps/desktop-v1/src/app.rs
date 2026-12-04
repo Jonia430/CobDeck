@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use cob_agent::SessionStatus;
-use cob_fs::{Entry, EntryKind, FindHit};
-use cob_git::{GitRepo, GitStatus, parse_status};
+use cob_fs::{Cancellation, DeleteOutcome, Entry, EntryKind, FindHit, FsError};
+use cob_git::{CommitOptions, GitRepo, GitStatus, parse_status};
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
+use cob_search::SearchOptions;
 use cob_ssh::{SshConfig, SshSession};
-use cob_workspace::WorkspaceSet;
+use cob_workspace::{SidebarNode, WorkspaceSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
@@ -27,11 +27,12 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
+    menu::{ContextMenuExt as _, PopupMenuItem},
     notification::Notification,
     setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
     sidebar::{
-        Sidebar, SidebarCollapsible, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu,
-        SidebarMenuItem, SidebarToggleButton,
+        Sidebar, SidebarCollapsible, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuItem,
+        SidebarToggleButton,
     },
     status_bar::StatusBar,
     tab::{Tab, TabBar},
@@ -45,6 +46,10 @@ use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
 use crate::backend::Backend;
 use crate::diff_pane::{DiffEvent, DiffPane};
 use crate::editor::{EditorEvent, EditorPane, SaveOutcome};
+use crate::file_ops::{
+    FileClipboard, FileDrag, FileUndo, FileUndoKind, base_name, copy_name, is_within, join_rel,
+    parent_of, validate_component, validate_rel_path,
+};
 use crate::layout_store::{
     LayoutStore, PaneKind as PersistedPaneKind, PaneRecord, WorkspaceLayout,
 };
@@ -52,8 +57,12 @@ use crate::palette::terminal_palette;
 use crate::pane_frame::{PaneDrag, PaneDragGhost, PaneFrame};
 use crate::prefs::{self, Prefs};
 use crate::remote::{RemoteWindow, SshFormData};
+use crate::search_model::{ContentFileRow, SearchMode, group_search_hits, hit_count};
 use crate::terminal_pane::{PaneEvent, TerminalPane};
 use crate::tool_panel::{FilesToolData, GitToolData, GitToolFile, SearchToolData, ToolPanel};
+use crate::ui::motion::{StatusMotion, reduced_motion, software_renderer};
+use crate::ui::status::{self, Flags, Indicator, StatusTone};
+use crate::ui::status_mark::{StatusMarkSpec, StatusMarkView};
 
 // ---------------------------------------------------------------------------
 // Actions and shortcuts
@@ -154,6 +163,8 @@ enum Cmd {
     AddWorkspace,
     ConnectSsh,
     Refresh,
+    ToggleStatusMotion,
+    ToggleNotifications,
 }
 
 const COMMANDS: &[Cmd] = &[
@@ -172,6 +183,8 @@ const COMMANDS: &[Cmd] = &[
     Cmd::AddWorkspace,
     Cmd::ConnectSsh,
     Cmd::Refresh,
+    Cmd::ToggleStatusMotion,
+    Cmd::ToggleNotifications,
 ];
 
 fn command_text(cmd: Cmd) -> (&'static str, &'static str) {
@@ -191,6 +204,8 @@ fn command_text(cmd: Cmd) -> (&'static str, &'static str) {
         Cmd::AddWorkspace => ("添加工作区…", ""),
         Cmd::ConnectSsh => ("连接 SSH…", ""),
         Cmd::Refresh => ("刷新文件树与 Git 状态", "Ctrl+Shift+R"),
+        Cmd::ToggleStatusMotion => ("切换 Agent 状态动效", ""),
+        Cmd::ToggleNotifications => ("切换 Agent 完成通知", ""),
     }
 }
 
@@ -208,6 +223,8 @@ fn command_icon(cmd: Cmd) -> IconName {
         Cmd::AddWorkspace => IconName::Folder,
         Cmd::ConnectSsh => IconName::Globe,
         Cmd::Refresh => IconName::RefreshCw,
+        Cmd::ToggleStatusMotion => IconName::SquareTerminal,
+        Cmd::ToggleNotifications => IconName::Bell,
     }
 }
 
@@ -420,6 +437,175 @@ impl FileTree {
         }
         self.children.insert(path.to_string(), entries);
     }
+
+    /// Drop the cache for one directory and everything below it, so the next
+    /// listing rebuilds it.
+    fn clear_children(&mut self, dir: &str) {
+        if dir.is_empty() {
+            self.children.clear();
+            return;
+        }
+        let prefix = format!("{dir}/");
+        self.children
+            .retain(|path, _| path != dir && !path.starts_with(&prefix));
+    }
+
+    /// Follow a directory rename: cached listings, directory markers and
+    /// expansion state move with the entry instead of pointing at a path that
+    /// no longer exists.
+    fn rename_prefix(&mut self, from: &str, to: &str) {
+        fn remap(path: &str, from: &str, to: &str) -> String {
+            if path == from {
+                return to.to_string();
+            }
+            match path
+                .strip_prefix(from)
+                .and_then(|rest| rest.strip_prefix('/'))
+            {
+                Some(rest) => format!("{to}/{rest}"),
+                None => path.to_string(),
+            }
+        }
+        let children = std::mem::take(&mut self.children);
+        self.children = children
+            .into_iter()
+            .map(|(path, entries)| (remap(&path, from, to), entries))
+            .collect();
+        let dirs = std::mem::take(&mut self.dirs);
+        self.dirs = dirs
+            .into_iter()
+            .map(|path| remap(&path, from, to))
+            .collect();
+        let expanded = std::mem::take(&mut self.expanded);
+        self.expanded = expanded
+            .into_iter()
+            .map(|path| remap(&path, from, to))
+            .collect();
+    }
+
+    fn forget_subtree(&mut self, path: &str) {
+        if path.is_empty() {
+            self.children.clear();
+            self.dirs.clear();
+            self.expanded.clear();
+            return;
+        }
+        self.children.retain(|key, _| !is_within(key, path));
+        let prefix = format!("{path}/");
+        self.dirs
+            .retain(|dir| dir != path && !dir.starts_with(&prefix));
+        self.expanded
+            .retain(|dir| dir != path && !dir.starts_with(&prefix));
+    }
+}
+
+/// The last SEARCH result for one workspace. Grouping happens when a result
+/// lands, so the panel never regroups hits while painting.
+#[derive(Clone, Default)]
+struct SearchState {
+    /// The mode the stored result belongs to; `None` before the first run.
+    mode: Option<SearchMode>,
+    query: String,
+    names: Vec<FindHit>,
+    content: Vec<ContentFileRow>,
+    truncated: bool,
+    timed_out: bool,
+    error: Option<SharedString>,
+}
+
+impl SearchState {
+    fn clear(&mut self) {
+        self.mode = None;
+        self.query.clear();
+        self.names.clear();
+        self.content.clear();
+        self.truncated = false;
+        self.timed_out = false;
+        self.error = None;
+    }
+}
+
+/// What one search run produced before it is applied to a workspace.
+enum SearchOutcome {
+    Names(Vec<FindHit>),
+    /// Grouped rows, truncated, timed out.
+    Content(Vec<ContentFileRow>, bool, bool),
+    Failed(String),
+}
+
+/// A content search returns at most this many lines; the same cap compiles
+/// into the local walk and the remote `grep | head`.
+const CONTENT_SEARCH_LIMIT: usize = 200;
+
+fn content_search_options() -> SearchOptions {
+    SearchOptions {
+        limit: CONTENT_SEARCH_LIMIT,
+        timeout_ms: 3000,
+        ..SearchOptions::default()
+    }
+}
+
+/// One context-menu row. The action runs on the next effect cycle through
+/// `window.defer`, so a menu click never drops an entity that is mid-update.
+fn menu_action<F>(label: impl Into<SharedString>, enabled: bool, action: F) -> PopupMenuItem
+where
+    F: Fn(&mut Window, &mut App) + Clone + 'static,
+{
+    PopupMenuItem::new(label)
+        .disabled(!enabled)
+        .on_click(move |_, window, cx| action(window, cx))
+}
+
+fn search_status(space: &Space, mode: SearchMode) -> SharedString {
+    if space.search.query.is_empty() {
+        return "输入查询开始搜索".into();
+    }
+    if space.search.mode != Some(mode) {
+        return "切换模式后重新搜索".into();
+    }
+    match mode {
+        SearchMode::Names => {
+            SharedString::from(format!("{} 个匹配（按文件名）", space.search.names.len()))
+        }
+        SearchMode::Content => {
+            let mut text = format!(
+                "{} 个文件 · {} 个匹配",
+                space.search.content.len(),
+                hit_count(&space.search.content)
+            );
+            if space.search.truncated {
+                text.push_str("（已截断）");
+            }
+            if space.search.timed_out {
+                text.push_str("（超时）");
+            }
+            text.into()
+        }
+    }
+}
+
+/// First free destination for a copy of `source` into `dir`: the original
+/// name when it is free, otherwise `name copy`, `name copy 2`, … A cut never
+/// uses this; it must fail instead of replacing a different file.
+async fn unique_copy_destination(
+    backend: &Backend,
+    dir: &str,
+    source: &str,
+) -> Result<String, FsError> {
+    let name = base_name(source);
+    for attempt in 0..50 {
+        let candidate = if attempt == 0 {
+            join_rel(dir, name)
+        } else {
+            join_rel(dir, &copy_name(name, attempt - 1))
+        };
+        match backend.stat(&candidate).resolve().await {
+            Ok(_) => continue,
+            Err(FsError::NotFound(_)) => return Ok(candidate),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(FsError::Exists(join_rel(dir, name)))
 }
 
 struct Space {
@@ -436,7 +622,13 @@ struct Space {
     panes: HashMap<String, PaneItem>,
     files: FileTree,
     git: GitInfo,
-    search_hits: Vec<FindHit>,
+    search: SearchState,
+    /// Inverse of the file mutations made in this workspace, newest last.
+    undo: Vec<FileUndo>,
+    /// A commit is in flight; the GIT panel disables its buttons.
+    git_committing: bool,
+    /// The last commit failure, kept until the next successful commit.
+    git_message_error: Option<SharedString>,
 }
 
 impl Space {
@@ -498,7 +690,10 @@ impl Space {
             panes: HashMap::new(),
             files,
             git: GitInfo::default(),
-            search_hits: Vec::new(),
+            search: SearchState::default(),
+            undo: Vec::new(),
+            git_committing: false,
+            git_message_error: None,
         })
     }
 
@@ -547,7 +742,10 @@ impl Space {
             panes: HashMap::new(),
             files,
             git: GitInfo::default(),
-            search_hits: Vec::new(),
+            search: SearchState::default(),
+            undo: Vec::new(),
+            git_committing: false,
+            git_message_error: None,
         }
     }
 
@@ -582,6 +780,28 @@ impl Space {
     }
 }
 
+/// What a text prompt will do with the typed value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PromptKind {
+    NewFile { ws: String, dir: String },
+    NewDir { ws: String, dir: String },
+    RenameFile { ws: String, from: String },
+    CopyTo { ws: String, from: String },
+    RenameWorkspace { id: String },
+    NewGroup { member: Option<String> },
+    RenameGroup { id: String },
+}
+
+/// One open text prompt (new name, destination, group name, …). The input is
+/// a gpui-kit `InputState`; the shell validates and runs the action.
+struct PromptState {
+    title: SharedString,
+    hint: SharedString,
+    kind: PromptKind,
+    input: Entity<InputState>,
+    error: Option<SharedString>,
+}
+
 /// One SSH form. The fields are gpui-kit inputs; the window owns them while
 /// the overlay is open.
 struct SshForm {
@@ -611,10 +831,35 @@ pub struct DeckApp {
     tool_panels: Vec<Entity<ToolPanel>>,
     tool_width: f32,
     tool_visible: bool,
+    /// One status-dot entity per workspace row and per tab, created outside
+    /// `Render` so a pulse repaints only the dot.
+    workspace_marks: HashMap<String, Entity<StatusMarkView>>,
+    tab_marks: HashMap<String, Entity<StatusMarkView>>,
     split_drag_active: bool,
     sidebar_collapsed: bool,
     search: Entity<InputState>,
     search_generation: u64,
+    search_mode: SearchMode,
+    /// Cooperative cancellation for the running local walk.
+    search_cancel: Option<Cancellation>,
+    /// Files copied or cut in the FILES panel.
+    file_clipboard: Option<FileClipboard>,
+    /// An open name/path prompt.
+    prompt: Option<PromptState>,
+    _prompt_sub: Option<Subscription>,
+    /// A workspace created from a group's "new workspace" entry joins it.
+    pending_workspace_group: Option<String>,
+    /// The GIT panel's commit-message input; Enter commits.
+    commit_message: Entity<InputState>,
+    /// The workspace set as this window last loaded or wrote, used by
+    /// `save_merging` so another window's edits survive.
+    workspaces_baseline: WorkspaceSet,
+    /// Workspaces moved out of this window; they stay in the shared registry
+    /// for the window that received them but are not listed here.
+    hidden_workspaces: HashSet<String>,
+    /// Workspace ids whose saved layout this window deleted. Applied on the
+    /// next layout write and then cleared.
+    removed_layouts: Vec<String>,
     /// The gpui-kit command palette. `Some` while the overlay is open; the
     /// entity owns the query, filtering and keyboard navigation.
     palette: Option<Entity<CommandState>>,
@@ -634,6 +879,7 @@ pub struct DeckApp {
     pending_session: Option<SshSession>,
     _search_sub: Subscription,
     _add_ws_sub: Option<Subscription>,
+    _commit_sub: Subscription,
     _prefs_sub: Subscription,
     _activation_sub: Subscription,
     _tool_sub: Option<Subscription>,
@@ -667,6 +913,7 @@ impl DeckApp {
             layouts_path,
             None,
         );
+        app.reconcile_marks(cx);
         app.init_tool_dock(window, cx);
         let active = app.active_ws.clone();
         app.activate_workspace(&active, window, cx);
@@ -705,9 +952,56 @@ impl DeckApp {
             Some(remote),
         );
         app.pending_session = Some(initial);
+        app.reconcile_marks(cx);
         app.init_tool_dock(window, cx);
         let active = app.active_ws.clone();
         app.activate_workspace(&active, window, cx);
+        app
+    }
+
+    /// A window that adopts one live workspace from another window ("move to
+    /// new window"). The shells, editors and backend move with the `Space`;
+    /// only their subscriptions are re-created in this window's context.
+    #[allow(clippy::too_many_arguments)]
+    fn new_handover(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        workspaces: WorkspaceSet,
+        layouts: LayoutStore,
+        workspaces_path: PathBuf,
+        layouts_path: PathBuf,
+        remote: Option<RemoteWindow>,
+        hidden: HashSet<String>,
+        space: Space,
+        space_id: String,
+    ) -> Self {
+        let mut app = Self::assemble(
+            window,
+            cx,
+            workspaces,
+            layouts,
+            workspaces_path,
+            layouts_path,
+            remote,
+        );
+        // This window lists only the workspace it received; the rest of the
+        // shared registry is hidden from its sidebar but stays in its set so
+        // the merge never deletes them.
+        app.hidden_workspaces = hidden;
+        app.active_ws = space_id.clone();
+        app.spaces.insert(space_id.clone(), space);
+        if let Some(space) = app.spaces.get_mut(&space_id) {
+            Self::resubscribe_space(space, &space_id, window, cx);
+        }
+        app.reconcile_marks(cx);
+        // The moved panes carry their old window's visibility; the new window
+        // must recompute it or a hidden pane's session stays frame-paused and
+        // the inherited active tab paints blank.
+        app.sync_pane_visibility(cx);
+        app.init_tool_dock(window, cx);
+        app.refresh_tool_panels(cx);
+        app.refresh_git(cx);
+        app.focus_active_tab(window, cx);
         app
     }
 
@@ -731,6 +1025,17 @@ impl DeckApp {
                 _ => {}
             },
         );
+        let commit_message =
+            cx.new(|cx| InputState::new(window, cx).placeholder("提交信息（Enter 提交）"));
+        let commit_sub = cx.subscribe_in(
+            &commit_message,
+            window,
+            |this, _input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.commit_git(false, window, cx);
+                }
+            },
+        );
         let prefs_sub = cx.observe_global::<Prefs>(|this, cx| this.apply_prefs(cx));
         // External edits are noticed when the user returns to the window, not
         // by a watcher; stat is cheap and only the active workspace is read.
@@ -739,6 +1044,7 @@ impl DeckApp {
                 this.check_open_editors(window, cx);
             }
         });
+        let workspaces_baseline = workspaces.clone();
 
         Self {
             workspaces,
@@ -753,10 +1059,22 @@ impl DeckApp {
             tool_panels: Vec::new(),
             tool_width: layouts.tool.width,
             tool_visible: layouts.tool.visible,
+            workspace_marks: HashMap::new(),
+            tab_marks: HashMap::new(),
             split_drag_active: false,
             sidebar_collapsed: false,
             search,
             search_generation: 0,
+            search_mode: SearchMode::Names,
+            search_cancel: None,
+            file_clipboard: None,
+            prompt: None,
+            _prompt_sub: None,
+            pending_workspace_group: None,
+            commit_message,
+            workspaces_baseline,
+            hidden_workspaces: HashSet::new(),
+            removed_layouts: Vec::new(),
             palette: None,
             settings_open: false,
             add_ws_open: false,
@@ -768,6 +1086,7 @@ impl DeckApp {
             pending_session: None,
             _search_sub: search_sub,
             _add_ws_sub: None,
+            _commit_sub: commit_sub,
             _prefs_sub: prefs_sub,
             _activation_sub: activation_sub,
             _tool_sub: None,
@@ -788,9 +1107,18 @@ impl DeckApp {
 
     // -- workspaces ------------------------------------------------------
 
-    fn save_workspaces(&self) {
-        if let Err(error) = self.workspaces.save(&self.workspaces_path) {
-            log::warn!("1.0 workspaces: save failed: {error}");
+    /// Write this window's workspace changes over a fresh read of the file.
+    ///
+    /// A second window (including one opened by "move to new window") keeps
+    /// its own workspaces and groups because only the difference from
+    /// `workspaces_baseline` is applied.
+    fn save_workspaces(&mut self) {
+        match self
+            .workspaces
+            .save_merging(&self.workspaces_path, &self.workspaces_baseline)
+        {
+            Ok(()) => self.workspaces_baseline = self.workspaces.clone(),
+            Err(error) => log::warn!("1.0 workspaces: save failed: {error}"),
         }
     }
 
@@ -818,9 +1146,32 @@ impl DeckApp {
             let ws_id = self.active_ws.clone();
             self.connect_remote_backend(ws_id, root, window, cx);
         }
+        // Visiting a workspace acknowledges every finished turn in it, the way
+        // 0.x treats a workspace visit; the visible pane is acknowledged again
+        // by the visibility sync below.
+        let terminals = self.terminals_in_active_workspace(cx);
+        for terminal in terminals {
+            terminal.read(cx).mark_seen();
+        }
         self.refresh_git(cx);
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
         self.focus_active_tab(window, cx);
         cx.notify();
+    }
+
+    /// Every terminal pane in the active workspace, across all its tabs.
+    fn terminals_in_active_workspace(&self, _cx: &App) -> Vec<Entity<TerminalPane>> {
+        self.current_space()
+            .map(|space| {
+                space
+                    .panes
+                    .values()
+                    .filter_map(PaneItem::terminal)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn ensure_space(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -934,6 +1285,347 @@ impl DeckApp {
         self.spaces.get_mut(&self.active_ws)
     }
 
+    // -- workspace management --------------------------------------------
+
+    fn begin_rename_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self
+            .workspaces
+            .get(id)
+            .map(|workspace| workspace.name.clone())
+        else {
+            return;
+        };
+        self.open_prompt(
+            PromptKind::RenameWorkspace { id: id.to_string() },
+            "重命名工作区",
+            "工作区名称",
+            name,
+            window,
+            cx,
+        );
+    }
+
+    fn begin_new_group(
+        &mut self,
+        member: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_prompt(
+            PromptKind::NewGroup { member },
+            "新建分组",
+            "分组名称",
+            String::new(),
+            window,
+            cx,
+        );
+    }
+
+    fn begin_rename_group(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.workspaces.group(id).map(|group| group.name.clone()) else {
+            return;
+        };
+        self.open_prompt(
+            PromptKind::RenameGroup { id: id.to_string() },
+            "重命名分组",
+            "分组名称",
+            name,
+            window,
+            cx,
+        );
+    }
+
+    fn dissolve_group(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.workspaces.dissolve_group(id) {
+            return;
+        }
+        self.save_workspaces();
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    fn move_workspace_to_group(&mut self, id: &str, group_id: &str, cx: &mut Context<Self>) {
+        if !self.workspaces.move_workspace_into_group(id, group_id) {
+            return;
+        }
+        self.save_workspaces();
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    fn move_workspace_out_of_group(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.workspaces.move_workspace_to_top_level(id) {
+            return;
+        }
+        self.save_workspaces();
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    fn open_add_workspace_in_group(
+        &mut self,
+        group_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_workspace_group = Some(group_id.to_string());
+        self.open_add_workspace(window, cx);
+    }
+
+    fn request_remove_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = self
+            .workspaces
+            .workspaces()
+            .iter()
+            .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+            .count();
+        if visible <= 1 {
+            window.push_notification(Notification::error("至少保留一个工作区"), cx);
+            return;
+        }
+        let Some(name) = self
+            .workspaces
+            .get(id)
+            .map(|workspace| workspace.name.clone())
+        else {
+            return;
+        };
+        // A background workspace keeps its live buffers in `spaces`, so the
+        // guard covers every open editor, not only the visible tab.
+        if self
+            .spaces
+            .get(id)
+            .is_some_and(|space| space.panes.values().any(|pane| pane.is_dirty(cx)))
+        {
+            window.push_notification(
+                Notification::error("工作区还有未保存的更改，请先保存或关闭"),
+                cx,
+            );
+            return;
+        }
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let this = cx.entity().downgrade();
+        let id_owned = id.to_string();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let weak = this.clone();
+            let id = id_owned.clone();
+            dialog
+                .title("删除工作区")
+                .w(px(460.0))
+                .child(
+                    Label::new(format!("从侧栏删除「{name}」？磁盘上的文件不会被删除。")).text_sm(),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(Button::new("v1-ws-delete-cancel").label("取消").on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                            },
+                        ))
+                        .child(
+                            Button::new("v1-ws-delete-confirm")
+                                .danger()
+                                .label("删除")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let weak = weak.clone();
+                                    let id = id.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.remove_workspace_now(&id, window, cx);
+                                        });
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn remove_workspace_now(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let was_active = self.active_ws == id;
+        if self.workspaces.remove(id).is_none() {
+            return;
+        }
+        self.spaces.remove(id);
+        self.layouts.workspaces.remove(id);
+        self.removed_layouts.push(id.to_string());
+        self.save_workspaces();
+        if was_active {
+            let next = self
+                .workspaces
+                .workspaces()
+                .iter()
+                .find(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+                .map(|workspace| workspace.id.clone());
+            if let Some(next) = next {
+                self.activate_workspace(&next, window, cx);
+            }
+        }
+        self.persist_layouts(cx);
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    /// Hand one workspace to a new window without restarting its shells: the
+    /// live `Space` entities (and its dirty buffers) move to the new window,
+    /// which adopts it as the active workspace.
+    fn pop_out_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = self
+            .workspaces
+            .workspaces()
+            .iter()
+            .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+            .count();
+        if visible <= 1 {
+            window.push_notification(Notification::error("至少保留一个工作区"), cx);
+            return;
+        }
+        self.ensure_space(id, window, cx);
+        // The new window reads layouts from disk; write the current
+        // arrangement first so it inherits the live split.
+        self.persist_layouts(cx);
+        let Some(space) = self.spaces.remove(id) else {
+            return;
+        };
+        let mut handed = self.workspaces.clone();
+        if !handed.activate(id) {
+            self.spaces.insert(id.to_string(), space);
+            return;
+        }
+        // One shared workspace file: the old window only hides the row and
+        // leaves the entry in place, so the new window's first write cannot
+        // race with a removal here. The moved window shows just this row.
+        let hidden_in_new: HashSet<String> = handed
+            .workspaces()
+            .iter()
+            .filter(|workspace| workspace.id != id)
+            .map(|workspace| workspace.id.clone())
+            .collect();
+        let layouts = LayoutStore::load(&self.layouts_path);
+        let remote = self.remote.clone();
+        let workspaces_path = self.workspaces_path.clone();
+        let layouts_path = self.layouts_path.clone();
+        let space_id = id.to_string();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(
+                    px(prefs::DEFAULT_WINDOW_SIZE.0),
+                    px(prefs::DEFAULT_WINDOW_SIZE.1),
+                ),
+                cx,
+            ))),
+            window_min_size: Some(size(
+                px(prefs::MIN_WINDOW_SIZE.0),
+                px(prefs::MIN_WINDOW_SIZE.1),
+            )),
+            ..TitleBar::window_options()
+        };
+        // Keep the space recoverable if the platform refuses the new window.
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(space)));
+        let slot_for_window = slot.clone();
+        let handle = cx.open_window(options, move |window, cx| {
+            let space = slot_for_window
+                .borrow_mut()
+                .take()
+                .expect("the handover space is moved once");
+            cx.new(|cx| {
+                DeckApp::new_handover(
+                    window,
+                    cx,
+                    handed,
+                    layouts,
+                    workspaces_path,
+                    layouts_path,
+                    remote,
+                    hidden_in_new,
+                    space,
+                    space_id,
+                )
+            })
+        });
+        match handle {
+            Ok(handle) => {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                self.hidden_workspaces.insert(id.to_string());
+                if self.active_ws == id {
+                    let next = self
+                        .workspaces
+                        .workspaces()
+                        .iter()
+                        .find(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+                        .map(|workspace| workspace.id.clone());
+                    if let Some(next) = next {
+                        self.activate_workspace(&next, window, cx);
+                    }
+                }
+                self.persist_layouts(cx);
+                self.refresh_tool_panels(cx);
+                cx.notify();
+            }
+            Err(_error) => {
+                if let Some(space) = slot.borrow_mut().take() {
+                    self.spaces.insert(id.to_string(), space);
+                }
+                window.push_notification(
+                    Notification::error("无法打开新窗口，工作区保留在当前窗口"),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Re-create the per-entity subscriptions a moved `Space` used to have in
+    /// the old window's context. The entities themselves are untouched.
+    fn resubscribe_space(
+        space: &mut Space,
+        ws_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = ws_id.to_string();
+        let sub = cx.subscribe_in(
+            &space.files.tree,
+            window,
+            move |this, _tree, event: &TreeEvent, window, cx| {
+                this.on_tree_event(&id, event, window, cx);
+            },
+        );
+        space.files._sub = Some(sub);
+        let terminals: Vec<(String, Entity<TerminalPane>)> = space
+            .panes
+            .iter()
+            .filter_map(|(pane_id, pane)| {
+                pane.terminal()
+                    .map(|terminal| (pane_id.clone(), terminal.clone()))
+            })
+            .collect();
+        for (pane_id, terminal) in terminals {
+            Self::add_terminal_item(space, pane_id, terminal, window, cx);
+        }
+        let editors: Vec<(String, Entity<EditorPane>)> = space
+            .panes
+            .iter()
+            .filter_map(|(pane_id, pane)| {
+                pane.editor()
+                    .map(|editor| (pane_id.clone(), editor.clone()))
+            })
+            .collect();
+        for (pane_id, editor) in editors {
+            Self::install_editor(space, pane_id, editor, window, cx);
+        }
+        let diffs: Vec<(String, Entity<DiffPane>)> = space
+            .panes
+            .iter()
+            .filter_map(|(pane_id, pane)| pane.diff().map(|diff| (pane_id.clone(), diff.clone())))
+            .collect();
+        for (pane_id, diff) in diffs {
+            Self::install_diff(space, pane_id, diff, window, cx);
+        }
+    }
+
     // -- tabs ------------------------------------------------------------
 
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -966,6 +1658,8 @@ impl DeckApp {
         let tab = TabLayout::new(tab_id, title, pane_id);
         space.layout.add_tab(tab);
         self.focus_active_tab(window, cx);
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
         self.persist_layouts(cx);
         cx.notify();
     }
@@ -1040,7 +1734,7 @@ impl DeckApp {
         let sub = cx.subscribe_in(
             &pane,
             window,
-            move |_this, _pane, event: &PaneEvent, window, cx| match event {
+            move |this, _pane, event: &PaneEvent, window, cx| match event {
                 PaneEvent::Changed => cx.notify(),
                 PaneEvent::Activated => {
                     let pane_id = pane_for_activation.clone();
@@ -1053,6 +1747,20 @@ impl DeckApp {
                             this.activate_pane(&tab_id, &pane_id, window, cx);
                         }
                     });
+                }
+                // A turn finished somewhere the user is not looking. A
+                // visible pane is acknowledged by the visibility sync and by
+                // the pane itself, so it never notifies.
+                PaneEvent::Finished { agent } => {
+                    // Notify only when the result is not in front of the
+                    // user: a background tab, a hidden workspace or an
+                    // inactive window.
+                    let looking =
+                        this.pane_is_visible(&pane_for_activation) && window.is_window_active();
+                    if !looking && cx.global::<Prefs>().agent_notifications {
+                        window.push_notification(Notification::info(format!("{agent} 已完成")), cx);
+                    }
+                    cx.notify();
                 }
             },
         );
@@ -1268,11 +1976,15 @@ impl DeckApp {
                 },
             );
         }
-        self.layouts.update_open_workspaces(workspaces);
+        self.layouts.update_open_workspaces(workspaces.clone());
         self.layouts.tool.width = self.tool_width;
         self.layouts.tool.visible = self.tool_visible;
-        if let Err(error) = self.layouts.save(&self.layouts_path) {
-            log::warn!("1.0 layouts: save failed: {error}");
+        match self
+            .layouts
+            .save_merged(&self.layouts_path, &workspaces, &self.removed_layouts)
+        {
+            Ok(()) => self.removed_layouts.clear(),
+            Err(error) => log::warn!("1.0 layouts: save failed: {error}"),
         }
     }
 
@@ -1330,6 +2042,8 @@ impl DeckApp {
             space.panes.remove(pane_id);
         }
         self.focus_active_tab(window, cx);
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
         self.persist_layouts(cx);
         cx.notify();
     }
@@ -1363,6 +2077,8 @@ impl DeckApp {
             space.layout.remove_tab(&tab_id);
         }
         self.focus_active_tab(window, cx);
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
         self.persist_layouts(cx);
         cx.notify();
     }
@@ -1435,6 +2151,8 @@ impl DeckApp {
         }
         space.layout.set_active_pane(tab_id, &pane);
         self.focus_active_tab(window, cx);
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
         self.persist_layouts(cx);
         cx.notify();
     }
@@ -1456,6 +2174,7 @@ impl DeckApp {
             editor.update(cx, |pane, cx| pane.check_external(window, cx));
         }
         self.focus_active_tab(window, cx);
+        self.sync_pane_visibility(cx);
         self.persist_layouts(cx);
         cx.notify();
     }
@@ -1559,6 +2278,7 @@ impl DeckApp {
                 editor.update(cx, |pane, cx| pane.check_external(window, cx));
             }
             self.focus_active_tab(window, cx);
+            self.sync_pane_visibility(cx);
             self.persist_layouts(cx);
             cx.notify();
         }
@@ -1981,12 +2701,24 @@ impl DeckApp {
 
     // -- SEARCH ----------------------------------------------------------
 
+    /// Stop the running walk, if any. Called when the query changes and when
+    /// the SEARCH panel is hidden.
+    fn cancel_search(&mut self) {
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.cancel();
+        }
+    }
+
     fn run_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value().trim().to_string();
         let ws_id = self.active_ws.clone();
+        // A superseded query cancels the old walk before the next one starts;
+        // a remote grep cannot be interrupted, so its result is discarded by
+        // the generation check instead.
+        self.cancel_search();
         if query.is_empty() {
             if let Some(space) = self.spaces.get_mut(&ws_id) {
-                space.search_hits.clear();
+                space.search.clear();
             }
             self.refresh_tool_panels(cx);
             cx.notify();
@@ -1995,53 +2727,1003 @@ impl DeckApp {
         let Some(backend) = self.spaces.get(&ws_id).and_then(Space::backend).cloned() else {
             return;
         };
+        let mode = self.search_mode;
         let generation = self.next_id;
         self.next_id += 1;
         self.search_generation = generation;
-        cx.spawn(async move |this, cx| {
-            let hits = if backend.is_remote() {
-                backend
-                    .find_names(&query, 80, Duration::from_millis(800))
-                    .resolve()
-                    .await
-                    .unwrap_or_default()
-            } else {
-                let query_for_walk = query.clone();
-                cx.background_executor()
-                    .spawn(async move {
-                        backend
-                            .find_names(&query_for_walk, 80, Duration::from_millis(800))
+        let cancel = Cancellation::new();
+        self.search_cancel = Some(cancel.clone());
+        if let Some(space) = self.spaces.get_mut(&ws_id) {
+            space.search.mode = Some(mode);
+            space.search.query = query.clone();
+            space.search.error = None;
+        }
+        self.refresh_tool_panels(cx);
+        cx.notify();
+
+        match &backend {
+            Backend::Local(fs) => {
+                let root = fs.root().to_path_buf();
+                let fs = fs.clone();
+                let query_for_task = query.clone();
+                let cancel_for_task = cancel;
+                cx.spawn(async move |this, cx| {
+                    let outcome = if mode == SearchMode::Names {
+                        let query = query_for_task.clone();
+                        let cancel = cancel_for_task.clone();
+                        let fs = fs.clone();
+                        match cx
+                            .background_executor()
+                            .spawn(async move {
+                                fs.find_with_timeout_cancelled(
+                                    &query,
+                                    80,
+                                    Duration::from_millis(800),
+                                    &cancel,
+                                )
+                            })
+                            .await
+                        {
+                            Ok(hits) => SearchOutcome::Names(hits),
+                            Err(error) => SearchOutcome::Failed(error.to_string()),
+                        }
+                    } else {
+                        let query = query_for_task;
+                        let cancel = cancel_for_task;
+                        let options = content_search_options();
+                        match cx
+                            .background_executor()
+                            .spawn(async move {
+                                cob_search::search_cancellable(
+                                    &root,
+                                    &query,
+                                    &options,
+                                    Some(&cancel),
+                                )
+                            })
+                            .await
+                        {
+                            Ok(response) => SearchOutcome::Content(
+                                group_search_hits(&response.hits),
+                                response.truncated,
+                                response.timed_out,
+                            ),
+                            Err(error) => SearchOutcome::Failed(error.to_string()),
+                        }
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_search_result(&ws_id, generation, mode, outcome, cx);
+                    });
+                })
+                .detach();
+            }
+            Backend::Remote(_) => {
+                let query_for_task = query.clone();
+                cx.spawn(async move |this, cx| {
+                    let outcome = if mode == SearchMode::Names {
+                        let hits = backend
+                            .find_names(&query_for_task, 80, Duration::from_millis(800))
                             .resolve()
                             .await
-                            .unwrap_or_default()
+                            .unwrap_or_default();
+                        SearchOutcome::Names(hits)
+                    } else {
+                        match backend
+                            .search_content(
+                                &query_for_task,
+                                CONTENT_SEARCH_LIMIT,
+                                Duration::from_secs(4),
+                            )
+                            .resolve()
+                            .await
+                        {
+                            Ok(files) => SearchOutcome::Content(files, false, false),
+                            Err(error) => SearchOutcome::Failed(error.to_string()),
+                        }
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_search_result(&ws_id, generation, mode, outcome, cx);
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn apply_search_result(
+        &mut self,
+        ws_id: &str,
+        generation: u64,
+        mode: SearchMode,
+        outcome: SearchOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_generation != generation {
+            return;
+        }
+        self.search_cancel = None;
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return;
+        };
+        space.search.mode = Some(mode);
+        match outcome {
+            SearchOutcome::Names(hits) => {
+                space.search.names = hits;
+                space.search.content.clear();
+                space.search.truncated = false;
+                space.search.timed_out = false;
+            }
+            SearchOutcome::Content(files, truncated, timed_out) => {
+                space.search.content = files;
+                space.search.names.clear();
+                space.search.truncated = truncated;
+                space.search.timed_out = timed_out;
+            }
+            SearchOutcome::Failed(error) => {
+                space.search.error = Some(error.into());
+            }
+        }
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_search_mode(
+        &mut self,
+        mode: SearchMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_mode == mode {
+            return;
+        }
+        self.search_mode = mode;
+        let placeholder = match mode {
+            SearchMode::Names => "搜索文件名…",
+            SearchMode::Content => "搜索文件内容…",
+        };
+        self.search.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx);
+        });
+        self.run_search(cx);
+        cx.notify();
+    }
+
+    fn open_first_search_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ws_id = self.active_ws.clone();
+        let path = self
+            .current_space()
+            .and_then(|space| match self.search_mode {
+                SearchMode::Names => space.search.names.first().map(|hit| hit.path.clone()),
+                SearchMode::Content => space.search.content.first().map(|file| file.path.clone()),
+            });
+        let Some(path) = path else {
+            return;
+        };
+        self.open_file(&ws_id, &path, window, cx);
+    }
+
+    // -- FILES operations ------------------------------------------------
+
+    /// Re-list one directory after a mutation. Cached listings below it are
+    /// dropped so a renamed or deleted entry cannot linger in the tree.
+    pub(crate) fn reload_dir(
+        &mut self,
+        ws_id: &str,
+        dir: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(space) = self.spaces.get_mut(ws_id) {
+            space.files.clear_children(dir);
+        }
+        self.load_children(ws_id.to_string(), dir.to_string(), window, cx);
+    }
+
+    fn workspace_backend(&self, ws_id: &str) -> Option<Backend> {
+        self.spaces.get(ws_id).and_then(Space::backend).cloned()
+    }
+
+    fn workspace_is_remote(&self, ws_id: &str) -> bool {
+        self.spaces.get(ws_id).is_some_and(Space::is_remote)
+    }
+
+    /// Dirty editor buffers at or below `path`; a delete/rename guard uses
+    /// this so an edit is never dropped silently.
+    fn dirty_paths_under(&self, ws_id: &str, path: &str, cx: &App) -> Vec<String> {
+        self.spaces
+            .get(ws_id)
+            .map(|space| {
+                space
+                    .panes
+                    .values()
+                    .filter_map(PaneItem::editor)
+                    .filter(|editor| {
+                        let editor = editor.read(cx);
+                        editor.is_dirty() && is_within(editor.path().as_ref(), path)
                     })
-                    .await
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.search_generation != generation {
-                    return;
+                    .map(|editor| editor.read(cx).path().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn push_undo(&mut self, ws_id: &str, undo: FileUndo) {
+        if let Some(space) = self.spaces.get_mut(ws_id) {
+            space.undo.push(undo);
+            if space.undo.len() > 20 {
+                space.undo.remove(0);
+            }
+        }
+    }
+
+    pub(crate) fn set_file_clipboard(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        cut: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let remote = self.workspace_is_remote(ws_id);
+        self.file_clipboard = Some(FileClipboard {
+            paths: vec![path.to_string()],
+            cut,
+            remote,
+        });
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn begin_new_path(
+        &mut self,
+        ws_id: &str,
+        dir: &str,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = if is_dir {
+            PromptKind::NewDir {
+                ws: ws_id.to_string(),
+                dir: dir.to_string(),
+            }
+        } else {
+            PromptKind::NewFile {
+                ws: ws_id.to_string(),
+                dir: dir.to_string(),
+            }
+        };
+        let (title, hint) = if is_dir {
+            ("新建目录", "目录名（可包含子路径）")
+        } else {
+            ("新建文件", "文件名（可包含子路径）")
+        };
+        self.open_prompt(kind, title, hint, String::new(), window, cx);
+    }
+
+    pub(crate) fn begin_rename_path(
+        &mut self,
+        ws_id: &str,
+        from: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_prompt(
+            PromptKind::RenameFile {
+                ws: ws_id.to_string(),
+                from: from.to_string(),
+            },
+            "重命名",
+            "新的名称",
+            base_name(from).to_string(),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn begin_copy_path(
+        &mut self,
+        ws_id: &str,
+        from: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let value = join_rel(parent_of(from), &copy_name(base_name(from), 0));
+        self.open_prompt(
+            PromptKind::CopyTo {
+                ws: ws_id.to_string(),
+                from: from.to_string(),
+            },
+            "复制到",
+            "目标路径（相对工作区）",
+            value,
+            window,
+            cx,
+        );
+    }
+
+    fn confirm_delete_dialog(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.workspace_backend(ws_id) else {
+            window.push_notification(Notification::error("工作区还没有文件后端"), cx);
+            return;
+        };
+        let remote = backend.is_remote();
+        let can_recycle = backend.can_recycle();
+        let name = base_name(path).to_string();
+        let this = cx.entity().downgrade();
+        let ws_owned = ws_id.to_string();
+        let path_owned = path.to_string();
+        let (message, destructive) = if remote {
+            (
+                format!("永久删除「{name}」？远程文件没有回收站，此操作不可撤销。"),
+                "永久删除",
+            )
+        } else if can_recycle {
+            (format!("将「{name}」移到回收站？"), "永久删除")
+        } else {
+            (
+                format!("系统回收站不可用，将永久删除「{name}」。此操作不可撤销。"),
+                "永久删除",
+            )
+        };
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let mut footer =
+                DialogFooter::new().child(Button::new("v1-delete-cancel").label("取消").on_click(
+                    move |_, window, cx| {
+                        window.close_dialog(cx);
+                    },
+                ));
+            if !remote && can_recycle {
+                let weak = this.clone();
+                let ws = ws_owned.clone();
+                let path = path_owned.clone();
+                footer = footer.child(
+                    Button::new("v1-delete-trash")
+                        .primary()
+                        .label("移到回收站")
+                        .on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            let weak = weak.clone();
+                            let ws = ws.clone();
+                            let path = path.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.delete_path_now(&ws, &path, true, window, cx);
+                                });
+                            });
+                        }),
+                );
+            }
+            let weak = this.clone();
+            let ws = ws_owned.clone();
+            let path = path_owned.clone();
+            footer = footer.child(
+                Button::new("v1-delete-permanent")
+                    .danger()
+                    .label(destructive)
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        let weak = weak.clone();
+                        let ws = ws.clone();
+                        let path = path.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.delete_path_now(&ws, &path, false, window, cx);
+                            });
+                        });
+                    }),
+            );
+            dialog
+                .title("删除")
+                .w(px(480.0))
+                .child(Label::new(message.clone()).text_sm())
+                .footer(footer)
+        });
+    }
+
+    pub(crate) fn request_delete_path(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if path.is_empty() {
+            return;
+        }
+        let dirty = self.dirty_paths_under(ws_id, path, cx);
+        if !dirty.is_empty() {
+            window.push_notification(
+                Notification::error(format!("删除前请先保存或关闭：{}", dirty.join(", "))),
+                cx,
+            );
+            return;
+        }
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        self.confirm_delete_dialog(ws_id, path, window, cx);
+    }
+
+    fn delete_path_now(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        trash: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.workspace_backend(ws_id) else {
+            return;
+        };
+        let ws = ws_id.to_string();
+        let path = path.to_string();
+        let parent = parent_of(&path).to_string();
+        let label = base_name(&path).to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = backend.delete(&path, true, trash).resolve().await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(outcome) => {
+                    if let Some(space) = this.spaces.get_mut(&ws) {
+                        space.files.forget_subtree(&path);
+                    }
+                    if matches!(outcome, DeleteOutcome::Recycled) {
+                        this.push_undo(
+                            &ws,
+                            FileUndo {
+                                kind: FileUndoKind::Trashed { path: path.clone() },
+                                label: format!("删除 {label}"),
+                            },
+                        );
+                    } else {
+                        window.push_notification(
+                            Notification::info(format!("已永久删除 {label}")),
+                            cx,
+                        );
+                    }
+                    this.reload_dir(&ws, &parent, window, cx);
+                    this.refresh_git(cx);
+                    cx.notify();
                 }
-                if let Some(space) = this.spaces.get_mut(&ws_id) {
-                    space.search_hits = hits;
+                Err(error) => {
+                    window.push_notification(Notification::error(format!("删除失败：{error}")), cx)
                 }
-                this.refresh_tool_panels(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn paste_clipboard(
+        &mut self,
+        ws_id: &str,
+        dir: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(clipboard) = self.file_clipboard.clone() else {
+            window.push_notification(Notification::info("剪贴板是空的"), cx);
+            return;
+        };
+        if clipboard.remote != self.workspace_is_remote(ws_id) {
+            window.push_notification(
+                Notification::error("剪贴板属于另一个后端，不能跨本机与远程粘贴"),
+                cx,
+            );
+            return;
+        }
+        self.spawn_transfer(ws_id, clipboard.paths, dir, clipboard.cut, window, cx);
+    }
+
+    pub(crate) fn drop_file(
+        &mut self,
+        ws_id: &str,
+        drag: &FileDrag,
+        target_dir: &str,
+        copy: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if drag.remote != self.workspace_is_remote(ws_id) {
+            window.push_notification(
+                Notification::error("不能在本机与远程工作区之间拖动文件"),
+                cx,
+            );
+            return;
+        }
+        if drag.is_dir && is_within(target_dir, &drag.path) {
+            window.push_notification(Notification::error("不能把目录移动到自身内部"), cx);
+            return;
+        }
+        self.spawn_transfer(
+            ws_id,
+            vec![drag.path.clone()],
+            target_dir,
+            !copy,
+            window,
+            cx,
+        );
+    }
+
+    /// Move or copy `sources` into `target_dir`; used by both Paste and a
+    /// FILES drop. The destination of a copy is made unique, while a cut must
+    /// not overwrite anything.
+    fn spawn_transfer(
+        &mut self,
+        ws_id: &str,
+        sources: Vec<String>,
+        target_dir: &str,
+        cut: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.workspace_backend(ws_id) else {
+            window.push_notification(Notification::error("工作区还没有文件后端"), cx);
+            return;
+        };
+        let ws = ws_id.to_string();
+        let target = target_dir.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut moves: Vec<(String, String)> = Vec::new();
+            let mut copies: Vec<String> = Vec::new();
+            let mut reloads: Vec<String> = Vec::new();
+            let mut errors: Vec<String> = Vec::new();
+            for source in sources {
+                let dest = if cut {
+                    join_rel(&target, base_name(&source))
+                } else {
+                    match unique_copy_destination(&backend, &target, &source).await {
+                        Ok(dest) => dest,
+                        Err(error) => {
+                            errors.push(format!("{}：{error}", base_name(&source)));
+                            continue;
+                        }
+                    }
+                };
+                if dest == source {
+                    continue;
+                }
+                let source_parent = parent_of(&source).to_string();
+                let result = if cut {
+                    backend.rename(&source, &dest).resolve().await
+                } else {
+                    backend.copy(&source, &dest).resolve().await
+                };
+                match result {
+                    Ok(()) => {
+                        if cut {
+                            moves.push((source, dest.clone()));
+                        } else {
+                            copies.push(dest.clone());
+                        }
+                        reloads.push(parent_of(&dest).to_string());
+                        if source_parent != parent_of(&dest) {
+                            reloads.push(source_parent);
+                        }
+                    }
+                    Err(error) => errors.push(format!("{}：{error}", base_name(&source))),
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(space) = this.spaces.get_mut(&ws) {
+                    for (from, to) in &moves {
+                        space.files.rename_prefix(from, to);
+                    }
+                }
+                for (from, to) in &moves {
+                    this.retarget_editors(&ws, from, to, cx);
+                    this.push_undo(
+                        &ws,
+                        FileUndo {
+                            kind: FileUndoKind::Rename {
+                                from: from.clone(),
+                                to: to.clone(),
+                            },
+                            label: format!("移动 {}", base_name(to)),
+                        },
+                    );
+                }
+                for dest in &copies {
+                    this.push_undo(
+                        &ws,
+                        FileUndo {
+                            kind: FileUndoKind::Copied { to: dest.clone() },
+                            label: format!("复制 {}", base_name(dest)),
+                        },
+                    );
+                }
+                if cut {
+                    this.file_clipboard = None;
+                }
+                reloads.sort();
+                reloads.dedup();
+                for dir in reloads {
+                    this.reload_dir(&ws, &dir, window, cx);
+                }
+                this.refresh_git(cx);
+                for error in errors {
+                    window.push_notification(Notification::error(format!("操作失败：{error}")), cx);
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn open_first_search_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ws_id = self.active_ws.clone();
-        let Some(path) = self
-            .spaces
-            .get(&ws_id)
-            .and_then(|space| space.search_hits.first())
-            .map(|hit| hit.path.clone())
-        else {
+    /// Point every editor whose path is inside `from` at `to` and update the
+    /// tab titles that follow.
+    fn retarget_editors(&mut self, ws_id: &str, from: &str, to: &str, cx: &mut Context<Self>) {
+        let Some(space) = self.spaces.get_mut(ws_id) else {
             return;
         };
-        self.open_file(&ws_id, &path, window, cx);
+        let editors: Vec<(String, Entity<EditorPane>)> = space
+            .panes
+            .iter()
+            .filter_map(|(pane_id, pane)| {
+                pane.editor()
+                    .map(|editor| (pane_id.clone(), editor.clone()))
+            })
+            .collect();
+        let mut renamed = Vec::new();
+        for (pane_id, editor) in editors {
+            if editor.update(cx, |pane, cx| pane.retarget(from, to, cx)) {
+                let title = editor.read(cx).title().to_string();
+                if let Some(tab) = space.layout.pane_tab(&pane_id) {
+                    renamed.push((tab.id.clone(), title));
+                }
+            }
+        }
+        for (tab_id, title) in renamed {
+            space.layout.rename_tab(&tab_id, title);
+        }
+    }
+
+    pub(crate) fn undo_file_op(
+        &mut self,
+        ws_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(undo) = self
+            .spaces
+            .get_mut(ws_id)
+            .and_then(|space| space.undo.pop())
+        else {
+            window.push_notification(Notification::info("没有可撤销的文件操作"), cx);
+            return;
+        };
+        // Undoing a delete or copy removes/restores the entry on disk, so a
+        // dirty buffer there must not be discarded.
+        let target = match &undo.kind {
+            FileUndoKind::Copied { to } | FileUndoKind::Created { path: to } => Some(to.clone()),
+            FileUndoKind::Trashed { path } => Some(path.clone()),
+            FileUndoKind::Rename { .. } => None,
+        };
+        if let Some(target) = target {
+            let dirty = self.dirty_paths_under(ws_id, &target, cx);
+            if !dirty.is_empty() {
+                if let Some(space) = self.spaces.get_mut(ws_id) {
+                    space.undo.push(undo);
+                }
+                window.push_notification(
+                    Notification::error(format!("撤销会影响未保存的文件：{}", dirty.join(", "))),
+                    cx,
+                );
+                return;
+            }
+        }
+        let Some(backend) = self.workspace_backend(ws_id) else {
+            return;
+        };
+        let ws = ws_id.to_string();
+        let kind = undo.kind.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result: Result<(), FsError> = match &kind {
+                FileUndoKind::Rename { from, to } => backend.rename(to, from).resolve().await,
+                FileUndoKind::Copied { to } | FileUndoKind::Created { path: to } => {
+                    backend.delete(to, true, false).resolve().await.map(|_| ())
+                }
+                FileUndoKind::Trashed { path } => backend.restore_trash(path).resolve().await,
+            };
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    match &kind {
+                        FileUndoKind::Rename { from, to } => {
+                            if let Some(space) = this.spaces.get_mut(&ws) {
+                                space.files.rename_prefix(to, from);
+                            }
+                            this.retarget_editors(&ws, to, from, cx);
+                            this.reload_dir(&ws, parent_of(to), window, cx);
+                            if parent_of(to) != parent_of(from) {
+                                this.reload_dir(&ws, parent_of(from), window, cx);
+                            }
+                        }
+                        FileUndoKind::Copied { to } | FileUndoKind::Created { path: to } => {
+                            if let Some(space) = this.spaces.get_mut(&ws) {
+                                space.files.forget_subtree(to);
+                            }
+                            this.reload_dir(&ws, parent_of(to), window, cx);
+                        }
+                        FileUndoKind::Trashed { path } => {
+                            if let Some(space) = this.spaces.get_mut(&ws) {
+                                space.files.forget_subtree(path);
+                            }
+                            this.reload_dir(&ws, parent_of(path), window, cx);
+                        }
+                    }
+                    this.refresh_git(cx);
+                    cx.notify();
+                }
+                Err(error) => {
+                    window.push_notification(Notification::error(format!("撤销失败：{error}")), cx)
+                }
+            });
+        })
+        .detach();
+    }
+
+    // -- prompts ---------------------------------------------------------
+
+    fn open_prompt(
+        &mut self,
+        kind: PromptKind,
+        title: &str,
+        hint: &str,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+        input.update(cx, |state, cx| {
+            state.set_value(value, window, cx);
+            state.focus(window, cx);
+        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.confirm_prompt(window, cx);
+                }
+            },
+        );
+        self.prompt = Some(PromptState {
+            title: title.into(),
+            hint: hint.into(),
+            kind,
+            input,
+            error: None,
+        });
+        self._prompt_sub = Some(sub);
+        self.palette = None;
+        self.settings_open = false;
+        self.add_ws_open = false;
+        self.add_ws_input = None;
+        self._add_ws_sub = None;
+        self.dismiss_ssh();
+        cx.notify();
+    }
+
+    fn prompt_error(&mut self, error: impl Into<SharedString>) {
+        if let Some(prompt) = &mut self.prompt {
+            prompt.error = Some(error.into());
+        }
+    }
+
+    fn close_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt = None;
+        self._prompt_sub = None;
+        self.focus_active_tab(window, cx);
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_path_prompt(
+        &mut self,
+        ws: String,
+        dir: String,
+        raw: &str,
+        is_dir: bool,
+        remote: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rel = match validate_rel_path(raw, remote) {
+            Ok(rel) => rel,
+            Err(error) => {
+                self.prompt_error(error);
+                return;
+            }
+        };
+        let Some(backend) = self.workspace_backend(&ws) else {
+            self.prompt_error("工作区还没有文件后端");
+            return;
+        };
+        let path = join_rel(&dir, &rel);
+        let reload = dir;
+        self.close_prompt(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = if is_dir {
+                backend.create_dir(&path).resolve().await
+            } else {
+                backend.create_file(&path).resolve().await
+            };
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    this.push_undo(
+                        &ws,
+                        FileUndo {
+                            kind: FileUndoKind::Created { path: path.clone() },
+                            label: format!("新建 {}", base_name(&path)),
+                        },
+                    );
+                    this.reload_dir(&ws, &reload, window, cx);
+                    this.refresh_git(cx);
+                    cx.notify();
+                }
+                Err(error) => {
+                    window.push_notification(Notification::error(format!("新建失败：{error}")), cx)
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = &self.prompt else {
+            return;
+        };
+        let raw = prompt.input.read(cx).value().trim().to_string();
+        let kind = prompt.kind.clone();
+        let remote = match &kind {
+            PromptKind::NewFile { ws, .. }
+            | PromptKind::NewDir { ws, .. }
+            | PromptKind::RenameFile { ws, .. }
+            | PromptKind::CopyTo { ws, .. } => self.workspace_is_remote(ws),
+            _ => false,
+        };
+        match kind {
+            PromptKind::RenameWorkspace { id } => {
+                if raw.is_empty() {
+                    self.prompt_error("名称不能为空");
+                    return;
+                }
+                if !self.workspaces.rename(&id, raw) {
+                    self.prompt_error("重命名失败");
+                    return;
+                }
+                self.save_workspaces();
+                self.close_prompt(window, cx);
+                self.refresh_tool_panels(cx);
+            }
+            PromptKind::NewGroup { member } => {
+                let name = if raw.is_empty() {
+                    "新分组".to_string()
+                } else {
+                    raw.clone()
+                };
+                let group = self.workspaces.create_group(name);
+                if let Some(member) = member {
+                    self.workspaces
+                        .move_workspace_into_group(&member, &group.id);
+                }
+                self.save_workspaces();
+                self.close_prompt(window, cx);
+                self.refresh_tool_panels(cx);
+            }
+            PromptKind::RenameGroup { id } => {
+                if raw.is_empty() {
+                    self.prompt_error("名称不能为空");
+                    return;
+                }
+                if !self.workspaces.rename_group(&id, raw) {
+                    self.prompt_error("重命名失败");
+                    return;
+                }
+                self.save_workspaces();
+                self.close_prompt(window, cx);
+                self.refresh_tool_panels(cx);
+            }
+            PromptKind::NewFile { ws, dir } => {
+                self.create_path_prompt(ws, dir, raw.as_str(), false, remote, window, cx);
+            }
+            PromptKind::NewDir { ws, dir } => {
+                self.create_path_prompt(ws, dir, raw.as_str(), true, remote, window, cx);
+            }
+            PromptKind::RenameFile { ws, from } => {
+                let parent = parent_of(&from).to_string();
+                if let Err(error) = validate_component(&raw, remote) {
+                    self.prompt_error(error);
+                    return;
+                }
+                let to = join_rel(&parent, &raw);
+                if to == from {
+                    self.close_prompt(window, cx);
+                    return;
+                }
+                let Some(backend) = self.workspace_backend(&ws) else {
+                    self.prompt_error("工作区还没有文件后端");
+                    return;
+                };
+                self.close_prompt(window, cx);
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = backend.rename(&from, &to).resolve().await;
+                    let _ = this.update_in(cx, |this, window, cx| match result {
+                        Ok(()) => {
+                            if let Some(space) = this.spaces.get_mut(&ws) {
+                                space.files.rename_prefix(&from, &to);
+                            }
+                            this.retarget_editors(&ws, &from, &to, cx);
+                            this.push_undo(
+                                &ws,
+                                FileUndo {
+                                    kind: FileUndoKind::Rename {
+                                        from: from.clone(),
+                                        to: to.clone(),
+                                    },
+                                    label: format!("重命名 {}", base_name(&to)),
+                                },
+                            );
+                            this.reload_dir(&ws, &parent, window, cx);
+                            if parent_of(&to) != parent.as_str() {
+                                this.reload_dir(&ws, parent_of(&to), window, cx);
+                            }
+                            this.refresh_git(cx);
+                            cx.notify();
+                        }
+                        Err(error) => window.push_notification(
+                            Notification::error(format!("重命名失败：{error}")),
+                            cx,
+                        ),
+                    });
+                })
+                .detach();
+            }
+            PromptKind::CopyTo { ws, from } => {
+                let to = match validate_rel_path(&raw, remote) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        self.prompt_error(error);
+                        return;
+                    }
+                };
+                if to == from {
+                    self.prompt_error("目标路径与原路径相同");
+                    return;
+                }
+                let Some(backend) = self.workspace_backend(&ws) else {
+                    self.prompt_error("工作区还没有文件后端");
+                    return;
+                };
+                self.close_prompt(window, cx);
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = backend.copy(&from, &to).resolve().await;
+                    let _ = this.update_in(cx, |this, window, cx| match result {
+                        Ok(()) => {
+                            this.push_undo(
+                                &ws,
+                                FileUndo {
+                                    kind: FileUndoKind::Copied { to: to.clone() },
+                                    label: format!("复制 {}", base_name(&to)),
+                                },
+                            );
+                            this.reload_dir(&ws, parent_of(&to), window, cx);
+                            this.refresh_git(cx);
+                            cx.notify();
+                        }
+                        Err(error) => window.push_notification(
+                            Notification::error(format!("复制失败：{error}")),
+                            cx,
+                        ),
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     // -- GIT -------------------------------------------------------------
@@ -2246,6 +3928,175 @@ impl DeckApp {
                     );
                 }
                 this.refresh_git(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Commit the staged index with the GIT panel's message. The message is
+    /// cleared only after Git accepts the commit, so a failure keeps the
+    /// user's text for a retry.
+    pub(crate) fn commit_git(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let message = self.commit_message.read(cx).value().trim().to_string();
+        if message.is_empty() {
+            if let Some(space) = self.spaces.get_mut(&self.active_ws) {
+                space.git_message_error = Some("提交信息为空".into());
+            }
+            self.refresh_tool_panels(cx);
+            cx.notify();
+            return;
+        }
+        let ws = self.active_ws.clone();
+        if self
+            .spaces
+            .get(&ws)
+            .is_some_and(|space| space.git_committing)
+        {
+            return;
+        }
+        if let Some(space) = self.spaces.get_mut(&ws) {
+            space.git_committing = true;
+            space.git_message_error = None;
+        }
+        self.refresh_tool_panels(cx);
+        cx.notify();
+        if self.is_remote() {
+            self.commit_remote_git(ws, message, push, window, cx);
+        } else {
+            self.commit_local_git(ws, message, push, window, cx);
+        }
+    }
+
+    fn finish_commit(
+        &mut self,
+        ws: &str,
+        result: Result<(), String>,
+        push: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(()) => {
+                self.commit_message
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                if let Some(space) = self.spaces.get_mut(ws) {
+                    space.git_committing = false;
+                    space.git_message_error = None;
+                }
+                window.push_notification(
+                    Notification::info(if push {
+                        "已提交并推送"
+                    } else {
+                        "已提交"
+                    }),
+                    cx,
+                );
+            }
+            Err(error) => {
+                if let Some(space) = self.spaces.get_mut(ws) {
+                    space.git_committing = false;
+                    space.git_message_error = Some(error.clone().into());
+                }
+                window.push_notification(Notification::error(error), cx);
+            }
+        }
+        self.refresh_git(cx);
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    fn commit_local_git(
+        &mut self,
+        ws: String,
+        message: String,
+        push: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.spaces.get(&ws).map(|space| space.root.clone()) else {
+            self.finish_commit(&ws, Err("工作区不存在".into()), push, window, cx);
+            return;
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn_blocking(move || {
+            let result = (|| -> Result<(), String> {
+                let repo = GitRepo::new(&root).map_err(|error| error.to_string())?;
+                repo.commit_with(&message, CommitOptions::default())
+                    .map_err(|error| error.to_string())?;
+                if push {
+                    repo.push()
+                        .map_err(|error| format!("提交已完成，推送失败：{error}"))?;
+                }
+                Ok(())
+            })();
+            let _ = tx.send_blocking(result);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_commit(&ws, result, push, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn commit_remote_git(
+        &mut self,
+        ws: String,
+        message: String,
+        push: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(remote) = self
+            .spaces
+            .get(&ws)
+            .and_then(Space::backend)
+            .and_then(Backend::remote)
+            .cloned()
+        else {
+            self.finish_commit(&ws, Err("远程文件后端尚未就绪".into()), push, window, cx);
+            return;
+        };
+        let root = remote.root().to_string();
+        let control = remote.control().clone();
+        let commit = cob_gitcmd::CommitFlags::default().message(&root, &message);
+        let command = if push {
+            cob_gitcmd::shell_and(&[commit, cob_gitcmd::push(&root)], cob_session::posix_quote)
+        } else {
+            commit.shell(cob_session::posix_quote)
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let output = control
+                .exec(&command, Duration::from_secs(30), 512 * 1024)
+                .await;
+            let _ = tx.send(output).await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(output) = rx.recv().await else {
+                return;
+            };
+            let result = match output {
+                Ok(output)
+                    if output.exit_status == Some(0) && !output.rejected && !output.timed_out =>
+                {
+                    Ok(())
+                }
+                Ok(output) => {
+                    let stderr = output.stderr_text();
+                    Err(if stderr.trim().is_empty() {
+                        "远程 Git 提交失败".to_string()
+                    } else {
+                        stderr.trim().to_string()
+                    })
+                }
+                Err(error) => Err(format!("{error:#}")),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_commit(&ws, result, push, window, cx);
             });
         })
         .detach();
@@ -2470,6 +4321,9 @@ impl DeckApp {
         self.add_ws_open = false;
         self.add_ws_input = None;
         self._add_ws_sub = None;
+        self.prompt = None;
+        self._prompt_sub = None;
+        self.pending_workspace_group = None;
         self.dismiss_ssh();
         self.focus_active_tab(window, cx);
         cx.notify();
@@ -2499,11 +4353,16 @@ impl DeckApp {
         match result {
             Ok(workspace) => {
                 let id = workspace.id.clone();
+                // A workspace created from a group's row joins that group.
+                if let Some(group) = self.pending_workspace_group.take() {
+                    self.workspaces.move_workspace_into_group(&id, &group);
+                }
                 self.save_workspaces();
                 self.close_overlays(window, cx);
                 self.activate_workspace(&id, window, cx);
             }
             Err(error) => {
+                self.pending_workspace_group = None;
                 window
                     .push_notification(Notification::error(format!("无法添加工作区：{error}")), cx);
             }
@@ -2561,6 +4420,14 @@ impl DeckApp {
                 self.reload_files(window, cx);
                 self.refresh_git(cx);
             }
+            Cmd::ToggleStatusMotion => {
+                prefs::update(cx, |prefs| prefs.status_motion = !prefs.status_motion);
+            }
+            Cmd::ToggleNotifications => {
+                prefs::update(cx, |prefs| {
+                    prefs.agent_notifications = !prefs.agent_notifications;
+                });
+            }
         }
     }
 
@@ -2571,41 +4438,157 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         if event.keystroke.key == "escape"
-            && (self.settings_open || self.add_ws_open || self.ssh_form.is_some())
+            && (self.settings_open
+                || self.add_ws_open
+                || self.ssh_form.is_some()
+                || self.prompt.is_some())
         {
             self.close_overlays(window, cx);
             cx.stop_propagation();
         }
     }
 
+    /// Create or drop the status-dot entities for the current workspace and
+    /// tab sets. Runs from update contexts only, never from `Render`.
+    fn reconcile_marks(&mut self, cx: &mut Context<Self>) {
+        let spec = StatusMarkSpec {
+            color: cx.theme().muted_foreground,
+            motion: StatusMotion::Steady,
+            diameter: 6.0,
+        };
+        let workspace_ids: HashSet<String> = self
+            .workspaces
+            .workspaces()
+            .iter()
+            .map(|workspace| workspace.id.clone())
+            .collect();
+        self.workspace_marks
+            .retain(|id, _| workspace_ids.contains(id));
+        for id in workspace_ids {
+            self.workspace_marks
+                .entry(id)
+                .or_insert_with(|| cx.new(|cx| StatusMarkView::new(spec, false, cx)));
+        }
+
+        let tab_ids: HashSet<String> = self
+            .spaces
+            .values()
+            .flat_map(|space| space.layout.tabs.iter().map(|tab| tab.id.clone()))
+            .collect();
+        self.tab_marks.retain(|id, _| tab_ids.contains(id));
+        for id in tab_ids {
+            self.tab_marks
+                .entry(id)
+                .or_insert_with(|| cx.new(|cx| StatusMarkView::new(spec, false, cx)));
+        }
+    }
+
+    /// The panes painted right now: the active tab's leaves, or only the
+    /// zoomed pane when one fills the tab.
+    fn visible_pane_ids(&self) -> HashSet<String> {
+        let Some(tab) = self.current_space().and_then(Space::active_tab) else {
+            return HashSet::new();
+        };
+        if let Some(zoomed) = tab.zoomed_pane() {
+            return std::iter::once(zoomed.to_string()).collect();
+        }
+        tab.leaves().into_iter().map(str::to_string).collect()
+    }
+
+    fn pane_is_visible(&self, pane_id: &str) -> bool {
+        self.visible_pane_ids().contains(pane_id)
+    }
+
+    /// Tell every session what is on screen. A hidden pane stops building
+    /// frames; a visible one acknowledges its finished turn. Called whenever
+    /// the active workspace, tab, zoom or pane set changes.
+    fn sync_pane_visibility(&mut self, cx: &mut Context<Self>) {
+        let active = self.active_ws.clone();
+        let visible = self.visible_pane_ids();
+        for (ws_id, space) in &self.spaces {
+            for (pane_id, pane) in &space.panes {
+                let Some(terminal) = pane.terminal() else {
+                    continue;
+                };
+                let shown = ws_id == &active && visible.contains(pane_id);
+                terminal.update(cx, |pane, cx| pane.set_visible(shown, cx));
+                if shown {
+                    terminal.read(cx).mark_seen();
+                }
+            }
+        }
+    }
+
+    fn status_motion_enabled(&self, cx: &App) -> bool {
+        cx.global::<Prefs>().status_motion && !reduced_motion()
+    }
+
+    fn indicator_for<'a>(&self, panes: impl Iterator<Item = &'a PaneItem>, cx: &App) -> Flags {
+        let mut flags = Flags::default();
+        for pane in panes {
+            let Some(terminal) = pane.terminal() else {
+                continue;
+            };
+            let status = terminal.read(cx).status();
+            let has_agent = status.agent.is_some();
+            flags.add(
+                has_agent,
+                status.status,
+                status.finished_unread && !status.visible,
+                status.exited,
+            );
+        }
+        flags
+    }
+
+    fn space_indicator(&self, space: &Space, cx: &App) -> Option<Indicator> {
+        status::workspace_indicator(self.indicator_for(space.panes.values(), cx))
+    }
+
+    /// Static colour for the sidebar row while the P5 group-aware row builder
+    /// is being written; the entity-backed dot replaces it afterwards.
     fn workspace_dot(&self, id: &str, cx: &App) -> Option<Hsla> {
         let space = self.spaces.get(id)?;
-        let mut best = 0u8;
-        let mut found = false;
-        for pane in space.panes.values().filter_map(PaneItem::terminal) {
-            let (status, agent) = pane.read(cx).status();
-            if agent.is_none() {
-                continue;
-            }
-            found = true;
-            let rank = match status {
-                SessionStatus::Working | SessionStatus::Thinking => 3,
-                SessionStatus::Waiting | SessionStatus::Blocked => 2,
-                SessionStatus::Error => 1,
-                _ => 0,
-            };
-            best = best.max(rank);
-        }
-        if !found {
-            return None;
-        }
-        let theme = cx.theme();
-        Some(match best {
-            3 => theme.success,
-            2 => theme.warning,
-            1 => theme.danger,
-            _ => theme.muted_foreground,
-        })
+        let indicator = self.space_indicator(space, cx)?;
+        Some(indicator_color(cx, indicator.tone))
+    }
+
+    fn tab_indicator_for(&self, space: &Space, tab: &TabLayout, cx: &App) -> Indicator {
+        status::tab_indicator(
+            self.indicator_for(
+                tab.leaves()
+                    .into_iter()
+                    .filter_map(|pane_id| space.panes.get(pane_id)),
+                cx,
+            ),
+        )
+    }
+
+    /// Update a mark's spec and render the entity. An unchanged spec costs no
+    /// repaint; a pulse then repaints only the dot.
+    fn mark_element(
+        &self,
+        marks: &HashMap<String, Entity<StatusMarkView>>,
+        key: &str,
+        indicator: Indicator,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let mark = marks.get(key)?;
+        let animate = self.status_motion_enabled(cx);
+        let motion = if !animate {
+            StatusMotion::Steady
+        } else if indicator.motion == StatusMotion::WORKING {
+            StatusMotion::working(software_renderer())
+        } else {
+            indicator.motion
+        };
+        let spec = StatusMarkSpec {
+            color: indicator_color(cx, indicator.tone),
+            motion,
+            diameter: 6.0,
+        };
+        mark.update(cx, |view, cx| view.set(spec, animate, cx));
+        Some(div().flex_shrink_0().child(mark.clone()).into_any_element())
     }
 
     fn toggle_tool_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2616,8 +4599,22 @@ impl DeckApp {
             area.toggle_dock(DockPlacement::Right, window, cx);
         });
         self.sync_tool_state(cx);
+        if !self.tool_visible {
+            self.cancel_search();
+        }
         self.persist_layouts(cx);
         cx.notify();
+    }
+}
+
+/// Resolve a semantic status tone against the live gpui-kit theme.
+fn indicator_color(cx: &App, tone: StatusTone) -> Hsla {
+    let theme = cx.theme();
+    match tone {
+        StatusTone::Muted => theme.muted_foreground,
+        StatusTone::Success => theme.success,
+        StatusTone::Warning => theme.warning,
+        StatusTone::Danger => theme.danger,
     }
 }
 
@@ -2831,6 +4828,9 @@ impl Render for DeckApp {
         if self.ssh_form.is_some() {
             root = root.child(self.overlay_layer(Overlay::SshForm, window, cx));
         }
+        if self.prompt.is_some() {
+            root = root.child(self.overlay_layer(Overlay::Prompt, window, cx));
+        }
         root
     }
 }
@@ -2845,6 +4845,7 @@ enum Overlay {
     Palette,
     AddWorkspace,
     SshForm,
+    Prompt,
 }
 
 impl DeckApp {
@@ -2878,28 +4879,123 @@ impl DeckApp {
 
     fn sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let rows: Vec<SidebarMenuItem> = self
-            .workspaces
-            .workspaces()
-            .iter()
-            .map(|workspace| {
-                let id = workspace.id.clone();
-                let active = id == self.active_ws;
-                let dot = self.workspace_dot(&id, cx);
-                let mut item = SidebarMenuItem::new(workspace.name.clone())
-                    .icon(IconName::Folder)
-                    .active(active)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate_workspace(&id, window, cx);
-                    }));
-                if let Some(color) = dot {
-                    item = item.suffix(move |_, _| div().size(px(6.0)).rounded_full().bg(color));
+        // Ungrouped workspaces first, then each group as a collapsible row
+        // with its members as children. `sidebar_nodes` is the saved order.
+        let mut rows: Vec<SidebarMenuItem> = Vec::new();
+        for node in self.workspaces.sidebar_nodes().to_vec() {
+            match node {
+                SidebarNode::Workspace { id } => {
+                    if self.hidden_workspaces.contains(&id) {
+                        continue;
+                    }
+                    if let Some(workspace) = self.workspaces.get(&id) {
+                        rows.push(self.workspace_sidebar_row(
+                            workspace.id.clone(),
+                            workspace.name.clone(),
+                            false,
+                            cx,
+                        ));
+                    }
                 }
-                item
-            })
-            .collect();
+                SidebarNode::Group { id } => {
+                    let Some(group) = self.workspaces.group(&id) else {
+                        continue;
+                    };
+                    let name = group.name.clone();
+                    let collapsed = group.collapsed;
+                    let members: Vec<String> = group.members().to_vec();
+                    let children: Vec<SidebarMenuItem> = members
+                        .iter()
+                        .filter(|member| !self.hidden_workspaces.contains(*member))
+                        .filter_map(|member| {
+                            self.workspaces.get(member).map(|workspace| {
+                                self.workspace_sidebar_row(
+                                    workspace.id.clone(),
+                                    workspace.name.clone(),
+                                    true,
+                                    cx,
+                                )
+                            })
+                        })
+                        .collect();
+                    // A group whose every member moved out has nothing to
+                    // show in this window; an empty group is still listed so
+                    // it can receive a new workspace.
+                    if !members.is_empty() && children.is_empty() {
+                        continue;
+                    }
+                    let weak = cx.entity().downgrade();
+                    let group_id = id.clone();
+                    rows.push(
+                        SidebarMenuItem::new(name)
+                            .icon(IconName::FolderOpen)
+                            .default_open(!collapsed)
+                            .click_to_toggle(true)
+                            .children(children)
+                            .context_menu(move |menu, _window, _cx| {
+                                let mut menu = menu;
+                                {
+                                    let weak = weak.clone();
+                                    let id = group_id.clone();
+                                    menu = menu.item(menu_action(
+                                        "重命名分组…",
+                                        true,
+                                        move |window, cx| {
+                                            let weak = weak.clone();
+                                            let id = id.clone();
+                                            window.defer(cx, move |window, cx| {
+                                                let _ = weak.update(cx, |this, cx| {
+                                                    this.begin_rename_group(&id, window, cx);
+                                                });
+                                            });
+                                        },
+                                    ));
+                                }
+                                {
+                                    let weak = weak.clone();
+                                    let id = group_id.clone();
+                                    menu = menu.item(menu_action(
+                                        "新建工作区…",
+                                        true,
+                                        move |window, cx| {
+                                            let weak = weak.clone();
+                                            let id = id.clone();
+                                            window.defer(cx, move |window, cx| {
+                                                let _ = weak.update(cx, |this, cx| {
+                                                    this.open_add_workspace_in_group(
+                                                        &id, window, cx,
+                                                    );
+                                                });
+                                            });
+                                        },
+                                    ));
+                                }
+                                menu = menu.item(PopupMenuItem::separator());
+                                {
+                                    let weak = weak.clone();
+                                    let id = group_id.clone();
+                                    menu = menu.item(menu_action(
+                                        "解散分组",
+                                        true,
+                                        move |window, cx| {
+                                            let weak = weak.clone();
+                                            let id = id.clone();
+                                            window.defer(cx, move |_window, cx| {
+                                                let _ = weak.update(cx, |this, cx| {
+                                                    this.dissolve_group(&id, cx);
+                                                });
+                                            });
+                                        },
+                                    ));
+                                }
+                                menu
+                            }),
+                    );
+                }
+            }
+        }
 
-        Sidebar::<SidebarGroup<SidebarMenu>>::new("v1-workspaces")
+        Sidebar::<SidebarMenu>::new("v1-workspaces")
             .collapsible(SidebarCollapsible::Icon)
             .collapsed(self.sidebar_collapsed)
             .header(
@@ -2920,14 +5016,7 @@ impl DeckApp {
                         ),
                 ),
             )
-            .child(
-                SidebarGroup::<SidebarMenu>::new(if self.is_remote() {
-                    "远程"
-                } else {
-                    "本机"
-                })
-                .child(SidebarMenu::new().children(rows)),
-            )
+            .child(SidebarMenu::new().children(rows))
             // The rail bottom stays Settings only; SSH is reached from the
             // command palette (and later the workspace header menu), matching
             // the product entry rule in CLAUDE.md.
@@ -2943,6 +5032,143 @@ impl DeckApp {
                         })),
                 ),
             )
+    }
+
+    /// One workspace row, with the actions that manage it. A member row inside
+    /// a group offers "move out"; an ungrouped row offers every group.
+    fn workspace_sidebar_row(
+        &self,
+        id: String,
+        name: String,
+        in_group: bool,
+        cx: &mut Context<Self>,
+    ) -> SidebarMenuItem {
+        let active = id == self.active_ws;
+        let dot = self.workspace_dot(&id, cx);
+        let weak = cx.entity().downgrade();
+        let activate_id = id.clone();
+        let mut item = SidebarMenuItem::new(name)
+            .icon(IconName::Folder)
+            .active(active)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.activate_workspace(&activate_id, window, cx);
+            }));
+        if let Some(color) = dot {
+            item = item.suffix(move |_, _| div().size(px(6.0)).rounded_full().bg(color));
+        }
+        let groups: Vec<(String, String)> = self
+            .workspaces
+            .groups()
+            .iter()
+            .map(|group| (group.id.clone(), group.name.clone()))
+            .collect();
+        let current_group = self.workspaces.group_of(&id).map(str::to_string);
+        let can_pop_out = self.workspaces.len() > 1;
+        item.context_menu(move |menu, _window, _cx| {
+            let mut menu = menu;
+            {
+                let weak = weak.clone();
+                let id = id.clone();
+                menu = menu.item(menu_action("重命名…", true, move |window, cx| {
+                    let weak = weak.clone();
+                    let id = id.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.begin_rename_workspace(&id, window, cx);
+                        });
+                    });
+                }));
+            }
+            menu = menu.item(PopupMenuItem::separator());
+            {
+                let weak = weak.clone();
+                let id = id.clone();
+                menu = menu.item(menu_action(
+                    "新建分组并移入…",
+                    true,
+                    move |window, cx| {
+                        let weak = weak.clone();
+                        let id = id.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.begin_new_group(Some(id.clone()), window, cx);
+                            });
+                        });
+                    },
+                ));
+            }
+            for (group_id, group_name) in &groups {
+                if current_group.as_deref() == Some(group_id.as_str()) {
+                    continue;
+                }
+                let weak = weak.clone();
+                let id = id.clone();
+                let group_id = group_id.clone();
+                menu = menu.item(menu_action(
+                    SharedString::from(format!("移入分组「{group_name}」")),
+                    true,
+                    move |window, cx| {
+                        let weak = weak.clone();
+                        let id = id.clone();
+                        let group_id = group_id.clone();
+                        window.defer(cx, move |_window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.move_workspace_to_group(&id, &group_id, cx);
+                            });
+                        });
+                    },
+                ));
+            }
+            if in_group {
+                let weak = weak.clone();
+                let id = id.clone();
+                menu = menu.item(menu_action("移出分组", true, move |window, cx| {
+                    let weak = weak.clone();
+                    let id = id.clone();
+                    window.defer(cx, move |_window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.move_workspace_out_of_group(&id, cx);
+                        });
+                    });
+                }));
+            }
+            menu = menu.item(PopupMenuItem::separator());
+            {
+                let weak = weak.clone();
+                let id = id.clone();
+                menu = menu.item(menu_action(
+                    "移动到新窗口",
+                    can_pop_out,
+                    move |window, cx| {
+                        let weak = weak.clone();
+                        let id = id.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.pop_out_workspace(&id, window, cx);
+                            });
+                        });
+                    },
+                ));
+            }
+            {
+                let weak = weak.clone();
+                let id = id.clone();
+                menu = menu.item(menu_action(
+                    "删除工作区…",
+                    true,
+                    move |window, cx| {
+                        let weak = weak.clone();
+                        let id = id.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.request_remove_workspace(&id, window, cx);
+                            });
+                        });
+                    },
+                ));
+            }
+            menu
+        })
     }
 
     fn tab_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2982,9 +5208,23 @@ impl DeckApp {
                             .pane_in_tab(tab)
                             .map(PaneItem::icon)
                             .unwrap_or(IconName::SquareTerminal);
+                        // One dot per tab: attention > finished > working >
+                        // quiet, the same precedence as 0.x.
+                        let dot = self.mark_element(
+                            &self.tab_marks,
+                            &tab.id,
+                            self.tab_indicator_for(space, tab, cx),
+                            cx,
+                        );
                         Tab::new()
                             .label(title)
-                            .prefix(Icon::new(icon).xsmall())
+                            .prefix(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .children(dot)
+                                    .child(Icon::new(icon).xsmall()),
+                            )
                             .suffix(
                                 Button::new(("v1-close-tab", index))
                                     .ghost()
@@ -3000,11 +5240,68 @@ impl DeckApp {
             })
             .unwrap_or_default();
 
+        // Right-click anywhere on the tab strip targets the active tab. The
+        // menu is built from the shell's own actions so it cannot drift from
+        // the palette and shortcuts.
+        let menu_new = cx.entity().downgrade();
+        let menu_close = menu_new.clone();
+        let menu_split_right = menu_new.clone();
+        let menu_split_down = menu_new;
+
         div()
+            .id("v1-tab-bar-area")
             .flex_shrink_0()
             .bg(bg)
             .border_b_1()
             .border_color(border)
+            .context_menu(move |menu, _window, _cx| {
+                let new_tab = menu_new.clone();
+                let close_tab = menu_close.clone();
+                let split_right = menu_split_right.clone();
+                let split_down = menu_split_down.clone();
+                menu.item(
+                    PopupMenuItem::new("新建终端标签页")
+                        .icon(IconName::Plus)
+                        .on_click(move |_, window, cx| {
+                            let _ = new_tab.update(cx, |this, cx| this.new_tab(window, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("关闭当前标签页")
+                        .icon(IconName::Close)
+                        .on_click(move |_, window, cx| {
+                            let _ = close_tab.update(cx, |this, cx| {
+                                let index = this
+                                    .current_space()
+                                    .and_then(|space| {
+                                        let active = space.layout.active_tab.as_deref()?;
+                                        space.layout.tabs.iter().position(|tab| tab.id == active)
+                                    })
+                                    .unwrap_or(0);
+                                this.close_tab(index, window, cx);
+                            });
+                        }),
+                )
+                .item(PopupMenuItem::separator())
+                .item(
+                    PopupMenuItem::new("向右分屏")
+                        .icon(IconName::Columns2)
+                        .on_click(move |_, window, cx| {
+                            let _ = split_right.update(cx, |this, cx| {
+                                this.split_active(SplitDirection::Row, false, window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("向下分屏")
+                        .icon(IconName::Rows2)
+                        .on_click(move |_, window, cx| {
+                            let _ = split_down.update(cx, |this, cx| {
+                                this.split_active(SplitDirection::Column, false, window, cx);
+                            });
+                        }),
+                )
+            })
             .child(
                 TabBar::new("v1-main-tabs")
                     .folder()
@@ -3430,6 +5727,7 @@ impl DeckApp {
             return;
         };
         if space.layout.toggle_zoom(tab_id, pane_id) || space.layout.tab(tab_id).is_some() {
+            self.sync_pane_visibility(cx);
             self.persist_layouts(cx);
             cx.notify();
         }
@@ -3456,11 +5754,21 @@ impl DeckApp {
             ws_id: self.active_ws.clone(),
             tree: space.files.tree.clone(),
             dirs: space.files.dirs.clone(),
+            clipboard: self.file_clipboard.clone(),
+            undo_label: space
+                .undo
+                .last()
+                .map(|undo| SharedString::from(undo.label.clone())),
+            remote: space.is_remote(),
         };
         let search = SearchToolData {
             ws_id: self.active_ws.clone(),
             input: self.search.clone(),
-            hits: space.search_hits.clone(),
+            mode: self.search_mode,
+            status: search_status(space, self.search_mode),
+            error: space.search.error.clone(),
+            hits: space.search.names.clone(),
+            files: space.search.content.clone(),
         };
         let git = GitToolData {
             ws_id: self.active_ws.clone(),
@@ -3482,6 +5790,9 @@ impl DeckApp {
                 })
                 .collect(),
             error: space.git.error.clone(),
+            message: self.commit_message.clone(),
+            committing: space.git_committing,
+            message_error: space.git_message_error.clone(),
         };
         for (panel, kind) in
             self.tool_panels
@@ -3527,6 +5838,9 @@ impl DeckApp {
             |this, _area, event: &DockEvent, _window, cx| {
                 if matches!(event, DockEvent::LayoutChanged) {
                     this.sync_tool_state(cx);
+                    if !this.tool_visible {
+                        this.cancel_search();
+                    }
                     this.persist_layouts(cx);
                     cx.notify();
                 }
@@ -3551,6 +5865,14 @@ impl DeckApp {
             .current_space()
             .map(|space| space.layout.tabs.len())
             .unwrap_or(0);
+        // The status bar shows the active pane's agent only; a bare shell has
+        // nothing to report beyond the tab count.
+        let agent_status = self
+            .current_space()
+            .and_then(Space::active_pane)
+            .and_then(PaneItem::terminal)
+            .map(|pane| pane.read(cx).status())
+            .filter(|status| status.agent.is_some());
 
         StatusBar::new()
             .left(
@@ -3569,7 +5891,27 @@ impl DeckApp {
                         Label::new(format!("{terminal_count} 个标签"))
                             .text_xs()
                             .text_color(muted),
-                    ),
+                    )
+                    .children(agent_status.map(|status| {
+                        let agent = status.agent.clone().unwrap_or_default();
+                        // A result that is on screen is being read, even if
+                        // the actor has not cleared the latch yet.
+                        let finished = status.finished_unread && !status.visible;
+                        let color =
+                            indicator_color(cx, status::session_tone(status.status, finished));
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(div().size(px(6.0)).rounded_full().bg(color))
+                            .child(
+                                Label::new(format!(
+                                    "{agent} · {}",
+                                    status::status_label(status.status, finished)
+                                ))
+                                .text_xs()
+                                .text_color(muted),
+                            )
+                    })),
             )
             .right(
                 h_flex()
@@ -3597,6 +5939,7 @@ impl DeckApp {
             Overlay::Palette => self.palette_card(window, cx).into_any_element(),
             Overlay::AddWorkspace => self.add_workspace_card(cx).into_any_element(),
             Overlay::SshForm => self.ssh_form_card(window, cx).into_any_element(),
+            Overlay::Prompt => self.prompt_card(cx).into_any_element(),
         };
         div()
             .absolute()
@@ -3771,6 +6114,68 @@ impl DeckApp {
             .into_any_element()
     }
 
+    fn prompt_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let bg = cx.theme().background;
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let Some(prompt) = &self.prompt else {
+            return div().into_any_element();
+        };
+        let input = prompt.input.clone();
+        let title = prompt.title.clone();
+        let hint = prompt.hint.clone();
+        let error = prompt.error.clone();
+        v_flex()
+            .id("v1-prompt-card")
+            .occlude()
+            .w(px(520.0))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .rounded_lg()
+            .p_4()
+            .gap_3()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Label::new(title).text_lg().font_semibold())
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("v1-prompt-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_prompt(window, cx)),
+                            ),
+                    ),
+            )
+            .child(Input::new(&input))
+            .child(Label::new(hint).text_xs().text_color(muted))
+            .children(error.map(|error| Label::new(error).text_xs().text_color(danger)))
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("v1-prompt-cancel").label("取消").on_click(
+                            cx.listener(|this, _, window, cx| this.close_prompt(window, cx)),
+                        ),
+                    )
+                    .child(
+                        Button::new("v1-prompt-confirm")
+                            .primary()
+                            .label("确定")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_prompt(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn ssh_form_card(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let bg = cx.theme().background;
         let border = cx.theme().border;
@@ -3880,61 +6285,133 @@ impl DeckApp {
 }
 
 fn settings_view() -> Settings {
-    Settings::new("v1-settings").page(
-        SettingPage::new("外观")
-            .icon(IconName::Settings)
-            .description("主题与字号；修改立即保存")
-            .default_open(true)
-            .group(
-                SettingGroup::new().title("主题").items([
-                    SettingItem::new(
-                        "配色模式",
-                        SettingField::dropdown(
-                            vec![
-                                (SharedString::from("深色"), SharedString::from("深色")),
-                                (SharedString::from("浅色"), SharedString::from("浅色")),
-                            ],
-                            |cx| cx.global::<Prefs>().theme.clone(),
-                            |name, cx| {
-                                prefs::update(cx, |prefs| prefs.theme = name);
-                            },
+    Settings::new("v1-settings")
+        .page(
+            SettingPage::new("外观")
+                .icon(IconName::Settings)
+                .description("主题与字号；修改立即保存")
+                .default_open(true)
+                .group(
+                    SettingGroup::new().title("主题").items([
+                        SettingItem::new(
+                            "配色模式",
+                            SettingField::dropdown(
+                                vec![
+                                    (SharedString::from("深色"), SharedString::from("深色")),
+                                    (SharedString::from("浅色"), SharedString::from("浅色")),
+                                ],
+                                |cx| cx.global::<Prefs>().theme.clone(),
+                                |name, cx| {
+                                    prefs::update(cx, |prefs| prefs.theme = name);
+                                },
+                            ),
                         ),
-                    ),
-                    SettingItem::new(
-                        "终端字号",
-                        SettingField::number_input(
-                            NumberFieldOptions {
-                                min: 8.0,
-                                max: 32.0,
-                                step: 1.0,
-                            },
-                            |cx| cx.global::<Prefs>().terminal_font_size as f64,
-                            |value, cx| {
-                                prefs::update(cx, |prefs| {
-                                    prefs.terminal_font_size = value as f32;
-                                });
-                            },
-                        ),
-                    )
-                    .description("只影响终端网格"),
-                    SettingItem::new(
-                        "界面字号",
-                        SettingField::number_input(
-                            NumberFieldOptions {
-                                min: 11.0,
-                                max: 22.0,
-                                step: 1.0,
-                            },
-                            |cx| cx.global::<Prefs>().ui_font_size as f64,
-                            |value, cx| {
-                                prefs::update(cx, |prefs| {
-                                    prefs.ui_font_size = value as f32;
-                                });
-                            },
-                        ),
-                    )
-                    .description("16 为设计基准，界面按 rem 缩放"),
-                ]),
-            ),
+                        SettingItem::new(
+                            "终端字号",
+                            SettingField::number_input(
+                                NumberFieldOptions {
+                                    min: 8.0,
+                                    max: 32.0,
+                                    step: 1.0,
+                                },
+                                |cx| cx.global::<Prefs>().terminal_font_size as f64,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| {
+                                        prefs.terminal_font_size = value as f32;
+                                    });
+                                },
+                            ),
+                        )
+                        .description("只影响终端网格"),
+                        SettingItem::new(
+                            "界面字号",
+                            SettingField::number_input(
+                                NumberFieldOptions {
+                                    min: 11.0,
+                                    max: 22.0,
+                                    step: 1.0,
+                                },
+                                |cx| cx.global::<Prefs>().ui_font_size as f64,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| {
+                                        prefs.ui_font_size = value as f32;
+                                    });
+                                },
+                            ),
+                        )
+                        .description("16 为设计基准，界面按 rem 缩放"),
+                        SettingItem::new(
+                            "代码字号",
+                            SettingField::number_input(
+                                NumberFieldOptions {
+                                    min: 8.0,
+                                    max: 32.0,
+                                    step: 1.0,
+                                },
+                                |cx| cx.global::<Prefs>().code_font_size as f64,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| {
+                                        prefs.code_font_size = value as f32;
+                                    });
+                                },
+                            ),
+                        )
+                        .description("编辑器与 diff 的等宽字号"),
+                    ]),
+                ),
+        )
+        .page(
+            SettingPage::new("Agent")
+                .icon(IconName::SquareTerminal)
+                .description("状态点与完成通知；状态本身由进程探测，始终开启")
+                .group(
+                    SettingGroup::new().title("状态").items([
+                        SettingItem::new(
+                            "状态动效",
+                            SettingField::switch(
+                                |cx| cx.global::<Prefs>().status_motion,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| prefs.status_motion = value);
+                                },
+                            ),
+                        )
+                        .description("工作中的 Agent 状态点脉动；关闭后保持静止"),
+                        SettingItem::new(
+                            "完成通知",
+                            SettingField::switch(
+                                |cx| cx.global::<Prefs>().agent_notifications,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| prefs.agent_notifications = value);
+                                },
+                            ),
+                        )
+                        .description("后台标签的 Agent 回合结束时弹出通知"),
+                    ]),
+                ),
+        )
+        .page(
+            SettingPage::new("快捷键")
+                .icon(IconName::Command)
+                .description("只读列表；绑定在 app::bind_keys")
+                .group(SettingGroup::new().title("全局").items([
+                    shortcut_item("命令面板", "Ctrl+Shift+P"),
+                    shortcut_item("设置", "Ctrl+Shift+O"),
+                    shortcut_item("新建标签页", "Ctrl+Shift+T"),
+                    shortcut_item("关闭标签页", "Ctrl+Shift+W"),
+                    shortcut_item("显示 / 隐藏右侧面板", "Ctrl+Shift+E"),
+                    shortcut_item("折叠 / 展开侧栏", "Ctrl+Shift+B"),
+                    shortcut_item("刷新文件树与 Git", "Ctrl+Shift+R"),
+                    shortcut_item("四向分屏", "Ctrl+Alt+Shift+方向键"),
+                    shortcut_item("关闭窗格", "Ctrl+Alt+Shift+W"),
+                    shortcut_item("切换窗格", "Ctrl+Alt+Tab"),
+                    shortcut_item("保存（编辑器内）", "Ctrl+S"),
+                ])),
+        )
+}
+
+fn shortcut_item(label: &'static str, keys: &'static str) -> SettingItem {
+    SettingItem::new(
+        label,
+        SettingField::<SharedString>::render(move |_, _, _| Label::new(keys)),
     )
 }

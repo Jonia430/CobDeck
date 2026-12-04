@@ -24,12 +24,14 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 |------|------|
 | 终端/分屏 | 真实本地 PTY（`cob-session`）；`cob-layout` 递归 pane 树支持左/右/上/下分屏、关闭、拖动分隔条、标题区拖动交换和 zoom；不可变 `Frame` 渲染（`cob-terminal-ui`） |
 | 输入 | 普通按键、方向键/功能键、IME 提交（走 `ElementInputHandler`）、Ctrl+Shift+V 粘贴、滚轮回滚 / alternate-screen 滚轮 |
-| 工作区 | 本地目录列表，新建（输入路径）、切换、持久化到 `workspaces.json`；远程窗口的目录列表与布局存放在 `remote/<user>@<host>-<port>/` |
+| 工作区 | 本地目录列表，新建（输入路径）、切换、持久化到 `workspaces.json`；右键重命名/删除/分组/移动到新窗口；分组行可展开、新建工作区与解散；远程窗口的目录列表与布局存放在 `remote/<user>@<host>-<port>/` |
 | SSH / 远程 | 命令面板 “连接 SSH…”：主机/端口/用户名/密码（掩码）+ 信任新主机密钥；每台主机独立窗口；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态与暂存、文件名搜索 |
 | 标签页 | 新建 / 关闭 / 切换；关闭标签会结束对应 shell；进程退出后可“重新启动” |
 | FILES / Dock | FILES/SEARCH/GIT 使用 gpui-kit `DockArea`：可折叠、可调整宽度、重启恢复可见性与宽度；内容仍是真实 `cob-*` 数据 |
-| SEARCH | 按文件名模糊查找（后台线程 + 取消/代际保护），点击结果打开文件 |
-| GIT | 真实 `cob-git` 状态：分支、ahead/behind、“已暂存 / 更改”两段、“暂存全部”、 “取消暂存全部”、刷新 |
+| FILES 操作 | 右键新建文件/目录、复制/剪切/粘贴、重命名、复制到…、删除；拖放移动、`Ctrl` 拖放复制；本机优先回收站，远程/不可回收时确认永久删除；最近 20 条操作可撤销；目标下有脏缓冲时拒绝删除/撤销 |
+| SEARCH | “文件名 / 内容”两种模式：文件名走后台模糊查找；内容走 `cob-search`（查询变化即取消）或远程 `grep`，结果按文件分组并显示文件数/匹配数/截断/超时 |
+| GIT | 真实 `cob-git` 状态：分支、ahead/behind、“已暂存 / 更改”两段、“暂存全部”、 “取消暂存全部”、刷新；提交信息框（Enter 提交）、“提交 / 提交并推送”，失败保留消息 |
+| 多窗口状态 | `workspaces.json` / `layouts.json` 采用合并写入，两个窗口的条目互不覆盖；“移动到新窗口”交接活的终端与编辑器 |
 | diff | gpui-kit `diff::{Diff, DiffState}` 只读展示，统一/并排切换；点击 GIT 行打开对应侧；每块的暂存/取消暂存/丢弃由 `cob-git::FileDiff` 驱动，丢弃可撤销；冲突文件禁用 hunk 操作 |
 | Markdown / 图片 | `.md` 标签头部可切换 `TextView` 预览（512 KiB 上限，图片仅限工作区内本地文件）；图片直接渲染；非图片二进制给出提示 |
 | 编辑器 | gpui-kit `Editor` / `EditorState` 可编辑：行号、软换行、选区、查找、右键、撤销；`syntect` 语法着色（含 >64 KiB 的后台解析重绘） |
@@ -37,14 +39,17 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 关闭保护 | 关闭脏标签弹出 gpui-kit `Dialog`：取消保留、不保存丢弃、保存成功后才关闭 |
 | 外部改动 | 切换标签 / 窗口激活时 `stat`；干净缓冲自动重载，脏缓冲给出“重新加载 / 保留编辑”；保存用 etag 复核，冲突给出“重新加载 / 强制保存” |
 | 命令面板 | gpui-kit `command::Command` + `CommandState`：查询过滤、方向键选择、Enter 执行、Esc 关闭均由组件处理 |
-| 设置 | gpui-kit `Settings`：深/浅主题、终端字号、界面字号；修改立即保存并应用到已打开的终端 |
+| 设置 | gpui-kit `Settings`：深/浅主题、终端/界面/代码字号、Agent 状态动效与完成通知；修改立即保存并应用到已打开的终端 |
 | 布局持久化 | `layouts.json` 按工作区保存 tab、分屏、比例、活动 pane、终端 cwd、编辑器路径和 Dock 宽度/可见性；损坏布局回退为空布局，不影响 `workspaces.json` |
-| 状态栏 | 分支、工作区、标签数、终端/agent 状态 |
+| 状态栏 | 分支、工作区、标签数、活动 pane 的 Agent 名称与状态 |
+| Agent 状态 | 复用 0.x 的 `cob-agent`/`cob-session` 进程探测与 `finished_unread`；标签状态点（红阻塞 > 绿完成未读 > 黄工作脉动 > 灰安静）、后台完成通知、访问工作区即已读；隐藏 pane 不再构建帧。远程 pane 的 SSH 进程探测仍是 P4 缺口 |
+| 状态动效 | 900 ms/80 ms 脉动；`COBDECK_FORCE_SOFTWARE` 降到 150 ms 采样；`COBDECK_REDUCE_MOTION` 或设置开关完全关闭；状态点是独立实体，脉动只重绘点 |
+| 右键菜单 | 标签栏右键：新建标签、关闭当前标签、向右/向下分屏 |
 | 快捷键 | `Ctrl+Shift+P` 命令面板、`Ctrl+Shift+T` 新标签、`Ctrl+Shift+W` 关标签、`Ctrl+Shift+E` 右侧面板、`Ctrl+Shift+B` 侧栏、`Ctrl+Shift+O` 设置、`Ctrl+Shift+R` 刷新；`Ctrl+Alt+Shift+方向键` 四向分屏、`Ctrl+Alt+Shift+W` 关窗格、`Ctrl+Alt+Tab` 切换窗格 |
 
 ## 组件
 
-标题栏 `TitleBar`；侧栏 `Sidebar` / `SidebarHeader` / `SidebarGroup` / `SidebarMenu` / `SidebarMenuItem` / `SidebarFooter` / `SidebarToggleButton`；标签栏 `TabBar` / `Tab`；文件树 `Tree` / `TreeState` / `TreeItem`；列表行 `ListItem`；输入框 `Input` / `InputState`；编辑器 `Editor` / `EditorState`；命令面板 `command::Command` / `CommandState` / `CommandItem`；确认框 `WindowExt::open_dialog` + `DialogFooter`；按钮 `Button`；设置 `Settings` / `SettingPage` / `SettingGroup` / `SettingItem` / `SettingField`；状态栏 `StatusBar`；图标 `gpui_kit::assets::AllAssets`。
+标题栏 `TitleBar`；侧栏 `Sidebar` / `SidebarHeader` / `SidebarMenu` / `SidebarMenuItem` / `SidebarFooter` / `SidebarToggleButton`；标签栏 `TabBar` / `Tab`；文件树 `Tree` / `TreeState` / `TreeItem`；列表行 `ListItem`；输入框 `Input` / `InputState`；编辑器 `Editor` / `EditorState`；命令面板 `command::Command` / `CommandState` / `CommandItem`；确认框 `WindowExt::open_dialog` + `DialogFooter`；按钮 `Button`；设置 `Settings` / `SettingPage` / `SettingGroup` / `SettingItem` / `SettingField`；状态栏 `StatusBar`；图标 `gpui_kit::assets::AllAssets`。
 
 日志写到 1.0 状态目录的 `cobdeck-v1.log`（默认 `info` 级别，可用 `RUST_LOG` 覆盖），从不写 0.x 的日志。
 
@@ -119,17 +124,38 @@ crates/cob-terminal-ui
 - **已实现**：SSH 表单（密码/信任新主机密钥/known_hosts 回退/别名解析）、每主机独立窗口与状态目录、每 tab 独立 SSH 终端（连接中/失败重试/cd 到工作区）、远程 FILES 懒加载、远程编辑器异步保存与 etag 冲突、远程 GIT 状态/暂存全部/取消暂存、远程文件名搜索。
 - **待真实主机验证**：首次连接与 known_hosts、远程终端输入/IME/resize、远程编辑器保存与冲突、GIT 暂存、断线重连、切换工作区后的 SFTP 重试。
 
+## 验证记录（2026-12-04，P6 第一段：Agent 状态面）
+
+本段与 P5 在同一 worktree 并行开发；真实窗口回归待 Windows 补做。代码级证据：
+
+- **复用而非重写**：状态来自 `cob-session::SessionHandle::meta()`（`cob-agent::StatusTracker`），1.0 只读取 `status`/`agent`/`finished_unread`；没有第二套追踪器或屏幕解析。
+- **纯规则单测**：`src/ui/status.rs` 覆盖 idle 无未读、完成未读绿色常亮、working 脉动、thinking 常亮、attention 压过 working、完成压过 working、无 agent 全退出为红、工作区无 agent 不显示点；`src/ui/motion.rs` 覆盖脉动采样周期与软件渲染降级。
+- **状态面**：标签栏每个标签一个状态点（状态点实体只有脉动时重绘自身）；状态栏显示活动 pane 的 agent 名称与状态文本；侧栏先保留静态颜色，等工作区分组重写落地后换成实体点。
+- **完成未读/通知**：访问工作区对该工作区的终端 `mark_seen`；可见 pane 在 `on_wake` 与可见性同步中确认；后台完成发通知，可见 pane 不发。
+- **降级**：`COBDECK_REDUCE_MOTION`、Windows“显示动画”开关或设置里的“状态动效”关闭脉动；`COBDECK_FORCE_SOFTWARE` 用 150 ms 采样；隐藏 pane 通过 `SessionHandle::set_visible(false)` 停止构建帧。
+- **设置**：新增代码字号、状态动效、完成通知，均写入 `prefs.json`；命令面板新增两个开关命令。
+- **右键菜单**：标签栏右键菜单（新建/关闭标签、向右/向下分屏）。
+
+## 验证记录（2026-12-04，P5 第二段：文件操作、工作区管理、内容搜索、Git 提交）
+
+本段与 P6 在同一 worktree 并行开发；真实窗口回归待 Windows 补做。代码级证据：
+
+- **文件操作**：FILES 右键菜单（新建文件/目录、复制、剪切、粘贴、重命名、复制到…、删除、刷新）；拖放移动，`Ctrl` 拖放复制；本机优先走系统回收站，回收站不可用时只提供“永久删除”确认，远程删除明确不可撤销。删除/撤销前对目标下的脏缓冲直接拒绝（`dirty_paths_under`）。
+- **撤销栈**：每个工作区最近 20 条文件操作（重命名、复制、新建、回收站删除），FILES 面板顶部显示“撤销：…”。
+- **工作区管理**：侧栏按 `sidebar_nodes` 分组渲染；工作区右键菜单提供重命名、删除（确认 + 脏缓冲拒绝 + 至少保留一个）、新建分组并移入、移入/移出分组、移动到新窗口；分组行右键提供重命名、新建工作区、解散。
+- **移动到新窗口**：`DeckApp::new_handover` 交接活的 `Space`（终端、编辑器、远程后端与脏缓冲），重建订阅并调用 `sync_pane_visibility`；`workspaces.json` 与 `layouts.json` 改为合并写入，两个窗口不会互相抹掉条目。
+- **内容搜索**：SEARCH 面板“文件名 / 内容”切换；本地走 `cob_search::search_cancellable`（查询变化即取消），远程走 `SearchPlan` 的 `grep`；结果落地时按文件分组并缓存，显示文件数/匹配数/截断/超时。
+- **Git 提交**：GIT 面板提交信息输入框（Enter 提交）、“提交 / 提交并推送”；本机在 Tokio blocking 池执行，远程经 exec 执行；失败保留消息并显示错误。
+- **纯函数单测**：`src/file_ops.rs`（名称校验、路径包含、复制命名）、`src/search_model.rs`（本地/远程命中分组）、`src/layout_store.rs`（合并写入保留其他窗口条目并应用删除）。
+- **待真实窗口验证**：右键菜单、拖放、删除确认、撤销、分组操作、内容搜索结果与取消、移动到新窗口的终端交接、Git 提交成功/失败。
+
 ## 尚未实现（明确的 1.0 边界）
 
 - 多主机窗口（主机注册表/侧栏主机行/移动主机到新窗口）、`last-session.json` 恢复、已保存 SSH 会话/私钥/OneKey、远程文件夹选择器（P4 剩余）；
 - 远程 diff 标签与 hunk 操作、远程内容搜索、远程图片预览、远程文件操作、远程 agent 状态探测（P4 剩余）；
-- 文件操作：新建/重命名/复制/删除（回收站/永久删除确认）、拖入移动、撤销栈（P5）；
-- 工作区删除、重命名、分组、移动到新窗口（P5）；
-- 文件内容搜索（目前只有文件名，P5）；
-- Git 提交输入框（P5）；
 - 窗口关闭时的脏缓冲保护（P3 之前需补；当前只保护标签/窗格关闭）；
 - 终端选区/复制、鼠标上报、滚动条、链接、终端内搜索（P3）；
-- 毛玻璃背景、`FrameBudget` 降级、reduced-motion（P6）；
-- 中英文切换（P6；第一版界面文案为中文，gpui-kit 自带文案仍为英文）。
+- 毛玻璃背景与 `FrameBudget` P95 自动降级（P6 剩余；状态动效的 reduced-motion 已接入）；
+- 中英文切换（P6 剩余；第一版界面文案为中文，gpui-kit 自带文案仍为英文）。
 
 这些是 1.0 后续阶段的工作。阶段计划、组件对照与逐项验收标准见 [`docs/1.0-REFACTOR.md`](../../docs/1.0-REFACTOR.md)。

@@ -186,6 +186,33 @@ impl LayoutStore {
             self.workspaces.insert(id, layout);
         }
     }
+
+    /// Write the live layouts over a fresh read of `path`.
+    ///
+    /// Only the workspaces this window has open are replaced and only the ids
+    /// in `removed` are dropped, so a second window's layouts survive instead
+    /// of being erased by a whole-file write. This is what "move workspace to
+    /// a new window" needs: the old window hands the layout to the new one
+    /// without deleting it from disk.
+    pub fn save_merged(
+        &mut self,
+        path: &Path,
+        live: &BTreeMap<String, WorkspaceLayout>,
+        removed: &[String],
+    ) -> Result<(), String> {
+        let mut disk = Self::load(path);
+        for id in removed {
+            disk.workspaces.remove(id);
+        }
+        for (id, layout) in live {
+            disk.workspaces.insert(id.clone(), layout.clone());
+        }
+        disk.tool = self.tool;
+        disk.save(path)?;
+        self.workspaces = disk.workspaces;
+        self.tool = disk.tool;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -271,6 +298,57 @@ mod tests {
         let _ = std::fs::remove_file(path);
         assert!(store.workspaces.is_empty());
         assert_eq!(store.tool, ToolDockLayout::default());
+    }
+
+    fn temp_layouts_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "cobdeck-v1-layouts-{name}-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn shell_layout(title: &str) -> WorkspaceLayout {
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", title, "p1"));
+        WorkspaceLayout {
+            layout,
+            panes: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn save_merged_keeps_other_windows_and_applies_removals() {
+        let path = temp_layouts_path("merge");
+        let mut disk = LayoutStore::default();
+        disk.workspaces.insert("keep".into(), shell_layout("keep"));
+        disk.workspaces.insert("drop".into(), shell_layout("drop"));
+        disk.workspaces.insert("live".into(), shell_layout("old"));
+        disk.save(&path).unwrap();
+
+        let mut store = LayoutStore::load(&path);
+        let live = BTreeMap::from([
+            ("live".to_string(), shell_layout("new")),
+            ("added".to_string(), shell_layout("added")),
+        ]);
+        store
+            .save_merged(&path, &live, &["drop".to_string()])
+            .unwrap();
+
+        let reread = LayoutStore::load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(reread.workspaces.contains_key("keep"));
+        assert!(!reread.workspaces.contains_key("drop"));
+        assert_eq!(
+            reread.workspaces["live"].layout.tabs[0].title,
+            "new".to_string()
+        );
+        assert!(reread.workspaces.contains_key("added"));
+        // The in-memory store now mirrors the merged file.
+        assert_eq!(store.workspaces, reread.workspaces);
     }
 
     #[test]

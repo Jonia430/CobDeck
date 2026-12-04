@@ -15,15 +15,16 @@ use std::time::Duration;
 
 use async_channel::Receiver;
 use cob_fs::{
-    Entry, EntryKind, FileContent, FindHit, FsError, LineEnding, Listing, LocalFs, TextEncoding,
-    WriteResult,
+    DeleteOutcome, Entry, EntryKind, FileContent, FindHit, FsError, LineEnding, Listing, LocalFs,
+    TextEncoding, WriteResult,
 };
 use cob_remote::{RemoteEntry, RemoteFs, RemoteFsError, RemoteKind, RemoteListing, RemoteStat};
 use cob_search::SearchOptions;
-use cob_search::plan::{ParseCaps, SearchMode, SearchPlan};
+use cob_search::plan::{ParseCaps, SearchMode, SearchPlan, parse_grep_lines};
 use cob_ssh::SshControl;
 
 use crate::runtime;
+use crate::search_model::{ContentFileRow, group_remote_hits};
 
 /// A result a synchronous backend can return immediately and an asynchronous
 /// one delivers through a channel.
@@ -213,6 +214,164 @@ impl Backend {
                             score: 0,
                         })
                         .collect())
+                })
+            }
+        }
+    }
+
+    /// Whether the local system trash can take this workspace's entries.
+    pub(crate) fn can_recycle(&self) -> bool {
+        match self {
+            Self::Local(fs) => fs.can_recycle(),
+            Self::Remote(_) => false,
+        }
+    }
+
+    pub(crate) fn create_file(&self, path: &str) -> FsReply<()> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.create_file(path).map(|_| ())),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move { fs.create_file(&path).await.map_err(map_remote_error) })
+            }
+        }
+    }
+
+    pub(crate) fn create_dir(&self, path: &str) -> FsReply<()> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.create_dir(path).map(|_| ())),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move { fs.create_dir(&path).await.map_err(map_remote_error) })
+            }
+        }
+    }
+
+    pub(crate) fn rename(&self, from: &str, to: &str) -> FsReply<()> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.rename(from, to)),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let from = from.to_string();
+                let to = to.to_string();
+                pending(async move { fs.rename(&from, &to).await.map_err(map_remote_error) })
+            }
+        }
+    }
+
+    pub(crate) fn copy(&self, from: &str, to: &str) -> FsReply<()> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.copy(from, to)),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let from = from.to_string();
+                let to = to.to_string();
+                pending(async move { fs.copy(&from, &to).await.map_err(map_remote_error) })
+            }
+        }
+    }
+
+    /// Delete one entry, preferring the system trash on a local backend.
+    /// SFTP has no trash, so a remote delete is always permanent and the UI
+    /// must have asked first.
+    pub(crate) fn delete(
+        &self,
+        path: &str,
+        recursive: bool,
+        trash: bool,
+    ) -> FsReply<DeleteOutcome> {
+        match self {
+            Self::Local(fs) => {
+                let path = path.to_string();
+                if trash {
+                    if fs.can_recycle() {
+                        FsReply::Ready(fs.delete_to_trash(&path))
+                    } else {
+                        // Never turn a requested recycle into a silent
+                        // permanent delete; the caller asks again.
+                        FsReply::Ready(Err(FsError::Unsupported(
+                            "the system trash is not writable".to_string(),
+                        )))
+                    }
+                } else {
+                    FsReply::Ready(
+                        fs.delete(&path, recursive)
+                            .map(|()| DeleteOutcome::Permanent),
+                    )
+                }
+            }
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move {
+                    fs.delete(&path, recursive)
+                        .await
+                        .map(|()| DeleteOutcome::Permanent)
+                        .map_err(map_remote_error)
+                })
+            }
+        }
+    }
+
+    /// Restore the most recently trashed copy of `path`. Only a local backend
+    /// has a trash to restore from.
+    pub(crate) fn restore_trash(&self, path: &str) -> FsReply<()> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.restore_from_trash(path)),
+            Self::Remote(_) => FsReply::Ready(Err(FsError::Unsupported(
+                "a remote delete cannot be undone".to_string(),
+            ))),
+        }
+    }
+
+    /// Content search for a remote workspace. The local walker runs on a
+    /// background executor in the shell instead, because it is CPU-bound and
+    /// `cob-search` owns that loop.
+    pub(crate) fn search_content(
+        &self,
+        query: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> FsReply<Vec<ContentFileRow>> {
+        match self {
+            Self::Local(_) => FsReply::Ready(Err(FsError::Unsupported(
+                "local content search runs on the background executor".to_string(),
+            ))),
+            Self::Remote(fs) => {
+                let remote = fs.clone();
+                let query = query.to_string();
+                let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                pending(async move {
+                    let options = SearchOptions {
+                        limit,
+                        timeout_ms,
+                        ..SearchOptions::default()
+                    };
+                    let plan = SearchPlan::new(options, SearchMode::Content { limit });
+                    let command =
+                        plan.remote_command(remote.root(), &query, cob_session::posix_quote);
+                    let output = remote
+                        .control()
+                        .exec(&command, timeout, 4 * 1024 * 1024)
+                        .await
+                        .map_err(|error| FsError::Io(format!("{error:#}")))?;
+                    // grep exits 1 for "no matches", which is a valid empty
+                    // result; anything else is a real failure.
+                    if output.rejected || output.timed_out {
+                        return Err(FsError::Io("remote content search was interrupted".into()));
+                    }
+                    if !matches!(output.exit_status, Some(0) | Some(1)) {
+                        let stderr = output.stderr_text();
+                        return Err(FsError::Io(if stderr.trim().is_empty() {
+                            "remote content search failed".to_string()
+                        } else {
+                            stderr.trim().to_string()
+                        }));
+                    }
+                    let hits = parse_grep_lines(&output.stdout_text(), limit);
+                    Ok(group_remote_hits(&hits))
                 })
             }
         }

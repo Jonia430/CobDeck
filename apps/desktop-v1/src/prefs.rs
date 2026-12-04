@@ -83,6 +83,15 @@ struct PersistedPrefs {
     terminal_font_size: f32,
     #[serde(default = "default_ui_font_size")]
     ui_font_size: f32,
+    /// Editor / code font size (gpui-kit's `mono_font_size`).
+    #[serde(default = "default_code_font_size")]
+    code_font_size: f32,
+    /// Whether a working agent's status dot pulses.
+    #[serde(default = "default_true")]
+    status_motion: bool,
+    /// Whether a turn that finishes in a background tab raises a notification.
+    #[serde(default = "default_true")]
+    agent_notifications: bool,
     /// The windowed size the last run left; `None` before the first save.
     #[serde(default)]
     window_width: Option<f32>,
@@ -102,12 +111,23 @@ fn default_ui_font_size() -> f32 {
     14.0
 }
 
+fn default_code_font_size() -> f32 {
+    14.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
 impl Default for PersistedPrefs {
     fn default() -> Self {
         Self {
             theme: default_theme(),
             terminal_font_size: default_terminal_font_size(),
             ui_font_size: default_ui_font_size(),
+            code_font_size: default_code_font_size(),
+            status_motion: true,
+            agent_notifications: true,
             window_width: None,
             window_height: None,
         }
@@ -121,6 +141,12 @@ pub struct Prefs {
     pub theme: SharedString,
     pub terminal_font_size: f32,
     pub ui_font_size: f32,
+    /// Editor / code font size (gpui-kit's `mono_font_size`).
+    pub code_font_size: f32,
+    /// Whether a working agent's status dot pulses.
+    pub status_motion: bool,
+    /// Whether a turn that finishes in a background tab raises a notification.
+    pub agent_notifications: bool,
     /// The windowed size the last run left; `None` before the first save.
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
@@ -134,6 +160,9 @@ impl Default for Prefs {
             theme: default_theme().into(),
             terminal_font_size: default_terminal_font_size(),
             ui_font_size: default_ui_font_size(),
+            code_font_size: default_code_font_size(),
+            status_motion: true,
+            agent_notifications: true,
             window_width: None,
             window_height: None,
         }
@@ -163,6 +192,9 @@ fn load() -> Prefs {
         theme: persisted.theme.into(),
         terminal_font_size: persisted.terminal_font_size.clamp(8.0, 32.0),
         ui_font_size: persisted.ui_font_size.clamp(11.0, 22.0),
+        code_font_size: persisted.code_font_size.clamp(8.0, 32.0),
+        status_motion: persisted.status_motion,
+        agent_notifications: persisted.agent_notifications,
         window_width: persisted
             .window_width
             .filter(|size| size.is_finite() && *size > 0.0),
@@ -177,6 +209,9 @@ fn save(prefs: &Prefs) {
         theme: prefs.theme.to_string(),
         terminal_font_size: prefs.terminal_font_size,
         ui_font_size: prefs.ui_font_size,
+        code_font_size: prefs.code_font_size,
+        status_motion: prefs.status_motion,
+        agent_notifications: prefs.agent_notifications,
         window_width: prefs.window_width,
         window_height: prefs.window_height,
     };
@@ -202,6 +237,7 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Prefs)) {
     change(&mut prefs);
     prefs.terminal_font_size = prefs.terminal_font_size.clamp(8.0, 32.0);
     prefs.ui_font_size = prefs.ui_font_size.clamp(11.0, 22.0);
+    prefs.code_font_size = prefs.code_font_size.clamp(8.0, 32.0);
     save(&prefs);
     apply_theme(&prefs, cx);
     cx.set_global(prefs);
@@ -246,6 +282,7 @@ pub fn apply_theme(prefs: &Prefs, cx: &mut App) {
     Theme::change(prefs.mode(), None, cx);
     Theme::update(cx, |theme| {
         theme.font_size = px(prefs.ui_font_size);
+        theme.mono_font_size = px(prefs.code_font_size);
     });
     cx.refresh_windows();
 }
