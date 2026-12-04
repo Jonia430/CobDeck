@@ -379,7 +379,7 @@ impl ToolPanel {
                 let path = path.clone();
                 menu = menu.item(
                     PopupMenuItem::new("删除…")
-                        .icon(Icon::new(gpui_kit::assets::IconName::Trash2))
+                        .icon(Icon::new(gpui_kit::assets::IconName::Trash))
                         .disabled(root)
                         .on_click(move |_, window, cx| {
                             let weak = weak.clone();

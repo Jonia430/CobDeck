@@ -6851,7 +6851,7 @@ impl DeckApp {
         let menu_new = cx.entity().downgrade();
         let menu_close = menu_new.clone();
         let menu_split_right = menu_new.clone();
-        let menu_split_down = menu_new;
+        let menu_split_down = menu_new.clone();
 
         div()
             .id("v1-tab-bar-area")

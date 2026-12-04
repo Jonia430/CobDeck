@@ -1449,6 +1449,7 @@ dependencies = [
  "async-channel",
  "cob-agent",
  "cob-brand",
+ "cob-connections",
  "cob-fs",
  "cob-git",
  "cob-gitcmd",
@@ -1469,6 +1470,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
