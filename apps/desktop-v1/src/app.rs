@@ -993,6 +993,14 @@ impl DeckApp {
         if let Some(space) = app.spaces.get_mut(&space_id) {
             Self::resubscribe_space(space, &space_id, window, cx);
         }
+        // A workspace that was never opened has no tabs; do not hand over an
+        // empty window.
+        if app
+            .current_space()
+            .is_none_or(|space| space.layout.tabs.is_empty())
+        {
+            app.new_tab(window, cx);
+        }
         app.reconcile_marks(cx);
         // The moved panes carry their old window's visibility; the new window
         // must recompute it or a hidden pane's session stays frame-paused and
@@ -1157,6 +1165,9 @@ impl DeckApp {
         self.reconcile_marks(cx);
         self.sync_pane_visibility(cx);
         self.focus_active_tab(window, cx);
+        // The SEARCH input keeps its query across workspaces; re-run it for
+        // the workspace that just became active so the panel is not blank.
+        self.run_search(cx);
         cx.notify();
     }
 
@@ -2965,6 +2976,7 @@ impl DeckApp {
     ) {
         let remote = self.workspace_is_remote(ws_id);
         self.file_clipboard = Some(FileClipboard {
+            ws: ws_id.to_string(),
             paths: vec![path.to_string()],
             cut,
             remote,
@@ -3209,6 +3221,13 @@ impl DeckApp {
             window.push_notification(Notification::info("剪贴板是空的"), cx);
             return;
         };
+        if clipboard.ws != ws_id {
+            window.push_notification(
+                Notification::error("剪贴板来自另一个工作区，路径含义不同，不能粘贴"),
+                cx,
+            );
+            return;
+        }
         if clipboard.remote != self.workspace_is_remote(ws_id) {
             window.push_notification(
                 Notification::error("剪贴板属于另一个后端，不能跨本机与远程粘贴"),
@@ -5072,7 +5091,13 @@ impl DeckApp {
             .map(|group| (group.id.clone(), group.name.clone()))
             .collect();
         let current_group = self.workspaces.group_of(&id).map(str::to_string);
-        let can_pop_out = self.workspaces.len() > 1;
+        let visible_count = self
+            .workspaces
+            .workspaces()
+            .iter()
+            .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+            .count();
+        let can_pop_out = visible_count > 1;
         item.context_menu(move |menu, _window, _cx| {
             let mut menu = menu;
             {
@@ -5164,7 +5189,7 @@ impl DeckApp {
                 let id = id.clone();
                 menu = menu.item(menu_action(
                     "删除工作区…",
-                    true,
+                    visible_count > 1,
                     move |window, cx| {
                         let weak = weak.clone();
                         let id = id.clone();

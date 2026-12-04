@@ -16,6 +16,9 @@ use gpui_kit::{IntoElement, Render, SharedString, Window, div, px};
 /// string would address a server file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileClipboard {
+    /// The workspace the paths were copied from. A relative path from another
+    /// workspace would address a different file, so Paste is refused there.
+    pub ws: String,
     pub paths: Vec<String>,
     pub cut: bool,
     pub remote: bool,

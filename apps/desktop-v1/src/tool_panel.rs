@@ -255,9 +255,9 @@ impl ToolPanel {
                 parent_of(&path).to_string()
             };
             let root = path.is_empty();
-            let can_paste = clipboard
-                .as_ref()
-                .is_some_and(|clipboard| clipboard.remote == remote && !clipboard.paths.is_empty());
+            let can_paste = clipboard.as_ref().is_some_and(|clipboard| {
+                clipboard.remote == remote && clipboard.ws == menu_ws && !clipboard.paths.is_empty()
+            });
 
             let mut menu = menu;
 
