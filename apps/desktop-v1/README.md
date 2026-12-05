@@ -242,6 +242,15 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 - **真实窗口**：以 `language: en` 的 `prefs.json` 启动，侧栏为 `Workspace`、底栏为 `Settings`、状态栏为 `1 tabs`；打开设置后标题 `Settings`、搜索框 `Search…`、页签 `Appearance / Language / Connect / Agent / Shortcuts` 均为英文，语言页下拉显示 `English`；选择 `Chinese` 后整窗立即恢复中文（`工作区 / 设置 / 搜索… / 外观 / 语言 / 连接 / 快捷键`），`prefs.json` 写回 `"language": "zh-CN"`。截图 `target\v1-p6-i18n-en.png`、`target\v1-p6-i18n-settings2.png`、`target\v1-p6-i18n-zh.png`。
 - **自动化**：`cargo test -p cobdeck-v1` 56 项、严格 clippy、`cargo fmt --check`、`check-layers` 通过。
 
+## 验证记录（2026-12-05，远程窗口脏标签关闭崩溃修复）
+
+- **崩溃**：远程窗口中打开/新建文件并输入内容后，点标签页 `×` 进程直接退出。`panic.log` 为 `component window state is missing`，位于 `DeckApp::close_tab` → `WindowExt::has_active_dialog` → `WindowState::read`。
+- **原因**：远程窗口、`pop_out_host`、`pop_out_workspace` 用裸 `cx.open_window` 建窗，没有 `gpui_base::Root` 与 gpui-component `WindowState`；只有主窗口用 `gpui_kit::open_window`。脏标签关闭需要 `has_active_dialog`，取不到状态即 panic，而 Windows 窗口过程里的 panic 不可 unwind，进程 abort。
+- **修复**：三处建窗统一改为 `gpui_kit::open_window`。
+- **真机验证**：真实 SSH 主机（`123.57.46.125`）远程窗口打开 `workspaces/cob-deck/tmp/aaa.txt`，输入 `abc` 后标签显示 `●`；点 `×` 出现“未保存的更改 / 取消 / 不保存 / 保存”，取消保留标签和内容，再次关闭选择不保存后标签关闭、进程存活。
+- **自动化**：`cargo test -p cobdeck-v1` 56 项、严格 clippy、`cargo fmt --check`、`check-layers` 通过。
+- **远程添加工作区（同日补齐）**：改为 0.x/VS Code 风格的路径建议——输入框默认 `~/`，下方列出子目录；输入 160 ms 防抖后通过窗口控制通道临时打开 SFTP 列出任意绝对路径，点击建议继续进入下一级。添加前用 `canonical_remote_dir` 校验，失败保留对话框并提示。真机验证：`~/` 列出 `/root` 子目录，`~/workspaces/` 列出 `cob-deck`，`/root/nope` 被拒绝，`~/workspaces/cob-deck` 按 Enter 成功新建并激活。
+
 ## 尚未实现（明确的 1.0 边界）
 
 - 后台主机工作区仍以导航列表显示，尚未提供活动主机同等的分组头和右键菜单；

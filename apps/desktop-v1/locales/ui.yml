@@ -679,12 +679,15 @@ _version: 2
 "没有此主机的已保存会话。请输入密码后重新连接。":
   en: "No saved session for this host. Enter the password and reconnect."
   zh-CN: "没有此主机的已保存会话。请输入密码后重新连接。"
+"没有活动的 SSH 连接":
+  en: "No active SSH connection"
+  zh-CN: "没有活动的 SSH 连接"
 "浅色":
   en: "Light"
   zh-CN: "浅色"
-"浏览或输入远程绝对路径；Enter 添加并打开":
-  en: "Browse or type an absolute remote path; Enter adds and opens it"
-  zh-CN: "浏览或输入远程绝对路径；Enter 添加并打开"
+"输入或选择远程目录；Enter 添加并打开":
+  en: "Type or choose a remote folder; Enter adds and opens it"
+  zh-CN: "输入或选择远程目录；Enter 添加并打开"
 "深色":
   en: "Dark"
   zh-CN: "深色"

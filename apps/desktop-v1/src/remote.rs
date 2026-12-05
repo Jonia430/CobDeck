@@ -194,6 +194,47 @@ impl RemoteWindow {
     }
 }
 
+/// Expand a leading `~` in a remote workspace path to the login directory the
+/// remote shell reported. Only a bare `~` and `~/...` are expanded; `~user`
+/// is left to the server, as it would be in a shell.
+pub(crate) fn expand_remote_tilde(raw: &str, home: &str) -> String {
+    let raw = raw.trim();
+    if raw == "~" {
+        return home.to_string();
+    }
+    match raw.strip_prefix("~/") {
+        Some(rest) if !home.is_empty() => {
+            format!("{}/{}", home.trim_end_matches('/'), rest)
+        }
+        _ => raw.to_string(),
+    }
+}
+
+/// Split what the user typed into the directory to list and the prefix the
+/// suggestions must match. This is the VS Code/0.x behaviour: `~/src/co`
+/// lists `~/src` and filters on `co`, while a trailing slash lists the whole
+/// directory.
+pub(crate) fn split_remote_query(query: &str, home: &str) -> Option<(String, String)> {
+    let text = expand_remote_tilde(query, home);
+    if !text.starts_with('/') {
+        return None;
+    }
+    if text.ends_with('/') {
+        let trimmed = text.trim_end_matches('/');
+        let parent = if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        return Some((parent, String::new()));
+    }
+    match text.rsplit_once('/') {
+        Some(("", name)) => Some(("/".to_string(), name.to_string())),
+        Some((parent, name)) => Some((parent.to_string(), name.to_string())),
+        None => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +266,37 @@ mod tests {
             } if path == std::path::Path::new("C:\\keys\\id_ed25519")
                 && passphrase.as_str() == "secret"
         ));
+    }
+
+    #[test]
+    fn a_remote_tilde_expands_to_the_login_directory() {
+        assert_eq!(expand_remote_tilde("~", "/root"), "/root");
+        assert_eq!(expand_remote_tilde("~/src", "/root"), "/root/src");
+        assert_eq!(expand_remote_tilde("~/src", "/root/"), "/root/src");
+        assert_eq!(expand_remote_tilde("~/src", "/"), "/src");
+        assert_eq!(expand_remote_tilde("/srv/app", "/root"), "/srv/app");
+        assert_eq!(expand_remote_tilde("~other/app", "/root"), "~other/app");
+    }
+
+    #[test]
+    fn remote_suggestions_split_the_parent_from_the_prefix() {
+        assert_eq!(
+            split_remote_query("~/", "/root"),
+            Some(("/root".to_string(), String::new()))
+        );
+        assert_eq!(
+            split_remote_query("~/src/co", "/root"),
+            Some(("/root/src".to_string(), "co".to_string()))
+        );
+        assert_eq!(
+            split_remote_query("/srv/app/", "/root"),
+            Some(("/srv/app".to_string(), String::new()))
+        );
+        assert_eq!(
+            split_remote_query("/", "/root"),
+            Some(("/".to_string(), String::new()))
+        );
+        assert_eq!(split_remote_query("src", "/root"), None);
     }
 
     #[test]

@@ -63,7 +63,7 @@ use crate::layout_store::{
 use crate::palette::terminal_palette;
 use crate::pane_frame::{PaneDrag, PaneDragGhost, PaneFrame};
 use crate::prefs::{self, Prefs};
-use crate::remote::{RemoteWindow, SshFormAuth, SshFormData};
+use crate::remote::{RemoteWindow, SshFormAuth, SshFormData, expand_remote_tilde};
 use crate::search_model::{ContentFileRow, SearchMode, group_search_hits, hit_count};
 use crate::terminal_pane::{PaneEvent, TerminalPane};
 use crate::tool_panel::{FilesToolData, GitToolData, GitToolFile, SearchToolData, ToolPanel};
@@ -918,11 +918,19 @@ struct SshForm {
     error: Option<SharedString>,
 }
 
-struct RemoteFolderBrowser {
-    path: String,
-    entries: Vec<Entry>,
+/// VS Code-style path suggestions for the add-workspace dialog. Unlike the
+/// workspace-scoped backend, this lists any absolute directory on the host
+/// through the window's control connection, so it can start at `~` and walk
+/// outside the active workspace.
+#[derive(Default)]
+struct RemotePicker {
+    /// The input text the current suggestions belong to.
+    query: String,
+    dirs: Vec<cob_remote::RemoteDirEntry>,
     loading: bool,
     error: Option<SharedString>,
+    /// Bumped per query; a late SFTP reply for an older query is dropped.
+    generation: u64,
 }
 
 /// A remote window being restored at startup. While this is present the
@@ -1178,7 +1186,7 @@ pub struct DeckApp {
     settings_open: bool,
     add_ws_open: bool,
     add_ws_input: Option<Entity<InputState>>,
-    remote_folder_browser: Option<RemoteFolderBrowser>,
+    remote_picker: RemotePicker,
     ssh_form: Option<SshForm>,
     /// Guards a late SSH connection result from opening a window after the
     /// form was cancelled.
@@ -1827,7 +1835,11 @@ impl DeckApp {
         // the host in a shared slot until the window really exists.
         let handover = Rc::new(RefCell::new(Some(state)));
         let handover_for_window = handover.clone();
-        let created = cx.open_window(options, move |window, cx| {
+        // `gpui_kit::open_window` installs the Base `Root` (and the component
+        // `WindowState` plugin). A raw `cx.open_window` would leave dialogs and
+        // `has_active_dialog` without their window state and panic on the first
+        // dirty-editor close.
+        let created = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| {
                 let state = handover_for_window
                     .borrow_mut()
@@ -1837,7 +1849,7 @@ impl DeckApp {
             })
         });
         match created {
-            Ok(handle) => {
+            Ok((handle, _)) => {
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
             }
             Err(error) => {
@@ -2474,7 +2486,7 @@ impl DeckApp {
             settings_open: false,
             add_ws_open: false,
             add_ws_input: None,
-            remote_folder_browser: None,
+            remote_picker: RemotePicker::default(),
             ssh_form: None,
             ssh_generation: 0,
             startup_remote: None,
@@ -3235,7 +3247,7 @@ impl DeckApp {
         // Keep the space recoverable if the platform refuses the new window.
         let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(space)));
         let slot_for_window = slot.clone();
-        let handle = cx.open_window(options, move |window, cx| {
+        let handle = gpui_kit::open_window(options, cx, move |window, cx| {
             let space = slot_for_window
                 .borrow_mut()
                 .take()
@@ -3256,7 +3268,7 @@ impl DeckApp {
             })
         });
         match handle {
-            Ok(handle) => {
+            Ok((handle, _)) => {
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
                 self.hidden_workspaces.insert(id.to_string());
                 if self.active_ws == id {
@@ -5371,7 +5383,7 @@ impl DeckApp {
         self.settings_open = false;
         self.add_ws_open = false;
         self.add_ws_input = None;
-        self.remote_folder_browser = None;
+        self.remote_picker = RemotePicker::default();
         self._add_ws_sub = None;
         self.dismiss_ssh();
         cx.notify();
@@ -6063,7 +6075,7 @@ impl DeckApp {
         self.palette = None;
         self.add_ws_open = false;
         self.add_ws_input = None;
-        self.remote_folder_browser = None;
+        self.remote_picker = RemotePicker::default();
         self._add_ws_sub = None;
         self.root_focus.focus(window, cx);
         cx.notify();
@@ -6079,10 +6091,12 @@ impl DeckApp {
         let sub = cx.subscribe_in(
             &input,
             window,
-            |this, _input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, _input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
                     this.add_workspace_from_input(window, cx);
                 }
+                InputEvent::Change => this.sync_remote_picker(window, cx),
+                _ => {}
             },
         );
         input.update(cx, |state, cx| state.focus(window, cx));
@@ -6093,76 +6107,110 @@ impl DeckApp {
         self.settings_open = false;
         self.dismiss_ssh();
         if self.is_remote() {
-            if let Some(start) = self
-                .current_space()
-                .and_then(|space| space.remote_root.clone())
-            {
-                self.start_remote_folder_browser(start, window, cx);
-            } else {
-                self.remote_folder_browser = Some(RemoteFolderBrowser {
-                    path: String::new(),
-                    entries: Vec::new(),
-                    loading: false,
-                    error: Some(tr("工作区文件后端仍在连接，请稍后重试").into()),
-                });
+            // A new remote workspace starts at the login directory, the way a
+            // fresh shell does, rather than at the workspace that happens to
+            // be active. `~` is what the input shows; adding it expands to the
+            // home path reported by the remote `pwd`.
+            if let Some(input) = self.add_ws_input.clone() {
+                input.update(cx, |state, cx| state.set_value("~/", window, cx));
             }
+            self.remote_picker = RemotePicker::default();
+            self.sync_remote_picker(window, cx);
         }
         cx.notify();
     }
 
-    fn start_remote_folder_browser(
-        &mut self,
-        path: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(backend) = self.current_space().and_then(Space::backend).cloned() else {
-            self.remote_folder_browser = Some(RemoteFolderBrowser {
-                path,
-                entries: Vec::new(),
-                loading: false,
-                error: Some(tr("工作区文件后端仍在连接，请稍后重试").into()),
-            });
+    /// List the directories that match the current remote path input.
+    ///
+    /// This deliberately does not use the workspace-scoped [`Backend`]: that
+    /// backend is rooted at the current workspace and rejects absolute paths,
+    /// so it can never reach a sibling directory. The window's control channel
+    /// opens a temporary SFTP session instead, which is why the picker can
+    /// start at `~` and walk anywhere the account may read.
+    fn sync_remote_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_remote() {
+            return;
+        }
+        let Some(input) = self.add_ws_input.clone() else {
+            self.remote_picker = RemotePicker::default();
+            return;
+        };
+        let mut query = input.read(cx).value().to_string();
+        // A bare `~` is the default; list its children like `~/`.
+        if query == "~" {
+            query.push('/');
+        }
+        if query == self.remote_picker.query {
+            return;
+        }
+        let generation = self.remote_picker.generation.wrapping_add(1);
+        self.remote_picker = RemotePicker {
+            query: query.clone(),
+            generation,
+            loading: true,
+            ..RemotePicker::default()
+        };
+        let home = self
+            .remote
+            .as_ref()
+            .map(|remote| remote.home.clone())
+            .unwrap_or_default();
+        let Some((parent, prefix)) = crate::remote::split_remote_query(&query, &home) else {
+            self.remote_picker.loading = false;
             cx.notify();
             return;
         };
-        self.remote_folder_browser = Some(RemoteFolderBrowser {
-            path: path.clone(),
-            entries: Vec::new(),
-            loading: true,
-            error: None,
-        });
-        let reply = backend.list(&path, false);
+        let Some(control) = self.remote.as_ref().map(|remote| remote.control.clone()) else {
+            self.remote_picker.loading = false;
+            self.remote_picker.error = Some(tr("没有活动的 SSH 连接").into());
+            cx.notify();
+            return;
+        };
         cx.spawn_in(window, async move |this, cx| {
-            let result = reply.resolve().await;
+            // Typing quickly must not cost one SFTP round trip per keystroke:
+            // wait for a short pause, then list only the final query. A newer
+            // keystroke bumps the generation and this task bails out.
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let Ok(still_current) = this.update(cx, |this, _| {
+                this.remote_picker.generation == generation && this.add_ws_input.is_some()
+            }) else {
+                return;
+            };
+            if !still_current {
+                return;
+            }
+            let (tx, rx) = async_channel::bounded(1);
+            crate::runtime::runtime().spawn(async move {
+                let result = cob_remote::list_remote_dirs(&control, &parent).await;
+                let _ = tx.send(result).await;
+            });
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
             let _ = this.update_in(cx, |this, _window, cx| {
-                if this
-                    .remote_folder_browser
-                    .as_ref()
-                    .is_none_or(|browser| browser.path != path)
-                {
+                if this.remote_picker.generation != generation || this.add_ws_input.is_none() {
                     return;
                 }
-                let Some(browser) = &mut this.remote_folder_browser else {
-                    return;
-                };
-                browser.loading = false;
+                this.remote_picker.loading = false;
                 match result {
-                    Ok(listing) => {
-                        browser.entries = listing
-                            .entries
+                    Ok(dirs) => {
+                        let needle = prefix.to_lowercase();
+                        this.remote_picker.dirs = dirs
                             .into_iter()
-                            .filter(|entry| entry.kind == EntryKind::Dir)
+                            .filter(|dir| {
+                                needle.is_empty() || dir.name.to_lowercase().starts_with(&needle)
+                            })
+                            .take(12)
                             .collect();
-                        browser.entries.sort_by(|left, right| {
-                            left.name.to_lowercase().cmp(&right.name.to_lowercase())
-                        });
                     }
                     Err(error) => {
-                        browser.error = Some(
+                        this.remote_picker.dirs.clear();
+                        this.remote_picker.error = Some(
                             tr_args("无法列出目录：{error}", &[("error", error.to_string())])
                                 .into(),
-                        )
+                        );
                     }
                 }
                 cx.notify();
@@ -6170,6 +6218,23 @@ impl DeckApp {
         })
         .detach();
         cx.notify();
+    }
+
+    /// A suggestion click completes the typed path and lists its children.
+    fn pick_remote_dir(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.add_ws_input.clone() else {
+            return;
+        };
+        let next = if path.ends_with('/') {
+            path.to_string()
+        } else {
+            format!("{path}/")
+        };
+        input.update(cx, |state, cx| {
+            state.set_value(next, window, cx);
+            state.focus(window, cx);
+        });
+        self.sync_remote_picker(window, cx);
     }
 
     fn open_ssh_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6207,7 +6272,7 @@ impl DeckApp {
         self.palette = None;
         self.add_ws_open = false;
         self.add_ws_input = None;
-        self.remote_folder_browser = None;
+        self.remote_picker = RemotePicker::default();
         self._add_ws_sub = None;
         cx.notify();
     }
@@ -6626,17 +6691,16 @@ impl DeckApp {
             ..TitleBar::window_options()
         };
         let session = start.session;
-        let handle = cx
-            .open_window(options, move |window, cx| {
-                cx.new(|cx| DeckApp::new_remote(window, cx, remote, session, other_hosts.clone()))
-            })
-            .map_err(|error| {
-                tr_args(
-                    "无法打开 SSH 窗口：{error}",
-                    &[("error", error.to_string())],
-                )
-            })?;
-        let _ = handle.update(cx, |_, window, _| window.activate_window());
+        let handle = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| DeckApp::new_remote(window, cx, remote, session, other_hosts.clone()))
+        })
+        .map_err(|error| {
+            tr_args(
+                "无法打开 SSH 窗口：{error}",
+                &[("error", error.to_string())],
+            )
+        })?;
+        let _ = handle.0.update(cx, |_, window, _| window.activate_window());
         self.dismiss_ssh();
         Ok(())
     }
@@ -6646,7 +6710,7 @@ impl DeckApp {
         self.palette = None;
         self.add_ws_open = false;
         self.add_ws_input = None;
-        self.remote_folder_browser = None;
+        self.remote_picker = RemotePicker::default();
         self._add_ws_sub = None;
         self.prompt = None;
         self._prompt_sub = None;
@@ -6664,41 +6728,74 @@ impl DeckApp {
         if raw.is_empty() {
             return;
         }
-        let result = if self.is_remote() {
-            self.workspaces
-                .add_remote(raw)
-                .map_err(|error| error.to_string())
-        } else {
-            let mut path = PathBuf::from(&raw);
-            if path.is_relative() {
-                path = std::env::current_dir().unwrap_or_default().join(path);
-            }
-            self.workspaces
-                .add_local(path)
-                .map_err(|error| error.to_string())
-        };
-        match result {
-            Ok(workspace) => {
-                let id = workspace.id.clone();
-                // A workspace created from a group's row joins that group.
-                if let Some(group) = self.pending_workspace_group.take() {
-                    self.workspaces.move_workspace_into_group(&id, &group);
-                }
-                self.save_workspaces();
-                self.close_overlays(window, cx);
-                self.activate_workspace(&id, window, cx);
-            }
-            Err(error) => {
-                self.pending_workspace_group = None;
-                window.push_notification(
-                    Notification::error(tr_args(
-                        "无法添加工作区：{error}",
-                        &[("error", error.to_string())],
-                    )),
-                    cx,
-                );
-            }
+        if self.is_remote() {
+            // Match 0.x/VS Code: resolve and check the typed directory before
+            // adding it, so a typo cannot create a workspace that only fails
+            // when its SFTP backend tries to connect.
+            let home = self
+                .remote
+                .as_ref()
+                .map(|remote| remote.home.clone())
+                .unwrap_or_default();
+            let expanded = expand_remote_tilde(&raw, &home);
+            let Some(control) = self.remote.as_ref().map(|remote| remote.control.clone()) else {
+                self.workspace_add_failed(tr("没有活动的 SSH 连接").to_string(), window, cx);
+                return;
+            };
+            let (tx, rx) = async_channel::bounded(1);
+            crate::runtime::runtime().spawn(async move {
+                let result = cob_remote::canonical_remote_dir(&control, &expanded).await;
+                let _ = tx.send(result).await;
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update_in(cx, |this, window, cx| match result {
+                    Ok(canonical) => match this.workspaces.add_remote(canonical) {
+                        Ok(workspace) => this.finish_add_workspace(workspace, window, cx),
+                        Err(error) => {
+                            this.workspace_add_failed(error.to_string(), window, cx);
+                        }
+                    },
+                    Err(error) => this.workspace_add_failed(error.to_string(), window, cx),
+                });
+            })
+            .detach();
+            return;
         }
+        let mut path = PathBuf::from(&raw);
+        if path.is_relative() {
+            path = std::env::current_dir().unwrap_or_default().join(path);
+        }
+        match self.workspaces.add_local(path) {
+            Ok(workspace) => self.finish_add_workspace(workspace, window, cx),
+            Err(error) => self.workspace_add_failed(error.to_string(), window, cx),
+        }
+    }
+
+    fn finish_add_workspace(
+        &mut self,
+        workspace: cob_workspace::Workspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = workspace.id.clone();
+        // A workspace created from a group's row joins that group.
+        if let Some(group) = self.pending_workspace_group.take() {
+            self.workspaces.move_workspace_into_group(&id, &group);
+        }
+        self.save_workspaces();
+        self.close_overlays(window, cx);
+        self.activate_workspace(&id, window, cx);
+    }
+
+    fn workspace_add_failed(&mut self, error: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_workspace_group = None;
+        window.push_notification(
+            Notification::error(tr_args("无法添加工作区：{error}", &[("error", error)])),
+            cx,
+        );
     }
 
     fn run_command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
@@ -8821,85 +8918,42 @@ impl DeckApp {
         let Some(input) = self.add_ws_input.clone() else {
             return div().into_any_element();
         };
-        let browser = self.remote_folder_browser.as_ref().map(|browser| {
+        let picker = self.is_remote().then(|| {
             (
-                browser.path.clone(),
-                browser.entries.clone(),
-                browser.loading,
-                browser.error.clone(),
+                self.remote_picker.dirs.clone(),
+                self.remote_picker.loading,
+                self.remote_picker.error.clone(),
             )
         });
-        let browser_view = browser.map(|(path, entries, loading, error)| {
-            let parent = if path == "/" {
-                "/".to_string()
-            } else {
-                path.rsplit_once('/')
-                    .map(|(parent, _)| if parent.is_empty() { "/" } else { parent })
-                    .unwrap_or("/")
-                    .to_string()
-            };
-            let up_path = parent.clone();
-            let refresh_path = path.clone();
-            let select_path = path.clone();
-            let select_input = input.clone();
-            let rows: Vec<AnyElement> = entries
+        let picker_view = picker.map(|(dirs, loading, error)| {
+            let rows: Vec<AnyElement> = dirs
                 .into_iter()
                 .map(|entry| {
-                    let child_path = entry.path.clone();
-                    Button::new(SharedString::from(format!(
-                        "v1-remote-folder-{}",
-                        entry.path
-                    )))
-                    .ghost()
-                    .small()
-                    .icon(IconName::Folder)
-                    .label(entry.name)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_remote_folder_browser(child_path.clone(), window, cx);
-                    }))
-                    .into_any_element()
+                    let path = entry.path.clone();
+                    Button::new(SharedString::from(format!("v1-remote-dir-{}", entry.path)))
+                        .ghost()
+                        .small()
+                        .w_full()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(Icon::new(IconName::Folder).xsmall())
+                                .child(Label::new(entry.name).text_sm()),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.pick_remote_dir(&path, window, cx);
+                        }))
+                        .into_any_element()
                 })
                 .collect();
             v_flex()
-                .gap_2()
-                .p_2()
-                .rounded_md()
-                .bg(cx.theme().sidebar)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Label::new(path)
-                                .text_xs()
-                                .text_color(muted)
-                                .overflow_hidden(),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("v1-remote-folder-up")
-                                .ghost()
-                                .xsmall()
-                                .label(tr("上一级"))
-                                .disabled(up_path == "/")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.start_remote_folder_browser(up_path.clone(), window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("v1-remote-folder-refresh")
-                                .ghost()
-                                .xsmall()
-                                .label(tr("刷新"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.start_remote_folder_browser(
-                                        refresh_path.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
+                .items_start()
+                .w_full()
+                .max_h(px(190.0))
+                .overflow_y_scrollbar()
+                .children(rows)
                 .children((loading || error.is_some()).then(|| {
                     Label::new(if loading {
                         tr("正在读取目录…").to_string()
@@ -8909,27 +8963,6 @@ impl DeckApp {
                     .text_xs()
                     .text_color(cx.theme().danger)
                 }))
-                .child(
-                    v_flex()
-                        .max_h(px(220.0))
-                        .overflow_y_scrollbar()
-                        .children(rows),
-                )
-                .child(
-                    h_flex().justify_end().child(
-                        Button::new("v1-remote-folder-select")
-                            .primary()
-                            .xsmall()
-                            .label(tr("使用此目录"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                select_input.update(cx, |state, cx| {
-                                    state.set_value(select_path.clone(), window, cx)
-                                });
-                                this.remote_folder_browser = None;
-                                cx.notify();
-                            })),
-                    ),
-                )
         });
         v_flex()
             .id("v1-add-workspace-card")
@@ -8960,14 +8993,14 @@ impl DeckApp {
             .child(Input::new(&input))
             .child(
                 Label::new(if self.is_remote() {
-                    tr("浏览或输入远程绝对路径；Enter 添加并打开")
+                    tr("输入或选择远程目录；Enter 添加并打开")
                 } else {
                     tr("输入一个存在的本地目录；Enter 添加并打开")
                 })
                 .text_xs()
                 .text_color(muted),
             )
-            .children(browser_view)
+            .children(picker_view)
             .child(
                 h_flex().justify_end().child(
                     Button::new("v1-add-ws-confirm")
