@@ -6,8 +6,7 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Global, SharedString, px};
+use gpui_kit::{App, Global, SharedString};
 use serde::{Deserialize, Serialize};
 
 /// Environment override for the 1.0 state directory.
@@ -88,7 +87,7 @@ const WINDOW_MARGIN: f32 = 24.0;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedPrefs {
-    #[serde(default = "default_theme")]
+    #[serde(default = "default_theme_id")]
     theme: String,
     #[serde(default = "default_terminal_font_size")]
     terminal_font_size: f32,
@@ -130,8 +129,8 @@ fn default_language() -> String {
     crate::i18n::ZH_CN.to_string()
 }
 
-fn default_theme() -> String {
-    "深色".to_string()
+fn default_theme_id() -> String {
+    crate::theme::DEFAULT_THEME_ID.to_string()
 }
 
 fn default_terminal_font_size() -> f32 {
@@ -153,7 +152,7 @@ fn default_true() -> bool {
 impl Default for PersistedPrefs {
     fn default() -> Self {
         Self {
-            theme: default_theme(),
+            theme: default_theme_id(),
             terminal_font_size: default_terminal_font_size(),
             terminal_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
@@ -203,7 +202,7 @@ impl Global for Prefs {}
 impl Default for Prefs {
     fn default() -> Self {
         Self {
-            theme: default_theme().into(),
+            theme: crate::theme::DEFAULT_THEME_ID.into(),
             terminal_font_size: default_terminal_font_size(),
             terminal_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
@@ -254,12 +253,9 @@ pub fn terminal_font_family(prefs: &Prefs, default: SharedString) -> SharedStrin
 }
 
 impl Prefs {
-    pub fn mode(&self) -> ThemeMode {
-        if matches!(self.theme.as_ref(), "浅色" | "light") {
-            ThemeMode::Light
-        } else {
-            ThemeMode::Dark
-        }
+    /// The active theme package.
+    pub fn theme_package(&self) -> &'static crate::theme::ThemePackage {
+        crate::theme::resolve(&self.theme)
     }
 }
 
@@ -273,7 +269,7 @@ fn load() -> Prefs {
         return Prefs::default();
     };
     Prefs {
-        theme: persisted.theme.into(),
+        theme: crate::theme::normalize_id(&persisted.theme).into(),
         terminal_font_size: persisted.terminal_font_size.clamp(8.0, 32.0),
         terminal_font_family: persisted.terminal_font_family,
         ui_font_size: persisted.ui_font_size.clamp(11.0, 22.0),
@@ -375,14 +371,20 @@ pub fn save_window_size(cx: &mut App, width: f32, height: f32) {
     cx.set_global(prefs);
 }
 
-/// Apply the theme and interface scale to the gpui-kit globals.
+/// Apply the selected theme package and the interface scale to the gpui-kit
+/// globals. This is the only writer of the chrome theme.
 pub fn apply_theme(prefs: &Prefs, cx: &mut App) {
-    Theme::change(prefs.mode(), None, cx);
-    Theme::update(cx, |theme| {
-        theme.font_size = px(prefs.ui_font_size);
-        theme.mono_font_size = px(prefs.code_font_size);
-    });
-    cx.refresh_windows();
+    prefs
+        .theme_package()
+        .apply(prefs.ui_font_size, prefs.code_font_size, cx);
+}
+
+/// Switch to the next theme in the catalog and persist it. The single entry
+/// point for the title-bar button and the command palette.
+pub fn cycle_theme(cx: &mut App) {
+    let next = crate::theme::next_theme(&cx.global::<Prefs>().theme);
+    let id = next.id.clone();
+    update(cx, |prefs| prefs.theme = id.into());
 }
 
 #[cfg(test)]
@@ -396,6 +398,13 @@ mod tests {
             initial_window_size(&prefs, 2560.0, 1440.0),
             DEFAULT_WINDOW_SIZE
         );
+    }
+
+    #[test]
+    fn a_fresh_install_uses_the_default_theme_package() {
+        let prefs = Prefs::default();
+        assert_eq!(prefs.theme.as_ref(), crate::theme::DEFAULT_THEME_ID);
+        assert!(prefs.theme_package().is_dark());
     }
 
     /// Splitting a window that always reopens at the default size is what

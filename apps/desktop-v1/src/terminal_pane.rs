@@ -1773,7 +1773,7 @@ impl Render for TerminalPane {
             padding,
             palette,
             selection: self.selection,
-            selection_bg: crate::palette::selection_fill(cx.theme()),
+            selection_bg: crate::palette::selection_fill(cx),
             cursor_shown: !blink_active || self.cursor_blink_shown,
             cursor_hollow: !self.view_focused,
             frosted: false,

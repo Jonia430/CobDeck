@@ -172,6 +172,9 @@ _version: 2
 "切换模式后重新搜索":
   en: "Search again after switching modes"
   zh-CN: "切换模式后重新搜索"
+"切换到下一个主题":
+  en: "Switch to the next theme"
+  zh-CN: "切换到下一个主题"
 "切换深色 / 浅色主题":
   en: "Switch dark / light theme"
   zh-CN: "切换深色 / 浅色主题"

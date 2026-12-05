@@ -39,7 +39,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 关闭保护 | 脏标签可取消、不保存丢弃或保存后关闭；原生窗口关闭会扫描当前及后台工作区/主机的脏缓冲，列出文件，只有明确选择“不保存并退出”才关闭 |
 | 外部改动 | 切换标签 / 窗口激活时 `stat`；干净缓冲自动重载，脏缓冲给出“重新加载 / 保留编辑”；保存用 etag 复核，冲突给出“重新加载 / 强制保存” |
 | 命令面板 | gpui-kit `command::Command` + `CommandState`：查询过滤、方向键选择、Enter 执行、Esc 关闭均由组件处理 |
-| 设置 | gpui-kit `Settings`：深/浅主题、界面语言（中文 / English）、终端/界面/代码字号、Agent 状态动效与完成通知、连接（记住 SSH 会话、多主机窗口）、只读快捷键列表；修改立即保存并应用到已打开的终端 |
+| 设置 | gpui-kit `Settings`：多主题（石墨 / 晨雾 / 暮色 / 宣纸，含界面 token 与终端 ANSI 调色板）、界面语言（中文 / English）、终端/界面/代码字号、Agent 状态动效与完成通知、连接（记住 SSH 会话、多主机窗口）、只读快捷键列表；修改立即保存并应用到已打开的终端 |
 | 多语言 | `rust-i18n` + `locales/ui.yml`（构建时嵌入）：应用文案与 gpui-kit 自带对话框/设置搜索/输入框 placeholder 一起切换；中文源文案即键，未翻译时回退为源文案；`locales_cover_every_ui_string` 防止漏翻 |
 | 帧预算 | 根渲染构造耗时按 300 帧统计 P95，超过 8 ms 自动关闭状态点脉动（进程级粘滞）；`COBDECK_FRAME_BUDGET=1` + `RUST_LOG=cobdeck_v1=debug` 输出滚动统计，`COBDECK_FRAME_TRACE=1` 每帧一行 |
 | 布局持久化 | `layouts.json` 按工作区保存 tab、分屏、比例、活动 pane、终端 cwd、编辑器路径和 Dock 宽度/可见性；损坏布局回退为空布局，不影响 `workspaces.json` |
@@ -68,6 +68,9 @@ apps/desktop-v1
   src/last_session.rs  上次窗口模式（local/remote + 主机列表）的读写（含单测）
   src/runtime.rs       进程级 Tokio 运行时（所有 SSH/SFTP 工作在这里执行）
   src/terminal_pane.rs 一个真实 shell（本地 PTY 或 SSH）：帧消费、按键、IME、滚轮、resize
+  src/theme.rs         主题包解析、内嵌目录、gpui-kit Theme 应用与终端调色板
+  src/palette.rs       当前主题的终端 Palette / 选区背景（thin adapter）
+  themes/*.json        内置主题数据；build.rs 自动嵌入，新增主题不改代码
   src/editor.rs        文件标签：gpui-kit `Editor` / `EditorState` + 保存/冲突/外部改动 + Markdown 预览/图片
   src/editor_model.rs  每个缓冲的磁盘基线：dirty、etag、编码、行尾（纯函数 + 单测）
   src/diff_pane.rs     Git diff 标签：`cob-git::unified_patch` → gpui-kit `Diff` 只读显示
@@ -80,7 +83,6 @@ apps/desktop-v1
   src/ui/              状态点实体、状态优先级规则与动效降级
   src/layout_store.rs  1.0 layouts.json schema（终端/编辑器/diff）、合并写入与单测
   src/tool_panel.rs    工具面板内容快照（FILES/SEARCH/GIT + 右键菜单/拖放/提交框）
-  src/palette.rs       终端 ANSI 调色板（chrome 颜色来自 gpui-kit 主题）
   src/prefs.rs         1.0 状态目录与偏好持久化
 crates/cob-terminal-ui
   TerminalElement      从 apps/desktop 提取的共享终端渲染器（0.x 与 1.0 共用）
@@ -255,7 +257,6 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 
 - 后台主机工作区仍以导航列表显示，尚未提供活动主机同等的分组头和右键菜单；
 - 链接 `Ctrl+点击` 实际打开尚未在真实窗口确认（会拉起系统浏览器，自动化回归不执行）；远程 pane 的文件投放需真实 SSH 主机验收；
-- 多主题（1.0 发布要求）：当前只有深色/浅色，`Prefs.theme`、设置页配色下拉与 `palette.rs` 的 ANSI 双表按两态写死；P6 需要抽离主题系统，新增主题只加数据、不改代码；
 - 毛玻璃背景（P6 剩余；状态动效的 reduced-motion 与 FrameBudget 降级已接入）；
 - 设置“窗口”页签与 0.x 完整对齐；侧栏分组折叠尚未写回 `state.json`。
 

@@ -30,6 +30,12 @@ pub fn set_language(language: &str) {
     gpui_kit::component::set_locale(locale);
 }
 
+/// Whether the interface is currently English. Used for data-authored labels
+/// (theme names) that are not part of the translation catalog.
+pub fn is_english() -> bool {
+    normalize(&rust_i18n::locale()) == EN
+}
+
 /// Translate UI copy for the current locale.
 pub fn tr(text: &str) -> String {
     let locale = rust_i18n::locale();

@@ -222,7 +222,7 @@ fn command_text(cmd: Cmd) -> (String, &'static str) {
         Cmd::FocusNextPane => (tr("聚焦下一个窗格"), "Ctrl+Alt+Tab"),
         Cmd::ToggleDock => (tr("显示 / 隐藏右侧面板"), "Ctrl+Shift+E"),
         Cmd::ToggleSidebar => (tr("折叠 / 展开工作区侧栏"), "Ctrl+Shift+B"),
-        Cmd::ToggleTheme => (tr("切换深色 / 浅色主题"), ""),
+        Cmd::ToggleTheme => (tr("切换到下一个主题"), ""),
         Cmd::Settings => (tr("打开设置"), "Ctrl+Shift+O"),
         Cmd::AddWorkspace => (tr("添加工作区…"), ""),
         Cmd::ConnectSsh => (tr("连接 SSH…"), ""),
@@ -1382,6 +1382,9 @@ impl DeckApp {
         self.active_host = Some(target.identity.clone());
         self.active_host_error = target.error.take();
         target.state.install(self);
+        // The host's panes were hidden while the theme may have changed; give
+        // them the current palette and font size before they paint again.
+        self.apply_prefs(cx);
         let active = self.active_ws.clone();
         self.reconcile_marks(cx);
         self.activate_workspace(&active, window, cx);
@@ -3414,7 +3417,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalPane> {
-        let palette = terminal_palette(cx.theme());
+        let palette = terminal_palette(cx);
         let font_size = px(prefs::terminal_size(cx));
         let pane = cx.new(|cx| TerminalPane::new(cx, cwd, font_size, palette));
         Self::add_terminal_item(space, pane_id, pane.clone(), window, cx);
@@ -3432,7 +3435,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalPane> {
-        let palette = terminal_palette(cx.theme());
+        let palette = terminal_palette(cx);
         let font_size = px(prefs::terminal_size(cx));
         let pane = cx.new(|cx| match session {
             Some(session) => TerminalPane::from_remote_session(
@@ -6045,7 +6048,7 @@ impl DeckApp {
     }
 
     fn apply_prefs(&mut self, cx: &mut Context<Self>) {
-        let palette = terminal_palette(cx.theme());
+        let palette = terminal_palette(cx);
         let font_size = px(prefs::terminal_size(cx));
         for space in self.spaces.values() {
             for pane in space.panes.values().filter_map(PaneItem::terminal) {
@@ -6833,15 +6836,7 @@ impl DeckApp {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
                 cx.notify();
             }
-            Cmd::ToggleTheme => {
-                prefs::update(cx, |prefs| {
-                    prefs.theme = if prefs.mode() == gpui_kit::component::ThemeMode::Light {
-                        "深色".into()
-                    } else {
-                        "浅色".into()
-                    };
-                });
-            }
+            Cmd::ToggleTheme => prefs::cycle_theme(cx),
             Cmd::Settings => self.open_settings(window, cx),
             Cmd::AddWorkspace => self.open_add_workspace(window, cx),
             Cmd::ConnectSsh => self.open_ssh_form(window, cx),
@@ -7459,7 +7454,10 @@ impl DeckApp {
         let primary = theme.primary;
         let border = theme.border;
         let bg = theme.title_bar;
-        let dark = cx.global::<Prefs>().mode() == gpui_kit::component::ThemeMode::Dark;
+        // The button advertises where the cycle goes next: sun before a light
+        // theme, moon before a dark one.
+        let next_theme = crate::theme::next_theme(&cx.global::<Prefs>().theme);
+        let next_is_dark = next_theme.is_dark();
         let current = self
             .workspaces
             .get(&self.active_ws)
@@ -7609,18 +7607,14 @@ impl DeckApp {
                                 Button::new("v1-theme")
                                     .ghost()
                                     .xsmall()
-                                    .icon(if dark { IconName::Sun } else { IconName::Moon })
+                                    .icon(if next_is_dark {
+                                        IconName::Moon
+                                    } else {
+                                        IconName::Sun
+                                    })
                                     .tooltip(tr("切换主题"))
                                     .on_click(cx.listener(|_this, _, _window, cx| {
-                                        prefs::update(cx, |prefs| {
-                                            prefs.theme = if prefs.mode()
-                                                == gpui_kit::component::ThemeMode::Light
-                                            {
-                                                "深色".into()
-                                            } else {
-                                                "浅色".into()
-                                            };
-                                        });
+                                        prefs::cycle_theme(cx);
                                     })),
                             )
                             .child(
@@ -9346,17 +9340,14 @@ fn settings_view() -> Settings {
                 .description(tr("主题与字号；修改立即保存"))
                 .default_open(true)
                 .group(
-                    SettingGroup::new().title(tr("主题")).items([
+                    SettingGroup::new().items([
                         SettingItem::new(
-                            tr("配色模式"),
+                            tr("主题"),
                             SettingField::dropdown(
-                                vec![
-                                    (SharedString::from("深色"), SharedString::from(tr("深色"))),
-                                    (SharedString::from("浅色"), SharedString::from(tr("浅色"))),
-                                ],
+                                theme_options(),
                                 |cx| cx.global::<Prefs>().theme.clone(),
-                                |name, cx| {
-                                    prefs::update(cx, |prefs| prefs.theme = name);
+                                |id, cx| {
+                                    prefs::update(cx, |prefs| prefs.theme = id);
                                 },
                             ),
                         ),
@@ -9567,6 +9558,22 @@ fn default_local_root() -> PathBuf {
 }
 
 const SYSTEM_FONT: &str = "系统默认";
+
+/// Theme choices for the settings dropdown: the id is the persisted value and
+/// the label follows the interface language. Theme names are package data, not
+/// translated UI copy, so a new theme needs no locale entry.
+fn theme_options() -> Vec<(SharedString, SharedString)> {
+    let english = crate::i18n::is_english();
+    crate::theme::catalog()
+        .iter()
+        .map(|theme| {
+            (
+                SharedString::from(theme.id.clone()),
+                SharedString::from(theme.label(english)),
+            )
+        })
+        .collect()
+}
 
 /// Monospace families a terminal plausibly ships with. A free-form family list
 /// from gpui's text system is hundreds of entries and rebuilds every frame, so
