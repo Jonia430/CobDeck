@@ -337,6 +337,12 @@ _version: 2
 "密码认证；首次连接需信任主机密钥":
   en: "Password authentication; the host key must be trusted on first connect"
   zh-CN: "密码认证；首次连接需信任主机密钥"
+"显示密码":
+  en: "Show password"
+  zh-CN: "显示密码"
+"隐藏密码":
+  en: "Hide password"
+  zh-CN: "隐藏密码"
 "将「{name}」移到回收站？":
   en: "Move “{name}” to the trash?"
   zh-CN: "将「{name}」移到回收站？"

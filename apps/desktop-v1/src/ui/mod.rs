@@ -6,5 +6,6 @@
 //! and the domain crates; these modules know nothing about workspaces or Git.
 
 pub mod motion;
+pub mod password_toggle;
 pub mod status;
 pub mod status_mark;

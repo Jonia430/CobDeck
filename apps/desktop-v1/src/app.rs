@@ -68,6 +68,7 @@ use crate::search_model::{ContentFileRow, SearchMode, group_search_hits, hit_cou
 use crate::terminal_pane::{PaneEvent, TerminalPane};
 use crate::tool_panel::{FilesToolData, GitToolData, GitToolFile, SearchToolData, ToolPanel};
 use crate::ui::motion::{StatusMotion, reduced_motion, software_renderer};
+use crate::ui::password_toggle::PasswordToggle;
 use crate::ui::status::{self, Flags, Indicator, StatusTone};
 use crate::ui::status_mark::{StatusMarkSpec, StatusMarkView};
 use crate::window_close::window_close_message;
@@ -907,9 +908,11 @@ struct SshForm {
     port: Entity<InputState>,
     user: Entity<InputState>,
     password: Entity<InputState>,
+    password_toggle: Entity<PasswordToggle>,
     auth: SshAuthChoice,
     key_path: Entity<InputState>,
     passphrase: Entity<InputState>,
+    passphrase_toggle: Entity<PasswordToggle>,
     one_key_id: Option<String>,
     save_as_one_key: bool,
     one_key_label: Entity<InputState>,
@@ -2918,7 +2921,10 @@ impl DeckApp {
                     let backend_for_task = backend.clone();
                     let path_for_task = path.clone();
                     cx.spawn_in(window, async move |this, cx| {
-                        let result = reply.resolve().await;
+                        let mut result = reply.resolve().await;
+                        if let Ok(content) = &mut result {
+                            cache_remote_image(&backend_for_task, &path_for_task, content).await;
+                        }
                         let _ = this.update_in(cx, |this, window, cx| {
                             if this.host_generation != host_generation {
                                 return;
@@ -4372,26 +4378,8 @@ impl DeckApp {
         let host_generation = self.host_generation;
         cx.spawn_in(window, async move |this, cx| {
             let mut result = backend.read_file(&path).resolve().await;
-            if let Ok(content) = &mut result
-                && content.image
-                && backend.is_remote()
-            {
-                match backend.read_remote_image(&path).resolve().await {
-                    Ok(bytes) => {
-                        match crate::image_cache::write_remote(&content.path, &content.etag, &bytes)
-                        {
-                            Ok(cached) => content.abs_path = cached,
-                            Err(_) => {
-                                content.image = false;
-                                content.binary = true;
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        content.image = false;
-                        content.binary = true;
-                    }
-                }
+            if let Ok(content) = &mut result {
+                cache_remote_image(&backend, &path, content).await;
             }
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.host_generation != host_generation {
@@ -6246,12 +6234,16 @@ impl DeckApp {
         let user = cx.new(|cx| InputState::new(window, cx).placeholder(tr("用户名")));
         let password = cx.new(|cx| InputState::new(window, cx).placeholder(tr("密码")));
         password.update(cx, |state, cx| state.set_masked(true, window, cx));
+        let password_toggle =
+            cx.new(|cx| PasswordToggle::new("v1-toggle-password", password.clone(), cx));
         let key_path = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr("私钥路径（例如 ~/.ssh/id_ed25519）"))
         });
         let passphrase =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("私钥口令（可选）")));
         passphrase.update(cx, |state, cx| state.set_masked(true, window, cx));
+        let passphrase_toggle =
+            cx.new(|cx| PasswordToggle::new("v1-toggle-passphrase", passphrase.clone(), cx));
         let one_key_label = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr("OneKey 名称（例如 公司跳板机）"))
         });
@@ -6261,9 +6253,11 @@ impl DeckApp {
             port,
             user,
             password,
+            password_toggle,
             auth: SshAuthChoice::Password,
             key_path,
             passphrase,
+            passphrase_toggle,
             one_key_id: None,
             save_as_one_key: false,
             one_key_label,
@@ -6624,10 +6618,18 @@ impl DeckApp {
                         } else {
                             this.open_remote_window(start, cx)
                         };
-                        if let Err(error) = opened
-                            && let Some(form) = &mut this.ssh_form
-                        {
-                            form.error = Some(error.into());
+                        match opened {
+                            Ok(()) => {
+                                // Joining an existing window leaves the form
+                                // up otherwise; the login already succeeded.
+                                this.dismiss_ssh();
+                                this.focus_active_tab(window, cx);
+                            }
+                            Err(error) => {
+                                if let Some(form) = &mut this.ssh_form {
+                                    form.error = Some(error.into());
+                                }
+                            }
                         }
                         cx.notify();
                     });
@@ -7039,6 +7041,31 @@ impl DeckApp {
         }
         self.tool_tab = kind;
         cx.notify();
+    }
+}
+
+/// Point a remote image's `abs_path` at a content-addressed local temp file so
+/// `img()` can load it. A failed read or cache write leaves the binary hint
+/// rather than a blank preview. Used by both a fresh open and tab restore: the
+/// cache file can be pruned between runs, so restore must re-create it.
+async fn cache_remote_image(backend: &Backend, path: &str, content: &mut cob_fs::FileContent) {
+    if !content.image || !backend.is_remote() {
+        return;
+    }
+    match backend.read_remote_image(path).resolve().await {
+        Ok(bytes) => match crate::image_cache::write_remote(&content.path, &content.etag, &bytes) {
+            Ok(cached) => content.abs_path = cached,
+            Err(error) => {
+                log::warn!("1.0 remote image {} cache failed: {error}", content.path);
+                content.image = false;
+                content.binary = true;
+            }
+        },
+        Err(error) => {
+            log::warn!("1.0 remote image {} read failed: {error}", content.path);
+            content.image = false;
+            content.binary = true;
+        }
     }
 }
 
@@ -9082,6 +9109,19 @@ impl DeckApp {
         let auth = form.auth;
         let save_as_one_key = form.save_as_one_key;
         let selected_one_key = form.one_key_id.clone();
+        // Every field row focuses its own input on mouse down. gpui-kit's
+        // Input also focuses itself, but the first click on a freshly created
+        // row can land on the frame's auto-focus instead: the field paints, the
+        // frame gets the ring, and typing or pasting does nothing until a
+        // second click. Focusing the state from the row's own listener runs
+        // last and makes the first click work.
+        let host_input = form.host.clone();
+        let port_input = form.port.clone();
+        let user_input = form.user.clone();
+        let password_input = form.password.clone();
+        let key_path_input = form.key_path.clone();
+        let passphrase_input = form.passphrase.clone();
+        let one_key_label_input = form.one_key_label.clone();
         let mut one_keys = crate::connections::one_keys();
         one_keys.sort_by(|left, right| {
             right
@@ -9127,22 +9167,40 @@ impl DeckApp {
         let auth_fields = match auth {
             SshAuthChoice::Password => v_flex()
                 .gap_1()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, window, cx| {
+                        password_input.update(cx, |state, cx| state.focus(window, cx));
+                    }),
+                )
                 .child(Label::new(tr("密码")).text_xs())
-                .child(Input::new(&form.password).mask_toggle())
+                .child(Input::new(&form.password).suffix(form.password_toggle.clone()))
                 .into_any_element(),
             SshAuthChoice::Key => v_flex()
                 .gap_3()
                 .child(
                     v_flex()
                         .gap_1()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, window, cx| {
+                                key_path_input.update(cx, |state, cx| state.focus(window, cx));
+                            }),
+                        )
                         .child(Label::new(tr("私钥路径")).text_xs())
                         .child(Input::new(&form.key_path)),
                 )
                 .child(
                     v_flex()
                         .gap_1()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, window, cx| {
+                                passphrase_input.update(cx, |state, cx| state.focus(window, cx));
+                            }),
+                        )
                         .child(Label::new(tr("私钥口令（可选）")).text_xs())
-                        .child(Input::new(&form.passphrase).mask_toggle()),
+                        .child(Input::new(&form.passphrase).suffix(form.passphrase_toggle.clone())),
                 )
                 .into_any_element(),
             SshAuthChoice::OneKey => v_flex()
@@ -9196,6 +9254,12 @@ impl DeckApp {
                         v_flex()
                             .flex_1()
                             .gap_1()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, window, cx| {
+                                    host_input.update(cx, |state, cx| state.focus(window, cx));
+                                }),
+                            )
                             .child(Label::new(tr("主机")).text_xs())
                             .child(Input::new(&form.host)),
                     )
@@ -9203,6 +9267,12 @@ impl DeckApp {
                         v_flex()
                             .w(px(90.0))
                             .gap_1()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, window, cx| {
+                                    port_input.update(cx, |state, cx| state.focus(window, cx));
+                                }),
+                            )
                             .child(Label::new(tr("端口")).text_xs())
                             .child(Input::new(&form.port)),
                     ),
@@ -9211,6 +9281,12 @@ impl DeckApp {
                 card.child(
                     v_flex()
                         .gap_1()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, window, cx| {
+                                user_input.update(cx, |state, cx| state.focus(window, cx));
+                            }),
+                        )
                         .child(Label::new(tr("用户名")).text_xs())
                         .child(Input::new(&form.user)),
                 )
@@ -9286,6 +9362,13 @@ impl DeckApp {
                     card.child(
                         v_flex()
                             .gap_1()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, window, cx| {
+                                    one_key_label_input
+                                        .update(cx, |state, cx| state.focus(window, cx));
+                                }),
+                            )
                             .child(Label::new(tr("OneKey 名称")).text_xs())
                             .child(Input::new(&form.one_key_label)),
                     )
