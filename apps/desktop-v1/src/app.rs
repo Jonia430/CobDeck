@@ -20,8 +20,8 @@ use cob_ssh::{SshAuth, SshConfig, SshSession};
 use cob_workspace::{SidebarNode, WorkspaceSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
-    TitleBar, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
+    WindowExt as _,
     animation::{EffectTransition, ease_in_out_cubic},
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
@@ -7780,7 +7780,6 @@ impl DeckApp {
                                     } else {
                                         IconName::PanelRightOpen
                                     })
-                                    .selected(self.tool_visible)
                                     .tooltip(tr("显示 / 隐藏右侧面板（Ctrl+Shift+E）"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_tool_dock(window, cx);
