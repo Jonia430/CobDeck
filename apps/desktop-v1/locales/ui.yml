@@ -124,6 +124,9 @@ _version: 2
 "不保存并关闭全部":
   en: "Discard and close all"
   zh-CN: "不保存并关闭全部"
+"不保存并关闭":
+  en: "Discard and close"
+  zh-CN: "不保存并关闭"
 "信任并记住新的主机密钥":
   en: "Trust and remember the new host key"
   zh-CN: "信任并记住新的主机密钥"
@@ -136,6 +139,18 @@ _version: 2
 "关闭全部":
   en: "Close all"
   zh-CN: "关闭全部"
+"全部关闭":
+  en: "Close all"
+  zh-CN: "全部关闭"
+"关闭标签":
+  en: "Close tab"
+  zh-CN: "关闭标签"
+"关闭左侧":
+  en: "Close to the left"
+  zh-CN: "关闭左侧"
+"关闭右侧":
+  en: "Close to the right"
+  zh-CN: "关闭右侧"
 "关闭所有文件":
   en: "Close All Files"
   zh-CN: "关闭所有文件"
@@ -157,6 +172,9 @@ _version: 2
 "已打开的 {count} 个文件有未保存的更改。关闭所有文件会丢弃这些修改。":
   en: "{count} open files have unsaved changes. Closing all files will discard those changes."
   zh-CN: "已打开的 {count} 个文件有未保存的更改。关闭所有文件会丢弃这些修改。"
+"选中的标签中有 {count} 个文件未保存。关闭这些标签会丢弃这些修改。":
+  en: "{count} files in the selected tabs have unsaved changes. Closing these tabs will discard those changes."
+  zh-CN: "选中的标签中有 {count} 个文件未保存。关闭这些标签会丢弃这些修改。"
 "关闭窗格":
   en: "Close pane"
   zh-CN: "关闭窗格"
@@ -577,6 +595,12 @@ _version: 2
 "新建终端标签页":
   en: "New terminal tab"
   zh-CN: "新建终端标签页"
+"新建终端":
+  en: "New Terminal"
+  zh-CN: "新建终端"
+"标签名称":
+  en: "Tab name"
+  zh-CN: "标签名称"
 "新建终端（Ctrl+Shift+T）":
   en: "New terminal (Ctrl+Shift+T)"
   zh-CN: "新建终端（Ctrl+Shift+T）"
@@ -985,6 +1009,9 @@ _version: 2
 "重命名工作区":
   en: "Rename workspace"
   zh-CN: "重命名工作区"
+"重命名标签":
+  en: "Rename tab"
+  zh-CN: "重命名标签"
 "重新加载":
   en: "Reload"
   zh-CN: "重新加载"

@@ -318,6 +318,20 @@ fn tab_drop_after_target(source_index: usize, target_index: usize) -> bool {
     source_index < target_index
 }
 
+/// Default tab titles are the lowest free positive number ("1", "2", ...),
+/// matching the 0.x app. User-renamed titles occupy their name.
+fn next_numbered_title<'a>(titles: impl Iterator<Item = &'a str>) -> String {
+    let used: HashSet<&str> = titles.collect();
+    let mut number = 1usize;
+    loop {
+        let candidate = number.to_string();
+        if !used.contains(candidate.as_str()) {
+            return candidate;
+        }
+        number += 1;
+    }
+}
+
 #[derive(Clone)]
 struct SplitDrag {
     tab_id: String,
@@ -416,7 +430,9 @@ impl ToolDockAnimationState {
 
 #[cfg(test)]
 mod tool_dock_animation_tests {
-    use super::{Layout, TabLayout, ToolDockAnimationState, tab_drop_after_target};
+    use super::{
+        Layout, TabLayout, ToolDockAnimationState, next_numbered_title, tab_drop_after_target,
+    };
 
     #[test]
     fn closing_keeps_the_dock_mounted_until_the_transition_finishes() {
@@ -473,6 +489,14 @@ mod tool_dock_animation_tests {
                 .collect::<Vec<_>>(),
             ["t3", "t2", "t1"]
         );
+    }
+
+    #[test]
+    fn default_tab_titles_are_the_lowest_free_numbers() {
+        assert_eq!(next_numbered_title(std::iter::empty::<&str>()), "1");
+        assert_eq!(next_numbered_title(["1", "2"].into_iter()), "3");
+        assert_eq!(next_numbered_title(["1", "3"].into_iter()), "2");
+        assert_eq!(next_numbered_title(["build", "1"].into_iter()), "2");
     }
 }
 
@@ -1057,6 +1081,7 @@ enum PromptKind {
     NewDir { ws: String, dir: String },
     RenameFile { ws: String, from: String },
     CopyTo { ws: String, from: String },
+    RenameTab { tab_id: String },
     RenameWorkspace { id: String },
     NewGroup { member: Option<String> },
     RenameGroup { id: String },
@@ -3189,6 +3214,30 @@ impl DeckApp {
 
     // -- workspace management --------------------------------------------
 
+    fn begin_rename_tab(
+        &mut self,
+        tab_id: &str,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_prompt(
+            PromptKind::RenameTab {
+                tab_id: tab_id.to_string(),
+            },
+            tr("重命名标签"),
+            tr("标签名称"),
+            title.to_string(),
+            window,
+            cx,
+        );
+        if let Some(prompt) = &self.prompt {
+            prompt
+                .input
+                .update(cx, |state, cx| state.select_all(window, cx));
+        }
+    }
+
     fn begin_rename_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = self
             .workspaces
@@ -3544,7 +3593,7 @@ impl DeckApp {
         let Some(space) = self.current_space_mut() else {
             return;
         };
-        let pane = if let Some(config) = remote.map(|remote| (remote.config, remote.home)) {
+        if let Some(config) = remote.map(|remote| (remote.config, remote.home)) {
             let start = space.remote_root.clone().filter(|root| root != &config.1);
             Self::install_remote_terminal(
                 space,
@@ -3554,15 +3603,15 @@ impl DeckApp {
                 pending,
                 window,
                 cx,
-            )
+            );
         } else {
             if let Some(session) = pending {
                 session.terminal.kill();
             }
             let cwd = space.root.clone();
-            Self::install_local_terminal(space, pane_id.clone(), cwd, window, cx)
-        };
-        let title = pane.read(cx).title().to_string();
+            Self::install_local_terminal(space, pane_id.clone(), cwd, window, cx);
+        }
+        let title = next_numbered_title(space.layout.tabs.iter().map(|tab| tab.title.as_str()));
         let tab = TabLayout::new(tab_id, title, pane_id);
         space.layout.add_tab(tab);
         self.focus_active_tab(window, cx);
@@ -3793,21 +3842,30 @@ impl DeckApp {
                 cx,
             );
         }
-        let shell_titles: Vec<(String, String)> = space
+        // Older 1.0 builds stored the shell name as the tab title. Treat a
+        // single terminal whose saved title still equals that shell name as
+        // unrenamed and migrate it to the 0.x numeric default. User names and
+        // file tabs are left untouched.
+        let legacy_shell_tabs: Vec<String> = space
             .layout
             .tabs
             .iter()
             .filter_map(|tab| {
-                let title = space
-                    .pane_in_tab(tab)
+                let leaves = tab.leaves();
+                let [pane_id] = leaves.as_slice() else {
+                    return None;
+                };
+                let shell_title = space
+                    .panes
+                    .get(*pane_id)
                     .and_then(PaneItem::terminal)?
                     .read(cx)
-                    .title()
-                    .to_string();
-                Some((tab.id.clone(), title))
+                    .title();
+                (tab.title == shell_title).then(|| tab.id.clone())
             })
             .collect();
-        for (tab_id, title) in shell_titles {
+        for tab_id in legacy_shell_tabs {
+            let title = next_numbered_title(space.layout.tabs.iter().map(|tab| tab.title.as_str()));
             space.layout.rename_tab(&tab_id, title);
         }
         // The layout deserializer already normalized ids and active fields.
@@ -3821,7 +3879,7 @@ impl DeckApp {
         }) {
             space.layout = Layout::new();
             let pane_id = self.fresh_id('p');
-            let pane = if let Some(config) = self.remote_config().cloned() {
+            if let Some(config) = self.remote_config().cloned() {
                 let start = space.remote_root.clone();
                 let session = self.pending_session.take();
                 Self::install_remote_terminal(
@@ -3832,12 +3890,12 @@ impl DeckApp {
                     session,
                     window,
                     cx,
-                )
+                );
             } else {
                 let cwd = space.root.clone();
-                Self::install_local_terminal(space, pane_id.clone(), cwd, window, cx)
-            };
-            let title = pane.read(cx).title().to_string();
+                Self::install_local_terminal(space, pane_id.clone(), cwd, window, cx);
+            }
+            let title = next_numbered_title(space.layout.tabs.iter().map(|tab| tab.title.as_str()));
             space
                 .layout
                 .add_tab(TabLayout::new(self.fresh_id('t'), title, pane_id));
@@ -3930,19 +3988,147 @@ impl DeckApp {
     /// Remove the tab at `index` without asking. Only call after the dirty
     /// guard in [`Self::close_tab`] or an explicit discard.
     fn close_tab_now(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self
+            .current_space()
+            .and_then(|space| space.layout.tabs.get(index))
+            .map(|tab| tab.id.clone())
+        else {
+            return;
+        };
+        self.close_tabs_now(&[tab_id], window, cx);
+    }
+
+    fn close_tabs(&mut self, tab_ids: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if tab_ids.is_empty() {
+            return;
+        }
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let dirty_count = space
+            .layout
+            .tabs
+            .iter()
+            .filter(|tab| tab_ids.contains(&tab.id))
+            .flat_map(|tab| tab.leaves())
+            .filter_map(|pane_id| space.panes.get(pane_id))
+            .filter_map(PaneItem::editor)
+            .filter(|editor| editor.read(cx).is_dirty())
+            .count();
+        if dirty_count > 0 {
+            if !window.has_active_dialog(cx) {
+                self.confirm_close_tabs(tab_ids, dirty_count, window, cx);
+            }
+            return;
+        }
+        self.close_tabs_now(&tab_ids, window, cx);
+    }
+
+    fn confirm_close_tabs(
+        &mut self,
+        tab_ids: Vec<String>,
+        dirty_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let discard = this.clone();
+            let close_ids = tab_ids.clone();
+            dialog
+                .title(tr("未保存的更改"))
+                .w(px(460.0))
+                .child(
+                    Label::new(tr_args(
+                        "选中的标签中有 {count} 个文件未保存。关闭这些标签会丢弃这些修改。",
+                        &[("count", dirty_count.to_string())],
+                    ))
+                    .text_sm(),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("v1-close-tabs-cancel")
+                                .label(tr("取消"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("v1-close-tabs-discard")
+                                .danger()
+                                .label(tr("不保存并关闭"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let close_ids = close_ids.clone();
+                                    let _ = discard.update(cx, |this, cx| {
+                                        this.close_tabs_now(&close_ids, window, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn close_tabs_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let Some(active_id) = space.layout.active().map(|tab| tab.id.as_str()) else {
+            return;
+        };
+        let Some(index) = space.layout.tabs.iter().position(|tab| tab.id == active_id) else {
+            return;
+        };
+        let tab_ids = space.layout.tabs[..index]
+            .iter()
+            .map(|tab| tab.id.clone())
+            .collect();
+        self.close_tabs(tab_ids, window, cx);
+    }
+
+    fn close_tabs_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let Some(active_id) = space.layout.active().map(|tab| tab.id.as_str()) else {
+            return;
+        };
+        let Some(index) = space.layout.tabs.iter().position(|tab| tab.id == active_id) else {
+            return;
+        };
+        let tab_ids = space.layout.tabs[index + 1..]
+            .iter()
+            .map(|tab| tab.id.clone())
+            .collect();
+        self.close_tabs(tab_ids, window, cx);
+    }
+
+    fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let tab_ids = space.layout.tabs.iter().map(|tab| tab.id.clone()).collect();
+        self.close_tabs(tab_ids, window, cx);
+    }
+
+    fn close_tabs_now(&mut self, tab_ids: &[String], window: &mut Window, cx: &mut Context<Self>) {
         let Some(space) = self.current_space_mut() else {
             return;
         };
-        if index >= space.layout.tabs.len() {
-            return;
+        let mut removed_any = false;
+        for tab_id in tab_ids {
+            let Some(removed) = space.layout.remove_tab(tab_id) else {
+                continue;
+            };
+            removed_any = true;
+            for pane_id in removed.leaves() {
+                space.panes.remove(pane_id);
+                space.pending_remote_panes.remove(pane_id);
+            }
         }
-        let tab_id = space.layout.tabs[index].id.clone();
-        let Some(removed) = space.layout.remove_tab(&tab_id) else {
+        if !removed_any {
             return;
-        };
-        for pane_id in removed.leaves() {
-            space.panes.remove(pane_id);
-            space.pending_remote_panes.remove(pane_id);
         }
         self.focus_active_tab(window, cx);
         self.reconcile_marks(cx);
@@ -5815,6 +6001,22 @@ impl DeckApp {
             _ => false,
         };
         match kind {
+            PromptKind::RenameTab { tab_id } => {
+                if raw.is_empty() {
+                    self.prompt_error(tr("名称不能为空"));
+                    return;
+                }
+                let Some(space) = self.current_space_mut() else {
+                    self.prompt_error(tr("重命名失败"));
+                    return;
+                };
+                if !space.layout.rename_tab(&tab_id, raw) {
+                    self.prompt_error(tr("重命名失败"));
+                    return;
+                }
+                self.persist_layouts(cx);
+                self.close_prompt(window, cx);
+            }
             PromptKind::RenameWorkspace { id } => {
                 if raw.is_empty() {
                     self.prompt_error(tr("名称不能为空"));
@@ -8494,10 +8696,27 @@ impl DeckApp {
         // menu is built from the shell's own actions so it cannot drift from
         // the palette and shortcuts.
         let menu_new = cx.entity().downgrade();
+        let menu_rename = menu_new.clone();
         let menu_close = menu_new.clone();
+        let menu_close_left = menu_new.clone();
+        let menu_close_right = menu_new.clone();
+        let menu_close_all = menu_new.clone();
         let menu_close_files = menu_new.clone();
-        let menu_split_right = menu_new.clone();
-        let menu_split_down = menu_new.clone();
+        let active_tab = self.current_space().and_then(|space| {
+            let tab = space.layout.active()?;
+            Some((tab.id.clone(), tab.title.clone()))
+        });
+        let (tab_count, active_position) = self
+            .current_space()
+            .map(|space| {
+                let active_position = space.layout.active().and_then(|active| {
+                    space.layout.tabs.iter().position(|tab| tab.id == active.id)
+                });
+                (space.layout.tabs.len(), active_position)
+            })
+            .unwrap_or((0, None));
+        let has_left = active_position.is_some_and(|index| index > 0);
+        let has_right = active_position.is_some_and(|index| index + 1 < tab_count);
         let has_open_files = self.current_space().is_some_and(|space| {
             space.layout.tabs.iter().any(|tab| {
                 tab.leaves().into_iter().any(|pane_id| {
@@ -8515,19 +8734,36 @@ impl DeckApp {
             .border_color(border)
             .context_menu(move |menu, _window, _cx| {
                 let new_tab = menu_new.clone();
+                let rename_tab = menu_rename.clone();
                 let close_tab = menu_close.clone();
+                let close_left = menu_close_left.clone();
+                let close_right = menu_close_right.clone();
+                let close_all = menu_close_all.clone();
                 let close_files = menu_close_files.clone();
-                let split_right = menu_split_right.clone();
-                let split_down = menu_split_down.clone();
+                let rename_target = active_tab.clone();
                 menu.item(
-                    PopupMenuItem::new(tr("新建终端标签页"))
+                    PopupMenuItem::new(tr("新建终端"))
                         .icon(IconName::Plus)
                         .on_click(move |_, window, cx| {
                             let _ = new_tab.update(cx, |this, cx| this.new_tab(window, cx));
                         }),
                 )
                 .item(
-                    PopupMenuItem::new(tr("关闭当前标签页"))
+                    PopupMenuItem::new(tr("重命名"))
+                        .icon(IconName::Pencil)
+                        .disabled(rename_target.is_none())
+                        .on_click(move |_, window, cx| {
+                            let Some((tab_id, title)) = rename_target.clone() else {
+                                return;
+                            };
+                            let _ = rename_tab.update(cx, |this, cx| {
+                                this.begin_rename_tab(&tab_id, &title, window, cx);
+                            });
+                        }),
+                )
+                .item(PopupMenuItem::separator())
+                .item(
+                    PopupMenuItem::new(tr("关闭标签"))
                         .icon(IconName::Close)
                         .on_click(move |_, window, cx| {
                             let _ = close_tab.update(cx, |this, cx| {
@@ -8543,31 +8779,43 @@ impl DeckApp {
                         }),
                 )
                 .item(
+                    PopupMenuItem::new(tr("关闭左侧"))
+                        .icon(IconName::ChevronLeft)
+                        .disabled(!has_left)
+                        .on_click(move |_, window, cx| {
+                            let _ = close_left.update(cx, |this, cx| {
+                                this.close_tabs_left(window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr("关闭右侧"))
+                        .icon(IconName::ChevronRight)
+                        .disabled(!has_right)
+                        .on_click(move |_, window, cx| {
+                            let _ = close_right.update(cx, |this, cx| {
+                                this.close_tabs_right(window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr("全部关闭"))
+                        .icon(IconName::Close)
+                        .disabled(tab_count == 0)
+                        .on_click(move |_, window, cx| {
+                            let _ = close_all.update(cx, |this, cx| {
+                                this.close_all_tabs(window, cx);
+                            });
+                        }),
+                )
+                .item(PopupMenuItem::separator())
+                .item(
                     PopupMenuItem::new(tr("关闭所有文件"))
                         .icon(IconName::FileText)
                         .disabled(!has_open_files)
                         .on_click(move |_, window, cx| {
                             let _ = close_files.update(cx, |this, cx| {
                                 this.close_all_files(window, cx);
-                            });
-                        }),
-                )
-                .item(PopupMenuItem::separator())
-                .item(
-                    PopupMenuItem::new(tr("向右分屏"))
-                        .icon(IconName::Columns2)
-                        .on_click(move |_, window, cx| {
-                            let _ = split_right.update(cx, |this, cx| {
-                                this.split_active(SplitDirection::Row, false, window, cx);
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(tr("向下分屏"))
-                        .icon(IconName::Rows2)
-                        .on_click(move |_, window, cx| {
-                            let _ = split_down.update(cx, |this, cx| {
-                                this.split_active(SplitDirection::Column, false, window, cx);
                             });
                         }),
                 )
