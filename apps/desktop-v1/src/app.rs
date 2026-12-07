@@ -1390,6 +1390,11 @@ pub struct DeckApp {
     /// entity owns the query, filtering and keyboard navigation.
     palette: Option<Entity<CommandState>>,
     settings_open: bool,
+    /// The shell overlay currently shown in a gpui-kit `Dialog`. The booleans
+    /// above say what the app is doing; this says which dialog is on screen,
+    /// so opening another one closes it first and `close_overlays` never
+    /// closes a confirmation dialog that isn't ours.
+    shell_overlay: Option<Overlay>,
     add_ws_open: bool,
     add_ws_input: Option<Entity<InputState>>,
     remote_picker: RemotePicker,
@@ -2693,6 +2698,7 @@ impl DeckApp {
             removed_layouts: Vec::new(),
             palette: None,
             settings_open: false,
+            shell_overlay: None,
             add_ws_open: false,
             add_ws_input: None,
             remote_picker: RemotePicker::default(),
@@ -5906,6 +5912,13 @@ impl DeckApp {
         self.remote_picker = RemotePicker::default();
         self._add_ws_sub = None;
         self.dismiss_ssh();
+        self.show_overlay(Overlay::Prompt, window, cx);
+        let input = self.prompt.as_ref().map(|prompt| prompt.input.clone());
+        window.defer(cx, move |window, cx| {
+            if let Some(input) = input.clone() {
+                input.update(cx, |state, cx| state.focus(window, cx));
+            }
+        });
         cx.notify();
     }
 
@@ -5918,6 +5931,10 @@ impl DeckApp {
     fn close_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prompt = None;
         self._prompt_sub = None;
+        if self.shell_overlay == Some(Overlay::Prompt) {
+            self.shell_overlay = None;
+            window.close_dialog(cx);
+        }
         self.focus_active_tab(window, cx);
         cx.notify();
     }
@@ -6597,12 +6614,15 @@ impl DeckApp {
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = cx.new(|cx| CommandState::new(window, cx));
-        state.update(cx, |state, cx| state.focus(window, cx));
-        self.palette = Some(state);
+        self.palette = Some(state.clone());
         self.settings_open = false;
         self.add_ws_open = false;
         self.add_ws_input = None;
         self._add_ws_sub = None;
+        self.show_overlay(Overlay::Palette, window, cx);
+        window.defer(cx, move |window, cx| {
+            state.update(cx, |state, cx| state.focus(window, cx));
+        });
         cx.notify();
     }
 
@@ -6613,7 +6633,7 @@ impl DeckApp {
         self.add_ws_input = None;
         self.remote_picker = RemotePicker::default();
         self._add_ws_sub = None;
-        self.root_focus.focus(window, cx);
+        self.show_overlay(Overlay::Settings, window, cx);
         cx.notify();
     }
 
@@ -6635,8 +6655,7 @@ impl DeckApp {
                 _ => {}
             },
         );
-        input.update(cx, |state, cx| state.focus(window, cx));
-        self.add_ws_input = Some(input);
+        self.add_ws_input = Some(input.clone());
         self._add_ws_sub = Some(sub);
         self.add_ws_open = true;
         self.palette = None;
@@ -6653,6 +6672,10 @@ impl DeckApp {
             self.remote_picker = RemotePicker::default();
             self.sync_remote_picker(window, cx);
         }
+        self.show_overlay(Overlay::AddWorkspace, window, cx);
+        window.defer(cx, move |window, cx| {
+            input.update(cx, |state, cx| state.focus(window, cx));
+        });
         cx.notify();
     }
 
@@ -6792,9 +6815,8 @@ impl DeckApp {
         let one_key_label = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr("OneKey 名称（例如 公司跳板机）"))
         });
-        host.update(cx, |state, cx| state.focus(window, cx));
         self.ssh_form = Some(SshForm {
-            host,
+            host: host.clone(),
             port,
             user,
             password,
@@ -6816,6 +6838,10 @@ impl DeckApp {
         self.add_ws_input = None;
         self.remote_picker = RemotePicker::default();
         self._add_ws_sub = None;
+        self.show_overlay(Overlay::SshForm, window, cx);
+        window.defer(cx, move |window, cx| {
+            host.update(cx, |state, cx| state.focus(window, cx));
+        });
         cx.notify();
     }
 
@@ -7265,6 +7291,12 @@ impl DeckApp {
         self._prompt_sub = None;
         self.pending_workspace_group = None;
         self.dismiss_ssh();
+        // Only close a dialog when one of ours was open: `close_overlays` also
+        // runs before every command, and must not dismiss a confirmation
+        // dialog that has nothing to do with the shell's overlays.
+        if self.shell_overlay.take().is_some() {
+            window.close_dialog(cx);
+        }
         self.focus_active_tab(window, cx);
         cx.notify();
     }
@@ -7864,7 +7896,7 @@ impl Render for DeckApp {
         let sidebar_entity = cx.entity();
         let dock_entity = cx.entity();
 
-        let mut root = v_flex()
+        let root = v_flex()
             .size_full()
             .bg(bg)
             .text_color(fg)
@@ -7992,21 +8024,6 @@ impl Render for DeckApp {
                     .child(self.tool_dock(window, cx)),
             );
 
-        if self.settings_open {
-            root = root.child(self.overlay_layer(Overlay::Settings, window, cx));
-        }
-        if self.palette.is_some() {
-            root = root.child(self.overlay_layer(Overlay::Palette, window, cx));
-        }
-        if self.add_ws_open {
-            root = root.child(self.overlay_layer(Overlay::AddWorkspace, window, cx));
-        }
-        if self.ssh_form.is_some() {
-            root = root.child(self.overlay_layer(Overlay::SshForm, window, cx));
-        }
-        if self.prompt.is_some() {
-            root = root.child(self.overlay_layer(Overlay::Prompt, window, cx));
-        }
         if self.record_frame_time(frame_started, cx) {
             // Motion was degraded; repaint once so the frame without the pulse
             // is what the user sees next.
@@ -8027,6 +8044,63 @@ enum Overlay {
     AddWorkspace,
     SshForm,
     Prompt,
+}
+
+fn overlay_title(overlay: Overlay) -> SharedString {
+    match overlay {
+        Overlay::Settings => tr("设置").into(),
+        Overlay::Palette => SharedString::default(),
+        Overlay::AddWorkspace => tr("添加工作区").into(),
+        Overlay::SshForm => tr("连接 SSH").into(),
+        Overlay::Prompt => SharedString::default(),
+    }
+}
+
+fn overlay_width(overlay: Overlay) -> f32 {
+    match overlay {
+        Overlay::Settings => 900.0,
+        Overlay::Palette => 560.0,
+        Overlay::AddWorkspace => 560.0,
+        Overlay::SshForm => 520.0,
+        Overlay::Prompt => 520.0,
+    }
+}
+
+/// The body of a shell overlay's dialog.
+///
+/// The dialog layer paints the scrim and the surface; this entity renders the
+/// card itself. It observes the app, so a change to the overlay's state
+/// (picker results, connection errors, a validation message) repaints the
+/// card without rebuilding the whole window. Rendering goes back through
+/// [`DeckApp::overlay_card`], which keeps every card's `cx.listener` wiring
+/// and its state in one place.
+struct OverlayContent {
+    app: WeakEntity<DeckApp>,
+    overlay: Overlay,
+    /// Dropped with the card; the dialog layer owns one card per overlay.
+    _observed: Option<Subscription>,
+}
+
+impl OverlayContent {
+    fn new(app: WeakEntity<DeckApp>, overlay: Overlay, cx: &mut Context<Self>) -> Self {
+        let observed = app
+            .upgrade()
+            .map(|app| cx.observe(&app, |_, _, cx| cx.notify()));
+        Self {
+            app,
+            overlay,
+            _observed: observed,
+        }
+    }
+}
+
+impl Render for OverlayContent {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let overlay = self.overlay;
+        self.app
+            .update(cx, |this, cx| this.overlay_card(overlay, window, cx))
+            .unwrap_or_else(|_| div().into_any_element())
+    }
 }
 
 impl DeckApp {
@@ -9465,83 +9539,103 @@ impl DeckApp {
         }
     }
 
-    fn overlay_layer(
+    /// Show a shell overlay in gpui-kit's `Dialog`. The dialog layer owns the
+    /// scrim, the surface and the keyboard, so the shell only supplies the
+    /// card through [`OverlayContent`].
+    fn show_overlay(&mut self, overlay: Overlay, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell_overlay.replace(overlay).is_some() {
+            window.close_dialog(cx);
+        }
+        let weak = cx.entity().downgrade();
+        let content = cx.new(|cx| OverlayContent::new(weak.clone(), overlay, cx));
+        let close = weak;
+        let width = overlay_width(overlay);
+        let title = match overlay {
+            Overlay::Prompt => self
+                .prompt
+                .as_ref()
+                .map(|prompt| prompt.title.clone())
+                .unwrap_or_default(),
+            _ => overlay_title(overlay),
+        };
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let weak = close.clone();
+            let dialog = match overlay {
+                Overlay::Palette => dialog.close_button(false),
+                _ => dialog.title(title.clone()),
+            };
+            dialog
+                .w(px(width))
+                .centered()
+                // Enter belongs to the field that has focus (the add-workspace
+                // path, a prompt's name, the palette's command). A dialog-level
+                // confirm would close the dialog before that field sees it.
+                .on_ok(|_, _, _| false)
+                .on_close(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.overlay_dismissed(overlay, window, cx);
+                    });
+                })
+                .child(content.clone())
+        });
+    }
+
+    /// The dialog closed itself (Esc, backdrop or its close button). Drop the
+    /// state that kept it open; the dialog layer already removed the surface.
+    fn overlay_dismissed(&mut self, overlay: Overlay, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell_overlay == Some(overlay) {
+            self.shell_overlay = None;
+        }
+        match overlay {
+            Overlay::Settings => self.settings_open = false,
+            Overlay::Palette => self.palette = None,
+            Overlay::AddWorkspace => {
+                self.add_ws_open = false;
+                self.add_ws_input = None;
+                self.remote_picker = RemotePicker::default();
+                self._add_ws_sub = None;
+                self.pending_workspace_group = None;
+            }
+            Overlay::SshForm => self.dismiss_ssh(),
+            Overlay::Prompt => {
+                self.prompt = None;
+                self._prompt_sub = None;
+            }
+        }
+        self.focus_active_tab(window, cx);
+        cx.notify();
+    }
+
+    /// The card for `overlay`, built in this app's own update context so the
+    /// card's `cx.listener` handlers and its state stay where they were.
+    fn overlay_card(
         &self,
         overlay: Overlay,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let card = match overlay {
+    ) -> AnyElement {
+        match overlay {
             Overlay::Settings => self.settings_card(cx).into_any_element(),
-            Overlay::Palette => self.palette_card(window, cx).into_any_element(),
-            Overlay::AddWorkspace => self.add_workspace_card(cx).into_any_element(),
-            Overlay::SshForm => self.ssh_form_card(window, cx).into_any_element(),
-            Overlay::Prompt => self.prompt_card(cx).into_any_element(),
-        };
-        div()
-            .absolute()
-            .inset_0()
-            .child(
-                div()
-                    .id("v1-overlay-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .bg(gpui_kit::rgba(0x00000073))
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| this.close_overlays(window, cx)),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .absolute()
-                    .inset_0()
-                    .items_center()
-                    .justify_center()
-                    .child(card),
-            )
+            Overlay::Palette => self.palette_card(window, cx),
+            Overlay::AddWorkspace => self.add_workspace_card(cx),
+            Overlay::SshForm => self.ssh_form_card(window, cx),
+            Overlay::Prompt => self.prompt_card(cx),
+        }
     }
 
-    fn settings_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().background;
-        let border = cx.theme().border;
+    fn settings_card(&self, _cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .id("v1-settings-card")
             .occlude()
-            .w(px(900.0))
+            .w_full()
             .h(px(600.0))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .rounded_lg()
-            .p_4()
-            .gap_3()
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(Label::new(tr("设置")).text_lg().font_semibold())
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("v1-settings-close")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.close_overlays(window, cx)),
-                            ),
-                    ),
-            )
-            .child(div().flex_1().min_h_0().child(settings_view()))
+            .child(settings_view())
     }
 
     /// The gpui-kit command palette: `CommandState` owns the query field,
     /// filtering, selection and Enter/Esc/arrow keys; this only supplies the
     /// command list and runs the confirmed row.
     fn palette_card(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let bg = cx.theme().background;
-        let border = cx.theme().border;
         let Some(state) = self.palette.as_ref() else {
             return div().into_any_element();
         };
@@ -9560,11 +9654,7 @@ impl DeckApp {
         v_flex()
             .id("v1-palette-card")
             .occlude()
-            .w(px(560.0))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .rounded_lg()
+            .w_full()
             .overflow_hidden()
             .child(
                 Command::new(state)
@@ -9599,9 +9689,6 @@ impl DeckApp {
     }
 
     fn add_workspace_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let bg = cx.theme().background;
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
         let Some(input) = self.add_ws_input.clone() else {
             return div().into_any_element();
         };
@@ -9654,39 +9741,9 @@ impl DeckApp {
         v_flex()
             .id("v1-add-workspace-card")
             .occlude()
-            .w(px(560.0))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .rounded_lg()
-            .p_4()
+            .w_full()
             .gap_3()
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(Label::new(tr("添加工作区")).text_lg().font_semibold())
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("v1-add-ws-close")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.close_overlays(window, cx)),
-                            ),
-                    ),
-            )
             .child(Input::new(&input))
-            .child(
-                Label::new(if self.is_remote() {
-                    tr("输入或选择远程目录；Enter 添加并打开")
-                } else {
-                    tr("输入一个存在的本地目录；Enter 添加并打开")
-                })
-                .text_xs()
-                .text_color(muted),
-            )
             .children(picker_view)
             .child(
                 h_flex().justify_end().child(
@@ -9703,41 +9760,17 @@ impl DeckApp {
     }
 
     fn prompt_card(&self, cx: &mut Context<Self>) -> AnyElement {
-        let bg = cx.theme().background;
-        let border = cx.theme().border;
         let danger = cx.theme().danger;
         let Some(prompt) = &self.prompt else {
             return div().into_any_element();
         };
         let input = prompt.input.clone();
-        let title = prompt.title.clone();
         let error = prompt.error.clone();
         v_flex()
             .id("v1-prompt-card")
             .occlude()
-            .w(px(520.0))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .rounded_lg()
-            .p_4()
+            .w_full()
             .gap_3()
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(Label::new(title).text_lg().font_semibold())
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("v1-prompt-close")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.close_prompt(window, cx)),
-                            ),
-                    ),
-            )
             .child(Input::new(&input))
             .children(error.map(|error| Label::new(error).text_xs().text_color(danger)))
             .child(
@@ -9762,8 +9795,6 @@ impl DeckApp {
     }
 
     fn ssh_form_card(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let bg = cx.theme().background;
-        let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
         let Some(form) = &self.ssh_form else {
@@ -9890,29 +9921,8 @@ impl DeckApp {
         let card = v_flex()
             .id("v1-ssh-card")
             .occlude()
-            .w(px(520.0))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .rounded_lg()
-            .p_4()
+            .w_full()
             .gap_3()
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .child(Label::new(tr("连接 SSH")).text_lg().font_semibold())
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("v1-ssh-close")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Close)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_overlays(window, cx);
-                            })),
-                    ),
-            )
             .child(
                 h_flex()
                     .gap_2()
