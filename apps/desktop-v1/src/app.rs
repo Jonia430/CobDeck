@@ -296,10 +296,26 @@ impl PaneItem {
         }
     }
 
+    fn is_file(&self) -> bool {
+        matches!(self.kind, PaneKind::Editor(_) | PaneKind::Diff(_))
+    }
+
     fn is_dirty(&self, cx: &App) -> bool {
         self.editor()
             .is_some_and(|editor| editor.read(cx).is_dirty())
     }
+}
+
+#[derive(Clone)]
+struct TabDrag {
+    tab_id: String,
+    title: SharedString,
+}
+
+/// Dragging rightwards lands after the target; dragging leftwards lands before
+/// it. This makes moving either direction to the adjacent tab possible.
+fn tab_drop_after_target(source_index: usize, target_index: usize) -> bool {
+    source_index < target_index
 }
 
 #[derive(Clone)]
@@ -400,7 +416,7 @@ impl ToolDockAnimationState {
 
 #[cfg(test)]
 mod tool_dock_animation_tests {
-    use super::ToolDockAnimationState;
+    use super::{Layout, TabLayout, ToolDockAnimationState, tab_drop_after_target};
 
     #[test]
     fn closing_keeps_the_dock_mounted_until_the_transition_finishes() {
@@ -429,6 +445,34 @@ mod tool_dock_animation_tests {
 
         assert_eq!(state.from_width, 420.0);
         assert_eq!(state.target_width, 420.0);
+    }
+
+    #[test]
+    fn tab_drag_drop_moves_in_the_drag_direction() {
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "one", "p1"));
+        layout.add_tab(TabLayout::new("t2", "two", "p2"));
+        layout.add_tab(TabLayout::new("t3", "three", "p3"));
+
+        assert!(layout.move_tab("t1", "t3", tab_drop_after_target(0, 2)));
+        assert_eq!(
+            layout
+                .tabs
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t2", "t3", "t1"]
+        );
+
+        assert!(layout.move_tab("t3", "t2", tab_drop_after_target(1, 0)));
+        assert_eq!(
+            layout
+                .tabs
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t3", "t2", "t1"]
+        );
     }
 }
 
@@ -3943,6 +3987,120 @@ impl DeckApp {
         cx.notify();
     }
 
+    /// Close every editor and diff pane in the active workspace while keeping
+    /// terminal panes, including terminals that share a split with a file.
+    fn close_all_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let has_files = space.layout.tabs.iter().any(|tab| {
+            tab.leaves().into_iter().any(|pane_id| {
+                space.panes.get(pane_id).is_some_and(PaneItem::is_file)
+                    || space.pending_remote_panes.contains_key(pane_id)
+            })
+        });
+        if !has_files {
+            return;
+        }
+        let dirty_count = space
+            .panes
+            .values()
+            .filter_map(PaneItem::editor)
+            .filter(|editor| editor.read(cx).is_dirty())
+            .count();
+        if dirty_count > 0 {
+            if !window.has_active_dialog(cx) {
+                self.confirm_close_all_files(dirty_count, window, cx);
+            }
+            return;
+        }
+        self.close_all_files_now(window, cx);
+    }
+
+    fn confirm_close_all_files(
+        &mut self,
+        dirty_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let discard = this.clone();
+            dialog
+                .title(tr("未保存的更改"))
+                .w(px(460.0))
+                .child(
+                    Label::new(tr_args(
+                        "已打开的 {count} 个文件有未保存的更改。关闭所有文件会丢弃这些修改。",
+                        &[("count", dirty_count.to_string())],
+                    ))
+                    .text_sm(),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("v1-close-all-files-cancel")
+                                .label(tr("取消"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("v1-close-all-files-discard")
+                                .danger()
+                                .label(tr("不保存并关闭全部"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = discard.update(cx, |this, cx| {
+                                        this.close_all_files_now(window, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn close_all_files_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        let targets: Vec<(String, Vec<String>)> = space
+            .layout
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let file_panes = tab
+                    .leaves()
+                    .into_iter()
+                    .filter(|pane_id| {
+                        space.panes.get(*pane_id).is_some_and(PaneItem::is_file)
+                            || space.pending_remote_panes.contains_key(*pane_id)
+                    })
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                (!file_panes.is_empty()).then(|| (tab.id.clone(), file_panes))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        for (tab_id, pane_ids) in targets {
+            for pane_id in pane_ids {
+                space.layout.remove_pane(&tab_id, &pane_id);
+                space.panes.remove(&pane_id);
+                space.pending_remote_panes.remove(&pane_id);
+            }
+            if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
+                space.layout.remove_tab(&tab_id);
+            }
+        }
+        self.focus_active_tab(window, cx);
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
     fn split_active(
         &mut self,
         direction: SplitDirection,
@@ -4175,6 +4333,56 @@ impl DeckApp {
             return;
         };
         self.close_pane_now(&pane_id, window, cx);
+    }
+
+    fn reorder_tab_on_drop(
+        &mut self,
+        source_tab_id: &str,
+        target_tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        let Some(source_index) = space
+            .layout
+            .tabs
+            .iter()
+            .position(|tab| tab.id == source_tab_id)
+        else {
+            return;
+        };
+        let Some(target_index) = space
+            .layout
+            .tabs
+            .iter()
+            .position(|tab| tab.id == target_tab_id)
+        else {
+            return;
+        };
+        if !space.layout.move_tab(
+            source_tab_id,
+            target_tab_id,
+            tab_drop_after_target(source_index, target_index),
+        ) {
+            return;
+        }
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    fn move_tab_to_end(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        let Some(last_tab_id) = space.layout.tabs.last().map(|tab| tab.id.clone()) else {
+            return;
+        };
+        if last_tab_id == tab_id || !space.layout.move_tab(tab_id, &last_tab_id, true) {
+            return;
+        }
+        self.persist_layouts(cx);
+        cx.notify();
     }
 
     fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -8242,6 +8450,11 @@ impl DeckApp {
                             self.tab_indicator_for(space, tab, cx),
                             cx,
                         );
+                        let drag = TabDrag {
+                            tab_id: tab.id.clone(),
+                            title: title.clone(),
+                        };
+                        let drop_target = tab.id.clone();
                         Tab::new()
                             .label(title)
                             .prefix(
@@ -8251,6 +8464,17 @@ impl DeckApp {
                                     .children(dot)
                                     .child(Icon::new(icon).xsmall()),
                             )
+                            .on_drag(drag, |drag, _, _, cx| {
+                                cx.new(|_| PaneDragGhost {
+                                    label: drag.title.clone(),
+                                })
+                            })
+                            .drag_over::<TabDrag>(|this, _, _, cx| {
+                                this.border_l_2().border_color(cx.theme().primary)
+                            })
+                            .on_drop(cx.listener(move |this, drag: &TabDrag, _window, cx| {
+                                this.reorder_tab_on_drop(&drag.tab_id, &drop_target, cx);
+                            }))
                             .suffix(
                                 Button::new(("v1-close-tab", index))
                                     .ghost()
@@ -8271,8 +8495,17 @@ impl DeckApp {
         // the palette and shortcuts.
         let menu_new = cx.entity().downgrade();
         let menu_close = menu_new.clone();
+        let menu_close_files = menu_new.clone();
         let menu_split_right = menu_new.clone();
         let menu_split_down = menu_new.clone();
+        let has_open_files = self.current_space().is_some_and(|space| {
+            space.layout.tabs.iter().any(|tab| {
+                tab.leaves().into_iter().any(|pane_id| {
+                    space.panes.get(pane_id).is_some_and(PaneItem::is_file)
+                        || space.pending_remote_panes.contains_key(pane_id)
+                })
+            })
+        });
 
         div()
             .id("v1-tab-bar-area")
@@ -8283,6 +8516,7 @@ impl DeckApp {
             .context_menu(move |menu, _window, _cx| {
                 let new_tab = menu_new.clone();
                 let close_tab = menu_close.clone();
+                let close_files = menu_close_files.clone();
                 let split_right = menu_split_right.clone();
                 let split_down = menu_split_down.clone();
                 menu.item(
@@ -8305,6 +8539,16 @@ impl DeckApp {
                                     })
                                     .unwrap_or(0);
                                 this.close_tab(index, window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr("关闭所有文件"))
+                        .icon(IconName::FileText)
+                        .disabled(!has_open_files)
+                        .on_click(move |_, window, cx| {
+                            let _ = close_files.update(cx, |this, cx| {
+                                this.close_all_files(window, cx);
                             });
                         }),
                 )
@@ -8336,6 +8580,19 @@ impl DeckApp {
                         this.select_tab(*index, window, cx);
                     }))
                     .children(tabs)
+                    .last_empty_space(
+                        div()
+                            .id("v1-main-tabs-empty-space")
+                            .h_full()
+                            .flex_grow_1()
+                            .min_w_16()
+                            .drag_over::<TabDrag>(|this, _, _, cx| {
+                                this.bg(cx.theme().tokens.drop_target)
+                            })
+                            .on_drop(cx.listener(|this, drag: &TabDrag, _window, cx| {
+                                this.move_tab_to_end(&drag.tab_id, cx);
+                            })),
+                    )
                     .suffix(
                         h_flex().px_2().child(
                             Button::new("v1-new-tab")

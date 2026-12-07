@@ -121,6 +121,9 @@ _version: 2
 "保留编辑":
   en: "Keep editing"
   zh-CN: "保留编辑"
+"不保存并关闭全部":
+  en: "Discard and close all"
+  zh-CN: "不保存并关闭全部"
 "信任并记住新的主机密钥":
   en: "Trust and remember the new host key"
   zh-CN: "信任并记住新的主机密钥"
@@ -133,6 +136,9 @@ _version: 2
 "关闭全部":
   en: "Close all"
   zh-CN: "关闭全部"
+"关闭所有文件":
+  en: "Close All Files"
+  zh-CN: "关闭所有文件"
 "关闭当前标签页":
   en: "Close current tab"
   zh-CN: "关闭当前标签页"
@@ -148,6 +154,9 @@ _version: 2
 "关闭窗口将丢失 {count} 个文件中的未保存更改：":
   en: "Closing the window discards unsaved changes in {count} files:"
   zh-CN: "关闭窗口将丢失 {count} 个文件中的未保存更改："
+"已打开的 {count} 个文件有未保存的更改。关闭所有文件会丢弃这些修改。":
+  en: "{count} open files have unsaved changes. Closing all files will discard those changes."
+  zh-CN: "已打开的 {count} 个文件有未保存的更改。关闭所有文件会丢弃这些修改。"
 "关闭窗格":
   en: "Close pane"
   zh-CN: "关闭窗格"
