@@ -61,8 +61,6 @@ pub(crate) struct RemoteStart {
     pub(crate) config: SshConfig,
     /// The login directory the shell reported.
     pub(crate) home: String,
-    /// Basename of the login shell (`bash`, `zsh`, …) for the status bar.
-    pub(crate) shell: String,
 }
 
 /// Build the connection config from the form. The password lives in a
@@ -103,8 +101,7 @@ fn expand_home(path: &std::path::Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Connect, then read `pwd` and the login shell in parallel so the window
-/// opens after one round trip instead of two.
+/// Connect, then read the login directory before opening the window.
 pub(crate) async fn connect(config: SshConfig) -> Result<RemoteStart, String> {
     let session = tokio::time::timeout(
         SSH_CONNECT_TIMEOUT,
@@ -114,14 +111,11 @@ pub(crate) async fn connect(config: SshConfig) -> Result<RemoteStart, String> {
     .map_err(|_| tr("SSH 连接超时").to_string())?
     .map_err(|error| format!("{error:#}"))?;
     let control = session.control.clone();
-    let shell_control = control.clone();
-    let (pwd, shell) = tokio::join!(
-        tokio::time::timeout(
-            Duration::from_secs(6),
-            control.exec("pwd", Duration::from_secs(6), 4096),
-        ),
-        probe_remote_shell(&shell_control),
-    );
+    let pwd = tokio::time::timeout(
+        Duration::from_secs(6),
+        control.exec("pwd", Duration::from_secs(6), 4096),
+    )
+    .await;
     let pwd = match pwd {
         Ok(Ok(output)) => output.stdout_text().trim().to_string(),
         Ok(Err(error)) => return Err(format!("{error:#}")),
@@ -134,38 +128,7 @@ pub(crate) async fn connect(config: SshConfig) -> Result<RemoteStart, String> {
         session,
         config,
         home: pwd,
-        shell,
     })
-}
-
-/// `printf '%s\n' "$SHELL"`, shortened to the binary name.
-pub(crate) async fn probe_remote_shell(control: &SshControl) -> String {
-    let output = control
-        .exec("printf '%s\\n' \"$SHELL\"", Duration::from_secs(6), 4096)
-        .await;
-    let Ok(output) = output else {
-        return "sh".to_string();
-    };
-    let path = output.stdout_text();
-    let path = path.lines().map(str::trim).find(|line| !line.is_empty());
-    match path {
-        Some(path) => shell_basename(path),
-        None => "sh".to_string(),
-    }
-}
-
-/// `bash` from `/bin/bash`; a login shell reported as `-bash` keeps its name.
-fn shell_basename(path: &str) -> String {
-    let name = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .trim_start_matches('-');
-    if name.is_empty() {
-        "sh".to_string()
-    } else {
-        name.to_string()
-    }
 }
 
 /// A remote window's identity and transport. Every terminal tab opens its own
@@ -178,7 +141,6 @@ pub(crate) struct RemoteWindow {
     pub(crate) port: u16,
     /// Login directory reported by `pwd`.
     pub(crate) home: String,
-    pub(crate) shell: String,
     /// Resolved connection config used for every new shell.
     pub(crate) config: SshConfig,
     pub(crate) control: SshControl,

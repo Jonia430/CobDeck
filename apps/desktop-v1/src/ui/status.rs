@@ -1,8 +1,8 @@
-//! Pure status precedence for the sidebar, tab bar and status bar.
+//! Pure status precedence for the sidebar and tab bar.
 //!
 //! The colour and motion of a status indicator are decided here, without a
-//! window, so the rules can be tested and every surface (workspace row, tab,
-//! status bar) speaks the same order:
+//! window, so the rules can be tested and every surface (workspace row and
+//! tab) speaks the same order:
 //!
 //! 1. an agent waiting for approval / blocked / errored is red and steady;
 //! 2. a finished-and-unread turn is green and steady (it outranks a working
@@ -16,8 +16,6 @@
 use cob_agent::SessionStatus;
 
 use super::motion::StatusMotion;
-use crate::i18n::tr;
-
 /// The semantic colour of an indicator. Resolved against the gpui-kit theme at
 /// paint time, so the model holds no `Hsla`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,19 +31,6 @@ pub enum StatusTone {
 pub struct Indicator {
     pub tone: StatusTone,
     pub motion: StatusMotion,
-}
-
-/// The colour of one agent session, before aggregation.
-pub fn session_tone(status: SessionStatus, finished_unread: bool) -> StatusTone {
-    match status {
-        SessionStatus::Starting | SessionStatus::Unknown => StatusTone::Muted,
-        SessionStatus::Working | SessionStatus::Thinking => StatusTone::Warning,
-        SessionStatus::Waiting | SessionStatus::Blocked => StatusTone::Danger,
-        SessionStatus::Idle if finished_unread => StatusTone::Success,
-        SessionStatus::Idle => StatusTone::Muted,
-        SessionStatus::Exited => StatusTone::Muted,
-        SessionStatus::Error => StatusTone::Danger,
-    }
 }
 
 /// Fold one terminal pane into an aggregate. The flags are collected by the
@@ -124,31 +109,11 @@ pub fn workspace_indicator(flags: Flags) -> Option<Indicator> {
     flags.has_agent.then(|| tab_indicator(flags))
 }
 
-/// Short label for the status bar. Only shown when an agent is attached.
-pub fn status_label(status: SessionStatus, finished_unread: bool) -> String {
-    match status {
-        SessionStatus::Starting => tr("启动中"),
-        SessionStatus::Unknown => tr("未知"),
-        SessionStatus::Working => tr("工作中"),
-        SessionStatus::Thinking => tr("思考中"),
-        SessionStatus::Waiting => tr("等待确认"),
-        SessionStatus::Blocked => tr("已阻塞"),
-        SessionStatus::Idle if finished_unread => tr("已完成"),
-        SessionStatus::Idle => tr("空闲"),
-        SessionStatus::Exited => tr("已退出"),
-        SessionStatus::Error => tr("错误"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use cob_agent::SessionStatus;
 
-    use super::{
-        Flags, Indicator, StatusTone, session_tone, status_label, tab_indicator,
-        workspace_indicator,
-    };
-    use crate::i18n::tr;
+    use super::{Flags, Indicator, StatusTone, tab_indicator, workspace_indicator};
     use crate::ui::motion::StatusMotion;
 
     fn flags(has_agent: bool, status: SessionStatus, finished: bool, exited: bool) -> Flags {
@@ -159,7 +124,6 @@ mod tests {
 
     #[test]
     fn an_idle_agent_with_nothing_unread_is_muted() {
-        assert_eq!(session_tone(SessionStatus::Idle, false), StatusTone::Muted);
         assert_eq!(
             tab_indicator(flags(true, SessionStatus::Idle, false, false)).tone,
             StatusTone::Muted
@@ -171,7 +135,6 @@ mod tests {
         let indicator = tab_indicator(flags(true, SessionStatus::Idle, true, false));
         assert_eq!(indicator.tone, StatusTone::Success);
         assert_eq!(indicator.motion, StatusMotion::Steady);
-        assert_eq!(status_label(SessionStatus::Idle, true), tr("已完成"));
     }
 
     #[test]

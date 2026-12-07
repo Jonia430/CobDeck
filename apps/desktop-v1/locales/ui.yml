@@ -442,6 +442,9 @@ _version: 2
 "折叠 / 展开工作区侧栏":
   en: "Collapse / expand the workspace sidebar"
   zh-CN: "折叠 / 展开工作区侧栏"
+"折叠 / 展开工作区侧栏（Ctrl+Shift+B）":
+  en: "Collapse / expand the workspace sidebar (Ctrl+Shift+B)"
+  zh-CN: "折叠 / 展开工作区侧栏（Ctrl+Shift+B）"
 "拖动来自另一个工作区，已忽略":
   en: "Ignored: the drag came from another workspace"
   zh-CN: "拖动来自另一个工作区，已忽略"

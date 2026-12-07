@@ -379,14 +379,6 @@ pub fn apply_theme(prefs: &Prefs, cx: &mut App) {
         .apply(prefs.ui_font_size, prefs.code_font_size, cx);
 }
 
-/// Switch to the next theme in the catalog and persist it. The single entry
-/// point for the title-bar button and the command palette.
-pub fn cycle_theme(cx: &mut App) {
-    let next = crate::theme::next_theme(&cx.global::<Prefs>().theme);
-    let id = next.id.clone();
-    update(cx, |prefs| prefs.theme = id.into());
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

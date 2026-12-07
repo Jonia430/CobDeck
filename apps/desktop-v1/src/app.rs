@@ -1,8 +1,8 @@
 //! The CobDeck 1.0 shell: workspaces, tabs, terminal panes, the FILES /
 //! SEARCH / GIT dock, settings and the command palette.
 //!
-//! All chrome is gpui-kit (`Sidebar`, `TabBar`, `Tree`, `Input`, `StatusBar`,
-//! `Settings`, `Button`); all data is real and comes from the `cob-*` crates.
+//! All chrome is gpui-kit (`Sidebar`, `TabBar`, `Tree`, `Input`, `Settings`,
+//! `Button`); all data is real and comes from the `cob-*` crates.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -22,6 +22,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
     TitleBar, WindowExt as _,
+    animation::{EffectTransition, ease_in_out_cubic},
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     command::{Command, CommandItem, CommandState},
@@ -33,12 +34,9 @@ use gpui_kit::component::{
     notification::Notification,
     scroll::ScrollableElement as _,
     setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
-    sidebar::{
-        Sidebar, SidebarCollapsible, SidebarFooter, SidebarHeader, SidebarMenu, SidebarMenuItem,
-        SidebarToggleButton,
-    },
-    status_bar::StatusBar,
+    sidebar::{Sidebar, SidebarCollapsible, SidebarHeader, SidebarMenu, SidebarMenuItem},
     tab::{Tab, TabBar},
+    tooltip::Tooltip,
     tree::{TreeEvent, TreeItem, TreeState},
     v_flex,
 };
@@ -58,7 +56,8 @@ use crate::frame_budget::{FrameBudget, collects_stats, should_degrade, traces_fr
 use crate::i18n::{tr, tr_args};
 use crate::last_session::{self, HostRef, LastSession};
 use crate::layout_store::{
-    LayoutStore, PaneKind as PersistedPaneKind, PaneRecord, WorkspaceLayout,
+    LayoutStore, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, PaneKind as PersistedPaneKind, PaneRecord,
+    WorkspaceLayout,
 };
 use crate::palette::terminal_palette;
 use crate::pane_frame::{PaneDrag, PaneDragGhost, PaneFrame};
@@ -182,7 +181,6 @@ enum Cmd {
     FocusNextPane,
     ToggleDock,
     ToggleSidebar,
-    ToggleTheme,
     Settings,
     AddWorkspace,
     ConnectSsh,
@@ -202,7 +200,6 @@ const COMMANDS: &[Cmd] = &[
     Cmd::FocusNextPane,
     Cmd::ToggleDock,
     Cmd::ToggleSidebar,
-    Cmd::ToggleTheme,
     Cmd::Settings,
     Cmd::AddWorkspace,
     Cmd::ConnectSsh,
@@ -223,7 +220,6 @@ fn command_text(cmd: Cmd) -> (String, &'static str) {
         Cmd::FocusNextPane => (tr("聚焦下一个窗格"), "Ctrl+Alt+Tab"),
         Cmd::ToggleDock => (tr("显示 / 隐藏右侧面板"), "Ctrl+Shift+E"),
         Cmd::ToggleSidebar => (tr("折叠 / 展开工作区侧栏"), "Ctrl+Shift+B"),
-        Cmd::ToggleTheme => (tr("切换到下一个主题"), ""),
         Cmd::Settings => (tr("打开设置"), "Ctrl+Shift+O"),
         Cmd::AddWorkspace => (tr("添加工作区…"), ""),
         Cmd::ConnectSsh => (tr("连接 SSH…"), ""),
@@ -240,9 +236,8 @@ fn command_icon(cmd: Cmd) -> IconName {
         Cmd::SplitLeft | Cmd::SplitRight | Cmd::SplitUp | Cmd::SplitDown => IconName::PanelLeft,
         Cmd::ClosePane => IconName::Close,
         Cmd::FocusNextPane => IconName::SquareTerminal,
-        Cmd::ToggleDock => IconName::PanelLeft,
+        Cmd::ToggleDock => IconName::PanelRight,
         Cmd::ToggleSidebar => IconName::PanelLeft,
-        Cmd::ToggleTheme => IconName::Sun,
         Cmd::Settings => IconName::Settings,
         Cmd::AddWorkspace => IconName::Folder,
         Cmd::ConnectSsh => IconName::Globe,
@@ -318,7 +313,145 @@ struct SplitDrag {
 #[derive(Clone)]
 struct DockDrag;
 
+#[derive(Clone)]
+struct SidebarDrag;
+
 const MIN_TOOL_WIDTH: f32 = 220.0;
+const SIDEBAR_RESIZE_HANDLE_WIDTH: f32 = 5.0;
+const TOOL_RESIZE_HANDLE_WIDTH: f32 = 5.0;
+const TOOL_DOCK_TRANSITION_DURATION: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ToolDockAnimationState {
+    from_width: f32,
+    target_width: f32,
+    render_child: bool,
+    hide_scheduled: bool,
+    hide_request: u64,
+    last_visible: bool,
+}
+
+impl ToolDockAnimationState {
+    fn new(target_width: f32, visible: bool) -> Self {
+        Self {
+            from_width: target_width,
+            target_width,
+            render_child: visible,
+            hide_scheduled: false,
+            hide_request: 0,
+            last_visible: visible,
+        }
+    }
+
+    fn needs_update(&self, target_width: f32, visible: bool) -> bool {
+        if self.last_visible != visible {
+            return true;
+        }
+        let child_state_changed = if visible {
+            !self.render_child || self.hide_scheduled
+        } else {
+            self.render_child && !self.hide_scheduled
+        };
+        self.target_width != target_width || child_state_changed
+    }
+
+    fn update_target(&mut self, target_width: f32, visible: bool) -> Option<u64> {
+        if self.last_visible != visible {
+            self.from_width = self.target_width;
+            self.target_width = target_width;
+            self.last_visible = visible;
+        } else {
+            // A resize while open is a direct width change, not a dock
+            // open/close transition.
+            self.from_width = target_width;
+            self.target_width = target_width;
+        }
+
+        if visible {
+            self.render_child = true;
+            if self.hide_scheduled {
+                self.hide_request = self.hide_request.wrapping_add(1);
+            }
+            self.hide_scheduled = false;
+            None
+        } else if self.render_child && !self.hide_scheduled {
+            self.hide_scheduled = true;
+            self.hide_request = self.hide_request.wrapping_add(1);
+            Some(self.hide_request)
+        } else {
+            None
+        }
+    }
+
+    fn finish_hide(&mut self, request: u64) -> bool {
+        if self.render_child
+            && self.hide_scheduled
+            && self.hide_request == request
+            && self.target_width == 0.0
+        {
+            self.render_child = false;
+            self.hide_scheduled = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tool_dock_animation_tests {
+    use super::ToolDockAnimationState;
+
+    #[test]
+    fn closing_keeps_the_dock_mounted_until_the_transition_finishes() {
+        let mut state = ToolDockAnimationState::new(320.0, true);
+        let hide_request = state.update_target(0.0, false).unwrap();
+
+        assert!(state.render_child);
+        assert!(state.finish_hide(hide_request));
+        assert!(!state.render_child);
+    }
+
+    #[test]
+    fn reopening_cancels_a_pending_hide() {
+        let mut state = ToolDockAnimationState::new(320.0, true);
+        let hide_request = state.update_target(0.0, false).unwrap();
+        state.update_target(320.0, true);
+
+        assert!(state.render_child);
+        assert!(!state.finish_hide(hide_request));
+    }
+
+    #[test]
+    fn resizing_an_open_dock_does_not_start_an_open_close_transition() {
+        let mut state = ToolDockAnimationState::new(320.0, true);
+        state.update_target(420.0, true);
+
+        assert_eq!(state.from_width, 420.0);
+        assert_eq!(state.target_width, 420.0);
+    }
+}
+
+/// The center folder-tab strip's content height: the bar's 4px top padding plus
+/// a 32px folder tab. The workspace header and the right dock header share that
+/// band, so their bottom edge lands on the tab bar's border and their content
+/// centers on the same line as a tab's.
+const TAB_STRIP_HEIGHT: f32 = 36.0;
+/// A hovered folder tab paints 28px inside the strip, not the tab's full 32px:
+/// the bar's 4px top padding above it and the tab's own 4px bottom padding below
+/// it stay empty. The workspace header's hover fill uses the same box, so the
+/// two controls highlight the same way.
+const TAB_HOVER_HEIGHT: f32 = 28.0;
+const TAB_STRIP_INSET: f32 = (TAB_STRIP_HEIGHT - TAB_HOVER_HEIGHT) / 2.0;
+/// `Sidebar` insets its header slot above the list (`pt_3`, `pt_2` in the icon
+/// rail, in rem). The workspace header cancels that inset so it starts at the
+/// top of the tab strip's band instead of below it.
+const SIDEBAR_HEADER_INSET: f32 = 0.75;
+const SIDEBAR_HEADER_INSET_COLLAPSED: f32 = 0.5;
+/// The dock header draws its own 1px bottom border, and a fixed height keeps the
+/// border inside the box (the tab bar's wrapper adds its border on top of the
+/// strip), so it is one pixel taller to end on the same line.
+const TOOL_HEADER_HEIGHT: f32 = TAB_STRIP_HEIGHT + 1.0;
 
 static LAYOUT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -1160,6 +1293,7 @@ pub struct DeckApp {
     tab_marks: HashMap<String, Entity<StatusMarkView>>,
     split_drag_active: bool,
     sidebar_collapsed: bool,
+    sidebar_width: f32,
     search: Entity<InputState>,
     search_generation: u64,
     search_mode: SearchMode,
@@ -1564,7 +1698,6 @@ impl DeckApp {
             host: start.config.host.clone(),
             port: start.config.port,
             home: start.home.clone(),
-            shell: start.shell.clone(),
             config: start.config.clone(),
             control: start.session.control.clone(),
         };
@@ -2476,6 +2609,7 @@ impl DeckApp {
             tab_marks: HashMap::new(),
             split_drag_active: false,
             sidebar_collapsed: false,
+            sidebar_width: layouts.sidebar.width,
             search,
             search_generation: 0,
             search_mode: SearchMode::Names,
@@ -3711,6 +3845,7 @@ impl DeckApp {
             );
         }
         self.layouts.update_open_workspaces(workspaces.clone());
+        self.layouts.sidebar.width = self.sidebar_width;
         self.layouts.tool.width = self.tool_width;
         self.layouts.tool.visible = self.tool_visible;
         match self
@@ -6675,7 +6810,6 @@ impl DeckApp {
             host: start.config.host.clone(),
             port: start.config.port,
             home: start.home.clone(),
-            shell: start.shell.clone(),
             config: start.config.clone(),
             control: start.session.control.clone(),
         };
@@ -6838,7 +6972,6 @@ impl DeckApp {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
                 cx.notify();
             }
-            Cmd::ToggleTheme => prefs::cycle_theme(cx),
             Cmd::Settings => self.open_settings(window, cx),
             Cmd::AddWorkspace => self.open_add_workspace(window, cx),
             Cmd::ConnectSsh => self.open_ssh_form(window, cx),
@@ -7318,6 +7451,7 @@ impl Render for DeckApp {
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
         self.remember_window_size(window, cx);
+        let sidebar_entity = cx.entity();
         let dock_entity = cx.entity();
 
         let mut root = v_flex()
@@ -7403,6 +7537,18 @@ impl Render for DeckApp {
                 h_flex()
                     .flex_1()
                     .min_h_0()
+                    .on_drag_move::<SidebarDrag>(move |event, _window, cx| {
+                        let width = f32::from(event.event.position.x - event.bounds.origin.x);
+                        let max = (f32::from(event.bounds.size.width) * 0.4)
+                            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                        let next = width.clamp(MIN_SIDEBAR_WIDTH, max);
+                        sidebar_entity.update(cx, |this, cx| {
+                            if !this.sidebar_collapsed && (this.sidebar_width - next).abs() > 0.5 {
+                                this.sidebar_width = next;
+                                cx.notify();
+                            }
+                        });
+                    })
                     .on_drag_move::<DockDrag>(move |event, _window, cx| {
                         let width = f32::from(
                             event.bounds.origin.x + event.bounds.size.width
@@ -7433,9 +7579,8 @@ impl Render for DeckApp {
                                     .child(self.main_area(window, cx)),
                             ),
                     )
-                    .children(self.tool_visible.then(|| self.tools(cx))),
-            )
-            .child(self.status_bar(cx));
+                    .child(self.tool_dock(window, cx)),
+            );
 
         if self.settings_open {
             root = root.child(self.overlay_layer(Overlay::Settings, window, cx));
@@ -7481,17 +7626,20 @@ impl DeckApp {
         let primary = theme.primary;
         let border = theme.border;
         let bg = theme.title_bar;
-        // The button advertises where the cycle goes next: sun before a light
-        // theme, moon before a dark one.
-        let next_theme = crate::theme::next_theme(&cx.global::<Prefs>().theme);
-        let next_is_dark = next_theme.is_dark();
         let current = self
             .workspaces
             .get(&self.active_ws)
             .map(|workspace| workspace.root_display())
             .unwrap_or_default();
-        let sidebar_toggle = SidebarToggleButton::new()
-            .collapsed(self.sidebar_collapsed)
+        let sidebar_toggle = Button::new("v1-sidebar-toggle")
+            .ghost()
+            .xsmall()
+            .icon(if self.sidebar_collapsed {
+                IconName::PanelLeftOpen
+            } else {
+                IconName::PanelLeftClose
+            })
+            .tooltip(tr("折叠 / 展开工作区侧栏（Ctrl+Shift+B）"))
             .on_click(cx.listener(|this, _, _window, cx| {
                 this.sidebar_collapsed = !this.sidebar_collapsed;
                 cx.notify();
@@ -7581,14 +7729,6 @@ impl DeckApp {
                     .pl_2()
                     // macOS draws its traffic lights at the leading edge.
                     .when(cfg!(target_os = "macos"), |this| this.pl(px(80.0)))
-                    .child(
-                        h_flex()
-                            .occlude()
-                            .h_full()
-                            .gap_1()
-                            .items_center()
-                            .child(sidebar_toggle),
-                    )
                     // The brand, path and empty middle are the only caption
                     // area. Windows answers HTCAPTION for this hitbox alone,
                     // so the window drags here while the button groups stay
@@ -7630,25 +7770,16 @@ impl DeckApp {
                                         this.open_palette(window, cx);
                                     })),
                             )
-                            .child(
-                                Button::new("v1-theme")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(if next_is_dark {
-                                        IconName::Moon
-                                    } else {
-                                        IconName::Sun
-                                    })
-                                    .tooltip(tr("切换主题"))
-                                    .on_click(cx.listener(|_this, _, _window, cx| {
-                                        prefs::cycle_theme(cx);
-                                    })),
-                            )
+                            .child(sidebar_toggle)
                             .child(
                                 Button::new("v1-dock-toggle")
                                     .ghost()
                                     .xsmall()
-                                    .icon(IconName::PanelLeft)
+                                    .icon(if self.tool_visible {
+                                        IconName::PanelRightClose
+                                    } else {
+                                        IconName::PanelRightOpen
+                                    })
                                     .selected(self.tool_visible)
                                     .tooltip(tr("显示 / 隐藏右侧面板（Ctrl+Shift+E）"))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -7817,10 +7948,47 @@ impl DeckApp {
         let menu_weak = cx.entity().downgrade();
         let header_weak = menu_weak.clone();
         let blank_weak = menu_weak;
+        // The header occupies the tab strip's band. `Sidebar` pads its header
+        // slot above the list, so this wrapper cancels that padding and the
+        // header inside it is inset by the strip's own margins: a hovered tab
+        // highlights 28px of the 36px strip, and the workspace header fills the
+        // same box so both controls light up the same size.
+        let header_inset = if self.sidebar_collapsed {
+            SIDEBAR_HEADER_INSET_COLLAPSED
+        } else {
+            SIDEBAR_HEADER_INSET
+        };
+        let resize_handle = div()
+            .id("v1-sidebar-resize")
+            .occlude()
+            .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+            .w(px(SIDEBAR_RESIZE_HANDLE_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .bg(cx.theme().sidebar)
+            .on_drag(SidebarDrag, move |_drag, _, _, cx| {
+                cx.new(|_| PaneDragGhost {
+                    label: "Resize".into(),
+                })
+            })
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.persist_layouts(cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.persist_layouts(cx);
+                    cx.notify();
+                }),
+            );
         // The product entry rule puts SSH in the workspace header `+` menu and
         // in the workspace list's blank-area right-click menu, with the
         // command palette as the third path (CLAUDE.md, "SSH entry").
-        div()
+        h_flex()
             .h_full()
             .flex_shrink_0()
             .context_menu(move |menu, _window, _cx| workspace_area_menu(menu, blank_weak.clone()))
@@ -7828,40 +7996,39 @@ impl DeckApp {
                 Sidebar::<SidebarMenu>::new("v1-workspaces")
                     .collapsible(SidebarCollapsible::Icon)
                     .collapsed(self.sidebar_collapsed)
+                    .w(px(self.sidebar_width))
                     .header(
-                        SidebarHeader::new().child(
-                            h_flex()
-                                .w_full()
-                                .items_center()
-                                .justify_between()
-                                .child(Label::new(tr("工作区")).text_xs().text_color(muted))
+                        // `w_full` because the slot is a flex row: without it the
+                        // wrapper shrinks to the label and the header's
+                        // `justify_between` has no space to push `+` to the edge.
+                        div().w_full().mt(rems(-header_inset)).child(
+                            SidebarHeader::new()
+                                .h(px(TAB_HOVER_HEIGHT))
+                                .my(px(TAB_STRIP_INSET))
+                                .px_2()
+                                .py_0()
                                 .child(
-                                    Button::new("v1-add-workspace")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Plus)
-                                        .tooltip(tr("新建工作区 / 分组，或连接 SSH"))
-                                        .dropdown_menu(move |menu, _window, _cx| {
-                                            workspace_area_menu(menu, header_weak.clone())
-                                        }),
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(Label::new(tr("工作区")).text_xs().text_color(muted))
+                                        .child(
+                                            Button::new("v1-add-workspace")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(IconName::Plus)
+                                                .tooltip(tr("新建工作区 / 分组，或连接 SSH"))
+                                                .dropdown_menu(move |menu, _window, _cx| {
+                                                    workspace_area_menu(menu, header_weak.clone())
+                                                }),
+                                        ),
                                 ),
                         ),
                     )
-                    .child(SidebarMenu::new().children(rows))
-                    // The rail bottom stays Settings only.
-                    .footer(
-                        SidebarFooter::new().child(
-                            Button::new("v1-settings-footer")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Settings)
-                                .label(tr("设置"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_settings(window, cx);
-                                })),
-                        ),
-                    ),
+                    .child(SidebarMenu::new().children(rows)),
             )
+            .children((!self.sidebar_collapsed).then_some(resize_handle))
     }
 
     /// One workspace row, with the actions that manage it. A member row inside
@@ -8560,7 +8727,7 @@ impl DeckApp {
             .id("v1-dock-resize")
             .occlude()
             .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
-            .w(px(5.0))
+            .w(px(TOOL_RESIZE_HANDLE_WIDTH))
             .h_full()
             .flex_shrink_0()
             .border_l_1()
@@ -8584,21 +8751,19 @@ impl DeckApp {
                     cx.notify();
                 }),
             );
-        let tab = |kind: ToolKind| {
-            Button::new(("v1-tool-tab", kind.index()))
-                .ghost()
-                .xsmall()
-                .label(kind.title())
-                .selected(self.tool_tab == kind)
-                .tooltip(match kind {
+        let tool_tabs = [ToolKind::Files, ToolKind::Search, ToolKind::Git]
+            .into_iter()
+            .map(|kind| {
+                let tooltip = match kind {
                     ToolKind::Files => tr("文件"),
                     ToolKind::Search => tr("搜索"),
                     ToolKind::Git => "Git".to_string(),
-                })
-                .on_click(cx.listener(move |this, _, _window, cx| {
-                    this.set_tool_tab(kind, cx);
-                }))
-        };
+                };
+                Tab::new()
+                    .flex_1()
+                    .label(kind.title())
+                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            });
 
         h_flex()
             .h_full()
@@ -8612,18 +8777,30 @@ impl DeckApp {
                     .flex_shrink_0()
                     .bg(bg)
                     .child(
-                        h_flex()
+                        div()
                             .w_full()
+                            .h(px(TOOL_HEADER_HEIGHT))
                             .flex_shrink_0()
-                            .justify_end()
-                            .gap_1()
+                            .flex()
+                            .items_center()
                             .px_2()
-                            .py_1()
                             .border_b_1()
                             .border_color(border)
-                            .child(tab(ToolKind::Files))
-                            .child(tab(ToolKind::Search))
-                            .child(tab(ToolKind::Git)),
+                            .child(
+                                TabBar::new("v1-tool-tabs")
+                                    .segmented()
+                                    .w_full()
+                                    .selected_index(self.tool_tab.index())
+                                    .on_click(cx.listener(|this, index: &usize, _window, cx| {
+                                        let kind = match index {
+                                            0 => ToolKind::Files,
+                                            1 => ToolKind::Search,
+                                            _ => ToolKind::Git,
+                                        };
+                                        this.set_tool_tab(kind, cx);
+                                    }))
+                                    .children(tool_tabs),
+                            ),
                     )
                     .child(
                         div()
@@ -8633,6 +8810,72 @@ impl DeckApp {
                             .overflow_hidden()
                             .child(panel),
                     ),
+            )
+            .into_any_element()
+    }
+
+    /// The right dock is a shell-owned panel rather than a gpui-kit `Sidebar`,
+    /// so it needs its own width transition. Keep the content mounted while
+    /// closing, then release it after the animation.
+    fn tool_dock(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let target_width = if self.tool_visible {
+            self.tool_width + TOOL_RESIZE_HANDLE_WIDTH
+        } else {
+            0.0
+        };
+        let animation_state = window.use_keyed_state("v1-tool-dock-animation", cx, |_, _| {
+            ToolDockAnimationState::new(target_width, self.tool_visible)
+        });
+
+        let hide_request = if animation_state
+            .read(cx)
+            .needs_update(target_width, self.tool_visible)
+        {
+            animation_state.update(cx, |state, _| {
+                state.update_target(target_width, self.tool_visible)
+            })
+        } else {
+            None
+        };
+        if let Some(hide_request) = hide_request {
+            let hide_state = animation_state.clone();
+            cx.spawn(async move |_this, cx| {
+                cx.background_executor()
+                    .timer(TOOL_DOCK_TRANSITION_DURATION)
+                    .await;
+                _ = hide_state.update(cx, |state, cx| {
+                    if state.finish_hide(hide_request) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+
+        let animation_state = *animation_state.read(cx);
+        let wrapper = div()
+            .id("v1-tool-dock-transition")
+            .flex()
+            .h_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .when(animation_state.render_child, |this| {
+                this.child(self.tools(cx))
+            });
+
+        EffectTransition::new(TOOL_DOCK_TRANSITION_DURATION)
+            .ease(ease_in_out_cubic)
+            .width(
+                px(animation_state.from_width),
+                px(animation_state.target_width),
+            )
+            .apply(
+                wrapper,
+                (
+                    "v1-tool-dock-animation",
+                    (animation_state.from_width.to_bits() as u64) << 32
+                        | animation_state.target_width.to_bits() as u64,
+                ),
             )
             .into_any_element()
     }
@@ -8716,87 +8959,6 @@ impl DeckApp {
             let panel = cx.new(|cx| ToolPanel::new(owner.clone(), kind, cx));
             self.tool_panels.push(panel);
         }
-    }
-
-    fn status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let branch = self
-            .current_space()
-            .map(|space| space.git.branch.clone())
-            .unwrap_or_else(|| "—".into());
-        let workspace = self
-            .workspaces
-            .get(&self.active_ws)
-            .map(|workspace| workspace.name.clone())
-            .unwrap_or_default();
-        let terminal_count = self
-            .current_space()
-            .map(|space| space.layout.tabs.len())
-            .unwrap_or(0);
-        // The status bar shows the active pane's agent only; a bare shell has
-        // nothing to report beyond the tab count.
-        let agent_status = self
-            .current_space()
-            .and_then(Space::active_pane)
-            .and_then(PaneItem::terminal)
-            .map(|pane| pane.read(cx).status())
-            .filter(|status| status.agent.is_some());
-
-        StatusBar::new()
-            .left(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(Icon::new(IconName::GitBranch))
-                            .child(Label::new(branch).text_xs()),
-                    )
-                    .child(Label::new(workspace).text_xs())
-                    .child(
-                        Label::new(tr_args(
-                            "{count} 个标签",
-                            &[("count", terminal_count.to_string())],
-                        ))
-                        .text_xs()
-                        .text_color(muted),
-                    )
-                    .children(agent_status.map(|status| {
-                        let agent = status.agent.clone().unwrap_or_default();
-                        // A result that is on screen is being read, even if
-                        // the actor has not cleared the latch yet.
-                        let finished = status.finished_unread && !status.visible;
-                        let color =
-                            indicator_color(cx, status::session_tone(status.status, finished));
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(div().size(px(6.0)).rounded_full().bg(color))
-                            .child(
-                                Label::new(format!(
-                                    "{agent} · {}",
-                                    status::status_label(status.status, finished)
-                                ))
-                                .text_xs()
-                                .text_color(muted),
-                            )
-                    })),
-            )
-            .right(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(Label::new("UTF-8").text_xs().text_color(muted))
-                    .children(
-                        self.remote.as_ref().map(|remote| {
-                            Label::new(remote.shell.clone()).text_xs().text_color(muted)
-                        }),
-                    )
-                    .child(Label::new("gpui-kit 0.11").text_xs().text_color(muted))
-                    .child(Label::new("v1.0.0").text_xs().text_color(muted)),
-            )
     }
 
     fn overlay_layer(

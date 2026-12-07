@@ -61,7 +61,7 @@ pub enum PaneEvent {
     Zoom(i32),
 }
 
-/// The snapshot the shell uses for status dots and the status bar.
+/// The snapshot the shell uses for status dots.
 #[derive(Clone, Debug)]
 pub struct PaneStatus {
     pub status: SessionStatus,

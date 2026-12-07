@@ -12,6 +12,9 @@ use cob_layout::Layout;
 use serde::{Deserialize, Serialize};
 
 pub const LAYOUT_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 255.0;
+pub const MIN_SIDEBAR_WIDTH: f32 = 200.0;
+pub const MAX_SIDEBAR_WIDTH: f32 = 480.0;
 pub const DEFAULT_TOOL_WIDTH: f32 = 330.0;
 pub const MIN_TOOL_WIDTH: f32 = 240.0;
 pub const MAX_TOOL_WIDTH: f32 = 560.0;
@@ -90,6 +93,31 @@ pub struct WorkspaceLayout {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SidebarDockLayout {
+    #[serde(default = "default_sidebar_width")]
+    pub width: f32,
+}
+
+fn default_sidebar_width() -> f32 {
+    DEFAULT_SIDEBAR_WIDTH
+}
+
+impl Default for SidebarDockLayout {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_SIDEBAR_WIDTH,
+        }
+    }
+}
+
+impl SidebarDockLayout {
+    pub fn clamped(mut self) -> Self {
+        self.width = self.width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolDockLayout {
     #[serde(default = "default_tool_width")]
     pub width: f32,
@@ -126,6 +154,8 @@ pub struct LayoutStore {
     #[serde(default = "default_schema_version")]
     pub version: u32,
     #[serde(default)]
+    pub sidebar: SidebarDockLayout,
+    #[serde(default)]
     pub tool: ToolDockLayout,
     #[serde(default)]
     pub workspaces: BTreeMap<String, WorkspaceLayout>,
@@ -139,6 +169,7 @@ impl Default for LayoutStore {
     fn default() -> Self {
         Self {
             version: LAYOUT_SCHEMA_VERSION,
+            sidebar: SidebarDockLayout::default(),
             tool: ToolDockLayout::default(),
             workspaces: BTreeMap::new(),
         }
@@ -162,6 +193,7 @@ impl LayoutStore {
             );
             return Self::default();
         }
+        store.sidebar = store.sidebar.clamped();
         store.tool = store.tool.clamped();
         // `Layout` normalizes its own tab, pane, split and active ids during
         // deserialization. Drop entries with no tab left after that repair.
@@ -207,9 +239,11 @@ impl LayoutStore {
         for (id, layout) in live {
             disk.workspaces.insert(id.clone(), layout.clone());
         }
+        disk.sidebar = self.sidebar;
         disk.tool = self.tool;
         disk.save(path)?;
         self.workspaces = disk.workspaces;
+        self.sidebar = disk.sidebar;
         self.tool = disk.tool;
         Ok(())
     }
@@ -231,6 +265,7 @@ mod tests {
         );
         let store = LayoutStore {
             workspaces: BTreeMap::from([("w1".to_string(), WorkspaceLayout { layout, panes })]),
+            sidebar: SidebarDockLayout { width: 312.0 },
             tool: ToolDockLayout {
                 width: 401.0,
                 visible: false,
@@ -255,6 +290,21 @@ mod tests {
         store.tool = store.tool.clamped();
         assert_eq!(store.tool.width, MIN_TOOL_WIDTH);
         assert!(store.tool.visible);
+        assert_eq!(store.sidebar, SidebarDockLayout::default());
+    }
+
+    #[test]
+    fn sidebar_width_is_clamped_when_loaded_from_disk() {
+        let mut store: LayoutStore = serde_json::from_str(
+            r#"{
+                "version": 1,
+                "sidebar": {"width": 9999.0},
+                "workspaces": {}
+            }"#,
+        )
+        .unwrap();
+        store.sidebar = store.sidebar.clamped();
+        assert_eq!(store.sidebar.width, MAX_SIDEBAR_WIDTH);
     }
 
     #[test]
@@ -297,6 +347,7 @@ mod tests {
         let store = LayoutStore::load(&path);
         let _ = std::fs::remove_file(path);
         assert!(store.workspaces.is_empty());
+        assert_eq!(store.sidebar, SidebarDockLayout::default());
         assert_eq!(store.tool, ToolDockLayout::default());
     }
 
@@ -330,6 +381,7 @@ mod tests {
         disk.save(&path).unwrap();
 
         let mut store = LayoutStore::load(&path);
+        store.sidebar.width = 350.0;
         let live = BTreeMap::from([
             ("live".to_string(), shell_layout("new")),
             ("added".to_string(), shell_layout("added")),
@@ -347,6 +399,7 @@ mod tests {
             "new".to_string()
         );
         assert!(reread.workspaces.contains_key("added"));
+        assert_eq!(reread.sidebar.width, 350.0);
         // The in-memory store now mirrors the merged file.
         assert_eq!(store.workspaces, reread.workspaces);
     }

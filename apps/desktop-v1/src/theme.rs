@@ -253,16 +253,6 @@ pub fn normalize_id(value: &str) -> String {
     }
 }
 
-/// The package after `id` in catalog order, wrapping around.
-pub fn next_theme(id: &str) -> &'static ThemePackage {
-    let current = resolve(id);
-    let index = CATALOG
-        .iter()
-        .position(|theme| std::ptr::eq(theme, current))
-        .unwrap_or(0);
-    &CATALOG[(index + 1) % CATALOG.len()]
-}
-
 fn parse_hex(value: &str) -> Option<u32> {
     let hex = value.strip_prefix('#').unwrap_or(value);
     if hex.len() != 6 || !hex.is_ascii() {
@@ -274,7 +264,6 @@ fn parse_hex(value: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     #[test]
     fn every_builtin_theme_parses_and_is_unique() {
@@ -369,19 +358,6 @@ mod tests {
         assert_eq!(normalize_id("dark"), default_for(ThemeMode::Dark).id);
         assert_eq!(normalize_id(DEFAULT_THEME_ID), DEFAULT_THEME_ID);
         assert_eq!(normalize_id("no-such-theme"), DEFAULT_THEME_ID);
-    }
-
-    #[test]
-    fn the_cycle_visits_every_theme_and_wraps() {
-        let mut seen = Vec::new();
-        let mut id = DEFAULT_THEME_ID.to_string();
-        for _ in 0..catalog().len() {
-            seen.push(id.clone());
-            id = next_theme(&id).id.clone();
-        }
-        assert_eq!(id, DEFAULT_THEME_ID);
-        assert_eq!(seen.len(), catalog().len());
-        assert_eq!(seen.iter().collect::<HashSet<_>>().len(), seen.len());
     }
 
     #[test]

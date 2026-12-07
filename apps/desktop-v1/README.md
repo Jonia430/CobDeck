@@ -27,7 +27,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 工作区 | 本地目录列表，新建（输入路径）、切换、持久化到 `workspaces.json`；新安装默认打开用户主目录（`~`），不跟随启动目录；右键重命名/删除/分组/移动到新窗口；分组行可展开、新建工作区与解散；远程窗口的目录列表与布局存放在 `remote/<user>@<host>-<port>/` |
 | SSH / 远程 | “连接 SSH…” 有三处入口：侧栏头部 `+` 下拉、侧栏空白处右键、命令面板；表单支持主机/端口/用户名 + 密码、私钥或 OneKey 认证 + 信任新主机密钥；默认每台主机独立窗口，`multi_host_window` 开启时远程窗口可加入多台主机（侧栏主机行、后台状态点、断开/关闭全部/移动到新窗口）；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态/暂存/diff、文件名与内容搜索；密码、私钥口令和 OneKey 经 DPAPI 保存，后台主机可自动重连，`last-session.json` 在下次启动恢复上次窗口 |
 | 标签页 | 新建 / 关闭 / 切换；关闭标签会结束对应 shell；进程退出后可“重新启动” |
-| FILES / 右侧面板 | FILES/SEARCH/GIT 是自绘的紧凑面板：顶部三个标签切换、拖动左边缘调整宽度、重启恢复宽度与可见性；没有 DockArea 的缩放/关闭省略号菜单。内容仍是真实 `cob-*` 数据 |
+| FILES / 右侧面板 | FILES/SEARCH/GIT 是紧凑面板：顶部用 gpui-kit `TabBar::segmented()`，三个 `Tab` 均分宽度并带滑动指示器与文字过渡；拖动左边缘调整宽度、重启恢复宽度与可见性，没有 DockArea 的缩放/关闭省略号菜单。内容仍是真实 `cob-*` 数据 |
 | FILES 操作 | 右键新建文件/目录、复制/剪切/粘贴、重命名、复制到…、删除；拖放移动、`Ctrl` 拖放复制；本机优先回收站，远程/不可回收时确认永久删除；最近 20 条操作可撤销；目标下有脏缓冲时拒绝删除/撤销 |
 | SEARCH | “文件名 / 内容”两种模式：文件名走后台模糊查找；内容走 `cob-search`（查询变化即取消）或远程 `grep`，结果按文件分组并显示文件数/匹配数/截断/超时 |
 | GIT | 真实 `cob-git` 状态：分支、ahead/behind、“已暂存 / 更改”两段、“暂存全部”、 “取消暂存全部”、刷新；提交信息框（Enter 提交）、“提交 / 提交并推送”，失败保留消息 |
@@ -36,6 +36,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | Markdown / 图片 | `.md` 标签头部可切换 `TextView` 预览（512 KiB 上限，Markdown 图片仅限工作区内本地文件）；本地与远程图片文件直接渲染，远程图片读取到内容寻址临时缓存并在启动时清理；非图片二进制给出提示 |
 | 编辑器 | gpui-kit `Editor` / `EditorState` 可编辑：行号、软换行、选区、查找、右键、撤销；`syntect` 语法着色（含 >64 KiB 的后台解析重绘） |
 | 保存 | `Ctrl+S`（仅编辑器焦点内）；临时文件 + rename，保留 UTF-8/BOM/UTF-16 LE/BE 与 LF/CRLF/CR；标签显示 `•` 脏标记 |
+| 编码检测 | 只按 BOM 识别 UTF-8 BOM、UTF-16 LE/BE；无 BOM 文件按 UTF-8 读取，当前不识别 ANSI/GBK/GB18030 |
 | 关闭保护 | 脏标签可取消、不保存丢弃或保存后关闭；原生窗口关闭会扫描当前及后台工作区/主机的脏缓冲，列出文件，只有明确选择“不保存并退出”才关闭 |
 | 外部改动 | 切换标签 / 窗口激活时 `stat`；干净缓冲自动重载，脏缓冲给出“重新加载 / 保留编辑”；保存用 etag 复核，冲突给出“重新加载 / 强制保存” |
 | 命令面板 | gpui-kit `command::Command` + `CommandState`：查询过滤、方向键选择、Enter 执行、Esc 关闭均由组件处理 |
@@ -43,16 +44,15 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 多语言 | `rust-i18n` + `locales/ui.yml`（构建时嵌入）：应用文案与 gpui-kit 自带对话框/设置搜索/输入框 placeholder 一起切换；中文源文案即键，未翻译时回退为源文案；`locales_cover_every_ui_string` 防止漏翻 |
 | 帧预算 | 根渲染构造耗时按 300 帧统计 P95，超过 8 ms 自动关闭状态点脉动（进程级粘滞）；`COBDECK_FRAME_BUDGET=1` + `RUST_LOG=cobdeck_v1=debug` 输出滚动统计，`COBDECK_FRAME_TRACE=1` 每帧一行 |
 | 布局持久化 | `layouts.json` 按工作区保存 tab、分屏、比例、活动 pane、终端 cwd、编辑器路径和 Dock 宽度/可见性；损坏布局回退为空布局，不影响 `workspaces.json` |
-| 状态栏 | 分支、工作区、标签数、活动 pane 的 Agent 名称与状态 |
 | Agent 状态 | 复用 0.x 的 `cob-agent`/`cob-session` 进程探测与 `finished_unread`；标签状态点（红阻塞 > 绿完成未读 > 黄工作脉动 > 灰安静）、后台完成通知、访问工作区即已读；隐藏 pane 不再构建帧；远程 pane 通过自身 SSH 控制通道探测远端进程、Agent 版本与 shell cwd |
 | 状态动效 | 900 ms/80 ms 脉动；`COBDECK_FORCE_SOFTWARE` 降到 150 ms 采样；`COBDECK_REDUCE_MOTION` 或设置开关完全关闭；状态点是独立实体，脉动只重绘点 |
-| 标题栏 | ELY 风格：左侧侧栏开关、品牌与路径；右侧命令面板、主题、右侧面板开关、设置，再往右是系统窗口按钮；标签行的末尾保留新建终端 `+` |
+| 标题栏 | ELY 风格：左侧品牌与路径；右侧命令面板、左侧栏开关、右侧栏开关、设置，再往右是系统窗口按钮；主题只在设置中切换；标签行的末尾保留新建终端 `+` |
 | 右键菜单 | 侧栏头部 `+` 下拉与侧栏空白处右键：新建工作区、新建分组、连接 SSH；标签栏右键：新建标签、关闭当前标签、向右/向下分屏 |
 | 快捷键 | `Ctrl+Shift+P` 命令面板、`Ctrl+Shift+T` 新标签、`Ctrl+Shift+W` 关标签、`Ctrl+Shift+E` 右侧面板、`Ctrl+Shift+B` 侧栏、`Ctrl+Shift+O` 设置、`Ctrl+Shift+R` 刷新；`Ctrl+Alt+Shift+方向键` 四向分屏、`Ctrl+Alt+Shift+W` 关窗格、`Ctrl+Alt+Tab` 切换窗格 |
 
 ## 组件
 
-标题栏 `TitleBar`；侧栏 `Sidebar` / `SidebarHeader` / `SidebarMenu` / `SidebarMenuItem` / `SidebarFooter` / `SidebarToggleButton`；标签栏 `TabBar` / `Tab`；文件树 `Tree` / `TreeState` / `TreeItem`；列表行 `ListItem`；输入框 `Input` / `InputState`；编辑器 `Editor` / `EditorState`；命令面板 `command::Command` / `CommandState` / `CommandItem`；确认框 `WindowExt::open_dialog` + `DialogFooter`；按钮 `Button`；设置 `Settings` / `SettingPage` / `SettingGroup` / `SettingItem` / `SettingField`；状态栏 `StatusBar`；图标 `gpui_kit::assets::AllAssets`。
+标题栏 `TitleBar`；侧栏 `Sidebar` / `SidebarHeader` / `SidebarMenu` / `SidebarMenuItem` / `SidebarToggleButton`；标签栏与右侧面板入口 `TabBar` / `Tab`（`segmented`）；文件树 `Tree` / `TreeState` / `TreeItem`；列表行 `ListItem`；输入框 `Input` / `InputState`；编辑器 `Editor` / `EditorState`；命令面板 `command::Command` / `CommandState` / `CommandItem`；确认框 `WindowExt::open_dialog` + `DialogFooter`；按钮 `Button`；设置 `Settings` / `SettingPage` / `SettingGroup` / `SettingItem` / `SettingField`；图标 `gpui_kit::assets::AllAssets`。
 
 日志写到 1.0 状态目录的 `cobdeck-v1.log`（默认 `info` 级别，可用 `RUST_LOG` 覆盖），从不写 0.x 的日志。
 
@@ -61,9 +61,9 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 ```text
 apps/desktop-v1
   src/main.rs          入口：panic 日志、init 日志、gpui-kit、主题、快捷键、窗口
-  src/app.rs           工作区 / 标签 / dock / 命令面板 / 关闭保护 / 设置 / 状态栏
+  src/app.rs           工作区 / 标签 / dock / 命令面板 / 关闭保护 / 设置
   src/backend.rs       本地与 SFTP 文件后端的统一入口（list/read/write/stat/find）
-  src/remote.rs        SSH 表单数据、连接与登录目录/登录 shell 探测、远程窗口身份
+  src/remote.rs        SSH 表单数据、连接、登录目录与远程窗口身份
   src/connections.rs   已保存 SSH 会话（DPAPI 密文）的读取/写入，供恢复与重连使用
   src/last_session.rs  上次窗口模式（local/remote + 主机列表）的读写（含单测）
   src/runtime.rs       进程级 Tokio 运行时（所有 SSH/SFTP 工作在这里执行）
@@ -144,7 +144,7 @@ crates/cob-terminal-ui
 
 - **复用而非重写**：状态来自 `cob-session::SessionHandle::meta()`（`cob-agent::StatusTracker`），1.0 只读取 `status`/`agent`/`finished_unread`；没有第二套追踪器或屏幕解析。
 - **纯规则单测**：`src/ui/status.rs` 覆盖 idle 无未读、完成未读绿色常亮、working 脉动、thinking 常亮、attention 压过 working、完成压过 working、无 agent 全退出为红、工作区无 agent 不显示点；`src/ui/motion.rs` 覆盖脉动采样周期与软件渲染降级。
-- **状态面**：标签栏每个标签一个状态点、侧栏工作区行使用同一实体点（状态点实体只有脉动时重绘自身，缺实体时静态颜色兜底）；状态栏显示活动 pane 的 agent 名称与状态文本。
+- **状态面**：标签栏每个标签一个状态点、侧栏工作区行使用同一实体点（状态点实体只有脉动时重绘自身，缺实体时静态颜色兜底）。
 - **完成未读/通知**：访问工作区对该工作区的终端 `mark_seen`；可见 pane 在 `on_wake` 与可见性同步中确认；后台完成发通知，可见 pane 不发。
 - **降级**：`COBDECK_REDUCE_MOTION`、Windows“显示动画”开关或设置里的“状态动效”关闭脉动；`COBDECK_FORCE_SOFTWARE` 用 150 ms 采样；隐藏 pane 通过 `SessionHandle::set_visible(false)` 停止构建帧。
 - **设置**：新增代码字号、状态动效、完成通知，均写入 `prefs.json`；命令面板新增两个开关命令。
@@ -241,7 +241,7 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 - **FrameBudget**：`src/frame_budget.rs` 记录每次根渲染的构造耗时，300 帧为一窗；窗口结束时输出 `frame budget: render avg … P95 … max …; frame interval avg …`（debug 或 `COBDECK_FRAME_BUDGET=1`，`RUST_LOG=cobdeck_v1=debug`）。P95 超过 8 ms 时置粘滞 `motion_degraded`，状态点脉动关闭并重绘一次；已关闭动效或系统 reduced-motion 时不再判定。
 - **真实窗口（隔离实例 + 400 次滚轮）**：`render avg 0.12 ms, P95 0.13 ms, max 2.72 ms over 300 frames`，与 i18n 前基线（P95 0.14 ms）持平。
 - **i18n**：`rust-i18n` 文案表 `locales/ui.yml` 构建时嵌入；中文源文案即键，`tr`/`tr_args` 查询当前 locale，`set_language` 同时切换 gpui-kit 组件文案。共 331 个键（应用文案 + 模板 + 组件文案），`locales_cover_every_ui_string` 扫描源码并在缺英文时失败。
-- **真实窗口**：以 `language: en` 的 `prefs.json` 启动，侧栏为 `Workspace`、底栏为 `Settings`、状态栏为 `1 tabs`；打开设置后标题 `Settings`、搜索框 `Search…`、页签 `Appearance / Language / Connect / Agent / Shortcuts` 均为英文，语言页下拉显示 `English`；选择 `Chinese` 后整窗立即恢复中文（`工作区 / 设置 / 搜索… / 外观 / 语言 / 连接 / 快捷键`），`prefs.json` 写回 `"language": "zh-CN"`。截图 `target\v1-p6-i18n-en.png`、`target\v1-p6-i18n-settings2.png`、`target\v1-p6-i18n-zh.png`。
+- **真实窗口**：以 `language: en` 的 `prefs.json` 启动，侧栏为 `Workspace`、标题栏设置入口为 `Settings`；打开设置后标题 `Settings`、搜索框 `Search…`、页签 `Appearance / Language / Connect / Agent / Shortcuts` 均为英文，语言页下拉显示 `English`；选择 `Chinese` 后整窗立即恢复中文（`工作区 / 设置 / 搜索… / 外观 / 语言 / 连接 / 快捷键`），`prefs.json` 写回 `"language": "zh-CN"`。截图 `target\v1-p6-i18n-en.png`、`target\v1-p6-i18n-settings2.png`、`target\v1-p6-i18n-zh.png`。
 - **自动化**：`cargo test -p cobdeck-v1` 56 项、严格 clippy、`cargo fmt --check`、`check-layers` 通过。
 
 ## 验证记录（2026-12-05，远程窗口脏标签关闭崩溃修复）

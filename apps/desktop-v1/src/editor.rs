@@ -45,7 +45,7 @@ use crate::markdown::{self, ImageBases, MAX_PREVIEW_BYTES};
 pub enum EditorEvent {
     /// The dirty flag flipped.
     Changed,
-    /// The file was written; Git and the status bar should refresh.
+    /// The file was written; Git views should refresh.
     Saved,
     /// A save finished without writing (conflict or I/O error); a close that
     /// was waiting for the write must be abandoned.
