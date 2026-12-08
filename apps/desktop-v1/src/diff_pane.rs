@@ -22,6 +22,7 @@ use gpui_kit::component::diff::{
 use gpui_kit::component::{
     ActiveTheme as _, Selectable as _, Sizable as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
+    empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -719,7 +720,6 @@ impl Render for DiffPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
         let warning = cx.theme().warning;
 
@@ -758,16 +758,14 @@ impl Render for DiffPane {
                 .size_full()
                 .into_any_element()
         } else if self.empty {
-            v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(Label::new(tr("这个文件没有可显示的改动")).text_sm())
-                .child(
-                    Label::new(tr("工作区与暂存区的这一侧内容一致"))
-                        .text_xs()
-                        .text_color(muted),
+            Empty::new()
+                .size_full()
+                .header(
+                    EmptyHeader::new()
+                        .title(EmptyTitle::new().child(tr("这个文件没有可显示的改动")))
+                        .description(
+                            EmptyDescription::new().child(tr("工作区与暂存区的这一侧内容一致")),
+                        ),
                 )
                 .into_any_element()
         } else if self.error.is_none() {

@@ -9,8 +9,9 @@ use std::collections::HashSet;
 use cob_fs::FindHit;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonVariants as _, DropdownButton},
     dock::{BasePanel, Panel, PanelEvent},
+    empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputState},
     label::Label,
@@ -66,8 +67,6 @@ pub(crate) struct SearchToolData {
 #[derive(Clone)]
 pub(crate) struct GitToolFile {
     pub path: String,
-    pub name: String,
-    pub folder: String,
     pub code: char,
     pub orig_path: Option<String>,
     /// The row belongs to the staged section; clicking opens the HEAD → index
@@ -826,69 +825,127 @@ impl ToolPanel {
         let staged: Vec<&GitToolFile> = data.files.iter().filter(|file| file.staged).collect();
         let changes: Vec<&GitToolFile> = data.files.iter().filter(|file| !file.staged).collect();
 
-        let rows = |files: &[&GitToolFile], section_staged: bool| {
-            files
-                .iter()
-                .enumerate()
-                .map(|(ix, file)| {
-                    let color = match file.code {
-                        'A' | 'U' | '?' => success,
-                        'D' => danger,
-                        '!' => danger,
-                        _ => warning,
-                    };
-                    let weak = weak.clone();
-                    let ws_id = ws_id.clone();
-                    let path = file.path.clone();
-                    let orig_path = file.orig_path.clone();
-                    ListItem::new(SharedString::from(format!(
-                        "v1-git-row-{}-{ix}",
-                        if section_staged { "staged" } else { "changes" }
-                    )))
-                    .h(px(30.0))
-                    .px_3()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Label::new(file.code.to_string())
-                                    .text_xs()
-                                    .text_color(color),
-                            )
-                            .child(
-                                Icon::new(gpui_kit::assets::IconName::FileText)
-                                    .xsmall()
-                                    .text_color(muted),
-                            )
-                            .child(Label::new(file.name.clone()).text_xs())
-                            .child(div().flex_1())
-                            .child(Label::new(file.folder.clone()).text_xs().text_color(muted)),
-                    )
-                    .on_click(move |_, window, cx| {
-                        let Some(weak) = weak.upgrade() else {
-                            return;
+        let rows =
+            |files: &[&GitToolFile], section_staged: bool| {
+                files
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, file)| {
+                        let color = match file.code {
+                            'A' | 'U' | '?' => success,
+                            'D' => danger,
+                            '!' => danger,
+                            _ => warning,
                         };
+                        let weak = weak.clone();
                         let ws_id = ws_id.clone();
-                        let path = path.clone();
-                        let orig_path = orig_path.clone();
-                        window.defer(cx, move |window, cx| {
-                            weak.update(cx, |this, cx| {
-                                this.open_diff(
-                                    &ws_id,
-                                    &path,
-                                    orig_path.as_deref(),
-                                    section_staged,
-                                    window,
-                                    cx,
-                                );
+                        let path = file.path.clone();
+                        let orig_path = file.orig_path.clone();
+                        let action_weak = weak.clone();
+                        let action_ws = ws_id.clone();
+                        let action_path = path.clone();
+                        let action_orig_path = orig_path.clone();
+                        ListItem::new(SharedString::from(format!(
+                            "v1-git-row-{}-{ix}",
+                            if section_staged { "staged" } else { "changes" }
+                        )))
+                        .h(px(30.0))
+                        .px_3()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Label::new(file.code.to_string())
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(color),
+                                )
+                                .child(
+                                    Icon::new(gpui_kit::assets::IconName::FileText)
+                                        .xsmall()
+                                        .text_color(muted),
+                                )
+                                .child(
+                                    Label::new(file.path.clone())
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis(),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(24.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_end()
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "v1-git-stage-{}-{ix}",
+                                                if section_staged { "staged" } else { "changes" }
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Icon::new(if section_staged {
+                                                gpui_kit::assets::IconName::Undo2
+                                            } else {
+                                                gpui_kit::assets::IconName::Plus
+                                            }))
+                                            .tooltip(if section_staged {
+                                                tr("取消暂存文件")
+                                            } else {
+                                                tr("暂存文件")
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                let Some(weak) = action_weak.upgrade() else {
+                                                    return;
+                                                };
+                                                let ws = action_ws.clone();
+                                                let path = action_path.clone();
+                                                let orig_path = action_orig_path.clone();
+                                                window.defer(cx, move |window, cx| {
+                                                    weak.update(cx, |this, cx| {
+                                                        this.toggle_git_file(
+                                                            &ws,
+                                                            &path,
+                                                            orig_path.as_deref(),
+                                                            section_staged,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                });
+                                            }),
+                                        ),
+                                ),
+                        )
+                        .on_click(move |_, window, cx| {
+                            let Some(weak) = weak.upgrade() else {
+                                return;
+                            };
+                            let ws_id = ws_id.clone();
+                            let path = path.clone();
+                            let orig_path = orig_path.clone();
+                            window.defer(cx, move |window, cx| {
+                                weak.update(cx, |this, cx| {
+                                    this.open_diff(
+                                        &ws_id,
+                                        &path,
+                                        orig_path.as_deref(),
+                                        section_staged,
+                                        window,
+                                        cx,
+                                    );
+                                });
                             });
-                        });
+                        })
                     })
-                })
-                .collect::<Vec<_>>()
-        };
+                    .collect::<Vec<_>>()
+            };
 
         let section = |title: SharedString,
                        count: usize,
@@ -1006,42 +1063,56 @@ impl ToolPanel {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(
-                                Button::new("v1-git-commit")
+                            .child({
+                                let button_weak = weak.clone();
+                                let menu_weak = weak.clone();
+                                DropdownButton::new("v1-git-commit-actions")
+                                    .button(
+                                        Button::new("v1-git-commit")
+                                            .label(tr("提交"))
+                                            .disabled(committing)
+                                            .on_click(move |_, window, cx| {
+                                                let weak = button_weak.clone();
+                                                window.defer(cx, move |window, cx| {
+                                                    let _ = weak.update(cx, |this, cx| {
+                                                        this.commit_git(false, window, cx);
+                                                    });
+                                                });
+                                            }),
+                                    )
                                     .primary()
                                     .small()
-                                    .label(tr("提交"))
                                     .disabled(committing)
-                                    .on_click({
-                                        let weak = weak.clone();
-                                        move |_, window, cx| {
-                                            let weak = weak.clone();
-                                            window.defer(cx, move |window, cx| {
-                                                let _ = weak.update(cx, |this, cx| {
-                                                    this.commit_git(false, window, cx);
-                                                });
-                                            });
-                                        }
-                                    }),
-                            )
-                            .child(
-                                Button::new("v1-git-commit-push")
-                                    .secondary()
-                                    .small()
-                                    .label(tr("提交并推送"))
-                                    .disabled(committing)
-                                    .on_click({
-                                        let weak = weak.clone();
-                                        move |_, window, cx| {
-                                            let weak = weak.clone();
-                                            window.defer(cx, move |window, cx| {
-                                                let _ = weak.update(cx, |this, cx| {
-                                                    this.commit_git(true, window, cx);
-                                                });
-                                            });
-                                        }
-                                    }),
-                            )
+                                    .menu_accessibility_label(tr("更多提交选项"))
+                                    .dropdown_menu(move |menu, _, _| {
+                                        let commit_weak = menu_weak.clone();
+                                        let push_weak = menu_weak.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(tr("提交"))
+                                                .disabled(committing)
+                                                .on_click(move |_, window, cx| {
+                                                    let weak = commit_weak.clone();
+                                                    window.defer(cx, move |window, cx| {
+                                                        let _ = weak.update(cx, |this, cx| {
+                                                            this.commit_git(false, window, cx);
+                                                        });
+                                                    });
+                                                }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(tr("提交并推送"))
+                                                .disabled(committing)
+                                                .on_click(move |_, window, cx| {
+                                                    let weak = push_weak.clone();
+                                                    window.defer(cx, move |window, cx| {
+                                                        let _ = weak.update(cx, |this, cx| {
+                                                            this.commit_git(true, window, cx);
+                                                        });
+                                                    });
+                                                }),
+                                        )
+                                    })
+                            })
                             .children(
                                 committing
                                     .then(|| Label::new(tr("提交中…")).text_xs().text_color(muted)),
@@ -1073,6 +1144,16 @@ impl ToolPanel {
                             self.git_changes_collapsed,
                             rows(&changes, false),
                             cx,
+                        )
+                    }))
+                    .children((data.repo && !has_files && data.error.is_none()).then(|| {
+                        Empty::new().header(
+                            EmptyHeader::new()
+                                .title(EmptyTitle::new().child(tr("工作区没有更改")))
+                                .description(
+                                    EmptyDescription::new()
+                                        .child(tr("工作区和暂存区都没有待处理的文件")),
+                                ),
                         )
                     })),
             )

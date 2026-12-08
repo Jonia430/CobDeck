@@ -27,6 +27,7 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     command::{Command, CommandItem, CommandState},
     dialog::DialogFooter,
+    empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     h_flex,
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -862,8 +863,6 @@ static LAYOUT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 struct GitFileRow {
     path: String,
-    name: String,
-    folder: String,
     code: char,
     orig_path: Option<String>,
     /// The row belongs to the staged section (`git diff --cached`) rather than
@@ -931,26 +930,18 @@ impl GitInfo {
                 .files
                 .iter()
                 .flat_map(|file| {
-                    let (folder, name) = match file.path.rsplit_once('/') {
-                        Some((folder, name)) => (folder.to_string(), name.to_string()),
-                        None => (String::new(), file.path.clone()),
-                    };
                     let conflict = file.kind == "conflict";
                     // A file with changes on both sides appears in both
                     // sections, exactly as the staged and working-tree diffs
                     // are two separate views of it.
                     let staged = file.staged.then(|| GitFileRow {
                         path: file.path.clone(),
-                        name: name.clone(),
-                        folder: folder.clone(),
                         code: if conflict { '!' } else { file.index },
                         orig_path: file.orig_path.clone(),
                         staged: true,
                     });
                     let unstaged = file.unstaged.then(|| GitFileRow {
                         path: file.path.clone(),
-                        name,
-                        folder,
                         code: if conflict { '!' } else { file.worktree },
                         orig_path: file.orig_path.clone(),
                         staged: false,
@@ -6773,7 +6764,7 @@ impl DeckApp {
 
     pub(crate) fn stage_all(&mut self, cx: &mut Context<Self>) {
         if self.is_remote() {
-            self.remote_git_command(cob_gitcmd::stage_all, cx);
+            self.remote_git_command(|root| Ok(cob_gitcmd::stage_all(root)), cx);
             return;
         }
         let Some(space) = self.current_space() else {
@@ -6791,7 +6782,7 @@ impl DeckApp {
     pub(crate) fn unstage_all(&mut self, cx: &mut Context<Self>) {
         if self.is_remote() {
             self.remote_git_command(
-                |root| cob_gitcmd::GitCommand::new(root).literal("reset"),
+                |root| Ok(cob_gitcmd::GitCommand::new(root).literal("reset")),
                 cx,
             );
             return;
@@ -6808,10 +6799,65 @@ impl DeckApp {
         self.refresh_git(cx);
     }
 
+    pub(crate) fn toggle_git_file(
+        &mut self,
+        ws: &str,
+        path: &str,
+        orig_path: Option<&str>,
+        staged: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_ws != ws {
+            return;
+        }
+        let mut paths = vec![path.to_string()];
+        if let Some(orig_path) = orig_path
+            && orig_path != path
+        {
+            paths.push(orig_path.to_string());
+        }
+        if self.is_remote() {
+            self.remote_git_command(
+                move |root| {
+                    if staged {
+                        cob_gitcmd::unstage_paths(root, &paths, cob_gitcmd::PathPlatform::Posix)
+                    } else {
+                        cob_gitcmd::stage_paths(root, &paths, cob_gitcmd::PathPlatform::Posix)
+                    }
+                },
+                cx,
+            );
+            return;
+        }
+        let Some(space) = self.spaces.get(ws) else {
+            return;
+        };
+        let Ok(repo) = GitRepo::new(&space.root) else {
+            return;
+        };
+        let result = if staged {
+            repo.unstage(&paths)
+        } else {
+            repo.stage(&paths)
+        };
+        if let Err(error) = result {
+            log::warn!("1.0 git: file stage toggle failed: {error}");
+            window.push_notification(
+                Notification::error(tr_args(
+                    "操作失败：{error}",
+                    &[("error", error.to_string())],
+                )),
+                cx,
+            );
+        }
+        self.refresh_git(cx);
+    }
+
     /// Run one fire-and-forget Git mutation on the remote and reload status.
     fn remote_git_command(
         &mut self,
-        build: impl FnOnce(&str) -> cob_gitcmd::GitCommand,
+        build: impl FnOnce(&str) -> Result<cob_gitcmd::GitCommand, cob_gitcmd::GitCommandError>,
         cx: &mut Context<Self>,
     ) {
         let Some(remote) = self
@@ -6824,7 +6870,13 @@ impl DeckApp {
         };
         let root = remote.root().to_string();
         let control = remote.control().clone();
-        let command = build(&root).shell(cob_session::posix_quote);
+        let command = match build(&root) {
+            Ok(command) => command.shell(cob_session::posix_quote),
+            Err(error) => {
+                log::warn!("1.0 remote git: invalid command: {error}");
+                return;
+            }
+        };
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
             let output = control
@@ -9727,18 +9779,14 @@ impl DeckApp {
             return div().flex_1().into_any_element();
         };
         let Some(tab) = space.layout.active() else {
-            let muted = cx.theme().muted_foreground;
-            return v_flex()
-                .flex_1()
-                .min_h_0()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .child(Label::new(tr("这个工作区还没有标签页")).text_sm())
-                .child(
-                    Label::new(tr("按 Ctrl+Shift+T 打开一个新的终端"))
-                        .text_xs()
-                        .text_color(muted),
+            return Empty::new()
+                .size_full()
+                .header(
+                    EmptyHeader::new()
+                        .title(EmptyTitle::new().child(tr("这个工作区还没有标签页")))
+                        .description(
+                            EmptyDescription::new().child(tr("按 Ctrl+Shift+T 打开一个新的终端")),
+                        ),
                 )
                 .into_any_element();
         };
@@ -10312,8 +10360,6 @@ impl DeckApp {
                 .iter()
                 .map(|file| GitToolFile {
                     path: file.path.clone(),
-                    name: file.name.clone(),
-                    folder: file.folder.clone(),
                     code: file.code,
                     orig_path: file.orig_path.clone(),
                     staged: file.staged,

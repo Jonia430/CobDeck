@@ -38,6 +38,15 @@ _version: 2
 "没有提交":
   en: "No commits"
   zh-CN: "没有提交"
+"暂存文件":
+  en: "Stage file"
+  zh-CN: "暂存文件"
+"取消暂存文件":
+  en: "Unstage file"
+  zh-CN: "取消暂存文件"
+"更多提交选项":
+  en: "More commit actions"
+  zh-CN: "更多提交选项"
 "图片适应窗口":
   en: "Fit image to window"
   zh-CN: "图片适应窗口"
@@ -1057,6 +1066,12 @@ _version: 2
 "这个文件没有可显示的改动":
   en: "This file has no changes to show"
   zh-CN: "这个文件没有可显示的改动"
+"工作区没有更改":
+  en: "No changes in this workspace"
+  zh-CN: "工作区没有更改"
+"工作区和暂存区都没有待处理的文件":
+  en: "The working tree and index have no pending files"
+  zh-CN: "工作区和暂存区都没有待处理的文件"
 "进程已退出":
   en: "The process exited"
   zh-CN: "进程已退出"
