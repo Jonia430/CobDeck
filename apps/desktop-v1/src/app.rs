@@ -443,9 +443,13 @@ fn sidebar_session_visible(show_terminals: bool, has_agent: bool) -> bool {
     show_terminals || has_agent
 }
 
+fn sidebar_scope_shows_terminals(show_all: bool, workspace_show_terminals: bool) -> bool {
+    !show_all && workspace_show_terminals
+}
+
 #[cfg(test)]
 mod sidebar_session_tests {
-    use super::{sidebar_session_label, sidebar_session_visible};
+    use super::{sidebar_scope_shows_terminals, sidebar_session_label, sidebar_session_visible};
 
     #[test]
     fn agent_topic_replaces_the_shell_name() {
@@ -477,6 +481,12 @@ mod sidebar_session_tests {
         assert!(sidebar_session_visible(false, true));
         assert!(sidebar_session_visible(true, false));
     }
+
+    #[test]
+    fn the_all_workspace_view_stays_agent_only() {
+        assert!(sidebar_scope_shows_terminals(false, true));
+        assert!(!sidebar_scope_shows_terminals(true, true));
+    }
 }
 
 #[derive(Clone)]
@@ -497,7 +507,7 @@ struct SidebarDrag;
 struct SidebarSections {
     workspace_rows: Vec<SidebarMenuItem>,
     session_rows: Vec<SidebarMenuItem>,
-    workspace_height: f32,
+    workspace_ratio: f32,
     collapsed: bool,
     sessions_show_all: bool,
     app: WeakEntity<DeckApp>,
@@ -549,70 +559,89 @@ impl SidebarItem for SidebarSections {
             .children(self.session_rows)
             .render("v1-sidebar-sessions", window, cx)
             .into_any_element();
+        // The kit `Sidebar` renders its content through an intrinsic-height
+        // list item. Give the split an explicit height for the space below
+        // the title bar, sidebar header and content padding; otherwise the
+        // divider can only travel to the initial content height.
+        let section_height = (window.viewport_size().height.as_f32()
+            - TITLEBAR_HEIGHT
+            - TAB_STRIP_HEIGHT
+            - SIDEBAR_SECTION_PADDING)
+            .max(1.0);
+        let min_height = section_height * prefs::MIN_SIDEBAR_WORKSPACES_RATIO;
+        let max_height = section_height * prefs::MAX_SIDEBAR_WORKSPACES_RATIO;
+        let workspace_ratio = self.workspace_ratio.clamp(
+            prefs::MIN_SIDEBAR_WORKSPACES_RATIO,
+            prefs::MAX_SIDEBAR_WORKSPACES_RATIO,
+        );
+        let workspace_height = (section_height * workspace_ratio).clamp(min_height, max_height);
 
-        v_resizable(id)
-            .on_resize(move |state, _window, cx| {
-                let Some(height) = state.read(cx).sizes().first().copied() else {
-                    return;
-                };
-                let height = f32::from(height).clamp(
-                    prefs::MIN_SIDEBAR_WORKSPACES_HEIGHT,
-                    prefs::MAX_SIDEBAR_WORKSPACES_HEIGHT,
-                );
-                if (height - cx.global::<Prefs>().sidebar_workspaces_height).abs() < 0.5 {
-                    return;
-                }
-                let _ = split_app.update(cx, |_this, cx| {
-                    prefs::update(cx, |prefs| {
-                        prefs.sidebar_workspaces_height = height;
-                    });
-                });
-            })
+        div()
+            .id("v1-sidebar-sections")
+            .w_full()
+            .h(px(section_height))
             .child(
-                resizable_panel()
-                    .size(px(self.workspace_height))
-                    .size_range(
-                        px(prefs::MIN_SIDEBAR_WORKSPACES_HEIGHT)
-                            ..px(prefs::MAX_SIDEBAR_WORKSPACES_HEIGHT),
+                v_resizable(id)
+                    .on_resize(move |state, _window, cx| {
+                        let Some(height) = state.read(cx).sizes().first().copied() else {
+                            return;
+                        };
+                        let ratio = (f32::from(height) / section_height).clamp(
+                            prefs::MIN_SIDEBAR_WORKSPACES_RATIO,
+                            prefs::MAX_SIDEBAR_WORKSPACES_RATIO,
+                        );
+                        if (ratio - cx.global::<Prefs>().sidebar_workspaces_ratio).abs() < 0.005 {
+                            return;
+                        }
+                        let _ = split_app.update(cx, |_this, cx| {
+                            prefs::update(cx, |prefs| {
+                                prefs.sidebar_workspaces_ratio = ratio;
+                            });
+                        });
+                    })
+                    .child(
+                        resizable_panel()
+                            .size(px(workspace_height))
+                            .size_range(px(min_height)..px(max_height))
+                            .child(
+                                div()
+                                    .id("v1-sidebar-workspace-scroll")
+                                    .size_full()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .child(workspace_menu),
+                            ),
                     )
                     .child(
-                        div()
-                            .id("v1-sidebar-workspace-scroll")
-                            .size_full()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(workspace_menu),
+                        resizable_panel().child(
+                            div()
+                                .id("v1-sidebar-session-scroll")
+                                .size_full()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .context_menu(move |menu, _window, _cx| {
+                                    let weak = session_weak.clone();
+                                    menu.item(
+                                        menu_action(
+                                            if show_all {
+                                                tr("仅显示当前工作区")
+                                            } else {
+                                                tr("显示全部会话")
+                                            },
+                                            true,
+                                            move |_window, cx| {
+                                                let _ = weak.update(cx, |this, cx| {
+                                                    this.sessions_show_all = !show_all;
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )
+                                        .checked(show_all),
+                                    )
+                                })
+                                .child(session_group),
+                        ),
                     ),
-            )
-            .child(
-                resizable_panel().child(
-                    div()
-                        .id("v1-sidebar-session-scroll")
-                        .size_full()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .context_menu(move |menu, _window, _cx| {
-                            let weak = session_weak.clone();
-                            menu.item(
-                                menu_action(
-                                    if show_all {
-                                        tr("仅显示当前工作区")
-                                    } else {
-                                        tr("显示全部会话")
-                                    },
-                                    true,
-                                    move |_window, cx| {
-                                        let _ = weak.update(cx, |this, cx| {
-                                            this.sessions_show_all = !show_all;
-                                            cx.notify();
-                                        });
-                                    },
-                                )
-                                .checked(show_all),
-                            )
-                        })
-                        .child(session_group),
-                ),
             )
     }
 }
@@ -789,7 +818,10 @@ mod tool_dock_animation_tests {
 /// a 32px folder tab. The workspace header and the right dock header share that
 /// band, so their bottom edge lands on the tab bar's border and their content
 /// centers on the same line as a tab's.
+const TITLEBAR_HEIGHT: f32 = 34.0;
 const TAB_STRIP_HEIGHT: f32 = 36.0;
+/// Top and bottom padding around the sidebar's virtualized content.
+const SIDEBAR_SECTION_PADDING: f32 = 24.0;
 /// A hovered folder tab paints 28px inside the strip, not the tab's full 32px:
 /// the bar's 4px top padding above it and the tab's own 4px bottom padding below
 /// it stay empty. The workspace header's hover fill uses the same box, so the
@@ -8717,7 +8749,7 @@ impl DeckApp {
             .relative()
             .flex()
             .items_center()
-            .h(px(34.0))
+            .h(px(TITLEBAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
             .bg(bg)
@@ -8966,7 +8998,8 @@ impl DeckApp {
             // The all-workspace view is an agent monitor; plain terminals are
             // excluded even when their own workspace has opted into showing
             // them (the 0.1 behavior).
-            let show_terminals = !self.sessions_show_all && workspace.show_terminals;
+            let show_terminals =
+                sidebar_scope_shows_terminals(self.sessions_show_all, workspace.show_terminals);
             let workspace_name = workspace.name.clone();
             let Some(space) = self.spaces.get(&workspace_id) else {
                 continue;
@@ -9160,7 +9193,7 @@ impl DeckApp {
                     .child(SidebarSections {
                         workspace_rows: rows,
                         session_rows: self.session_sidebar_rows(cx),
-                        workspace_height: cx.global::<Prefs>().sidebar_workspaces_height,
+                        workspace_ratio: cx.global::<Prefs>().sidebar_workspaces_ratio,
                         collapsed: self.sidebar_collapsed,
                         sessions_show_all: self.sessions_show_all,
                         app: section_app,
@@ -10911,7 +10944,7 @@ fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Setting
         .page(
             SettingPage::new(tr("外观"))
                 .icon(IconName::Settings)
-                .description(tr("主题与字号；修改立即保存"))
+                .description(tr("主题、字体、字号与语言；修改立即保存"))
                 .default_open(true)
                 .group(
                     SettingGroup::new().items([
@@ -10922,6 +10955,25 @@ fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Setting
                                 |cx| cx.global::<Prefs>().theme.clone(),
                                 |id, cx| {
                                     prefs::update(cx, |prefs| prefs.theme = id);
+                                },
+                            ),
+                        ),
+                        SettingItem::new(
+                            tr("界面语言"),
+                            SettingField::dropdown(
+                                vec![
+                                    (
+                                        SharedString::from(crate::i18n::ZH_CN),
+                                        SharedString::from(tr("中文")),
+                                    ),
+                                    (
+                                        SharedString::from(crate::i18n::EN),
+                                        SharedString::from("English"),
+                                    ),
+                                ],
+                                |cx| SharedString::from(cx.global::<Prefs>().language.clone()),
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| prefs.language = value.to_string());
                                 },
                             ),
                         ),
@@ -10981,32 +11033,6 @@ fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Setting
                             ),
                         )
                         .description(tr("编辑器与 diff 的等宽字号")),
-                    ]),
-                ),
-        )
-        .page(
-            SettingPage::new(tr("终端"))
-                .icon(IconName::SquareTerminal)
-                .description(tr("字体、选中复制、右键与中键行为"))
-                .group(
-                    SettingGroup::new().title(tr("字体")).items([
-                        SettingItem::new(
-                            tr("终端字号"),
-                            SettingField::number_input(
-                                NumberFieldOptions {
-                                    min: 8.0,
-                                    max: 32.0,
-                                    step: 1.0,
-                                },
-                                |cx| cx.global::<Prefs>().terminal_font_size as f64,
-                                |value, cx| {
-                                    prefs::update(cx, |prefs| {
-                                        prefs.terminal_font_size = value as f32;
-                                    });
-                                },
-                            ),
-                        )
-                        .description(tr("只影响终端网格")),
                         SettingItem::new(
                             tr("终端字体"),
                             SettingField::dropdown(
@@ -11029,8 +11055,30 @@ fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Setting
                                 },
                             ),
                         ),
+                        SettingItem::new(
+                            tr("终端字号"),
+                            SettingField::number_input(
+                                NumberFieldOptions {
+                                    min: 8.0,
+                                    max: 32.0,
+                                    step: 1.0,
+                                },
+                                |cx| cx.global::<Prefs>().terminal_font_size as f64,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| {
+                                        prefs.terminal_font_size = value as f32;
+                                    });
+                                },
+                            ),
+                        )
+                        .description(tr("只影响终端网格")),
                     ]),
-                )
+                ),
+        )
+        .page(
+            SettingPage::new(tr("终端"))
+                .icon(IconName::SquareTerminal)
+                .description(tr("选中、右键与中键行为"))
                 .group(SettingGroup::new().title(tr("选择与鼠标")).items([
                     SettingItem::new(
                         tr("选中内容时"),
@@ -11099,29 +11147,6 @@ fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Setting
                         ),
                     ),
                 ])),
-        )
-        .page(
-            SettingPage::new(crate::i18n::tr("语言"))
-                .icon(IconName::Globe)
-                .group(SettingGroup::new().items([SettingItem::new(
-                    crate::i18n::tr("界面语言"),
-                    SettingField::dropdown(
-                        vec![
-                            (
-                                SharedString::from(crate::i18n::ZH_CN),
-                                SharedString::from(tr("中文")),
-                            ),
-                            (
-                                SharedString::from(crate::i18n::EN),
-                                SharedString::from("English"),
-                            ),
-                        ],
-                        |cx| SharedString::from(cx.global::<Prefs>().language.clone()),
-                        |value, cx| {
-                            prefs::update(cx, |prefs| prefs.language = value.to_string());
-                        },
-                    ),
-                )])),
         )
         .page(
             SettingPage::new(tr("连接"))

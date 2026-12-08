@@ -1,4 +1,13 @@
 _version: 2
+"主题、字体、字号与语言；修改立即保存":
+  en: "Theme, fonts, sizes and language; changes save immediately"
+  zh-CN: "主题、字体、字号与语言；修改立即保存"
+"主题、字体与字号；修改立即保存":
+  en: "Theme, fonts and sizes; changes save immediately"
+  zh-CN: "主题、字体与字号；修改立即保存"
+"选中、右键与中键行为":
+  en: "Selection, right-click and middle-click behavior"
+  zh-CN: "选中、右键与中键行为"
 "作为正文基准，界面各层级按比例缩放":
   en: "Sets the body size; other interface sizes scale proportionally"
   zh-CN: "作为正文基准，界面各层级按比例缩放"
