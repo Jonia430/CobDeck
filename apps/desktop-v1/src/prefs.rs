@@ -136,6 +136,10 @@ const WINDOW_MARGIN: f32 = 24.0;
 struct PersistedPrefs {
     #[serde(default = "default_theme_id")]
     theme: String,
+    /// One radius for every themed control. Legacy files without this field
+    /// use the unified default instead of keeping each theme's old scale.
+    #[serde(default = "default_corner_radius")]
+    corner_radius: f32,
     #[serde(default = "default_terminal_font_size")]
     terminal_font_size: f32,
     /// Empty means the bundled Nerd Font.
@@ -199,6 +203,22 @@ fn default_terminal_font_size() -> f32 {
     14.0
 }
 
+pub const DEFAULT_CORNER_RADIUS: f32 = 6.0;
+pub const MIN_CORNER_RADIUS: f32 = 0.0;
+pub const MAX_CORNER_RADIUS: f32 = 24.0;
+
+fn default_corner_radius() -> f32 {
+    DEFAULT_CORNER_RADIUS
+}
+
+fn normalize_corner_radius(radius: f32) -> f32 {
+    if radius.is_finite() {
+        radius.clamp(MIN_CORNER_RADIUS, MAX_CORNER_RADIUS)
+    } else {
+        DEFAULT_CORNER_RADIUS
+    }
+}
+
 fn default_ui_font_size() -> f32 {
     14.0
 }
@@ -223,6 +243,7 @@ impl Default for PersistedPrefs {
     fn default() -> Self {
         Self {
             theme: default_theme_id(),
+            corner_radius: default_corner_radius(),
             terminal_font_size: default_terminal_font_size(),
             terminal_font_family: String::new(),
             ui_font_family: String::new(),
@@ -250,6 +271,9 @@ impl Default for PersistedPrefs {
 #[derive(Clone, Debug)]
 pub struct Prefs {
     pub theme: SharedString,
+    /// Applied to every themed radius token, so changing themes cannot make
+    /// one button or card use a second corner scale.
+    pub corner_radius: f32,
     pub terminal_font_size: f32,
     /// Empty means the bundled Nerd Font.
     pub terminal_font_family: String,
@@ -286,6 +310,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             theme: crate::theme::DEFAULT_THEME_ID.into(),
+            corner_radius: default_corner_radius(),
             terminal_font_size: default_terminal_font_size(),
             terminal_font_family: String::new(),
             ui_font_family: String::new(),
@@ -453,6 +478,7 @@ fn load() -> Prefs {
     normalize_terminal_shortcuts(&mut shortcuts);
     Prefs {
         theme: crate::theme::normalize_id(&persisted.theme).into(),
+        corner_radius: normalize_corner_radius(persisted.corner_radius),
         terminal_font_size: persisted.terminal_font_size.clamp(8.0, 32.0),
         terminal_font_family: persisted.terminal_font_family,
         ui_font_family: persisted.ui_font_family,
@@ -493,6 +519,7 @@ fn migrate_terminal_selection(
 fn save(prefs: &Prefs) {
     let persisted = PersistedPrefs {
         theme: prefs.theme.to_string(),
+        corner_radius: prefs.corner_radius,
         terminal_font_size: prefs.terminal_font_size,
         terminal_font_family: prefs.terminal_font_family.clone(),
         ui_font_family: prefs.ui_font_family.clone(),
@@ -534,6 +561,7 @@ pub fn install(cx: &mut App) {
 pub fn update(cx: &mut App, change: impl FnOnce(&mut Prefs)) {
     let mut prefs = cx.global::<Prefs>().clone();
     change(&mut prefs);
+    prefs.corner_radius = normalize_corner_radius(prefs.corner_radius);
     prefs.terminal_font_size = prefs.terminal_font_size.clamp(8.0, 32.0);
     prefs.ui_font_size = prefs.ui_font_size.clamp(11.0, 22.0);
     prefs.code_font_size = prefs.code_font_size.clamp(8.0, 32.0);
@@ -586,9 +614,13 @@ pub fn save_window_size(cx: &mut App, width: f32, height: f32) {
 /// globals. This is the only writer of the chrome theme.
 pub fn apply_theme(prefs: &Prefs, cx: &mut App) {
     let ui_font_family = crate::fonts::ui_font_family(&prefs.ui_font_family, cx);
-    prefs
-        .theme_package()
-        .apply(ui_font_family, prefs.ui_font_size, prefs.code_font_size, cx);
+    prefs.theme_package().apply(
+        ui_font_family,
+        prefs.ui_font_size,
+        prefs.code_font_size,
+        prefs.corner_radius.round() as usize,
+        cx,
+    );
 }
 
 #[cfg(test)]
@@ -618,6 +650,15 @@ mod tests {
             persisted.sidebar_workspaces_ratio,
             DEFAULT_SIDEBAR_WORKSPACES_RATIO
         );
+    }
+
+    #[test]
+    fn corner_radius_has_one_default_and_is_clamped() {
+        let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(persisted.corner_radius, DEFAULT_CORNER_RADIUS);
+        assert_eq!(normalize_corner_radius(-5.0), MIN_CORNER_RADIUS);
+        assert_eq!(normalize_corner_radius(99.0), MAX_CORNER_RADIUS);
+        assert_eq!(normalize_corner_radius(f32::NAN), DEFAULT_CORNER_RADIUS);
     }
 
     /// Splitting a window that always reopens at the default size is what

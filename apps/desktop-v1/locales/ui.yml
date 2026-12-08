@@ -457,6 +457,12 @@ _version: 2
 "外观":
   en: "Appearance"
   zh-CN: "外观"
+"圆角":
+  en: "Corner radius"
+  zh-CN: "圆角"
+"统一控制按钮、输入框、列表、卡片与窗口圆角":
+  en: "Controls the corner radius of buttons, fields, lists, cards and the window"
+  zh-CN: "统一控制按钮、输入框、列表、卡片与窗口圆角"
 "多主机窗口":
   en: "Multi-host window"
   zh-CN: "多主机窗口"

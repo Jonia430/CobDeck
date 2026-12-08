@@ -198,22 +198,19 @@ fn radius_override() -> Option<f32> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Apply the user's override to a theme's declared metrics. The large radius
-/// keeps the theme's own small/large proportion, so one value picks the whole
-/// scale without flattening a theme's design. A theme with a zero small radius
-/// (square by design) stays square.
+/// Apply the user's override directly to both radius tokens. The setting is
+/// deliberately not proportional: Dusk's declared 7 px / 12 px scale made
+/// compact and dialog buttons differ even after the user chose one value.
 fn apply_radius_override(data: &mut cob_theme::ThemeData) {
-    let Some(base) = radius_override() else {
+    apply_radius_metrics(data, radius_override());
+}
+
+fn apply_radius_metrics(data: &mut cob_theme::ThemeData, override_radius: Option<f32>) {
+    let Some(radius) = override_radius else {
         return;
     };
-    let declared_sm = data.metrics.radius_sm;
-    let ratio = if declared_sm > 0.0 {
-        data.metrics.radius_md / declared_sm
-    } else {
-        1.6
-    };
-    data.metrics.radius_sm = base;
-    data.metrics.radius_md = base * ratio;
+    data.metrics.radius_sm = radius;
+    data.metrics.radius_md = radius;
 }
 
 static ACTIVE: LazyLock<RwLock<ActiveTheme>> = LazyLock::new(|| {
@@ -474,6 +471,17 @@ mod tests {
         data.material = None;
         let theme = super::ThemeSnapshot::new(data);
         assert_eq!(theme.window_alpha(), None);
+    }
+
+    #[test]
+    fn corner_radius_override_is_one_value_for_every_radius_token() {
+        let mut data = cob_theme::example_theme("dusk").expect("example theme");
+        assert_ne!(data.metrics.radius_sm, data.metrics.radius_md);
+
+        super::apply_radius_metrics(&mut data, Some(9.0));
+
+        assert_eq!(data.metrics.radius_sm, 9.0);
+        assert_eq!(data.metrics.radius_md, 9.0);
     }
 
     /// The glass flag is the one part of a snapshot a window owns: deriving it

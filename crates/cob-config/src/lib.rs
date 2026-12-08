@@ -458,11 +458,11 @@ pub struct AppSettings {
     pub ui_font_size: f32,
     /// Per-machine base corner radius, in logical pixels. The default is
     /// [`DEFAULT_CORNER_RADIUS`], so a fresh install already uses one value.
-    /// Every rounded surface follows it (the theme's large radius keeps its
-    /// proportion), so one control unifies buttons, fields, rows, cards and
-    /// dialogs. The field stays optional only so a `null` written by an older
-    /// build loads as the default instead of breaking the settings file;
-    /// [`AppSettings::normalize`] turns `None` into the default.
+    /// Every rounded surface follows it directly, so one control unifies
+    /// buttons, fields, rows, cards and dialogs. The field stays optional only
+    /// so a `null` written by an older build loads as the default instead of
+    /// breaking the settings file; [`AppSettings::normalize`] turns `None` into
+    /// the default.
     #[serde(default = "default_corner_radius")]
     pub corner_radius: Option<f32>,
     /// Terminal, editor and diff family. `Auto` keeps the theme's optional

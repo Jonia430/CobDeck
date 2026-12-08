@@ -11095,6 +11095,23 @@ fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Setting
                             ),
                         ),
                         SettingItem::new(
+                            tr("圆角"),
+                            SettingField::number_input(
+                                NumberFieldOptions {
+                                    min: prefs::MIN_CORNER_RADIUS as f64,
+                                    max: prefs::MAX_CORNER_RADIUS as f64,
+                                    step: 1.0,
+                                },
+                                |cx| cx.global::<Prefs>().corner_radius as f64,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| {
+                                        prefs.corner_radius = value as f32;
+                                    });
+                                },
+                            ),
+                        )
+                        .description(tr("统一控制按钮、输入框、列表、卡片与窗口圆角")),
+                        SettingItem::new(
                             tr("界面语言"),
                             SettingField::dropdown(
                                 vec![

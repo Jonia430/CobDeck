@@ -197,9 +197,10 @@ impl ThemePackage {
         ui_font_family: SharedString,
         ui_font_size: f32,
         code_font_size: f32,
+        corner_radius: usize,
         cx: &mut App,
     ) {
-        let config = Rc::new(self.chrome.clone());
+        let config = Rc::new(self.chrome_with_corner_radius(corner_radius));
         let highlight = self.chrome.highlight.is_none().then(|| {
             if self.is_dark() {
                 HighlightTheme::default_dark()
@@ -219,6 +220,17 @@ impl ThemePackage {
             theme.font_size = px(interface_rem_size(ui_font_size));
             theme.mono_font_size = px(code_font_size);
         });
+    }
+
+    /// Derive the package chrome with one user-selected corner scale. Every
+    /// themed radius token changes together, including the GIT commit split
+    /// button, fields, cards and the window.
+    fn chrome_with_corner_radius(&self, corner_radius: usize) -> ThemeConfig {
+        let mut chrome = self.chrome.clone();
+        chrome.radius = Some(corner_radius);
+        chrome.radius_lg = Some(corner_radius);
+        chrome.window_radius = Some(corner_radius);
+        chrome
     }
 }
 
@@ -307,6 +319,16 @@ mod tests {
     fn the_interface_size_is_the_body_text_size() {
         let rem_size = interface_rem_size(14.0);
         assert!((rem_size * 0.875 - 14.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn one_corner_radius_replaces_every_theme_radius_token() {
+        for theme in catalog() {
+            let chrome = theme.chrome_with_corner_radius(9);
+            assert_eq!(chrome.radius, Some(9));
+            assert_eq!(chrome.radius_lg, Some(9));
+            assert_eq!(chrome.window_radius, Some(9));
+        }
     }
 
     /// The shell paints these tokens directly. Leaving one unset would make
