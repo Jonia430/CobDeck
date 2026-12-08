@@ -8942,21 +8942,31 @@ impl DeckApp {
     /// stay hidden until their workspace opts in, matching 0.1.
     fn session_sidebar_rows(&self, cx: &mut Context<Self>) -> Vec<SidebarMenuItem> {
         let workspace_ids: Vec<String> = if self.sessions_show_all {
-            self.workspaces
-                .workspaces()
-                .iter()
-                .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
-                .map(|workspace| workspace.id.clone())
-                .collect()
+            let mut ids = vec![self.active_ws.clone()];
+            ids.extend(
+                self.workspaces
+                    .workspaces()
+                    .iter()
+                    .filter(|workspace| {
+                        workspace.id != self.active_ws
+                            && !self.hidden_workspaces.contains(&workspace.id)
+                    })
+                    .map(|workspace| workspace.id.clone()),
+            );
+            ids
         } else {
             vec![self.active_ws.clone()]
         };
         let mut rows = Vec::new();
+        let mut has_terminal_panes = false;
         for workspace_id in workspace_ids {
             let Some(workspace) = self.workspaces.get(&workspace_id) else {
                 continue;
             };
-            let show_terminals = workspace.show_terminals;
+            // The all-workspace view is an agent monitor; plain terminals are
+            // excluded even when their own workspace has opted into showing
+            // them (the 0.1 behavior).
+            let show_terminals = !self.sessions_show_all && workspace.show_terminals;
             let workspace_name = workspace.name.clone();
             let Some(space) = self.spaces.get(&workspace_id) else {
                 continue;
@@ -8972,6 +8982,7 @@ impl DeckApp {
                     else {
                         continue;
                     };
+                    has_terminal_panes = true;
                     let pane_status = terminal.read(cx).status();
                     if !sidebar_session_visible(show_terminals, pane_status.agent.is_some()) {
                         continue;
@@ -9048,7 +9059,7 @@ impl DeckApp {
                 }
             }
         }
-        if rows.is_empty() {
+        if rows.is_empty() && !has_terminal_panes {
             rows.push(SidebarMenuItem::new(tr("暂无会话")).disable(true));
         }
         rows
