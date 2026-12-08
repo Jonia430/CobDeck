@@ -22,6 +22,30 @@ _version: 2
 "SSH 连接在后台打开，完成后自动进入终端":
   en: "The SSH connection opens in the background and enters the terminal when ready"
   zh-CN: "SSH 连接在后台打开，完成后自动进入终端"
+"SSH 连接已断开":
+  en: "SSH connection closed"
+  zh-CN: "SSH 连接已断开"
+"按 Enter 确认重新连接":
+  en: "Press Enter to confirm reconnecting"
+  zh-CN: "按 Enter 确认重新连接"
+"再按一次 Enter 重新连接":
+  en: "Press Enter again to reconnect"
+  zh-CN: "再按一次 Enter 重新连接"
+"打开本地窗口":
+  en: "Open local window"
+  zh-CN: "打开本地窗口"
+"打开或切换到该目录的工作区":
+  en: "Open or switch to this directory's workspace"
+  zh-CN: "打开或切换到该目录的工作区"
+"该 SSH shell 没有报告绝对路径。":
+  en: "The SSH shell did not report an absolute path."
+  zh-CN: "该 SSH shell 没有报告绝对路径。"
+"无法打开本地窗口：{error}":
+  en: "Could not open a local window: {error}"
+  zh-CN: "无法打开本地窗口：{error}"
+"无法读取该 SSH 窗格的当前目录。请确认远程 shell 仍在运行后重试。":
+  en: "Could not read the current directory of this SSH pane. Confirm the remote shell is still running and retry."
+  zh-CN: "无法读取该 SSH 窗格的当前目录。请确认远程 shell 仍在运行后重试。"
 "SSH 连接超时":
   en: "SSH connection timed out"
   zh-CN: "SSH 连接超时"
@@ -832,6 +856,9 @@ _version: 2
 "系统默认":
   en: "System default"
   zh-CN: "系统默认"
+"内置 Nerd Font":
+  en: "Built-in Nerd Font"
+  zh-CN: "内置 Nerd Font"
 "终端":
   en: "Terminal"
   zh-CN: "终端"
@@ -1048,3 +1075,81 @@ _version: 2
 "（超时）":
   en: " (timed out)"
   zh-CN: "（超时）"
+"字体、选中复制、右键与中键行为":
+  en: "Font, copy on selection, right click and middle click behavior"
+  zh-CN: "字体、选中复制、右键与中键行为"
+"字体":
+  en: "Font"
+  zh-CN: "字体"
+"选择与鼠标":
+  en: "Selection and mouse"
+  zh-CN: "选择与鼠标"
+"选中内容时":
+  en: "When selecting"
+  zh-CN: "选中内容时"
+"右键":
+  en: "Right click"
+  zh-CN: "右键"
+"中键":
+  en: "Middle click"
+  zh-CN: "中键"
+"全局快捷键只读；终端快捷键可录制":
+  en: "Global shortcuts are read-only; terminal shortcuts are editable"
+  zh-CN: "全局快捷键只读；终端快捷键可录制"
+"移到行首":
+  en: "Move to line start"
+  zh-CN: "移到行首"
+"移到行尾":
+  en: "Move to line end"
+  zh-CN: "移到行尾"
+"删除到行首":
+  en: "Delete to line start"
+  zh-CN: "删除到行首"
+"删除到行尾":
+  en: "Delete to line end"
+  zh-CN: "删除到行尾"
+"删除前一个词":
+  en: "Delete previous word"
+  zh-CN: "删除前一个词"
+"反向搜索历史":
+  en: "Reverse history search"
+  zh-CN: "反向搜索历史"
+"清屏":
+  en: "Clear screen"
+  zh-CN: "清屏"
+"粘贴已删除文本":
+  en: "Paste deleted text"
+  zh-CN: "粘贴已删除文本"
+"恢复默认终端快捷键":
+  en: "Restore default terminal shortcuts"
+  zh-CN: "恢复默认终端快捷键"
+"恢复默认":
+  en: "Restore defaults"
+  zh-CN: "恢复默认"
+"按下快捷键…":
+  en: "Press shortcut…"
+  zh-CN: "按下快捷键…"
+"未绑定":
+  en: "Unbound"
+  zh-CN: "未绑定"
+"{keys}（冲突）":
+  en: "{keys} (conflict)"
+  zh-CN: "{keys}（冲突）"
+"复制并取消选中":
+  en: "Copy and clear selection"
+  zh-CN: "复制并取消选中"
+"复制并保留选中":
+  en: "Copy and keep selection"
+  zh-CN: "复制并保留选中"
+"仅保留选中":
+  en: "Keep selection only"
+  zh-CN: "仅保留选中"
+"有选中内容时复制，否则粘贴":
+  en: "Copy when text is selected, otherwise paste"
+  zh-CN: "有选中内容时复制，否则粘贴"
+"显示菜单":
+  en: "Show menu"
+  zh-CN: "显示菜单"
+"无操作":
+  en: "No action"
+  zh-CN: "无操作"

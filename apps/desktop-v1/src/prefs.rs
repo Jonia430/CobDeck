@@ -4,8 +4,12 @@
 //! touches the 0.x installation's `state.json`, `layouts.json` or settings.
 //! `COBDECK_V1_STATE_DIR` overrides it for tests and portable runs.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+pub use cob_config::{
+    TerminalMiddleClickAction, TerminalRightClickAction, TerminalSelectionAction,
+};
 use gpui_kit::{App, Global, SharedString};
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +79,49 @@ pub fn remote_layouts_path(user: &str, host: &str, port: u16) -> PathBuf {
     remote_state_dir(user, host, port).join("layouts.json")
 }
 
+pub fn local_history_path() -> PathBuf {
+    let dir = ensure_state_dir().join("history");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("local.json")
+}
+
+pub fn remote_history_path(user: &str, host: &str, port: u16) -> PathBuf {
+    let dir = remote_state_dir(user, host, port).join("history");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("commands.json")
+}
+
+pub const TERMINAL_SHORTCUT_ACTIONS: &[&str] = &[
+    "terminal_copy",
+    "terminal_paste",
+    "terminal_beginning_of_line",
+    "terminal_end_of_line",
+    "terminal_delete_to_start",
+    "terminal_delete_to_end",
+    "terminal_delete_word",
+    "terminal_reverse_search",
+    "terminal_clear_screen",
+    "terminal_yank",
+];
+
+pub fn default_terminal_shortcuts() -> BTreeMap<String, String> {
+    [
+        ("terminal_copy", "Ctrl+Shift+C"),
+        ("terminal_paste", "Ctrl+Shift+V"),
+        ("terminal_beginning_of_line", "Ctrl+A"),
+        ("terminal_end_of_line", "Ctrl+E"),
+        ("terminal_delete_to_start", "Ctrl+U"),
+        ("terminal_delete_to_end", "Ctrl+K"),
+        ("terminal_delete_word", "Ctrl+W"),
+        ("terminal_reverse_search", "Ctrl+R"),
+        ("terminal_clear_screen", "Ctrl+L"),
+        ("terminal_yank", "Ctrl+Y"),
+    ]
+    .into_iter()
+    .map(|(action, chord)| (action.to_string(), chord.to_string()))
+    .collect()
+}
+
 /// The workbench size a fresh install opens at. A saved size from a previous
 /// run replaces it, like the 0.x shell.
 pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1440.0, 900.0);
@@ -99,9 +146,18 @@ struct PersistedPrefs {
     /// Editor / code font size (gpui-kit's `mono_font_size`).
     #[serde(default = "default_code_font_size")]
     code_font_size: f32,
-    /// Whether finishing a text selection copies it to the clipboard.
+    /// Legacy 1.0 boolean. Kept only so an existing prefs file can migrate to
+    /// the three-state 0.1 selection policy without changing behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy_on_select: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_selection: Option<TerminalSelectionAction>,
     #[serde(default)]
-    copy_on_select: bool,
+    terminal_right_click: TerminalRightClickAction,
+    #[serde(default)]
+    terminal_middle_click: TerminalMiddleClickAction,
+    #[serde(default)]
+    shortcuts: BTreeMap<String, String>,
     /// Whether a working agent's status dot pulses.
     #[serde(default = "default_true")]
     status_motion: bool,
@@ -157,7 +213,11 @@ impl Default for PersistedPrefs {
             terminal_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
             code_font_size: default_code_font_size(),
-            copy_on_select: false,
+            copy_on_select: None,
+            terminal_selection: None,
+            terminal_right_click: TerminalRightClickAction::Paste,
+            terminal_middle_click: TerminalMiddleClickAction::None,
+            shortcuts: default_terminal_shortcuts(),
             status_motion: true,
             agent_notifications: true,
             remember_ssh_sessions: true,
@@ -180,8 +240,11 @@ pub struct Prefs {
     pub ui_font_size: f32,
     /// Editor / code font size (gpui-kit's `mono_font_size`).
     pub code_font_size: f32,
-    /// Whether finishing a text selection copies it to the clipboard.
-    pub copy_on_select: bool,
+    pub terminal_selection: TerminalSelectionAction,
+    pub terminal_right_click: TerminalRightClickAction,
+    pub terminal_middle_click: TerminalMiddleClickAction,
+    /// Configurable terminal chords keyed by the 0.1 action names.
+    pub shortcuts: BTreeMap<String, String>,
     /// Whether a working agent's status dot pulses.
     pub status_motion: bool,
     /// Whether a turn that finishes in a background tab raises a notification.
@@ -207,7 +270,10 @@ impl Default for Prefs {
             terminal_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
             code_font_size: default_code_font_size(),
-            copy_on_select: false,
+            terminal_selection: TerminalSelectionAction::CopyAndClear,
+            terminal_right_click: TerminalRightClickAction::Paste,
+            terminal_middle_click: TerminalMiddleClickAction::None,
+            shortcuts: default_terminal_shortcuts(),
             status_motion: true,
             agent_notifications: true,
             remember_ssh_sessions: true,
@@ -259,6 +325,97 @@ impl Prefs {
     }
 }
 
+fn normalize_terminal_shortcuts(shortcuts: &mut BTreeMap<String, String>) {
+    let defaults = default_terminal_shortcuts();
+    if shortcuts.is_empty() {
+        *shortcuts = defaults;
+        return;
+    }
+    for (action, chord) in defaults {
+        shortcuts.entry(action).or_insert(chord);
+    }
+    shortcuts.retain(|action, _| TERMINAL_SHORTCUT_ACTIONS.contains(&action.as_str()));
+}
+
+pub fn set_terminal_shortcut(cx: &mut App, action: impl Into<String>, chord: impl Into<String>) {
+    let action = action.into();
+    let chord = chord.into();
+    update(cx, |prefs| {
+        prefs.shortcuts.insert(action, chord);
+    });
+}
+
+pub fn reset_terminal_shortcuts(cx: &mut App) {
+    update(cx, |prefs| {
+        prefs.shortcuts = default_terminal_shortcuts();
+    });
+}
+
+pub fn matching_terminal_shortcut<'a>(
+    shortcuts: &'a BTreeMap<String, String>,
+    keystroke: &gpui_kit::Keystroke,
+) -> Option<&'a str> {
+    shortcuts
+        .iter()
+        .filter(|(action, chord)| {
+            !chord.is_empty() && TERMINAL_SHORTCUT_ACTIONS.contains(&action.as_str())
+        })
+        .find_map(|(action, chord)| chord_matches(chord, keystroke).then_some(action.as_str()))
+}
+
+pub fn format_shortcut(keystroke: &gpui_kit::Keystroke) -> String {
+    let mut parts = Vec::new();
+    if keystroke.modifiers.control || keystroke.modifiers.platform {
+        parts.push("Ctrl".to_string());
+    }
+    if keystroke.modifiers.alt {
+        parts.push("Alt".to_string());
+    }
+    if keystroke.modifiers.shift {
+        parts.push("Shift".to_string());
+    }
+    let key = if keystroke.key.eq_ignore_ascii_case("space") {
+        "SPACE"
+    } else {
+        keystroke
+            .key_char
+            .as_deref()
+            .filter(|text| text.chars().count() == 1)
+            .unwrap_or(keystroke.key.as_str())
+    };
+    parts.push(key.to_uppercase());
+    parts.join("+")
+}
+
+fn chord_matches(chord: &str, keystroke: &gpui_kit::Keystroke) -> bool {
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    let mut key = "";
+    for part in chord.split('+') {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "cmd" | "command" | "meta" => ctrl = true,
+            "shift" => shift = true,
+            "alt" | "option" => alt = true,
+            _ => key = part,
+        }
+    }
+    if ctrl != (keystroke.modifiers.control || keystroke.modifiers.platform)
+        || shift != keystroke.modifiers.shift
+        || alt != keystroke.modifiers.alt
+    {
+        return false;
+    }
+    let key = key.to_ascii_lowercase();
+    let typed = keystroke.key.to_ascii_lowercase();
+    let character = keystroke
+        .key_char
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    key == typed || key == character
+}
+
 fn load() -> Prefs {
     let path = prefs_path();
     let Ok(bytes) = std::fs::read(&path) else {
@@ -268,13 +425,20 @@ fn load() -> Prefs {
         log::warn!("1.0 prefs: ignoring unreadable {}", path.display());
         return Prefs::default();
     };
+    let terminal_selection =
+        migrate_terminal_selection(persisted.terminal_selection, persisted.copy_on_select);
+    let mut shortcuts = persisted.shortcuts;
+    normalize_terminal_shortcuts(&mut shortcuts);
     Prefs {
         theme: crate::theme::normalize_id(&persisted.theme).into(),
         terminal_font_size: persisted.terminal_font_size.clamp(8.0, 32.0),
         terminal_font_family: persisted.terminal_font_family,
         ui_font_size: persisted.ui_font_size.clamp(11.0, 22.0),
         code_font_size: persisted.code_font_size.clamp(8.0, 32.0),
-        copy_on_select: persisted.copy_on_select,
+        terminal_selection,
+        terminal_right_click: persisted.terminal_right_click,
+        terminal_middle_click: persisted.terminal_middle_click,
+        shortcuts,
         status_motion: persisted.status_motion,
         agent_notifications: persisted.agent_notifications,
         remember_ssh_sessions: persisted.remember_ssh_sessions,
@@ -289,6 +453,17 @@ fn load() -> Prefs {
     }
 }
 
+fn migrate_terminal_selection(
+    current: Option<TerminalSelectionAction>,
+    legacy_copy_on_select: Option<bool>,
+) -> TerminalSelectionAction {
+    current.unwrap_or(match legacy_copy_on_select {
+        Some(true) => TerminalSelectionAction::CopyAndKeep,
+        Some(false) => TerminalSelectionAction::KeepOnly,
+        None => TerminalSelectionAction::CopyAndClear,
+    })
+}
+
 fn save(prefs: &Prefs) {
     let persisted = PersistedPrefs {
         theme: prefs.theme.to_string(),
@@ -296,7 +471,11 @@ fn save(prefs: &Prefs) {
         terminal_font_family: prefs.terminal_font_family.clone(),
         ui_font_size: prefs.ui_font_size,
         code_font_size: prefs.code_font_size,
-        copy_on_select: prefs.copy_on_select,
+        copy_on_select: None,
+        terminal_selection: Some(prefs.terminal_selection),
+        terminal_right_click: prefs.terminal_right_click,
+        terminal_middle_click: prefs.terminal_middle_click,
+        shortcuts: prefs.shortcuts.clone(),
         status_motion: prefs.status_motion,
         agent_notifications: prefs.agent_notifications,
         remember_ssh_sessions: prefs.remember_ssh_sessions,
@@ -331,6 +510,7 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Prefs)) {
     prefs.ui_font_size = prefs.ui_font_size.clamp(11.0, 22.0);
     prefs.code_font_size = prefs.code_font_size.clamp(8.0, 32.0);
     prefs.language = crate::i18n::normalize(&prefs.language).to_string();
+    normalize_terminal_shortcuts(&mut prefs.shortcuts);
     save(&prefs);
     crate::i18n::set_language(&prefs.language);
     apply_theme(&prefs, cx);
@@ -425,5 +605,105 @@ mod tests {
         let (width, height) = initial_window_size(&prefs, 1600.0, 1000.0);
         assert!(width <= 1600.0 && height <= 1000.0);
         assert!(width >= MIN_WINDOW_SIZE.0 && height >= MIN_WINDOW_SIZE.1);
+    }
+
+    fn keystroke(control: bool, shift: bool, key: &str) -> gpui_kit::Keystroke {
+        gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control,
+                shift,
+                ..Default::default()
+            },
+            key: key.to_string(),
+            key_char: None,
+        }
+    }
+
+    #[test]
+    fn fresh_terminal_defaults_match_the_01_policy() {
+        let prefs = Prefs::default();
+        assert_eq!(
+            prefs.terminal_selection,
+            TerminalSelectionAction::CopyAndClear
+        );
+        assert_eq!(prefs.terminal_right_click, TerminalRightClickAction::Paste);
+        assert_eq!(prefs.terminal_middle_click, TerminalMiddleClickAction::None);
+        assert_eq!(
+            prefs
+                .shortcuts
+                .get("terminal_beginning_of_line")
+                .map(String::as_str),
+            Some("Ctrl+A")
+        );
+        assert_eq!(
+            prefs
+                .shortcuts
+                .get("terminal_delete_to_start")
+                .map(String::as_str),
+            Some("Ctrl+U")
+        );
+    }
+
+    #[test]
+    fn legacy_copy_on_select_migrates_without_changing_behavior() {
+        assert_eq!(
+            migrate_terminal_selection(None, Some(true)),
+            TerminalSelectionAction::CopyAndKeep
+        );
+        assert_eq!(
+            migrate_terminal_selection(None, Some(false)),
+            TerminalSelectionAction::KeepOnly
+        );
+        assert_eq!(
+            migrate_terminal_selection(None, None),
+            TerminalSelectionAction::CopyAndClear
+        );
+        assert_eq!(
+            migrate_terminal_selection(Some(TerminalSelectionAction::CopyAndKeep), Some(false)),
+            TerminalSelectionAction::CopyAndKeep,
+            "the new explicit policy wins over the legacy boolean"
+        );
+    }
+
+    #[test]
+    fn terminal_shortcuts_match_modifiers_and_keys() {
+        let shortcuts = default_terminal_shortcuts();
+        assert_eq!(
+            matching_terminal_shortcut(&shortcuts, &keystroke(true, false, "c")),
+            None,
+            "plain Ctrl+C stays with the shell"
+        );
+        assert_eq!(
+            matching_terminal_shortcut(&shortcuts, &keystroke(true, true, "c")),
+            Some("terminal_copy")
+        );
+        assert_eq!(
+            matching_terminal_shortcut(&shortcuts, &keystroke(true, false, "u")),
+            Some("terminal_delete_to_start")
+        );
+    }
+
+    #[test]
+    fn a_rebound_terminal_shortcut_replaces_the_default_chord() {
+        let mut shortcuts = default_terminal_shortcuts();
+        shortcuts.insert("terminal_copy".to_string(), "Ctrl+Alt+C".to_string());
+        assert_eq!(
+            matching_terminal_shortcut(&shortcuts, &keystroke(true, true, "c")),
+            None,
+            "the old default no longer matches after rebinding"
+        );
+        let rebound = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control: true,
+                alt: true,
+                ..Default::default()
+            },
+            key: "c".to_string(),
+            key_char: None,
+        };
+        assert_eq!(
+            matching_terminal_shortcut(&shortcuts, &rebound),
+            Some("terminal_copy")
+        );
     }
 }

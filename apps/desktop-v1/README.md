@@ -23,7 +23,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 区域 | 实现 |
 |------|------|
 | 终端/分屏 | 真实本地 PTY（`cob-session`）；`cob-layout` 递归 pane 树支持左/右/上/下分屏、关闭、拖动分隔条、标题区拖动交换和 zoom；不可变 `Frame` 渲染（`cob-terminal-ui`） |
-| 输入 | 普通按键、方向键/功能键、IME 提交（走 `ElementInputHandler`）、Ctrl+Shift+V 粘贴、滚轮回滚 / alternate-screen 滚轮、FILES 行拖入终端插入绝对路径（本地/SSH 各自引号） |
+| 输入 | 普通按键、方向键/功能键、IME 提交（走 `ElementInputHandler`）、Tab/Shift+Tab 交给 shell 补全、可配置终端控制键（默认 Ctrl+Shift+C/V 复制粘贴，Ctrl+A/E/U/K/W/R/L/Y 交给 readline/PSReadLine）、命令历史后缀提示（右箭头接受）、滚轮回滚 / alternate-screen 滚轮、FILES 行拖入终端插入绝对路径（本地/SSH 各自引号） |
 | 工作区 | 本地目录列表，新建（输入路径）、切换、持久化到 `workspaces.json`；新安装默认打开用户主目录（`~`），不跟随启动目录；右键重命名/删除/分组/移动到新窗口；分组行可展开、新建工作区与解散；远程窗口的目录列表与布局存放在 `remote/<user>@<host>-<port>/` |
 | SSH / 远程 | “连接 SSH…” 有三处入口：侧栏头部 `+` 下拉、侧栏空白处右键、命令面板；表单支持主机/端口/用户名 + 密码、私钥或 OneKey 认证 + 信任新主机密钥；默认每台主机独立窗口，`multi_host_window` 开启时远程窗口可加入多台主机（侧栏主机行、后台状态点、断开/关闭全部/移动到新窗口）；远程窗口可从侧栏空白处、主机行右键或命令面板打开新的本地窗口；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态/暂存/diff、文件名与内容搜索；密码、私钥口令和 OneKey 经 DPAPI 保存，后台主机可自动重连，`last-session.json` 在下次启动恢复上次窗口 |
 | 标签页 | 新建 / 关闭 / 切换 / 重命名；终端标签默认取最低未占用数字（`1`、`2`…，与 0.x 一致），文件标签仍显示文件名；拖动标签换位（复用 KIT `Tab` 的 `on_drag` / `on_drop`，拖到尾部空白移到末尾）；关闭标签会结束对应 shell；本地进程退出后可“重新启动”，SSH 断线时终端显示断线提示，连续按两次 Enter 可用原配置重连 |
@@ -40,7 +40,7 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 | 关闭保护 | 脏标签可取消、不保存丢弃或保存后关闭；原生窗口关闭会扫描当前及后台工作区/主机的脏缓冲，列出文件，只有明确选择“不保存并退出”才关闭 |
 | 外部改动 | 切换标签 / 窗口激活时 `stat`；干净缓冲自动重载，脏缓冲给出“重新加载 / 保留编辑”；保存用 etag 复核，冲突给出“重新加载 / 强制保存” |
 | 命令面板 | gpui-kit `command::Command` + `CommandState`：查询过滤、方向键选择、Enter 执行、Esc 关闭均由组件处理 |
-| 设置 | gpui-kit `Settings`：多主题（石墨 / 晨雾 / 暮色 / 宣纸 / 纯黑 / 纯白，含界面 token 与终端 ANSI 调色板）、界面语言（中文 / English）、终端/界面/代码字号、Agent 状态动效与完成通知、连接（记住 SSH 会话、多主机窗口）、只读快捷键列表；修改立即保存并应用到已打开的终端 |
+| 设置 | gpui-kit `Settings`：多主题（石墨 / 晨雾 / 暮色 / 宣纸 / 纯黑 / 纯白，含界面 token 与终端 ANSI 调色板）、界面语言（中文 / English）、终端字体字号、选中/右键/中键动作、终端快捷键录制与全局只读快捷键、界面/代码字号、Agent 状态动效与完成通知、连接（记住 SSH 会话、多主机窗口）；修改立即保存并应用到已打开的终端 |
 | 多语言 | `rust-i18n` + `locales/ui.yml`（构建时嵌入）：应用文案与 gpui-kit 自带对话框/设置搜索/输入框 placeholder 一起切换；中文源文案即键，未翻译时回退为源文案；`locales_cover_every_ui_string` 防止漏翻 |
 | 帧预算 | 根渲染构造耗时按 300 帧统计 P95，超过 8 ms 自动关闭状态点脉动（进程级粘滞）；`COBDECK_FRAME_BUDGET=1` + `RUST_LOG=cobdeck_v1=debug` 输出滚动统计，`COBDECK_FRAME_TRACE=1` 每帧一行 |
 | 布局持久化 | `layouts.json` 按工作区保存 tab、分屏、比例、活动 pane、终端 cwd、编辑器路径和 Dock 宽度/可见性；损坏布局回退为空布局，不影响 `workspaces.json` |
@@ -205,8 +205,15 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 - **点击定位**：在 shell 正在读取的输入行上单击（无拖动、无修饰键）时发送 Left/Right，shell 把光标移到点击列；双击/三击/拖动/鼠标上报程序不触发。
 - **光标形状/闪烁**：按 `frame.cursor.shape` 绘制 Block/Underline/Beam，未聚焦 pane 画空心块；程序请求闪烁且 pane 聚焦时按 600 ms 周期重绘，稳定光标不重绘。
 - **复制即选**：设置“外观 → 复制即选”开启后，拖选、双击选词、三击选行结束时把文本放入剪贴板；单击仍只定位光标。
-- **字体与缩放**：设置“终端字体”从常用等宽字体中选择（默认跟随 gpui-kit 主题等宽字体）；`Ctrl+=`/`Ctrl+-`/`Ctrl+0` 与 `Ctrl+滚轮` 调整终端字号（运行期偏移，不写入设置，与 ELYTerminal 一致）。
+- **字体与缩放**：设置“终端字体”从常用等宽字体中选择，默认使用随程序内置的 CaskaydiaMono Nerd Font Mono；编辑器、Diff 与 Markdown 代码块也使用同一内置等宽字体。`Ctrl+=`/`Ctrl+-`/`Ctrl+0` 与 `Ctrl+滚轮` 调整终端字号（运行期偏移，不写入设置，与 ELYTerminal 一致）。
 - **验证**：`cargo test -p cob-terminal-ui`（19 项）、`cargo test -p cobdeck-v1`（48 项）、`cargo test -p cobdeck terminal_view`（35 项）、`cobdeck-v1` 严格 clippy、`check-layers` 通过；真实窗口在 PowerShell 提示行拖选后出现蓝色选区（`target\v1-p3-smoke\selected3.png`），`Ctrl+F` 输入 `PS` 后显示 `1/1` 且匹配文本高亮（`target\v1-p3-smoke4\crop.png`）。
+
+## 验证记录（2026-12-08，终端 0.1 交互对齐）
+
+- **键盘**：焦点在终端时由 `Terminal` key context 接管 Tab/Shift+Tab，分别发送 `\t` 和 `ESC[Z`，不再触发 Root 的焦点遍历；命令历史保存到 1.0 状态目录，输入前缀出现灰色后缀，右箭头接受当前行的有效建议，其他情况仍交给 shell。
+- **控制键**：终端快捷键页可录制 0.1 的复制、粘贴和 readline/PSReadLine 动作；默认保留 1.0 的 `Ctrl+Shift+C/V`，`Ctrl+A/E/U/K/W/R/L/Y` 继续发送对应控制字节。
+- **鼠标与选择**：选中动作支持复制并取消、复制并保留、仅保留；右键支持 Paste/CopyOrPaste/ShowMenu/None，中键支持 None/Paste/CopyOrPaste。程序启用鼠标上报时一律转发原始按钮，不执行本地动作。
+- **兼容与验证**：旧 `copy_on_select` 迁移为对应三态策略；`cargo test -p cobdeck-v1`（85 项）、`cargo test -p cob-history`（7 项）、`cargo test -p cob-term control_keys`、严格 clippy 与 fmt 通过。
 
 ### 真实窗口回归（2026-12-04）
 

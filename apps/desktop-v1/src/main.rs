@@ -8,11 +8,13 @@
 
 mod app;
 mod backend;
+mod command_history;
 mod connections;
 mod diff_pane;
 mod editor;
 mod editor_model;
 mod file_ops;
+mod fonts;
 mod frame_budget;
 mod i18n;
 mod image_cache;
@@ -90,6 +92,7 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx: &mut App| {
+            fonts::install(cx);
             gpui_kit::init(cx);
             prefs::install(cx);
             app::bind_keys(cx);

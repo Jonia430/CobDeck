@@ -130,6 +130,7 @@ pub fn bind_keys(cx: &mut App) {
             Some("MarkdownEditor"),
         ),
     ]);
+    crate::terminal_pane::bind_terminal_keys(cx);
 }
 
 // ---------------------------------------------------------------------------
@@ -1448,6 +1449,9 @@ pub struct DeckApp {
     /// entity owns the query, filtering and keyboard navigation.
     palette: Option<Entity<CommandState>>,
     settings_open: bool,
+    /// Terminal shortcut currently waiting for the next chord in Settings.
+    recording_shortcut: Option<String>,
+    _shortcut_interceptor: Option<Subscription>,
     /// The shell overlay currently shown in a gpui-kit `Dialog`. The booleans
     /// above say what the app is doing; this says which dialog is on screen,
     /// so opening another one closes it first and `close_overlays` never
@@ -2732,7 +2736,7 @@ impl DeckApp {
             .map(|host| vec![host.id()])
             .unwrap_or_default();
 
-        let app = Self {
+        let mut app = Self {
             workspaces,
             active_ws,
             spaces: HashMap::new(),
@@ -2770,6 +2774,8 @@ impl DeckApp {
             removed_layouts: Vec::new(),
             palette: None,
             settings_open: false,
+            recording_shortcut: None,
+            _shortcut_interceptor: None,
             shell_overlay: None,
             add_ws_open: false,
             add_ws_input: None,
@@ -2795,6 +2801,14 @@ impl DeckApp {
             motion_degraded: false,
             next_id: 1,
         };
+        let shortcut_app = cx.entity().downgrade();
+        app._shortcut_interceptor = Some(cx.intercept_keystrokes(move |event, _window, cx| {
+            let _ = shortcut_app.update(cx, |this, cx| {
+                if this.capture_shortcut_chord(&event.keystroke, cx) {
+                    cx.stop_propagation();
+                }
+            });
+        }));
         app.install_close_guard(window, cx);
         app
     }
@@ -6700,6 +6714,7 @@ impl DeckApp {
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
+        self.recording_shortcut = None;
         self.palette = None;
         self.add_ws_open = false;
         self.add_ws_input = None;
@@ -7391,6 +7406,7 @@ impl DeckApp {
 
     fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
+        self.recording_shortcut = None;
         self.palette = None;
         self.add_ws_open = false;
         self.add_ws_input = None;
@@ -7618,6 +7634,11 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !event.is_held && self.capture_shortcut_chord(&event.keystroke, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if event.keystroke.key == "escape"
             && (self.settings_open
                 || self.add_ws_open
@@ -7627,6 +7648,33 @@ impl DeckApp {
             self.close_overlays(window, cx);
             cx.stop_propagation();
         }
+    }
+
+    fn capture_shortcut_chord(
+        &mut self,
+        keystroke: &gpui_kit::Keystroke,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.settings_open {
+            return false;
+        }
+        let Some(action) = self.recording_shortcut.clone() else {
+            return false;
+        };
+        let key = keystroke.key.to_ascii_lowercase();
+        if key == "escape" {
+            self.recording_shortcut = None;
+        } else if matches!(key.as_str(), "backspace" | "delete") {
+            prefs::set_terminal_shortcut(cx, action, String::new());
+            self.recording_shortcut = None;
+        } else if keystroke.modifiers.control
+            || keystroke.modifiers.alt
+            || keystroke.modifiers.platform
+        {
+            prefs::set_terminal_shortcut(cx, action, prefs::format_shortcut(keystroke));
+            self.recording_shortcut = None;
+        }
+        self.recording_shortcut.is_some() || self.settings_open
     }
 
     /// Create or drop the status-dot entities for the current workspace and
@@ -9627,7 +9675,7 @@ impl DeckApp {
                 cx.background_executor()
                     .timer(TOOL_DOCK_TRANSITION_DURATION)
                     .await;
-                _ = hide_state.update(cx, |state, cx| {
+                hide_state.update(cx, |state, cx| {
                     if state.finish_hide(hide_request) {
                         cx.notify();
                     }
@@ -9793,7 +9841,10 @@ impl DeckApp {
             self.shell_overlay = None;
         }
         match overlay {
-            Overlay::Settings => self.settings_open = false,
+            Overlay::Settings => {
+                self.settings_open = false;
+                self.recording_shortcut = None;
+            }
             Overlay::Palette => self.palette = None,
             Overlay::AddWorkspace => {
                 self.add_ws_open = false;
@@ -9829,13 +9880,16 @@ impl DeckApp {
         }
     }
 
-    fn settings_card(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn settings_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .id("v1-settings-card")
             .occlude()
             .w_full()
             .h(px(600.0))
-            .child(settings_view())
+            .child(settings_view(
+                cx.entity().downgrade(),
+                self.recording_shortcut.clone(),
+            ))
     }
 
     /// The gpui-kit command palette: `CommandState` owns the query field,
@@ -10300,7 +10354,123 @@ impl DeckApp {
     }
 }
 
-fn settings_view() -> Settings {
+fn terminal_shortcut_item(
+    app: WeakEntity<DeckApp>,
+    action: &'static str,
+    label: impl Into<SharedString>,
+    recording: Option<&str>,
+) -> SettingItem {
+    let recording = recording.map(str::to_string);
+    SettingItem::new(
+        label,
+        SettingField::<SharedString>::render(move |_, _window, cx| {
+            let prefs = cx.global::<Prefs>();
+            let chord = prefs.shortcuts.get(action).cloned().unwrap_or_default();
+            let is_recording = recording.as_deref() == Some(action);
+            let conflict = !chord.is_empty()
+                && prefs
+                    .shortcuts
+                    .values()
+                    .filter(|other| other.eq_ignore_ascii_case(&chord))
+                    .count()
+                    > 1;
+            let display = if is_recording {
+                tr("按下快捷键…").to_string()
+            } else if chord.is_empty() {
+                tr("未绑定").to_string()
+            } else if conflict {
+                tr_args("{keys}（冲突）", &[("keys", chord)])
+            } else {
+                chord
+            };
+            let recorder = app.clone();
+            Button::new(SharedString::from(format!("v1-shortcut-{action}")))
+                .outline()
+                .small()
+                .w(px(160.0))
+                .label(display)
+                .on_click(move |_, window, cx| {
+                    let action = action.to_string();
+                    let _ = recorder.update(cx, |this, cx| {
+                        this.recording_shortcut = Some(action);
+                        window.focus(&this.root_focus, cx);
+                        cx.notify();
+                    });
+                })
+        }),
+    )
+    .keywords(["终端", "快捷键", "shortcut", action])
+}
+
+fn terminal_selection_options() -> Vec<(SharedString, SharedString)> {
+    vec![
+        (
+            SharedString::from("copy-and-clear"),
+            SharedString::from(tr("复制并取消选中")),
+        ),
+        (
+            SharedString::from("copy-and-keep"),
+            SharedString::from(tr("复制并保留选中")),
+        ),
+        (
+            SharedString::from("keep-only"),
+            SharedString::from(tr("仅保留选中")),
+        ),
+    ]
+}
+
+fn terminal_selection_id(action: prefs::TerminalSelectionAction) -> &'static str {
+    match action {
+        prefs::TerminalSelectionAction::CopyAndClear => "copy-and-clear",
+        prefs::TerminalSelectionAction::CopyAndKeep => "copy-and-keep",
+        prefs::TerminalSelectionAction::KeepOnly => "keep-only",
+    }
+}
+
+fn terminal_right_click_options() -> Vec<(SharedString, SharedString)> {
+    vec![
+        (SharedString::from("paste"), SharedString::from(tr("粘贴"))),
+        (
+            SharedString::from("copy-or-paste"),
+            SharedString::from(tr("有选中内容时复制，否则粘贴")),
+        ),
+        (
+            SharedString::from("show-menu"),
+            SharedString::from(tr("显示菜单")),
+        ),
+        (SharedString::from("none"), SharedString::from(tr("无操作"))),
+    ]
+}
+
+fn terminal_right_click_id(action: prefs::TerminalRightClickAction) -> &'static str {
+    match action {
+        prefs::TerminalRightClickAction::Paste => "paste",
+        prefs::TerminalRightClickAction::CopyOrPaste => "copy-or-paste",
+        prefs::TerminalRightClickAction::ShowMenu => "show-menu",
+        prefs::TerminalRightClickAction::None => "none",
+    }
+}
+
+fn terminal_middle_click_options() -> Vec<(SharedString, SharedString)> {
+    vec![
+        (SharedString::from("none"), SharedString::from(tr("无操作"))),
+        (SharedString::from("paste"), SharedString::from(tr("粘贴"))),
+        (
+            SharedString::from("copy-or-paste"),
+            SharedString::from(tr("有选中内容时复制，否则粘贴")),
+        ),
+    ]
+}
+
+fn terminal_middle_click_id(action: prefs::TerminalMiddleClickAction) -> &'static str {
+    match action {
+        prefs::TerminalMiddleClickAction::None => "none",
+        prefs::TerminalMiddleClickAction::Paste => "paste",
+        prefs::TerminalMiddleClickAction::CopyOrPaste => "copy-or-paste",
+    }
+}
+
+fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Settings {
     Settings::new("v1-settings")
         .page(
             SettingPage::new(tr("外观"))
@@ -10316,54 +10486,6 @@ fn settings_view() -> Settings {
                                 |cx| cx.global::<Prefs>().theme.clone(),
                                 |id, cx| {
                                     prefs::update(cx, |prefs| prefs.theme = id);
-                                },
-                            ),
-                        ),
-                        SettingItem::new(
-                            tr("终端字号"),
-                            SettingField::number_input(
-                                NumberFieldOptions {
-                                    min: 8.0,
-                                    max: 32.0,
-                                    step: 1.0,
-                                },
-                                |cx| cx.global::<Prefs>().terminal_font_size as f64,
-                                |value, cx| {
-                                    prefs::update(cx, |prefs| {
-                                        prefs.terminal_font_size = value as f32;
-                                    });
-                                },
-                            ),
-                        )
-                        .description(tr("只影响终端网格")),
-                        SettingItem::new(
-                            tr("终端字体"),
-                            SettingField::dropdown(
-                                terminal_font_options(),
-                                |cx| {
-                                    let family = &cx.global::<Prefs>().terminal_font_family;
-                                    if family.trim().is_empty() {
-                                        SharedString::from(SYSTEM_FONT)
-                                    } else {
-                                        SharedString::from(family.clone())
-                                    }
-                                },
-                                |name, cx| {
-                                    let value = if name.as_ref() == SYSTEM_FONT {
-                                        String::new()
-                                    } else {
-                                        name.to_string()
-                                    };
-                                    prefs::update(cx, |prefs| prefs.terminal_font_family = value);
-                                },
-                            ),
-                        ),
-                        SettingItem::new(
-                            tr("复制即选"),
-                            SettingField::switch(
-                                |cx| cx.global::<Prefs>().copy_on_select,
-                                |value, cx| {
-                                    prefs::update(cx, |prefs| prefs.copy_on_select = value);
                                 },
                             ),
                         ),
@@ -10403,6 +10525,122 @@ fn settings_view() -> Settings {
                         .description(tr("编辑器与 diff 的等宽字号")),
                     ]),
                 ),
+        )
+        .page(
+            SettingPage::new(tr("终端"))
+                .icon(IconName::SquareTerminal)
+                .description(tr("字体、选中复制、右键与中键行为"))
+                .group(
+                    SettingGroup::new().title(tr("字体")).items([
+                        SettingItem::new(
+                            tr("终端字号"),
+                            SettingField::number_input(
+                                NumberFieldOptions {
+                                    min: 8.0,
+                                    max: 32.0,
+                                    step: 1.0,
+                                },
+                                |cx| cx.global::<Prefs>().terminal_font_size as f64,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| {
+                                        prefs.terminal_font_size = value as f32;
+                                    });
+                                },
+                            ),
+                        )
+                        .description(tr("只影响终端网格")),
+                        SettingItem::new(
+                            tr("终端字体"),
+                            SettingField::dropdown(
+                                terminal_font_options(),
+                                |cx| {
+                                    let family = &cx.global::<Prefs>().terminal_font_family;
+                                    if family.trim().is_empty() {
+                                        SharedString::from(BUNDLED_FONT)
+                                    } else {
+                                        SharedString::from(family.clone())
+                                    }
+                                },
+                                |name, cx| {
+                                    let value = if name.as_ref() == BUNDLED_FONT {
+                                        String::new()
+                                    } else {
+                                        name.to_string()
+                                    };
+                                    prefs::update(cx, |prefs| prefs.terminal_font_family = value);
+                                },
+                            ),
+                        ),
+                    ]),
+                )
+                .group(SettingGroup::new().title(tr("选择与鼠标")).items([
+                    SettingItem::new(
+                        tr("选中内容时"),
+                        SettingField::dropdown(
+                            terminal_selection_options(),
+                            |cx| {
+                                SharedString::from(terminal_selection_id(
+                                    cx.global::<Prefs>().terminal_selection,
+                                ))
+                            },
+                            |value, cx| {
+                                let action = match value.as_ref() {
+                                    "copy-and-keep" => prefs::TerminalSelectionAction::CopyAndKeep,
+                                    "keep-only" => prefs::TerminalSelectionAction::KeepOnly,
+                                    _ => prefs::TerminalSelectionAction::CopyAndClear,
+                                };
+                                prefs::update(cx, |prefs| {
+                                    prefs.terminal_selection = action;
+                                });
+                            },
+                        ),
+                    ),
+                    SettingItem::new(
+                        tr("右键"),
+                        SettingField::dropdown(
+                            terminal_right_click_options(),
+                            |cx| {
+                                SharedString::from(terminal_right_click_id(
+                                    cx.global::<Prefs>().terminal_right_click,
+                                ))
+                            },
+                            |value, cx| {
+                                let action = match value.as_ref() {
+                                    "copy-or-paste" => prefs::TerminalRightClickAction::CopyOrPaste,
+                                    "show-menu" => prefs::TerminalRightClickAction::ShowMenu,
+                                    "none" => prefs::TerminalRightClickAction::None,
+                                    _ => prefs::TerminalRightClickAction::Paste,
+                                };
+                                prefs::update(cx, |prefs| {
+                                    prefs.terminal_right_click = action;
+                                });
+                            },
+                        ),
+                    ),
+                    SettingItem::new(
+                        tr("中键"),
+                        SettingField::dropdown(
+                            terminal_middle_click_options(),
+                            |cx| {
+                                SharedString::from(terminal_middle_click_id(
+                                    cx.global::<Prefs>().terminal_middle_click,
+                                ))
+                            },
+                            |value, cx| {
+                                let action = match value.as_ref() {
+                                    "paste" => prefs::TerminalMiddleClickAction::Paste,
+                                    "copy-or-paste" => {
+                                        prefs::TerminalMiddleClickAction::CopyOrPaste
+                                    }
+                                    _ => prefs::TerminalMiddleClickAction::None,
+                                };
+                                prefs::update(cx, |prefs| {
+                                    prefs.terminal_middle_click = action;
+                                });
+                            },
+                        ),
+                    ),
+                ])),
         )
         .page(
             SettingPage::new(crate::i18n::tr("语言"))
@@ -10492,7 +10730,7 @@ fn settings_view() -> Settings {
         .page(
             SettingPage::new(tr("快捷键"))
                 .icon(IconName::Command)
-                .description(tr("只读列表；绑定在 app::bind_keys"))
+                .description(tr("全局快捷键只读；终端快捷键可录制"))
                 .group(SettingGroup::new().title(tr("全局")).items([
                     shortcut_item(tr("命令面板"), "Ctrl+Shift+P"),
                     shortcut_item(tr("设置"), "Ctrl+Shift+O"),
@@ -10509,6 +10747,78 @@ fn settings_view() -> Settings {
                     shortcut_item(tr("终端缩放复位"), "Ctrl+0"),
                     shortcut_item(tr("保存（编辑器内）"), "Ctrl+S"),
                     shortcut_item(tr("切换 Markdown 预览"), "Ctrl+Shift+V"),
+                ]))
+                .group(SettingGroup::new().title(tr("终端")).items([
+                    terminal_shortcut_item(
+                        app.clone(),
+                        "terminal_copy",
+                        tr("复制"),
+                        recording.as_deref(),
+                    ),
+                    terminal_shortcut_item(
+                        app.clone(),
+                        "terminal_paste",
+                        tr("粘贴"),
+                        recording.as_deref(),
+                    ),
+                    terminal_shortcut_item(
+                        app.clone(),
+                        "terminal_beginning_of_line",
+                        tr("移到行首"),
+                        recording.as_deref(),
+                    ),
+                    terminal_shortcut_item(
+                        app.clone(),
+                        "terminal_end_of_line",
+                        tr("移到行尾"),
+                        recording.as_deref(),
+                    ),
+                    terminal_shortcut_item(
+                        app.clone(),
+                        "terminal_delete_to_start",
+                        tr("删除到行首"),
+                        recording.as_deref(),
+                    ),
+                    terminal_shortcut_item(
+                        app.clone(),
+                        "terminal_delete_to_end",
+                        tr("删除到行尾"),
+                        recording.as_deref(),
+                    ),
+                    terminal_shortcut_item(
+                        app.clone(),
+                        "terminal_delete_word",
+                        tr("删除前一个词"),
+                        recording.as_deref(),
+                    ),
+                    terminal_shortcut_item(
+                        app.clone(),
+                        "terminal_reverse_search",
+                        tr("反向搜索历史"),
+                        recording.as_deref(),
+                    ),
+                    terminal_shortcut_item(
+                        app.clone(),
+                        "terminal_clear_screen",
+                        tr("清屏"),
+                        recording.as_deref(),
+                    ),
+                    terminal_shortcut_item(
+                        app,
+                        "terminal_yank",
+                        tr("粘贴已删除文本"),
+                        recording.as_deref(),
+                    ),
+                    SettingItem::new(
+                        tr("恢复默认终端快捷键"),
+                        SettingField::<SharedString>::render(|_, _, _cx| {
+                            Button::new("v1-reset-terminal-shortcuts")
+                                .outline()
+                                .small()
+                                .label(tr("恢复默认"))
+                                .on_click(|_, _, cx| prefs::reset_terminal_shortcuts(cx))
+                        }),
+                    ),
                 ])),
         )
 }
@@ -10526,7 +10836,7 @@ fn default_local_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-const SYSTEM_FONT: &str = "系统默认";
+const BUNDLED_FONT: &str = "内置 Nerd Font";
 
 /// Theme choices for the settings dropdown: the id is the persisted value and
 /// the label follows the interface language. Theme names are package data, not
@@ -10570,11 +10880,11 @@ fn terminal_font_options() -> Vec<(SharedString, SharedString)> {
         "Iosevka",
         "SF Mono",
     ];
-    std::iter::once(SYSTEM_FONT)
+    std::iter::once(BUNDLED_FONT)
         .chain(FONTS.iter().copied())
         .map(|font| {
             // The value stays the sentinel; only the label is localized.
-            let label = if font == SYSTEM_FONT {
+            let label = if font == BUNDLED_FONT {
                 tr(font)
             } else {
                 font.to_string()

@@ -208,6 +208,7 @@ impl ThemePackage {
             if let Some(highlight) = highlight {
                 theme.highlight_theme = highlight;
             }
+            theme.mono_font_family = crate::fonts::family();
             theme.font_size = px(ui_font_size);
             theme.mono_font_size = px(code_font_size);
         });

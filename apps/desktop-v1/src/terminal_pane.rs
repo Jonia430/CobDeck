@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cob_agent::{SessionStatus, resolve_registry};
+use cob_history::CommandSuggestion;
 use cob_session::{ProcessActivity, SessionConfig, SessionEvent, SessionHandle, spawn_local};
 use cob_ssh::{SshConfig, SshControl};
 use cob_term::{
@@ -34,17 +35,92 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     label::Label,
+    menu::{PopupMenu, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
-    ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, Font, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollDelta,
-    ScrollEvent, SharedString, UTF16Selection, Window, WindowId, canvas, div, px, relative,
+    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, DismissEvent, DispatchPhase,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font,
+    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, UTF16Selection, Window, WindowId,
+    anchored, canvas, deferred, div, px, relative,
 };
 
+use crate::command_history::CommandHistoryStore;
 use crate::i18n::{tr, tr_args};
+use crate::prefs::{
+    self, Prefs, TerminalMiddleClickAction, TerminalRightClickAction, TerminalSelectionAction,
+};
+
+gpui_kit::actions!(terminal, [TerminalTab, TerminalTabPrev]);
+
+pub fn bind_terminal_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", TerminalTab, Some("Terminal")),
+        KeyBinding::new("shift-tab", TerminalTabPrev, Some("Terminal")),
+    ]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalCommand {
+    Copy,
+    Paste,
+    BeginningOfLine,
+    EndOfLine,
+    DeleteToStart,
+    DeleteToEnd,
+    DeleteWord,
+    ReverseSearch,
+    ClearScreen,
+    Yank,
+}
+
+impl TerminalCommand {
+    fn from_shortcut(action: &str) -> Option<Self> {
+        match action {
+            "terminal_copy" => Some(Self::Copy),
+            "terminal_paste" => Some(Self::Paste),
+            "terminal_beginning_of_line" => Some(Self::BeginningOfLine),
+            "terminal_end_of_line" => Some(Self::EndOfLine),
+            "terminal_delete_to_start" => Some(Self::DeleteToStart),
+            "terminal_delete_to_end" => Some(Self::DeleteToEnd),
+            "terminal_delete_word" => Some(Self::DeleteWord),
+            "terminal_reverse_search" => Some(Self::ReverseSearch),
+            "terminal_clear_screen" => Some(Self::ClearScreen),
+            "terminal_yank" => Some(Self::Yank),
+            _ => None,
+        }
+    }
+
+    fn control_key(self) -> Option<char> {
+        match self {
+            Self::Copy | Self::Paste => None,
+            Self::BeginningOfLine => Some('a'),
+            Self::EndOfLine => Some('e'),
+            Self::DeleteToStart => Some('u'),
+            Self::DeleteToEnd => Some('k'),
+            Self::DeleteWord => Some('w'),
+            Self::ReverseSearch => Some('r'),
+            Self::ClearScreen => Some('l'),
+            Self::Yank => Some('y'),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuxClickAction {
+    None,
+    Copy,
+    Paste,
+    ShowMenu,
+}
+
+struct TerminalContextMenu {
+    menu: Entity<PopupMenu>,
+    position: Point<Pixels>,
+    _dismiss: gpui_kit::Subscription,
+}
 
 /// Signal to the shell: the pane's title/status changed, the process exited,
 /// or an agent turn finished while the pane was not being looked at.
@@ -160,6 +236,11 @@ pub struct TerminalPane {
     search_index: usize,
     /// The pane is painted in the active tab of the active workspace.
     visible: bool,
+    history: Arc<CommandHistoryStore>,
+    input: InputLine,
+    suggestion: Option<CommandSuggestion>,
+    last_frame_at: Instant,
+    context_menu: Option<TerminalContextMenu>,
     /// Last observed `finished_unread`, so the Finished event fires once per
     /// turn rather than on every wake.
     finished_unread: bool,
@@ -180,6 +261,7 @@ impl TerminalPane {
         let events = Self::events_task(&session, cx);
         let blink = Self::blink_task(cx);
         let base_title = SharedString::from(session.label().to_string());
+        let history = CommandHistoryStore::load(prefs::local_history_path());
         Self {
             session: Some(session),
             transport: Transport::Local { cwd },
@@ -214,6 +296,11 @@ impl TerminalPane {
             connect_error: None,
             remote_reconnect: RemoteReconnect::default(),
             visible: false,
+            history,
+            input: InputLine::default(),
+            suggestion: None,
+            last_frame_at: Instant::now(),
+            context_menu: None,
             finished_unread: false,
             _task: task,
             _events_task: Some(events),
@@ -230,6 +317,11 @@ impl TerminalPane {
         font_size: Pixels,
         palette: cob_term::Palette,
     ) -> Self {
+        let history = CommandHistoryStore::load(prefs::remote_history_path(
+            &config.user,
+            &config.host,
+            config.port,
+        ));
         let transport = Transport::Remote { config, start_dir };
         let base_title = SharedString::from(match &transport {
             Transport::Remote { config, .. } => config.label(),
@@ -271,6 +363,11 @@ impl TerminalPane {
             connect_error: None,
             remote_reconnect: RemoteReconnect::default(),
             visible: false,
+            history,
+            input: InputLine::default(),
+            suggestion: None,
+            last_frame_at: Instant::now(),
+            context_menu: None,
             finished_unread: false,
             _task: task,
             _events_task: None,
@@ -288,6 +385,11 @@ impl TerminalPane {
         font_size: Pixels,
         palette: cob_term::Palette,
     ) -> Self {
+        let history = CommandHistoryStore::load(prefs::remote_history_path(
+            &config.user,
+            &config.host,
+            config.port,
+        ));
         let control = session.control.clone();
         let handle = Arc::new(session.terminal);
         handle.set_palette(palette);
@@ -333,6 +435,11 @@ impl TerminalPane {
             connect_error: None,
             remote_reconnect: RemoteReconnect::default(),
             visible: false,
+            history,
+            input: InputLine::default(),
+            suggestion: None,
+            last_frame_at: Instant::now(),
+            context_menu: None,
             finished_unread: false,
             _task: task,
             _events_task: Some(events),
@@ -1111,7 +1218,7 @@ impl TerminalPane {
         {
             self.move_caret_to(row, col, right_half);
         }
-        self.copy_selection_if_configured(cx);
+        self.finish_selection(cx);
         // A single-cell selection is only the press anchor, never text the
         // user asked to keep.
         if single && self.selection.take().is_some() {
@@ -1132,28 +1239,13 @@ impl TerminalPane {
         }
         self.selecting = false;
         self.click_cell = None;
-        self.copy_selection_if_configured(cx);
+        self.finish_selection(cx);
         if self
             .selection
             .is_some_and(|selection| selection.start == selection.end)
             && self.selection.take().is_some()
         {
             cx.notify();
-        }
-    }
-
-    /// Copy-on-select: finishing a drag, word or line selection places its
-    /// text on the clipboard when the setting is on.
-    fn copy_selection_if_configured(&self, cx: &mut Context<Self>) {
-        if !cx.global::<crate::prefs::Prefs>().copy_on_select {
-            return;
-        }
-        let text = self
-            .frame
-            .as_deref()
-            .and_then(|frame| copyable_selection_text(frame, self.selection));
-        if let Some(text) = text {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
@@ -1179,6 +1271,8 @@ impl TerminalPane {
         if let Some(session) = &self.session {
             session.write_pointer(bytes);
         }
+        self.input.forget();
+        self.suggestion = None;
     }
 
     fn on_aux_mouse_down(
@@ -1195,24 +1289,86 @@ impl TerminalPane {
             .as_ref()
             .map(|frame| frame.modes)
             .unwrap_or_default();
-        if !modes.mouse_reporting() {
+        if modes.mouse_reporting() {
+            let Some((row, col, _)) = self.hit_cell(event.position) else {
+                return;
+            };
+            if let Some(session) = &self.session
+                && let Some(bytes) = encode_mouse(
+                    button,
+                    MouseKind::Press,
+                    col as u16,
+                    row as u16,
+                    translate_modifiers(event.modifiers),
+                    modes,
+                )
+            {
+                session.write_pointer(bytes);
+            }
+            cx.stop_propagation();
             return;
         }
-        let Some((row, col, _)) = self.hit_cell(event.position) else {
-            return;
-        };
-        if let Some(session) = &self.session
-            && let Some(bytes) = encode_mouse(
-                button,
-                MouseKind::Press,
-                col as u16,
-                row as u16,
-                translate_modifiers(event.modifiers),
-                modes,
+        let selection_has_text = self
+            .frame
+            .as_deref()
+            .and_then(|frame| copyable_selection_text(frame, self.selection))
+            .is_some();
+        let prefs = cx.global::<Prefs>();
+        let action = local_aux_click_action(
+            button,
+            false,
+            prefs.terminal_right_click,
+            prefs.terminal_middle_click,
+            selection_has_text,
+        );
+        match action {
+            AuxClickAction::None => {}
+            AuxClickAction::Copy => {
+                self.copy_visible(cx);
+                cx.notify();
+            }
+            AuxClickAction::Paste => self.paste_clipboard(cx),
+            AuxClickAction::ShowMenu => {
+                self.show_context_menu(event.position, window, cx);
+            }
+        }
+        cx.stop_propagation();
+    }
+
+    fn show_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entity = cx.entity();
+        let has_selection = self.selection.is_some();
+        let copy_entity = entity.clone();
+        let paste_entity = entity.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            menu.item(
+                PopupMenuItem::new(tr("复制"))
+                    .disabled(!has_selection)
+                    .on_click(move |_, _, cx| {
+                        copy_entity.update(cx, |this, cx| this.copy_visible(cx));
+                    }),
             )
-        {
-            session.write_pointer(bytes);
-        }
+            .item(PopupMenuItem::new(tr("粘贴")).on_click(move |_, _, cx| {
+                paste_entity.update(cx, |this, cx| this.paste_clipboard(cx));
+            }))
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        let dismiss = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+            this.context_menu = None;
+            window.focus(&this.focus, cx);
+            cx.notify();
+        });
+        self.context_menu = Some(TerminalContextMenu {
+            menu,
+            position,
+            _dismiss: dismiss,
+        });
+        cx.notify();
     }
 
     fn on_aux_mouse_up(
@@ -1249,6 +1405,7 @@ impl TerminalPane {
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = true;
+        self.suggestion = None;
         self.focus.focus(window, cx);
         if !self.search_query.is_empty() {
             self.request_search(cx);
@@ -1262,6 +1419,7 @@ impl TerminalPane {
         self.search_matches.clear();
         self.search_index = 0;
         self.selection = None;
+        self.suggestion = None;
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -1410,6 +1568,12 @@ impl TerminalPane {
         };
         if let Some(frame) = session.frames().take() {
             self.frame = Some(frame);
+            self.last_frame_at = Instant::now();
+        }
+        if self.suggestion.is_some()
+            && (!self.shell_input_allowed() || self.shell_draws_prediction())
+        {
+            self.suggestion = None;
         }
         if let Some(frame) = self.frame.as_ref() {
             self.note_focus_mode(frame.modes.focus_events);
@@ -1437,6 +1601,10 @@ impl TerminalPane {
         self.search_index = 0;
         self.reported_focus = None;
         self.focus_events_on = false;
+        self.input.reset();
+        self.suggestion = None;
+        self.context_menu = None;
+        self.last_frame_at = Instant::now();
         self.last_grid.set(None);
         *self.paint_cache.borrow_mut() = TerminalPaintCache::default();
         match self.transport.clone() {
@@ -1471,6 +1639,324 @@ impl TerminalPane {
         }
     }
 
+    fn shell_input_blocker(&self) -> Option<&'static str> {
+        if self.exit.is_some() {
+            return Some("the process exited");
+        }
+        if !self.ime_preedit.is_empty() {
+            return Some("an IME composition is active");
+        }
+        let Some(frame) = self.frame.as_ref() else {
+            return Some("no frame yet");
+        };
+        if frame.modes.alternate_screen {
+            return Some("a full-screen program owns the terminal");
+        }
+        if frame.modes.mouse_reporting() {
+            return Some("the program reports mouse events");
+        }
+        let Some(session) = &self.session else {
+            return Some("no session");
+        };
+        if agent_owns_screen(&session.meta()) {
+            return Some("the agent UI is on screen");
+        }
+        if child_process_owns_terminal(session.process_activity()) {
+            return Some("a child process is using the terminal");
+        }
+        None
+    }
+
+    fn shell_input_allowed(&self) -> bool {
+        self.shell_input_blocker().is_none()
+    }
+
+    fn note_input_start(&mut self) {
+        if self.input.active {
+            return;
+        }
+        self.history.refresh_file();
+        if let Some(session) = &self.session {
+            session.refresh_process_activity();
+        }
+        let idle = self.last_frame_at.elapsed() >= Duration::from_millis(40);
+        let anchor = idle
+            .then_some(self.frame.as_ref())
+            .flatten()
+            .filter(|frame| frame.cursor.visible && frame.display_offset == 0)
+            .map(|frame| (frame.cursor.row, frame.cursor.col));
+        self.input.begin(anchor);
+    }
+
+    fn frame_input_line(&self) -> Option<String> {
+        let frame = self.frame.as_ref()?;
+        if frame.display_offset != 0 || !frame.cursor.visible {
+            return None;
+        }
+        line_from_frame(frame, self.input.anchor?)
+    }
+
+    fn cursor_at_line_end(&self) -> bool {
+        let Some(frame) = self.frame.as_ref() else {
+            return false;
+        };
+        frame.blank_from(frame.cursor.row as usize, frame.cursor.col as usize + 1)
+    }
+
+    fn shell_draws_prediction(&self) -> bool {
+        let Some(frame) = self.frame.as_ref() else {
+            return false;
+        };
+        frame.display_offset == 0
+            && frame.cursor.visible
+            && !frame.blank_from(frame.cursor.row as usize, frame.cursor.col as usize)
+    }
+
+    fn current_line(&mut self) -> Option<String> {
+        if let Some(line) = self.input.text_at_end() {
+            return Some(line.to_string());
+        }
+        if !self.cursor_at_line_end() {
+            return None;
+        }
+        let line = self.frame_input_line()?;
+        self.input.adopt(&line);
+        Some(line)
+    }
+
+    fn confirmed_line(&mut self) -> Option<String> {
+        if let Some(line) = self.input.known() {
+            return Some(line.to_string());
+        }
+        if !self.cursor_at_line_end() {
+            return None;
+        }
+        self.frame_input_line()
+    }
+
+    fn refresh_suggestion(&mut self) {
+        if !self.shell_input_allowed() {
+            self.suggestion = None;
+            return;
+        }
+        let Some(line) = self.current_line() else {
+            self.suggestion = None;
+            return;
+        };
+        if line.trim().is_empty() {
+            self.suggestion = None;
+            return;
+        }
+        self.suggestion = self
+            .history
+            .cached_suggestion(&line)
+            .and_then(|command| CommandSuggestion::new(command, &line));
+    }
+
+    fn accept_suggestion(&mut self) -> bool {
+        let Some(suggestion) = self.suggestion.take() else {
+            return false;
+        };
+        if !self.shell_input_allowed() || self.shell_draws_prediction() {
+            return false;
+        }
+        let Some(line) = self.confirmed_line() else {
+            return false;
+        };
+        let Some(command) = accepted_suggestion(&suggestion, &line) else {
+            return false;
+        };
+        let command = command.to_string();
+        self.replace_line(&line, &command);
+        true
+    }
+
+    fn replace_line(&mut self, current: &str, new: &str) {
+        if current == new {
+            return;
+        }
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        let Some(backspace) = encode_key(Key::Backspace, Modifiers::NONE, modes) else {
+            return;
+        };
+        let mut bytes = Vec::with_capacity(backspace.len() * current.chars().count());
+        for _ in 0..current.chars().count() {
+            bytes.extend_from_slice(&backspace);
+        }
+        if let Some(session) = &self.session {
+            session.write(bytes);
+            session.write_text(new);
+        }
+        self.input.set(new);
+        self.input.active = true;
+        self.suggestion = None;
+    }
+
+    fn record_pending_command(&mut self) {
+        if let Some(reason) = self.shell_input_blocker() {
+            log::debug!("history record: skipped ({reason})");
+        } else if let Some(line) = self.confirmed_line() {
+            log::debug!("history record: {line:?}");
+            self.history.record(&line);
+        }
+        self.input.reset();
+        self.suggestion = None;
+    }
+
+    fn track_input_edit(&mut self, key: Key, mods: Modifiers) {
+        let plain = !mods.ctrl && !mods.alt && !mods.meta;
+        match key {
+            Key::Tab => self.input.forget(),
+            Key::Enter | Key::Escape => {}
+            Key::Backspace if plain => self.input.backspace(),
+            Key::Delete if plain => self.input.delete(),
+            Key::Left if plain => self.input.left(),
+            Key::Right if plain => {
+                if self.input.at_end() {
+                    self.input.forget();
+                } else {
+                    self.input.right();
+                }
+            }
+            Key::Home if plain => self.input.home(),
+            Key::End if plain => {
+                if self.input.at_end() {
+                    self.input.forget();
+                } else {
+                    self.input.end();
+                }
+            }
+            Key::Char('a') if mods.ctrl && !mods.alt => self.input.home(),
+            Key::Char('e') if mods.ctrl && !mods.alt => self.input.end(),
+            Key::Char('k') if mods.ctrl && !mods.alt => self.input.kill_to_end(),
+            Key::Char('u') if mods.ctrl && !mods.alt => self.input.kill_to_start(),
+            Key::Char('w') if mods.ctrl && !mods.alt => self.input.kill_word(),
+            Key::Char('c') if mods.ctrl => self.input.reset(),
+            Key::Char('l') if mods.ctrl => {
+                self.input.clear_anchor();
+                self.suggestion = None;
+            }
+            Key::Char(ch) if plain && !ch.is_control() => {
+                let mut buf = [0u8; 4];
+                self.input.insert(ch.encode_utf8(&mut buf));
+            }
+            _ => self.input.forget(),
+        }
+    }
+
+    fn execute_command(&mut self, command: TerminalCommand, cx: &mut Context<Self>) {
+        match command {
+            TerminalCommand::Copy => self.copy_visible(cx),
+            TerminalCommand::Paste => self.paste_clipboard(cx),
+            command => {
+                if let Some(key) = command.control_key() {
+                    self.write_control_key(key, cx);
+                }
+            }
+        }
+    }
+
+    fn write_control_key(&mut self, key: char, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        let Some(bytes) = encode_key(Key::Char(key), Modifiers::ctrl(), modes) else {
+            return;
+        };
+        self.note_input_start();
+        self.suggestion = None;
+        self.track_input_edit(Key::Char(key), Modifiers::ctrl());
+        session.write(bytes);
+        self.selection = None;
+        if !recalls_shell_history(Key::Char(key), Modifiers::ctrl()) {
+            self.refresh_suggestion();
+        }
+        cx.notify();
+    }
+
+    fn copy_visible(&mut self, cx: &mut Context<Self>) {
+        let Some(frame) = self.frame.as_deref() else {
+            return;
+        };
+        let text = match self.selection {
+            Some(selection) => selected_text(frame, selection),
+            None => Some(frame.visible_text()),
+        };
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        self.selection = None;
+        self.input.forget();
+        if let Some(session) = &self.session {
+            session.paste(text);
+        }
+        self.refresh_suggestion();
+        cx.notify();
+    }
+
+    fn finish_selection(&mut self, cx: &mut Context<Self>) {
+        let had_selection = self.selection.is_some();
+        let selection_has_text = self
+            .frame
+            .as_deref()
+            .and_then(|frame| copyable_selection_text(frame, self.selection))
+            .is_some();
+        let action = cx.global::<Prefs>().terminal_selection;
+        if selection_copies_on_release(action, selection_has_text) {
+            self.copy_visible(cx);
+        }
+        if !selection_keeps_after_release(action, selection_has_text) {
+            self.selection = None;
+        }
+        if had_selection && self.selection.is_none() {
+            cx.notify();
+        }
+    }
+
+    fn on_terminal_tab(&mut self, shift: bool, cx: &mut Context<Self>) {
+        if self.search_open || self.remote_session_ended() {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        let mods = Modifiers {
+            shift,
+            ..Modifiers::NONE
+        };
+        if let Some(bytes) = encode_key(Key::Tab, mods, modes) {
+            self.note_input_start();
+            self.input.forget();
+            self.suggestion = None;
+            session.write(bytes);
+            self.selection = None;
+        }
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // A key the IME owns never arrives here; typed text reaches the pane
         // through `ElementInputHandler` below. Enter also arrives with
@@ -1496,11 +1982,6 @@ impl TerminalPane {
             meta: keystroke.modifiers.platform,
         };
 
-        if mods.ctrl && !mods.shift && !mods.alt && !mods.meta && keystroke.key == "f" {
-            self.open_search(window, cx);
-            cx.stop_propagation();
-            return;
-        }
         // While the search bar is open it owns the keyboard: typed text reaches
         // `replace_text_in_range` through WM_CHAR, and everything else is
         // navigation instead of shell input.
@@ -1572,25 +2053,23 @@ impl TerminalPane {
             return;
         };
 
-        // Ctrl+Shift+V: paste. Plain Ctrl+V stays with the shell because
-        // readline uses it for quoted insert.
-        if mods.ctrl && mods.shift && keystroke.key == "v" {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                session.paste(text);
+        let configured_action = {
+            let prefs = cx.global::<Prefs>();
+            prefs::matching_terminal_shortcut(&prefs.shortcuts, keystroke).map(str::to_string)
+        };
+        if let Some(action) = configured_action {
+            if event.is_held {
+                cx.stop_propagation();
+                return;
+            }
+            if let Some(command) = TerminalCommand::from_shortcut(&action) {
+                self.execute_command(command, cx);
             }
             cx.stop_propagation();
             return;
         }
-        // Ctrl+Shift+C: copy the selection. The chord is consumed so it cannot
-        // reach the shell as Ctrl+C.
-        if mods.ctrl && mods.shift && keystroke.key == "c" {
-            let text = self.frame.as_deref().and_then(|frame| {
-                self.selection
-                    .and_then(|selection| selected_text(frame, selection))
-            });
-            if let Some(text) = text {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
+        if mods.ctrl && !mods.shift && !mods.alt && !mods.meta && keystroke.key == "f" {
+            self.open_search(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -1606,6 +2085,13 @@ impl TerminalPane {
             .map(|frame| frame.modes)
             .unwrap_or_default();
 
+        let plain = !(mods.shift || mods.ctrl || mods.alt || mods.meta);
+        if keystroke.key == "right" && plain && self.accept_suggestion() {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         // While scrolled into scrollback the navigation keys move the view.
         let scrolled = self
             .frame
@@ -1617,7 +2103,6 @@ impl TerminalPane {
                 .as_ref()
                 .map(|frame| i32::from(frame.rows))
                 .unwrap_or(1);
-            let plain = !(mods.shift || mods.ctrl || mods.alt || mods.meta);
             if plain {
                 match keystroke.key.as_str() {
                     "up" => {
@@ -1657,10 +2142,18 @@ impl TerminalPane {
         let Some((key, mods)) = translate_key(keystroke) else {
             return;
         };
+        self.note_input_start();
+        if key == Key::Enter && !mods.alt && !mods.ctrl {
+            self.record_pending_command();
+        }
+        self.track_input_edit(key, mods);
         let had_selection = self.selection.is_some();
         if let Some(bytes) = encode_key(key, mods, modes) {
             session.write(bytes);
             self.selection = None;
+            if key != Key::Enter && key != Key::Tab && !recalls_shell_history(key, mods) {
+                self.refresh_suggestion();
+            }
             if had_selection {
                 cx.notify();
             }
@@ -1832,7 +2325,10 @@ impl Render for TerminalPane {
             behind: None,
             cache: self.paint_cache.clone(),
             ime_preedit: None,
-            suggestion: None,
+            suggestion: self
+                .suggestion
+                .as_ref()
+                .map(|suggestion| suggestion.suffix().to_string()),
         };
 
         // The thumb is read from the live frame; the terminal element owns the
@@ -1882,14 +2378,30 @@ impl Render for TerminalPane {
         let exited = self.exit;
         let remote_ended = self.remote_session_ended();
         let reconnect_armed = self.remote_reconnect.armed();
+        let context_menu = self.context_menu.as_ref().map(|menu| {
+            deferred(
+                anchored()
+                    .position(menu.position)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(menu.menu.clone()),
+            )
+            .with_priority(gpui_kit::base::POPUP_PRIORITY)
+        });
 
         div()
             .size_full()
             .relative()
             .overflow_hidden()
             .track_focus(&self.focus)
+            .key_context("Terminal")
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(|this, _: &TerminalTab, _, cx| {
+                this.on_terminal_tab(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TerminalTabPrev, _, cx| {
+                this.on_terminal_tab(true, cx);
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1995,6 +2507,7 @@ impl Render for TerminalPane {
                 .inset_0(),
             )
             .when_some(scrollbar, |this, bar| this.child(bar))
+            .children(context_menu)
             .children(self.search_open.then(|| self.search_card(cx)))
             .children(bell.then(|| div().absolute().inset_0().border_1().border_color(accent)))
             .children((!preedit.is_empty()).then(|| {
@@ -2152,9 +2665,10 @@ impl EntityInputHandler for TerminalPane {
             cx.notify();
             return;
         }
-        if !text.is_empty()
-            && let Some(session) = &self.session
-        {
+        if !text.is_empty() {
+            let Some(session) = self.session.clone() else {
+                return;
+            };
             if self
                 .frame
                 .as_ref()
@@ -2162,9 +2676,20 @@ impl EntityInputHandler for TerminalPane {
             {
                 session.scroll_to_bottom();
             }
+            self.note_input_start();
+            let multiline = text.contains(['\r', '\n']);
+            if !multiline {
+                self.input.insert(text);
+            }
             // The actor encodes the text for the terminal mode in force,
             // including the Win32 input record path (DECSET 9001).
             session.write_text(text.to_string());
+            if multiline {
+                self.input.reset();
+                self.suggestion = None;
+            } else {
+                self.refresh_suggestion();
+            }
         }
         self.ime_preedit.clear();
         self.ime_selection = None;
@@ -2223,6 +2748,276 @@ fn utf16_to_byte(text: &str, offset: usize) -> Option<usize> {
         }
     }
     (utf16 == offset).then_some(text.len())
+}
+
+fn selection_copies_on_release(action: TerminalSelectionAction, selection_has_text: bool) -> bool {
+    selection_has_text && action != TerminalSelectionAction::KeepOnly
+}
+
+fn selection_keeps_after_release(
+    action: TerminalSelectionAction,
+    selection_has_text: bool,
+) -> bool {
+    selection_has_text && action != TerminalSelectionAction::CopyAndClear
+}
+
+fn right_click_action(
+    action: TerminalRightClickAction,
+    selection_has_text: bool,
+) -> AuxClickAction {
+    match action {
+        TerminalRightClickAction::Paste => AuxClickAction::Paste,
+        TerminalRightClickAction::CopyOrPaste if selection_has_text => AuxClickAction::Copy,
+        TerminalRightClickAction::CopyOrPaste => AuxClickAction::Paste,
+        TerminalRightClickAction::ShowMenu => AuxClickAction::ShowMenu,
+        TerminalRightClickAction::None => AuxClickAction::None,
+    }
+}
+
+fn middle_click_action(
+    action: TerminalMiddleClickAction,
+    selection_has_text: bool,
+) -> AuxClickAction {
+    match action {
+        TerminalMiddleClickAction::None => AuxClickAction::None,
+        TerminalMiddleClickAction::Paste => AuxClickAction::Paste,
+        TerminalMiddleClickAction::CopyOrPaste if selection_has_text => AuxClickAction::Copy,
+        TerminalMiddleClickAction::CopyOrPaste => AuxClickAction::Paste,
+    }
+}
+
+fn local_aux_click_action(
+    button: TermMouseButton,
+    mouse_reporting: bool,
+    right: TerminalRightClickAction,
+    middle: TerminalMiddleClickAction,
+    selection_has_text: bool,
+) -> AuxClickAction {
+    if mouse_reporting {
+        return AuxClickAction::None;
+    }
+    match button {
+        TermMouseButton::Right => right_click_action(right, selection_has_text),
+        TermMouseButton::Middle => middle_click_action(middle, selection_has_text),
+        _ => AuxClickAction::None,
+    }
+}
+
+fn agent_owns_screen(meta: &cob_agent::SessionMeta) -> bool {
+    if meta.agent.is_none() {
+        return false;
+    }
+    let evidence = &meta.diagnostics;
+    !evidence.has_manifest
+        || evidence.screen_rule.is_some()
+        || evidence.visible_idle
+        || evidence.visible_blocker
+        || evidence.visible_working
+        || evidence.integration.is_some()
+}
+
+fn child_process_owns_terminal(activity: ProcessActivity) -> bool {
+    activity.observed && activity.is_running()
+}
+
+fn recalls_shell_history(key: Key, mods: Modifiers) -> bool {
+    match key {
+        Key::Up | Key::Down => !mods.ctrl && !mods.alt && !mods.meta,
+        Key::Char('p') | Key::Char('n') => mods.ctrl && !mods.alt && !mods.meta,
+        _ => false,
+    }
+}
+
+fn accepted_suggestion<'a>(suggestion: &'a CommandSuggestion, line: &str) -> Option<&'a str> {
+    (suggestion.original() == line).then_some(suggestion.command())
+}
+
+#[derive(Debug, Default)]
+struct InputLine {
+    anchor: Option<(u16, u16)>,
+    text: Option<String>,
+    adopted: bool,
+    caret: usize,
+    active: bool,
+}
+
+impl InputLine {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn clear_anchor(&mut self) {
+        self.anchor = None;
+    }
+
+    fn begin(&mut self, anchor: Option<(u16, u16)>) {
+        if self.active {
+            return;
+        }
+        self.active = true;
+        self.anchor = anchor;
+        self.text = Some(String::new());
+        self.adopted = false;
+        self.caret = 0;
+    }
+
+    fn forget(&mut self) {
+        self.text = None;
+        self.adopted = false;
+        self.caret = 0;
+    }
+
+    fn set(&mut self, text: &str) {
+        self.text = Some(text.to_string());
+        self.adopted = false;
+        self.caret = text.chars().count();
+    }
+
+    fn adopt(&mut self, text: &str) {
+        self.text = Some(text.to_string());
+        self.adopted = true;
+        self.caret = text.chars().count();
+    }
+
+    fn text_at_end(&self) -> Option<&str> {
+        let text = self.text.as_deref()?;
+        (self.caret == text.chars().count()).then_some(text)
+    }
+
+    fn known(&self) -> Option<&str> {
+        if self.adopted {
+            return None;
+        }
+        self.text_at_end()
+    }
+
+    fn at_end(&self) -> bool {
+        self.text
+            .as_ref()
+            .is_none_or(|text| self.caret == text.chars().count())
+    }
+
+    fn insert(&mut self, text: &str) {
+        let Some(line) = &mut self.text else {
+            return;
+        };
+        let at = byte_index(line, self.caret);
+        line.insert_str(at, text);
+        self.caret += text.chars().count();
+    }
+
+    fn backspace(&mut self) {
+        let Some(line) = &mut self.text else {
+            return;
+        };
+        if self.caret == 0 {
+            return;
+        }
+        let from = byte_index(line, self.caret - 1);
+        let to = byte_index(line, self.caret);
+        line.replace_range(from..to, "");
+        self.caret -= 1;
+    }
+
+    fn delete(&mut self) {
+        let Some(line) = &mut self.text else {
+            return;
+        };
+        if self.caret >= line.chars().count() {
+            return;
+        }
+        let from = byte_index(line, self.caret);
+        let to = byte_index(line, self.caret + 1);
+        line.replace_range(from..to, "");
+    }
+
+    fn left(&mut self) {
+        self.caret = self.caret.saturating_sub(1);
+    }
+
+    fn right(&mut self) {
+        if let Some(line) = &self.text {
+            self.caret = (self.caret + 1).min(line.chars().count());
+        }
+    }
+
+    fn home(&mut self) {
+        self.caret = 0;
+    }
+
+    fn end(&mut self) {
+        self.caret = self.text.as_ref().map_or(0, |line| line.chars().count());
+    }
+
+    fn kill_to_end(&mut self) {
+        if let Some(line) = &mut self.text {
+            let at = byte_index(line, self.caret);
+            line.truncate(at);
+        }
+    }
+
+    fn kill_to_start(&mut self) {
+        if let Some(line) = &mut self.text {
+            let at = byte_index(line, self.caret);
+            line.replace_range(..at, "");
+            self.caret = 0;
+        }
+    }
+
+    fn kill_word(&mut self) {
+        let Some(line) = &mut self.text else {
+            return;
+        };
+        let chars: Vec<char> = line.chars().collect();
+        let mut start = self.caret.min(chars.len());
+        while start > 0 && chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        while start > 0 && !chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        let from = byte_index(line, start);
+        let to = byte_index(line, self.caret.min(chars.len()));
+        line.replace_range(from..to, "");
+        self.caret = start;
+    }
+}
+
+fn byte_index(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(offset, _)| offset)
+        .unwrap_or(text.len())
+}
+
+fn line_from_frame(frame: &Frame, anchor: (u16, u16)) -> Option<String> {
+    let (anchor_row, anchor_col) = anchor;
+    let cursor_row = frame.cursor.row;
+    if anchor_row > cursor_row {
+        return None;
+    }
+    let mut line = String::new();
+    for row in anchor_row..=cursor_row {
+        let start = if row == anchor_row {
+            anchor_col as usize
+        } else {
+            0
+        };
+        let end = if row == cursor_row {
+            frame.cursor.col as usize
+        } else {
+            frame.cols as usize
+        };
+        if start > end || end > frame.cols as usize {
+            return None;
+        }
+        for col in start..end {
+            if let Some(cell) = frame.cell(row as usize, col) {
+                cell.push_text_into(&mut line);
+            }
+        }
+    }
+    Some(line)
 }
 
 fn is_plain_text_key(keystroke: &gpui_kit::Keystroke, mods: &Modifiers) -> bool {
@@ -2407,5 +3202,155 @@ mod remote_reconnect_tests {
             "key and text callbacks from one press must not consume both steps"
         );
         assert!(reconnect.armed());
+    }
+}
+
+#[cfg(test)]
+mod terminal_behavior_tests {
+    use super::*;
+
+    #[test]
+    fn selection_policies_match_the_01_contract() {
+        assert!(selection_copies_on_release(
+            TerminalSelectionAction::CopyAndClear,
+            true
+        ));
+        assert!(selection_copies_on_release(
+            TerminalSelectionAction::CopyAndKeep,
+            true
+        ));
+        assert!(!selection_copies_on_release(
+            TerminalSelectionAction::KeepOnly,
+            true
+        ));
+        assert!(!selection_copies_on_release(
+            TerminalSelectionAction::CopyAndClear,
+            false
+        ));
+        assert!(!selection_keeps_after_release(
+            TerminalSelectionAction::CopyAndClear,
+            true
+        ));
+        assert!(selection_keeps_after_release(
+            TerminalSelectionAction::CopyAndKeep,
+            true
+        ));
+        assert!(selection_keeps_after_release(
+            TerminalSelectionAction::KeepOnly,
+            true
+        ));
+    }
+
+    #[test]
+    fn terminal_mouse_policy_never_overrides_mouse_reporting() {
+        let right = TerminalRightClickAction::Paste;
+        let middle = TerminalMiddleClickAction::Paste;
+        assert_eq!(
+            local_aux_click_action(TermMouseButton::Right, true, right, middle, false),
+            AuxClickAction::None
+        );
+        assert_eq!(
+            local_aux_click_action(TermMouseButton::Right, false, right, middle, false),
+            AuxClickAction::Paste
+        );
+        assert_eq!(
+            local_aux_click_action(TermMouseButton::Middle, false, right, middle, true),
+            AuxClickAction::Paste
+        );
+    }
+
+    #[test]
+    fn selection_and_aux_actions_cover_copy_and_menu_modes() {
+        assert_eq!(
+            right_click_action(TerminalRightClickAction::CopyOrPaste, true),
+            AuxClickAction::Copy
+        );
+        assert_eq!(
+            right_click_action(TerminalRightClickAction::ShowMenu, false),
+            AuxClickAction::ShowMenu
+        );
+        assert_eq!(
+            middle_click_action(TerminalMiddleClickAction::CopyOrPaste, true),
+            AuxClickAction::Copy
+        );
+        assert_eq!(
+            middle_click_action(TerminalMiddleClickAction::CopyOrPaste, false),
+            AuxClickAction::Paste
+        );
+        assert_eq!(
+            middle_click_action(TerminalMiddleClickAction::None, true),
+            AuxClickAction::None
+        );
+    }
+
+    #[test]
+    fn tab_is_translated_and_encoded_for_the_shell() {
+        let tab = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers::default(),
+            key: "tab".to_string(),
+            key_char: None,
+        };
+        assert_eq!(translate_key(&tab), Some((Key::Tab, Modifiers::NONE)));
+        assert_eq!(
+            encode_key(Key::Tab, Modifiers::NONE, Default::default()).unwrap(),
+            b"\t"
+        );
+
+        let shift_tab = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            key: "tab".to_string(),
+            key_char: None,
+        };
+        assert_eq!(
+            translate_key(&shift_tab),
+            Some((
+                Key::Tab,
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::NONE
+                }
+            ))
+        );
+        assert_eq!(
+            encode_key(
+                Key::Tab,
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::NONE
+                },
+                Default::default()
+            )
+            .unwrap(),
+            b"\x1b[Z"
+        );
+    }
+
+    #[test]
+    fn history_suggestion_is_stale_safe_and_right_only_accepts_its_line() {
+        let suggestion = CommandSuggestion::new("git status".to_string(), "git s").unwrap();
+        assert_eq!(
+            accepted_suggestion(&suggestion, "git s"),
+            Some("git status")
+        );
+        assert_eq!(accepted_suggestion(&suggestion, "git st"), None);
+        assert_eq!(accepted_suggestion(&suggestion, ""), None);
+    }
+
+    #[test]
+    fn input_mirror_tracks_edits_and_invalidates_after_shell_owned_keys() {
+        let mut line = InputLine::default();
+        line.begin(Some((0, 8)));
+        line.insert("git s");
+        assert_eq!(line.known(), Some("git s"));
+        line.backspace();
+        assert_eq!(line.known(), Some("git "));
+        line.insert("status");
+        assert_eq!(line.known(), Some("git status"));
+        line.forget();
+        assert_eq!(line.known(), None);
+        assert!(line.active);
     }
 }
