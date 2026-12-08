@@ -108,7 +108,10 @@ const TERM_LINES: &[&[TermSeg]] = &[
     ],
     &[
         ("   Compiling ", TERM_MUTED),
-        ("cobdeck-kit-demo v0.1.16", TERM_DEFAULT),
+        (
+            concat!("cobdeck-kit-demo v", env!("CARGO_PKG_VERSION")),
+            TERM_DEFAULT,
+        ),
     ],
     &[
         ("    Finished ", TERM_BLUE),
@@ -700,7 +703,7 @@ impl KitDemo {
                 .child(Icon::new(IconName::SquareTerminal).text_color(primary))
                 .child(Label::new("CobDeck").text_sm().font_semibold())
                 .child(
-                    Label::new("1.0 · gpui-kit demo")
+                    Label::new(concat!(env!("CARGO_PKG_VERSION"), " · gpui-kit demo"))
                         .text_xs()
                         .text_color(muted),
                 )
@@ -1164,7 +1167,11 @@ impl KitDemo {
                     .child(Label::new("LF").text_xs().text_color(muted))
                     .child(Label::new("Ln 42, Col 17").text_xs().text_color(muted))
                     .child(Label::new("Rust").text_xs().text_color(muted))
-                    .child(Label::new("v1.0.0-demo").text_xs().text_color(muted)),
+                    .child(
+                        Label::new(concat!("v", env!("CARGO_PKG_VERSION"), "-demo"))
+                            .text_xs()
+                            .text_color(muted),
+                    ),
             )
     }
 }
