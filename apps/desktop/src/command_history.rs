@@ -14,6 +14,7 @@ use std::thread::JoinHandle;
 
 use async_channel::{Receiver, Sender};
 use cob_history::{CommandHistory, DEFAULT_LIMIT};
+use cob_xterm::TerminalHistory;
 
 /// The on-disk form. A version-less object leaves room for a future migration
 /// without changing the file name.
@@ -176,6 +177,20 @@ impl CommandHistoryStore {
         self.history
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl TerminalHistory for CommandHistoryStore {
+    fn refresh_file(&self) {
+        self.refresh_file();
+    }
+
+    fn cached_suggestion(&self, prefix: &str) -> Option<String> {
+        self.cached_suggestion(prefix)
+    }
+
+    fn record(&self, command: &str) {
+        self.record(command);
     }
 }
 

@@ -26,6 +26,9 @@ _version: 2
 "关闭查找":
   en: "Close find"
   zh-CN: "关闭查找"
+"查找":
+  en: "Find"
+  zh-CN: "查找"
 "Unified":
   en: "Unified"
   zh-CN: "统一"

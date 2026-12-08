@@ -28,6 +28,7 @@ vt-ghostty = ["cob-session/vt-ghostty"]
 cob-brand.workspace = true
 cob-term.workspace = true
 cob-terminal-ui.workspace = true
+cob-xterm.workspace = true
 cob-theme.workspace = true
 cob-session.workspace = true
 cob-ssh.workspace = true
@@ -58,6 +59,10 @@ notify.workspace = true
 uuid.workspace = true
 gpui = { package = "gpui-fast", version = "=0.1.19", default-features = false, features = ["windows-manifest"] }
 gpui-base.workspace = true
+gpui-kit = { version = "0.11", default-features = false, features = [
+    "gpui-fast",
+    "component",
+] }
 
 [target.'cfg(windows)'.dependencies]
 # CF_HDROP for copying files to Explorer and other applications.

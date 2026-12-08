@@ -8,6 +8,7 @@ members = [
     "apps/desktop-v1",
     "crates/cob-brand",
     "crates/cob-terminal-ui",
+    "crates/cob-xterm",
     "crates/cob-agent",
     "crates/cob-config",
     "crates/cob-fs",
@@ -74,6 +75,7 @@ windows-sys = { version = "0.61", features = [
 cob-brand = { path = "crates/cob-brand" }
 cob-term = { path = "crates/cob-term" }
 cob-terminal-ui = { path = "crates/cob-terminal-ui" }
+cob-xterm = { path = "crates/cob-xterm" }
 cob-theme = { path = "crates/cob-theme" }
 cob-session = { path = "crates/cob-session" }
 cob-ssh = { path = "crates/cob-ssh" }

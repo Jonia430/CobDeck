@@ -1,0 +1,22 @@
+[package]
+name = "cob-xterm"
+description = "Reusable GPUI terminal widget for the 0.x and 1.0 CobDeck shells"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+cob-agent.workspace = true
+cob-brand.workspace = true
+cob-history.workspace = true
+cob-session.workspace = true
+cob-term.workspace = true
+cob-terminal-ui.workspace = true
+gpui = { package = "gpui-fast", version = "=0.1.19", default-features = false }
+gpui-kit = { version = "0.11", default-features = false, features = [
+    "gpui-fast",
+    "component",
+] }
+log.workspace = true

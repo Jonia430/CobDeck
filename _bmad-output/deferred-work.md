@@ -2,7 +2,7 @@
 
 ## Extract a reusable `cob-xterm` GPUI terminal component
 
-Status: deferred; do not implement in the current change.
+Status: completed 2026-12-09.
 
 Source: architecture review after the 1.0 terminal interaction alignment.
 
@@ -16,6 +16,17 @@ Current gap:
   `apps/desktop/src/ui/terminal_view.rs`.
 - `TerminalPane` currently combines reusable widget behavior with app-specific
   local/SSH transport, pane lifecycle, Agent state and window events.
+
+Implemented:
+
+- Added `crates/cob-xterm`, owning terminal frame subscription, keyboard/IME,
+  selection/copy/paste, history suggestions, search, context-menu requests and
+  scrollback input.
+- Both `apps/desktop/src/ui/terminal_view.rs` and
+  `apps/desktop-v1/src/terminal_pane.rs` are now thin adapters. The 1.0 adapter
+  keeps PTY/SSH transport, reconnect, Agent polling and pane lifecycle only.
+- Terminal chrome is derived from the gpui-kit global theme. The ANSI palette
+  remains explicit because gpui-kit does not model terminal colours.
 
 Target boundary:
 

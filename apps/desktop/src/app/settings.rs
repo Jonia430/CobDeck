@@ -4,6 +4,7 @@
 //! still take `CobDeckApp`; they share the state defined in the parent module.
 
 use super::*;
+use gpui_kit::component::ActiveTheme as _;
 
 /// Idle-timeout presets offered by the Settings row, in seconds. `0` is
 /// "never": the 30 s keepalive probe still detects a dead link, so a silent
@@ -17,12 +18,18 @@ const CONTROL_WIDTH: f32 = 220.0;
 
 impl CobDeckApp {
     /// The terminal style the current theme and settings ask for.
-    pub(super) fn terminal_style(&self) -> TerminalStyle {
-        let mut style = TerminalStyle::from_theme(
-            &self.theme,
-            self.terminal_font.clone(),
-            self.settings.font_size,
-        );
+    pub(super) fn terminal_style(&self, cx: &gpui::App) -> TerminalStyle {
+        let mut style = TerminalStyle::from_gpui_kit(
+            cx.theme(),
+            self.theme.terminal(),
+            self.theme.selection(),
+            kit_selection(self.settings.terminal_selection),
+            kit_right_click(self.settings.terminal_right_click),
+            kit_middle_click(self.settings.terminal_middle_click),
+        )
+        .with_font_family(self.terminal_font.clone())
+        .with_font_size(self.settings.font_size)
+        .with_padding(self.theme.metrics().terminal_padding);
         style.frosted_panes = self.pane_surface().is_some();
         // Without the frosted surface the pane well is the opaque window
         // background, so the terminal knows exactly what is behind it.
@@ -33,9 +40,6 @@ impl CobDeckApp {
         style.selection_bg = self
             .theme
             .selection_fill(style.frosted_panes && self.settings.window_blur);
-        style.selection_action = self.settings.terminal_selection;
-        style.right_click_action = self.settings.terminal_right_click;
-        style.middle_click_action = self.settings.terminal_middle_click;
         style
     }
 
@@ -45,7 +49,7 @@ impl CobDeckApp {
 
     /// Push the current style to every pane, including stashed workspaces.
     pub(super) fn apply_terminal_style(&mut self, cx: &mut Context<Self>) {
-        let style = self.terminal_style();
+        let style = self.terminal_style(cx);
         for pane in self.panes.values() {
             pane.view
                 .update(cx, |view, cx| view.apply_style(style.clone(), cx));
@@ -675,6 +679,7 @@ impl CobDeckApp {
         // A global theme snapshot carries no glass state; keep the window's own
         // material on the newly installed theme.
         self.sync_theme_glass();
+        install_kit_theme(&self.theme, &self.ui_font, &self.terminal_font, cx);
         // The Markdown preview's `TextView` reads its scrollbar and default
         // typography from the component library's own global theme; keep it in
         // step with this snapshot (after the material sets the selection fill).
@@ -2393,6 +2398,88 @@ impl CobDeckApp {
             |this, _event, _window, cx| this.confirm_settings_reset(cx),
         )
         .into_any_element()
+    }
+}
+
+/// Keep gpui-kit's component theme in step with the 0.x display snapshot. The
+/// terminal's ANSI palette stays in `cob-theme`; gpui-kit only owns the chrome,
+/// fonts and scrollbar tokens shared by the reusable widget.
+fn install_kit_theme(
+    snapshot: &theme::ThemeSnapshot,
+    ui_font: &SharedString,
+    code_font: &SharedString,
+    cx: &mut gpui::App,
+) {
+    use gpui::{Hsla, rgb};
+    use gpui_kit::component::{Theme, ThemeMode};
+
+    let color = |value| Hsla::from(rgb(value));
+    Theme::update(cx, |theme| {
+        theme.mode = if snapshot.data.scheme.is_dark() {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        theme.background = color(snapshot.bg);
+        theme.foreground = color(snapshot.text);
+        theme.border = color(snapshot.border_soft);
+        theme.muted = color(snapshot.panel_alt);
+        theme.muted_foreground = color(snapshot.text_secondary);
+        theme.popover = color(snapshot.panel_alt);
+        theme.primary = color(snapshot.accent);
+        theme.selection = color(snapshot.selection());
+        theme.scrollbar_thumb = color(snapshot.faint);
+        theme.scrollbar_thumb_hover = color(snapshot.muted);
+        theme.danger = color(snapshot.danger_bg);
+        theme.danger_foreground = color(snapshot.danger_text);
+        theme.caret = color(snapshot.accent);
+        theme.font_family = ui_font.clone();
+        theme.mono_font_family = code_font.clone();
+        theme.radius = px(snapshot.metrics().radius_sm);
+        theme.radius_lg = px(snapshot.metrics().radius_md);
+    });
+}
+
+fn kit_selection(
+    action: cob_config::TerminalSelectionAction,
+) -> cob_xterm::TerminalSelectionAction {
+    match action {
+        cob_config::TerminalSelectionAction::CopyAndClear => {
+            cob_xterm::TerminalSelectionAction::CopyAndClear
+        }
+        cob_config::TerminalSelectionAction::CopyAndKeep => {
+            cob_xterm::TerminalSelectionAction::CopyAndKeep
+        }
+        cob_config::TerminalSelectionAction::KeepOnly => {
+            cob_xterm::TerminalSelectionAction::KeepOnly
+        }
+    }
+}
+
+fn kit_right_click(
+    action: cob_config::TerminalRightClickAction,
+) -> cob_xterm::TerminalRightClickAction {
+    match action {
+        cob_config::TerminalRightClickAction::Paste => cob_xterm::TerminalRightClickAction::Paste,
+        cob_config::TerminalRightClickAction::CopyOrPaste => {
+            cob_xterm::TerminalRightClickAction::CopyOrPaste
+        }
+        cob_config::TerminalRightClickAction::ShowMenu => {
+            cob_xterm::TerminalRightClickAction::ShowMenu
+        }
+        cob_config::TerminalRightClickAction::None => cob_xterm::TerminalRightClickAction::None,
+    }
+}
+
+fn kit_middle_click(
+    action: cob_config::TerminalMiddleClickAction,
+) -> cob_xterm::TerminalMiddleClickAction {
+    match action {
+        cob_config::TerminalMiddleClickAction::None => cob_xterm::TerminalMiddleClickAction::None,
+        cob_config::TerminalMiddleClickAction::Paste => cob_xterm::TerminalMiddleClickAction::Paste,
+        cob_config::TerminalMiddleClickAction::CopyOrPaste => {
+            cob_xterm::TerminalMiddleClickAction::CopyOrPaste
+        }
     }
 }
 

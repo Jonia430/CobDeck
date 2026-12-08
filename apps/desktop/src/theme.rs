@@ -165,11 +165,6 @@ impl ThemeSnapshot {
     pub fn overlay(&self) -> Rgba {
         self.overlay_at(0xcc)
     }
-
-    /// Translucent window background used by the "process exited" badge.
-    pub fn bg_overlay(&self) -> Rgba {
-        with_alpha(self.data.palette.bg, 0xe0)
-    }
 }
 
 /// Field access (`theme.accent`) reads the UI palette directly.

@@ -119,7 +119,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("delete", DeleteSelectedFile, Some("Tree")),
         KeyBinding::new("ctrl-f", OpenFind, Some("Diff")),
     ]);
-    crate::terminal_pane::bind_terminal_keys(cx);
+    cob_xterm::bind_terminal_keys(cx);
 }
 
 // ---------------------------------------------------------------------------

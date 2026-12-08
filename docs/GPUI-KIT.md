@@ -174,6 +174,18 @@
 - **仍未覆盖**：i18n、`cob-theme` 毛玻璃/主题包适配、`FrameBudget` P95 自动降级。
 - **验证边界**：本环境无交互桌面且与 P5 并行开发，真实窗口截图与全部单测需在 Windows 合并后补。
 
+### KIT-X `cob-xterm` 可复用终端组件（已完成，2026-12-09）
+
+- **边界**：`cob-term` 继续拥有 VT 网格与输入协议，`cob-session` 拥有 PTY/SSH actor，
+  `cob-terminal-ui` 继续只负责不可变 `Frame` 的绘制；新增 `cob-xterm` 持有 GPUI
+  终端视图的键盘/IME、选区/剪贴板、历史建议、搜索、右键请求与滚动交互。
+- **适配层**：0.x 的 `ui::terminal_view` 变成重导出，1.0 的 `TerminalPane` 只保留
+  本地/SSH 传输、重连、Agent 轮询与 pane 生命周期。两边不再各自维护一套交互实现。
+- **主题**：`TerminalStyle::from_gpui_kit` 从 gpui-kit 全局 `Theme` 读取代码字体、
+  字号、滚动条与搜索栏颜色；16 色 ANSI palette 仍由主题包显式提供，因为 gpui-kit
+  没有终端调色板概念。
+- **验证**：`cob-xterm` 35 项、1.0 105 项、0.x 306 项测试通过，分层检查通过。
+
 ## 五、风险与依赖
 
 - **版本联动**：gpui-kit 要求 `gpui-fast ^0.1.19`，与 `=0.1.19` 的 pin 互相牵制；升级 GPUI 需要 gpui-kit 先发版。

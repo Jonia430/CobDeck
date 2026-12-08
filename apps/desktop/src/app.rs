@@ -95,7 +95,9 @@ use crate::theme;
 use crate::ui::kit;
 use crate::ui::rem_scope::dialog as dialog_scope;
 use crate::ui::scrollbar::ScrollbarBase;
-use crate::ui::terminal_view::{TerminalCommand, TerminalStyle, TerminalView, TerminalViewEvent};
+use crate::ui::terminal_view::{
+    TerminalCommand, TerminalConfig, TerminalStyle, TerminalView, TerminalViewEvent,
+};
 use crate::ui::text_field::TextField;
 use crate::ui::tooltip::TextTooltip;
 

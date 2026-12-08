@@ -27,6 +27,7 @@ gpui-kit = { version = "0.11", default-features = false, features = [
 cob-brand.workspace = true
 cob-term.workspace = true
 cob-terminal-ui.workspace = true
+cob-xterm.workspace = true
 cob-session.workspace = true
 cob-agent.workspace = true
 cob-ssh.workspace = true
