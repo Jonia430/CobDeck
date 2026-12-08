@@ -218,7 +218,7 @@ impl ToolPanel {
             search: None,
             git: None,
             git_commits,
-            git_graph_open: true,
+            git_graph_open: false,
             git_staged_collapsed: false,
             git_changes_collapsed: false,
         }
@@ -953,6 +953,12 @@ impl ToolPanel {
                        collapsed: bool,
                        rows: Vec<ListItem>,
                        cx: &mut Context<Self>| {
+            let hover_group = if section_staged {
+                "v1-git-staged-section"
+            } else {
+                "v1-git-changes-section"
+            };
+            let bulk_weak = weak.clone();
             let section = v_flex().gap_0p5().child(
                 h_flex()
                     .id(("v1-git-section-header", section_staged as usize))
@@ -960,6 +966,7 @@ impl ToolPanel {
                     .py_1()
                     .gap_2()
                     .items_center()
+                    .group(hover_group)
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if section_staged {
@@ -987,6 +994,43 @@ impl ToolPanel {
                             .id(("v1-git-section-count", section_staged as usize))
                             .text_xs()
                             .text_color(muted),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new(if section_staged {
+                            "v1-unstage-all"
+                        } else {
+                            "v1-stage-all"
+                        })
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(if section_staged {
+                            gpui_kit::assets::IconName::Undo2
+                        } else {
+                            gpui_kit::assets::IconName::Plus
+                        }))
+                        .tooltip(if section_staged {
+                            tr("取消暂存全部")
+                        } else {
+                            tr("暂存全部")
+                        })
+                        .invisible()
+                        .group_hover(hover_group, |this| this.visible())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let Some(weak) = bulk_weak.upgrade() else {
+                                return;
+                            };
+                            window.defer(cx, move |_, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if section_staged {
+                                        this.unstage_all(cx);
+                                    } else {
+                                        this.stage_all(cx);
+                                    }
+                                });
+                            });
+                        }),
                     ),
             );
             if collapsed {
@@ -1085,7 +1129,6 @@ impl ToolPanel {
                                             }),
                                     )
                                     .primary()
-                                    .small()
                                     .disabled(committing)
                                     .menu_accessibility_label(tr("更多提交选项"))
                                     .dropdown_menu(move |menu, _, _| {
@@ -1185,7 +1228,8 @@ impl ToolPanel {
                         Label::new(tr("提交图"))
                             .id("v1-git-graph-title")
                             .text_xs()
-                            .font_semibold(),
+                            .font_bold()
+                            .text_color(muted),
                     )
                     .child(div().flex_1())
                     .child(
@@ -1201,49 +1245,6 @@ impl ToolPanel {
                     .flex_shrink_0()
                     .child(List::new(list).size_full())
             }))
-            .child(
-                h_flex()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(border)
-                    .child(
-                        Button::new("v1-stage-all")
-                            .primary()
-                            .small()
-                            .icon(gpui_kit::assets::IconName::GitBranch)
-                            .label(tr("暂存全部"))
-                            .disabled(!has_files)
-                            .on_click({
-                                let weak = weak.clone();
-                                move |_, window, cx| {
-                                    let weak = weak.clone();
-                                    window.defer(cx, move |_, cx| {
-                                        let _ = weak.update(cx, |this, cx| this.stage_all(cx));
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        Button::new("v1-unstage-all")
-                            .secondary()
-                            .small()
-                            .icon(gpui_kit::assets::IconName::Undo2)
-                            .label(tr("取消暂存全部"))
-                            .disabled(staged.is_empty())
-                            .on_click({
-                                let weak = weak.clone();
-                                move |_, window, cx| {
-                                    let weak = weak.clone();
-                                    window.defer(cx, move |_, cx| {
-                                        let _ = weak.update(cx, |this, cx| this.unstage_all(cx));
-                                    });
-                                }
-                            }),
-                    )
-                    .child(div().flex_1()),
-            )
             .into_any_element()
     }
 }
