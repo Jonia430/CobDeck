@@ -113,38 +113,11 @@ gpui_kit::actions!(
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-shift-p", TogglePalette, None),
-        KeyBinding::new("ctrl-shift-o", ToggleSettings, None),
-        KeyBinding::new("ctrl-shift-t", NewTab, None),
-        KeyBinding::new("ctrl-shift-w", CloseTab, None),
-        KeyBinding::new("ctrl-shift-e", ToggleDock, None),
-        KeyBinding::new("ctrl-shift-b", ToggleSidebar, None),
-        KeyBinding::new("ctrl-shift-r", RefreshGit, None),
         KeyBinding::new("ctrl-c", CopySelectedFile, Some("Tree")),
         KeyBinding::new("ctrl-x", CutSelectedFile, Some("Tree")),
         KeyBinding::new("ctrl-v", PasteSelectedFile, Some("Tree")),
         KeyBinding::new("delete", DeleteSelectedFile, Some("Tree")),
         KeyBinding::new("ctrl-f", OpenFind, Some("Diff")),
-        KeyBinding::new("ctrl-alt-shift-left", SplitPaneLeft, None),
-        KeyBinding::new("ctrl-alt-shift-right", SplitPaneRight, None),
-        KeyBinding::new("ctrl-alt-shift-up", SplitPaneUp, None),
-        KeyBinding::new("ctrl-alt-shift-down", SplitPaneDown, None),
-        KeyBinding::new("ctrl-alt-shift-w", ClosePane, None),
-        KeyBinding::new("ctrl-alt-tab", FocusNextPane, None),
-        KeyBinding::new("ctrl-=", ZoomTerminalIn, None),
-        KeyBinding::new("ctrl-+", ZoomTerminalIn, None),
-        KeyBinding::new("ctrl--", ZoomTerminalOut, None),
-        KeyBinding::new("ctrl-0", ZoomTerminalReset, None),
-        // Only inside the code editor: a terminal's Ctrl+S belongs to the
-        // shell, and gpui-kit's editor adds the `mode=editor` context.
-        KeyBinding::new("ctrl-s", SaveFile, Some("Input && mode == editor")),
-        // Markdown preview owns this key only while its editor or rendered
-        // view has focus, so plain-text paste keeps working elsewhere.
-        KeyBinding::new(
-            "ctrl-shift-v",
-            ToggleMarkdownPreview,
-            Some("MarkdownEditor"),
-        ),
     ]);
     crate::terminal_pane::bind_terminal_keys(cx);
 }
@@ -235,26 +208,94 @@ const COMMANDS: &[Cmd] = &[
     Cmd::ToggleNotifications,
 ];
 
-fn command_text(cmd: Cmd) -> (String, &'static str) {
+fn command_shortcut_action(cmd: Cmd) -> Option<&'static str> {
+    Some(match cmd {
+        Cmd::NewTab => "new_tab",
+        Cmd::CloseTab => "close_tab",
+        Cmd::SplitLeft => "split_left",
+        Cmd::SplitRight => "split_right",
+        Cmd::SplitUp => "split_up",
+        Cmd::SplitDown => "split_down",
+        Cmd::ClosePane => "close_pane",
+        Cmd::FocusNextPane => "focus_pane",
+        Cmd::ToggleDock => "toggle_dock",
+        Cmd::ToggleSidebar => "toggle_sidebar",
+        Cmd::Settings => "settings",
+        Cmd::Refresh => "refresh",
+        Cmd::AddWorkspace
+        | Cmd::NewLocalWindow
+        | Cmd::ConnectSsh
+        | Cmd::ToggleStatusMotion
+        | Cmd::ToggleNotifications => return None,
+    })
+}
+
+fn command_text(cmd: Cmd, prefs: &prefs::Prefs) -> (String, String) {
+    let shortcut = command_shortcut_action(cmd)
+        .and_then(|action| prefs.shortcuts.get(action))
+        .cloned()
+        .unwrap_or_default();
     match cmd {
-        Cmd::NewTab => (tr("新建终端标签页"), "Ctrl+Shift+T"),
-        Cmd::CloseTab => (tr("关闭当前标签页"), "Ctrl+Shift+W"),
-        Cmd::SplitLeft => (tr("向左分屏"), "Ctrl+Alt+Shift+Left"),
-        Cmd::SplitRight => (tr("向右分屏"), "Ctrl+Alt+Shift+Right"),
-        Cmd::SplitUp => (tr("向上分屏"), "Ctrl+Alt+Shift+Up"),
-        Cmd::SplitDown => (tr("向下分屏"), "Ctrl+Alt+Shift+Down"),
-        Cmd::ClosePane => (tr("关闭当前窗格"), "Ctrl+Alt+Shift+W"),
-        Cmd::FocusNextPane => (tr("聚焦下一个窗格"), "Ctrl+Alt+Tab"),
-        Cmd::ToggleDock => (tr("显示 / 隐藏右侧面板"), "Ctrl+Shift+E"),
-        Cmd::ToggleSidebar => (tr("折叠 / 展开工作区侧栏"), "Ctrl+Shift+B"),
-        Cmd::Settings => (tr("打开设置"), "Ctrl+Shift+O"),
-        Cmd::AddWorkspace => (tr("添加工作区…"), ""),
-        Cmd::NewLocalWindow => (tr("打开本地窗口"), ""),
-        Cmd::ConnectSsh => (tr("连接 SSH…"), ""),
-        Cmd::Refresh => (tr("刷新文件树与 Git 状态"), "Ctrl+Shift+R"),
-        Cmd::ToggleStatusMotion => (tr("切换 Agent 状态动效"), ""),
-        Cmd::ToggleNotifications => (tr("切换 Agent 完成通知"), ""),
+        Cmd::NewTab => (tr("新建终端标签页"), shortcut),
+        Cmd::CloseTab => (tr("关闭当前标签页"), shortcut),
+        Cmd::SplitLeft => (tr("向左分屏"), shortcut),
+        Cmd::SplitRight => (tr("向右分屏"), shortcut),
+        Cmd::SplitUp => (tr("向上分屏"), shortcut),
+        Cmd::SplitDown => (tr("向下分屏"), shortcut),
+        Cmd::ClosePane => (tr("关闭当前窗格"), shortcut),
+        Cmd::FocusNextPane => (tr("聚焦下一个窗格"), shortcut),
+        Cmd::ToggleDock => (tr("显示 / 隐藏右侧面板"), shortcut),
+        Cmd::ToggleSidebar => (tr("折叠 / 展开工作区侧栏"), shortcut),
+        Cmd::Settings => (tr("打开设置"), shortcut),
+        Cmd::AddWorkspace => (tr("添加工作区…"), String::new()),
+        Cmd::NewLocalWindow => (tr("打开本地窗口"), String::new()),
+        Cmd::ConnectSsh => (tr("连接 SSH…"), String::new()),
+        Cmd::Refresh => (tr("刷新文件树与 Git 状态"), shortcut),
+        Cmd::ToggleStatusMotion => (tr("切换 Agent 状态动效"), String::new()),
+        Cmd::ToggleNotifications => (tr("切换 Agent 完成通知"), String::new()),
     }
+}
+
+fn app_shortcut_command(action: &str) -> Option<Cmd> {
+    Some(match action {
+        "new_tab" => Cmd::NewTab,
+        "close_tab" => Cmd::CloseTab,
+        "split_left" => Cmd::SplitLeft,
+        "split_right" => Cmd::SplitRight,
+        "split_up" => Cmd::SplitUp,
+        "split_down" => Cmd::SplitDown,
+        "close_pane" => Cmd::ClosePane,
+        "focus_pane" => Cmd::FocusNextPane,
+        "toggle_dock" => Cmd::ToggleDock,
+        "toggle_sidebar" => Cmd::ToggleSidebar,
+        "refresh" => Cmd::Refresh,
+        _ => return None,
+    })
+}
+
+fn shortcut_can_record(keystroke: &gpui_kit::Keystroke) -> bool {
+    if keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform {
+        return true;
+    }
+    let key = keystroke.key.to_ascii_lowercase();
+    key.strip_prefix('f')
+        .and_then(|number| number.parse::<u8>().ok())
+        .is_some_and(|number| (1..=24).contains(&number))
+}
+
+fn focused_editor_input(window: &Window) -> bool {
+    window.context_stack().iter().any(|context| {
+        context
+            .get("mode")
+            .is_some_and(|mode| mode.as_ref() == "editor")
+    })
+}
+
+fn focused_markdown_editor(window: &Window) -> bool {
+    window
+        .context_stack()
+        .iter()
+        .any(|context| context.contains("MarkdownEditor"))
 }
 
 fn command_icon(cmd: Cmd) -> IconName {
@@ -990,6 +1031,40 @@ mod file_shortcut_tests {
             root.join("src")
         );
         assert_eq!(file_location_directory(root, "src", true), root.join("src"));
+    }
+}
+
+#[cfg(test)]
+mod app_shortcut_tests {
+    use super::{Cmd, app_shortcut_command, shortcut_can_record};
+
+    fn keystroke(control: bool, key: &str) -> gpui_kit::Keystroke {
+        gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control,
+                ..Default::default()
+            },
+            key: key.to_string(),
+            key_char: None,
+        }
+    }
+
+    #[test]
+    fn every_global_shortcut_maps_to_its_shell_action() {
+        assert_eq!(app_shortcut_command("new_tab"), Some(Cmd::NewTab));
+        assert_eq!(app_shortcut_command("split_left"), Some(Cmd::SplitLeft));
+        assert_eq!(app_shortcut_command("refresh"), Some(Cmd::Refresh));
+        assert_eq!(app_shortcut_command("save"), None);
+    }
+
+    #[test]
+    fn recording_accepts_modified_chords_and_function_keys() {
+        assert!(shortcut_can_record(&keystroke(true, "p")));
+        assert!(shortcut_can_record(&keystroke(false, "f8")));
+        assert!(
+            !shortcut_can_record(&keystroke(false, "a")),
+            "bare printable keys stay available to the focused surface"
+        );
     }
 }
 
@@ -1744,6 +1819,9 @@ pub struct DeckApp {
     /// flat per-host state compares it and drops itself.
     host_generation: u64,
     root_focus: FocusHandle,
+    /// Keystroke interceptors are process-wide. Each shell instance handles
+    /// only events from the window that owns it.
+    window_id: WindowId,
     tool_panels: Vec<Entity<ToolPanel>>,
     /// The right panel's visible tab. Runtime-only; the panel always opens on
     /// FILES.
@@ -1788,7 +1866,7 @@ pub struct DeckApp {
     /// entity owns the query, filtering and keyboard navigation.
     palette: Option<Entity<CommandState>>,
     settings_open: bool,
-    /// Terminal shortcut currently waiting for the next chord in Settings.
+    /// Shortcut currently waiting for the next chord in Settings.
     recording_shortcut: Option<String>,
     _shortcut_interceptor: Option<Subscription>,
     /// The shell overlay currently shown in a gpui-kit `Dialog`. The booleans
@@ -3090,6 +3168,7 @@ impl DeckApp {
             active_host_error: None,
             host_generation: 0,
             root_focus: cx.focus_handle(),
+            window_id: window.window_handle().window_id(),
             tool_panels: Vec::new(),
             tool_tab: ToolKind::Files,
             tool_width: layouts.tool.width,
@@ -3143,9 +3222,12 @@ impl DeckApp {
             next_id: 1,
         };
         let shortcut_app = cx.entity().downgrade();
-        app._shortcut_interceptor = Some(cx.intercept_keystrokes(move |event, _window, cx| {
+        app._shortcut_interceptor = Some(cx.intercept_keystrokes(move |event, window, cx| {
+            let event_window = window.window_handle().window_id();
             let _ = shortcut_app.update(cx, |this, cx| {
-                if this.capture_shortcut_chord(&event.keystroke, cx) {
+                if this.window_id == event_window
+                    && this.intercept_shortcut(&event.keystroke, window, cx)
+                {
                     cx.stop_propagation();
                 }
             });
@@ -8052,11 +8134,6 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !event.is_held && self.capture_shortcut_chord(&event.keystroke, cx) {
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
         if event.keystroke.key == "escape"
             && (self.settings_open
                 || self.add_ws_open
@@ -8068,31 +8145,102 @@ impl DeckApp {
         }
     }
 
-    fn capture_shortcut_chord(
+    /// The application-level key interceptor runs before normal key routing.
+    /// Keeping it as the only app-shortcut dispatcher means a rebound chord
+    /// cannot leave its previous default active in GPUI's keymap.
+    fn intercept_shortcut(
         &mut self,
         keystroke: &gpui_kit::Keystroke,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.settings_open {
-            return false;
+        if self.settings_open {
+            let Some(action) = self.recording_shortcut.clone() else {
+                return false;
+            };
+            let key = keystroke.key.to_ascii_lowercase();
+            if key == "escape" {
+                self.recording_shortcut = None;
+            } else if matches!(key.as_str(), "backspace" | "delete")
+                && !keystroke.modifiers.control
+                && !keystroke.modifiers.alt
+                && !keystroke.modifiers.platform
+            {
+                prefs::set_shortcut(cx, action, String::new());
+                self.recording_shortcut = None;
+            } else if shortcut_can_record(keystroke) {
+                prefs::set_shortcut(cx, action, prefs::format_shortcut(keystroke));
+                self.recording_shortcut = None;
+            }
+            cx.notify();
+            return true;
         }
-        let Some(action) = self.recording_shortcut.clone() else {
+
+        let Some(action) = prefs::matching_app_shortcut(&cx.global::<Prefs>().shortcuts, keystroke)
+        else {
             return false;
         };
-        let key = keystroke.key.to_ascii_lowercase();
-        if key == "escape" {
-            self.recording_shortcut = None;
-        } else if matches!(key.as_str(), "backspace" | "delete") {
-            prefs::set_terminal_shortcut(cx, action, String::new());
-            self.recording_shortcut = None;
-        } else if keystroke.modifiers.control
-            || keystroke.modifiers.alt
-            || keystroke.modifiers.platform
-        {
-            prefs::set_terminal_shortcut(cx, action, prefs::format_shortcut(keystroke));
-            self.recording_shortcut = None;
+        let action = action.to_string();
+        if action == "save" && !focused_editor_input(window) {
+            return false;
         }
-        self.recording_shortcut.is_some() || self.settings_open
+        if action == "markdown_preview" && !focused_markdown_editor(window) {
+            return false;
+        }
+
+        // The shortcut that opened an overlay may close it again. Every other
+        // application shortcut yields to the focused dialog.
+        if action == "palette" && self.palette.is_some() {
+            self.close_overlays(window, cx);
+            return true;
+        }
+        if action == "settings" && self.settings_open {
+            self.close_overlays(window, cx);
+            return true;
+        }
+        if self.any_overlay_open() || window.has_active_dialog(cx) {
+            return false;
+        }
+
+        match action.as_str() {
+            "palette" => self.open_palette(window, cx),
+            "settings" => self.open_settings(window, cx),
+            "zoom_in" => self.zoom_terminal(1.0, cx),
+            "zoom_out" => self.zoom_terminal(-1.0, cx),
+            "zoom_reset" => self.reset_terminal_zoom(cx),
+            "save" => {
+                self.save_active_editor(window, cx);
+            }
+            "markdown_preview" => {
+                let Some(editor) = self
+                    .current_space()
+                    .and_then(Space::active_pane)
+                    .and_then(PaneItem::editor)
+                    .cloned()
+                else {
+                    return false;
+                };
+                editor.update(cx, |pane, cx| {
+                    pane.toggle_markdown_preview(window, cx);
+                });
+            }
+            _ => {
+                let Some(command) = app_shortcut_command(&action) else {
+                    return false;
+                };
+                self.run_command(command, window, cx);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    fn any_overlay_open(&self) -> bool {
+        self.settings_open
+            || self.palette.is_some()
+            || self.add_ws_open
+            || self.ssh_form.is_some()
+            || self.prompt.is_some()
     }
 
     /// Create or drop the status-dot entities for the current workspace and
@@ -10506,10 +10654,11 @@ impl DeckApp {
         };
         let weak = cx.entity().downgrade();
         let cancel = weak.clone();
+        let prefs = cx.global::<Prefs>().clone();
         let items: Vec<CommandItem> = COMMANDS
             .iter()
             .map(|cmd| {
-                let (label, _hint) = command_text(*cmd);
+                let (label, _hint) = command_text(*cmd, &prefs);
                 CommandItem::new()
                     .label(label)
                     .icon(Icon::new(command_icon(*cmd)))
@@ -10959,7 +11108,7 @@ impl DeckApp {
     }
 }
 
-fn terminal_shortcut_item(
+fn shortcut_item(
     app: WeakEntity<DeckApp>,
     action: &'static str,
     label: impl Into<SharedString>,
@@ -10972,13 +11121,7 @@ fn terminal_shortcut_item(
             let prefs = cx.global::<Prefs>();
             let chord = prefs.shortcuts.get(action).cloned().unwrap_or_default();
             let is_recording = recording.as_deref() == Some(action);
-            let conflict = !chord.is_empty()
-                && prefs
-                    .shortcuts
-                    .values()
-                    .filter(|other| other.eq_ignore_ascii_case(&chord))
-                    .count()
-                    > 1;
+            let conflict = prefs::shortcut_conflict(&prefs.shortcuts, action);
             let display = if is_recording {
                 tr("按下快捷键…").to_string()
             } else if chord.is_empty() {
@@ -11004,7 +11147,7 @@ fn terminal_shortcut_item(
                 })
         }),
     )
-    .keywords(["终端", "快捷键", "shortcut", action])
+    .keywords(["快捷键", "shortcut", action])
 }
 
 fn terminal_selection_options() -> Vec<(SharedString, SharedString)> {
@@ -11366,93 +11509,171 @@ fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Setting
         .page(
             SettingPage::new(tr("快捷键"))
                 .icon(IconName::Command)
-                .description(tr("全局快捷键只读；终端快捷键可录制"))
+                .description(tr("点击组合键后重新录制；退格清除，Esc 取消"))
                 .group(SettingGroup::new().title(tr("全局")).items([
-                    shortcut_item(tr("命令面板"), "Ctrl+Shift+P"),
-                    shortcut_item(tr("设置"), "Ctrl+Shift+O"),
-                    shortcut_item(tr("新建标签页"), "Ctrl+Shift+T"),
-                    shortcut_item(tr("关闭标签页"), "Ctrl+Shift+W"),
-                    shortcut_item(tr("显示 / 隐藏右侧面板"), "Ctrl+Shift+E"),
-                    shortcut_item(tr("折叠 / 展开侧栏"), "Ctrl+Shift+B"),
-                    shortcut_item(tr("刷新文件树与 Git"), "Ctrl+Shift+R"),
-                    shortcut_item(tr("四向分屏"), tr("Ctrl+Alt+Shift+方向键")),
-                    shortcut_item(tr("关闭窗格"), "Ctrl+Alt+Shift+W"),
-                    shortcut_item(tr("切换窗格"), "Ctrl+Alt+Tab"),
-                    shortcut_item(tr("终端放大"), "Ctrl+="),
-                    shortcut_item(tr("终端缩小"), "Ctrl+-"),
-                    shortcut_item(tr("终端缩放复位"), "Ctrl+0"),
-                    shortcut_item(tr("保存（编辑器内）"), "Ctrl+S"),
-                    shortcut_item(tr("切换 Markdown 预览"), "Ctrl+Shift+V"),
+                    shortcut_item(app.clone(), "palette", tr("命令面板"), recording.as_deref()),
+                    shortcut_item(app.clone(), "settings", tr("设置"), recording.as_deref()),
+                    shortcut_item(
+                        app.clone(),
+                        "new_tab",
+                        tr("新建标签页"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "close_tab",
+                        tr("关闭标签页"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "toggle_dock",
+                        tr("显示 / 隐藏右侧面板"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "toggle_sidebar",
+                        tr("折叠 / 展开侧栏"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "refresh",
+                        tr("刷新文件树与 Git"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "split_left",
+                        tr("向左分屏"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "split_right",
+                        tr("向右分屏"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "split_up",
+                        tr("向上分屏"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "split_down",
+                        tr("向下分屏"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "close_pane",
+                        tr("关闭窗格"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "focus_pane",
+                        tr("切换窗格"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(app.clone(), "zoom_in", tr("终端放大"), recording.as_deref()),
+                    shortcut_item(
+                        app.clone(),
+                        "zoom_out",
+                        tr("终端缩小"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "zoom_reset",
+                        tr("终端缩放复位"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "save",
+                        tr("保存（编辑器内）"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "markdown_preview",
+                        tr("切换 Markdown 预览"),
+                        recording.as_deref(),
+                    ),
                 ]))
                 .group(SettingGroup::new().title(tr("终端")).items([
-                    terminal_shortcut_item(
+                    shortcut_item(
                         app.clone(),
                         "terminal_copy",
                         tr("复制"),
                         recording.as_deref(),
                     ),
-                    terminal_shortcut_item(
+                    shortcut_item(
                         app.clone(),
                         "terminal_paste",
                         tr("粘贴"),
                         recording.as_deref(),
                     ),
-                    terminal_shortcut_item(
+                    shortcut_item(
                         app.clone(),
                         "terminal_beginning_of_line",
                         tr("移到行首"),
                         recording.as_deref(),
                     ),
-                    terminal_shortcut_item(
+                    shortcut_item(
                         app.clone(),
                         "terminal_end_of_line",
                         tr("移到行尾"),
                         recording.as_deref(),
                     ),
-                    terminal_shortcut_item(
+                    shortcut_item(
                         app.clone(),
                         "terminal_delete_to_start",
                         tr("删除到行首"),
                         recording.as_deref(),
                     ),
-                    terminal_shortcut_item(
+                    shortcut_item(
                         app.clone(),
                         "terminal_delete_to_end",
                         tr("删除到行尾"),
                         recording.as_deref(),
                     ),
-                    terminal_shortcut_item(
+                    shortcut_item(
                         app.clone(),
                         "terminal_delete_word",
                         tr("删除前一个词"),
                         recording.as_deref(),
                     ),
-                    terminal_shortcut_item(
+                    shortcut_item(
                         app.clone(),
                         "terminal_reverse_search",
                         tr("反向搜索历史"),
                         recording.as_deref(),
                     ),
-                    terminal_shortcut_item(
+                    shortcut_item(
                         app.clone(),
                         "terminal_clear_screen",
                         tr("清屏"),
                         recording.as_deref(),
                     ),
-                    terminal_shortcut_item(
+                    shortcut_item(
                         app,
                         "terminal_yank",
                         tr("粘贴已删除文本"),
                         recording.as_deref(),
                     ),
                     SettingItem::new(
-                        tr("恢复默认终端快捷键"),
+                        tr("恢复全部默认快捷键"),
                         SettingField::<SharedString>::render(|_, _, _cx| {
-                            Button::new("v1-reset-terminal-shortcuts")
+                            Button::new("v1-reset-shortcuts")
                                 .outline()
                                 .small()
                                 .label(tr("恢复默认"))
-                                .on_click(|_, _, cx| prefs::reset_terminal_shortcuts(cx))
+                                .on_click(|_, _, cx| prefs::reset_shortcuts(cx))
                         }),
                     ),
                 ])),
@@ -11560,12 +11781,4 @@ fn terminal_font_options() -> Vec<(SharedString, SharedString)> {
             (SharedString::from(font), SharedString::from(label))
         })
         .collect()
-}
-
-fn shortcut_item(label: impl Into<SharedString>, keys: impl Into<SharedString>) -> SettingItem {
-    let keys: SharedString = keys.into();
-    SettingItem::new(
-        label,
-        SettingField::<SharedString>::render(move |_, _, _| Label::new(keys.clone())),
-    )
 }

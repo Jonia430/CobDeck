@@ -1204,9 +1204,9 @@ _version: 2
 "中键":
   en: "Middle click"
   zh-CN: "中键"
-"全局快捷键只读；终端快捷键可录制":
-  en: "Global shortcuts are read-only; terminal shortcuts are editable"
-  zh-CN: "全局快捷键只读；终端快捷键可录制"
+"点击组合键后重新录制；退格清除，Esc 取消":
+  en: "Click a chord to record it; Backspace clears it, Esc cancels"
+  zh-CN: "点击组合键后重新录制；退格清除，Esc 取消"
 "移到行首":
   en: "Move to line start"
   zh-CN: "移到行首"
@@ -1231,9 +1231,9 @@ _version: 2
 "粘贴已删除文本":
   en: "Paste deleted text"
   zh-CN: "粘贴已删除文本"
-"恢复默认终端快捷键":
-  en: "Restore default terminal shortcuts"
-  zh-CN: "恢复默认终端快捷键"
+"恢复全部默认快捷键":
+  en: "Restore all default shortcuts"
+  zh-CN: "恢复全部默认快捷键"
 "恢复默认":
   en: "Restore defaults"
   zh-CN: "恢复默认"

@@ -104,6 +104,55 @@ pub const TERMINAL_SHORTCUT_ACTIONS: &[&str] = &[
     "terminal_yank",
 ];
 
+/// Application-level chords dispatched by the 1.0 shell. Keep this list in
+/// sync with the settings page and `DeckApp::app_shortcut_command`.
+pub const APP_SHORTCUT_ACTIONS: &[&str] = &[
+    "palette",
+    "settings",
+    "new_tab",
+    "close_tab",
+    "toggle_dock",
+    "toggle_sidebar",
+    "refresh",
+    "split_left",
+    "split_right",
+    "split_up",
+    "split_down",
+    "close_pane",
+    "focus_pane",
+    "zoom_in",
+    "zoom_out",
+    "zoom_reset",
+    "save",
+    "markdown_preview",
+];
+
+pub fn default_app_shortcuts() -> BTreeMap<String, String> {
+    [
+        ("palette", "Ctrl+Shift+P"),
+        ("settings", "Ctrl+Shift+O"),
+        ("new_tab", "Ctrl+Shift+T"),
+        ("close_tab", "Ctrl+Shift+W"),
+        ("toggle_dock", "Ctrl+Shift+E"),
+        ("toggle_sidebar", "Ctrl+Shift+B"),
+        ("refresh", "Ctrl+Shift+R"),
+        ("split_left", "Ctrl+Alt+Shift+Left"),
+        ("split_right", "Ctrl+Alt+Shift+Right"),
+        ("split_up", "Ctrl+Alt+Shift+Up"),
+        ("split_down", "Ctrl+Alt+Shift+Down"),
+        ("close_pane", "Ctrl+Alt+Shift+W"),
+        ("focus_pane", "Ctrl+Alt+Tab"),
+        ("zoom_in", "Ctrl+="),
+        ("zoom_out", "Ctrl+-"),
+        ("zoom_reset", "Ctrl+0"),
+        ("save", "Ctrl+S"),
+        ("markdown_preview", "Ctrl+Shift+V"),
+    ]
+    .into_iter()
+    .map(|(action, chord)| (action.to_string(), chord.to_string()))
+    .collect()
+}
+
 pub fn default_terminal_shortcuts() -> BTreeMap<String, String> {
     [
         ("terminal_copy", "Ctrl+Shift+C"),
@@ -120,6 +169,12 @@ pub fn default_terminal_shortcuts() -> BTreeMap<String, String> {
     .into_iter()
     .map(|(action, chord)| (action.to_string(), chord.to_string()))
     .collect()
+}
+
+pub fn default_shortcuts() -> BTreeMap<String, String> {
+    let mut shortcuts = default_app_shortcuts();
+    shortcuts.extend(default_terminal_shortcuts());
+    shortcuts
 }
 
 /// The workbench size a fresh install opens at. A saved size from a previous
@@ -253,7 +308,7 @@ impl Default for PersistedPrefs {
             terminal_selection: None,
             terminal_right_click: TerminalRightClickAction::Paste,
             terminal_middle_click: TerminalMiddleClickAction::None,
-            shortcuts: default_terminal_shortcuts(),
+            shortcuts: default_shortcuts(),
             status_motion: true,
             agent_notifications: true,
             remember_ssh_sessions: true,
@@ -319,7 +374,7 @@ impl Default for Prefs {
             terminal_selection: TerminalSelectionAction::CopyAndClear,
             terminal_right_click: TerminalRightClickAction::Paste,
             terminal_middle_click: TerminalMiddleClickAction::None,
-            shortcuts: default_terminal_shortcuts(),
+            shortcuts: default_shortcuts(),
             status_motion: true,
             agent_notifications: true,
             remember_ssh_sessions: true,
@@ -372,19 +427,66 @@ impl Prefs {
     }
 }
 
-fn normalize_terminal_shortcuts(shortcuts: &mut BTreeMap<String, String>) {
-    let defaults = default_terminal_shortcuts();
+fn shortcut_category(action: &str) -> Option<bool> {
+    if APP_SHORTCUT_ACTIONS.contains(&action) {
+        Some(true)
+    } else if TERMINAL_SHORTCUT_ACTIONS.contains(&action) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn shortcut_conflicts_other(
+    shortcuts: &BTreeMap<String, String>,
+    action: &str,
+    chord: &str,
+) -> bool {
+    let Some(category) = shortcut_category(action) else {
+        return false;
+    };
+    shortcuts.iter().any(|(other, used)| {
+        other != action
+            && shortcut_category(other) == Some(category)
+            && !chord.is_empty()
+            && used.eq_ignore_ascii_case(chord)
+    })
+}
+
+pub fn shortcut_conflict(shortcuts: &BTreeMap<String, String>, action: &str) -> bool {
+    shortcuts
+        .get(action)
+        .is_some_and(|chord| shortcut_conflicts_other(shortcuts, action, chord))
+}
+
+fn normalize_shortcuts(shortcuts: &mut BTreeMap<String, String>) {
+    let defaults = default_shortcuts();
     if shortcuts.is_empty() {
         *shortcuts = defaults;
         return;
     }
-    for (action, chord) in defaults {
-        shortcuts.entry(action).or_insert(chord);
+
+    for action in APP_SHORTCUT_ACTIONS
+        .iter()
+        .chain(TERMINAL_SHORTCUT_ACTIONS.iter())
+    {
+        if shortcuts.contains_key(*action) {
+            continue;
+        }
+        let chord = defaults.get(*action).cloned().unwrap_or_default();
+        // An action added by an upgrade must not steal a chord the user has
+        // already assigned to another action in the same focus scope.
+        let chord = if shortcut_conflicts_other(shortcuts, action, &chord) {
+            String::new()
+        } else {
+            chord
+        };
+        shortcuts.insert((*action).to_string(), chord);
     }
-    shortcuts.retain(|action, _| TERMINAL_SHORTCUT_ACTIONS.contains(&action.as_str()));
+    shortcuts.retain(|action, _| shortcut_category(action).is_some());
 }
 
-pub fn set_terminal_shortcut(cx: &mut App, action: impl Into<String>, chord: impl Into<String>) {
+pub fn set_shortcut(cx: &mut App, action: impl Into<String>, chord: impl Into<String>) {
     let action = action.into();
     let chord = chord.into();
     update(cx, |prefs| {
@@ -392,10 +494,20 @@ pub fn set_terminal_shortcut(cx: &mut App, action: impl Into<String>, chord: imp
     });
 }
 
-pub fn reset_terminal_shortcuts(cx: &mut App) {
+pub fn reset_shortcuts(cx: &mut App) {
     update(cx, |prefs| {
-        prefs.shortcuts = default_terminal_shortcuts();
+        prefs.shortcuts = default_shortcuts();
     });
+}
+
+pub fn matching_app_shortcut<'a>(
+    shortcuts: &'a BTreeMap<String, String>,
+    keystroke: &gpui_kit::Keystroke,
+) -> Option<&'a str> {
+    APP_SHORTCUT_ACTIONS.iter().find_map(|action| {
+        let chord = shortcuts.get(*action)?;
+        (!chord.is_empty() && chord_matches(chord, keystroke)).then_some(*action)
+    })
 }
 
 pub fn matching_terminal_shortcut<'a>(
@@ -424,11 +536,7 @@ pub fn format_shortcut(keystroke: &gpui_kit::Keystroke) -> String {
     let key = if keystroke.key.eq_ignore_ascii_case("space") {
         "SPACE"
     } else {
-        keystroke
-            .key_char
-            .as_deref()
-            .filter(|text| text.chars().count() == 1)
-            .unwrap_or(keystroke.key.as_str())
+        keystroke.key.as_str()
     };
     parts.push(key.to_uppercase());
     parts.join("+")
@@ -475,7 +583,7 @@ fn load() -> Prefs {
     let terminal_selection =
         migrate_terminal_selection(persisted.terminal_selection, persisted.copy_on_select);
     let mut shortcuts = persisted.shortcuts;
-    normalize_terminal_shortcuts(&mut shortcuts);
+    normalize_shortcuts(&mut shortcuts);
     Prefs {
         theme: crate::theme::normalize_id(&persisted.theme).into(),
         corner_radius: normalize_corner_radius(persisted.corner_radius),
@@ -569,7 +677,7 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Prefs)) {
         .sidebar_workspaces_ratio
         .clamp(MIN_SIDEBAR_WORKSPACES_RATIO, MAX_SIDEBAR_WORKSPACES_RATIO);
     prefs.language = crate::i18n::normalize(&prefs.language).to_string();
-    normalize_terminal_shortcuts(&mut prefs.shortcuts);
+    normalize_shortcuts(&mut prefs.shortcuts);
     save(&prefs);
     crate::i18n::set_language(&prefs.language);
     apply_theme(&prefs, cx);
@@ -731,6 +839,10 @@ mod tests {
     fn fresh_terminal_defaults_match_the_01_policy() {
         let prefs = Prefs::default();
         assert_eq!(
+            prefs.shortcuts.get("palette").map(String::as_str),
+            Some("Ctrl+Shift+P")
+        );
+        assert_eq!(
             prefs.terminal_selection,
             TerminalSelectionAction::CopyAndClear
         );
@@ -750,6 +862,62 @@ mod tests {
                 .map(String::as_str),
             Some("Ctrl+U")
         );
+    }
+
+    #[test]
+    fn app_shortcuts_match_the_current_profile_only() {
+        let mut shortcuts = default_shortcuts();
+        shortcuts.insert("palette".to_string(), "Ctrl+Alt+P".to_string());
+        let rebound = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control: true,
+                alt: true,
+                ..Default::default()
+            },
+            key: "p".to_string(),
+            key_char: None,
+        };
+        assert_eq!(matching_app_shortcut(&shortcuts, &rebound), Some("palette"));
+        assert_eq!(
+            matching_app_shortcut(&shortcuts, &keystroke(true, true, "p")),
+            None,
+            "the old default stops matching after the shortcut is rebound"
+        );
+    }
+
+    #[test]
+    fn legacy_terminal_only_profiles_gain_app_shortcuts_without_losing_custom_chords() {
+        let mut shortcuts = default_terminal_shortcuts();
+        shortcuts.insert("terminal_copy".to_string(), "Ctrl+Alt+C".to_string());
+        normalize_shortcuts(&mut shortcuts);
+
+        assert_eq!(
+            shortcuts.get("terminal_copy").map(String::as_str),
+            Some("Ctrl+Alt+C")
+        );
+        assert_eq!(
+            shortcuts.get("palette").map(String::as_str),
+            Some("Ctrl+Shift+P")
+        );
+        assert_eq!(
+            shortcuts.len(),
+            APP_SHORTCUT_ACTIONS.len() + TERMINAL_SHORTCUT_ACTIONS.len()
+        );
+    }
+
+    #[test]
+    fn shortcut_conflicts_are_scoped_to_the_focused_surface() {
+        let mut shortcuts = default_shortcuts();
+        shortcuts.insert("new_tab".to_string(), "Ctrl+Shift+P".to_string());
+        assert!(shortcut_conflict(&shortcuts, "palette"));
+        assert!(shortcut_conflict(&shortcuts, "new_tab"));
+
+        shortcuts.insert("terminal_paste".to_string(), "Ctrl+Shift+V".to_string());
+        assert!(
+            !shortcut_conflict(&shortcuts, "markdown_preview"),
+            "the same chord can serve the Markdown editor and terminal contexts"
+        );
+        assert!(!shortcut_conflict(&shortcuts, "terminal_paste"));
     }
 
     #[test]
