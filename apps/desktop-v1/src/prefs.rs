@@ -138,9 +138,12 @@ struct PersistedPrefs {
     theme: String,
     #[serde(default = "default_terminal_font_size")]
     terminal_font_size: f32,
-    /// Empty means the gpui-kit theme's mono family.
+    /// Empty means the bundled Nerd Font.
     #[serde(default)]
     terminal_font_family: String,
+    /// Empty means the platform interface font.
+    #[serde(default)]
+    ui_font_family: String,
     #[serde(default = "default_ui_font_size")]
     ui_font_size: f32,
     /// Editor / code font size (gpui-kit's `mono_font_size`).
@@ -174,6 +177,9 @@ struct PersistedPrefs {
     /// UI locale: `zh-CN` or `en`.
     #[serde(default = "default_language")]
     language: String,
+    /// Height of the workspace section above the session section.
+    #[serde(default = "default_sidebar_workspaces_height")]
+    sidebar_workspaces_height: f32,
     /// The windowed size the last run left; `None` before the first save.
     #[serde(default)]
     window_width: Option<f32>,
@@ -201,6 +207,14 @@ fn default_code_font_size() -> f32 {
     14.0
 }
 
+pub const MIN_SIDEBAR_WORKSPACES_HEIGHT: f32 = 96.0;
+pub const MAX_SIDEBAR_WORKSPACES_HEIGHT: f32 = 520.0;
+pub const DEFAULT_SIDEBAR_WORKSPACES_HEIGHT: f32 = 160.0;
+
+fn default_sidebar_workspaces_height() -> f32 {
+    DEFAULT_SIDEBAR_WORKSPACES_HEIGHT
+}
+
 fn default_true() -> bool {
     true
 }
@@ -211,6 +225,7 @@ impl Default for PersistedPrefs {
             theme: default_theme_id(),
             terminal_font_size: default_terminal_font_size(),
             terminal_font_family: String::new(),
+            ui_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
             code_font_size: default_code_font_size(),
             copy_on_select: None,
@@ -223,6 +238,7 @@ impl Default for PersistedPrefs {
             remember_ssh_sessions: true,
             multi_host_window: false,
             language: default_language(),
+            sidebar_workspaces_height: default_sidebar_workspaces_height(),
             window_width: None,
             window_height: None,
         }
@@ -235,8 +251,10 @@ impl Default for PersistedPrefs {
 pub struct Prefs {
     pub theme: SharedString,
     pub terminal_font_size: f32,
-    /// Empty means the gpui-kit theme's mono family.
+    /// Empty means the bundled Nerd Font.
     pub terminal_font_family: String,
+    /// Empty means the platform interface font.
+    pub ui_font_family: String,
     pub ui_font_size: f32,
     /// Editor / code font size (gpui-kit's `mono_font_size`).
     pub code_font_size: f32,
@@ -255,6 +273,8 @@ pub struct Prefs {
     pub multi_host_window: bool,
     /// UI locale: `zh-CN` or `en`.
     pub language: String,
+    /// Height of the workspace section above the session section.
+    pub sidebar_workspaces_height: f32,
     /// The windowed size the last run left; `None` before the first save.
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
@@ -268,6 +288,7 @@ impl Default for Prefs {
             theme: crate::theme::DEFAULT_THEME_ID.into(),
             terminal_font_size: default_terminal_font_size(),
             terminal_font_family: String::new(),
+            ui_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
             code_font_size: default_code_font_size(),
             terminal_selection: TerminalSelectionAction::CopyAndClear,
@@ -279,6 +300,7 @@ impl Default for Prefs {
             remember_ssh_sessions: true,
             multi_host_window: false,
             language: default_language(),
+            sidebar_workspaces_height: default_sidebar_workspaces_height(),
             window_width: None,
             window_height: None,
         }
@@ -308,8 +330,8 @@ pub fn reset_terminal_zoom(cx: &mut App) {
     cx.set_global(TerminalZoom::default());
 }
 
-/// The terminal's font family: the user's choice, otherwise the gpui-kit
-/// theme's mono family.
+/// The terminal's font family: the user's choice, otherwise the bundled
+/// Nerd Font supplied by the active theme.
 pub fn terminal_font_family(prefs: &Prefs, default: SharedString) -> SharedString {
     if prefs.terminal_font_family.trim().is_empty() {
         default
@@ -433,6 +455,7 @@ fn load() -> Prefs {
         theme: crate::theme::normalize_id(&persisted.theme).into(),
         terminal_font_size: persisted.terminal_font_size.clamp(8.0, 32.0),
         terminal_font_family: persisted.terminal_font_family,
+        ui_font_family: persisted.ui_font_family,
         ui_font_size: persisted.ui_font_size.clamp(11.0, 22.0),
         code_font_size: persisted.code_font_size.clamp(8.0, 32.0),
         terminal_selection,
@@ -444,6 +467,9 @@ fn load() -> Prefs {
         remember_ssh_sessions: persisted.remember_ssh_sessions,
         multi_host_window: persisted.multi_host_window,
         language: crate::i18n::normalize(&persisted.language).to_string(),
+        sidebar_workspaces_height: persisted
+            .sidebar_workspaces_height
+            .clamp(MIN_SIDEBAR_WORKSPACES_HEIGHT, MAX_SIDEBAR_WORKSPACES_HEIGHT),
         window_width: persisted
             .window_width
             .filter(|size| size.is_finite() && *size > 0.0),
@@ -469,6 +495,7 @@ fn save(prefs: &Prefs) {
         theme: prefs.theme.to_string(),
         terminal_font_size: prefs.terminal_font_size,
         terminal_font_family: prefs.terminal_font_family.clone(),
+        ui_font_family: prefs.ui_font_family.clone(),
         ui_font_size: prefs.ui_font_size,
         code_font_size: prefs.code_font_size,
         copy_on_select: None,
@@ -481,6 +508,7 @@ fn save(prefs: &Prefs) {
         remember_ssh_sessions: prefs.remember_ssh_sessions,
         multi_host_window: prefs.multi_host_window,
         language: prefs.language.clone(),
+        sidebar_workspaces_height: prefs.sidebar_workspaces_height,
         window_width: prefs.window_width,
         window_height: prefs.window_height,
     };
@@ -509,6 +537,9 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Prefs)) {
     prefs.terminal_font_size = prefs.terminal_font_size.clamp(8.0, 32.0);
     prefs.ui_font_size = prefs.ui_font_size.clamp(11.0, 22.0);
     prefs.code_font_size = prefs.code_font_size.clamp(8.0, 32.0);
+    prefs.sidebar_workspaces_height = prefs
+        .sidebar_workspaces_height
+        .clamp(MIN_SIDEBAR_WORKSPACES_HEIGHT, MAX_SIDEBAR_WORKSPACES_HEIGHT);
     prefs.language = crate::i18n::normalize(&prefs.language).to_string();
     normalize_terminal_shortcuts(&mut prefs.shortcuts);
     save(&prefs);
@@ -554,9 +585,10 @@ pub fn save_window_size(cx: &mut App, width: f32, height: f32) {
 /// Apply the selected theme package and the interface scale to the gpui-kit
 /// globals. This is the only writer of the chrome theme.
 pub fn apply_theme(prefs: &Prefs, cx: &mut App) {
+    let ui_font_family = crate::fonts::ui_font_family(&prefs.ui_font_family, cx);
     prefs
         .theme_package()
-        .apply(prefs.ui_font_size, prefs.code_font_size, cx);
+        .apply(ui_font_family, prefs.ui_font_size, prefs.code_font_size, cx);
 }
 
 #[cfg(test)]
@@ -577,6 +609,15 @@ mod tests {
         let prefs = Prefs::default();
         assert_eq!(prefs.theme.as_ref(), crate::theme::DEFAULT_THEME_ID);
         assert!(prefs.theme_package().is_dark());
+    }
+
+    #[test]
+    fn sidebar_section_height_defaults_for_older_prefs() {
+        let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            persisted.sidebar_workspaces_height,
+            DEFAULT_SIDEBAR_WORKSPACES_HEIGHT
+        );
     }
 
     /// Splitting a window that always reopens at the default size is what
@@ -605,6 +646,24 @@ mod tests {
         let (width, height) = initial_window_size(&prefs, 1600.0, 1000.0);
         assert!(width <= 1600.0 && height <= 1000.0);
         assert!(width >= MIN_WINDOW_SIZE.0 && height >= MIN_WINDOW_SIZE.1);
+    }
+
+    #[test]
+    fn an_empty_terminal_font_resolves_to_the_bundled_nerd_font() {
+        let resolved = terminal_font_family(&Prefs::default(), crate::fonts::family());
+        assert_eq!(resolved.as_ref(), crate::fonts::BUNDLED_FONT_FAMILY);
+    }
+
+    #[test]
+    fn an_explicit_terminal_font_is_preserved() {
+        let prefs = Prefs {
+            terminal_font_family: "Consolas".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            terminal_font_family(&prefs, crate::fonts::family()).as_ref(),
+            "Consolas"
+        );
     }
 
     fn keystroke(control: bool, shift: bool, key: &str) -> gpui_kit::Keystroke {

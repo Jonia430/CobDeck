@@ -20,7 +20,7 @@ use cob_ssh::{SshAuth, SshConfig, SshSession};
 use cob_workspace::{SidebarNode, WorkspaceSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
+    ActiveTheme as _, Collapsible, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
     WindowExt as _,
     animation::{EffectTransition, ease_in_out_cubic},
     button::{Button, ButtonVariants as _},
@@ -32,9 +32,13 @@ use gpui_kit::component::{
     label::Label,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
+    resizable::{resizable_panel, v_resizable},
     scroll::ScrollableElement as _,
     setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
-    sidebar::{Sidebar, SidebarCollapsible, SidebarHeader, SidebarMenu, SidebarMenuItem},
+    sidebar::{
+        Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarItem, SidebarMenu,
+        SidebarMenuItem,
+    },
     tab::{Tab, TabBar},
     tooltip::Tooltip,
     tree::{TreeEvent, TreeItem, TreeState},
@@ -366,6 +370,115 @@ fn next_numbered_title<'a>(titles: impl Iterator<Item = &'a str>) -> String {
     }
 }
 
+fn is_shell_session_title(title: &str) -> bool {
+    matches!(
+        title.to_ascii_lowercase().as_str(),
+        "windows powershell"
+            | "powershell"
+            | "powershell 7"
+            | "pwsh"
+            | "pwsh.exe"
+            | "cmd"
+            | "cmd.exe"
+            | "command prompt"
+            | "windows terminal"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "sh"
+            | "dash"
+            | "ksh"
+            | "tcsh"
+            | "ssh"
+            | "login"
+    )
+}
+
+fn strip_session_status_glyph(title: &str) -> &str {
+    let mut rest = title.trim();
+    while let Some(first) = rest.chars().next() {
+        if matches!(
+            first,
+            '\u{2800}'..='\u{28FF}'
+                | '\u{25D0}'..='\u{25D3}'
+                | '✓'
+                | '✔'
+                | '✗'
+                | '✘'
+                | '●'
+                | '○'
+                | '·'
+                | '*'
+        ) {
+            rest = &rest[first.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    rest.trim()
+}
+
+fn sidebar_session_label(
+    agent: Option<&str>,
+    session_title: Option<&str>,
+    fallback: &str,
+) -> String {
+    let topic = session_title
+        .map(strip_session_status_glyph)
+        .unwrap_or_default();
+    let topic_is_useful = !topic.is_empty()
+        && !is_shell_session_title(topic)
+        && !topic.eq_ignore_ascii_case(fallback)
+        && agent.is_none_or(|agent| !topic.eq_ignore_ascii_case(agent));
+    match agent {
+        Some(agent) if !topic_is_useful => agent.to_string(),
+        _ if topic_is_useful => topic.to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+/// Plain terminals stay out of the agent-focused session list unless the
+/// workspace opts in. This is the same default as 0.1.
+fn sidebar_session_visible(show_terminals: bool, has_agent: bool) -> bool {
+    show_terminals || has_agent
+}
+
+#[cfg(test)]
+mod sidebar_session_tests {
+    use super::{sidebar_session_label, sidebar_session_visible};
+
+    #[test]
+    fn agent_topic_replaces_the_shell_name() {
+        assert_eq!(
+            sidebar_session_label(Some("Codex"), Some("● Fix sidebar"), "pwsh.exe"),
+            "Fix sidebar"
+        );
+    }
+
+    #[test]
+    fn agent_name_is_used_when_the_topic_is_just_the_shell() {
+        assert_eq!(
+            sidebar_session_label(Some("Codex"), Some("pwsh.exe"), "pwsh.exe"),
+            "Codex"
+        );
+    }
+
+    #[test]
+    fn a_plain_shell_keeps_its_own_title() {
+        assert_eq!(
+            sidebar_session_label(None, Some("PowerShell"), "pwsh.exe"),
+            "pwsh.exe"
+        );
+    }
+
+    #[test]
+    fn plain_terminals_follow_the_workspace_opt_in() {
+        assert!(!sidebar_session_visible(false, false));
+        assert!(sidebar_session_visible(false, true));
+        assert!(sidebar_session_visible(true, false));
+    }
+}
+
 #[derive(Clone)]
 struct SplitDrag {
     tab_id: String,
@@ -379,6 +492,130 @@ struct DockDrag;
 
 #[derive(Clone)]
 struct SidebarDrag;
+
+#[derive(Clone)]
+struct SidebarSections {
+    workspace_rows: Vec<SidebarMenuItem>,
+    session_rows: Vec<SidebarMenuItem>,
+    workspace_height: f32,
+    collapsed: bool,
+    sessions_show_all: bool,
+    app: WeakEntity<DeckApp>,
+}
+
+impl Collapsible for SidebarSections {
+    fn is_collapsed(&self) -> bool {
+        self.collapsed
+    }
+
+    fn collapsed(mut self, collapsed: bool) -> Self {
+        self.collapsed = collapsed;
+        self
+    }
+}
+
+impl SidebarItem for SidebarSections {
+    fn render(
+        self,
+        id: impl Into<gpui_kit::ElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement {
+        let collapsed = self.collapsed;
+        let show_all = self.sessions_show_all;
+        let split_app = self.app.clone();
+        let session_weak = self.app.clone();
+        let new_session_weak = self.app.clone();
+        let workspace_menu = SidebarMenu::new()
+            .collapsed(collapsed)
+            .children(self.workspace_rows)
+            .render("v1-sidebar-workspaces", window, cx)
+            .into_any_element();
+        let session_group = SidebarGroup::<SidebarMenuItem>::new(tr("会话"))
+            .collapsed(collapsed)
+            .suffix(move |_, _| {
+                let weak = new_session_weak.clone();
+                Button::new("v1-add-session")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Plus)
+                    .tooltip(tr("新建终端"))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.new_tab(window, cx);
+                        });
+                    })
+            })
+            .children(self.session_rows)
+            .render("v1-sidebar-sessions", window, cx)
+            .into_any_element();
+
+        v_resizable(id)
+            .on_resize(move |state, _window, cx| {
+                let Some(height) = state.read(cx).sizes().first().copied() else {
+                    return;
+                };
+                let height = f32::from(height).clamp(
+                    prefs::MIN_SIDEBAR_WORKSPACES_HEIGHT,
+                    prefs::MAX_SIDEBAR_WORKSPACES_HEIGHT,
+                );
+                if (height - cx.global::<Prefs>().sidebar_workspaces_height).abs() < 0.5 {
+                    return;
+                }
+                let _ = split_app.update(cx, |_this, cx| {
+                    prefs::update(cx, |prefs| {
+                        prefs.sidebar_workspaces_height = height;
+                    });
+                });
+            })
+            .child(
+                resizable_panel()
+                    .size(px(self.workspace_height))
+                    .size_range(
+                        px(prefs::MIN_SIDEBAR_WORKSPACES_HEIGHT)
+                            ..px(prefs::MAX_SIDEBAR_WORKSPACES_HEIGHT),
+                    )
+                    .child(
+                        div()
+                            .id("v1-sidebar-workspace-scroll")
+                            .size_full()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(workspace_menu),
+                    ),
+            )
+            .child(
+                resizable_panel().child(
+                    div()
+                        .id("v1-sidebar-session-scroll")
+                        .size_full()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .context_menu(move |menu, _window, _cx| {
+                            let weak = session_weak.clone();
+                            menu.item(
+                                menu_action(
+                                    if show_all {
+                                        tr("仅显示当前工作区")
+                                    } else {
+                                        tr("显示全部会话")
+                                    },
+                                    true,
+                                    move |_window, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.sessions_show_all = !show_all;
+                                            cx.notify();
+                                        });
+                                    },
+                                )
+                                .checked(show_all),
+                            )
+                        })
+                        .child(session_group),
+                ),
+            )
+    }
+}
 
 const MIN_TOOL_WIDTH: f32 = 220.0;
 const SIDEBAR_RESIZE_HANDLE_WIDTH: f32 = 5.0;
@@ -1419,6 +1656,10 @@ pub struct DeckApp {
     /// `Render` so a pulse repaints only the dot.
     workspace_marks: HashMap<String, Entity<StatusMarkView>>,
     tab_marks: HashMap<String, Entity<StatusMarkView>>,
+    session_marks: HashMap<String, Entity<StatusMarkView>>,
+    /// Runtime-only scope for the session section: active workspace or all
+    /// live workspaces. 0.1 also resets this to current-only on launch.
+    sessions_show_all: bool,
     split_drag_active: bool,
     sidebar_collapsed: bool,
     sidebar_width: f32,
@@ -2757,6 +2998,8 @@ impl DeckApp {
             tool_visible: layouts.tool.visible,
             workspace_marks: HashMap::new(),
             tab_marks: HashMap::new(),
+            session_marks: HashMap::new(),
+            sessions_show_all: false,
             split_drag_active: false,
             sidebar_collapsed: false,
             sidebar_width: layouts.sidebar.width,
@@ -2977,6 +3220,24 @@ impl DeckApp {
             Ok(()) => self.workspaces_baseline = self.workspaces.clone(),
             Err(error) => log::warn!("1.0 workspaces: save failed: {error}"),
         }
+    }
+
+    /// Toggle plain terminal sessions in one workspace's sidebar section.
+    /// Agent sessions remain visible; the choice is persisted in
+    /// `workspaces.json`.
+    fn toggle_workspace_terminals(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(show) = self
+            .workspaces
+            .get(id)
+            .map(|workspace| workspace.show_terminals)
+        else {
+            return;
+        };
+        if !self.workspaces.set_show_terminals(id, !show) {
+            return;
+        }
+        self.save_workspaces();
+        cx.notify();
     }
 
     fn activate_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -7710,6 +7971,24 @@ impl DeckApp {
                 .entry(id)
                 .or_insert_with(|| cx.new(|cx| StatusMarkView::new(spec, false, cx)));
         }
+
+        let session_ids: HashSet<String> = self
+            .spaces
+            .values()
+            .flat_map(|space| {
+                space
+                    .panes
+                    .iter()
+                    .filter(|(_, pane)| pane.terminal().is_some())
+                    .map(|(id, _)| id.clone())
+            })
+            .collect();
+        self.session_marks.retain(|id, _| session_ids.contains(id));
+        for id in session_ids {
+            self.session_marks
+                .entry(id)
+                .or_insert_with(|| cx.new(|cx| StatusMarkView::new(spec, false, cx)));
+        }
     }
 
     /// The panes painted right now: the active tab's leaves, or only the
@@ -8658,6 +8937,123 @@ impl DeckApp {
         rows
     }
 
+    /// Terminal sessions in the active workspace, or across all live
+    /// workspaces when the session-area menu widens the scope. Plain terminals
+    /// stay hidden until their workspace opts in, matching 0.1.
+    fn session_sidebar_rows(&self, cx: &mut Context<Self>) -> Vec<SidebarMenuItem> {
+        let workspace_ids: Vec<String> = if self.sessions_show_all {
+            self.workspaces
+                .workspaces()
+                .iter()
+                .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+                .map(|workspace| workspace.id.clone())
+                .collect()
+        } else {
+            vec![self.active_ws.clone()]
+        };
+        let mut rows = Vec::new();
+        for workspace_id in workspace_ids {
+            let Some(workspace) = self.workspaces.get(&workspace_id) else {
+                continue;
+            };
+            let show_terminals = workspace.show_terminals;
+            let workspace_name = workspace.name.clone();
+            let Some(space) = self.spaces.get(&workspace_id) else {
+                continue;
+            };
+            let active_tab = space.layout.active_tab.as_deref();
+            for (tab_index, tab) in space.layout.tabs.iter().enumerate() {
+                for pane_id in tab.leaves() {
+                    let Some(terminal) = space
+                        .panes
+                        .get(pane_id)
+                        .and_then(PaneItem::terminal)
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    let pane_status = terminal.read(cx).status();
+                    if !sidebar_session_visible(show_terminals, pane_status.agent.is_some()) {
+                        continue;
+                    }
+                    let title = sidebar_session_label(
+                        pane_status.agent.as_deref(),
+                        terminal.read(cx).session_title().as_deref(),
+                        terminal.read(cx).title().as_ref(),
+                    );
+                    let label = if self.sessions_show_all {
+                        SharedString::from(format!("{title}  ·  {workspace_name}"))
+                    } else {
+                        SharedString::from(title)
+                    };
+                    let mut flags = Flags::default();
+                    flags.add(
+                        pane_status.agent.is_some(),
+                        pane_status.status,
+                        pane_status.finished_unread && !pane_status.visible,
+                        pane_status.exited,
+                    );
+                    let indicator = status::tab_indicator(flags);
+                    let active_workspace = workspace_id == self.active_ws;
+                    let active = active_workspace
+                        && active_tab == Some(tab.id.as_str())
+                        && tab.active_pane.as_deref() == Some(pane_id);
+                    let tab_id = tab.id.clone();
+                    let owned_pane_id = pane_id.to_string();
+                    let click_workspace = workspace_id.clone();
+                    let activate_pane = owned_pane_id.clone();
+                    let mut item = SidebarMenuItem::new(label)
+                        .icon(IconName::SquareTerminal)
+                        .active(active)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.active_ws != click_workspace {
+                                this.activate_workspace(&click_workspace, window, cx);
+                            }
+                            this.activate_pane(&tab_id, &activate_pane, window, cx);
+                        }));
+
+                    if let Some((mark, spec, animate)) =
+                        self.mark_parts(&self.session_marks, &owned_pane_id, indicator, cx)
+                    {
+                        let position = SharedString::from((tab_index + 1).to_string());
+                        let muted = cx.theme().muted_foreground;
+                        item = item.suffix(move |_, cx| {
+                            mark.update(cx, |view, cx| view.set(spec, animate, cx));
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(Label::new(position.clone()).text_xs().text_color(muted))
+                                .child(mark.clone())
+                                .into_any_element()
+                        });
+                    }
+                    if active_workspace {
+                        let close_weak = cx.entity().downgrade();
+                        let close_pane = owned_pane_id.clone();
+                        item = item.context_menu(move |menu, _window, _cx| {
+                            let weak = close_weak.clone();
+                            let pane_id = close_pane.clone();
+                            menu.item(menu_action(tr("关闭会话"), true, move |window, cx| {
+                                let weak = weak.clone();
+                                let pane_id = pane_id.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.close_pane(&pane_id, window, cx);
+                                    });
+                                });
+                            }))
+                        });
+                    }
+                    rows.push(item);
+                }
+            }
+        }
+        if rows.is_empty() {
+            rows.push(SidebarMenuItem::new(tr("暂无会话")).disable(true));
+        }
+        rows
+    }
+
     fn sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         // A multi-host window lists a row per host with its workspaces
@@ -8671,6 +9067,7 @@ impl DeckApp {
         let menu_weak = cx.entity().downgrade();
         let header_weak = menu_weak.clone();
         let blank_weak = menu_weak;
+        let section_app = cx.entity().downgrade();
         // The header occupies the tab strip's band. `Sidebar` pads its header
         // slot above the list, so this wrapper cancels that padding and the
         // header inside it is inset by the strip's own margins: a hovered tab
@@ -8716,7 +9113,7 @@ impl DeckApp {
             .flex_shrink_0()
             .context_menu(move |menu, _window, _cx| workspace_area_menu(menu, blank_weak.clone()))
             .child(
-                Sidebar::<SidebarMenu>::new("v1-workspaces")
+                Sidebar::<SidebarSections>::new("v1-workspaces")
                     .collapsible(SidebarCollapsible::Icon)
                     .collapsed(self.sidebar_collapsed)
                     .w(px(self.sidebar_width))
@@ -8749,7 +9146,14 @@ impl DeckApp {
                                 ),
                         ),
                     )
-                    .child(SidebarMenu::new().children(rows)),
+                    .child(SidebarSections {
+                        workspace_rows: rows,
+                        session_rows: self.session_sidebar_rows(cx),
+                        workspace_height: cx.global::<Prefs>().sidebar_workspaces_height,
+                        collapsed: self.sidebar_collapsed,
+                        sessions_show_all: self.sessions_show_all,
+                        app: section_app,
+                    }),
             )
             .children((!self.sidebar_collapsed).then_some(resize_handle))
     }
@@ -8812,8 +9216,29 @@ impl DeckApp {
             .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
             .count();
         let can_pop_out = visible_count > 1;
+        let show_terminals = self
+            .workspaces
+            .get(&id)
+            .is_some_and(|workspace| workspace.show_terminals);
         item.context_menu(move |menu, _window, _cx| {
             let mut menu = menu;
+            {
+                let weak = weak.clone();
+                let id = id.clone();
+                menu = menu.item(
+                    menu_action(tr("显示终端"), true, move |window, cx| {
+                        let weak = weak.clone();
+                        let id = id.clone();
+                        window.defer(cx, move |_window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.toggle_workspace_terminals(&id, cx);
+                            });
+                        });
+                    })
+                    .checked(show_terminals),
+                );
+            }
+            menu = menu.item(PopupMenuItem::separator());
             {
                 let weak = weak.clone();
                 let id = id.clone();
@@ -10490,6 +10915,28 @@ fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Setting
                             ),
                         ),
                         SettingItem::new(
+                            tr("界面字体"),
+                            SettingField::dropdown(
+                                ui_font_options(),
+                                |cx| {
+                                    let family = &cx.global::<Prefs>().ui_font_family;
+                                    if family.trim().is_empty() {
+                                        SharedString::from(SYSTEM_UI_FONT)
+                                    } else {
+                                        SharedString::from(family.clone())
+                                    }
+                                },
+                                |name, cx| {
+                                    let value = if name.as_ref() == SYSTEM_UI_FONT {
+                                        String::new()
+                                    } else {
+                                        name.to_string()
+                                    };
+                                    prefs::update(cx, |prefs| prefs.ui_font_family = value);
+                                },
+                            ),
+                        ),
+                        SettingItem::new(
                             tr("界面字号"),
                             SettingField::number_input(
                                 NumberFieldOptions {
@@ -10505,7 +10952,7 @@ fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Setting
                                 },
                             ),
                         )
-                        .description(tr("16 为设计基准，界面按 rem 缩放")),
+                        .description(tr("作为正文基准，界面各层级按比例缩放")),
                         SettingItem::new(
                             tr("代码字号"),
                             SettingField::number_input(
@@ -10837,6 +11284,7 @@ fn default_local_root() -> PathBuf {
 }
 
 const BUNDLED_FONT: &str = "内置 Nerd Font";
+const SYSTEM_UI_FONT: &str = "系统默认";
 
 /// Theme choices for the settings dropdown: the id is the persisted value and
 /// the label follows the interface language. Theme names are package data, not
@@ -10851,6 +11299,37 @@ fn theme_options() -> Vec<(SharedString, SharedString)> {
                 SharedString::from(theme.label(english)),
             )
         })
+        .collect()
+}
+
+/// Common interface families plus the platform default and bundled Nerd Font.
+/// Font names are proper nouns; only the two synthetic choices are localized.
+fn ui_font_options() -> Vec<(SharedString, SharedString)> {
+    const FONTS: &[&str] = &[
+        "Segoe UI",
+        "Segoe UI Variable Text",
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Noto Sans",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "HarmonyOS Sans SC",
+        "PingFang SC",
+        "SF Pro Text",
+        "Inter",
+        "Arial",
+        "Helvetica",
+        "DejaVu Sans",
+        "Ubuntu",
+        "Cantarell",
+    ];
+    std::iter::once((SYSTEM_UI_FONT, tr(SYSTEM_UI_FONT)))
+        .chain(std::iter::once((
+            crate::fonts::BUNDLED_FONT_FAMILY,
+            tr(BUNDLED_FONT),
+        )))
+        .chain(FONTS.iter().map(|font| (*font, font.to_string())))
+        .map(|(family, label)| (SharedString::from(family), SharedString::from(label)))
         .collect()
 }
 

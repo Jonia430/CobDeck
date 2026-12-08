@@ -743,6 +743,15 @@ impl TerminalPane {
         self.base_title.clone()
     }
 
+    /// The title an agent publishes through `SessionMeta`, if any. The tab
+    /// title is a layout label; the sidebar uses this value for its topic.
+    pub fn session_title(&self) -> Option<SharedString> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.meta().title.clone())
+            .map(SharedString::from)
+    }
+
     /// Close the shell now. Dropping the pane also kills it eventually, but a
     /// host disconnect clears the panes before the render tree drops them, so
     /// the shell must stop here.

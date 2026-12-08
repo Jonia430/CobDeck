@@ -1,4 +1,10 @@
 _version: 2
+"作为正文基准，界面各层级按比例缩放":
+  en: "Sets the body size; other interface sizes scale proportionally"
+  zh-CN: "作为正文基准，界面各层级按比例缩放"
+"界面字体":
+  en: "Interface font"
+  zh-CN: "界面字体"
 # Keys are the Chinese source text; an untranslated string falls back to it.
 # Both locales are required by `locales_cover_every_ui_string`.
 "16 为设计基准，界面按 rem 缩放":
@@ -625,6 +631,24 @@ _version: 2
 "新建终端":
   en: "New Terminal"
   zh-CN: "新建终端"
+"会话":
+  en: "Sessions"
+  zh-CN: "会话"
+"暂无会话":
+  en: "No sessions"
+  zh-CN: "暂无会话"
+"显示终端":
+  en: "Show terminals"
+  zh-CN: "显示终端"
+"关闭会话":
+  en: "Close session"
+  zh-CN: "关闭会话"
+"显示全部会话":
+  en: "Show all sessions"
+  zh-CN: "显示全部会话"
+"仅显示当前工作区":
+  en: "Show current workspace only"
+  zh-CN: "仅显示当前工作区"
 "标签名称":
   en: "Tab name"
   zh-CN: "标签名称"

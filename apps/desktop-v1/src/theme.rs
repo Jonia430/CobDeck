@@ -20,7 +20,7 @@ use std::sync::LazyLock;
 use cob_term::{Palette, Rgb};
 use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::{Theme, ThemeConfig, ThemeMode};
-use gpui_kit::{App, px};
+use gpui_kit::{App, SharedString, px};
 use serde::Deserialize;
 
 include!(concat!(env!("OUT_DIR"), "/themes_generated.rs"));
@@ -192,7 +192,13 @@ impl ThemePackage {
     /// own tokens. A package without a Zed-style highlight table takes the
     /// built-in one that matches its mode, so syntax colours never keep the
     /// previous theme's lightness.
-    pub fn apply(&self, ui_font_size: f32, code_font_size: f32, cx: &mut App) {
+    pub fn apply(
+        &self,
+        ui_font_family: SharedString,
+        ui_font_size: f32,
+        code_font_size: f32,
+        cx: &mut App,
+    ) {
         let config = Rc::new(self.chrome.clone());
         let highlight = self.chrome.highlight.is_none().then(|| {
             if self.is_dark() {
@@ -209,10 +215,19 @@ impl ThemePackage {
                 theme.highlight_theme = highlight;
             }
             theme.mono_font_family = crate::fonts::family();
-            theme.font_size = px(ui_font_size);
+            theme.font_family = ui_font_family;
+            theme.font_size = px(interface_rem_size(ui_font_size));
             theme.mono_font_size = px(code_font_size);
         });
     }
+}
+
+/// gpui-kit uses `text_sm` (0.875 rem) as its body size. The interface size
+/// setting is that body size in pixels, so the rem base must be larger by
+/// `1 / 0.875`; otherwise an interface setting of 14 renders body text at
+/// 12.25 px while the terminal renders at 14 px.
+fn interface_rem_size(ui_font_size: f32) -> f32 {
+    ui_font_size / 0.875
 }
 
 /// Every parsed built-in package.
@@ -286,6 +301,12 @@ mod tests {
         assert_eq!(default_theme().id, DEFAULT_THEME_ID);
         assert!(catalog().iter().any(|theme| theme.is_dark()));
         assert!(catalog().iter().any(|theme| !theme.is_dark()));
+    }
+
+    #[test]
+    fn the_interface_size_is_the_body_text_size() {
+        let rem_size = interface_rem_size(14.0);
+        assert!((rem_size * 0.875 - 14.0).abs() < f32::EPSILON);
     }
 
     /// The shell paints these tokens directly. Leaving one unset would make
