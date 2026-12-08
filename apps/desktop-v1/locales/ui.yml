@@ -208,6 +208,9 @@ _version: 2
 "切换窗格":
   en: "Switch pane"
   zh-CN: "切换窗格"
+"切换 Markdown 预览":
+  en: "Toggle Markdown preview"
+  zh-CN: "切换 Markdown 预览"
 "删除":
   en: "Delete"
   zh-CN: "删除"

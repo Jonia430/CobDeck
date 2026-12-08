@@ -87,6 +87,7 @@ gpui_kit::actions!(
         ToggleSidebar,
         RefreshGit,
         SaveFile,
+        ToggleMarkdownPreview,
         SplitPaneLeft,
         SplitPaneRight,
         SplitPaneUp,
@@ -121,6 +122,13 @@ pub fn bind_keys(cx: &mut App) {
         // Only inside the code editor: a terminal's Ctrl+S belongs to the
         // shell, and gpui-kit's editor adds the `mode=editor` context.
         KeyBinding::new("ctrl-s", SaveFile, Some("Input && mode == editor")),
+        // Markdown preview owns this key only while its editor or rendered
+        // view has focus, so plain-text paste keeps working elsewhere.
+        KeyBinding::new(
+            "ctrl-shift-v",
+            ToggleMarkdownPreview,
+            Some("MarkdownEditor"),
+        ),
     ]);
 }
 
@@ -7965,6 +7973,19 @@ impl Render for DeckApp {
             .on_action(cx.listener(|this, _: &SaveFile, window, cx| {
                 this.save_active_editor(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleMarkdownPreview, window, cx| {
+                let Some(editor) = this
+                    .current_space()
+                    .and_then(Space::active_pane)
+                    .and_then(PaneItem::editor)
+                    .cloned()
+                else {
+                    return;
+                };
+                editor.update(cx, |pane, cx| {
+                    pane.toggle_markdown_preview(window, cx);
+                });
+            }))
             .on_action(cx.listener(|this, _: &ZoomTerminalIn, _window, cx| {
                 this.zoom_terminal(1.0, cx);
             }))
@@ -8228,7 +8249,6 @@ impl DeckApp {
                             .items_center()
                             .gap_1()
                             .window_control_area(gpui_kit::WindowControlArea::Drag)
-                            .child(div().w(px(1.0)).h(px(14.0)).mx_1().bg(border))
                             .child(Icon::new(IconName::SquareTerminal).text_color(primary))
                             .child(Label::new("CobDeck").text_xs().font_semibold())
                             .children(
@@ -9743,6 +9763,7 @@ impl DeckApp {
             .occlude()
             .w_full()
             .gap_3()
+            .pt_4()
             .child(Input::new(&input))
             .children(picker_view)
             .child(
@@ -9771,6 +9792,7 @@ impl DeckApp {
             .occlude()
             .w_full()
             .gap_3()
+            .pt_4()
             .child(Input::new(&input))
             .children(error.map(|error| Label::new(error).text_xs().text_color(danger)))
             .child(
@@ -9923,6 +9945,7 @@ impl DeckApp {
             .occlude()
             .w_full()
             .gap_3()
+            .pt_4()
             .child(
                 h_flex()
                     .gap_2()
@@ -10299,6 +10322,7 @@ fn settings_view() -> Settings {
                     shortcut_item(tr("终端缩小"), "Ctrl+-"),
                     shortcut_item(tr("终端缩放复位"), "Ctrl+0"),
                     shortcut_item(tr("保存（编辑器内）"), "Ctrl+S"),
+                    shortcut_item(tr("切换 Markdown 预览"), "Ctrl+Shift+V"),
                 ])),
         )
 }

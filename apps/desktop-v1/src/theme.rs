@@ -203,6 +203,8 @@ impl ThemePackage {
         });
         Theme::update(cx, |theme| {
             theme.apply_config(&config);
+            // Keep the focused border tint, but omit KIT's outer focus ring.
+            theme.focus_ring = false;
             if let Some(highlight) = highlight {
                 theme.highlight_theme = highlight;
             }

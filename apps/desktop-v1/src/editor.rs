@@ -29,7 +29,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ElementId, Entity, EventEmitter, ObjectFit, Render, SharedString,
+    AnyElement, App, ElementId, Entity, EventEmitter, FocusHandle, ObjectFit, Render, SharedString,
     Subscription, Window, div, px, relative,
 };
 
@@ -66,6 +66,7 @@ pub struct EditorPane {
     path: SharedString,
     title: SharedString,
     state: Entity<EditorState>,
+    pane_focus: FocusHandle,
     backend: Backend,
     buffer: OpenBuffer,
     /// Cached [`OpenBuffer::is_dirty`] so the tab title does not walk the text
@@ -171,6 +172,7 @@ impl EditorPane {
             path: content.path.clone().into(),
             title: name.into(),
             state,
+            pane_focus: cx.focus_handle(),
             backend,
             buffer: OpenBuffer::from_content(content),
             dirty: false,
@@ -255,7 +257,27 @@ impl EditorPane {
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
-        self.state.update(cx, |state, cx| state.focus(window, cx));
+        if self.preview {
+            self.pane_focus.focus(window, cx);
+        } else {
+            self.state.update(cx, |state, cx| state.focus(window, cx));
+        }
+    }
+
+    /// Toggle the rendered Markdown view. Files without Markdown handling
+    /// leave the shortcut untouched.
+    pub(crate) fn toggle_markdown_preview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.markdown {
+            return false;
+        }
+        self.preview = !self.preview;
+        self.focus(window, cx);
+        cx.notify();
+        true
     }
 
     fn refresh_dirty(&mut self, cx: &mut Context<Self>) {
@@ -619,7 +641,14 @@ impl Render for EditorPane {
             None
         };
 
+        let key_context = if self.markdown {
+            "MarkdownEditor"
+        } else {
+            "EditorPane"
+        };
         let mut content = v_flex()
+            .key_context(key_context)
+            .track_focus(&self.pane_focus)
             .flex_1()
             .min_h_0()
             .child(
@@ -650,9 +679,8 @@ impl Render for EditorPane {
                                 tr("预览 Markdown")
                             })
                             .label(if preview { tr("编辑") } else { tr("预览") })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.preview = !this.preview;
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_markdown_preview(window, cx);
                             }))
                     }))
                     .children(state_label.map(|label| {
