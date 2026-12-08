@@ -503,6 +503,14 @@ struct DockDrag;
 #[derive(Clone)]
 struct SidebarDrag;
 
+struct ResizeDragGhost;
+
+impl Render for ResizeDragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().w(px(0.0)).h(px(0.0))
+    }
+}
+
 #[derive(Clone)]
 struct SidebarSections {
     workspace_rows: Vec<SidebarMenuItem>,
@@ -9131,9 +9139,7 @@ impl DeckApp {
             .flex_shrink_0()
             .bg(cx.theme().sidebar)
             .on_drag(SidebarDrag, move |_drag, _, _, cx| {
-                cx.new(|_| PaneDragGhost {
-                    label: "Resize".into(),
-                })
+                cx.new(|_| ResizeDragGhost)
             })
             .on_mouse_up(
                 MouseButton::Left,
@@ -10033,11 +10039,7 @@ impl DeckApp {
             .flex_shrink_0()
             .border_l_1()
             .border_color(border)
-            .on_drag(DockDrag, move |_drag, _, _, cx| {
-                cx.new(|_| PaneDragGhost {
-                    label: "Resize".into(),
-                })
-            })
+            .on_drag(DockDrag, move |_drag, _, _, cx| cx.new(|_| ResizeDragGhost))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
