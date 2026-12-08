@@ -87,6 +87,10 @@ gpui_kit::actions!(
         ToggleSettings,
         NewTab,
         CloseTab,
+        CopySelectedFile,
+        CutSelectedFile,
+        PasteSelectedFile,
+        DeleteSelectedFile,
         ToggleDock,
         ToggleSidebar,
         RefreshGit,
@@ -113,6 +117,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-e", ToggleDock, None),
         KeyBinding::new("ctrl-shift-b", ToggleSidebar, None),
         KeyBinding::new("ctrl-shift-r", RefreshGit, None),
+        KeyBinding::new("ctrl-c", CopySelectedFile, Some("Tree")),
+        KeyBinding::new("ctrl-x", CutSelectedFile, Some("Tree")),
+        KeyBinding::new("ctrl-v", PasteSelectedFile, Some("Tree")),
+        KeyBinding::new("delete", DeleteSelectedFile, Some("Tree")),
         KeyBinding::new("ctrl-alt-shift-left", SplitPaneLeft, None),
         KeyBinding::new("ctrl-alt-shift-right", SplitPaneRight, None),
         KeyBinding::new("ctrl-alt-shift-up", SplitPaneUp, None),
@@ -945,6 +953,45 @@ impl GitInfo {
     }
 }
 
+/// Destination for pasting next to the current FILES selection. Directories
+/// receive the paste inside themselves; a selected file's parent receives it.
+fn file_paste_dir(path: &str, is_dir: bool) -> String {
+    if path.is_empty() || is_dir {
+        path.to_string()
+    } else {
+        parent_of(path).to_string()
+    }
+}
+
+fn file_location_directory(root: &Path, path: &str, is_dir: bool) -> PathBuf {
+    root.join(file_paste_dir(path, is_dir))
+}
+
+#[cfg(test)]
+mod file_shortcut_tests {
+    use std::path::Path;
+
+    use super::{file_location_directory, file_paste_dir};
+
+    #[test]
+    fn paste_uses_a_directory_or_the_parent_of_a_file() {
+        assert_eq!(file_paste_dir("", true), "");
+        assert_eq!(file_paste_dir("src", true), "src");
+        assert_eq!(file_paste_dir("src/main.rs", false), "src");
+        assert_eq!(file_paste_dir("README.md", false), "");
+    }
+
+    #[test]
+    fn file_location_uses_the_workspace_root() {
+        let root = Path::new("workspace");
+        assert_eq!(
+            file_location_directory(root, "src/main.rs", false),
+            root.join("src")
+        );
+        assert_eq!(file_location_directory(root, "src", true), root.join("src"));
+    }
+}
+
 struct FileTree {
     tree: Entity<TreeState>,
     children: HashMap<String, Vec<Entry>>,
@@ -982,8 +1029,19 @@ impl FileTree {
     }
 
     fn rebuild(&mut self, cx: &mut App) {
+        let selected = self
+            .tree
+            .read(cx)
+            .selected_item()
+            .map(|item| item.id.clone());
         let items = self.build_items();
-        self.tree.update(cx, |state, cx| state.set_items(items, cx));
+        self.tree.update(cx, |state, cx| {
+            state.set_items(items, cx);
+            if let Some(selected) = selected {
+                let index = state.index_of(&selected);
+                state.set_selected_index(index, cx);
+            }
+        });
     }
 
     fn insert_children(&mut self, path: &str, entries: Vec<Entry>) {
@@ -5687,6 +5745,54 @@ impl DeckApp {
         }
     }
 
+    fn selected_file_action(&self, cx: &App) -> Option<(String, bool)> {
+        let space = self.current_space()?;
+        let path = space.files.tree.read(cx).selected_item()?.id.to_string();
+        let is_dir = path.is_empty() || space.files.dirs.contains(path.as_str());
+        Some((path, is_dir))
+    }
+
+    fn copy_selected_file(&mut self, cut: bool, cx: &mut Context<Self>) {
+        let Some((path, _)) = self.selected_file_action(cx) else {
+            return;
+        };
+        if path.is_empty() {
+            return;
+        }
+        let ws_id = self.active_ws.clone();
+        self.set_file_clipboard(&ws_id, &path, cut, cx);
+    }
+
+    fn paste_selected_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ws_id = self.active_ws.clone();
+        let dir = self
+            .selected_file_action(cx)
+            .map(|(path, is_dir)| file_paste_dir(&path, is_dir))
+            .unwrap_or_default();
+        self.paste_clipboard(&ws_id, &dir, window, cx);
+    }
+
+    fn delete_selected_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, _)) = self.selected_file_action(cx) else {
+            return;
+        };
+        let ws_id = self.active_ws.clone();
+        self.request_delete_path(&ws_id, &path, window, cx);
+    }
+
+    pub(crate) fn open_file_location(&mut self, ws_id: &str, path: &str, is_dir: bool) {
+        let Some(space) = self.spaces.get(ws_id) else {
+            return;
+        };
+        if space.is_remote() {
+            return;
+        }
+        let directory = file_location_directory(&space.root, path, is_dir);
+        if let Err(error) = crate::platform::open_directory(&directory) {
+            log::warn!("open file location {}: {error}", directory.display());
+        }
+    }
+
     pub(crate) fn set_file_clipboard(
         &mut self,
         ws_id: &str,
@@ -8389,6 +8495,18 @@ impl Render for DeckApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &CopySelectedFile, _, cx| {
+                this.copy_selected_file(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CutSelectedFile, _, cx| {
+                this.copy_selected_file(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PasteSelectedFile, window, cx| {
+                this.paste_selected_file(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DeleteSelectedFile, window, cx| {
+                this.delete_selected_file(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 let index = this
                     .current_space()

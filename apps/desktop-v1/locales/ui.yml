@@ -394,6 +394,9 @@ _version: 2
 "复制相对路径":
   en: "Copy relative path"
   zh-CN: "复制相对路径"
+"打开文件位置":
+  en: "Open file location"
+  zh-CN: "打开文件位置"
 "复制即选":
   en: "Copy on select"
   zh-CN: "复制即选"

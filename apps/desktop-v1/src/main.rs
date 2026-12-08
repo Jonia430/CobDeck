@@ -24,6 +24,7 @@ mod layout_store;
 mod markdown;
 mod palette;
 mod pane_frame;
+mod platform;
 mod prefs;
 mod remote;
 mod runtime;

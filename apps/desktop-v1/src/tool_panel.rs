@@ -25,7 +25,9 @@ use gpui_kit::{
     SharedString, WeakEntity, Window, div, px,
 };
 
-use crate::app::{DeckApp, ToolKind};
+use crate::app::{
+    CopySelectedFile, CutSelectedFile, DeckApp, DeleteSelectedFile, PasteSelectedFile, ToolKind,
+};
 use crate::file_ops::{FileClipboard, FileDrag, FileDragGhost, clipboard_path, parent_of};
 use crate::i18n::{tr, tr_args};
 use crate::search_model::{ContentFileRow, SearchMode};
@@ -302,18 +304,25 @@ impl ToolPanel {
                 let weak = menu_weak.clone();
                 let ws = menu_ws.clone();
                 let path = path.clone();
-                menu = menu.item(PopupMenuItem::new(label).disabled(root).on_click(
-                    move |_, window, cx| {
-                        let weak = weak.clone();
-                        let ws = ws.clone();
-                        let path = path.clone();
-                        window.defer(cx, move |_window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.set_file_clipboard(&ws, &path, cut, cx);
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .disabled(root)
+                        .action(if cut {
+                            Box::new(CutSelectedFile)
+                        } else {
+                            Box::new(CopySelectedFile)
+                        })
+                        .on_click(move |_, window, cx| {
+                            let weak = weak.clone();
+                            let ws = ws.clone();
+                            let path = path.clone();
+                            window.defer(cx, move |_window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.set_file_clipboard(&ws, &path, cut, cx);
+                                });
                             });
-                        });
-                    },
-                ));
+                        }),
+                );
             }
 
             {
@@ -323,6 +332,7 @@ impl ToolPanel {
                 menu = menu.item(
                     PopupMenuItem::new(tr("粘贴"))
                         .disabled(!can_paste)
+                        .action(Box::new(PasteSelectedFile))
                         .on_click(move |_, window, cx| {
                             let weak = weak.clone();
                             let ws = ws.clone();
@@ -373,24 +383,57 @@ impl ToolPanel {
                         }),
                 );
             }
+            if !remote {
+                let weak = menu_weak.clone();
+                let ws = menu_ws.clone();
+                let path = path.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(tr("打开文件位置"))
+                        .icon(Icon::new(gpui_kit::assets::IconName::FolderOpen))
+                        .on_click(move |_, window, cx| {
+                            let weak = weak.clone();
+                            let ws = ws.clone();
+                            let path = path.clone();
+                            window.defer(cx, move |_window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.open_file_location(&ws, &path, is_dir);
+                                    cx.notify();
+                                });
+                            });
+                        }),
+                );
+            }
             {
                 let weak = menu_weak.clone();
                 let ws = menu_ws.clone();
                 let path = path.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(tr("删除…"))
-                        .icon(Icon::new(gpui_kit::assets::IconName::Trash))
-                        .disabled(root)
-                        .on_click(move |_, window, cx| {
-                            let weak = weak.clone();
-                            let ws = ws.clone();
-                            let path = path.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.request_delete_path(&ws, &path, window, cx);
-                                });
+                    PopupMenuItem::element(move |_, cx| {
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .justify_between()
+                            .child(tr("删除…"))
+                            .child(
+                                Label::new("Del")
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                    })
+                    .icon(Icon::new(gpui_kit::assets::IconName::Trash))
+                    .disabled(root)
+                    .action(Box::new(DeleteSelectedFile))
+                    .on_click(move |_, window, cx| {
+                        let weak = weak.clone();
+                        let ws = ws.clone();
+                        let path = path.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.request_delete_path(&ws, &path, window, cx);
                             });
-                        }),
+                        });
+                    }),
                 );
             }
 
