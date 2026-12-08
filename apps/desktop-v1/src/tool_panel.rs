@@ -8,13 +8,13 @@ use std::collections::HashSet;
 
 use cob_fs::FindHit;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     dock::{BasePanel, Panel, PanelEvent},
     h_flex,
     input::{Input, InputState},
     label::Label,
-    list::ListItem,
+    list::{List, ListDelegate, ListItem, ListState},
     menu::PopupMenuItem,
     tree::{Tree, TreeEntry, TreeState},
     v_flex,
@@ -31,6 +31,8 @@ use crate::app::{
 use crate::file_ops::{FileClipboard, FileDrag, FileDragGhost, clipboard_path, parent_of};
 use crate::i18n::{tr, tr_args};
 use crate::search_model::{ContentFileRow, SearchMode};
+
+const GIT_GRAPH_HEIGHT: f32 = 180.0;
 
 #[derive(Clone)]
 pub(crate) struct FilesToolData {
@@ -74,18 +76,117 @@ pub(crate) struct GitToolFile {
 }
 
 #[derive(Clone)]
+pub(crate) struct GitToolCommit {
+    pub hash: String,
+    pub date: String,
+    pub subject: String,
+}
+
+#[derive(Clone)]
 pub(crate) struct GitToolData {
     pub ws_id: String,
     pub repo: bool,
     pub branch: SharedString,
     pub ahead: u32,
     pub behind: u32,
+    pub commits: Vec<GitToolCommit>,
     pub files: Vec<GitToolFile>,
     pub error: Option<SharedString>,
     /// The commit-message input; Enter in it commits.
     pub message: Entity<InputState>,
     pub committing: bool,
     pub message_error: Option<SharedString>,
+}
+
+#[derive(Default)]
+struct GitCommitList {
+    commits: Vec<GitToolCommit>,
+    selected: Option<IndexPath>,
+}
+
+impl GitCommitList {
+    fn set_commits(&mut self, commits: Vec<GitToolCommit>) {
+        self.commits = commits;
+        self.selected = None;
+    }
+}
+
+impl ListDelegate for GitCommitList {
+    type Item = ListItem;
+
+    fn items_count(&self, _section: usize, _cx: &App) -> usize {
+        self.commits.len()
+    }
+
+    fn render_item(
+        &mut self,
+        ix: IndexPath,
+        _window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> Option<Self::Item> {
+        let commit = self.commits.get(ix.row)?;
+        let muted = cx.theme().muted_foreground;
+        Some(
+            ListItem::new(ix)
+                .h(px(30.0))
+                .px_3()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Label::new(commit.hash.clone())
+                                .id(("v1-git-commit-hash", ix.row))
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(cx.theme().foreground),
+                        )
+                        .child(
+                            Label::new(commit.subject.clone())
+                                .id(("v1-git-commit-subject", ix.row))
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis(),
+                        )
+                        .child(
+                            Label::new(commit.date.clone())
+                                .id(("v1-git-commit-date", ix.row))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(muted),
+                        ),
+                )
+                .selected(self.selected == Some(ix)),
+        )
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: Option<IndexPath>,
+        _window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) {
+        self.selected = ix;
+        cx.notify();
+    }
+
+    fn render_empty(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(Label::new(tr("没有提交")).id("v1-git-no-commits"))
+    }
 }
 
 pub struct ToolPanel {
@@ -95,10 +196,21 @@ pub struct ToolPanel {
     files: Option<FilesToolData>,
     search: Option<SearchToolData>,
     git: Option<GitToolData>,
+    git_commits: Option<Entity<ListState<GitCommitList>>>,
+    git_graph_open: bool,
+    git_staged_collapsed: bool,
+    git_changes_collapsed: bool,
 }
 
 impl ToolPanel {
-    pub fn new(owner: WeakEntity<DeckApp>, kind: ToolKind, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        owner: WeakEntity<DeckApp>,
+        kind: ToolKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let git_commits = matches!(kind, ToolKind::Git)
+            .then(|| cx.new(|cx| ListState::new(GitCommitList::default(), window, cx)));
         Self {
             owner,
             kind,
@@ -106,6 +218,10 @@ impl ToolPanel {
             files: None,
             search: None,
             git: None,
+            git_commits,
+            git_graph_open: true,
+            git_staged_collapsed: false,
+            git_changes_collapsed: false,
         }
     }
 
@@ -120,6 +236,13 @@ impl ToolPanel {
     }
 
     pub fn set_git(&mut self, data: GitToolData, cx: &mut Context<Self>) {
+        if let Some(list) = &self.git_commits {
+            let commits = data.commits.clone();
+            list.update(cx, |list, cx| {
+                list.delegate_mut().set_commits(commits);
+                cx.notify();
+            });
+        }
         self.git = Some(data);
         cx.notify();
     }
@@ -130,6 +253,12 @@ impl ToolPanel {
         self.files = None;
         self.search = None;
         self.git = None;
+        if let Some(list) = &self.git_commits {
+            list.update(cx, |list, cx| {
+                list.delegate_mut().set_commits(Vec::new());
+                cx.notify();
+            });
+        }
         cx.notify();
     }
 
@@ -688,8 +817,11 @@ impl ToolPanel {
         let branch = data.branch.clone();
         let ahead = data.ahead;
         let behind = data.behind;
+        let commit_count = data.commits.len();
         let message = data.message.clone();
         let committing = data.committing;
+        let graph_open = self.git_graph_open;
+        let commit_list = self.git_commits.as_ref();
 
         let staged: Vec<&GitToolFile> = data.files.iter().filter(|file| file.staged).collect();
         let changes: Vec<&GitToolFile> = data.files.iter().filter(|file| !file.staged).collect();
@@ -758,24 +890,53 @@ impl ToolPanel {
                 .collect::<Vec<_>>()
         };
 
-        let section = |title: SharedString, count: usize, rows: Vec<ListItem>| {
-            v_flex()
-                .gap_0p5()
-                .child(
-                    h_flex()
-                        .px_3()
-                        .py_1()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            Label::new(title)
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(muted),
-                        )
-                        .child(Label::new(count.to_string()).text_xs().text_color(muted)),
-                )
-                .children(rows)
+        let section = |title: SharedString,
+                       count: usize,
+                       section_staged: bool,
+                       collapsed: bool,
+                       rows: Vec<ListItem>,
+                       cx: &mut Context<Self>| {
+            let section = v_flex().gap_0p5().child(
+                h_flex()
+                    .id(("v1-git-section-header", section_staged as usize))
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if section_staged {
+                            this.git_staged_collapsed = !this.git_staged_collapsed;
+                        } else {
+                            this.git_changes_collapsed = !this.git_changes_collapsed;
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        Label::new(if collapsed { "▸" } else { "▾" })
+                            .id(("v1-git-section-chevron", section_staged as usize))
+                            .text_xs()
+                            .text_color(muted),
+                    )
+                    .child(
+                        Label::new(title)
+                            .id(("v1-git-section-title", section_staged as usize))
+                            .text_xs()
+                            .font_bold()
+                            .text_color(muted),
+                    )
+                    .child(
+                        Label::new(count.to_string())
+                            .id(("v1-git-section-count", section_staged as usize))
+                            .text_xs()
+                            .text_color(muted),
+                    ),
+            );
+            if collapsed {
+                section
+            } else {
+                section.children(rows)
+            }
         };
 
         let has_files = !data.files.is_empty();
@@ -894,17 +1055,67 @@ impl ToolPanel {
                     .min_h_0()
                     .gap_1()
                     .overflow_y_scroll()
-                    .children(
-                        (!staged.is_empty()).then(|| {
-                            section(tr("已暂存").into(), staged.len(), rows(&staged, true))
-                        }),
+                    .children((!staged.is_empty()).then(|| {
+                        section(
+                            tr("已暂存").into(),
+                            staged.len(),
+                            true,
+                            self.git_staged_collapsed,
+                            rows(&staged, true),
+                            cx,
+                        )
+                    }))
+                    .children((!changes.is_empty()).then(|| {
+                        section(
+                            tr("更改").into(),
+                            changes.len(),
+                            false,
+                            self.git_changes_collapsed,
+                            rows(&changes, false),
+                            cx,
+                        )
+                    })),
+            )
+            .child(
+                h_flex()
+                    .id("v1-git-graph-header")
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(border)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.git_graph_open = !this.git_graph_open;
+                        cx.notify();
+                    }))
+                    .child(
+                        Label::new(if graph_open { "▾" } else { "▸" })
+                            .id("v1-git-graph-chevron")
+                            .text_xs()
+                            .text_color(muted),
                     )
-                    .children(
-                        (!changes.is_empty()).then(|| {
-                            section(tr("更改").into(), changes.len(), rows(&changes, false))
-                        }),
+                    .child(
+                        Label::new(tr("提交图"))
+                            .id("v1-git-graph-title")
+                            .text_xs()
+                            .font_semibold(),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Label::new(commit_count.to_string())
+                            .id("v1-git-graph-count")
+                            .text_xs()
+                            .text_color(muted),
                     ),
             )
+            .children(graph_open.then_some(commit_list).flatten().map(|list| {
+                div()
+                    .h(px(GIT_GRAPH_HEIGHT))
+                    .flex_shrink_0()
+                    .child(List::new(list).size_full())
+            }))
             .child(
                 h_flex()
                     .px_3()

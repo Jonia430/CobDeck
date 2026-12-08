@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cob_fs::{Cancellation, DeleteOutcome, Entry, EntryKind, FindHit, FsError};
-use cob_git::{CommitOptions, GitRepo, GitStatus, parse_status};
+use cob_git::{CommitOptions, GitCommit, GitRepo, GitStatus, parse_log, parse_status};
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use cob_search::SearchOptions;
 use cob_secret::SecretString;
@@ -69,7 +69,9 @@ use crate::prefs::{self, Prefs};
 use crate::remote::{RemoteWindow, SshFormAuth, SshFormData, expand_remote_tilde};
 use crate::search_model::{ContentFileRow, SearchMode, group_search_hits, hit_count};
 use crate::terminal_pane::{PaneEvent, TerminalPane};
-use crate::tool_panel::{FilesToolData, GitToolData, GitToolFile, SearchToolData, ToolPanel};
+use crate::tool_panel::{
+    FilesToolData, GitToolCommit, GitToolData, GitToolFile, SearchToolData, ToolPanel,
+};
 use crate::ui::motion::{StatusMotion, reduced_motion, software_renderer};
 use crate::ui::password_toggle::PasswordToggle;
 use crate::ui::status::{self, Flags, Indicator, StatusTone};
@@ -853,6 +855,7 @@ const SIDEBAR_HEADER_INSET_COLLAPSED: f32 = 0.5;
 /// border inside the box (the tab bar's wrapper adds its border on top of the
 /// strip), so it is one pixel taller to end on the same line.
 const TOOL_HEADER_HEIGHT: f32 = TAB_STRIP_HEIGHT + 1.0;
+const GIT_LOG_LIMIT: usize = 15;
 
 static LAYOUT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -872,6 +875,7 @@ struct GitInfo {
     branch: SharedString,
     ahead: u32,
     behind: u32,
+    commits: Vec<GitCommit>,
     files: Vec<GitFileRow>,
     error: Option<SharedString>,
 }
@@ -883,6 +887,7 @@ impl Default for GitInfo {
             branch: "—".into(),
             ahead: 0,
             behind: 0,
+            commits: Vec::new(),
             files: Vec::new(),
             error: None,
         }
@@ -895,7 +900,10 @@ fn load_git(root: &Path) -> GitInfo {
         Err(_) => return GitInfo::default(),
     };
     match repo.status() {
-        Ok(status) => GitInfo::from_status(status),
+        Ok(status) => {
+            let commits = repo.log(GIT_LOG_LIMIT).unwrap_or_default();
+            GitInfo::from_status(status, commits)
+        }
         Err(error) => GitInfo {
             repo: true,
             error: Some(error.message().to_string().into()),
@@ -907,7 +915,7 @@ fn load_git(root: &Path) -> GitInfo {
 impl GitInfo {
     /// One mapping for the local `GitRepo` and the remote text status, so the
     /// GIT panel is identical on both backends.
-    fn from_status(status: GitStatus) -> Self {
+    fn from_status(status: GitStatus, commits: Vec<GitCommit>) -> Self {
         Self {
             repo: true,
             branch: if status.branch.is_empty() {
@@ -917,6 +925,7 @@ impl GitInfo {
             },
             ahead: status.ahead,
             behind: status.behind,
+            commits,
             files: status
                 .files
                 .iter()
@@ -1885,7 +1894,7 @@ impl DeckApp {
         );
         app.reconcile_marks(cx);
         if initialize {
-            app.init_tool_dock(cx);
+            app.init_tool_dock(window, cx);
             let active = app.active_ws.clone();
             app.activate_workspace(&active, window, cx);
         }
@@ -1899,7 +1908,7 @@ impl DeckApp {
             return;
         }
         self.reconcile_marks(cx);
-        self.init_tool_dock(cx);
+        self.init_tool_dock(window, cx);
         let active = self.active_ws.clone();
         self.activate_workspace(&active, window, cx);
     }
@@ -2908,7 +2917,7 @@ impl DeckApp {
             );
         }
         app.reconcile_marks(cx);
-        app.init_tool_dock(cx);
+        app.init_tool_dock(window, cx);
         let active = app.active_ws.clone();
         app.activate_workspace(&active, window, cx);
         app.record_last_session();
@@ -2962,7 +2971,7 @@ impl DeckApp {
         // must recompute it or a hidden pane's session stays frame-paused and
         // the inherited active tab paints blank.
         app.sync_pane_visibility(cx);
-        app.init_tool_dock(cx);
+        app.init_tool_dock(window, cx);
         app.refresh_tool_panels(cx);
         app.refresh_git(cx);
         app.focus_active_tab(window, cx);
@@ -3015,7 +3024,7 @@ impl DeckApp {
             Self::resubscribe_space(space, id, window, cx);
         }
         app.reconcile_marks(cx);
-        app.init_tool_dock(cx);
+        app.init_tool_dock(window, cx);
         app.activate_workspace(&active_ws, window, cx);
         app.refresh_tool_panels(cx);
         app.sync_pane_visibility(cx);
@@ -6655,10 +6664,32 @@ impl DeckApp {
             let output = control
                 .exec(&command, Duration::from_secs(8), 2 * 1024 * 1024)
                 .await;
-            let _ = tx.send(output).await;
+            let commits = match &output {
+                Ok(output)
+                    if output.exit_status == Some(0) && !output.rejected && !output.timed_out =>
+                {
+                    let command = cob_gitcmd::log(&root_for_task, GIT_LOG_LIMIT)
+                        .shell(cob_session::posix_quote);
+                    match control
+                        .exec(&command, Duration::from_secs(8), 2 * 1024 * 1024)
+                        .await
+                    {
+                        Ok(output)
+                            if output.exit_status == Some(0)
+                                && !output.rejected
+                                && !output.timed_out =>
+                        {
+                            parse_log(&output.stdout_text())
+                        }
+                        _ => Vec::new(),
+                    }
+                }
+                _ => Vec::new(),
+            };
+            let _ = tx.send((output, commits)).await;
         });
         cx.spawn(async move |this, cx| {
-            let Ok(output) = rx.recv().await else {
+            let Ok((output, commits)) = rx.recv().await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -6674,10 +6705,10 @@ impl DeckApp {
                             && !output.rejected
                             && !output.timed_out =>
                     {
-                        space.git = GitInfo::from_status(parse_status(
-                            &output.stdout_text(),
-                            PathBuf::from(&root),
-                        ));
+                        space.git = GitInfo::from_status(
+                            parse_status(&output.stdout_text(), PathBuf::from(&root)),
+                            commits,
+                        );
                         if !output.stderr.is_empty() {
                             space.git.error = Some(output.stderr_text().into());
                         }
@@ -10262,6 +10293,16 @@ impl DeckApp {
             branch: space.git.branch.clone(),
             ahead: space.git.ahead,
             behind: space.git.behind,
+            commits: space
+                .git
+                .commits
+                .iter()
+                .map(|commit| GitToolCommit {
+                    hash: commit.hash.clone(),
+                    date: commit.date.clone(),
+                    subject: commit.subject.clone(),
+                })
+                .collect(),
             files: space
                 .git
                 .files
@@ -10297,13 +10338,13 @@ impl DeckApp {
     /// tab strip and splitter: gpui-kit's `DockArea` always draws an ellipsis
     /// menu whose only actions here (zoom, close) are either broken or
     /// unwanted.
-    fn init_tool_dock(&mut self, cx: &mut Context<Self>) {
+    fn init_tool_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tool_panels.is_empty() {
             return;
         }
         let owner = cx.weak_entity();
         for kind in [ToolKind::Files, ToolKind::Search, ToolKind::Git] {
-            let panel = cx.new(|cx| ToolPanel::new(owner.clone(), kind, cx));
+            let panel = cx.new(|cx| ToolPanel::new(owner.clone(), kind, window, cx));
             self.tool_panels.push(panel);
         }
     }
