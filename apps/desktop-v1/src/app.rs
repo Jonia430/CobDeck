@@ -191,6 +191,7 @@ enum Cmd {
     ToggleSidebar,
     Settings,
     AddWorkspace,
+    NewLocalWindow,
     ConnectSsh,
     Refresh,
     ToggleStatusMotion,
@@ -210,6 +211,7 @@ const COMMANDS: &[Cmd] = &[
     Cmd::ToggleSidebar,
     Cmd::Settings,
     Cmd::AddWorkspace,
+    Cmd::NewLocalWindow,
     Cmd::ConnectSsh,
     Cmd::Refresh,
     Cmd::ToggleStatusMotion,
@@ -230,6 +232,7 @@ fn command_text(cmd: Cmd) -> (String, &'static str) {
         Cmd::ToggleSidebar => (tr("折叠 / 展开工作区侧栏"), "Ctrl+Shift+B"),
         Cmd::Settings => (tr("打开设置"), "Ctrl+Shift+O"),
         Cmd::AddWorkspace => (tr("添加工作区…"), ""),
+        Cmd::NewLocalWindow => (tr("打开本地窗口"), ""),
         Cmd::ConnectSsh => (tr("连接 SSH…"), ""),
         Cmd::Refresh => (tr("刷新文件树与 Git 状态"), "Ctrl+Shift+R"),
         Cmd::ToggleStatusMotion => (tr("切换 Agent 状态动效"), ""),
@@ -248,6 +251,7 @@ fn command_icon(cmd: Cmd) -> IconName {
         Cmd::ToggleSidebar => IconName::PanelLeft,
         Cmd::Settings => IconName::Settings,
         Cmd::AddWorkspace => IconName::Folder,
+        Cmd::NewLocalWindow => IconName::SquareTerminal,
         Cmd::ConnectSsh => IconName::Globe,
         Cmd::Refresh => IconName::RefreshCw,
         Cmd::ToggleStatusMotion => IconName::SquareTerminal,
@@ -801,6 +805,7 @@ where
 fn workspace_area_menu(menu: PopupMenu, weak: WeakEntity<DeckApp>) -> PopupMenu {
     let new_workspace = weak.clone();
     let new_group = weak.clone();
+    let local_window = weak.clone();
     let ssh = weak;
     menu.item(menu_action(
         tr("新建工作区…"),
@@ -819,6 +824,16 @@ fn workspace_area_menu(menu: PopupMenu, weak: WeakEntity<DeckApp>) -> PopupMenu 
             let weak = new_group.clone();
             window.defer(cx, move |window, cx| {
                 let _ = weak.update(cx, |this, cx| this.begin_new_group(None, window, cx));
+            });
+        },
+    ))
+    .item(menu_action(
+        tr("打开本地窗口"),
+        true,
+        move |window, cx| {
+            let weak = local_window.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |this, cx| this.open_local_window(window, cx));
             });
         },
     ))
@@ -2361,6 +2376,20 @@ impl DeckApp {
                                     }
                                     this.begin_new_group(None, window, cx);
                                 });
+                            });
+                        },
+                    ));
+                }
+                {
+                    let weak = weak.clone();
+                    menu = menu.item(menu_action(
+                        tr("打开本地窗口"),
+                        true,
+                        move |window, cx| {
+                            let weak = weak.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ =
+                                    weak.update(cx, |this, cx| this.open_local_window(window, cx));
                             });
                         },
                     ));
@@ -7288,6 +7317,43 @@ impl DeckApp {
         Ok(())
     }
 
+    /// Open another local workspace window. A remote window never has to be
+    /// closed or converted to reach the standard local workspace set.
+    fn open_local_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(
+                    px(prefs::DEFAULT_WINDOW_SIZE.0),
+                    px(prefs::DEFAULT_WINDOW_SIZE.1),
+                ),
+                cx,
+            ))),
+            window_min_size: Some(size(
+                px(prefs::MIN_WINDOW_SIZE.0),
+                px(prefs::MIN_WINDOW_SIZE.1),
+            )),
+            ..TitleBar::window_options()
+        };
+        match gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| DeckApp::new(window, cx))
+        }) {
+            Ok((handle, _)) => {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+            Err(error) => {
+                log::warn!("1.0 window: opening a local window failed: {error}");
+                window.push_notification(
+                    Notification::error(tr_args(
+                        "无法打开本地窗口：{error}",
+                        &[("error", error.to_string())],
+                    )),
+                    cx,
+                );
+            }
+        }
+    }
+
     fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = false;
         self.palette = None;
@@ -7424,6 +7490,7 @@ impl DeckApp {
             }
             Cmd::Settings => self.open_settings(window, cx),
             Cmd::AddWorkspace => self.open_add_workspace(window, cx),
+            Cmd::NewLocalWindow => self.open_local_window(window, cx),
             Cmd::ConnectSsh => self.open_ssh_form(window, cx),
             Cmd::Refresh => {
                 self.reload_files(window, cx);

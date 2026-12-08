@@ -121,6 +121,10 @@ pub struct TerminalPane {
     bell_until: Option<Instant>,
     connecting: bool,
     connect_error: Option<SharedString>,
+    /// A remote shell's transport ended. The first Enter arms a reconnect and
+    /// the second one retries, so a stray key cannot silently replace a dead
+    /// session.
+    remote_reconnect: RemoteReconnect,
     /// Scrollback-stable selection. The anchor survives scrolling and output.
     selection: Option<Selection>,
     /// A mouse-down started a selection drag.
@@ -208,6 +212,7 @@ impl TerminalPane {
             bell_until: None,
             connecting: false,
             connect_error: None,
+            remote_reconnect: RemoteReconnect::default(),
             visible: false,
             finished_unread: false,
             _task: task,
@@ -264,6 +269,7 @@ impl TerminalPane {
             bell_until: None,
             connecting: true,
             connect_error: None,
+            remote_reconnect: RemoteReconnect::default(),
             visible: false,
             finished_unread: false,
             _task: task,
@@ -325,6 +331,7 @@ impl TerminalPane {
             bell_until: None,
             connecting: false,
             connect_error: None,
+            remote_reconnect: RemoteReconnect::default(),
             visible: false,
             finished_unread: false,
             _task: task,
@@ -434,6 +441,7 @@ impl TerminalPane {
                 self.apply_search_results(snapshot, cx);
             }
             SessionEvent::Exited { code } => {
+                self.remote_reconnect.reset();
                 self.exit = Some(code);
                 cx.notify();
                 cx.emit(PaneEvent::Changed);
@@ -531,6 +539,7 @@ impl TerminalPane {
         self.base_title = SharedString::from(handle.label().to_string());
         self.connect_error = None;
         self.exit = None;
+        self.remote_reconnect.reset();
         self.selection = None;
         self.search_open = false;
         self.search_query.clear();
@@ -1400,6 +1409,7 @@ impl TerminalPane {
         self.exit = None;
         self.connecting = false;
         self.connect_error = None;
+        self.remote_reconnect.reset();
         self.finished_unread = false;
         self.selection = None;
         self.selecting = false;
@@ -1434,6 +1444,17 @@ impl TerminalPane {
         cx.emit(PaneEvent::Changed);
     }
 
+    fn remote_session_ended(&self) -> bool {
+        matches!(self.transport, Transport::Remote { .. }) && self.exit.is_some()
+    }
+
+    fn handle_remote_reconnect_enter(&mut self, cx: &mut Context<Self>) {
+        match self.remote_reconnect.enter() {
+            RemoteReconnectAction::ShowPrompt => cx.notify(),
+            RemoteReconnectAction::Reconnect => self.restart(cx),
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // A key the IME owns never arrives here; typed text reaches the pane
         // through `ElementInputHandler` below. Enter also arrives with
@@ -1443,6 +1464,10 @@ impl TerminalPane {
             if self.search_open && event.keystroke.key == "enter" {
                 self.step_search(!event.keystroke.modifiers.shift);
                 cx.notify();
+                cx.stop_propagation();
+            } else if !event.is_held && self.remote_session_ended() && plain_enter(&event.keystroke)
+            {
+                self.handle_remote_reconnect_enter(cx);
                 cx.stop_propagation();
             }
             return;
@@ -1508,6 +1533,17 @@ impl TerminalPane {
             }
             if is_plain_text_key(keystroke, &mods) {
                 return;
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.remote_session_ended() {
+            if !event.is_held && plain_enter(keystroke) {
+                self.handle_remote_reconnect_enter(cx);
+            } else {
+                self.remote_reconnect.reset();
+                cx.notify();
             }
             cx.stop_propagation();
             return;
@@ -1828,6 +1864,8 @@ impl Render for TerminalPane {
         let bell = self.bell_until.is_some_and(|until| until > Instant::now());
         let preedit = self.ime_preedit.clone();
         let exited = self.exit;
+        let remote_ended = self.remote_session_ended();
+        let reconnect_armed = self.remote_reconnect.armed();
 
         div()
             .size_full()
@@ -1970,15 +2008,28 @@ impl Render for TerminalPane {
                             .items_center()
                             .gap_2()
                             .child(
-                                gpui_kit::component::label::Label::new(match code {
-                                    Some(code) => tr_args(
-                                        "进程已退出（{code}）",
-                                        &[("code", code.to_string())],
-                                    ),
-                                    None => tr("进程已退出").to_string(),
+                                gpui_kit::component::label::Label::new(if remote_ended {
+                                    tr("SSH 连接已断开").to_string()
+                                } else {
+                                    match code {
+                                        Some(code) => tr_args(
+                                            "进程已退出（{code}）",
+                                            &[("code", code.to_string())],
+                                        ),
+                                        None => tr("进程已退出").to_string(),
+                                    }
                                 })
                                 .text_xs(),
                             )
+                            .children(remote_ended.then(|| {
+                                gpui_kit::component::label::Label::new(if reconnect_armed {
+                                    tr("再按一次 Enter 重新连接")
+                                } else {
+                                    tr("按 Enter 确认重新连接")
+                                })
+                                .text_xs()
+                                .text_color(gpui_kit::rgb(0xf2c077))
+                            }))
                             .child(div().flex_1())
                             .child(
                                 gpui_kit::component::button::Button::new("restart-pane")
@@ -2067,6 +2118,18 @@ impl EntityInputHandler for TerminalPane {
             if !text.is_empty() {
                 self.search_query.push_str(&text);
                 self.request_search(cx);
+            }
+            self.ime_preedit.clear();
+            self.ime_selection = None;
+            cx.notify();
+            return;
+        }
+        if self.remote_session_ended() {
+            // The key listener above owns Enter. This callback can carry the
+            // same press (or a held-key repeat), so it must not advance the
+            // two-step confirmation.
+            if !text.contains(['\r', '\n']) {
+                self.remote_reconnect.reset();
             }
             self.ime_preedit.clear();
             self.ime_selection = None;
@@ -2226,5 +2289,107 @@ fn translate_modifiers(modifiers: gpui_kit::Modifiers) -> Modifiers {
         ctrl: modifiers.control,
         alt: modifiers.alt,
         meta: modifiers.platform,
+    }
+}
+
+fn plain_enter(keystroke: &gpui_kit::Keystroke) -> bool {
+    keystroke.key == "enter"
+        && !keystroke.modifiers.shift
+        && !keystroke.modifiers.control
+        && !keystroke.modifiers.alt
+        && !keystroke.modifiers.platform
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RemoteReconnect {
+    armed_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteReconnectAction {
+    ShowPrompt,
+    Reconnect,
+}
+
+impl RemoteReconnect {
+    fn enter(&mut self) -> RemoteReconnectAction {
+        self.enter_at(Instant::now())
+    }
+
+    fn enter_at(&mut self, now: Instant) -> RemoteReconnectAction {
+        if let Some(armed_at) = self.armed_at {
+            // Windows can deliver one physical Enter through both the key
+            // event and the text-input handler. Treat callbacks this close as
+            // one press, while a real second key press confirms the retry.
+            if now.saturating_duration_since(armed_at) < Duration::from_millis(30) {
+                return RemoteReconnectAction::ShowPrompt;
+            }
+            self.armed_at = None;
+            RemoteReconnectAction::Reconnect
+        } else {
+            self.armed_at = Some(now);
+            RemoteReconnectAction::ShowPrompt
+        }
+    }
+
+    fn reset(&mut self) {
+        self.armed_at = None;
+    }
+
+    fn armed(self) -> bool {
+        self.armed_at.is_some()
+    }
+}
+
+#[cfg(test)]
+mod remote_reconnect_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{RemoteReconnect, RemoteReconnectAction};
+
+    #[test]
+    fn two_enters_arm_then_reconnect() {
+        let mut reconnect = RemoteReconnect::default();
+        let now = Instant::now();
+        assert_eq!(
+            reconnect.enter_at(now),
+            RemoteReconnectAction::ShowPrompt,
+            "the first Enter must only show the confirmation"
+        );
+        assert_eq!(
+            reconnect.enter_at(now + Duration::from_millis(100)),
+            RemoteReconnectAction::Reconnect,
+            "the second Enter must retry the SSH session"
+        );
+        assert_eq!(
+            reconnect.enter_at(now + Duration::from_millis(200)),
+            RemoteReconnectAction::ShowPrompt,
+            "a third Enter starts a fresh confirmation"
+        );
+    }
+
+    #[test]
+    fn another_key_cancels_the_confirmation() {
+        let mut reconnect = RemoteReconnect::default();
+        assert_eq!(reconnect.enter(), RemoteReconnectAction::ShowPrompt);
+        reconnect.reset();
+        assert_eq!(
+            reconnect.enter(),
+            RemoteReconnectAction::ShowPrompt,
+            "the next Enter must arm again after another key"
+        );
+    }
+
+    #[test]
+    fn the_same_enter_delivered_twice_does_not_reconnect() {
+        let mut reconnect = RemoteReconnect::default();
+        let now = Instant::now();
+        assert_eq!(reconnect.enter_at(now), RemoteReconnectAction::ShowPrompt);
+        assert_eq!(
+            reconnect.enter_at(now + Duration::from_millis(5)),
+            RemoteReconnectAction::ShowPrompt,
+            "key and text callbacks from one press must not consume both steps"
+        );
+        assert!(reconnect.armed());
     }
 }
