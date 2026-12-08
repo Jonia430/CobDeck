@@ -1,4 +1,19 @@
 _version: 2
+"图片适应窗口":
+  en: "Fit image to window"
+  zh-CN: "图片适应窗口"
+"图片实际大小":
+  en: "Actual image size"
+  zh-CN: "图片实际大小"
+"放大图片":
+  en: "Zoom in image"
+  zh-CN: "放大图片"
+"缩小图片":
+  en: "Zoom out image"
+  zh-CN: "缩小图片"
+"适应窗口":
+  en: "Fit"
+  zh-CN: "适应窗口"
 "主题、字体、字号与语言；修改立即保存":
   en: "Theme, fonts, sizes and language; changes save immediately"
   zh-CN: "主题、字体、字号与语言；修改立即保存"

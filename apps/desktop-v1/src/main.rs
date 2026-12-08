@@ -18,6 +18,7 @@ mod fonts;
 mod frame_budget;
 mod i18n;
 mod image_cache;
+mod image_viewer;
 mod last_session;
 mod layout_store;
 mod markdown;
