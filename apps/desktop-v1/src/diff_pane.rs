@@ -10,17 +10,27 @@
 //! deliberately not reproduced here (see `docs/1.0-REFACTOR.md`, P5). If the
 //! native component is not enough, those actions can be added back later.
 
-use std::time::Duration;
+use std::{ops::Range, time::Duration};
 
 use cob_git::{FileDiff, GitRepo};
 use cob_gitcmd::{PathPlatform, show_file};
 use cob_remote::{RemoteFs, RemoteFsError};
 use cob_ssh::SshControl;
-use gpui_kit::component::diff::{Diff, DiffFile, DiffState};
-use gpui_kit::component::{ActiveTheme as _, label::Label, v_flex};
+use gpui_kit::component::diff::{
+    Diff, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, Selectable as _, Sizable as _,
+    button::{Button, ButtonGroup, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    label::Label,
+    v_flex,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Entity, Focusable as _, IntoElement, Render, SharedString, Window, div,
+    AnyElement, Context, Entity, Focusable as _, IntoElement, Render, SharedString, Subscription,
+    Window, div, px,
 };
 
 use crate::backend::Backend;
@@ -28,6 +38,17 @@ use crate::i18n::{tr, tr_args};
 use crate::runtime;
 
 const REMOTE_DIFF_LIMIT: usize = 2 * 1024 * 1024;
+
+gpui_kit::actions!(diff_find, [OpenFind]);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiffMatch {
+    position: DiffLinePosition,
+    /// Context lines are present on both sides of a split diff, but still form
+    /// one navigable match.
+    counterpart: Option<DiffLinePosition>,
+    span: Range<usize>,
+}
 
 pub struct DiffPane {
     backend: Backend,
@@ -43,6 +64,15 @@ pub struct DiffPane {
     error: Option<SharedString>,
     /// Guards an older asynchronous remote read from replacing a newer load.
     load_generation: u64,
+    /// The exact patch is retained so find can locate lines without relying on
+    /// KIT's private document internals.
+    patch_text: String,
+    mode: DiffMode,
+    find: Entity<InputState>,
+    find_open: bool,
+    find_matches: Vec<DiffMatch>,
+    find_index: usize,
+    _find_sub: Subscription,
 }
 
 impl DiffPane {
@@ -51,6 +81,7 @@ impl DiffPane {
         path: String,
         orig_path: Option<String>,
         staged: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let title = path
@@ -59,6 +90,16 @@ impl DiffPane {
             .unwrap_or(&path)
             .to_string()
             .into();
+        let find = cx.new(|cx| InputState::new(window, cx).placeholder(tr("在 diff 中查找…")));
+        let find_sub = cx.subscribe_in(
+            &find,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => this.refresh_find(cx),
+                InputEvent::PressEnter { shift, .. } => this.move_find(*shift, cx),
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
         let mut this = Self {
             backend,
             path,
@@ -69,6 +110,13 @@ impl DiffPane {
             empty: false,
             error: None,
             load_generation: 0,
+            patch_text: String::new(),
+            mode: DiffMode::Unified,
+            find,
+            find_open: false,
+            find_matches: Vec::new(),
+            find_index: 0,
+            _find_sub: find_sub,
         };
         this.load(cx);
         this
@@ -90,6 +138,95 @@ impl DiffPane {
         self.orig_path.as_deref()
     }
 
+    fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        if let Some(state) = &self.state {
+            state.update(cx, |state, cx| state.set_mode(mode, cx));
+        }
+        cx.notify();
+    }
+
+    fn move_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        state.update(cx, |state, cx| {
+            if forward {
+                state.next_change(cx);
+            } else {
+                state.previous_change(cx);
+            }
+        });
+    }
+
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = true;
+        let handle = self.find.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = false;
+        self.find_matches.clear();
+        self.find_index = 0;
+        self.find
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if let Some(state) = &self.state {
+            let handle = state.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_open {
+            self.close_find(window, cx);
+        } else {
+            self.open_find(window, cx);
+        }
+    }
+
+    fn refresh_find(&mut self, cx: &mut Context<Self>) {
+        let query = self.find.read(cx).value().to_string();
+        self.find_matches.clear();
+        self.find_index = 0;
+        if !query.is_empty()
+            && let Some(state) = &self.state
+        {
+            let state = state.read(cx);
+            self.find_matches = diff_find_matches(&self.patch_text, state.files(), &query);
+        }
+        self.reveal_active_match(cx);
+        cx.notify();
+    }
+
+    fn move_find(&mut self, backward: bool, cx: &mut Context<Self>) {
+        let count = self.find_matches.len();
+        let Some(next) = next_match_index(self.find_index, count, backward) else {
+            return;
+        };
+        self.find_index = next;
+        self.reveal_active_match(cx);
+        cx.notify();
+    }
+
+    fn reveal_active_match(&self, cx: &mut Context<Self>) {
+        let Some(position) = self
+            .find_matches
+            .get(self.find_index)
+            .map(|matched| matched.position.clone())
+        else {
+            return;
+        };
+        if let Some(state) = &self.state {
+            state.update(cx, |state, cx| state.scroll_to_line(position, cx));
+        }
+    }
+
     /// Give the kit viewer keyboard focus so its native scroll, selection and
     /// copy keys work as soon as the diff tab becomes active. Returns false
     /// while there is no viewer (loading or an error) so the shell can keep
@@ -109,6 +246,9 @@ impl DiffPane {
         self.error = None;
         self.empty = false;
         self.state = None;
+        self.patch_text.clear();
+        self.find_matches.clear();
+        self.find_index = 0;
         self.load_generation = self.load_generation.wrapping_add(1);
 
         match &self.backend {
@@ -213,8 +353,158 @@ impl DiffPane {
             .into_iter()
             .map(|file| file.with_language(language.clone()))
             .collect();
-        self.state = Some(cx.new(|cx| DiffState::new(files, cx)));
+        self.patch_text = patch;
+        self.state = Some(cx.new(|cx| DiffState::new(files, cx).with_mode(self.mode)));
+        self.refresh_find(cx);
         cx.notify();
+    }
+
+    fn mode_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mode = self.mode;
+        let find_open = self.find_open;
+        h_flex()
+            .id("v1-diff-toolbar")
+            .h(px(34.0))
+            .flex_shrink_0()
+            .px_3()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                ButtonGroup::new("v1-diff-mode")
+                    .outline()
+                    .compact()
+                    .child(
+                        Button::new("v1-diff-unified")
+                            .label(tr("Unified"))
+                            .selected(mode == DiffMode::Unified)
+                            .toggled(mode == DiffMode::Unified),
+                    )
+                    .child(
+                        Button::new("v1-diff-split")
+                            .label(tr("Split"))
+                            .selected(mode == DiffMode::Split)
+                            .toggled(mode == DiffMode::Split),
+                    )
+                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _window, cx| {
+                        let mode = if clicks.contains(&1) {
+                            DiffMode::Split
+                        } else if clicks.contains(&0) {
+                            DiffMode::Unified
+                        } else {
+                            return;
+                        };
+                        this.set_mode(mode, cx);
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("v1-diff-previous-change")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::assets::IconName::ChevronUp)
+                    .tooltip(tr("上一个更改"))
+                    .on_click(cx.listener(|this, _, _, cx| this.move_change(false, cx))),
+            )
+            .child(
+                Button::new("v1-diff-next-change")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::assets::IconName::ChevronDown)
+                    .tooltip(tr("下一个更改"))
+                    .on_click(cx.listener(|this, _, _, cx| this.move_change(true, cx))),
+            )
+            .child(
+                Button::new("v1-diff-find-toggle")
+                    .ghost()
+                    .xsmall()
+                    .selected(find_open)
+                    .toggled(find_open)
+                    .icon(gpui_kit::assets::IconName::Search)
+                    .tooltip(tr("在 diff 中查找"))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_find(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn find_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.find_matches.len();
+        let status = if count == 0 {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", self.find_index + 1, count)
+        };
+        h_flex()
+            .id("v1-diff-find-bar")
+            .h(px(36.0))
+            .flex_shrink_0()
+            .px_3()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.find).small()),
+            )
+            .child(
+                Label::new(status)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                Button::new("v1-diff-find-previous")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::assets::IconName::ChevronUp)
+                    .tooltip(tr("上一个匹配"))
+                    .on_click(cx.listener(|this, _, _, cx| this.move_find(true, cx))),
+            )
+            .child(
+                Button::new("v1-diff-find-next")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::assets::IconName::ChevronDown)
+                    .tooltip(tr("下一个匹配"))
+                    .on_click(cx.listener(|this, _, _, cx| this.move_find(false, cx))),
+            )
+            .child(
+                Button::new("v1-diff-find-close")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::assets::IconName::Close)
+                    .tooltip(tr("关闭查找"))
+                    .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn find_highlights(&self, cx: &Context<Self>) -> Vec<DiffSpanHighlight> {
+        let active_background = cx.theme().primary;
+        let inactive_background = cx.theme().warning.opacity(0.35);
+        self.find_matches
+            .iter()
+            .enumerate()
+            .flat_map(|(ix, matched)| {
+                [Some(&matched.position), matched.counterpart.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .map(move |position| {
+                        let highlight =
+                            DiffSpanHighlight::new(position.clone(), matched.span.clone());
+                        if ix == self.find_index {
+                            highlight
+                                .with_background(active_background)
+                                .with_foreground(cx.theme().primary_foreground)
+                        } else {
+                            highlight.with_background(inactive_background)
+                        }
+                    })
+            })
+            .collect()
     }
 }
 
@@ -300,6 +590,131 @@ fn remote_show_missing(stderr: &str) -> bool {
         || stderr.contains("not in the working tree")
 }
 
+fn diff_find_matches(patch: &str, files: &[DiffFile], query: &str) -> Vec<DiffMatch> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matches = Vec::new();
+    let mut file_ix = 0;
+    let mut has_file = false;
+    let mut in_hunk = false;
+    let mut old_line = 0;
+    let mut new_line = 0;
+
+    for raw in patch.lines() {
+        if raw.starts_with("diff --git ") {
+            if has_file {
+                file_ix += 1;
+            } else {
+                has_file = true;
+            }
+            in_hunk = false;
+            continue;
+        }
+        if let Some((old_start, new_start)) = parse_hunk_header(raw) {
+            old_line = old_start;
+            new_line = new_start;
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk || raw.starts_with('\\') {
+            continue;
+        }
+        let Some(file) = files.get(file_ix) else {
+            continue;
+        };
+
+        let (side, line, counterpart, text) = if let Some(text) = raw.strip_prefix('+') {
+            let line = new_line;
+            new_line += 1;
+            (DiffSide::Modified, line, None, text)
+        } else if let Some(text) = raw.strip_prefix('-') {
+            let line = old_line;
+            old_line += 1;
+            (DiffSide::Original, line, None, text)
+        } else if let Some(text) = raw.strip_prefix(' ') {
+            let original_line = old_line;
+            let modified_line = new_line;
+            old_line += 1;
+            new_line += 1;
+            (
+                DiffSide::Modified,
+                modified_line,
+                Some(DiffLinePosition::new(
+                    file.path().clone(),
+                    DiffSide::Original,
+                    original_line,
+                )),
+                text,
+            )
+        } else {
+            continue;
+        };
+
+        let position = DiffLinePosition::new(file.path().clone(), side, line);
+        matches.extend(find_spans(text, query).into_iter().map(|span| DiffMatch {
+            position: position.clone(),
+            counterpart: counterpart.clone(),
+            span,
+        }));
+    }
+    matches
+}
+
+fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (old_spec, rest) = rest.split_once(" +")?;
+    let (new_spec, _) = rest.split_once(' ')?;
+    let old_start = old_spec.split(',').next()?.parse().ok()?;
+    let new_start = new_spec.split(',').next()?.parse().ok()?;
+    Some((old_start, new_start))
+}
+
+fn find_spans(text: &str, query: &str) -> Vec<Range<usize>> {
+    let query_chars: Vec<char> = query.chars().collect();
+    if query_chars.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    if chars.len() < query_chars.len() {
+        return Vec::new();
+    }
+
+    let mut spans = Vec::new();
+    for start in 0..=chars.len() - query_chars.len() {
+        let matched = query_chars
+            .iter()
+            .zip(&chars[start..start + query_chars.len()])
+            .all(|(expected, (_, actual))| {
+                *expected == *actual
+                    || (expected.is_ascii()
+                        && actual.is_ascii()
+                        && expected.eq_ignore_ascii_case(actual))
+            });
+        if !matched {
+            continue;
+        }
+        let end = chars
+            .get(start + query_chars.len())
+            .map_or(text.len(), |(offset, _)| *offset);
+        spans.push(chars[start].0..end);
+    }
+    spans
+}
+
+fn next_match_index(current: usize, count: usize, backward: bool) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let current = current.min(count - 1);
+    Some(if backward {
+        (current + count - 1) % count
+    } else {
+        (current + 1) % count
+    })
+}
+
 impl Render for DiffPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
@@ -308,7 +723,18 @@ impl Render for DiffPane {
         let danger = cx.theme().danger;
         let warning = cx.theme().warning;
 
-        let mut body = v_flex().size_full().bg(bg).text_color(fg);
+        let mut body = v_flex()
+            .size_full()
+            .bg(bg)
+            .text_color(fg)
+            .on_action(cx.listener(|this, _: &OpenFind, window, cx| {
+                this.open_find(window, cx);
+            }));
+
+        body = body.child(self.mode_toolbar(cx));
+        if self.find_open {
+            body = body.child(self.find_bar(cx));
+        }
 
         if let Some(error) = self.error.clone() {
             body = body.child(
@@ -321,11 +747,16 @@ impl Render for DiffPane {
             );
         }
 
+        let highlights = self.find_highlights(cx);
         let content: AnyElement = if let Some(state) = &self.state {
             // The kit component renders its own file header (name, status,
             // +/− statistics, collapse) and owns selection, copy and
-            // scrolling; 1.0 adds no extra chrome around it.
-            Diff::new(state).size_full().into_any_element()
+            // scrolling. The application toolbar owns mode and navigation.
+            Diff::new(state)
+                .soft_wrap(false)
+                .span_highlights(highlights)
+                .size_full()
+                .into_any_element()
         } else if self.empty {
             v_flex()
                 .flex_1()
@@ -361,6 +792,53 @@ impl Render for DiffPane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_find_matches_both_sides_case_insensitively() {
+        let patch = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,2 +1,3 @@\n",
+            " keep\n",
+            "-oldValue\n",
+            "+NewValue\n",
+            "+NewValueAgain\n",
+        );
+        let files = DiffFile::parse(patch).unwrap();
+
+        let added = diff_find_matches(patch, &files, "newvalue");
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0].position.side(), DiffSide::Modified);
+        assert_eq!(added[0].position.line(), 2);
+        assert_eq!(added[0].span, 0..8);
+
+        let removed = diff_find_matches(patch, &files, "OLDVALUE");
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].position.side(), DiffSide::Original);
+        assert_eq!(removed[0].position.line(), 2);
+
+        let context = diff_find_matches(patch, &files, "keep");
+        assert_eq!(context.len(), 1);
+        assert_eq!(context[0].position.side(), DiffSide::Modified);
+        assert_eq!(context[0].position.line(), 1);
+        assert_eq!(
+            context[0].counterpart.as_ref().map(DiffLinePosition::side),
+            Some(DiffSide::Original)
+        );
+
+        assert!(diff_find_matches(patch, &files, "").is_empty());
+        assert!(diff_find_matches(patch, &files, "missing").is_empty());
+    }
+
+    #[test]
+    fn find_navigation_wraps_in_both_directions() {
+        assert_eq!(next_match_index(0, 0, false), None);
+        assert_eq!(next_match_index(0, 3, false), Some(1));
+        assert_eq!(next_match_index(2, 3, false), Some(0));
+        assert_eq!(next_match_index(0, 3, true), Some(2));
+        assert_eq!(next_match_index(1, 3, true), Some(0));
+    }
 
     #[test]
     fn git_show_missing_paths_are_treated_as_absent_sides() {

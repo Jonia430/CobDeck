@@ -22,7 +22,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::Theme;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, InputEvent},
@@ -102,6 +102,9 @@ pub struct EditorPane {
     /// A `.md`/`.markdown` file can switch between editing and preview.
     markdown: bool,
     preview: bool,
+    /// Whether long lines wrap. The default is off so KIT exposes its native
+    /// horizontal scrollbar and caret/selection auto-scroll.
+    soft_wrap: bool,
     detail: SharedString,
     truncated: bool,
     /// The disk moved while the buffer was dirty; the user chooses Reload or
@@ -167,7 +170,8 @@ impl EditorPane {
             cx.new(move |cx| {
                 let mut state = EditorState::new(window, cx)
                     .default_value(text)
-                    .language(state_language);
+                    .language(state_language)
+                    .soft_wrap(false);
                 if read_only {
                     state.set_readonly(true, cx);
                 }
@@ -204,6 +208,7 @@ impl EditorPane {
             root: content.root.clone(),
             markdown,
             preview: false,
+            soft_wrap: false,
             detail: detail.into(),
             truncated: content.truncated,
             external_dirty: false,
@@ -624,6 +629,15 @@ impl EditorPane {
         .into_any_element()
     }
 
+    fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.soft_wrap = !self.soft_wrap;
+        let soft_wrap = self.soft_wrap;
+        self.state.update(cx, |state, cx| {
+            state.set_soft_wrap(soft_wrap, window, cx);
+        });
+        cx.notify();
+    }
+
     /// Image controls use gpui-kit's button variants and theme tokens. Only the
     /// bitmap is custom-painted; every chrome colour follows the active KIT
     /// theme and updates when the global theme changes.
@@ -1036,6 +1050,18 @@ impl Render for EditorPane {
         let conflict = self.conflict;
         let error = self.error.clone();
         let image_controls = self.image.then(|| self.image_zoom_controls(cx));
+        let wrap_control = (!self.image && !self.binary).then(|| {
+            Button::new("v1-editor-soft-wrap")
+                .ghost()
+                .xsmall()
+                .selected(self.soft_wrap)
+                .toggled(self.soft_wrap)
+                .tooltip(tr("自动换行（关闭时支持横向滚动）"))
+                .label(tr("换行"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_soft_wrap(window, cx);
+                }))
+        });
 
         let state_label = if read_only {
             Some(tr("只读"))
@@ -1067,6 +1093,7 @@ impl Render for EditorPane {
                     .child(Label::new(self.path.clone()).text_xs())
                     .child(div().flex_1())
                     .child(Label::new(self.detail.clone()).text_xs().text_color(muted))
+                    .children(wrap_control)
                     .children(image_controls)
                     .children(self.markdown.then(|| {
                         let preview = self.preview;

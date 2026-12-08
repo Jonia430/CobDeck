@@ -1,4 +1,37 @@
 _version: 2
+"自动换行（关闭时支持横向滚动）":
+  en: "Soft wrap (off enables horizontal scrolling)"
+  zh-CN: "自动换行（关闭时支持横向滚动）"
+"换行":
+  en: "Wrap"
+  zh-CN: "换行"
+"在 diff 中查找…":
+  en: "Find in diff…"
+  zh-CN: "在 diff 中查找…"
+"在 diff 中查找":
+  en: "Find in diff"
+  zh-CN: "在 diff 中查找"
+"上一个更改":
+  en: "Previous change"
+  zh-CN: "上一个更改"
+"下一个更改":
+  en: "Next change"
+  zh-CN: "下一个更改"
+"上一个匹配":
+  en: "Previous match"
+  zh-CN: "上一个匹配"
+"下一个匹配":
+  en: "Next match"
+  zh-CN: "下一个匹配"
+"关闭查找":
+  en: "Close find"
+  zh-CN: "关闭查找"
+"Unified":
+  en: "Unified"
+  zh-CN: "统一"
+"Split":
+  en: "Split"
+  zh-CN: "分栏"
 "提交图":
   en: "Commit graph"
   zh-CN: "提交图"

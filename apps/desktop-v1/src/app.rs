@@ -50,7 +50,7 @@ use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
 
 use crate::backend::Backend;
 use crate::connections::{SavedLogin, SavedLoginAuth};
-use crate::diff_pane::DiffPane;
+use crate::diff_pane::{DiffPane, OpenFind};
 use crate::editor::{EditorEvent, EditorPane, SaveOutcome};
 use crate::file_ops::{
     FileClipboard, FileDrag, FileUndo, FileUndoKind, base_name, copy_name, dropped_path_line,
@@ -123,6 +123,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-x", CutSelectedFile, Some("Tree")),
         KeyBinding::new("ctrl-v", PasteSelectedFile, Some("Tree")),
         KeyBinding::new("delete", DeleteSelectedFile, Some("Tree")),
+        KeyBinding::new("ctrl-f", OpenFind, Some("Diff")),
         KeyBinding::new("ctrl-alt-shift-left", SplitPaneLeft, None),
         KeyBinding::new("ctrl-alt-shift-right", SplitPaneRight, None),
         KeyBinding::new("ctrl-alt-shift-up", SplitPaneUp, None),
@@ -3566,8 +3567,9 @@ impl DeckApp {
                     orig_path,
                     staged,
                 } => {
-                    let diff =
-                        cx.new(|cx| DiffPane::new(backend.clone(), path, orig_path, staged, cx));
+                    let diff = cx.new(|cx| {
+                        DiffPane::new(backend.clone(), path, orig_path, staged, window, cx)
+                    });
                     let title = diff.read(cx).title();
                     if let Some(tab_id) = space.layout.pane_tab(&pane_id).map(|tab| tab.id.clone())
                     {
@@ -5479,6 +5481,7 @@ impl DeckApp {
                 path.to_string(),
                 orig_path.map(str::to_string),
                 staged,
+                window,
                 cx,
             )
         });
@@ -8321,7 +8324,7 @@ fn master_record_restore(
         let staged = record.staged.unwrap_or(false);
         if let Some(backend) = space.backend.clone() {
             let orig_path = record.orig_path.clone();
-            let diff = cx.new(|cx| DiffPane::new(backend, path, orig_path, staged, cx));
+            let diff = cx.new(|cx| DiffPane::new(backend, path, orig_path, staged, window, cx));
             DeckApp::install_diff(space, pane_id.to_string(), diff, window, cx);
             return;
         }
