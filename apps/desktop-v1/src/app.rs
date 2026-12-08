@@ -318,6 +318,27 @@ impl PaneItem {
     }
 }
 
+/// What the terminal header's quick-open-workspace button does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WorkspaceAction {
+    /// The folder is already the active workspace.
+    Noop,
+    /// An existing workspace has this root.
+    Switch(String),
+    /// No workspace has this root yet.
+    Create,
+}
+
+/// Keep quick-open idempotent: never duplicate a workspace and do not churn
+/// the active workspace when the pane is already sitting at its root.
+fn workspace_action(existing: Option<String>, active_id: Option<&str>) -> WorkspaceAction {
+    match existing {
+        Some(id) if Some(id.as_str()) == active_id => WorkspaceAction::Noop,
+        Some(id) => WorkspaceAction::Switch(id),
+        None => WorkspaceAction::Create,
+    }
+}
+
 #[derive(Clone)]
 struct TabDrag {
     tab_id: String,
@@ -443,7 +464,8 @@ impl ToolDockAnimationState {
 #[cfg(test)]
 mod tool_dock_animation_tests {
     use super::{
-        Layout, TabLayout, ToolDockAnimationState, next_numbered_title, tab_drop_after_target,
+        Layout, TabLayout, ToolDockAnimationState, WorkspaceAction, next_numbered_title,
+        tab_drop_after_target, workspace_action,
     };
 
     #[test]
@@ -509,6 +531,19 @@ mod tool_dock_animation_tests {
         assert_eq!(next_numbered_title(["1", "2"].into_iter()), "3");
         assert_eq!(next_numbered_title(["1", "3"].into_iter()), "2");
         assert_eq!(next_numbered_title(["build", "1"].into_iter()), "2");
+    }
+
+    #[test]
+    fn pane_quick_open_switches_or_creates_without_duplicates() {
+        assert_eq!(workspace_action(None, Some("w1")), WorkspaceAction::Create);
+        assert_eq!(
+            workspace_action(Some("w1".into()), Some("w1")),
+            WorkspaceAction::Noop
+        );
+        assert_eq!(
+            workspace_action(Some("w2".into()), Some("w1")),
+            WorkspaceAction::Switch("w2".into())
+        );
     }
 }
 
@@ -7453,6 +7488,76 @@ impl DeckApp {
         );
     }
 
+    /// Open the workspace rooted at this terminal's live directory, or switch
+    /// to it when it is already open. This is the same action as the 0.1 pane
+    /// header button: a folder that is already active is a no-op.
+    fn open_workspace_at_pane(
+        &mut self,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self
+            .current_space()
+            .and_then(|space| space.panes.get(pane_id))
+            .and_then(PaneItem::terminal)
+            .and_then(|terminal| terminal.read(cx).working_dir());
+        let Some(cwd) = cwd else {
+            if self.is_remote() {
+                window.push_notification(
+                    Notification::error(tr(
+                        "无法读取该 SSH 窗格的当前目录。请确认远程 shell 仍在运行后重试。",
+                    )),
+                    cx,
+                );
+            }
+            return;
+        };
+
+        let remote_root = self
+            .is_remote()
+            .then(|| cwd.to_str().filter(|root| root.starts_with('/')))
+            .flatten()
+            .map(str::to_string);
+        if self.is_remote() && remote_root.is_none() {
+            window.push_notification(
+                Notification::error(tr("该 SSH shell 没有报告绝对路径。")),
+                cx,
+            );
+            return;
+        }
+
+        let existing = match remote_root.as_deref() {
+            Some(root) => self
+                .workspaces
+                .find_remote(root)
+                .map(|workspace| workspace.id.clone()),
+            None => self
+                .workspaces
+                .find_local(&cwd)
+                .map(|workspace| workspace.id.clone()),
+        };
+        match workspace_action(existing, self.workspaces.active_id()) {
+            WorkspaceAction::Noop => {}
+            WorkspaceAction::Switch(id) => self.activate_workspace(&id, window, cx),
+            WorkspaceAction::Create => {
+                self.pending_workspace_group = None;
+                let added = match remote_root {
+                    Some(root) => self.workspaces.add_remote(root),
+                    None => self.workspaces.add_local(cwd),
+                };
+                match added {
+                    Ok(workspace) => {
+                        let id = workspace.id.clone();
+                        self.save_workspaces();
+                        self.activate_workspace(&id, window, cx);
+                    }
+                    Err(error) => self.workspace_add_failed(error.to_string(), window, cx),
+                }
+            }
+        }
+    }
+
     fn run_command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         // Close first: commands that open another overlay must not be closed
         // by the tail of this function.
@@ -9305,6 +9410,7 @@ impl DeckApp {
         let close_pane = pane_id.to_string();
         let zoom_tab = tab_id.to_string();
         let zoom_pane = pane_id.to_string();
+        let workspace_pane = pane_id.to_string();
         h_flex()
             .gap_1()
             .items_center()
@@ -9357,6 +9463,19 @@ impl DeckApp {
                             this.split_pane(&tab, &pane, SplitDirection::Column, false, window, cx);
                         }
                     })),
+            )
+            .child(
+                Button::new(SharedString::from(format!(
+                    "v1-pane-open-workspace-{pane_id}"
+                )))
+                .ghost()
+                .xsmall()
+                .icon(IconName::FolderOpen)
+                .tooltip(tr("打开或切换到该目录的工作区"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_workspace_at_pane(&workspace_pane, window, cx);
+                })),
             )
             .child(
                 Button::new(SharedString::from(format!("v1-pane-close-{pane_id}")))

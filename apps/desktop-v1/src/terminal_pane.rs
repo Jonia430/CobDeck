@@ -698,6 +698,22 @@ impl TerminalPane {
         }
     }
 
+    /// The directory the interactive shell is in right now.
+    ///
+    /// A session reports its live cwd through the OS or an OSC prompt report.
+    /// Remote panes receive the same report from the host-side process probe.
+    /// The local spawn directory is only a fallback for platforms that cannot
+    /// report a process cwd.
+    pub fn working_dir(&self) -> Option<PathBuf> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.current_dir())
+            .or_else(|| match &self.transport {
+                Transport::Local { cwd } => Some(cwd.clone()),
+                Transport::Remote { .. } => None,
+            })
+    }
+
     /// The pane's shell lives on an SSH host. A path dropped from a remote
     /// workspace only means something in this pane's shell.
     pub fn is_remote(&self) -> bool {
