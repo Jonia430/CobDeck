@@ -37,8 +37,7 @@ use gpui_kit::component::{
     scroll::ScrollableElement as _,
     setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
     sidebar::{
-        Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarItem, SidebarMenu,
-        SidebarMenuItem,
+        Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarItem, SidebarMenuItem,
     },
     tab::{Tab, TabBar},
     tooltip::Tooltip,
@@ -403,6 +402,134 @@ struct TabDrag {
     title: SharedString,
 }
 
+/// A workspace or group row dragged inside the workspace sidebar. The host is
+/// `None` in a local window and `Some(host)` in a remote window. Rows may only
+/// be reordered inside their own host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SidebarRowDrag {
+    Workspace { host: Option<String>, id: String },
+    Group { host: Option<String>, id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SidebarDropTarget {
+    Workspace {
+        host: Option<String>,
+        id: String,
+        after_target: bool,
+    },
+    /// A workspace dropped on this row joins the group.
+    Group { host: Option<String>, id: String },
+    /// A group dropped on this row is inserted before or after it.
+    GroupOrder {
+        host: Option<String>,
+        id: String,
+        after_target: bool,
+    },
+}
+
+/// The stable part of a sidebar row's drop target. The actual before/after
+/// edge is resolved by the live preview or the drag direction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SidebarRowTarget {
+    Workspace { host: Option<String>, id: String },
+    Group { host: Option<String>, id: String },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SidebarRowPreview {
+    highlight: bool,
+    insertion_after: Option<bool>,
+}
+
+#[derive(Clone)]
+struct SidebarRow {
+    item: SidebarMenuItem,
+    drag: Option<SidebarRowDrag>,
+    target: Option<SidebarRowTarget>,
+    preview: SidebarRowPreview,
+}
+
+impl SidebarRow {
+    fn plain(item: SidebarMenuItem) -> Self {
+        Self {
+            item,
+            drag: None,
+            target: None,
+            preview: SidebarRowPreview::default(),
+        }
+    }
+
+    fn draggable(
+        item: SidebarMenuItem,
+        drag: SidebarRowDrag,
+        target: SidebarRowTarget,
+        preview: SidebarRowPreview,
+    ) -> Self {
+        Self {
+            item,
+            drag: Some(drag),
+            target: Some(target),
+            preview,
+        }
+    }
+}
+
+fn sidebar_row_preview(
+    current: Option<&SidebarDropTarget>,
+    target: &SidebarRowTarget,
+) -> SidebarRowPreview {
+    match (current, target) {
+        (
+            Some(SidebarDropTarget::Workspace {
+                host,
+                id,
+                after_target,
+            }),
+            SidebarRowTarget::Workspace {
+                host: row_host,
+                id: row_id,
+            },
+        ) if host == row_host && id == row_id => SidebarRowPreview {
+            highlight: false,
+            insertion_after: Some(*after_target),
+        },
+        (
+            Some(SidebarDropTarget::Group { host, id }),
+            SidebarRowTarget::Group {
+                host: row_host,
+                id: row_id,
+            },
+        ) if host == row_host && id == row_id => SidebarRowPreview {
+            highlight: true,
+            insertion_after: None,
+        },
+        (
+            Some(SidebarDropTarget::GroupOrder {
+                host,
+                id,
+                after_target,
+            }),
+            SidebarRowTarget::Group {
+                host: row_host,
+                id: row_id,
+            },
+        ) if host == row_host && id == row_id => SidebarRowPreview {
+            highlight: false,
+            insertion_after: Some(*after_target),
+        },
+        _ => SidebarRowPreview::default(),
+    }
+}
+
+/// When a release arrives before the pointer has painted an insertion edge,
+/// moving down inserts after the target and moving up inserts before it.
+fn sidebar_drag_prefers_after(source: Option<usize>, target: Option<usize>) -> bool {
+    source
+        .zip(target)
+        .is_some_and(|(source, target)| source < target)
+}
+
 /// Dragging rightwards lands after the target; dragging leftwards lands before
 /// it. This makes moving either direction to the adjacent tab possible.
 fn tab_drop_after_target(source_index: usize, target_index: usize) -> bool {
@@ -566,7 +693,7 @@ impl Render for ResizeDragGhost {
 
 #[derive(Clone)]
 struct SidebarSections {
-    workspace_rows: Vec<SidebarMenuItem>,
+    workspace_rows: Vec<SidebarRow>,
     session_rows: Vec<SidebarMenuItem>,
     workspace_ratio: f32,
     collapsed: bool,
@@ -597,10 +724,27 @@ impl SidebarItem for SidebarSections {
         let split_app = self.app.clone();
         let session_weak = self.app.clone();
         let new_session_weak = self.app.clone();
-        let workspace_menu = SidebarMenu::new()
-            .collapsed(collapsed)
-            .children(self.workspace_rows)
-            .render("v1-sidebar-workspaces", window, cx)
+        let row_app = self.app.clone();
+        let blank_drop_app = self.app.clone();
+        let workspace_menu = v_flex()
+            .id("v1-sidebar-workspaces")
+            .w_full()
+            .gap_2()
+            .children(
+                self.workspace_rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, row)| {
+                        render_sidebar_row(
+                            row,
+                            SharedString::from(format!("v1-sidebar-workspaces-{index}")),
+                            row_app.clone(),
+                            collapsed,
+                            window,
+                            cx,
+                        )
+                    }),
+            )
             .into_any_element();
         let session_group = SidebarGroup::<SidebarMenuItem>::new(tr("会话"))
             .collapsed(collapsed)
@@ -670,6 +814,24 @@ impl SidebarItem for SidebarSections {
                                     .size_full()
                                     .min_h_0()
                                     .overflow_y_scroll()
+                                    .on_drop(move |drag: &SidebarRowDrag, window, cx| {
+                                        let SidebarRowDrag::Workspace { host, id } = drag else {
+                                            return;
+                                        };
+                                        let host = host.clone();
+                                        let id = id.clone();
+                                        let app = blank_drop_app.clone();
+                                        window.defer(cx, move |_window, cx| {
+                                            let _ = app.update(cx, |this, cx| {
+                                                this.set_sidebar_drop_target(None, cx);
+                                                this.move_workspace_to_top_level_on_host(
+                                                    host.as_deref(),
+                                                    &id,
+                                                    cx,
+                                                );
+                                            });
+                                        });
+                                    })
                                     .child(workspace_menu),
                             ),
                     )
@@ -705,6 +867,119 @@ impl SidebarItem for SidebarSections {
                     ),
             )
     }
+}
+
+fn render_sidebar_row(
+    row: SidebarRow,
+    id: SharedString,
+    app: WeakEntity<DeckApp>,
+    collapsed: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let preview = row.preview;
+    let row_target = row.target.clone();
+    let item = row
+        .item
+        .collapsed(collapsed)
+        .render(id.clone(), window, cx)
+        .into_any_element();
+    let mut container = div()
+        .id(SharedString::from(format!("{id}-drag")))
+        .relative()
+        .w_full()
+        .cursor(gpui_kit::CursorStyle::OpenHand)
+        .when(preview.highlight, |this| {
+            this.bg(cx.theme().tokens.sidebar_accent.opacity(0.35))
+        })
+        .child(item)
+        .when_some(preview.insertion_after, |this, after_target| {
+            this.child(
+                div()
+                    .absolute()
+                    .left(px(6.0))
+                    .right(px(6.0))
+                    .h(px(2.0))
+                    .rounded_full()
+                    .bg(cx.theme().tokens.accent)
+                    .when(after_target, |line| line.bottom_0())
+                    .when(!after_target, |line| line.top_0()),
+            )
+        });
+    let (Some(drag), Some(row_target)) = (row.drag, row_target) else {
+        return container.into_any_element();
+    };
+
+    let drag_app = app.clone();
+    let move_app = app.clone();
+    let drop_app = app.clone();
+    let drop_target = row_target.clone();
+    container = container
+        .on_drag(drag, move |_drag, _offset, _window, cx| {
+            let _ = drag_app.update(cx, |this, cx| {
+                this.set_sidebar_drop_target(None, cx);
+            });
+            cx.new(|_| ResizeDragGhost)
+        })
+        .on_drag_move::<SidebarRowDrag>(move |event, _window, cx| {
+            let over_target = event.bounds.contains(&event.event.position);
+            let target = if !over_target {
+                None
+            } else {
+                match (event.drag(cx), &row_target) {
+                    (
+                        SidebarRowDrag::Workspace { host, id },
+                        SidebarRowTarget::Workspace {
+                            host: row_host,
+                            id: row_id,
+                        },
+                    ) if host == row_host && id != row_id => Some(SidebarDropTarget::Workspace {
+                        host: row_host.clone(),
+                        id: row_id.clone(),
+                        after_target: event.event.position.y >= event.bounds.center().y,
+                    }),
+                    (
+                        SidebarRowDrag::Workspace { host, .. },
+                        SidebarRowTarget::Group {
+                            host: row_host,
+                            id: row_id,
+                        },
+                    ) if host == row_host => Some(SidebarDropTarget::Group {
+                        host: row_host.clone(),
+                        id: row_id.clone(),
+                    }),
+                    (
+                        SidebarRowDrag::Group { host, id },
+                        SidebarRowTarget::Group {
+                            host: row_host,
+                            id: row_id,
+                        },
+                    ) if host == row_host && id != row_id => Some(SidebarDropTarget::GroupOrder {
+                        host: row_host.clone(),
+                        id: row_id.clone(),
+                        after_target: event.event.position.y >= event.bounds.center().y,
+                    }),
+                    _ => None,
+                }
+            };
+            let _ = move_app.update(cx, |this, cx| {
+                if target.is_some() || over_target {
+                    this.set_sidebar_drop_target(target, cx);
+                }
+            });
+        })
+        .on_drop(move |drag: &SidebarRowDrag, window, cx| {
+            let drag = drag.clone();
+            let target = drop_target.clone();
+            let app = drop_app.clone();
+            window.defer(cx, move |_window, cx| {
+                let _ = app.update(cx, |this, cx| {
+                    this.drop_sidebar_row(&drag, &target, cx);
+                });
+            });
+        });
+
+    container.into_any_element()
 }
 
 const MIN_TOOL_WIDTH: f32 = 220.0;
@@ -792,7 +1067,8 @@ impl ToolDockAnimationState {
 #[cfg(test)]
 mod tool_dock_animation_tests {
     use super::{
-        Layout, TabLayout, ToolDockAnimationState, WorkspaceAction, next_numbered_title,
+        Layout, SidebarDropTarget, SidebarRowTarget, TabLayout, ToolDockAnimationState,
+        WorkspaceAction, next_numbered_title, sidebar_drag_prefers_after, sidebar_row_preview,
         tab_drop_after_target, workspace_action,
     };
 
@@ -851,6 +1127,40 @@ mod tool_dock_animation_tests {
                 .collect::<Vec<_>>(),
             ["t3", "t2", "t1"]
         );
+    }
+
+    #[test]
+    fn sidebar_reordering_moves_down_after_and_up_before() {
+        assert!(sidebar_drag_prefers_after(Some(0), Some(2)));
+        assert!(!sidebar_drag_prefers_after(Some(2), Some(0)));
+    }
+
+    #[test]
+    fn sidebar_preview_distinguishes_group_membership_from_group_order() {
+        let group = SidebarRowTarget::Group {
+            host: None,
+            id: "g1".into(),
+        };
+        let join = sidebar_row_preview(
+            Some(&SidebarDropTarget::Group {
+                host: None,
+                id: "g1".into(),
+            }),
+            &group,
+        );
+        assert!(join.highlight);
+        assert_eq!(join.insertion_after, None);
+
+        let reorder = sidebar_row_preview(
+            Some(&SidebarDropTarget::GroupOrder {
+                host: None,
+                id: "g1".into(),
+                after_target: true,
+            }),
+            &group,
+        );
+        assert!(!reorder.highlight);
+        assert_eq!(reorder.insertion_after, Some(true));
     }
 
     #[test]
@@ -1839,6 +2149,7 @@ pub struct DeckApp {
     sessions_show_all: bool,
     split_drag_active: bool,
     sidebar_collapsed: bool,
+    sidebar_drop_target: Option<SidebarDropTarget>,
     sidebar_width: f32,
     search: Entity<InputState>,
     search_generation: u64,
@@ -2686,7 +2997,7 @@ impl DeckApp {
     /// The sidebar when the window holds more than one host: a row per host
     /// with its workspaces beneath. A single host keeps the original grouped
     /// list, so its groups and their menus are unchanged.
-    fn host_sidebar_rows(&self, cx: &mut Context<Self>) -> Vec<SidebarMenuItem> {
+    fn host_sidebar_rows(&self, cx: &mut Context<Self>) -> Vec<SidebarRow> {
         let muted = cx.theme().muted_foreground;
         let active_id = self.active_host_id();
         let mut rows = Vec::new();
@@ -2717,31 +3028,11 @@ impl DeckApp {
             let children = if is_active && (ever_connected || connection.is_connected()) {
                 self.workspace_rows(cx)
             } else if ever_connected || connection.is_connected() {
-                workspaces
-                    .workspaces()
-                    .iter()
-                    .filter(|workspace| match self.hosts.get(host_id) {
-                        Some(slot) => !slot.state.hidden_workspaces.contains(&workspace.id),
-                        None => true,
-                    })
-                    .map(|workspace| {
-                        let ws_id = workspace.id.clone();
-                        let row_active = is_active && ws_id == self.active_ws;
-                        let host_for_click = host_id.clone();
-                        let ws_for_click = ws_id.clone();
-                        SidebarMenuItem::new(workspace.name.clone())
-                            .icon(IconName::Folder)
-                            .active(row_active)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_workspace_on_host(
-                                    &host_for_click,
-                                    &ws_for_click,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                    })
-                    .collect()
+                let hidden = self
+                    .hosts
+                    .get(host_id)
+                    .map(|slot| &slot.state.hidden_workspaces);
+                self.background_workspace_rows(host_id, workspaces, hidden, cx)
             } else {
                 Vec::new()
             };
@@ -2770,7 +3061,6 @@ impl DeckApp {
             let mut item = SidebarMenuItem::new(identity.label())
                 .icon(IconName::Globe)
                 .active(is_active)
-                .children(children)
                 .suffix({
                     move |_, cx| {
                         let color = background_tone
@@ -2925,7 +3215,8 @@ impl DeckApp {
                 }
                 menu
             });
-            rows.push(item);
+            rows.push(SidebarRow::plain(item));
+            rows.extend(children);
         }
         rows
     }
@@ -3180,6 +3471,7 @@ impl DeckApp {
             sessions_show_all: false,
             split_drag_active: false,
             sidebar_collapsed: false,
+            sidebar_drop_target: None,
             sidebar_width: layouts.sidebar.width,
             search,
             search_generation: 0,
@@ -3869,6 +4161,260 @@ impl DeckApp {
         }
         self.save_workspaces();
         self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    fn set_sidebar_drop_target(
+        &mut self,
+        target: Option<SidebarDropTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_drop_target != target {
+            self.sidebar_drop_target = target;
+            cx.notify();
+        }
+    }
+
+    fn sidebar_row_preview_for(&self, target: &SidebarRowTarget, cx: &App) -> SidebarRowPreview {
+        if cx.has_active_drag() {
+            sidebar_row_preview(self.sidebar_drop_target.as_ref(), target)
+        } else {
+            SidebarRowPreview::default()
+        }
+    }
+
+    fn workspaces_on_host(&self, host_id: Option<&str>) -> Option<&WorkspaceSet> {
+        match host_id {
+            None => Some(&self.workspaces),
+            Some(host_id) if self.active_host_id().as_deref() == Some(host_id) => {
+                Some(&self.workspaces)
+            }
+            Some(host_id) => self.hosts.get(host_id).map(|slot| &slot.state.workspaces),
+        }
+    }
+
+    fn update_workspaces_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        update: impl FnOnce(&mut WorkspaceSet) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let active = host_id.is_none() || self.active_host_id().as_deref() == host_id;
+        if active {
+            if !update(&mut self.workspaces) {
+                return false;
+            }
+            self.save_workspaces();
+            cx.notify();
+            return true;
+        }
+
+        let Some(host_id) = host_id else {
+            return false;
+        };
+        let Some(slot) = self.hosts.get_mut(host_id) else {
+            return false;
+        };
+        if !update(&mut slot.state.workspaces) {
+            return false;
+        }
+        let state = &mut slot.state;
+        match state
+            .workspaces
+            .save_merging(&state.workspaces_path, &state.workspaces_baseline)
+        {
+            Ok(()) => state.workspaces_baseline = state.workspaces.clone(),
+            Err(error) => log::warn!("1.0 background workspaces: save failed: {error}"),
+        }
+        cx.notify();
+        true
+    }
+
+    fn move_workspace_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        workspace_id: &str,
+        target_workspace_id: &str,
+        after_target: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_workspaces_on_host(
+            host_id,
+            |workspaces| workspaces.move_workspace(workspace_id, target_workspace_id, after_target),
+            cx,
+        )
+    }
+
+    fn move_workspace_into_group_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        workspace_id: &str,
+        group_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_workspaces_on_host(
+            host_id,
+            |workspaces| workspaces.move_workspace_into_group(workspace_id, group_id),
+            cx,
+        )
+    }
+
+    fn move_workspace_to_top_level_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        workspace_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_workspaces_on_host(
+            host_id,
+            |workspaces| workspaces.move_workspace_to_top_level(workspace_id),
+            cx,
+        )
+    }
+
+    fn move_group_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        group_id: &str,
+        target_group_id: &str,
+        after_target: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_workspaces_on_host(
+            host_id,
+            |workspaces| workspaces.move_group(group_id, target_group_id, after_target),
+            cx,
+        )
+    }
+
+    fn toggle_group_collapsed_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        group_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(collapsed) = self
+            .workspaces_on_host(host_id)
+            .and_then(|workspaces| workspaces.group(group_id))
+            .map(|group| group.collapsed)
+        else {
+            return false;
+        };
+        self.update_workspaces_on_host(
+            host_id,
+            |workspaces| workspaces.set_group_collapsed(group_id, !collapsed),
+            cx,
+        )
+    }
+
+    fn fallback_sidebar_drop_after(
+        &self,
+        drag: &SidebarRowDrag,
+        target: &SidebarRowTarget,
+    ) -> bool {
+        match (drag, target) {
+            (
+                SidebarRowDrag::Workspace {
+                    host,
+                    id: workspace_id,
+                },
+                SidebarRowTarget::Workspace {
+                    host: target_host,
+                    id: target_id,
+                },
+            ) if host == target_host => {
+                let Some(workspaces) = self.workspaces_on_host(host.as_deref()) else {
+                    return false;
+                };
+                let source = workspaces
+                    .workspaces()
+                    .iter()
+                    .position(|workspace| &workspace.id == workspace_id);
+                let target = workspaces
+                    .workspaces()
+                    .iter()
+                    .position(|workspace| &workspace.id == target_id);
+                sidebar_drag_prefers_after(source, target)
+            }
+            (
+                SidebarRowDrag::Group { host, id: group_id },
+                SidebarRowTarget::Group {
+                    host: target_host,
+                    id: target_id,
+                },
+            ) if host == target_host => {
+                let Some(workspaces) = self.workspaces_on_host(host.as_deref()) else {
+                    return false;
+                };
+                let group_ids: Vec<&str> = workspaces
+                    .sidebar_nodes()
+                    .iter()
+                    .filter_map(|node| match node {
+                        SidebarNode::Group { id } => Some(id.as_str()),
+                        SidebarNode::Workspace { .. } => None,
+                    })
+                    .collect();
+                let source = group_ids.iter().position(|id| *id == group_id);
+                let target = group_ids.iter().position(|id| *id == target_id);
+                sidebar_drag_prefers_after(source, target)
+            }
+            _ => false,
+        }
+    }
+
+    fn drop_sidebar_row(
+        &mut self,
+        drag: &SidebarRowDrag,
+        target: &SidebarRowTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let preview = self.sidebar_drop_target.take();
+        match (drag, target) {
+            (
+                SidebarRowDrag::Workspace { host, id },
+                SidebarRowTarget::Workspace {
+                    host: target_host,
+                    id: target_id,
+                },
+            ) if host == target_host => {
+                let after_target = match preview {
+                    Some(SidebarDropTarget::Workspace {
+                        host: preview_host,
+                        id: preview_id,
+                        after_target,
+                    }) if &preview_host == host && &preview_id == target_id => after_target,
+                    _ => self.fallback_sidebar_drop_after(drag, target),
+                };
+                self.move_workspace_on_host(host.as_deref(), id, target_id, after_target, cx);
+            }
+            (
+                SidebarRowDrag::Workspace { host, id },
+                SidebarRowTarget::Group {
+                    host: target_host,
+                    id: group_id,
+                },
+            ) if host == target_host => {
+                self.move_workspace_into_group_on_host(host.as_deref(), id, group_id, cx);
+            }
+            (
+                SidebarRowDrag::Group { host, id },
+                SidebarRowTarget::Group {
+                    host: target_host,
+                    id: target_id,
+                },
+            ) if host == target_host => {
+                let after_target = match preview {
+                    Some(SidebarDropTarget::GroupOrder {
+                        host: preview_host,
+                        id: preview_id,
+                        after_target,
+                    }) if &preview_host == host && &preview_id == target_id => after_target,
+                    _ => self.fallback_sidebar_drop_after(drag, target),
+                };
+                self.move_group_on_host(host.as_deref(), id, target_id, after_target, cx);
+            }
+            _ => {}
+        }
         cx.notify();
     }
 
@@ -8559,6 +9105,9 @@ fn master_record_restore(
             window,
             cx,
         );
+        if !title.is_empty() {
+            pane.update(cx, |pane, cx| pane.rename(title, cx));
+        }
         return;
     }
 
@@ -9180,13 +9729,12 @@ impl DeckApp {
             )
     }
 
-    /// The grouped workspace rows of the active host: ungrouped workspaces
-    /// first, then each group as a collapsible row with its members as
-    /// children. Shared by the single-host sidebar and each host row.
-    fn workspace_rows(&self, cx: &mut Context<Self>) -> Vec<SidebarMenuItem> {
-        // Ungrouped workspaces first, then each group as a collapsible row
-        // with its members as children. `sidebar_nodes` is the saved order.
-        let mut rows: Vec<SidebarMenuItem> = Vec::new();
+    /// The grouped workspace rows of the active host. The model normalizes the
+    /// top level to ungrouped workspaces followed by groups; group members are
+    /// flattened below their group so every row can be its own drop target.
+    fn workspace_rows(&self, cx: &mut Context<Self>) -> Vec<SidebarRow> {
+        let host = self.active_host_id();
+        let mut rows = Vec::new();
         for node in self.workspaces.sidebar_nodes().to_vec() {
             match node {
                 SidebarNode::Workspace { id } => {
@@ -9198,6 +9746,7 @@ impl DeckApp {
                             workspace.id.clone(),
                             workspace.name.clone(),
                             false,
+                            host.clone(),
                             cx,
                         ));
                     }
@@ -9209,7 +9758,7 @@ impl DeckApp {
                     let name = group.name.clone();
                     let collapsed = group.collapsed;
                     let members: Vec<String> = group.members().to_vec();
-                    let children: Vec<SidebarMenuItem> = members
+                    let children: Vec<SidebarRow> = members
                         .iter()
                         .filter(|member| !self.hidden_workspaces.contains(*member))
                         .filter_map(|member| {
@@ -9218,6 +9767,7 @@ impl DeckApp {
                                     workspace.id.clone(),
                                     workspace.name.clone(),
                                     true,
+                                    host.clone(),
                                     cx,
                                 )
                             })
@@ -9231,71 +9781,239 @@ impl DeckApp {
                     }
                     let weak = cx.entity().downgrade();
                     let group_id = id.clone();
-                    rows.push(
-                        SidebarMenuItem::new(name)
-                            .icon(IconName::FolderOpen)
-                            .default_open(!collapsed)
-                            .click_to_toggle(true)
-                            .children(children)
-                            .context_menu(move |menu, _window, _cx| {
-                                let mut menu = menu;
-                                {
-                                    let weak = weak.clone();
-                                    let id = group_id.clone();
-                                    menu = menu.item(menu_action(
-                                        tr("重命名分组…"),
-                                        true,
-                                        move |window, cx| {
-                                            let weak = weak.clone();
-                                            let id = id.clone();
-                                            window.defer(cx, move |window, cx| {
-                                                let _ = weak.update(cx, |this, cx| {
-                                                    this.begin_rename_group(&id, window, cx);
-                                                });
+                    let toggle_weak = weak.clone();
+                    let toggle_id = id.clone();
+                    let toggle_host = host.clone();
+                    let item = SidebarMenuItem::new(name)
+                        .icon(if collapsed {
+                            IconName::Folder
+                        } else {
+                            IconName::FolderOpen
+                        })
+                        .suffix(move |_, _| {
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(Label::new(members.len().to_string()).text_xs())
+                                .child(Icon::new(if collapsed {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                }))
+                        })
+                        .on_click(move |_, _, cx| {
+                            let _ = toggle_weak.update(cx, |this, cx| {
+                                this.toggle_group_collapsed_on_host(
+                                    toggle_host.as_deref(),
+                                    &toggle_id,
+                                    cx,
+                                );
+                            });
+                        })
+                        .context_menu(move |menu, _window, _cx| {
+                            let mut menu = menu;
+                            {
+                                let weak = weak.clone();
+                                let id = group_id.clone();
+                                menu = menu.item(menu_action(
+                                    tr("重命名分组…"),
+                                    true,
+                                    move |window, cx| {
+                                        let weak = weak.clone();
+                                        let id = id.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                this.begin_rename_group(&id, window, cx);
                                             });
-                                        },
-                                    ));
-                                }
-                                {
-                                    let weak = weak.clone();
-                                    let id = group_id.clone();
-                                    menu = menu.item(menu_action(
-                                        tr("新建工作区…"),
-                                        true,
-                                        move |window, cx| {
-                                            let weak = weak.clone();
-                                            let id = id.clone();
-                                            window.defer(cx, move |window, cx| {
-                                                let _ = weak.update(cx, |this, cx| {
-                                                    this.open_add_workspace_in_group(
-                                                        &id, window, cx,
-                                                    );
-                                                });
+                                        });
+                                    },
+                                ));
+                            }
+                            {
+                                let weak = weak.clone();
+                                let id = group_id.clone();
+                                menu = menu.item(menu_action(
+                                    tr("新建工作区…"),
+                                    true,
+                                    move |window, cx| {
+                                        let weak = weak.clone();
+                                        let id = id.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                this.open_add_workspace_in_group(&id, window, cx);
                                             });
-                                        },
-                                    ));
-                                }
-                                menu = menu.item(PopupMenuItem::separator());
-                                {
-                                    let weak = weak.clone();
-                                    let id = group_id.clone();
-                                    menu = menu.item(menu_action(
-                                        tr("解散分组"),
-                                        true,
-                                        move |window, cx| {
-                                            let weak = weak.clone();
-                                            let id = id.clone();
-                                            window.defer(cx, move |_window, cx| {
-                                                let _ = weak.update(cx, |this, cx| {
-                                                    this.dissolve_group(&id, cx);
-                                                });
+                                        });
+                                    },
+                                ));
+                            }
+                            menu = menu.item(PopupMenuItem::separator());
+                            {
+                                let weak = weak.clone();
+                                let id = group_id.clone();
+                                menu = menu.item(menu_action(
+                                    tr("解散分组"),
+                                    true,
+                                    move |window, cx| {
+                                        let weak = weak.clone();
+                                        let id = id.clone();
+                                        window.defer(cx, move |_window, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                this.dissolve_group(&id, cx);
                                             });
-                                        },
-                                    ));
-                                }
-                                menu
-                            }),
-                    );
+                                        });
+                                    },
+                                ));
+                            }
+                            menu
+                        });
+                    let target = SidebarRowTarget::Group {
+                        host: host.clone(),
+                        id: id.clone(),
+                    };
+                    let preview = self.sidebar_row_preview_for(&target, cx);
+                    rows.push(SidebarRow::draggable(
+                        item,
+                        SidebarRowDrag::Group {
+                            host: host.clone(),
+                            id,
+                        },
+                        target,
+                        preview,
+                    ));
+                    if !collapsed {
+                        rows.extend(children);
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    /// A background host's grouped workspaces. They remain navigable and can
+    /// be reordered on that host's own workspace file without switching it to
+    /// the foreground.
+    fn background_workspace_rows(
+        &self,
+        host_id: &str,
+        workspaces: &WorkspaceSet,
+        hidden: Option<&HashSet<String>>,
+        cx: &mut Context<Self>,
+    ) -> Vec<SidebarRow> {
+        let host = Some(host_id.to_string());
+        let is_hidden = |id: &str| hidden.is_some_and(|hidden| hidden.contains(id));
+        let mut rows = Vec::new();
+        for node in workspaces.sidebar_nodes().to_vec() {
+            match node {
+                SidebarNode::Workspace { id } => {
+                    if is_hidden(&id) {
+                        continue;
+                    }
+                    let Some(workspace) = workspaces.get(&id) else {
+                        continue;
+                    };
+                    let ws_id = workspace.id.clone();
+                    let click_id = ws_id.clone();
+                    let click_host = host_id.to_string();
+                    let item = SidebarMenuItem::new(workspace.name.clone()).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.open_workspace_on_host(&click_host, &click_id, window, cx);
+                        },
+                    ));
+                    let target = SidebarRowTarget::Workspace {
+                        host: host.clone(),
+                        id: ws_id.clone(),
+                    };
+                    let preview = self.sidebar_row_preview_for(&target, cx);
+                    rows.push(SidebarRow::draggable(
+                        item,
+                        SidebarRowDrag::Workspace {
+                            host: host.clone(),
+                            id: ws_id,
+                        },
+                        target,
+                        preview,
+                    ));
+                }
+                SidebarNode::Group { id } => {
+                    let Some(group) = workspaces.group(&id) else {
+                        continue;
+                    };
+                    let visible_members: Vec<String> = group
+                        .members()
+                        .iter()
+                        .filter(|member| !is_hidden(member))
+                        .cloned()
+                        .collect();
+                    if !group.members().is_empty() && visible_members.is_empty() {
+                        continue;
+                    }
+                    let collapsed = group.collapsed;
+                    let member_count = group.members().len();
+                    let toggle_host = host_id.to_string();
+                    let toggle_id = id.clone();
+                    let item = SidebarMenuItem::new(group.name.clone())
+                        .icon(if collapsed {
+                            IconName::Folder
+                        } else {
+                            IconName::FolderOpen
+                        })
+                        .suffix(move |_, _| {
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(Label::new(member_count.to_string()).text_xs())
+                                .child(Icon::new(if collapsed {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                }))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_group_collapsed_on_host(Some(&toggle_host), &toggle_id, cx);
+                        }));
+                    let target = SidebarRowTarget::Group {
+                        host: host.clone(),
+                        id: id.clone(),
+                    };
+                    let preview = self.sidebar_row_preview_for(&target, cx);
+                    rows.push(SidebarRow::draggable(
+                        item,
+                        SidebarRowDrag::Group {
+                            host: host.clone(),
+                            id: id.clone(),
+                        },
+                        target,
+                        preview,
+                    ));
+                    if !collapsed {
+                        for member in visible_members {
+                            let Some(workspace) = workspaces.get(&member) else {
+                                continue;
+                            };
+                            let ws_id = workspace.id.clone();
+                            let click_id = ws_id.clone();
+                            let click_host = host_id.to_string();
+                            let item = SidebarMenuItem::new(workspace.name.clone())
+                                .pl(px(24.0))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_workspace_on_host(&click_host, &click_id, window, cx);
+                                }));
+                            let target = SidebarRowTarget::Workspace {
+                                host: host.clone(),
+                                id: ws_id.clone(),
+                            };
+                            let preview = self.sidebar_row_preview_for(&target, cx);
+                            rows.push(SidebarRow::draggable(
+                                item,
+                                SidebarRowDrag::Workspace {
+                                    host: host.clone(),
+                                    id: ws_id,
+                                },
+                                target,
+                                preview,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -9435,7 +10153,7 @@ impl DeckApp {
         let muted = cx.theme().muted_foreground;
         // A multi-host window lists a row per host with its workspaces
         // beneath; with one host the original grouped list is unchanged.
-        let rows: Vec<SidebarMenuItem> = if self.host_order.len() > 1 {
+        let rows: Vec<SidebarRow> = if self.host_order.len() > 1 {
             self.host_sidebar_rows(cx)
         } else {
             self.workspace_rows(cx)
@@ -9540,8 +10258,9 @@ impl DeckApp {
         id: String,
         name: String,
         in_group: bool,
+        host: Option<String>,
         cx: &mut Context<Self>,
-    ) -> SidebarMenuItem {
+    ) -> SidebarRow {
         let active = id == self.active_ws;
         let indicator = self
             .spaces
@@ -9550,11 +10269,16 @@ impl DeckApp {
         let weak = cx.entity().downgrade();
         let activate_id = id.clone();
         let mut item = SidebarMenuItem::new(name)
-            .icon(IconName::Folder)
             .active(active)
+            .when(in_group, |item| item.pl(px(24.0)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.activate_workspace(&activate_id, window, cx);
             }));
+        if self.sidebar_collapsed {
+            // The icon rail needs a visual anchor when labels are hidden. This
+            // is a workspace marker, not the folder glyph used by groups.
+            item = item.icon(IconName::SquareTerminal);
+        }
         if let Some(indicator) = indicator {
             let fallback = indicator_color(cx, indicator.tone);
             match self.mark_parts(&self.workspace_marks, &id, indicator, cx) {
@@ -9595,7 +10319,8 @@ impl DeckApp {
             .workspaces
             .get(&id)
             .is_some_and(|workspace| workspace.show_terminals);
-        item.context_menu(move |menu, _window, _cx| {
+        let row_id = id.clone();
+        item = item.context_menu(move |menu, _window, _cx| {
             let mut menu = menu;
             {
                 let weak = weak.clone();
@@ -9719,7 +10444,18 @@ impl DeckApp {
                 ));
             }
             menu
-        })
+        });
+        let target = SidebarRowTarget::Workspace {
+            host: host.clone(),
+            id: row_id.clone(),
+        };
+        let preview = self.sidebar_row_preview_for(&target, cx);
+        SidebarRow::draggable(
+            item,
+            SidebarRowDrag::Workspace { host, id: row_id },
+            target,
+            preview,
+        )
     }
 
     fn tab_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -11527,7 +12263,7 @@ fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Setting
                 ),
         )
         .page(
-            SettingPage::new(tr("终端"))
+            SettingPage::new(tr("鼠标"))
                 .icon(IconName::SquareTerminal)
                 .description(tr("选中、右键与中键行为"))
                 .group(SettingGroup::new().title(tr("选择与鼠标")).items([
