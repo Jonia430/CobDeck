@@ -21,18 +21,19 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, SharedString,
-    WeakEntity, Window, div, px,
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Render,
+    SharedString, WeakEntity, Window, div, px,
 };
 
 use crate::app::{DeckApp, ToolKind};
-use crate::file_ops::{FileClipboard, FileDrag, FileDragGhost, parent_of};
+use crate::file_ops::{FileClipboard, FileDrag, FileDragGhost, clipboard_path, parent_of};
 use crate::i18n::{tr, tr_args};
 use crate::search_model::{ContentFileRow, SearchMode};
 
 #[derive(Clone)]
 pub(crate) struct FilesToolData {
     pub ws_id: String,
+    pub root: String,
     pub tree: Entity<TreeState>,
     pub dirs: HashSet<String>,
     /// The window's file clipboard, so Paste is disabled when it holds a path
@@ -137,6 +138,7 @@ impl ToolPanel {
         let weak = self.owner.clone();
         let dirs = data.dirs.clone();
         let ws_id = data.ws_id.clone();
+        let workspace_root = data.root.clone();
         let tree = data.tree.clone();
         let remote = data.remote;
         let clipboard = data.clipboard.clone();
@@ -356,23 +358,18 @@ impl ToolPanel {
                         }),
                 );
             }
+            for (label, relative) in [(tr("复制路径"), false), (tr("复制相对路径"), true)]
             {
-                let weak = menu_weak.clone();
-                let ws = menu_ws.clone();
+                let root_entry = path.is_empty();
+                let root = workspace_root.clone();
                 let path = path.clone();
                 menu = menu.item(
-                    PopupMenuItem::new(tr("复制到…"))
+                    PopupMenuItem::new(label)
                         .icon(Icon::new(gpui_kit::assets::IconName::Copy))
-                        .disabled(root)
-                        .on_click(move |_, window, cx| {
-                            let weak = weak.clone();
-                            let ws = ws.clone();
-                            let path = path.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.begin_copy_path(&ws, &path, window, cx);
-                                });
-                            });
+                        .disabled(root_entry && relative)
+                        .on_click(move |_, _window, cx| {
+                            let text = clipboard_path(&root, remote, &path, relative);
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
                         }),
                 );
             }

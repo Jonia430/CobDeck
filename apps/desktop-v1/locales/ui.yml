@@ -388,12 +388,12 @@ _version: 2
 "复制 {name}":
   en: "Copy {name}"
   zh-CN: "复制 {name}"
-"复制到":
-  en: "Copy to"
-  zh-CN: "复制到"
-"复制到…":
-  en: "Copy to…"
-  zh-CN: "复制到…"
+"复制路径":
+  en: "Copy path"
+  zh-CN: "复制路径"
+"复制相对路径":
+  en: "Copy relative path"
+  zh-CN: "复制相对路径"
 "复制即选":
   en: "Copy on select"
   zh-CN: "复制即选"

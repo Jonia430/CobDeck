@@ -206,6 +206,26 @@ pub(crate) fn shell_kind_for(ssh: bool) -> ShellKind {
     }
 }
 
+/// Text for the FILES panel's "Copy path" actions. A remote root is POSIX,
+/// while a local root is joined with the host platform's path separator.
+pub(crate) fn clipboard_path(root: &str, remote: bool, path: &str, relative: bool) -> String {
+    let relative_path = path.trim_start_matches('/');
+    if relative {
+        return relative_path.to_string();
+    }
+    if relative_path.is_empty() {
+        return root.to_string();
+    }
+    if remote {
+        format!("{}/{}", root.trim_end_matches('/'), relative_path)
+    } else {
+        std::path::Path::new(root)
+            .join(relative_path)
+            .display()
+            .to_string()
+    }
+}
+
 /// Shell-ready text for FILES paths dropped on a terminal: absolute, quoted
 /// and followed by a space so the user can keep typing.
 ///
@@ -345,6 +365,36 @@ mod tests {
                 false,
                 ShellKind::PowerShell
             ),
+            expected
+        );
+    }
+
+    #[test]
+    fn clipboard_paths_are_absolute_relative_or_remote() {
+        assert_eq!(
+            clipboard_path("/home/u/proj", true, "src/main.rs", false),
+            "/home/u/proj/src/main.rs"
+        );
+        assert_eq!(
+            clipboard_path("/home/u/proj/", true, "src/main.rs", false),
+            "/home/u/proj/src/main.rs"
+        );
+        assert_eq!(
+            clipboard_path("/home/u/proj", true, "src/main.rs", true),
+            "src/main.rs"
+        );
+        assert_eq!(
+            clipboard_path("/home/u/proj", true, "", false),
+            "/home/u/proj"
+        );
+
+        let local_root = if cfg!(windows) { "C:\\ws" } else { "/ws" };
+        let expected = std::path::Path::new(local_root)
+            .join("src/main.rs")
+            .display()
+            .to_string();
+        assert_eq!(
+            clipboard_path(local_root, false, "src/main.rs", false),
             expected
         );
     }

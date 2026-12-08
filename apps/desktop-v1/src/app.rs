@@ -1416,7 +1416,6 @@ enum PromptKind {
     NewFile { ws: String, dir: String },
     NewDir { ws: String, dir: String },
     RenameFile { ws: String, from: String },
-    CopyTo { ws: String, from: String },
     RenameTab { tab_id: String },
     RenameWorkspace { id: String },
     NewGroup { member: Option<String> },
@@ -5753,27 +5752,6 @@ impl DeckApp {
         );
     }
 
-    pub(crate) fn begin_copy_path(
-        &mut self,
-        ws_id: &str,
-        from: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let value = join_rel(parent_of(from), &copy_name(base_name(from), 0));
-        self.open_prompt(
-            PromptKind::CopyTo {
-                ws: ws_id.to_string(),
-                from: from.to_string(),
-            },
-            tr("复制到"),
-            tr("目标路径（相对工作区）"),
-            value,
-            window,
-            cx,
-        );
-    }
-
     fn confirm_delete_dialog(
         &mut self,
         ws_id: &str,
@@ -6400,8 +6378,7 @@ impl DeckApp {
         let remote = match &kind {
             PromptKind::NewFile { ws, .. }
             | PromptKind::NewDir { ws, .. }
-            | PromptKind::RenameFile { ws, .. }
-            | PromptKind::CopyTo { ws, .. } => self.workspace_is_remote(ws),
+            | PromptKind::RenameFile { ws, .. } => self.workspace_is_remote(ws),
             _ => false,
         };
         match kind {
@@ -6520,58 +6497,6 @@ impl DeckApp {
                             Err(error) => window.push_notification(
                                 Notification::error(tr_args(
                                     "重命名失败：{error}",
-                                    &[("error", error.to_string())],
-                                )),
-                                cx,
-                            ),
-                        }
-                    });
-                })
-                .detach();
-            }
-            PromptKind::CopyTo { ws, from } => {
-                let to = match validate_rel_path(&raw, remote) {
-                    Ok(path) => path,
-                    Err(error) => {
-                        self.prompt_error(error);
-                        return;
-                    }
-                };
-                if to == from {
-                    self.prompt_error(tr("目标路径与原路径相同"));
-                    return;
-                }
-                let Some(backend) = self.workspace_backend(&ws) else {
-                    self.prompt_error(tr("工作区还没有文件后端"));
-                    return;
-                };
-                self.close_prompt(window, cx);
-                let host_generation = self.host_generation;
-                cx.spawn_in(window, async move |this, cx| {
-                    let result = backend.copy(&from, &to).resolve().await;
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        if this.host_generation != host_generation {
-                            return;
-                        }
-                        match result {
-                            Ok(()) => {
-                                this.push_undo(
-                                    &ws,
-                                    FileUndo {
-                                        kind: FileUndoKind::Copied { to: to.clone() },
-                                        label: tr_args(
-                                            "复制 {name}",
-                                            &[("name", base_name(&to).to_string())],
-                                        ),
-                                    },
-                                );
-                                this.reload_dir(&ws, parent_of(&to), window, cx);
-                                this.refresh_git(cx);
-                                cx.notify();
-                            }
-                            Err(error) => window.push_notification(
-                                Notification::error(tr_args(
-                                    "复制失败：{error}",
                                     &[("error", error.to_string())],
                                 )),
                                 cx,
@@ -10194,6 +10119,7 @@ impl DeckApp {
         };
         let files = FilesToolData {
             ws_id: self.active_ws.clone(),
+            root: space.root_display(),
             tree: space.files.tree.clone(),
             dirs: space.files.dirs.clone(),
             clipboard: self.file_clipboard.clone(),
