@@ -1061,14 +1061,18 @@ impl ToolPanel {
                     )
                     .child(
                         h_flex()
+                            .w_full()
                             .gap_2()
                             .items_center()
-                            .child({
+                            .child(div().flex_1().min_w_0().child({
                                 let button_weak = weak.clone();
                                 let menu_weak = weak.clone();
                                 DropdownButton::new("v1-git-commit-actions")
+                                    .w_full()
                                     .button(
                                         Button::new("v1-git-commit")
+                                            .flex_1()
+                                            .min_w_0()
                                             .label(tr("提交"))
                                             .disabled(committing)
                                             .on_click(move |_, window, cx| {
@@ -1112,7 +1116,7 @@ impl ToolPanel {
                                                 }),
                                         )
                                     })
-                            })
+                            }))
                             .children(
                                 committing
                                     .then(|| Label::new(tr("提交中…")).text_xs().text_color(muted)),
