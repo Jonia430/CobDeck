@@ -1551,6 +1551,7 @@ enum PromptKind {
     NewDir { ws: String, dir: String },
     RenameFile { ws: String, from: String },
     RenameTab { tab_id: String },
+    RenamePane { pane_id: String },
     RenameWorkspace { id: String },
     NewGroup { member: Option<String> },
     RenameGroup { id: String },
@@ -3761,6 +3762,30 @@ impl DeckApp {
             },
             tr("重命名标签"),
             tr("标签名称"),
+            title.to_string(),
+            window,
+            cx,
+        );
+        if let Some(prompt) = &self.prompt {
+            prompt
+                .input
+                .update(cx, |state, cx| state.select_all(window, cx));
+        }
+    }
+
+    fn begin_rename_pane(
+        &mut self,
+        pane_id: &str,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_prompt(
+            PromptKind::RenamePane {
+                pane_id: pane_id.to_string(),
+            },
+            tr("重命名终端"),
+            tr("终端名称"),
             title.to_string(),
             window,
             cx,
@@ -6589,6 +6614,24 @@ impl DeckApp {
                 self.persist_layouts(cx);
                 self.close_prompt(window, cx);
             }
+            PromptKind::RenamePane { pane_id } => {
+                if raw.is_empty() {
+                    self.prompt_error(tr("名称不能为空"));
+                    return;
+                }
+                let terminal = self
+                    .current_space()
+                    .and_then(|space| space.panes.get(&pane_id))
+                    .and_then(PaneItem::terminal)
+                    .cloned();
+                let Some(terminal) = terminal else {
+                    self.prompt_error(tr("重命名失败"));
+                    return;
+                };
+                terminal.update(cx, |terminal, cx| terminal.rename(raw, cx));
+                self.persist_layouts(cx);
+                self.close_prompt(window, cx);
+            }
             PromptKind::RenameWorkspace { id } => {
                 if raw.is_empty() {
                     self.prompt_error(tr("名称不能为空"));
@@ -8505,8 +8548,9 @@ fn master_record_restore(
             .clone()
             .filter(|cwd| cwd.starts_with('/'))
             .or_else(|| space.remote_root.clone());
+        let title = record.title.clone();
         let session = pending.take();
-        DeckApp::install_remote_terminal(
+        let pane = DeckApp::install_remote_terminal(
             space,
             pane_id.to_string(),
             config,
@@ -8546,7 +8590,11 @@ fn master_record_restore(
         .map(PathBuf::from)
         .filter(|path| path.is_dir())
         .unwrap_or_else(|| space.root.clone());
-    DeckApp::install_local_terminal(space, pane_id.to_string(), cwd, window, cx);
+    let title = record.title;
+    let pane = DeckApp::install_local_terminal(space, pane_id.to_string(), cwd, window, cx);
+    if !title.is_empty() {
+        pane.update(cx, |pane, cx| pane.rename(title, cx));
+    }
 }
 
 impl DeckApp {
@@ -9982,9 +10030,7 @@ impl DeckApp {
                     })
                     .on_drag(drag, move |_drag, _, _, cx| {
                         let _ = hold_owner.update(cx, |this, cx| this.begin_split_drag(cx));
-                        cx.new(|_| PaneDragGhost {
-                            label: "Resize".into(),
-                        })
+                        cx.new(|_| ResizeDragGhost)
                     })
                     .on_mouse_up(
                         MouseButton::Left,
@@ -10143,18 +10189,127 @@ impl DeckApp {
             };
             let activate_tab = tab_id.to_string();
             let activate_pane = pane_id.to_string();
+            let rename_pane = pane_id.to_string();
+            let rename_title = title.clone();
             let drop_tab = tab_id.to_string();
             let drop_target = pane_id.to_string();
             let file_drop_tab = tab_id.to_string();
             let file_drop_pane = pane_id.to_string();
             let actions = self.pane_actions(tab_id, pane_id, zoomed, can_zoom, cx);
             return PaneFrame::new(pane_id.to_string(), content)
-                .title(title)
+                .title(title.clone())
                 .active(active)
                 .draggable(drag)
-                .on_activate(cx.listener(move |this, _, window, cx| {
-                    this.activate_pane(&activate_tab, &activate_pane, window, cx);
-                }))
+                .on_activate(
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        this.activate_pane(&activate_tab, &activate_pane, window, cx);
+                        if event.click_count >= 2 {
+                            this.begin_rename_pane(&rename_pane, &rename_title, window, cx);
+                        }
+                    }),
+                )
+                .on_title_context_menu({
+                    let menu_app = cx.entity().downgrade();
+                    let menu_rename = menu_app.clone();
+                    let menu_split_right = menu_app.clone();
+                    let menu_split_down = menu_app.clone();
+                    let menu_zoom = menu_app.clone();
+                    let menu_close = menu_app;
+                    let menu_tab = tab_id.to_string();
+                    let menu_pane = pane_id.to_string();
+                    let menu_title = title.to_string();
+                    move |menu, _window, _cx| {
+                        let rename_app = menu_rename.clone();
+                        let rename_pane = menu_pane.clone();
+                        let rename_title = menu_title.clone();
+                        let split_right_app = menu_split_right.clone();
+                        let split_right_tab = menu_tab.clone();
+                        let split_right_pane = menu_pane.clone();
+                        let split_down_app = menu_split_down.clone();
+                        let split_down_tab = menu_tab.clone();
+                        let split_down_pane = menu_pane.clone();
+                        let zoom_app = menu_zoom.clone();
+                        let zoom_tab = menu_tab.clone();
+                        let zoom_pane = menu_pane.clone();
+                        let close_app = menu_close.clone();
+                        let close_pane = menu_pane.clone();
+                        menu.item(
+                            PopupMenuItem::new(tr("重命名"))
+                                .icon(IconName::Pencil)
+                                .on_click(move |_, window, cx| {
+                                    let _ = rename_app.update(cx, |this, cx| {
+                                        this.begin_rename_pane(
+                                            &rename_pane,
+                                            &rename_title,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .item(PopupMenuItem::separator())
+                        .item(
+                            PopupMenuItem::new(tr("向右分屏"))
+                                .icon(IconName::Columns2)
+                                .on_click(move |_, window, cx| {
+                                    let _ = split_right_app.update(cx, |this, cx| {
+                                        this.split_pane(
+                                            &split_right_tab,
+                                            &split_right_pane,
+                                            SplitDirection::Row,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(tr("向下分屏"))
+                                .icon(IconName::Rows2)
+                                .on_click(move |_, window, cx| {
+                                    let _ = split_down_app.update(cx, |this, cx| {
+                                        this.split_pane(
+                                            &split_down_tab,
+                                            &split_down_pane,
+                                            SplitDirection::Column,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(if zoomed {
+                                tr("还原窗格")
+                            } else {
+                                tr("最大化窗格")
+                            })
+                            .icon(if zoomed {
+                                IconName::Minimize2
+                            } else {
+                                IconName::Maximize2
+                            })
+                            .disabled(!can_zoom)
+                            .on_click(move |_, _window, cx| {
+                                let _ = zoom_app.update(cx, |this, cx| {
+                                    this.toggle_pane_zoom(&zoom_tab, &zoom_pane, cx);
+                                });
+                            }),
+                        )
+                        .item(PopupMenuItem::separator())
+                        .item(
+                            PopupMenuItem::new(tr("关闭窗格"))
+                                .icon(IconName::Close)
+                                .on_click(move |_, window, cx| {
+                                    let _ = close_app.update(cx, |this, cx| {
+                                        this.close_pane(&close_pane, window, cx);
+                                    });
+                                }),
+                        )
+                    }
+                })
                 .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
                     if drag.tab_id == drop_tab {
                         this.swap_panes(&drop_tab, &drag.pane_id, &drop_target, window, cx);

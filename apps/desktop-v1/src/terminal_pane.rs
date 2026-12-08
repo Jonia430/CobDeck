@@ -109,6 +109,7 @@ pub struct TerminalPane {
     _view_subscription: Option<Subscription>,
     focus: FocusHandle,
     base_title: SharedString,
+    custom_title: Option<SharedString>,
     font_size: Pixels,
     palette: cob_term::Palette,
     history: Arc<CommandHistoryStore>,
@@ -170,6 +171,7 @@ impl TerminalPane {
             _view_subscription: None,
             focus: cx.focus_handle(),
             base_title,
+            custom_title: None,
             font_size,
             palette,
             history,
@@ -234,6 +236,7 @@ impl TerminalPane {
             _view_subscription: None,
             focus: cx.focus_handle(),
             base_title,
+            custom_title: None,
             font_size,
             palette,
             history,
@@ -485,7 +488,19 @@ impl TerminalPane {
     }
 
     pub fn title(&self) -> SharedString {
-        self.base_title.clone()
+        resolved_title(self.custom_title.as_ref(), &self.base_title)
+    }
+
+    /// Set a user-facing pane title. The shell label remains the fallback for
+    /// panes that have never been renamed.
+    pub fn rename(&mut self, title: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let title = title.into();
+        if title.is_empty() {
+            return;
+        }
+        self.custom_title = Some(title);
+        cx.notify();
+        cx.emit(PaneEvent::Changed);
     }
 
     pub fn session_title(&self) -> Option<SharedString> {
@@ -714,6 +729,10 @@ fn shortcut_resolver(cx: &App) -> TerminalShortcutResolver {
     })
 }
 
+fn resolved_title(custom: Option<&SharedString>, fallback: &SharedString) -> SharedString {
+    custom.cloned().unwrap_or_else(|| fallback.clone())
+}
+
 fn right_click_action(action: cob_config::TerminalRightClickAction) -> TerminalRightClickAction {
     match action {
         cob_config::TerminalRightClickAction::Paste => TerminalRightClickAction::Paste,
@@ -742,6 +761,7 @@ impl Render for TerminalPane {
             let error = self.connect_error.clone();
             let had_error = error.is_some();
             let connecting = self.connecting;
+            let display_title = self.title();
             return v_flex()
                 .size_full()
                 .items_center()
@@ -750,12 +770,9 @@ impl Render for TerminalPane {
                 .track_focus(&self.focus)
                 .child(
                     Label::new(if connecting {
-                        tr_args(
-                            "正在连接 {label}…",
-                            &[("label", self.base_title.to_string())],
-                        )
+                        tr_args("正在连接 {label}…", &[("label", display_title.to_string())])
                     } else {
-                        tr_args("{label} 未连接", &[("label", self.base_title.to_string())])
+                        tr_args("{label} 未连接", &[("label", display_title.to_string())])
                     })
                     .text_sm(),
                 )
@@ -835,7 +852,8 @@ impl Render for TerminalPane {
 
 #[cfg(test)]
 mod tests {
-    use super::RemoteReconnect;
+    use super::{RemoteReconnect, resolved_title};
+    use gpui_kit::SharedString;
 
     #[test]
     fn remote_reconnect_needs_two_enters() {
@@ -845,5 +863,13 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(35));
         assert!(reconnect.enter());
         assert!(!reconnect.armed());
+    }
+
+    #[test]
+    fn a_renamed_terminal_keeps_its_title_over_the_shell_label() {
+        let fallback = SharedString::from("PowerShell");
+        let custom = SharedString::from("build");
+        assert_eq!(resolved_title(Some(&custom), &fallback), custom);
+        assert_eq!(resolved_title(None, &fallback), fallback);
     }
 }

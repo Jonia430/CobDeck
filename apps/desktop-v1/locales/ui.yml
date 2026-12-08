@@ -1156,6 +1156,12 @@ _version: 2
 "重命名标签":
   en: "Rename tab"
   zh-CN: "重命名标签"
+"重命名终端":
+  en: "Rename terminal"
+  zh-CN: "重命名终端"
+"终端名称":
+  en: "Terminal name"
+  zh-CN: "终端名称"
 "重新加载":
   en: "Reload"
   zh-CN: "重新加载"
@@ -1171,6 +1177,9 @@ _version: 2
 "重新连接":
   en: "Reconnect"
   zh-CN: "重新连接"
+"拖到另一个窗格上":
+  en: "Drop it on another pane"
+  zh-CN: "拖到另一个窗格上"
 "错误":
   en: "Error"
   zh-CN: "错误"
