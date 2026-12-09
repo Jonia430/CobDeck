@@ -1080,6 +1080,7 @@ impl SidebarItem for SidebarSections {
         let split_app = self.app.clone();
         let session_weak = self.app.clone();
         let new_session_weak = self.app.clone();
+        let collapsed_session_weak = self.app.clone();
         let row_app = self.app.clone();
         let blank_drop_app = self.app.clone();
         let workspace_menu = v_flex()
@@ -1124,10 +1125,16 @@ impl SidebarItem for SidebarSections {
         // list item. Give the split an explicit height for the space below
         // the title bar, sidebar header and content padding; otherwise the
         // divider can only travel to the initial content height.
+        let icon_rail_padding = if collapsed {
+            SIDEBAR_ICON_RAIL_PADDING * 2.0
+        } else {
+            0.0
+        };
         let section_height = (window.viewport_size().height.as_f32()
             - TITLEBAR_HEIGHT
             - TAB_STRIP_HEIGHT
-            - SIDEBAR_SECTION_PADDING)
+            - SIDEBAR_SECTION_PADDING
+            - icon_rail_padding)
             .max(1.0);
         let min_height = section_height * prefs::MIN_SIDEBAR_WORKSPACES_RATIO;
         let max_height = section_height * prefs::MAX_SIDEBAR_WORKSPACES_RATIO;
@@ -1141,6 +1148,12 @@ impl SidebarItem for SidebarSections {
             .id("v1-sidebar-sections")
             .w_full()
             .h(px(section_height))
+            // The icon rail adds vertical padding around the list while the
+            // expanded sidebar only adds horizontal padding. Cancel the top
+            // half here so the first row keeps the same painted y position.
+            .when(collapsed, |sections| {
+                sections.relative().top(px(-SIDEBAR_ICON_RAIL_PADDING))
+            })
             .child(
                 v_resizable(id)
                     .on_resize(move |state, _window, cx| {
@@ -1219,11 +1232,90 @@ impl SidebarItem for SidebarSections {
                                         .checked(show_all),
                                     )
                                 })
-                                .child(session_group),
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .when(collapsed, |panel| {
+                                            let weak = collapsed_session_weak.clone();
+                                            panel.child(
+                                                h_flex()
+                                                    .id("v1-sidebar-collapsed-session-add")
+                                                    .w_full()
+                                                    .h(px(TAB_HOVER_HEIGHT))
+                                                    .flex_shrink_0()
+                                                    .justify_center()
+                                                    .child(
+                                                        Button::new("v1-add-session-collapsed")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::Plus)
+                                                            .tooltip(tr("新建终端"))
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ =
+                                                                    weak.update(cx, |this, cx| {
+                                                                        this.new_tab(window, cx);
+                                                                    });
+                                                            }),
+                                                    ),
+                                            )
+                                        })
+                                        .child(session_group),
+                                ),
                         ),
                     ),
             )
     }
+}
+
+fn workspace_sidebar_header(
+    collapsed: bool,
+    app: WeakEntity<DeckApp>,
+    muted: Hsla,
+) -> impl IntoElement {
+    let header_inset = if collapsed {
+        SIDEBAR_HEADER_INSET_COLLAPSED
+    } else {
+        SIDEBAR_HEADER_INSET
+    };
+    // `w_full` because the slot is a flex row: without it the wrapper shrinks
+    // to the label and the header's `justify_between` has no edge to reach.
+    div().w_full().mt(rems(-header_inset)).child(
+        SidebarHeader::new()
+            .h(px(TAB_HOVER_HEIGHT))
+            .my(px(TAB_STRIP_INSET))
+            .px_2()
+            .py_0()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .when(collapsed, |header| header.justify_center())
+                    .when(!collapsed, |header| {
+                        header
+                            .justify_between()
+                            .child(Label::new(tr("工作区")).text_xs().text_color(muted))
+                    })
+                    .child(
+                        Button::new("v1-add-workspace")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .tooltip(tr("新建工作区 / 分组，或连接 SSH"))
+                            .dropdown_menu(move |menu, _window, _cx| {
+                                workspace_area_menu(menu, app.clone())
+                            }),
+                    ),
+            ),
+    )
+}
+
+fn style_workspace_sidebar_item(mut item: SidebarMenuItem, collapsed: bool) -> SidebarMenuItem {
+    if collapsed {
+        // The kit's text branch fixes its row at h_7. Give the icon branch the
+        // same fixed height so switching labels for icons cannot move the row.
+        item = item.icon(IconName::SquareTerminal).h(px(TAB_HOVER_HEIGHT));
+    }
+    item
 }
 
 fn render_sidebar_row(
@@ -1602,7 +1694,8 @@ const TAB_STRIP_INSET: f32 = (TAB_STRIP_HEIGHT - TAB_HOVER_HEIGHT) / 2.0;
 /// top of the tab strip's band instead of below it.
 const SIDEBAR_HEADER_INSET: f32 = 0.75;
 const SIDEBAR_HEADER_INSET_COLLAPSED: f32 = 0.5;
-const COLLAPSED_WORKSPACE_HEADER_HEIGHT: f32 = 20.0;
+/// Padding on each vertical edge of the virtualized list in the icon rail.
+const SIDEBAR_ICON_RAIL_PADDING: f32 = 8.0;
 /// The dock header draws its own 1px bottom border, and a fixed height keeps the
 /// border inside the box (the tab bar's wrapper adds its border on top of the
 /// strip), so it is one pixel taller to end on the same line.
@@ -11373,21 +11466,6 @@ impl DeckApp {
         let header_weak = menu_weak.clone();
         let blank_weak = menu_weak;
         let section_app = cx.entity().downgrade();
-        let header_inset = if self.sidebar_collapsed {
-            SIDEBAR_HEADER_INSET_COLLAPSED
-        } else {
-            SIDEBAR_HEADER_INSET
-        };
-        let header_height = if self.sidebar_collapsed {
-            COLLAPSED_WORKSPACE_HEADER_HEIGHT
-        } else {
-            TAB_HOVER_HEIGHT
-        };
-        let header_margin = if self.sidebar_collapsed {
-            0.0
-        } else {
-            TAB_STRIP_INSET
-        };
         // The header occupies the tab strip's band. `Sidebar` pads its header
         // slot above the list, so this wrapper cancels that padding and the
         // header inside it is inset by the strip's own margins: a hovered tab
@@ -11430,46 +11508,14 @@ impl DeckApp {
                     .collapsible(SidebarCollapsible::Icon)
                     .collapsed(self.sidebar_collapsed)
                     .w(px(self.sidebar_width))
-                    // Keep the add-workspace entry in the icon rail, but drop
-                    // the label and use a compact header so the virtualized
-                    // sidebar does not gain a scrollbar.
-                    .header(
-                        // `w_full` because the slot is a flex row: without it the
-                        // wrapper shrinks to the label and the header's
-                        // `justify_between` has no space to push `+` to the edge.
-                        div().w_full().mt(rems(-header_inset)).child(
-                            SidebarHeader::new()
-                                .h(px(header_height))
-                                .my(px(header_margin))
-                                .px_2()
-                                .py_0()
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .when(self.sidebar_collapsed, |header| {
-                                            header.justify_center()
-                                        })
-                                        .when(!self.sidebar_collapsed, |header| {
-                                            header.justify_between().child(
-                                                Label::new(tr("工作区"))
-                                                    .text_xs()
-                                                    .text_color(muted),
-                                            )
-                                        })
-                                        .child(
-                                            Button::new("v1-add-workspace")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::Plus)
-                                                .tooltip(tr("新建工作区 / 分组，或连接 SSH"))
-                                                .dropdown_menu(move |menu, _window, _cx| {
-                                                    workspace_area_menu(menu, header_weak.clone())
-                                                }),
-                                        ),
-                                ),
-                        ),
-                    )
+                    // Keep the header's vertical rhythm in the icon rail, but
+                    // drop only the label. The section height reserves the
+                    // rail's extra list padding so this cannot add a scrollbar.
+                    .header(workspace_sidebar_header(
+                        self.sidebar_collapsed,
+                        header_weak,
+                        muted,
+                    ))
                     .child(SidebarSections {
                         workspace_rows: rows,
                         session_rows: self.session_sidebar_rows(cx),
@@ -11509,11 +11555,7 @@ impl DeckApp {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.activate_workspace(&activate_id, window, cx);
             }));
-        if self.sidebar_collapsed {
-            // The icon rail needs a visual anchor when labels are hidden. This
-            // is a workspace marker, not the folder glyph used by groups.
-            item = item.icon(IconName::SquareTerminal);
-        }
+        item = style_workspace_sidebar_item(item, self.sidebar_collapsed);
         if let Some(indicator) = indicator {
             let fallback = indicator_color(cx, indicator.tone);
             match self.mark_parts(&self.workspace_marks, &id, indicator, cx) {
