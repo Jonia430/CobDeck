@@ -1,11 +1,14 @@
 //! Persisted 1.0 preferences and the state directory.
 //!
-//! The 1.0 shell keeps its own state directory so a development build never
-//! touches the 0.x installation's `state.json`, `layouts.json` or settings.
-//! `COBDECK_V1_STATE_DIR` overrides it for tests and portable runs.
+//! 0.2.0 keeps all CobDeck data in `.cobdeck` beside the executable, the same
+//! portable location 0.1 used. The one-way compatibility import in
+//! [`crate::legacy_migration`] runs before these files are loaded.
+//! `COBDECK_V1_STATE_DIR` and the shared `COBDECK_STATE_DIR` override the
+//! location for tests and portable runs.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub use cob_config::{
     TerminalMiddleClickAction, TerminalRightClickAction, TerminalSelectionAction,
@@ -17,13 +20,59 @@ use serde::{Deserialize, Serialize};
 pub const STATE_DIR_ENV: &str = "COBDECK_V1_STATE_DIR";
 
 pub fn state_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os(STATE_DIR_ENV) {
+    static RESOLVED: OnceLock<PathBuf> = OnceLock::new();
+    RESOLVED
+        .get_or_init(|| {
+            resolve_state_dir(
+                std::env::var_os(STATE_DIR_ENV)
+                    .or_else(|| std::env::var_os(cob_brand::STATE_DIR_ENV)),
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(Path::to_path_buf)),
+                dirs::config_dir(),
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            )
+        })
+        .clone()
+}
+
+fn resolve_state_dir(
+    override_dir: Option<std::ffi::OsString>,
+    exe_dir: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
+    cwd: PathBuf,
+) -> PathBuf {
+    if let Some(dir) = override_dir.filter(|dir| !dir.is_empty()) {
         return PathBuf::from(dir);
     }
-    dirs::config_dir()
-        .or_else(dirs::data_dir)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("cobdeck-v1")
+    if let Some(dir) = exe_dir
+        .as_deref()
+        .map(|dir| dir.join(cob_brand::HIDDEN_DIR))
+        .filter(|dir| writable_dir(dir))
+    {
+        return dir;
+    }
+    if let Some(dir) = config_dir
+        .map(|dir| dir.join(cob_brand::SLUG))
+        .filter(|dir| writable_dir(dir))
+    {
+        return dir;
+    }
+    cwd.join(cob_brand::HIDDEN_DIR)
+}
+
+fn writable_dir(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".write-probe");
+    match std::fs::write(&probe, b"probe") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 pub fn ensure_state_dir() -> PathBuf {
@@ -734,6 +783,53 @@ pub fn apply_theme(prefs: &Prefs, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_state_lives_in_a_dot_cobdeck_beside_the_executable() {
+        let root = std::env::temp_dir().join(format!(
+            "cobdeck-v1-state-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let exe_dir = root.join("program");
+        let config_dir = root.join("config");
+        let cwd = root.join("cwd");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let resolved = resolve_state_dir(None, Some(exe_dir.clone()), Some(config_dir), cwd);
+        assert_eq!(resolved, exe_dir.join(cob_brand::HIDDEN_DIR));
+        assert!(resolved.is_dir());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_explicit_state_dir_override_wins() {
+        let root = std::env::temp_dir().join(format!(
+            "cobdeck-v1-state-override-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let override_dir = root.join("chosen");
+        let resolved = resolve_state_dir(
+            Some(override_dir.clone().into_os_string()),
+            Some(root.join("program")),
+            Some(root.join("config")),
+            root.join("cwd"),
+        );
+        assert_eq!(resolved, override_dir);
+        assert!(
+            !resolved.exists(),
+            "the resolver must not ignore a portable override"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn a_fresh_install_opens_at_the_workbench_size() {

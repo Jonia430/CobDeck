@@ -21,6 +21,7 @@ mod image_cache;
 mod image_viewer;
 mod last_session;
 mod layout_store;
+mod legacy_migration;
 mod markdown;
 mod palette;
 mod pane_frame;
@@ -90,6 +91,18 @@ fn init_logging() {
 fn main() {
     install_panic_hook();
     init_logging();
+    let state_dir = prefs::ensure_state_dir();
+    if legacy_migration::legacy_state_present(&state_dir) {
+        match legacy_migration::migrate_if_needed(&state_dir) {
+            Ok(report) => log::info!(
+                "0.1 compatibility: imported {} workspace file(s), {} layout file(s) across {} scope(s)",
+                report.workspaces,
+                report.layouts,
+                report.scopes
+            ),
+            Err(error) => log::warn!("0.1 compatibility: {error}"),
+        }
+    }
     image_cache::prune(&image_cache::dir(), image_cache::MAX_AGE);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)

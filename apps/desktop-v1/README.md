@@ -7,17 +7,23 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 ## 运行
 
 ```powershell
-.\scripts\dev.ps1                    # 增量编译并启动（状态写到 target\v1-state）
+.\scripts\dev.ps1                    # 增量编译并启动（状态写到 target\debug\.cobdeck）
 .\scripts\dev.ps1 -Release           # release 编译并启动
 .\scripts\dev.ps1 -NoBuild           # 启动上一次的二进制
 .\scripts\build.ps1 -Release         # 只构建 release EXE
 .\scripts\build.ps1 -Release -Package # 构建便携目录和 ZIP
 ```
 
-也可以直接运行 `target\debug\cobdeck-v1.exe`。脚本开发运行默认把状态写到
-`target\v1-state`；直接运行 EXE 时默认使用 `%APPDATA%\cobdeck-v1`，两种情况都可用
-`COBDECK_V1_STATE_DIR` 覆盖；它和 0.x 的
-`.cobdeck` 完全隔离，不会改写现有安装的 `state.json` / `settings.json`。
+也可以直接运行 `target\debug\cobdeck-v1.exe`。0.2.0 和 0.1 一样，把状态写到
+EXE 同目录的 `.cobdeck`；仓库构建默认是 `target\debug\.cobdeck`。
+`COBDECK_V1_STATE_DIR` 或 `COBDECK_STATE_DIR` 可覆盖该位置。
+
+启动时如果检测到 0.1 的 `state.json` 或旧格式 `layouts.json`，`legacy_migration`
+会把工作区、终端标签、分屏、活动 pane、终端标题和 cwd 导入 0.2 使用的
+`workspaces.json` / `layouts.json`。主题、字体、快捷键等其他 0.1 设置不解析。
+旧的工作区与布局 JSON 先备份到
+`.cobdeck\legacy-v0.1-backup\`；导入标记存在后不再重复执行。远程主机的
+`remote/<user>@<host>-<port>/` 也按同一规则导入。
 
 ## 第一版已经实现
 
@@ -83,6 +89,7 @@ apps/desktop-v1
   src/search_model.rs  SEARCH 内容命中的分组模型（本地/远程共用，含单测）
   src/ui/              状态点实体、状态优先级规则与动效降级
   src/layout_store.rs  1.0 layouts.json schema（终端/编辑器/diff）、合并写入与单测
+  src/legacy_migration.rs  0.2.0 专用：一次性导入 0.1 工作区与终端布局
   src/tool_panel.rs    工具面板内容快照（FILES/SEARCH/GIT + 右键菜单/拖放/提交框）
   src/prefs.rs         1.0 状态目录与偏好持久化
 crates/cob-terminal-ui

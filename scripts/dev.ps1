@@ -32,10 +32,15 @@ if (-not $Alacritty) { Assert-GhosttyCargoDefault }
 $profileName = if ($Release) { 'release' } else { 'debug' }
 $exe = Join-Path $root "target\$profileName\cobdeck-v1.exe"
 
-# Development runs keep their own state so they cannot overwrite an installed
-# copy. An explicit COBDECK_V1_STATE_DIR always wins.
-if (-not $env:COBDECK_V1_STATE_DIR) {
-    $env:COBDECK_V1_STATE_DIR = Join-Path $root 'target\v1-state'
+# Development runs use `.cobdeck` beside target\<profile>\cobdeck-v1.exe, the
+# shared portable layout used by 0.1 and 0.2. An explicit
+# COBDECK_V1_STATE_DIR or COBDECK_STATE_DIR still wins.
+$stateLabel = if ($env:COBDECK_V1_STATE_DIR) {
+    $env:COBDECK_V1_STATE_DIR
+} elseif ($env:COBDECK_STATE_DIR) {
+    $env:COBDECK_STATE_DIR
+} else {
+    Join-Path (Split-Path $exe) '.cobdeck'
 }
 
 # Keep the vendored ConPTY runtime beside the binary `cargo run` launches;
@@ -46,7 +51,7 @@ if ($NoBuild) {
     if (-not (Test-Path $exe)) {
         throw "no binary at $exe. Run .\scripts\dev.ps1 once without -NoBuild."
     }
-    Write-Host "launching $exe (state: $env:COBDECK_V1_STATE_DIR)"
+    Write-Host "launching $exe (state: $stateLabel)"
     Start-Process -FilePath $exe -WorkingDirectory $root
     exit 0
 }
@@ -62,6 +67,6 @@ if ($Watch) {
     exit $LASTEXITCODE
 }
 
-Write-Host "state: $env:COBDECK_V1_STATE_DIR"
+Write-Host "state: $stateLabel"
 & cargo @cargoArgs
 exit $LASTEXITCODE

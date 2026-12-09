@@ -133,7 +133,7 @@
 - **ui 组件**：`TitleBar`、`Sidebar` 系列、`TabBar`/`Tab`、`Tree`/`TreeState`、`ListItem`、`Input`/`InputState`、`Editor`/`EditorState`、`Button`、`Settings`/`SettingField`、`StatusBar`，全部来自 `gpui-kit 0.11`；图标使用 `AllAssets`。
 - **文件查看**：不再手写只读列表，改用 gpui-kit 的 `Editor` / `EditorState`（只读模式），行号、软换行、选区、查找与右键菜单由组件提供；`gpui-kit` 启用 `syntect` feature，≤64 KiB 的文件有语法着色。可编辑 + 保存/脏标记/etag 冲突/关闭保护仍属于后续阶段。
 - **已知限制（已在 P1 复核推翻）**：当时判断 gpui-kit 的 syntect 后端对 >64 KiB 文档走后台解析、只读编辑器不会在解析完成后重排着色。P1 实测 256 KB 文件有完整着色，后台解析完成后的 `notify` 会触发重绘（见 KIT-5-v1-P1）。
-- **状态隔离**：1.0 默认写 `%APPDATA%\cobdeck-v1`（`COBDECK_V1_STATE_DIR` 可覆盖，`scripts/dev.ps1` 默认写 `target\v1-state`），不会碰 0.x 的 `.cobdeck`。
+- **状态目录**：0.2.0 默认写 EXE 旁的 `.cobdeck`（`COBDECK_V1_STATE_DIR` / `COBDECK_STATE_DIR` 可覆盖，`scripts/dev.ps1` 默认写 `target\debug\.cobdeck`）；启动时由独立兼容模块一次性导入 0.1 的工作区与终端布局。
 - **实测**：真实窗口中终端执行 `echo abc123` 正确回显；FILES 展开真实目录并列出子项；点击文件打开只读标签（已打开 `Cargo.lock`、`Cargo.toml`、`CLAUDE.md`）；GIT 显示真实分支与改动数。截图见 `target\v1-state`。
 - **第一版边界**：无 SSH/远程、无分屏与 `cob-layout`、无可编辑编辑器/diff、无内容搜索、无 Git 提交输入、无工作区删除/分组、无标签与会话持久化、无终端选区/鼠标上报/滚动条、无毛玻璃、无中英文切换。逐项见 `apps/desktop-v1/README.md`。
 - **运行**：`.\scripts\dev.ps1`（`-Release` / `-NoBuild` / `-Watch` / `-Alacritty`）。

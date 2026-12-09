@@ -159,9 +159,9 @@ required.
 conpty.dll and OpenConsole.exe are Microsoft's ConPTY host and must stay next
 to CobDeck.exe. Fonts, icons and shader bytecode are embedded in the exe.
 
-Settings, workspaces, SSH profiles and logs are stored in
-%APPDATA%\cobdeck-v1 by default. Set COBDECK_V1_STATE_DIR to choose another
-directory, including one inside this package for a portable setup.
+Settings, workspaces, SSH profiles and logs are stored in `.cobdeck` beside
+CobDeck.exe. Set COBDECK_V1_STATE_DIR or COBDECK_STATE_DIR to choose another
+directory.
 
 Optional integrations:
   - local shell: PowerShell or cmd.exe
@@ -188,11 +188,16 @@ libghostty-vt is MIT licensed; see LICENSES\libghostty-vt.txt.
 }
 
 if ($Run) {
-    if (-not $env:COBDECK_V1_STATE_DIR) {
-        $env:COBDECK_V1_STATE_DIR = Join-Path $root 'target\v1-state'
-    }
     $runArgs = @('run', '-p', 'cobdeck-v1', '--bin', 'cobdeck-v1')
     if ($Release) { $runArgs += '--release' }
-    Write-Host "state: $env:COBDECK_V1_STATE_DIR"
+    $stateLabel = if ($env:COBDECK_V1_STATE_DIR) {
+        $env:COBDECK_V1_STATE_DIR
+    } elseif ($env:COBDECK_STATE_DIR) {
+        $env:COBDECK_STATE_DIR
+    } else {
+        $profileName = if ($Release) { 'release' } else { 'debug' }
+        Join-Path $root "target\$profileName\.cobdeck"
+    }
+    Write-Host "state: $stateLabel"
     & cargo @runArgs
 }
