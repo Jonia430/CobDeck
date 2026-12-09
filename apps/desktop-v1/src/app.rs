@@ -511,6 +511,7 @@ fn workspace_action(existing: Option<String>, active_id: Option<&str>) -> Worksp
 #[derive(Clone)]
 struct TabDrag {
     tab_id: String,
+    source_index: usize,
     title: SharedString,
 }
 
@@ -1346,6 +1347,10 @@ mod tool_dock_animation_tests {
 
     #[test]
     fn tab_drag_drop_moves_in_the_drag_direction() {
+        assert!(tab_drop_after_target(0, 2));
+        assert!(!tab_drop_after_target(2, 0));
+        assert!(!tab_drop_after_target(1, 1));
+
         let mut layout = Layout::new();
         layout.add_tab(TabLayout::new("t1", "one", "p1"));
         layout.add_tab(TabLayout::new("t2", "two", "p2"));
@@ -11550,6 +11555,7 @@ impl DeckApp {
                         );
                         let drag = TabDrag {
                             tab_id: tab.id.clone(),
+                            source_index: index,
                             title: title.clone(),
                         };
                         let drop_target = tab.id.clone();
@@ -11567,8 +11573,14 @@ impl DeckApp {
                                     title: drag.title.clone(),
                                 })
                             })
-                            .drag_over::<TabDrag>(|this, _, _, cx| {
-                                this.border_l_2().border_color(cx.theme().primary)
+                            .drag_over::<TabDrag>(move |this, drag, _, cx| {
+                                if drag.source_index == index {
+                                    this
+                                } else if tab_drop_after_target(drag.source_index, index) {
+                                    this.border_r_2().border_color(cx.theme().primary)
+                                } else {
+                                    this.border_l_2().border_color(cx.theme().primary)
+                                }
                             })
                             .on_drop(cx.listener(move |this, drag: &TabDrag, _window, cx| {
                                 this.reorder_tab_on_drop(&drag.tab_id, &drop_target, cx);
@@ -11730,8 +11742,14 @@ impl DeckApp {
                             .h_full()
                             .flex_grow_1()
                             .min_w_16()
-                            .drag_over::<TabDrag>(|this, _, _, cx| {
-                                this.bg(cx.theme().tokens.drop_target)
+                            .drag_over::<TabDrag>(move |this, drag, _, cx| {
+                                let after_last = tab_count > 0 && drag.source_index + 1 < tab_count;
+                                let this = this.bg(cx.theme().tokens.drop_target);
+                                if after_last {
+                                    this.border_l_2().border_color(cx.theme().primary)
+                                } else {
+                                    this
+                                }
                             })
                             .on_drop(cx.listener(|this, drag: &TabDrag, _window, cx| {
                                 this.move_tab_to_end(&drag.tab_id, cx);
