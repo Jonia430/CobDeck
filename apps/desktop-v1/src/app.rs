@@ -541,8 +541,57 @@ impl Render for TabDragGhost {
 /// be reordered inside their own host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SidebarRowDrag {
-    Workspace { host: Option<String>, id: String },
-    Group { host: Option<String>, id: String },
+    Workspace {
+        host: Option<String>,
+        id: String,
+        label: String,
+    },
+    Group {
+        host: Option<String>,
+        id: String,
+        label: String,
+    },
+}
+
+impl SidebarRowDrag {
+    fn label(&self) -> &str {
+        match self {
+            Self::Workspace { label, .. } | Self::Group { label, .. } => label,
+        }
+    }
+}
+
+/// A compact copy of the dragged workspace/group that follows the pointer.
+/// The insertion edge stays on the target row; this preview answers "what is
+/// moving" while the line answers "where will it land".
+struct SidebarDragGhost {
+    label: String,
+}
+
+impl Render for SidebarDragGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("v1-sidebar-drag-ghost")
+            .w(px(190.0))
+            .h(px(30.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().sidebar)
+            .shadow_md()
+            .opacity(0.86)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .child(Label::new(self.label.clone())),
+            )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -625,7 +674,7 @@ fn sidebar_row_preview(
                 id: row_id,
             },
         ) if host == row_host && id == row_id => SidebarRowPreview {
-            highlight: false,
+            highlight: true,
             insertion_after: Some(*after_target),
         },
         (
@@ -963,7 +1012,8 @@ impl SidebarItem for SidebarSections {
                                     .min_h_0()
                                     .overflow_y_scroll()
                                     .on_drop(move |drag: &SidebarRowDrag, window, cx| {
-                                        let SidebarRowDrag::Workspace { host, id } = drag else {
+                                        let SidebarRowDrag::Workspace { host, id, .. } = drag
+                                        else {
                                             return;
                                         };
                                         let host = host.clone();
@@ -1047,11 +1097,33 @@ fn render_sidebar_row(
                     .absolute()
                     .left(px(6.0))
                     .right(px(6.0))
-                    .h(px(2.0))
-                    .rounded_full()
-                    .bg(cx.theme().tokens.accent)
-                    .when(after_target, |line| line.bottom_0())
-                    .when(!after_target, |line| line.top_0()),
+                    .h(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .size(px(5.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(cx.theme().primary),
+                    )
+                    .child(
+                        div()
+                            .h(px(2.0))
+                            .flex_1()
+                            .rounded_full()
+                            .bg(cx.theme().primary),
+                    )
+                    .child(
+                        div()
+                            .size(px(5.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(cx.theme().primary),
+                    )
+                    .when(after_target, |line| line.bottom(px(-4.0)))
+                    .when(!after_target, |line| line.top(px(-4.0))),
             )
         });
     let (Some(drag), Some(row_target)) = (row.drag, row_target) else {
@@ -1063,11 +1135,12 @@ fn render_sidebar_row(
     let drop_app = app.clone();
     let drop_target = row_target.clone();
     container = container
-        .on_drag(drag, move |_drag, _offset, _window, cx| {
+        .on_drag(drag, move |drag, _offset, _window, cx| {
             let _ = drag_app.update(cx, |this, cx| {
                 this.set_sidebar_drop_target(None, cx);
             });
-            cx.new(|_| ResizeDragGhost)
+            let label = drag.label().to_string();
+            cx.new(move |_| SidebarDragGhost { label })
         })
         .on_drag_move::<SidebarRowDrag>(move |event, _window, cx| {
             let over_target = event.bounds.contains(&event.event.position);
@@ -1076,7 +1149,7 @@ fn render_sidebar_row(
             } else {
                 match (event.drag(cx), &row_target) {
                     (
-                        SidebarRowDrag::Workspace { host, id },
+                        SidebarRowDrag::Workspace { host, id, .. },
                         SidebarRowTarget::Workspace {
                             host: row_host,
                             id: row_id,
@@ -1097,7 +1170,7 @@ fn render_sidebar_row(
                         id: row_id.clone(),
                     }),
                     (
-                        SidebarRowDrag::Group { host, id },
+                        SidebarRowDrag::Group { host, id, .. },
                         SidebarRowTarget::Group {
                             host: row_host,
                             id: row_id,
@@ -4771,6 +4844,7 @@ impl DeckApp {
                 SidebarRowDrag::Workspace {
                     host,
                     id: workspace_id,
+                    ..
                 },
                 SidebarRowTarget::Workspace {
                     host: target_host,
@@ -4791,7 +4865,9 @@ impl DeckApp {
                 sidebar_drag_prefers_after(source, target)
             }
             (
-                SidebarRowDrag::Group { host, id: group_id },
+                SidebarRowDrag::Group {
+                    host, id: group_id, ..
+                },
                 SidebarRowTarget::Group {
                     host: target_host,
                     id: target_id,
@@ -4825,7 +4901,7 @@ impl DeckApp {
         let preview = self.sidebar_drop_target.take();
         match (drag, target) {
             (
-                SidebarRowDrag::Workspace { host, id },
+                SidebarRowDrag::Workspace { host, id, .. },
                 SidebarRowTarget::Workspace {
                     host: target_host,
                     id: target_id,
@@ -4842,7 +4918,7 @@ impl DeckApp {
                 self.move_workspace_on_host(host.as_deref(), id, target_id, after_target, cx);
             }
             (
-                SidebarRowDrag::Workspace { host, id },
+                SidebarRowDrag::Workspace { host, id, .. },
                 SidebarRowTarget::Group {
                     host: target_host,
                     id: group_id,
@@ -4851,7 +4927,7 @@ impl DeckApp {
                 self.move_workspace_into_group_on_host(host.as_deref(), id, group_id, cx);
             }
             (
-                SidebarRowDrag::Group { host, id },
+                SidebarRowDrag::Group { host, id, .. },
                 SidebarRowTarget::Group {
                     host: target_host,
                     id: target_id,
@@ -10698,6 +10774,7 @@ impl DeckApp {
                         continue;
                     };
                     let name = group.name.clone();
+                    let drag_label = name.clone();
                     let collapsed = group.collapsed;
                     let members: Vec<String> = group.members().to_vec();
                     let children: Vec<SidebarRow> = members
@@ -10822,6 +10899,7 @@ impl DeckApp {
                         SidebarRowDrag::Group {
                             host: host.clone(),
                             id,
+                            label: drag_label,
                         },
                         target,
                         preview,
@@ -10858,6 +10936,7 @@ impl DeckApp {
                         continue;
                     };
                     let ws_id = workspace.id.clone();
+                    let drag_label = workspace.name.clone();
                     let click_id = ws_id.clone();
                     let click_host = host_id.to_string();
                     let item = SidebarMenuItem::new(workspace.name.clone())
@@ -10875,6 +10954,7 @@ impl DeckApp {
                         SidebarRowDrag::Workspace {
                             host: host.clone(),
                             id: ws_id,
+                            label: drag_label,
                         },
                         target,
                         preview,
@@ -10895,6 +10975,7 @@ impl DeckApp {
                     }
                     let collapsed = group.collapsed;
                     let member_count = group.members().len();
+                    let drag_label = group.name.clone();
                     let toggle_host = host_id.to_string();
                     let toggle_id = id.clone();
                     let item = SidebarMenuItem::new(group.name.clone())
@@ -10928,6 +11009,7 @@ impl DeckApp {
                         SidebarRowDrag::Group {
                             host: host.clone(),
                             id: id.clone(),
+                            label: drag_label,
                         },
                         target,
                         preview,
@@ -10938,6 +11020,7 @@ impl DeckApp {
                                 continue;
                             };
                             let ws_id = workspace.id.clone();
+                            let drag_label = workspace.name.clone();
                             let click_id = ws_id.clone();
                             let click_host = host_id.to_string();
                             let item = SidebarMenuItem::new(workspace.name.clone())
@@ -10955,6 +11038,7 @@ impl DeckApp {
                                 SidebarRowDrag::Workspace {
                                     host: host.clone(),
                                     id: ws_id,
+                                    label: drag_label,
                                 },
                                 target,
                                 preview,
@@ -11206,6 +11290,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) -> SidebarRow {
         let active = id == self.active_ws;
+        let drag_label = name.clone();
         let indicator = self
             .spaces
             .get(&id)
@@ -11401,7 +11486,11 @@ impl DeckApp {
         let preview = self.sidebar_row_preview_for(&target, cx);
         SidebarRow::draggable(
             item,
-            SidebarRowDrag::Workspace { host, id: row_id },
+            SidebarRowDrag::Workspace {
+                host,
+                id: row_id,
+                label: drag_label,
+            },
             target,
             preview,
         )
