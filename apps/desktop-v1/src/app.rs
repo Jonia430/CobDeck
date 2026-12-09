@@ -1375,6 +1375,7 @@ const GIT_LOG_LIMIT: usize = 15;
 /// checkout that keeps writing therefore produces one refresh after it settles,
 /// rather than one refresh per event burst.
 const WATCH_QUIET_DURATION: Duration = Duration::from_millis(350);
+const MAX_WATCH_PATHS: usize = 4096;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct WatchBatch {
@@ -1382,6 +1383,9 @@ struct WatchBatch {
     /// decided by the loaded tree, not by a dependency/build directory list.
     paths: Vec<String>,
     tree_changed: bool,
+    /// The burst exceeded the path cap and must conservatively refresh every
+    /// loaded directory once, after the filesystem becomes quiet.
+    overflow: bool,
 }
 
 impl WatchBatch {
@@ -1394,6 +1398,7 @@ fn collect_watch_event(
     result: notify::Result<notify::Event>,
     paths: &mut HashSet<PathBuf>,
     tree_changed: &mut bool,
+    overflow: &mut bool,
 ) {
     if let Ok(event) = result
         && !matches!(event.kind, notify::EventKind::Access(_))
@@ -1404,11 +1409,22 @@ fn collect_watch_event(
         ) {
             *tree_changed = true;
         }
-        paths.extend(event.paths);
+        for path in event.paths {
+            if paths.len() < MAX_WATCH_PATHS {
+                paths.insert(path);
+            } else {
+                *overflow = true;
+            }
+        }
     }
 }
 
-fn prepare_watch_batch(root: &Path, paths: HashSet<PathBuf>, tree_changed: bool) -> WatchBatch {
+fn prepare_watch_batch(
+    root: &Path,
+    paths: HashSet<PathBuf>,
+    tree_changed: bool,
+    overflow: bool,
+) -> WatchBatch {
     let mut relative_paths = Vec::new();
     for path in paths {
         let Ok(relative) = path.strip_prefix(root) else {
@@ -1421,6 +1437,7 @@ fn prepare_watch_batch(root: &Path, paths: HashSet<PathBuf>, tree_changed: bool)
     WatchBatch {
         paths: relative_paths,
         tree_changed,
+        overflow,
     }
 }
 
@@ -1478,7 +1495,7 @@ mod watch_tests {
             PathBuf::from(root.join(".git/index")),
         ]);
         assert_eq!(
-            prepare_watch_batch(root, paths, true),
+            prepare_watch_batch(root, paths, true, false),
             WatchBatch {
                 paths: vec![
                     ".git/index".to_string(),
@@ -1487,6 +1504,7 @@ mod watch_tests {
                     "tmp/a.txt".to_string(),
                 ],
                 tree_changed: true,
+                overflow: false,
             }
         );
     }
@@ -6416,17 +6434,23 @@ impl DeckApp {
             while let Ok(first) = event_rx.recv() {
                 let mut paths = HashSet::new();
                 let mut tree_changed = false;
-                collect_watch_event(first, &mut paths, &mut tree_changed);
+                let mut overflow = false;
+                collect_watch_event(first, &mut paths, &mut tree_changed, &mut overflow);
                 loop {
                     match event_rx.recv_timeout(WATCH_QUIET_DURATION) {
                         Ok(event) => {
-                            collect_watch_event(event, &mut paths, &mut tree_changed);
+                            collect_watch_event(
+                                event,
+                                &mut paths,
+                                &mut tree_changed,
+                                &mut overflow,
+                            );
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                     }
                 }
-                let batch = prepare_watch_batch(&watch_root, paths, tree_changed);
+                let batch = prepare_watch_batch(&watch_root, paths, tree_changed, overflow);
                 if batch.is_empty() {
                     continue;
                 }
@@ -6458,7 +6482,15 @@ impl DeckApp {
         if batch.tree_changed {
             let affected = self
                 .current_space()
-                .map(|space| loaded_dirs_for_watch(&space.files.children, &batch.paths))
+                .map(|space| {
+                    if batch.overflow {
+                        let mut dirs: Vec<_> = space.files.children.keys().cloned().collect();
+                        dirs.sort();
+                        dirs
+                    } else {
+                        loaded_dirs_for_watch(&space.files.children, &batch.paths)
+                    }
+                })
                 .unwrap_or_default();
             self.reload_watched_dirs(affected, window, cx);
         }
