@@ -842,6 +842,14 @@ mod sidebar_session_tests {
     }
 
     #[test]
+    fn claude_code_identity_mark_is_kept_in_the_session_name() {
+        assert_eq!(
+            sidebar_session_label(Some("Claude Code"), Some("✳ Claude Code"), "pwsh.exe"),
+            "✳ Claude Code"
+        );
+    }
+
+    #[test]
     fn plain_terminals_follow_the_workspace_opt_in() {
         assert!(!sidebar_session_visible(false, false));
         assert!(sidebar_session_visible(false, true));
@@ -11124,15 +11132,15 @@ impl DeckApp {
                     let owned_pane_id = pane_id.to_string();
                     let click_workspace = workspace_id.clone();
                     let activate_pane = owned_pane_id.clone();
-                    let mut item = SidebarMenuItem::new(label)
-                        .icon(IconName::SquareTerminal)
-                        .active(active)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.active_ws != click_workspace {
-                                this.activate_workspace(&click_workspace, window, cx);
-                            }
-                            this.activate_pane(&tab_id, &activate_pane, window, cx);
-                        }));
+                    let mut item =
+                        SidebarMenuItem::new(label)
+                            .active(active)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.active_ws != click_workspace {
+                                    this.activate_workspace(&click_workspace, window, cx);
+                                }
+                                this.activate_pane(&tab_id, &activate_pane, window, cx);
+                            }));
 
                     if let Some((mark, spec, animate)) =
                         self.mark_parts(&self.session_marks, &owned_pane_id, indicator, cx)
