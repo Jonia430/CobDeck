@@ -153,10 +153,10 @@ S0 只回答“能不能链接、成本多少、行为差在哪”，范围必�
 
 ### 6.3 双后端与默认值
 
-- 编译期 feature `vt-ghostty` 现在是 `apps/desktop` 的**默认 feature**（2026-11-22 切换）。`build.rs` 只在目标能链接库时发出 `cfg(vt_ghostty_backend)`：Windows GNU 用 vendored 静态库，其他目标若没有 `COBDECK_GHOSTTY_LIB_DIR` 则打警告并回退 alacritty；`--no-default-features` / `-Alacritty` 可显式切回。两套后端都保留，`scripts/test.ps1 -Alacritty` 跑旧后端。
+- 2026-12-09 起 `vt-ghostty` 是 `cob-term` / `cob-session` 的 Cargo 默认 feature，裸 `cargo build/test/run` 与脚本一致。Windows GNU 使用 vendored 静态库；其他目标必须用 `COBDECK_GHOSTTY_LIB_DIR` 指向兼容库，否则构建失败。`COBDECK_TERM_BACKEND=alacritty` / `-Alacritty` 仅保留到删除回退内核的迁移阶段。
 - 测试分两类：后端无关（`Frame` 契约、去重、搜索 UI 语义）与后端相关（reflow、pull、顶部锚定、输入编码）；后者必须两套都跑或有明确排除理由。
-- S3 收口后删除 alacritty 后端与 vendor 目录；若 Linux/macOS 仍无 Zig/系统包，旧后端保留在 `cfg(not(windows))`，不得直接删除。
-- 删除条件：`cargo test --workspace` 在 Windows GNU、Linux、macOS 三目标绿；smoke 矩阵通过；文档与构建脚本同步。
+- S3 收口后删除 alacritty 后端与 vendor 目录；Linux/macOS 若未进入正式支持矩阵，不要求继续保留隐性回退。
+- 当前删除条件：Windows GNU x64 的 Ghostty 核心 CI 与 smoke 矩阵通过，平台支持矩阵和构建脚本同步；新增正式平台前先补齐对应 Ghostty 构建/分发。
 
 ## 7. 集成设计
 

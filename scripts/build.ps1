@@ -16,8 +16,8 @@
 # target\dist\CobDeck-win64-<version>\CobDeck.exe plus a zip. The version
 # comes from [workspace.package] in Cargo.toml.
 #
-# libghostty-vt is the default kernel. -Alacritty builds the fallback kernel.
-# -Ghostty is accepted for compatibility.
+# libghostty-vt is the Cargo default. -Alacritty selects the temporary
+# migration fallback; -Ghostty is accepted for compatibility.
 
 param(
     [switch]$Release,
@@ -44,13 +44,14 @@ if ($Release -and (-not $env:GPUI_FXC_PATH -or -not (Test-Path $env:GPUI_FXC_PAT
 }
 
 $useGhostty = -not $Alacritty
+$env:COBDECK_TERM_BACKEND = if ($useGhostty) { 'ghostty' } else { 'alacritty' }
+if ($useGhostty) { Assert-GhosttyCargoDefault }
 $profileName = if ($Release) { 'release' } else { 'debug' }
 $exeDir = Join-Path $root "target\$profileName"
 $binary = Join-Path $exeDir 'cobdeck-v1.exe'
 
 $cargoArgs = @('build', '-p', 'cobdeck-v1', '--bin', 'cobdeck-v1')
 if ($Release) { $cargoArgs += '--release' }
-if ($useGhostty) { $cargoArgs += @('--features', 'cob-session/vt-ghostty') }
 
 Write-Host "cargo $($cargoArgs -join ' ')"
 & cargo @cargoArgs
@@ -192,7 +193,6 @@ if ($Run) {
     }
     $runArgs = @('run', '-p', 'cobdeck-v1', '--bin', 'cobdeck-v1')
     if ($Release) { $runArgs += '--release' }
-    if ($useGhostty) { $runArgs += @('--features', 'cob-session/vt-ghostty') }
     Write-Host "state: $env:COBDECK_V1_STATE_DIR"
     & cargo @runArgs
 }

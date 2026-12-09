@@ -1,0 +1,65 @@
+name: Terminal kernel
+
+on:
+  push:
+    paths:
+      - ".github/workflows/terminal-kernel.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/cob-term/**"
+      - "crates/cob-session/**"
+      - "crates/cob-terminal-ui/**"
+      - "crates/cob-xterm/**"
+      - "scripts/env.ps1"
+      - "scripts/test.ps1"
+      - "vendor/libghostty-vt/**"
+  pull_request:
+    paths:
+      - ".github/workflows/terminal-kernel.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/cob-term/**"
+      - "crates/cob-session/**"
+      - "crates/cob-terminal-ui/**"
+      - "crates/cob-xterm/**"
+      - "scripts/env.ps1"
+      - "scripts/test.ps1"
+      - "vendor/libghostty-vt/**"
+  workflow_dispatch:
+
+jobs:
+  windows-gnu-ghostty:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils
+
+      - name: Select Rust GNU toolchain
+        shell: powershell
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+
+      - name: Terminal core
+        shell: powershell
+        run: .\scripts\test.ps1 -Package cob-term
+
+      - name: Terminal frame renderer
+        shell: powershell
+        run: .\scripts\test.ps1 -Package cob-terminal-ui
+
+      - name: Session actor and local PTY
+        shell: powershell
+        run: .\scripts\test.ps1 -Package cob-session
+
+      - name: Terminal widget compile
+        shell: powershell
+        run: |
+          . .\scripts\env.ps1
+          cargo test -p cob-xterm --no-run

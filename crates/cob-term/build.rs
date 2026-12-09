@@ -1,10 +1,9 @@
-//! Links the vendored libghostty-vt static library when `vt-ghostty` is on.
+//! Links libghostty-vt for the default terminal backend.
 //!
-//! The feature requests the Ghostty backend; this script decides whether the
-//! target can actually link it and emits `cfg(vt_ghostty_backend)` only when it
-//! can. That keeps `default` builds working on targets without a vendored
-//! library (MSVC, Linux, macOS) by falling back to alacritty_terminal with a
-//! build warning instead of failing the build.
+//! Ghostty is the default product backend. `vt-ghostty` requests it from Cargo,
+//! while `COBDECK_TERM_BACKEND=alacritty` is the explicit migration escape hatch
+//! until the old kernel is removed. A missing native library is a build error,
+//! not a silent fallback: a successful build must report the backend it linked.
 
 use std::path::PathBuf;
 
@@ -13,19 +12,40 @@ const VERSION: &str = "1.0.1";
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-check-cfg=cfg(vt_ghostty_backend)");
-    if std::env::var_os("CARGO_FEATURE_VT_GHOSTTY").is_none() {
+    println!("cargo:rerun-if-env-changed=COBDECK_TERM_BACKEND");
+    println!("cargo:rerun-if-env-changed=COBDECK_GHOSTTY_LIB_DIR");
+
+    let requested_backend = match std::env::var("COBDECK_TERM_BACKEND") {
+        Ok(value) => match value.as_str() {
+            "alacritty" => false,
+            "ghostty" => true,
+            other => panic!(
+                "unsupported COBDECK_TERM_BACKEND={other:?}; expected `ghostty` or `alacritty`"
+            ),
+        },
+        Err(std::env::VarError::NotPresent) => {
+            std::env::var_os("CARGO_FEATURE_VT_GHOSTTY").is_some()
+        }
+        Err(std::env::VarError::NotUnicode(_)) => {
+            panic!("COBDECK_TERM_BACKEND must contain valid UTF-8")
+        }
+    };
+    if !requested_backend {
+        println!(
+            "cargo:warning=terminal backend: alacritty_terminal (temporary migration fallback)"
+        );
         return;
     }
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    println!("cargo:rerun-if-env-changed=COBDECK_GHOSTTY_LIB_DIR");
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
     // An explicit directory wins, so a Zig-built library (Linux/macOS) or a
     // developer build can be pointed at without touching the vendored tree.
     let lib_dir = match std::env::var_os("COBDECK_GHOSTTY_LIB_DIR") {
         Some(dir) => PathBuf::from(dir),
-        None if target_os == "windows" && target_env == "gnu" => {
+        None if target_os == "windows" && target_env == "gnu" && target_arch == "x86_64" => {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../vendor/libghostty-vt")
                 .join(VERSION)
@@ -33,16 +53,13 @@ fn main() {
                 .join("lib")
         }
         None => {
-            // `default` enables the feature, so a developer on another target
-            // must still get a working build. Say so loudly instead of failing
-            // the whole workspace.
-            println!(
-                "cargo:warning=libghostty-vt {VERSION} is only vendored for \
-                 x86_64-pc-windows-gnu; {target_os}/{target_env} builds with \
-                 alacritty_terminal. Set COBDECK_GHOSTTY_LIB_DIR to a \
-                 libghostty-vt directory to use the Ghostty backend here."
+            panic!(
+                "libghostty-vt {VERSION} is the default terminal backend but is only \
+                 vendored for x86_64-pc-windows-gnu. The requested target is \
+                 {target_arch}-{target_os}-{target_env}. Point COBDECK_GHOSTTY_LIB_DIR \
+                 at a compatible lib directory, or set COBDECK_TERM_BACKEND=alacritty \
+                 for the temporary migration fallback."
             );
-            return;
         }
     };
 
@@ -60,6 +77,10 @@ fn main() {
             lib_dir.display()
         );
     }
+    println!(
+        "cargo:warning=terminal backend: libghostty-vt {VERSION} ({})",
+        lib_dir.display()
+    );
 
     // rustc's rlib metadata check looks for GNU-style `lib<name>.a`; the
     // official package ships the archive as `<name>.lib`, which only the final

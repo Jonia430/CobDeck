@@ -1,6 +1,8 @@
 # libghostty-vt 集成：待验证与未完成清单
 
-更新于 2026-11-23。已合入 `master`；feature `vt-ghostty` 是 `apps/desktop` 的默认 feature（其他目标无库时构建期回退 alacritty）。
+更新于 2026-12-09。`vt-ghostty` 已是 `cob-term` / `cob-session` 的 Cargo 默认
+feature；普通 build/test/run 与脚本使用同一后端。缺少原生库时构建直接失败，
+`COBDECK_TERM_BACKEND=alacritty` 只保留到删除回退内核的迁移阶段。
 背景、实测数字与设计见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md) §12。
 
 标记：`[ ]` 待做 / `[~]` 部分完成 / `[x]` 已完成。按“是否阻塞默认启用”排序。
@@ -54,10 +56,10 @@
 
 - [x] `scripts/build.ps1 -Ghostty`（debug/release/package/run 都传 `--features vt-ghostty`）。
 - [x] `scripts/test.ps1 -Ghostty`（工作区用 `--features cobdeck/vt-ghostty`，单包用 `vt-ghostty`）。
-- [x] 打包：`-Package -Ghostty` 复制 `LICENSES\libghostty-vt.txt`，并在 `PORTABLE.txt` 注明实验内核。
+- [x] 打包：默认包复制 `LICENSES\libghostty-vt.txt`，并在 `PORTABLE.txt` 注明默认终端内核。
 - [x] 设置页 About 增加“终端内核”一行（`libghostty-vt 1.0.1 (MIT, experimental)` / `alacritty_terminal 0.26`）。
 - [x] release + `scripts/verify-portable.ps1`（带 feature）通过（2026-11-21：`-Release -Package -Ghostty`，26 个导入全部为 Windows 系统 DLL，含 `ntdll`；`LICENSES\libghostty-vt.txt` 与 `PORTABLE.txt` 声明均已生成）。
-- [x] 默认后端：2026-11-22 起 `vt-ghostty` 是 `apps/desktop` 的默认 feature（按产品要求先切，A3 发现的问题在主线上修）；无 vendored 库的目标由 build.rs 警告并回退 alacritty，`-Alacritty` 可显式切回。
+- [x] 默认后端：2026-12-09 起 `vt-ghostty` 是 `cob-term` / `cob-session` 的 Cargo 默认；裸 cargo 命令不再依赖脚本传 feature，缺库直接失败，`-Alacritty` 通过迁移环境变量显式切回。
 - [ ] 若 MSVC 目标要支持：DLL 侧载与每个测试二进制的 DLL 复制。
 
 ## B. S1 遗留（不阻塞启用，但影响收益）
@@ -75,7 +77,7 @@
 
 ## C. S3 清理（明确暂缓：能不删就不删）
 
-- [ ] vendor `alacritty_terminal`、`[patch.crates-io]`、双后端：**Windows/Linux/macOS 三平台 Ghostty 全绿后再议**。
+- [ ] 删除 `vendor/alacritty_terminal`、`[patch.crates-io]`、双后端：Windows GNU Ghostty 已由 CI 锁定；Linux/macOS 若进入正式发布矩阵，先补齐各自的 Ghostty 库构建/分发。
 - [ ] Linux（Zig 0.17 或发行版包）/ macOS（XCFramework）构建与分发。
 - [ ] 删除后同步更新 `docs/LIMITATIONS.md`（第 15/17/18 行）、`docs/RESIZE.md`、`docs/BUILD.md`、`CLAUDE.md`。
 - [~] `scripts/test.ps1` 已有 `-Ghostty` 开关（一次跑一个后端）；是否合并成一条命令跑两遍矩阵，等收口时再定。

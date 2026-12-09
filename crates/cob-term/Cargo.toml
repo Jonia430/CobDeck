@@ -7,8 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-default = []
-# Replace the alacritty VT kernel with libghostty-vt (experimental).
+# libghostty-vt is the product backend. The alacritty kernel remains available
+# only as an explicit migration fallback via `COBDECK_TERM_BACKEND=alacritty`.
+default = ["vt-ghostty"]
 vt-ghostty = []
 
 [dependencies]

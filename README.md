@@ -20,7 +20,7 @@
 | 层 | 现在 |
 | --- | --- |
 | UI | gpui-fast 0.1.19（Zed GPUI fork） |
-| 终端内核 | libghostty-vt（默认）/ alacritty_terminal 0.26（回退） |
+| 终端内核 | libghostty-vt（默认；alacritty 仅作临时迁移回退） |
 | PTY / SSH | portable-pty 0.9 / russh 0.64 |
 | 异步 | Tokio |
 
@@ -43,7 +43,7 @@ C:\msys64\usr\bin\pacman.exe -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-b
 .\scripts\build.ps1 -Run      # 或 scripts\dev.ps1
 ```
 
-发布 0.2.0（gpui-kit 壳）：`.\scripts\build.ps1 -Release -Package`，产物在 `target\dist\CobDeck-win64-0.2.0.zip`；完整依赖见 [docs/BUILD.md](docs/BUILD.md)。
+发布 0.2.0（gpui-kit 壳）：`.\scripts\build.ps1 -Release -Package`，产物在 `target\dist\CobDeck-win64-0.2.0.zip`；平台支持矩阵、Ghostty 原生库要求与完整依赖见 [docs/BUILD.md](docs/BUILD.md)。
 
 测试：`cargo test --workspace`（`scripts/test.ps1` 还会跑 crate 边界检查）。
 

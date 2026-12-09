@@ -40,6 +40,7 @@ if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
 function Find-MinGW {
     $candidates = @(
         $env:MINGW_PREFIX,
+        $(if ($env:MSYS2_LOCATION) { Join-Path $env:MSYS2_LOCATION 'mingw64' }),
         'C:\msys64\mingw64',
         (Join-Path $env:USERPROFILE '.local\msys2\mingw64')
     ) | Where-Object { $_ }
@@ -48,6 +49,10 @@ function Find-MinGW {
         if (Test-Path (Join-Path $candidate 'bin\gcc.exe')) {
             return (Resolve-Path $candidate).Path
         }
+    }
+    $gcc = Get-Command gcc.exe -ErrorAction SilentlyContinue
+    if ($gcc) {
+        return (Split-Path -Parent (Split-Path -Parent $gcc.Source))
     }
     return $null
 }
@@ -154,5 +159,27 @@ function Install-ConPtyRuntime([string]$TargetDir) {
     New-Item -ItemType Directory -Force $TargetDir | Out-Null
     foreach ($name in @('conpty.dll', 'OpenConsole.exe')) {
         Copy-Item (Join-Path $source $name) (Join-Path $TargetDir $name) -Force
+    }
+}
+
+# Catch a Cargo-manifest regression even though the wrapper scripts also set
+# COBDECK_TERM_BACKEND explicitly. Plain `cargo build/test/run` relies on these
+# package defaults, so CI and local wrappers must prove they still select
+# Ghostty before running the backend-specific tests.
+function Assert-GhosttyCargoDefault {
+    $metadataJson = & cargo metadata --format-version 1 --no-deps
+    if ($LASTEXITCODE -ne 0) {
+        throw 'cargo metadata failed while checking terminal backend defaults'
+    }
+    $metadata = $metadataJson | ConvertFrom-Json
+    foreach ($name in @('cob-term', 'cob-session')) {
+        $package = $metadata.packages | Where-Object { $_.name -eq $name } | Select-Object -First 1
+        if (-not $package) {
+            throw "cargo metadata did not contain $name"
+        }
+        $defaultFeatures = @($package.features.default)
+        if ($defaultFeatures -notcontains 'vt-ghostty') {
+            throw "$name no longer defaults to vt-ghostty; plain cargo builds would silently select the legacy backend"
+        }
     }
 }

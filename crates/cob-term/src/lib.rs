@@ -31,11 +31,13 @@ pub use terminal::{SearchMatch, Terminal, TerminalOutput};
 
 /// Which VT kernel this build actually linked.
 ///
-/// The build script emits `vt_ghostty_backend` only when the `vt-ghostty`
-/// feature is on *and* the target has a usable libghostty-vt library; other
-/// targets fall back to alacritty with a build warning. Anything that reports
-/// the kernel (Settings > About) or branches on backend-specific behaviour
-/// must read this, not `cfg!(feature = "vt-ghostty")`.
+/// Ghostty is requested by default. The build script emits
+/// `vt_ghostty_backend` only when the target has a usable libghostty-vt
+/// library; a missing library fails the build. The alacritty path exists only
+/// when `COBDECK_TERM_BACKEND=alacritty` is explicitly set for migration
+/// verification. Anything that reports the kernel (Settings > About) or
+/// branches on backend-specific behaviour must read this, not
+/// `cfg!(feature = "vt-ghostty")`.
 pub const GHOSTTY_BACKEND: bool = cfg!(vt_ghostty_backend);
 
 /// Backend-neutral construction options.

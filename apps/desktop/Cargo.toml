@@ -18,9 +18,8 @@ name = "cobdeck-demo"
 path = "src/bin/cobdeck-demo.rs"
 
 [features]
-# The libghostty-vt kernel is the default. Targets without a vendored library
-# (MSVC, Linux, macOS) fall back to alacritty_terminal at build time with a
-# warning; build with `--no-default-features` to force alacritty everywhere.
+# The libghostty-vt kernel is the default. The temporary old-kernel escape is
+# `COBDECK_TERM_BACKEND=alacritty`; a missing native library is a build error.
 default = ["vt-ghostty"]
 vt-ghostty = ["cob-session/vt-ghostty"]
 

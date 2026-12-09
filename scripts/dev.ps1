@@ -26,6 +26,8 @@ Set-Location $root
 if ($Ghostty -and $Alacritty) {
     throw '-Ghostty and -Alacritty are mutually exclusive; libghostty-vt is the default.'
 }
+$env:COBDECK_TERM_BACKEND = if ($Alacritty) { 'alacritty' } else { 'ghostty' }
+if (-not $Alacritty) { Assert-GhosttyCargoDefault }
 
 $profileName = if ($Release) { 'release' } else { 'debug' }
 $exe = Join-Path $root "target\$profileName\cobdeck-v1.exe"
@@ -51,7 +53,6 @@ if ($NoBuild) {
 
 $cargoArgs = @('run', '-p', 'cobdeck-v1', '--bin', 'cobdeck-v1')
 if ($Release) { $cargoArgs += '--release' }
-if (-not $Alacritty) { $cargoArgs += @('--features', 'cob-session/vt-ghostty') }
 
 if ($Watch) {
     if (-not (Get-Command cargo-watch -ErrorAction SilentlyContinue)) {

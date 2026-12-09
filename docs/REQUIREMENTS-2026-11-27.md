@@ -323,7 +323,8 @@
 
 ### VT-1 是否删除 alacritty 回退内核
 
-- **现状**：Windows GNU x64 默认链接 vendored libghostty-vt 1.0.1（`vt-ghostty` 是默认 feature），性能和内存是当初换核的理由，日常开发跑的也是它。alacritty 不是第二选择，而是**兜底**：
+- **2026-12-09 进展（步骤 1–4）**：正式支持矩阵收敛为 Windows GNU x64；`cob-term` / `cob-session` 已把 Ghostty 设为 Cargo 默认，裸 cargo 与脚本一致；缺库时 `build.rs` 直接失败，Windows GNU CI 锁定 vendored 库和核心回归；`COBDECK_TERM_BACKEND=alacritty` 仅保留给删除前的迁移验证。
+- **迁移前现状**：Windows GNU x64 链接 vendored libghostty-vt 1.0.1（`vt-ghostty` 是默认 feature），性能和内存是当初换核的理由，日常开发跑的也是它。alacritty 原先是构建期静默兜底，现仅在显式 `COBDECK_TERM_BACKEND=alacritty` 时用于迁移验证：
   - `crates/cob-term/build.rs` 只对 `x86_64-pc-windows-gnu` 提供 vendored 库；MSVC、Linux、macOS 打开默认 feature 时链不上，打一条 warning 后回退 `alacritty_terminal`，构建不失败。开发者可用 `COBDECK_GHOSTTY_LIB_DIR` 指向自己（Zig）编出来的库改用 ghostty。
   - `scripts/build.ps1 -Alacritty` / `scripts/test.ps1 -Alacritty` 是 Windows 上的显式回退开关。
   - Settings → About 通过 `cob_term::GHOSTTY_BACKEND` 报告实际链接的内核（不能读 `cfg!(feature = "vt-ghostty")`）。
