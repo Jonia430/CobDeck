@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use cob_fs::{Cancellation, DeleteOutcome, Entry, EntryKind, FindHit, FsError};
 use cob_git::{CommitOptions, GitCommit, GitRepo, GitStatus, parse_log, parse_status};
@@ -20,8 +20,8 @@ use cob_ssh::{SshAuth, SshConfig, SshSession};
 use cob_workspace::{SidebarNode, WorkspaceSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Collapsible, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
-    WindowExt as _,
+    ActiveTheme as _, Collapsible, Disableable as _, Icon, Selectable as _, Sizable as _,
+    StyledExt as _, TitleBar, WindowExt as _,
     animation::{EffectTransition, ease_in_out_cubic},
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
@@ -47,6 +47,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
+use notify::{RecursiveMode, Watcher};
 
 use crate::backend::Backend;
 use crate::connections::{SavedLogin, SavedLoginAuth};
@@ -64,7 +65,7 @@ use crate::layout_store::{
     WorkspaceLayout,
 };
 use crate::palette::terminal_palette;
-use crate::pane_frame::{PaneDrag, PaneDragGhost, PaneFrame};
+use crate::pane_frame::{PaneDrag, PaneFrame};
 use crate::prefs::{self, Prefs};
 use crate::remote::{RemoteWindow, SshFormAuth, SshFormData, expand_remote_tilde};
 use crate::search_model::{ContentFileRow, SearchMode, group_search_hits, hit_count};
@@ -406,6 +407,84 @@ impl PaneItem {
         self.editor()
             .is_some_and(|editor| editor.read(cx).is_dirty())
     }
+
+    fn close_risk(&self, cx: &App) -> CloseRisk {
+        CloseRisk {
+            dirty_files: usize::from(self.is_dirty(cx)),
+            running_terminals: usize::from(
+                self.terminal()
+                    .is_some_and(|terminal| terminal.read(cx).has_running_process()),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CloseRisk {
+    dirty_files: usize,
+    running_terminals: usize,
+}
+
+impl CloseRisk {
+    fn requires_confirmation(self) -> bool {
+        self.dirty_files > 0 || self.running_terminals > 0
+    }
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            dirty_files: self.dirty_files + other.dirty_files,
+            running_terminals: self.running_terminals + other.running_terminals,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CloseTarget {
+    Pane(String),
+    Tabs(Vec<String>),
+}
+
+fn close_running_message(target: &CloseTarget, risk: CloseRisk) -> String {
+    match target {
+        CloseTarget::Pane(_) => {
+            tr("当前终端窗格中仍有程序正在运行。关闭窗格会终止该程序及其子进程。")
+        }
+        CloseTarget::Tabs(_) if risk.dirty_files > 0 => tr_args(
+            "有 {files} 个文件未保存，{terminals} 个终端仍在运行。关闭标签页会丢弃修改并终止正在运行的程序。",
+            &[
+                ("files", risk.dirty_files.to_string()),
+                ("terminals", risk.running_terminals.to_string()),
+            ],
+        ),
+        CloseTarget::Tabs(_) => tr_args(
+            "有 {terminals} 个终端窗格仍在运行程序。关闭标签页会终止这些程序及其子进程。",
+            &[("terminals", risk.running_terminals.to_string())],
+        ),
+    }
+}
+
+#[cfg(test)]
+mod close_guard_tests {
+    use super::CloseRisk;
+
+    #[test]
+    fn close_confirmation_covers_unsaved_files_and_running_terminals() {
+        assert!(!CloseRisk::default().requires_confirmation());
+        assert!(
+            CloseRisk {
+                dirty_files: 1,
+                running_terminals: 0,
+            }
+            .requires_confirmation()
+        );
+        assert!(
+            CloseRisk {
+                dirty_files: 0,
+                running_terminals: 1,
+            }
+            .requires_confirmation()
+        );
+    }
 }
 
 /// What the terminal header's quick-open-workspace button does.
@@ -433,6 +512,28 @@ fn workspace_action(existing: Option<String>, active_id: Option<&str>) -> Worksp
 struct TabDrag {
     tab_id: String,
     title: SharedString,
+}
+
+/// A tab is a compact title chip while a pane is a whole terminal surface.
+/// Keep their drag previews separate so the preview communicates what is moving.
+struct TabDragGhost {
+    title: SharedString,
+}
+
+impl Render for TabDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("v1-tab-drag-ghost")
+            .max_w(px(240.0))
+            .truncate()
+            .opacity(0.82)
+            .child(
+                Tab::new()
+                    .selected(true)
+                    .label(self.title.clone())
+                    .h(px(30.0)),
+            )
+    }
 }
 
 /// A workspace or group row dragged inside the workspace sidebar. The host is
@@ -662,7 +763,10 @@ fn sidebar_scope_shows_terminals(show_all: bool, workspace_show_terminals: bool)
 
 #[cfg(test)]
 mod sidebar_session_tests {
-    use super::{sidebar_scope_shows_terminals, sidebar_session_label, sidebar_session_visible};
+    use super::{
+        SIDEBAR_GROUP_INDENT, SIDEBAR_HOST_INDENT, sidebar_scope_shows_terminals,
+        sidebar_session_label, sidebar_session_visible, sidebar_tree_indent,
+    };
 
     #[test]
     fn agent_topic_replaces_the_shell_name() {
@@ -699,6 +803,17 @@ mod sidebar_session_tests {
     fn the_all_workspace_view_stays_agent_only() {
         assert!(sidebar_scope_shows_terminals(false, true));
         assert!(!sidebar_scope_shows_terminals(true, true));
+    }
+
+    #[test]
+    fn host_and_group_rows_form_distinct_indent_levels() {
+        assert_eq!(sidebar_tree_indent(false, false), 0.0);
+        assert_eq!(sidebar_tree_indent(false, true), SIDEBAR_GROUP_INDENT);
+        assert_eq!(sidebar_tree_indent(true, false), SIDEBAR_HOST_INDENT);
+        assert_eq!(
+            sidebar_tree_indent(true, true),
+            SIDEBAR_HOST_INDENT + SIDEBAR_GROUP_INDENT
+        );
     }
 }
 
@@ -1017,8 +1132,22 @@ fn render_sidebar_row(
 
 const MIN_TOOL_WIDTH: f32 = 220.0;
 const SIDEBAR_RESIZE_HANDLE_WIDTH: f32 = 5.0;
+/// Extra left inset for workspaces and groups nested under a host row.
+const SIDEBAR_HOST_INDENT: f32 = 16.0;
+/// Extra left inset for workspaces nested under a group row.
+const SIDEBAR_GROUP_INDENT: f32 = 24.0;
 const TOOL_RESIZE_HANDLE_WIDTH: f32 = 5.0;
 const TOOL_DOCK_TRANSITION_DURATION: Duration = Duration::from_millis(200);
+
+fn sidebar_tree_indent(nested_under_host: bool, in_group: bool) -> f32 {
+    let host_indent = if nested_under_host {
+        SIDEBAR_HOST_INDENT
+    } else {
+        0.0
+    };
+    let group_indent = if in_group { SIDEBAR_GROUP_INDENT } else { 0.0 };
+    host_indent + group_indent
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ToolDockAnimationState {
@@ -1242,6 +1371,144 @@ const SIDEBAR_HEADER_INSET_COLLAPSED: f32 = 0.5;
 /// strip), so it is one pixel taller to end on the same line.
 const TOOL_HEADER_HEIGHT: f32 = TAB_STRIP_HEIGHT + 1.0;
 const GIT_LOG_LIMIT: usize = 15;
+/// Wait for a quiet filesystem window before invalidating the UI. A build or
+/// checkout that keeps writing therefore produces one refresh after it settles,
+/// rather than one refresh per event burst.
+const WATCH_QUIET_DURATION: Duration = Duration::from_millis(350);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct WatchBatch {
+    /// Workspace-relative paths. Path names are never filtered: visibility is
+    /// decided by the loaded tree, not by a dependency/build directory list.
+    paths: Vec<String>,
+    tree_changed: bool,
+}
+
+impl WatchBatch {
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+}
+
+fn collect_watch_event(
+    result: notify::Result<notify::Event>,
+    paths: &mut HashSet<PathBuf>,
+    tree_changed: &mut bool,
+) {
+    if let Ok(event) = result
+        && !matches!(event.kind, notify::EventKind::Access(_))
+    {
+        if !matches!(
+            event.kind,
+            notify::EventKind::Modify(notify::event::ModifyKind::Data(_))
+        ) {
+            *tree_changed = true;
+        }
+        paths.extend(event.paths);
+    }
+}
+
+fn prepare_watch_batch(root: &Path, paths: HashSet<PathBuf>, tree_changed: bool) -> WatchBatch {
+    let mut relative_paths = Vec::new();
+    for path in paths {
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        relative_paths.push(relative.to_string_lossy().replace('\\', "/"));
+    }
+    relative_paths.sort_unstable();
+    relative_paths.dedup();
+    WatchBatch {
+        paths: relative_paths,
+        tree_changed,
+    }
+}
+
+/// Return the loaded directories whose visible children can have changed.
+/// This is an average O(1) lookup into the tree's current directory index. A
+/// file inside a collapsed directory does not invalidate its loaded ancestor:
+/// the ancestor's row is unchanged, and expanding it later reads fresh disk
+/// contents.
+fn loaded_dirs_for_watch(loaded_dirs: &HashSet<String>, paths: &[String]) -> Vec<String> {
+    let mut affected = HashSet::new();
+    for path in paths {
+        if loaded_dirs.contains(path) {
+            affected.insert(path.clone());
+        }
+        let parent = parent_of(path).to_string();
+        if loaded_dirs.contains(&parent) {
+            affected.insert(parent);
+        }
+    }
+    let mut affected: Vec<_> = affected.into_iter().collect();
+    affected.sort();
+    affected
+}
+
+fn modified_stamp(path: &Path) -> Option<u128> {
+    std::fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_nanos())
+}
+
+fn directory_stamp(root: &Path, relative: &str) -> Option<u128> {
+    modified_stamp(&root.join(relative))
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::{WatchBatch, loaded_dirs_for_watch, prepare_watch_batch};
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn watcher_batches_do_not_filter_path_names() {
+        let root = Path::new("workspace");
+        let paths = HashSet::from([
+            PathBuf::from(root.join("tmp/a.txt")),
+            PathBuf::from(root.join("target/debug/app.exe")),
+            PathBuf::from(root.join("node_modules/pkg/a.js")),
+            PathBuf::from(root.join(".git/index")),
+        ]);
+        assert_eq!(
+            prepare_watch_batch(root, paths, true),
+            WatchBatch {
+                paths: vec![
+                    ".git/index".to_string(),
+                    "node_modules/pkg/a.js".to_string(),
+                    "target/debug/app.exe".to_string(),
+                    "tmp/a.txt".to_string(),
+                ],
+                tree_changed: true,
+            }
+        );
+    }
+
+    #[test]
+    fn only_loaded_directories_are_invalidated() {
+        let loaded = HashSet::from([String::new(), "tmp".to_string(), "target".to_string()]);
+        assert_eq!(
+            loaded_dirs_for_watch(&loaded, &["tmp/new.txt".to_string()]),
+            vec!["tmp".to_string()]
+        );
+        assert_eq!(
+            loaded_dirs_for_watch(&loaded, &["target".to_string()]),
+            vec!["".to_string(), "target".to_string()]
+        );
+        assert!(
+            loaded_dirs_for_watch(&loaded, &["target/deep/a.o".to_string()]).is_empty(),
+            "an event inside a collapsed directory does not change a visible row"
+        );
+        assert!(
+            loaded_dirs_for_watch(&loaded, &[".git/index".to_string()]).is_empty(),
+            "Git metadata is handled by the Git refresh, not the visible tree"
+        );
+    }
+}
 
 static LAYOUT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -1430,6 +1697,10 @@ mod app_shortcut_tests {
 struct FileTree {
     tree: Entity<TreeState>,
     children: HashMap<String, Vec<Entry>>,
+    /// Last local directory metadata stamp recorded after a successful list.
+    /// Watcher events use it to ignore duplicate structural notifications after
+    /// the visible directory already matches disk.
+    dir_stamps: HashMap<String, u128>,
     dirs: HashSet<String>,
     expanded: HashSet<String>,
     root_label: SharedString,
@@ -1480,12 +1751,41 @@ impl FileTree {
     }
 
     fn insert_children(&mut self, path: &str, entries: Vec<Entry>) {
+        let old_dirs: Vec<String> = self
+            .children
+            .get(path)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.kind == EntryKind::Dir)
+            .map(|entry| entry.path.clone())
+            .collect();
         for entry in &entries {
             if entry.kind == EntryKind::Dir {
                 self.dirs.insert(entry.path.clone());
             }
         }
+        for old in old_dirs {
+            if !entries
+                .iter()
+                .any(|entry| entry.kind == EntryKind::Dir && entry.path == old)
+            {
+                self.dirs.remove(&old);
+                self.expanded.remove(&old);
+                self.clear_children(&old);
+            }
+        }
         self.children.insert(path.to_string(), entries);
+    }
+
+    fn set_dir_stamp(&mut self, path: &str, stamp: Option<u128>) {
+        match stamp {
+            Some(stamp) => {
+                self.dir_stamps.insert(path.to_string(), stamp);
+            }
+            None => {
+                self.dir_stamps.remove(path);
+            }
+        }
     }
 
     /// Drop the cache for one directory and everything below it, so the next
@@ -1493,10 +1793,13 @@ impl FileTree {
     fn clear_children(&mut self, dir: &str) {
         if dir.is_empty() {
             self.children.clear();
+            self.dir_stamps.clear();
             return;
         }
         let prefix = format!("{dir}/");
         self.children
+            .retain(|path, _| path != dir && !path.starts_with(&prefix));
+        self.dir_stamps
             .retain(|path, _| path != dir && !path.starts_with(&prefix));
     }
 
@@ -1521,6 +1824,11 @@ impl FileTree {
             .into_iter()
             .map(|(path, entries)| (remap(&path, from, to), entries))
             .collect();
+        let stamps = std::mem::take(&mut self.dir_stamps);
+        self.dir_stamps = stamps
+            .into_iter()
+            .map(|(path, stamp)| (remap(&path, from, to), stamp))
+            .collect();
         let dirs = std::mem::take(&mut self.dirs);
         self.dirs = dirs
             .into_iter()
@@ -1536,11 +1844,13 @@ impl FileTree {
     fn forget_subtree(&mut self, path: &str) {
         if path.is_empty() {
             self.children.clear();
+            self.dir_stamps.clear();
             self.dirs.clear();
             self.expanded.clear();
             return;
         }
         self.children.retain(|key, _| !is_within(key, path));
+        self.dir_stamps.retain(|key, _| !is_within(key, path));
         let prefix = format!("{path}/");
         self.dirs
             .retain(|dir| dir != path && !dir.starts_with(&prefix));
@@ -1759,23 +2069,11 @@ impl Space {
             .to_string()
             .into();
 
-        let mut children = HashMap::new();
-        let mut dirs = HashSet::new();
-        if let Backend::Local(fs) = &backend
-            && let Ok(listing) = fs.list("", cx.global::<Prefs>().show_hidden_files)
-        {
-            for entry in &listing.entries {
-                if entry.kind == EntryKind::Dir {
-                    dirs.insert(entry.path.clone());
-                }
-            }
-            children.insert(String::new(), listing.entries);
-        }
-
         let mut files = FileTree {
             tree: cx.new(|cx| TreeState::new(cx)),
-            children,
-            dirs,
+            children: HashMap::new(),
+            dir_stamps: HashMap::new(),
+            dirs: HashSet::new(),
             expanded: HashSet::new(),
             root_label,
             _sub: None,
@@ -1830,6 +2128,7 @@ impl Space {
         let mut files = FileTree {
             tree: cx.new(|cx| TreeState::new(cx)),
             children: HashMap::new(),
+            dir_stamps: HashMap::new(),
             dirs: HashSet::new(),
             expanded: HashSet::new(),
             root_label,
@@ -2139,6 +2438,39 @@ impl HostState {
     }
 }
 
+impl DeckApp {
+    /// Stop every local and remote pane owned by this window.
+    ///
+    /// Closing a native window must not depend on GPUI releasing the root view
+    /// and all child entities before Rust destructors can send the PTY kill.
+    /// The process can otherwise remain alive without a window and keep every
+    /// Codex/OpenConsole tree running.
+    fn kill_all_sessions(&mut self, cx: &mut Context<Self>) {
+        let terminals: Vec<Entity<TerminalPane>> = self
+            .spaces
+            .values()
+            .chain(
+                self.hosts
+                    .values()
+                    .flat_map(|slot| slot.state.spaces.values()),
+            )
+            .flat_map(|space| space.panes.values())
+            .filter_map(PaneItem::terminal)
+            .cloned()
+            .collect();
+        for terminal in terminals {
+            terminal.update(cx, |terminal, cx| terminal.kill(cx));
+        }
+
+        self.spaces.clear();
+        self.pending_session = None;
+        self.remote = None;
+        for slot in self.hosts.values_mut() {
+            slot.state.kill_sessions();
+        }
+    }
+}
+
 /// A host in the window's registry while another host is active.
 struct HostSlot {
     identity: HostIdentity,
@@ -2188,6 +2520,13 @@ pub struct DeckApp {
     tool_tab: ToolKind,
     tool_width: f32,
     tool_visible: bool,
+    /// Recursive watcher for the active local workspace; present only while
+    /// the right dock is visible.
+    files_watcher: Option<notify::RecommendedWatcher>,
+    /// Invalidates queued watcher events after hiding or switching workspaces.
+    watcher_generation: u64,
+    /// Invalidates an older root/expanded-directory reload.
+    files_generation: u64,
     /// One status-dot entity per workspace row and per tab, created outside
     /// `Render` so a pulse repaints only the dot.
     workspace_marks: HashMap<String, Entity<StatusMarkView>>,
@@ -2264,6 +2603,7 @@ pub struct DeckApp {
     _commit_sub: Subscription,
     _prefs_sub: Subscription,
     _activation_sub: Subscription,
+    _app_quit_sub: Subscription,
     /// When the window size was last sampled; the platform is read at a
     /// readable rate instead of once per frame.
     last_window_size_check: Instant,
@@ -3075,7 +3415,7 @@ impl DeckApp {
             // background host lists its workspaces for navigation only, and
             // a never-connected host shows no children.
             let children = if is_active && (ever_connected || connection.is_connected()) {
-                self.workspace_rows(cx)
+                self.workspace_rows(true, cx)
             } else if ever_connected || connection.is_connected() {
                 let hidden = self
                     .hosts
@@ -3119,7 +3459,14 @@ impl DeckApp {
                             .items_center()
                             .gap_1()
                             .when(background_tone.is_some(), |row| {
-                                row.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
+                                row.child(
+                                    div()
+                                        .size(px(STATUS_MARK_DIAMETER))
+                                        .rounded_full()
+                                        .bg(color)
+                                        .border_1()
+                                        .border_color(cx.theme().background),
+                                )
                             })
                             .child(Label::new(detail.clone()).text_xs().text_color(color))
                     }
@@ -3384,7 +3731,11 @@ impl DeckApp {
         app.sync_pane_visibility(cx);
         app.init_tool_dock(window, cx);
         app.refresh_tool_panels(cx);
-        app.refresh_git(cx);
+        if app.tool_visible {
+            app.restart_files_watcher(window, cx);
+            app.reload_files(window, cx);
+            app.refresh_git(cx);
+        }
         app.focus_active_tab(window, cx);
         app.record_last_session();
         app
@@ -3486,6 +3837,10 @@ impl DeckApp {
                 this.check_open_editors(window, cx);
             }
         });
+        let app_quit_sub = cx.on_app_quit(|this, cx| {
+            this.kill_all_sessions(cx);
+            std::future::ready(())
+        });
         let workspaces_baseline = workspaces.clone();
         let remote_window = remote.is_some();
         let active_host = remote.as_ref().map(HostIdentity::from_remote);
@@ -3514,6 +3869,9 @@ impl DeckApp {
             tool_tab: ToolKind::Files,
             tool_width: layouts.tool.width,
             tool_visible: layouts.tool.visible,
+            files_watcher: None,
+            watcher_generation: 0,
+            files_generation: 0,
             workspace_marks: HashMap::new(),
             tab_marks: HashMap::new(),
             session_marks: HashMap::new(),
@@ -3556,6 +3914,7 @@ impl DeckApp {
             _commit_sub: commit_sub,
             _prefs_sub: prefs_sub,
             _activation_sub: activation_sub,
+            _app_quit_sub: app_quit_sub,
             last_window_size_check: Instant::now(),
             last_window_size: None,
             last_window_save: Instant::now(),
@@ -3583,8 +3942,9 @@ impl DeckApp {
     }
 
     /// Keep the native close button from dropping dirty editors in any
-    /// workspace or host owned by this window. A clean window closes
-    /// immediately; a dirty one opens one explicit confirmation.
+    /// workspace or host owned by this window. A clean window explicitly stops
+    /// its terminal process trees before closing; a dirty one opens one
+    /// explicit confirmation and does the same after the user discards it.
     fn install_close_guard(&self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -3601,6 +3961,10 @@ impl DeckApp {
                 }
                 let titles = this.dirty_editor_titles(cx);
                 if titles.is_empty() {
+                    this.kill_all_sessions(cx);
+                    if cx.windows().len() <= 1 {
+                        cx.quit();
+                    }
                     return true;
                 }
                 // Never stack this confirmation over another modal decision.
@@ -3656,9 +4020,11 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let body = window_close_message(&titles);
+        let last_window = cx.windows().len() <= 1;
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, _cx| {
             let view = view.clone();
+            let discard = view.clone();
             dialog
                 .title(tr("未保存的更改"))
                 .w(px(520.0))
@@ -3676,9 +4042,17 @@ impl DeckApp {
                             Button::new("v1-window-close-discard")
                                 .danger()
                                 .label(tr("不保存并退出"))
-                                .on_click(|_, window, cx| {
+                                .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    window.defer(cx, |window, _| window.remove_window());
+                                    let _ = discard.update(cx, |this, cx| {
+                                        this.kill_all_sessions(cx);
+                                    });
+                                    window.defer(cx, move |window, cx| {
+                                        window.remove_window();
+                                        if last_window {
+                                            cx.quit();
+                                        }
+                                    });
                                 }),
                         ),
                 )
@@ -3766,6 +4140,7 @@ impl DeckApp {
         if !self.workspaces.activate(id) {
             return;
         }
+        self.stop_files_watcher();
         self.active_ws = id.to_string();
         self.save_workspaces();
         self.ensure_space(id, window, cx);
@@ -3791,7 +4166,13 @@ impl DeckApp {
             let ws_id = self.active_ws.clone();
             self.connect_remote_backend(ws_id, root, window, cx);
         }
-        if files_unloaded {
+        // The dock owns all file-system loading. Start listening before the
+        // first listing so a write between the snapshot and the watcher
+        // registration is still observed.
+        if self.tool_visible {
+            self.restart_files_watcher(window, cx);
+        }
+        if self.tool_visible && files_unloaded {
             self.reload_files(window, cx);
         }
         // Visiting a workspace acknowledges every finished turn in it, the way
@@ -3801,13 +4182,17 @@ impl DeckApp {
         for terminal in terminals {
             terminal.read(cx).mark_seen();
         }
-        self.refresh_git(cx);
+        if self.tool_visible {
+            self.refresh_git(cx);
+        }
         self.reconcile_marks(cx);
         self.sync_pane_visibility(cx);
         self.focus_active_tab(window, cx);
-        // The SEARCH input keeps its query across workspaces; re-run it for
-        // the workspace that just became active so the panel is not blank.
-        self.run_search(cx);
+        // The SEARCH input keeps its query across workspaces. Re-run it only
+        // when that tab is actually visible; a hidden dock does no file walk.
+        if self.tool_visible && self.tool_tab == ToolKind::Search {
+            self.run_search(cx);
+        }
         cx.notify();
     }
 
@@ -3898,7 +4283,6 @@ impl DeckApp {
         // which panics on GPUI's executor (no Tokio reactor). The connect runs
         // on the process runtime and only its result comes back here.
         let connect_root = root.clone();
-        let show_hidden_files = cx.global::<Prefs>().show_hidden_files;
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
             let _ = tx
@@ -3930,7 +4314,6 @@ impl DeckApp {
                     return;
                 }
             };
-            let listing = backend.list("", show_hidden_files).resolve().await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.host_generation != host_generation {
                     return;
@@ -3939,25 +4322,15 @@ impl DeckApp {
                     return;
                 };
                 space.backend_connecting = false;
-                match listing {
-                    Ok(listing) => {
-                        space.files.insert_children("", listing.entries);
-                        space.files.rebuild(cx);
-                    }
-                    Err(error) => {
-                        window.push_notification(
-                            Notification::error(tr_args(
-                                "无法列出远程目录：{error}",
-                                &[("error", error.to_string())],
-                            )),
-                            cx,
-                        );
-                    }
-                }
                 space.backend = Some(backend);
                 this.restore_pending_remote_panes(&ws_id, window, cx);
-                this.refresh_tool_panels(cx);
-                this.refresh_git(cx);
+                this.restart_files_watcher(window, cx);
+                if this.tool_visible {
+                    this.reload_files(window, cx);
+                    this.refresh_git(cx);
+                } else {
+                    this.refresh_tool_panels(cx);
+                }
                 cx.notify();
             });
         })
@@ -5120,8 +5493,42 @@ impl DeckApp {
         }
     }
 
-    /// Close a tab, refusing to drop unsaved edits without an explicit choice.
+    fn close_risk_for_tabs(&self, tab_ids: &[String], cx: &App) -> CloseRisk {
+        let Some(space) = self.current_space() else {
+            return CloseRisk::default();
+        };
+        space
+            .layout
+            .tabs
+            .iter()
+            .filter(|tab| tab_ids.contains(&tab.id))
+            .flat_map(|tab| tab.leaves())
+            .filter_map(|pane_id| space.panes.get(pane_id))
+            .fold(CloseRisk::default(), |risk, pane| {
+                risk.add(pane.close_risk(cx))
+            })
+    }
+
+    /// Close a tab, refusing to drop unsaved edits or terminate running work
+    /// without an explicit choice.
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self
+            .current_space()
+            .and_then(|space| space.layout.tabs.get(index))
+            .map(|tab| tab.id.clone())
+        else {
+            return;
+        };
+        let risk = self.close_risk_for_tabs(std::slice::from_ref(&tab_id), cx);
+        if risk.running_terminals > 0 {
+            // A split tab can contain both a running terminal and an editor
+            // with unsaved changes. One dialog must disclose both risks.
+            if !window.has_active_dialog(cx) {
+                self.confirm_close_running(CloseTarget::Tabs(vec![tab_id]), risk, window, cx);
+            }
+            return;
+        }
+
         let editor = self
             .current_space()
             .and_then(|space| space.layout.tabs.get(index))
@@ -5163,26 +5570,23 @@ impl DeckApp {
         if tab_ids.is_empty() {
             return;
         }
-        let Some(space) = self.current_space() else {
+        let risk = self.close_risk_for_tabs(&tab_ids, cx);
+        if !risk.requires_confirmation() {
+            self.close_tabs_now(&tab_ids, window, cx);
             return;
-        };
-        let dirty_count = space
-            .layout
-            .tabs
-            .iter()
-            .filter(|tab| tab_ids.contains(&tab.id))
-            .flat_map(|tab| tab.leaves())
-            .filter_map(|pane_id| space.panes.get(pane_id))
-            .filter_map(PaneItem::editor)
-            .filter(|editor| editor.read(cx).is_dirty())
-            .count();
-        if dirty_count > 0 {
+        }
+        if risk.running_terminals > 0 {
             if !window.has_active_dialog(cx) {
-                self.confirm_close_tabs(tab_ids, dirty_count, window, cx);
+                self.confirm_close_running(CloseTarget::Tabs(tab_ids), risk, window, cx);
             }
             return;
         }
-        self.close_tabs_now(&tab_ids, window, cx);
+        if risk.dirty_files > 0 {
+            if !window.has_active_dialog(cx) {
+                self.confirm_close_tabs(tab_ids, risk.dirty_files, window, cx);
+            }
+            return;
+        }
     }
 
     fn confirm_close_tabs(
@@ -5224,6 +5628,52 @@ impl DeckApp {
                                     let close_ids = close_ids.clone();
                                     let _ = discard.update(cx, |this, cx| {
                                         this.close_tabs_now(&close_ids, window, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn confirm_close_running(
+        &mut self,
+        target: CloseTarget,
+        risk: CloseRisk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let body = close_running_message(&target, risk);
+        let this = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let close = this.clone();
+            let action_target = target.clone();
+            dialog
+                .title(tr("终端仍在运行"))
+                .w(px(480.0))
+                .child(Label::new(body.clone()).text_sm())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("v1-close-running-cancel")
+                                .label(tr("取消"))
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("v1-close-running-confirm")
+                                .danger()
+                                .label(tr("仍要关闭"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let target = action_target.clone();
+                                    let _ = close.update(cx, |this, cx| match target {
+                                        CloseTarget::Pane(pane_id) => {
+                                            this.close_pane_now(&pane_id, window, cx);
+                                        }
+                                        CloseTarget::Tabs(tab_ids) => {
+                                            this.close_tabs_now(&tab_ids, window, cx);
+                                        }
                                     });
                                 }),
                         ),
@@ -5284,7 +5734,13 @@ impl DeckApp {
             };
             removed_any = true;
             for pane_id in removed.leaves() {
-                space.panes.remove(pane_id);
+                if let Some(PaneItem {
+                    kind: PaneKind::Terminal(terminal),
+                    ..
+                }) = space.panes.remove(pane_id)
+                {
+                    terminal.update(cx, |terminal, cx| terminal.kill(cx));
+                }
                 space.pending_remote_panes.remove(pane_id);
             }
         }
@@ -5299,6 +5755,25 @@ impl DeckApp {
     }
 
     fn close_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let running_terminal = self
+            .current_space()
+            .and_then(|space| space.panes.get(pane_id))
+            .is_some_and(|pane| pane.close_risk(cx).running_terminals > 0);
+        if running_terminal {
+            if !window.has_active_dialog(cx) {
+                self.confirm_close_running(
+                    CloseTarget::Pane(pane_id.to_string()),
+                    CloseRisk {
+                        dirty_files: 0,
+                        running_terminals: 1,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
+
         let dirty_editor = self
             .current_space()
             .and_then(|space| space.panes.get(pane_id))
@@ -5322,7 +5797,13 @@ impl DeckApp {
             return;
         };
         space.layout.remove_pane(&tab_id, pane_id);
-        space.panes.remove(pane_id);
+        if let Some(PaneItem {
+            kind: PaneKind::Terminal(terminal),
+            ..
+        }) = space.panes.remove(pane_id)
+        {
+            terminal.update(cx, |terminal, cx| terminal.kill(cx));
+        }
         space.pending_remote_panes.remove(pane_id);
         if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
             space.layout.remove_tab(&tab_id);
@@ -5882,6 +6363,181 @@ impl DeckApp {
 
     // -- FILES -----------------------------------------------------------
 
+    /// Drop the active watcher and invalidate any event already queued for
+    /// the UI thread. Hiding the dock calls this immediately.
+    fn stop_files_watcher(&mut self) {
+        self.files_watcher = None;
+        self.watcher_generation = self.watcher_generation.wrapping_add(1);
+        self.files_generation = self.files_generation.wrapping_add(1);
+    }
+
+    /// Watch the current local workspace recursively. The watcher exists only
+    /// while the right dock is visible; remote workspaces use the manual
+    /// refresh action because they have no local filesystem to subscribe to.
+    fn restart_files_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_files_watcher();
+        if !self.tool_visible || self.is_remote() {
+            return;
+        }
+        let Some(root) = self
+            .current_space()
+            .filter(|space| !space.is_remote())
+            .map(|space| space.root.clone())
+        else {
+            return;
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let mut watcher = match notify::recommended_watcher(move |result| {
+            let _ = event_tx.send(result);
+        }) {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                log::warn!("1.0 file watcher: {error}");
+                return;
+            }
+        };
+        if let Err(error) = watcher.watch(&root, RecursiveMode::Recursive) {
+            log::warn!("1.0 file watcher {}: {error}", root.display());
+            return;
+        }
+        self.files_watcher = Some(watcher);
+        let watcher_generation = self.watcher_generation;
+
+        let watch_root = root.clone();
+        std::thread::spawn(move || {
+            while let Ok(first) = event_rx.recv() {
+                let mut paths = HashSet::new();
+                let mut tree_changed = false;
+                collect_watch_event(first, &mut paths, &mut tree_changed);
+                loop {
+                    match event_rx.recv_timeout(WATCH_QUIET_DURATION) {
+                        Ok(event) => {
+                            collect_watch_event(event, &mut paths, &mut tree_changed);
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                let batch = prepare_watch_batch(&watch_root, paths, tree_changed);
+                if batch.is_empty() {
+                    continue;
+                }
+                if tx.send_blocking(batch).is_err() {
+                    return;
+                }
+            }
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(batch) = rx.recv().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if !this.tool_visible || this.watcher_generation != watcher_generation {
+                        return;
+                    }
+                    this.handle_watch_batch(batch, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn handle_watch_batch(
+        &mut self,
+        batch: WatchBatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if batch.tree_changed {
+            let loaded_dirs = self
+                .current_space()
+                .map(|space| space.files.children.keys().cloned().collect())
+                .unwrap_or_default();
+            let affected = loaded_dirs_for_watch(&loaded_dirs, &batch.paths);
+            self.reload_watched_dirs(affected, window, cx);
+        }
+        // Any non-access filesystem event can change Git state. Whether the
+        // path is ignored, generated, or inside `.git` is Git's decision.
+        self.refresh_git_async(cx);
+    }
+
+    /// Re-list only loaded directories whose local metadata stamp changed.
+    /// Directory mtime is a cheap structural-change hint, while the watcher
+    /// event remains the source of truth for Git content changes.
+    fn reload_watched_dirs(
+        &mut self,
+        dirs: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if dirs.is_empty() || !self.tool_visible {
+            return;
+        }
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let Some(backend) = space.backend.clone() else {
+            return;
+        };
+        let local_root = (!space.is_remote()).then(|| space.root.clone());
+        let mut changed = Vec::new();
+        for dir in dirs {
+            let stamp = local_root
+                .as_deref()
+                .and_then(|root| directory_stamp(root, &dir));
+            if stamp.is_some() && space.files.dir_stamps.get(&dir).copied() == stamp {
+                continue;
+            }
+            changed.push((dir, stamp));
+        }
+        if changed.is_empty() {
+            return;
+        }
+
+        let ws_id = self.active_ws.clone();
+        let host_generation = self.host_generation;
+        self.files_generation = self.files_generation.wrapping_add(1);
+        let files_generation = self.files_generation;
+        let show_hidden_files = cx.global::<Prefs>().show_hidden_files;
+        cx.spawn_in(window, async move |this, cx| {
+            let mut loaded = Vec::new();
+            let mut missing = Vec::new();
+            for (dir, stamp) in changed {
+                match backend.list(&dir, show_hidden_files).resolve().await {
+                    Ok(listing) => loaded.push((dir, listing.entries, stamp)),
+                    Err(FsError::NotFound(_)) => missing.push(dir),
+                    Err(_) => {}
+                }
+            }
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.host_generation != host_generation
+                    || !this.tool_visible
+                    || this.active_ws != ws_id
+                    || this.files_generation != files_generation
+                {
+                    return;
+                }
+                let Some(space) = this.spaces.get_mut(&ws_id) else {
+                    return;
+                };
+                if loaded.is_empty() && missing.is_empty() {
+                    return;
+                }
+                for dir in missing {
+                    space.files.forget_subtree(&dir);
+                }
+                for (dir, entries, stamp) in loaded {
+                    space.files.insert_children(&dir, entries);
+                    space.files.set_dir_stamp(&dir, stamp);
+                }
+                space.files.rebuild(cx);
+                this.refresh_tool_panels(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Toggle hidden entries for the FILES tree and refresh every loaded tree
     /// so the choice applies immediately. The preference is persisted.
     pub(crate) fn toggle_hidden_files(
@@ -5898,6 +6554,7 @@ impl DeckApp {
         });
         for space in self.spaces.values_mut() {
             space.files.children.clear();
+            space.files.dir_stamps.clear();
             space.files.dirs.clear();
             space.files.rebuild(cx);
         }
@@ -5907,9 +6564,14 @@ impl DeckApp {
     }
 
     fn reload_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let skip = self
+        if !self.tool_visible {
+            return;
+        }
+        let mut expanded = self
             .current_space()
-            .map_or(HashSet::new(), |space| space.files.expanded.clone());
+            .map(|space| space.files.expanded.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        expanded.sort();
         let Some(backend) = self.current_space().and_then(Space::backend).cloned() else {
             // A failed SFTP handshake leaves the workspace without a backend;
             // Refresh retries it instead of leaving FILES empty forever.
@@ -5925,22 +6587,52 @@ impl DeckApp {
         };
         let ws_id = self.active_ws.clone();
         let host_generation = self.host_generation;
+        let local_root = self
+            .current_space()
+            .filter(|space| !space.is_remote())
+            .map(|space| space.root.clone());
+        self.files_generation = self.files_generation.wrapping_add(1);
+        let files_generation = self.files_generation;
         let show_hidden_files = cx.global::<Prefs>().show_hidden_files;
         cx.spawn_in(window, async move |this, cx| {
-            let result = backend.list("", show_hidden_files).resolve().await;
+            let root_stamp = local_root
+                .as_deref()
+                .and_then(|root| directory_stamp(root, ""));
+            let root = backend.list("", show_hidden_files).resolve().await;
+            let mut children = Vec::new();
+            if root.is_ok() {
+                for directory in expanded {
+                    let stamp = local_root
+                        .as_deref()
+                        .and_then(|root| directory_stamp(root, &directory));
+                    if let Ok(listing) = backend.list(&directory, show_hidden_files).resolve().await
+                    {
+                        children.push((directory, listing.entries, stamp));
+                    }
+                }
+            }
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.host_generation != host_generation {
+                if this.host_generation != host_generation
+                    || !this.tool_visible
+                    || this.active_ws != ws_id
+                    || this.files_generation != files_generation
+                {
                     return;
                 }
                 let Some(space) = this.spaces.get_mut(&ws_id) else {
                     return;
                 };
-                space.files.expanded = skip;
-                match result {
+                match root {
                     Ok(listing) => {
                         space.files.children.clear();
+                        space.files.dir_stamps.clear();
                         space.files.dirs.clear();
                         space.files.insert_children("", listing.entries);
+                        space.files.set_dir_stamp("", root_stamp);
+                        for (path, entries, stamp) in children {
+                            space.files.insert_children(&path, entries);
+                            space.files.set_dir_stamp(&path, stamp);
+                        }
                         space.files.rebuild(cx);
                     }
                     Err(error) => {
@@ -6008,7 +6700,15 @@ impl DeckApp {
         };
         let host_generation = self.host_generation;
         let show_hidden_files = cx.global::<Prefs>().show_hidden_files;
+        let local_root = self
+            .spaces
+            .get(&ws_id)
+            .filter(|space| !space.is_remote())
+            .map(|space| space.root.clone());
         cx.spawn_in(window, async move |this, cx| {
+            let stamp = local_root
+                .as_deref()
+                .and_then(|root| directory_stamp(root, &path));
             let result = backend.list(&path, show_hidden_files).resolve().await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.host_generation != host_generation {
@@ -6018,6 +6718,7 @@ impl DeckApp {
                     Ok(listing) => {
                         if let Some(space) = this.spaces.get_mut(&ws_id) {
                             space.files.insert_children(&path, listing.entries);
+                            space.files.set_dir_stamp(&path, stamp);
                             space.files.rebuild(cx);
                         }
                     }
@@ -6237,6 +6938,10 @@ impl DeckApp {
     }
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
+        if !self.tool_visible || self.tool_tab != ToolKind::Search {
+            self.cancel_search();
+            return;
+        }
         let query = self.search.read(cx).value().trim().to_string();
         let ws_id = self.active_ws.clone();
         // A superseded query cancels the old walk before the next one starts;
@@ -7376,6 +8081,7 @@ impl DeckApp {
     /// Reload only the status the GIT panel shows. Diff panes that emitted a
     /// change already reloaded themselves.
     fn reload_git_info(&mut self, cx: &mut Context<Self>) {
+        self.git_generation = self.git_generation.wrapping_add(1);
         if self.is_remote() {
             self.refresh_remote_git(cx);
             return;
@@ -7386,6 +8092,54 @@ impl DeckApp {
         space.git = load_git(&space.root);
         self.refresh_tool_panels(cx);
         cx.notify();
+    }
+
+    /// Watcher refreshes run `git status` and `git log` on the blocking pool.
+    /// A generation ticket and workspace check discard a result that lands
+    /// after another refresh or a workspace switch.
+    fn refresh_git_async(&mut self, cx: &mut Context<Self>) {
+        if !self.tool_visible {
+            return;
+        }
+        if self.is_remote() {
+            self.refresh_remote_git(cx);
+            return;
+        }
+        let Some((ws_id, root)) = self
+            .current_space()
+            .filter(|space| !space.is_remote())
+            .map(|space| (self.active_ws.clone(), space.root.clone()))
+        else {
+            return;
+        };
+        let host_generation = self.host_generation;
+        self.git_generation = self.git_generation.wrapping_add(1);
+        let generation = self.git_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = crate::runtime::runtime().spawn_blocking(move || {
+            let _ = tx.send_blocking(load_git(&root));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(git) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if !this.tool_visible
+                    || this.host_generation != host_generation
+                    || this.active_ws != ws_id
+                    || this.git_generation != generation
+                {
+                    return;
+                }
+                let Some(space) = this.spaces.get_mut(&ws_id) else {
+                    return;
+                };
+                space.git = git;
+                this.refresh_tool_panels(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Remote status runs `git -C <root> status --porcelain=v2` over an exec
@@ -8939,9 +9693,10 @@ impl DeckApp {
     /// tab sets. Runs from update contexts only, never from `Render`.
     fn reconcile_marks(&mut self, cx: &mut Context<Self>) {
         let spec = StatusMarkSpec {
-            color: cx.theme().muted_foreground,
+            color: indicator_color(cx, StatusTone::Muted),
+            outline: cx.theme().background,
             motion: StatusMotion::Steady,
-            diameter: 6.0,
+            diameter: STATUS_MARK_DIAMETER,
         };
         let workspace_ids: HashSet<String> = self
             .workspaces
@@ -9084,8 +9839,9 @@ impl DeckApp {
         };
         let spec = StatusMarkSpec {
             color: indicator_color(cx, indicator.tone),
+            outline: cx.theme().background,
             motion,
-            diameter: 6.0,
+            diameter: STATUS_MARK_DIAMETER,
         };
         mark.update(cx, |view, cx| view.set(spec, animate, cx));
         Some((mark, spec, animate))
@@ -9102,10 +9858,19 @@ impl DeckApp {
         Some(div().flex_shrink_0().child(mark).into_any_element())
     }
 
-    fn toggle_tool_dock(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_tool_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_visible = self.tool_visible;
         self.tool_visible = !self.tool_visible;
         if !self.tool_visible {
             self.cancel_search();
+            self.stop_files_watcher();
+        } else if !was_visible {
+            self.restart_files_watcher(window, cx);
+            self.reload_files(window, cx);
+            self.refresh_git_async(cx);
+            if self.tool_tab == ToolKind::Search {
+                self.run_search(cx);
+            }
         }
         self.persist_layouts(cx);
         cx.notify();
@@ -9119,6 +9884,9 @@ impl DeckApp {
             self.cancel_search();
         }
         self.tool_tab = kind;
+        if kind == ToolKind::Search {
+            self.run_search(cx);
+        }
         cx.notify();
     }
 }
@@ -9148,7 +9916,9 @@ async fn cache_remote_image(backend: &Backend, path: &str, content: &mut cob_fs:
     }
 }
 
-/// Resolve a semantic status tone against the live gpui-kit theme.
+const STATUS_MARK_DIAMETER: f32 = 8.0;
+/// Match 0.1's semantic status colours: the active theme supplies yellow for
+/// work, red for attention, green for finished-unread, and grey for quiet.
 fn indicator_color(cx: &App, tone: StatusTone) -> Hsla {
     let theme = cx.theme();
     match tone {
@@ -9483,6 +10253,9 @@ impl Render for DeckApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &RefreshGit, window, cx| {
+                if !this.tool_visible {
+                    return;
+                }
                 this.reload_files(window, cx);
                 this.refresh_git(cx);
             }))
@@ -9862,7 +10635,7 @@ impl DeckApp {
     /// The grouped workspace rows of the active host. The model normalizes the
     /// top level to ungrouped workspaces followed by groups; group members are
     /// flattened below their group so every row can be its own drop target.
-    fn workspace_rows(&self, cx: &mut Context<Self>) -> Vec<SidebarRow> {
+    fn workspace_rows(&self, nested_under_host: bool, cx: &mut Context<Self>) -> Vec<SidebarRow> {
         let host = self.active_host_id();
         let mut rows = Vec::new();
         for node in self.workspaces.sidebar_nodes().to_vec() {
@@ -9876,6 +10649,7 @@ impl DeckApp {
                             workspace.id.clone(),
                             workspace.name.clone(),
                             false,
+                            nested_under_host,
                             host.clone(),
                             cx,
                         ));
@@ -9897,6 +10671,7 @@ impl DeckApp {
                                     workspace.id.clone(),
                                     workspace.name.clone(),
                                     true,
+                                    nested_under_host,
                                     host.clone(),
                                     cx,
                                 )
@@ -9919,6 +10694,9 @@ impl DeckApp {
                             IconName::Folder
                         } else {
                             IconName::FolderOpen
+                        })
+                        .when(nested_under_host, |item| {
+                            item.pl(px(sidebar_tree_indent(nested_under_host, false)))
                         })
                         .suffix(move |_, _| {
                             h_flex()
@@ -10044,11 +10822,11 @@ impl DeckApp {
                     let ws_id = workspace.id.clone();
                     let click_id = ws_id.clone();
                     let click_host = host_id.to_string();
-                    let item = SidebarMenuItem::new(workspace.name.clone()).on_click(cx.listener(
-                        move |this, _, window, cx| {
+                    let item = SidebarMenuItem::new(workspace.name.clone())
+                        .pl(px(sidebar_tree_indent(true, false)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_workspace_on_host(&click_host, &click_id, window, cx);
-                        },
-                    ));
+                        }));
                     let target = SidebarRowTarget::Workspace {
                         host: host.clone(),
                         id: ws_id.clone(),
@@ -10087,6 +10865,7 @@ impl DeckApp {
                         } else {
                             IconName::FolderOpen
                         })
+                        .pl(px(sidebar_tree_indent(true, false)))
                         .suffix(move |_, _| {
                             h_flex()
                                 .gap_1()
@@ -10124,7 +10903,7 @@ impl DeckApp {
                             let click_id = ws_id.clone();
                             let click_host = host_id.to_string();
                             let item = SidebarMenuItem::new(workspace.name.clone())
-                                .pl(px(24.0))
+                                .pl(px(sidebar_tree_indent(true, true)))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_workspace_on_host(&click_host, &click_id, window, cx);
                                 }));
@@ -10211,14 +10990,10 @@ impl DeckApp {
                     } else {
                         SharedString::from(title)
                     };
-                    let mut flags = Flags::default();
-                    flags.add(
-                        pane_status.agent.is_some(),
+                    let indicator = status::session_indicator(
                         pane_status.status,
                         pane_status.finished_unread && !pane_status.visible,
-                        pane_status.exited,
                     );
-                    let indicator = status::tab_indicator(flags);
                     let active_workspace = workspace_id == self.active_ws;
                     let active = active_workspace
                         && active_tab == Some(tab.id.as_str())
@@ -10286,7 +11061,7 @@ impl DeckApp {
         let rows: Vec<SidebarRow> = if self.host_order.len() > 1 {
             self.host_sidebar_rows(cx)
         } else {
-            self.workspace_rows(cx)
+            self.workspace_rows(false, cx)
         };
 
         let menu_weak = cx.entity().downgrade();
@@ -10388,6 +11163,7 @@ impl DeckApp {
         id: String,
         name: String,
         in_group: bool,
+        nested_under_host: bool,
         host: Option<String>,
         cx: &mut Context<Self>,
     ) -> SidebarRow {
@@ -10400,7 +11176,9 @@ impl DeckApp {
         let activate_id = id.clone();
         let mut item = SidebarMenuItem::new(name)
             .active(active)
-            .when(in_group, |item| item.pl(px(24.0)))
+            .when(in_group || nested_under_host, |item| {
+                item.pl(px(sidebar_tree_indent(nested_under_host, in_group)))
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.activate_workspace(&activate_id, window, cx);
             }));
@@ -10421,11 +11199,14 @@ impl DeckApp {
                     });
                 }
                 None => {
+                    let outline = cx.theme().background;
                     item = item.suffix(move |_, _| {
                         div()
-                            .size(px(6.0))
+                            .size(px(STATUS_MARK_DIAMETER))
                             .rounded_full()
                             .bg(fallback)
+                            .border_1()
+                            .border_color(outline)
                             .into_any_element()
                     });
                 }
@@ -10647,8 +11428,8 @@ impl DeckApp {
                                     .child(Icon::new(icon).xsmall()),
                             )
                             .on_drag(drag, |drag, _, _, cx| {
-                                cx.new(|_| PaneDragGhost {
-                                    label: drag.title.clone(),
+                                cx.new(|_| TabDragGhost {
+                                    title: drag.title.clone(),
                                 })
                             })
                             .drag_over::<TabDrag>(|this, _, _, cx| {

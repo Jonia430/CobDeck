@@ -274,6 +274,12 @@ _version: 2
 "关闭标签页":
   en: "Close tab"
   zh-CN: "关闭标签页"
+"有 {files} 个文件未保存，{terminals} 个终端仍在运行。关闭标签页会丢弃修改并终止正在运行的程序。":
+  en: "{files} files are unsaved and {terminals} terminals are still running. Closing the tabs will discard the changes and terminate the running programs."
+  zh-CN: "有 {files} 个文件未保存，{terminals} 个终端仍在运行。关闭标签页会丢弃修改并终止正在运行的程序。"
+"有 {terminals} 个终端窗格仍在运行程序。关闭标签页会终止这些程序及其子进程。":
+  en: "{terminals} terminal panes are still running programs. Closing the tabs will terminate those programs and their child processes."
+  zh-CN: "有 {terminals} 个终端窗格仍在运行程序。关闭标签页会终止这些程序及其子进程。"
 "关闭窗口将丢失 {count} 个文件中的未保存更改：":
   en: "Closing the window discards unsaved changes in {count} files:"
   zh-CN: "关闭窗口将丢失 {count} 个文件中的未保存更改："
@@ -286,6 +292,15 @@ _version: 2
 "关闭窗格":
   en: "Close pane"
   zh-CN: "关闭窗格"
+"当前终端窗格中仍有程序正在运行。关闭窗格会终止该程序及其子进程。":
+  en: "A program is still running in this terminal pane. Closing the pane will terminate it and its child processes."
+  zh-CN: "当前终端窗格中仍有程序正在运行。关闭窗格会终止该程序及其子进程。"
+"仍要关闭":
+  en: "Close anyway"
+  zh-CN: "仍要关闭"
+"终端仍在运行":
+  en: "Terminal still running"
+  zh-CN: "终端仍在运行"
 "关闭这些工作区前，请先保存或关闭其中未保存的文件":
   en: "Save or close unsaved files in these workspaces before closing them"
   zh-CN: "关闭这些工作区前，请先保存或关闭其中未保存的文件"

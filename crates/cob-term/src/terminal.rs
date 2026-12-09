@@ -179,6 +179,12 @@ impl Terminal {
         self.generation += 1;
     }
 
+    /// The alacritty migration backend does not implement the color-scheme
+    /// report extension used by the Ghostty product backend.
+    pub fn color_scheme_report(&self) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Feed raw PTY/SSH bytes. Must be called from the session thread only.
     pub fn feed(&mut self, bytes: &[u8]) -> TerminalOutput {
         if bytes.is_empty() {

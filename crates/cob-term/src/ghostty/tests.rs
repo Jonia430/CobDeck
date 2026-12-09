@@ -60,6 +60,57 @@ fn default_background_cells_are_marked() {
     assert!(!frame.cells[3].bg_default, "INVERSE paints the foreground");
 }
 
+#[test]
+fn color_scheme_queries_follow_the_terminal_background() {
+    let mut term = Terminal::new(20, 4, 100);
+    assert_eq!(
+        term.feed(b"\x1b[?996n").pty_write,
+        b"\x1b[?997;1n",
+        "the default palette is dark"
+    );
+
+    term.set_palette(Palette {
+        background: Rgb::new(255, 255, 255),
+        ..Palette::default()
+    });
+    assert_eq!(
+        term.feed(b"\x1b[?996n").pty_write,
+        b"\x1b[?997;2n",
+        "a light background must report light"
+    );
+}
+
+#[test]
+fn scheme_mode_2031_controls_unsolicited_theme_reports() {
+    let mut term = Terminal::new(20, 4, 100);
+    assert!(
+        term.color_scheme_report().is_none(),
+        "a program that did not opt in must not receive reports"
+    );
+
+    term.feed(b"\x1b[?2031h");
+    term.set_palette(Palette {
+        background: Rgb::new(255, 255, 255),
+        ..Palette::default()
+    });
+    assert_eq!(
+        term.color_scheme_report().as_deref(),
+        Some(b"\x1b[?997;2n".as_slice())
+    );
+
+    term.set_palette(Palette::default());
+    assert_eq!(
+        term.color_scheme_report().as_deref(),
+        Some(b"\x1b[?997;1n".as_slice())
+    );
+
+    term.feed(b"\x1b[?2031l");
+    assert!(
+        term.color_scheme_report().is_none(),
+        "disabling mode 2031 must stop unsolicited reports"
+    );
+}
+
 /// Windows' console host reports PowerShell's line editor with the console's
 /// legacy "grey on black" default attribute. A host that predates
 /// microsoft/terminal#6698 renders that as an explicit ANSI black

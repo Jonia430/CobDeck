@@ -55,6 +55,7 @@ struct Effects {
     clipboard: Vec<String>,
     bell: bool,
     held: bool,
+    color_scheme: i32,
     /// Painted cell metrics, mirrored here because the size callback is
     /// synchronous and cannot borrow the owning `Terminal`.
     cols: u16,
@@ -96,6 +97,17 @@ unsafe extern "C" fn on_size(
             cell_width: effects.cell_width as u32,
             cell_height: effects.cell_height as u32,
         };
+    }
+    true
+}
+
+unsafe extern "C" fn on_color_scheme(
+    _terminal: sys::GhosttyTerminal,
+    userdata: *mut c_void,
+    out: *mut i32,
+) -> bool {
+    unsafe {
+        *out = (*(userdata as *const Effects)).color_scheme;
     }
     true
 }
@@ -335,6 +347,7 @@ impl Terminal {
             set(sys::opt::WRITE_PTY, on_write_pty as *const c_void);
             set(sys::opt::BELL, on_bell as *const c_void);
             set(sys::opt::SIZE, on_size as *const c_void);
+            set(sys::opt::COLOR_SCHEME, on_color_scheme as *const c_void);
             set(sys::opt::XTVERSION, on_xtversion as *const c_void);
             set(sys::opt::RENDER_HOLD, on_render_hold as *const c_void);
             set(
@@ -407,6 +420,7 @@ impl Terminal {
 
     fn push_palette(&mut self) {
         let palette = &self.palette;
+        self.effects.color_scheme = color_scheme_for(palette.background);
         let fg = sys::ColorRgb {
             r: palette.foreground.r,
             g: palette.foreground.g,
@@ -489,6 +503,33 @@ impl Terminal {
         self.palette = palette;
         self.push_palette();
         self.generation += 1;
+    }
+
+    /// The unsolicited color-scheme report a program requested with DECSET
+    /// 2031. Hosts send this after the palette changes so a running TUI can
+    /// update its own light/dark styling without restarting.
+    pub fn color_scheme_report(&self) -> Option<Vec<u8>> {
+        if !self.mode_enabled(sys::MODE_REPORT_COLOR_SCHEME) {
+            return None;
+        }
+        let mut report = [0u8; 16];
+        let mut written = 0usize;
+        let result = unsafe {
+            sys::ghostty_color_scheme_report_encode(
+                self.effects.color_scheme,
+                report.as_mut_ptr(),
+                report.len(),
+                &mut written,
+            )
+        };
+        if result != sys::SUCCESS {
+            debug_assert!(
+                false,
+                "libghostty-vt could not encode a color-scheme report ({result})"
+            );
+            return None;
+        }
+        Some(report[..written].to_vec())
     }
 
     /// Feed raw PTY/SSH bytes. Must be called from the session thread only.
@@ -574,17 +615,7 @@ impl Terminal {
     }
 
     pub fn modes(&self) -> Modes {
-        let query = |mode: u16| -> bool {
-            let mut config = sys::ModeConfig { mode, value: false };
-            let result = unsafe {
-                sys::ghostty_terminal_get(
-                    self.terminal.as_ptr(),
-                    sys::data::MODE,
-                    &mut config as *mut sys::ModeConfig as *mut c_void,
-                )
-            };
-            result == sys::SUCCESS && config.value
-        };
+        let query = |mode: u16| self.mode_enabled(mode);
         let mouse_mode = if query(1003) {
             MouseMode::Motion
         } else if query(1002) {
@@ -627,6 +658,18 @@ impl Terminal {
             win32_input: self.win32_input,
             kitty_keyboard,
         }
+    }
+
+    fn mode_enabled(&self, mode: u16) -> bool {
+        let mut config = sys::ModeConfig { mode, value: false };
+        let result = unsafe {
+            sys::ghostty_terminal_get(
+                self.terminal.as_ptr(),
+                sys::data::MODE,
+                &mut config as *mut sys::ModeConfig as *mut c_void,
+            )
+        };
+        result == sys::SUCCESS && config.value
     }
 
     /// True while the application is inside a DEC 2026 synchronized update.
@@ -1437,6 +1480,28 @@ fn resolve_style(
         strikeout: style.flags & sys::STYLE_FLAG_STRIKETHROUGH != 0,
     };
     (fg, bg, bg_default, out)
+}
+
+/// A terminal background is the authoritative light/dark signal a TUI sees.
+/// Use relative luminance so saturated dark colours are not mistaken for light
+/// merely because one channel is high.
+fn color_scheme_for(background: Rgb) -> i32 {
+    let channel = |value: u8| {
+        let value = value as f32 / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance = 0.2126 * channel(background.r)
+        + 0.7152 * channel(background.g)
+        + 0.0722 * channel(background.b);
+    if luminance < 0.5 {
+        sys::COLOR_SCHEME_DARK
+    } else {
+        sys::COLOR_SCHEME_LIGHT
+    }
 }
 
 fn resolve_color(color: &sys::StyleColor, palette: &Palette, bold: bool, default: Rgb) -> Rgb {

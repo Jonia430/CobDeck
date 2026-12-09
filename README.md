@@ -57,7 +57,7 @@ C:\msys64\usr\bin\pacman.exe -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-b
 
 ## 路线图
 
-见 [docs/VSCODE-PARITY-TODO.md](docs/VSCODE-PARITY-TODO.md)；下一步包括编辑器选择、ProxyJump / 端口转发、持久会话（[docs/SESSION-SERVER.md](docs/SESSION-SERVER.md)）、Linux 包与自动更新。
+见 [docs/VSCODE-PARITY-TODO.md](docs/VSCODE-PARITY-TODO.md)；下一步包括编辑器选择、ProxyJump / 端口转发、持久会话（[docs/SESSION-SERVER.md](docs/SESSION-SERVER.md)）、Linux 包与自动更新。FILES 路径索引与超大仓库策略见 [docs/FILE-INDEX-PLAN.md](docs/FILE-INDEX-PLAN.md)。
 
 ## 文档
 

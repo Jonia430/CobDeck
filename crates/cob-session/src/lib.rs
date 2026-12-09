@@ -8,6 +8,7 @@
 mod actor;
 mod osc;
 mod process;
+mod process_tree;
 mod shell;
 
 use std::path::PathBuf;

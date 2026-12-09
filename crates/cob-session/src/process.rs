@@ -294,6 +294,43 @@ pub(crate) fn inspect_activity(shell_pid: u32) -> Option<ProcessActivity> {
     ))
 }
 
+/// Terminate a local session tree without relying on the PTY host.
+///
+/// This is the fallback when Windows refuses to assign the shell to a Job
+/// (for example because the application itself is already inside a restricted
+/// job). Descendants are terminated before their parent so they cannot be
+/// reparented and observed as idle while still running.
+#[cfg(windows)]
+pub(crate) fn terminate_tree(shell_pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+    let processes = platform::snapshot();
+    let mut pids = descendant_pids(shell_pid, &processes);
+    pids.reverse();
+    pids.push(shell_pid);
+    for pid in pids {
+        unsafe {
+            let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !process.is_null() {
+                TerminateProcess(process, 1);
+                CloseHandle(process);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn descendants_for_test(shell_pid: u32) -> Vec<u32> {
+    let processes = platform::snapshot();
+    descendant_pids(shell_pid, &processes)
+}
+
+#[cfg(test)]
+pub(crate) fn process_exists_for_test(pid: u32) -> bool {
+    platform::snapshot().iter().any(|entry| entry.pid == pid)
+}
+
 fn is_local_shell(name: &str) -> bool {
     let mut name = name.trim_start_matches('-').to_ascii_lowercase();
     if let Some(stem) = name.strip_suffix(".exe") {

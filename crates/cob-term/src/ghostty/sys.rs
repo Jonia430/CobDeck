@@ -57,6 +57,12 @@ pub const STYLE_COLOR_NONE: u8 = 0;
 pub const STYLE_COLOR_PALETTE: u8 = 1;
 pub const STYLE_COLOR_RGB: u8 = 2;
 
+pub const COLOR_SCHEME_LIGHT: i32 = 0;
+pub const COLOR_SCHEME_DARK: i32 = 1;
+
+/// DEC private mode programs enable to request unsolicited scheme reports.
+pub const MODE_REPORT_COLOR_SCHEME: u16 = 2031;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Style {
@@ -204,6 +210,7 @@ pub mod opt {
     pub const BELL: i32 = 3;
     pub const XTVERSION: i32 = 5;
     pub const SIZE: i32 = 7;
+    pub const COLOR_SCHEME: i32 = 8;
     pub const COLOR_FOREGROUND: i32 = 12;
     pub const COLOR_BACKGROUND: i32 = 13;
     pub const COLOR_CURSOR: i32 = 14;
@@ -366,6 +373,7 @@ pub const CURSOR_STYLE_BLOCK_HOLLOW: i32 = 3;
 pub type WritePtyFn = unsafe extern "C" fn(GhosttyTerminal, *mut c_void, *const u8, usize);
 pub type BellFn = unsafe extern "C" fn(GhosttyTerminal, *mut c_void);
 pub type SizeFn = unsafe extern "C" fn(GhosttyTerminal, *mut c_void, *mut SizeReportSize) -> bool;
+pub type ColorSchemeFn = unsafe extern "C" fn(GhosttyTerminal, *mut c_void, *mut i32) -> bool;
 pub type XtversionFn = unsafe extern "C" fn(GhosttyTerminal, *mut c_void) -> StringRef;
 pub type RenderHoldFn = unsafe extern "C" fn(GhosttyTerminal, *mut c_void, bool);
 pub type ClipboardWriteFn = unsafe extern "C" fn(GhosttyTerminal, *mut c_void, *const c_void);
@@ -394,6 +402,12 @@ unsafe extern "C" {
     ) -> i32;
     pub fn ghostty_terminal_vt_write(terminal: GhosttyTerminal, data: *const u8, len: usize);
     pub fn ghostty_terminal_get(terminal: GhosttyTerminal, data: i32, out: *mut c_void) -> i32;
+    pub fn ghostty_color_scheme_report_encode(
+        scheme: i32,
+        buf: *mut u8,
+        buf_len: usize,
+        out_written: *mut usize,
+    ) -> i32;
     pub fn ghostty_terminal_scroll_viewport(
         terminal: GhosttyTerminal,
         behavior: ScrollViewport,

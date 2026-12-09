@@ -16,7 +16,7 @@ use gpui_kit::component::{
     input::{Input, InputState},
     label::Label,
     list::{List, ListDelegate, ListItem, ListState},
-    menu::PopupMenuItem,
+    menu::{ContextMenuExt as _, PopupMenuItem},
     tree::{Tree, TreeEntry, TreeState},
     v_flex,
 };
@@ -27,7 +27,8 @@ use gpui_kit::{
 };
 
 use crate::app::{
-    CopySelectedFile, CutSelectedFile, DeckApp, DeleteSelectedFile, PasteSelectedFile, ToolKind,
+    CopySelectedFile, CutSelectedFile, DeckApp, DeleteSelectedFile, PasteSelectedFile, RefreshGit,
+    ToolKind,
 };
 use crate::file_ops::{FileClipboard, FileDrag, FileDragGhost, clipboard_path, parent_of};
 use crate::i18n::{tr, tr_args};
@@ -1208,6 +1209,13 @@ impl ToolPanel {
 
         v_flex()
             .size_full()
+            .context_menu(move |menu, _, _| {
+                menu.item(
+                    PopupMenuItem::new(tr("刷新文件树与 Git"))
+                        .icon(Icon::new(gpui_kit::assets::IconName::RefreshCw))
+                        .action(Box::new(RefreshGit)),
+                )
+            })
             .child(
                 h_flex()
                     .px_3()

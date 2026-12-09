@@ -54,6 +54,7 @@ serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
 env_logger.workspace = true
+notify.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # SPI_GETCLIENTAREAANIMATION: the operating system's reduced-motion switch,

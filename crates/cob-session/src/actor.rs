@@ -21,6 +21,8 @@ use cob_agent::{
 
 use crate::SessionConfig;
 use crate::process::ProcessActivity;
+#[cfg(windows)]
+use crate::process_tree::ProcessTree;
 use crate::shell;
 
 pub type SessionId = u64;
@@ -584,6 +586,10 @@ struct LocalBackend {
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+    #[cfg(windows)]
+    shell_pid: Option<u32>,
+    #[cfg(windows)]
+    process_tree: Option<ProcessTree>,
 }
 
 impl Backend for LocalBackend {
@@ -605,6 +611,20 @@ impl Backend for LocalBackend {
     }
 
     fn close(&mut self) {
+        #[cfg(windows)]
+        if let Some(process_tree) = &self.process_tree {
+            match process_tree.terminate() {
+                Ok(()) => return,
+                Err(error) => log::warn!(
+                    "failed to terminate the terminal process job: {error}; falling back to the \
+                     process tree"
+                ),
+            }
+        }
+        #[cfg(windows)]
+        if let Some(shell_pid) = self.shell_pid {
+            crate::process::terminate_tree(shell_pid);
+        }
         let _ = self.killer.kill();
     }
 }
@@ -678,6 +698,15 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
     let shell_pid = child.process_id();
     drop(pair.slave);
 
+    #[cfg(windows)]
+    let process_tree = shell_pid.and_then(|pid| match ProcessTree::attach(pid) {
+        Ok(process_tree) => Some(process_tree),
+        Err(error) => {
+            log::warn!("local session {pid} is not owned by a process job: {error:#}");
+            None
+        }
+    });
+
     let reader = pair
         .master
         .try_clone_reader()
@@ -705,6 +734,10 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
         writer,
         master,
         killer,
+        #[cfg(windows)]
+        shell_pid,
+        #[cfg(windows)]
+        process_tree,
     });
     let handle = spawn_actor(
         ActorConfig {
@@ -1418,7 +1451,13 @@ impl Actor {
                 true
             }
             Command::SetPalette(palette) => {
+                if let Some(code) = self.drain_before_command(feed_rx, 64 * 1024) {
+                    return self.finish(code, false);
+                }
                 self.terminal.set_palette(palette);
+                if let Some(report) = self.terminal.color_scheme_report() {
+                    self.write_pty(&report);
+                }
                 // Colours are baked into the frame, so the next frame has to be
                 // rebuilt even though no bytes arrived.
                 self.publish_now();
@@ -2258,6 +2297,40 @@ mod tests {
     }
 
     #[test]
+    fn a_theme_switch_reports_the_new_scheme_to_an_opted_in_program() {
+        let (handle, mut peer) =
+            spawn_stream(20, 4, 100, "scheme".to_string()).expect("spawn stream");
+        // The trailing text makes the mode change observable through the same
+        // newest-frame contract the renderer uses.
+        peer.output(b"\x1b[?2031hSCHEME-READY");
+        assert!(wait_for_text(
+            &handle,
+            "SCHEME-READY",
+            Duration::from_secs(2)
+        ));
+
+        handle.set_palette(Palette {
+            background: cob_term::Rgb::new(255, 255, 255),
+            ..Palette::default()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match peer.commands.try_recv() {
+                Ok(StreamCommand::Write(bytes)) => {
+                    assert_eq!(bytes, b"\x1b[?997;2n");
+                    break;
+                }
+                Ok(other) => panic!("unexpected stream command: {other:?}"),
+                Err(_) => assert!(
+                    Instant::now() < deadline,
+                    "theme switch did not report the light scheme"
+                ),
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn screen_manifest_updates_agent_status() {
         let (handle, peer) =
             spawn_stream(60, 10, 500, "screen-test".to_string()).expect("spawn stream");
@@ -3062,6 +3135,44 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         handle.kill();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn killing_a_local_session_terminates_its_descendants() {
+        let handle = spawn_local(SessionConfig {
+            program: Some("cmd.exe".to_string()),
+            args: vec!["/c".to_string(), "ping -n 30 127.0.0.1 >nul".to_string()],
+            ..SessionConfig::default()
+        })
+        .expect("spawn");
+        let shell_pid = handle.shell_pid().expect("local shell pid");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let descendants = loop {
+            let descendants = crate::process::descendants_for_test(shell_pid);
+            if !descendants.is_empty() {
+                break descendants;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the session never started a descendant process"
+            );
+            thread::sleep(Duration::from_millis(25));
+        };
+
+        handle.kill();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while descendants
+            .iter()
+            .any(|pid| crate::process::process_exists_for_test(*pid))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "killing the shell left descendants alive: {descendants:?}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 
     #[cfg(windows)]

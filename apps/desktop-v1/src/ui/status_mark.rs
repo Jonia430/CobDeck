@@ -20,6 +20,8 @@ use super::motion::{StatusMotion, StatusPhase};
 pub struct StatusMarkSpec {
     /// Resolved against the gpui-kit theme by the row.
     pub color: Hsla,
+    /// Separates the signal colour from active-row and sidebar backgrounds.
+    pub outline: Hsla,
     pub motion: StatusMotion,
     pub diameter: f32,
 }
@@ -96,11 +98,21 @@ impl Render for StatusMarkView {
         } else {
             StatusPhase::SETTLED
         };
+        let signal_diameter = (self.spec.diameter - 2.0).max(1.0);
         div()
             .size(px(self.spec.diameter))
             .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
             .rounded_full()
-            .bg(self.spec.color)
-            .opacity(phase.opacity)
+            .bg(self.spec.outline)
+            .child(
+                div()
+                    .size(px(signal_diameter))
+                    .rounded_full()
+                    .bg(self.spec.color)
+                    .opacity(phase.opacity),
+            )
     }
 }

@@ -1489,6 +1489,7 @@ dependencies = [
  "env_logger",
  "gpui-kit",
  "log",
+ "notify",
  "rust-i18n",
  "serde",
  "serde_json",

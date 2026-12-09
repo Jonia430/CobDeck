@@ -361,8 +361,8 @@ impl LocalFs {
             let is_dir = file_type.is_dir();
             // Dependency/build directories (`target`, `node_modules`, ...)
             // are listed like any other directory: the tree mirrors what is on
-            // disk. Other walks (`find`, search, the watcher) still prune them
-            // for speed.
+            // disk. Search walks still prune them for speed, but the FILES
+            // watcher and Git refresh must not classify paths by name.
             if !show_hidden && name.starts_with('.') {
                 continue;
             }

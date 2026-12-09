@@ -542,6 +542,27 @@ impl TerminalPane {
         }
     }
 
+    /// Whether closing this pane would terminate work the user started.
+    ///
+    /// Refresh a local process tree at the moment of the close so a script
+    /// started within the watcher's polling interval is not missed. SSH panes
+    /// use their latest asynchronous probe result; if that probe could not
+    /// observe the remote process table, an active Agent status is the
+    /// conservative fallback.
+    pub fn has_running_process(&self) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let activity = session.refresh_process_activity();
+        let meta = session.meta();
+        process_means_running(
+            activity,
+            meta.status,
+            meta.agent.is_some(),
+            self.exit.is_some(),
+        )
+    }
+
     pub fn set_visible(&mut self, visible: bool, _cx: &mut Context<Self>) {
         if self.visible == visible {
             return;
@@ -850,9 +871,33 @@ impl Render for TerminalPane {
     }
 }
 
+fn process_means_running(
+    activity: ProcessActivity,
+    status: SessionStatus,
+    has_agent: bool,
+    exited: bool,
+) -> bool {
+    if exited || status.is_terminal() {
+        return false;
+    }
+    if activity.observed {
+        return activity.is_running();
+    }
+    matches!(
+        status,
+        SessionStatus::Working
+            | SessionStatus::Thinking
+            | SessionStatus::Waiting
+            | SessionStatus::Blocked
+            | SessionStatus::Unknown
+    ) || (status == SessionStatus::Starting && has_agent)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{RemoteReconnect, resolved_title};
+    use super::{RemoteReconnect, process_means_running, resolved_title};
+    use cob_agent::SessionStatus;
+    use cob_session::ProcessActivity;
     use gpui_kit::SharedString;
 
     #[test]
@@ -871,5 +916,43 @@ mod tests {
         let custom = SharedString::from("build");
         assert_eq!(resolved_title(Some(&custom), &fallback), custom);
         assert_eq!(resolved_title(None, &fallback), fallback);
+    }
+
+    #[test]
+    fn running_descendants_protect_a_terminal_but_an_idle_shell_does_not() {
+        assert!(process_means_running(
+            ProcessActivity::observed(1),
+            SessionStatus::Idle,
+            false,
+            false
+        ));
+        assert!(!process_means_running(
+            ProcessActivity::observed(0),
+            SessionStatus::Working,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn an_unobserved_remote_falls_back_to_active_agent_status() {
+        assert!(process_means_running(
+            ProcessActivity::default(),
+            SessionStatus::Working,
+            true,
+            false
+        ));
+        assert!(!process_means_running(
+            ProcessActivity::default(),
+            SessionStatus::Idle,
+            true,
+            false
+        ));
+        assert!(!process_means_running(
+            ProcessActivity::observed(1),
+            SessionStatus::Exited,
+            true,
+            true
+        ));
     }
 }

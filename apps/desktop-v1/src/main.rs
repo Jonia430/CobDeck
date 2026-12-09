@@ -105,6 +105,9 @@ fn main() {
     }
     image_cache::prune(&image_cache::dir(), image_cache::MAX_AGE);
     gpui_kit::application()
+        // The desktop shell has no tray or background-session mode. Once its
+        // last window is gone, the process must not keep Codex/PTY trees alive.
+        .with_quit_mode(gpui_kit::QuitMode::LastWindowClosed)
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx: &mut App| {
             fonts::install(cx);
