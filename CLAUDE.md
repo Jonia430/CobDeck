@@ -23,8 +23,8 @@ powershell -ExecutionPolicy Bypass -File ./scripts/dev.ps1            # incremen
 powershell -ExecutionPolicy Bypass -File ./scripts/dev.ps1 -NoBuild   # relaunch the last binary
 powershell -ExecutionPolicy Bypass -File ./scripts/kit-dev.ps1        # build + launch the gpui-kit demo
 powershell -ExecutionPolicy Bypass -File ./scripts/kit-dev.ps1 -BuildOnly # build the gpui-kit demo only
-powershell -ExecutionPolicy Bypass -File ./scripts/v1-dev.ps1         # build + launch the 1.0 shell (apps/desktop-v1)
-powershell -ExecutionPolicy Bypass -File ./scripts/v1-dev.ps1 -BuildOnly # build the 1.0 shell only
+powershell -ExecutionPolicy Bypass -File ./scripts/dev.ps1             # build + launch the current 0.2.0 shell
+powershell -ExecutionPolicy Bypass -File ./scripts/build.ps1 -Release  # build the current 0.2.0 shell only
 powershell -ExecutionPolicy Bypass -File ./scripts/sign.ps1 -SelfSigned # sign an existing exe
 ```
 

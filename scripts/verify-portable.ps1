@@ -1,6 +1,6 @@
 # Verify that a CobDeck release exe only imports DLLs shipped by Windows.
 #
-#   .\scripts\verify-portable.ps1 -Exe target\release\cobdeck.exe
+#   .\scripts\verify-portable.ps1 -Exe target\release\cobdeck-v1.exe
 #
 # `build.ps1 -Release -Package` runs this before zipping. The allowlist keeps
 # the "copy the exe to a clean machine" promise honest: a future dependency
@@ -52,6 +52,7 @@ $allowedExact = @(
     'dwrite.dll',
     'dxgi.dll',
     'gdi32.dll',
+    'gdiplus.dll',
     'icuuc.dll',
     'imm32.dll',
     'kernel32.dll',

@@ -1,6 +1,6 @@
 # Build the CobDeck Windows installer with Inno Setup.
 #
-#   .\scripts\installer.ps1                 # package target\release\cobdeck.exe
+#   .\scripts\installer.ps1                 # package target\release\cobdeck-v1.exe
 #   .\scripts\installer.ps1 -Build          # release-build first, then package
 #   .\scripts\installer.ps1 -Sign           # sign the exe and the setup
 #   .\scripts\installer.ps1 -Sign -SelfSigned # development certificate
@@ -49,15 +49,15 @@ if ($Build) {
 }
 
 if ($Sign) {
-    $signArgs = @{ Path = (Join-Path $root 'target\release\cobdeck.exe') }
+    $signArgs = @{ Path = (Join-Path $root 'target\release\cobdeck-v1.exe') }
     if ($SelfSigned) { $signArgs.SelfSigned = $true }
     & (Join-Path $PSScriptRoot 'sign.ps1') @signArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-$exe = Join-Path $root 'target\release\cobdeck.exe'
+$exe = Join-Path $root 'target\release\cobdeck-v1.exe'
 if (-not (Test-Path $exe)) {
-    throw "target\release\cobdeck.exe is missing; run .\scripts\build.ps1 -Release first"
+    throw "target\release\cobdeck-v1.exe is missing; run .\scripts\build.ps1 -Release first"
 }
 
 if (-not $Iscc) {

@@ -43,7 +43,7 @@ C:\msys64\usr\bin\pacman.exe -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-b
 .\scripts\build.ps1 -Run      # 或 scripts\dev.ps1
 ```
 
-发布：`.\scripts\build.ps1 -Release`（单文件 exe）、`-Release -Package`（便携目录/ZIP）、`.\scripts\installer.ps1 -Build`（Inno Setup 安装包）。Linux/macOS 直接 `cargo run -p cobdeck`；完整依赖见 [docs/BUILD.md](docs/BUILD.md)。
+发布 0.2.0（gpui-kit 壳）：`.\scripts\build.ps1 -Release -Package`，产物在 `target\dist\CobDeck-win64-0.2.0.zip`；完整依赖见 [docs/BUILD.md](docs/BUILD.md)。
 
 测试：`cargo test --workspace`（`scripts/test.ps1` 还会跑 crate 边界检查）。
 

@@ -26,6 +26,7 @@
 #define AppName "CobDeck"
 #define AppPublisher "CobDeck contributors"
 #define AppExeName "cobdeck.exe"
+#define AppSourceExeName "cobdeck-v1.exe"
 #define RepoRoot ".."
 
 [Setup]
@@ -91,7 +92,7 @@ chinesesimplified.DeleteConfig=是否同时删除 CobDeck 的设置、工作区�
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "{#RepoRoot}\target\release\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RepoRoot}\target\release\{#AppSourceExeName}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
 ; Vendored ConPTY host (Microsoft, MIT): portable-pty prefers it over the
 ; inbox host, which drops cursor moves made while a program hides the cursor.
 Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\x64\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -117,7 +118,7 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(
 
 [Code]
 const
-  AppDataDir = 'cobdeck';
+  AppDataDir = 'cobdeck-v1';
 
 function SystemDllPresent(const FileName: String): Boolean;
 begin

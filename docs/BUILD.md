@@ -28,9 +28,10 @@
    - 把 MinGW 加入 `PATH`，设置 `CC` / `DLLTOOL`；
    - 把 `TEMP` 指到 `target\tmp`（cc-rs 在部分 Windows 账户下会拒绝写用户 Temp）；
    - 把 `libktmw32.a` 复制进 Rust GNU sysroot（GPUI 依赖的 `windows` crate 需要它）；
-   - 调用 `cargo build -p cobdeck`。
+   - 调用 `cargo build -p cobdeck-v1 --bin cobdeck-v1`，并默认启用 `cob-session/vt-ghostty`。
 
-   运行日志写在状态目录里：仓库构建是 `target\debug\.cobdeck\cobdeck.log`；程序目录不可写时（例如装在 `Program Files`）退回 `%LOCALAPPDATA%\cobdeck\cobdeck.log`。
+   脚本开发运行默认把 0.2.0 状态写到 `target\v1-state`，日志是
+   `target\v1-state\cobdeck-v1.log`；可用 `COBDECK_V1_STATE_DIR` 覆盖。
 
    **改代码后快速看效果**：用 `dev.ps1`，它复用同一套环境，直接 `cargo run`（只重编改动过的 crate，不会整包重来）：
    ```powershell
@@ -47,7 +48,7 @@
    $env:CC = "gcc"
    $env:DLLTOOL = "dlltool"
    $env:TEMP = "$PWD\target\tmp"; $env:TMP = $env:TEMP
-   cargo run -p cobdeck
+   cargo run -p cobdeck-v1
    ```
 
 ## 可选：给 exe 签名
@@ -55,7 +56,7 @@
 ```powershell
 .\scripts\sign.ps1 -SelfSigned              # 开发用自签名证书（CN=CobDeck Dev）
 .\scripts\sign.ps1 -Pfx .\certs\cobdeck.pfx # CA 签发的证书，会提示输入密码
-.\scripts\build.ps1 -Release -Sign          # 构建后自动签 target\release\cobdeck.exe
+.\scripts\build.ps1 -Release -Sign          # 构建后自动签 target\release\cobdeck-v1.exe
 ```
 
 签名只证明“谁构建的、文件没被改过”，**不等于**能跳过 SmartScreen：SmartScreen 的信誉是另一套机制，只认受公开信任的 CA 签发、且已有下载信誉的证书（EV 证书建立信誉最快）。所以自签名证书照样会弹“Windows 已保护你的电脑”。开发机上要消掉这个提示，只能关闭 Windows 安全中心 → 应用和浏览器控制 → 基于声誉的保护里的“检查应用和文件”，或者从终端启动 exe（不经过 Explorer 的 SmartScreen 检查）。证书文件（`*.pfx`、`*.cer`、`certs/`）已在 `.gitignore` 里，私钥不要提交。
@@ -74,7 +75,7 @@ Unblock-File .\\CobDeck.exe          # 或在资源管理器里：属性 → 解
 
 ```powershell
 rustup default stable-x86_64-pc-windows-msvc
-cargo run -p cobdeck
+cargo run -p cobdeck-v1
 ```
 
 MSVC 路径不需要 `dlltool`、`libktmw32` 补丁和 MinGW 环境；`scripts/build.ps1` 检测到 MSVC 时会跳过这些步骤。
@@ -82,7 +83,7 @@ MSVC 路径不需要 `dlltool`、`libktmw32` 补丁和 MinGW 环境；`scripts/b
 ## Linux / macOS
 
 ```bash
-cargo run -p cobdeck
+cargo run -p cobdeck-v1
 ```
 
 - Linux 需要 X11/Wayland 开发库与显卡驱动（GPUI 的 Linux 后端）；
@@ -151,7 +152,7 @@ cargo test --workspace
 
 ```powershell
 .\scripts\build.ps1 -Release
-# 产物：target\release\cobdeck.exe
+# 产物：target\release\cobdeck-v1.exe
 # 同时复制：target\release\conpty.dll、target\release\OpenConsole.exe
 ```
 
@@ -184,14 +185,14 @@ cargo test --workspace
 .\scripts\test.ps1 -Package cob-term -Ghostty  # 显式给单包开 feature
 ```
 
-`vendor/libghostty-vt/1.0.1/x86_64-windows-gnu/` 是官方预编译的 Windows GNU 静态库（MIT，`SHA256SUMS` 锁定）。**libghostty-vt 现在是默认内核**（`apps/desktop` 的 `default` feature）；打包默认复制 `LICENSES\libghostty-vt.txt` 并在 `PORTABLE.txt` 里注明。`-Alacritty`（或 `--no-default-features`）切回 alacritty_terminal。其他目标（MSVC、Linux、macOS）没有 vendored 库时，`build.rs` 会打一条构建警告并自动回退 alacritty；要让它们也用 Ghostty，用 Zig 构建库并设置 `COBDECK_GHOSTTY_LIB_DIR`。背景与已知差距见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)、[LIBGHOSTTY-VT-TODO.md](LIBGHOSTTY-VT-TODO.md)。
+`vendor/libghostty-vt/1.0.1/x86_64-windows-gnu/` 是官方预编译的 Windows GNU 静态库（MIT，`SHA256SUMS` 锁定）。0.2.0 构建脚本默认启用 `cob-session/vt-ghostty`，并默认复制 `LICENSES\libghostty-vt.txt`、在 `PORTABLE.txt` 里注明。`-Alacritty` 切回 alacritty_terminal。其他目标（MSVC、Linux、macOS）没有 vendored 库时，`build.rs` 会打一条构建警告并自动回退 alacritty；要让它们也用 Ghostty，用 Zig 构建库并设置 `COBDECK_GHOSTTY_LIB_DIR`。背景与已知差距见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)、[LIBGHOSTTY-VT-TODO.md](LIBGHOSTTY-VT-TODO.md)。
 
 `-Package` 会调用 `scripts/verify-portable.ps1` 检查导入表：只允许 Windows 10/11 自带的系统 DLL，出现 `libgcc_s_seh-1.dll`、`libstdc++-6.dll`、`libwinpthread-1.dll`、`VCRUNTIME140.dll` 等非系统依赖时直接失败；同时检查 exe 中没有泄漏 `src/platform/windows/shaders.hlsl` 构建路径。`conpty.dll` 是运行时按名字加载的（不在导入表里），由发布脚本单独复制。目标机器只需要 Windows 10/11 x64 和可用的 Direct3D 11 显卡驱动，不需要安装 VC++ 运行库、.NET、WebView2、MinGW 运行时或本项目的构建输出。可选工具只有 `git.exe`（GIT 面板）和 PowerShell/CMD（本地 shell）。
 
 安装包：
 
 ```powershell
-.\scripts\installer.ps1                  # 用 target\release\cobdeck.exe 打包
+.\scripts\installer.ps1                  # 用 target\release\cobdeck-v1.exe 打包
 .\scripts\installer.ps1 -Build -Sign     # 先 release 构建并签名
 # 产物：target\dist\CobDeck-Setup-<version>-x64.exe
 ```
@@ -204,4 +205,4 @@ cargo test --workspace
 
 脚本会校验 SemVer，更新工作区版本并刷新 `Cargo.lock`。所有 crate 用 `version.workspace = true` 自动继承，「设置 → 关于」的 `cob_brand::VERSION` 来自编译期的 `CARGO_PKG_VERSION`，`Cargo.lock` 不要手改。`scripts/installer.ps1` 读取同一个值并通过 `/DAppVersion` 传给 Inno Setup；`installer/cobdeck.iss` 不保存任何版本字面量，直接用 ISCC 编译会报错并提示通过该脚本打包。`scripts/build.ps1 -Package` 也用同一个值命名 `target\dist\CobDeck-win64-<版本号>`。
 
-> 当前 release 的 `CobDeck.exe` 约 **30 MB**（含内嵌字体、图标和 shader 字节码；2026-11-09 起不再内置约 11 MB 的 Starship，体积相应减少）；首次启动的内存占用没有重新基准测试。exe 默认未签名，SmartScreen 可能对下载副本提示；正式分发前用 `-Sign` 或受信任证书签名。
+> 当前 0.2.0 release 的 `CobDeck.exe` 约 **46 MB**（含内嵌字体、语法高亮数据、图标和 shader 字节码）；首次启动的内存占用没有重新基准测试。exe 默认未签名，SmartScreen 可能对下载副本提示；正式分发前用 `-Sign` 或受信任证书签名。

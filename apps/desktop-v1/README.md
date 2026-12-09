@@ -7,15 +7,16 @@ CobDeck 1.0 的第一版实现：**真实**的本地终端工作区，界面全�
 ## 运行
 
 ```powershell
-.\scripts\v1-dev.ps1                 # 增量编译并启动（状态写到 target\v1-state）
-.\scripts\v1-dev.ps1 -BuildOnly      # 只编译
-.\scripts\v1-dev.ps1 -Release        # release 编译并启动
-.\scripts\v1-dev.ps1 -NoBuild        # 启动上一次的二进制
-.\scripts\v1-dev.ps1 -StateDir D:\tmp\v1  # 指定 1.0 状态目录
+.\scripts\dev.ps1                    # 增量编译并启动（状态写到 target\v1-state）
+.\scripts\dev.ps1 -Release           # release 编译并启动
+.\scripts\dev.ps1 -NoBuild           # 启动上一次的二进制
+.\scripts\build.ps1 -Release         # 只构建 release EXE
+.\scripts\build.ps1 -Release -Package # 构建便携目录和 ZIP
 ```
 
-也可以直接运行 `target\debug\cobdeck-v1.exe`。状态目录默认是
-`%APPDATA%\cobdeck-v1`，可用 `COBDECK_V1_STATE_DIR` 覆盖；它和 0.x 的
+也可以直接运行 `target\debug\cobdeck-v1.exe`。脚本开发运行默认把状态写到
+`target\v1-state`；直接运行 EXE 时默认使用 `%APPDATA%\cobdeck-v1`，两种情况都可用
+`COBDECK_V1_STATE_DIR` 覆盖；它和 0.x 的
 `.cobdeck` 完全隔离，不会改写现有安装的 `state.json` / `settings.json`。
 
 ## 第一版已经实现
