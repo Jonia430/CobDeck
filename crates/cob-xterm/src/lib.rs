@@ -37,7 +37,8 @@ const SEARCH_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_m
 use cob_terminal_ui::{
     ScrollbarBase, Selection, TerminalElement, TerminalPaintCache, caret_move,
     copyable_selection_text, grid_size, link_at, match_scroll_offset, metrics, pane_is_measurable,
-    scrollbar_hit, scrollbar_offset, scrollbar_thumb, selected_text, selection_for_match,
+    scrollbar_hit, scrollbar_offset, scrollbar_thumb, selected_text, selection_for_click,
+    selection_for_match,
 };
 
 type PendingBounds = Arc<Mutex<Option<(Bounds<Pixels>, f32, f32)>>>;
@@ -1961,18 +1962,20 @@ impl TerminalView {
             self.selecting = false;
             return;
         }
-        self.selection = Some(Selection {
-            start: (
-                Selection::viewport_row(row, display_offset, history_size),
+        self.selection = self.frame.as_ref().and_then(|frame| {
+            selection_for_click(
+                frame,
+                row,
                 col,
-            ),
-            end: (
-                Selection::viewport_row(row, display_offset, history_size),
-                col,
-            ),
+                event.click_count,
+                display_offset,
+                history_size,
+            )
         });
-        self.selecting = true;
-        cx.notify();
+        self.selecting = self.selection.is_some();
+        if self.selection.is_some() {
+            cx.notify();
+        }
     }
 
     fn on_mouse_move(

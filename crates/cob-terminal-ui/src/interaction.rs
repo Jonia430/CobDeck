@@ -234,20 +234,67 @@ fn cell_class(frame: &Frame, row: usize, col: usize) -> CellClass {
     }
     if text.chars().all(char::is_whitespace) {
         CellClass::Blank
-    } else if text.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+    } else if text
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '/' | '\\' | '.' | '-' | '~' | '+'))
+    {
         CellClass::Word
     } else {
         CellClass::Punctuation
     }
 }
 
+fn quote_bounds(frame: &Frame, row: usize, col: usize) -> Option<(usize, usize)> {
+    let clicked = frame.cell(row, col)?.text();
+    if clicked == "'" || clicked == "\"" {
+        let quote = clicked.as_str();
+        if let Some(end) = ((col + 1)..frame.cols as usize).find(|&cursor| {
+            frame
+                .cell(row, cursor)
+                .is_some_and(|cell| cell.text() == quote)
+        }) {
+            return (col + 1 < end).then_some((col + 1, end - 1));
+        }
+        if let Some(start) = (0..col).rev().find(|&cursor| {
+            frame
+                .cell(row, cursor)
+                .is_some_and(|cell| cell.text() == quote)
+        }) {
+            return (start + 1 < col).then_some((start + 1, col - 1));
+        }
+    }
+    for quote in ["'", "\""] {
+        let start = (0..col).rev().find(|&cursor| {
+            frame
+                .cell(row, cursor)
+                .is_some_and(|cell| cell.text() == quote)
+        });
+        let end = ((col + 1)..frame.cols as usize).find(|&cursor| {
+            frame
+                .cell(row, cursor)
+                .is_some_and(|cell| cell.text() == quote)
+        });
+        if let (Some(start), Some(end)) = (start, end)
+            && start < col
+            && col < end
+        {
+            return Some((start + 1, end - 1));
+        }
+    }
+    None
+}
+
 /// Inclusive column range of the word or punctuation run around `col`.
 ///
 /// Double-click uses this; a wide glyph's spacer resolves to the glyph's
-/// class, so clicking either half selects the same word.
+/// class, so clicking either half selects the same word. Path symbols
+/// (`/ . _ - ~ + \`) stay inside a word; whitespace is the ordinary delimiter.
 pub fn word_bounds(frame: &Frame, row: usize, col: usize) -> Option<(usize, usize)> {
     if row >= frame.rows as usize || col >= frame.cols as usize {
         return None;
+    }
+    if let Some(bounds) = quote_bounds(frame, row, col) {
+        return Some(bounds);
     }
     let class = cell_class(frame, row, col);
     let cols = frame.cols as usize;
@@ -262,9 +309,55 @@ pub fn word_bounds(frame: &Frame, row: usize, col: usize) -> Option<(usize, usiz
     Some((start, end))
 }
 
-/// Inclusive column range of a whole visual row, used by triple-click.
-pub fn line_bounds(frame: &Frame, row: usize) -> Option<(usize, usize)> {
-    (row < frame.rows as usize && frame.cols > 0).then(|| (0, frame.cols as usize - 1))
+/// Inclusive viewport bounds of the logical line containing `row`.
+///
+/// Triple-click uses this so a line that soft-wraps across several visual rows
+/// is selected as one line.
+pub fn logical_line_bounds(frame: &Frame, row: usize) -> Option<((usize, usize), (usize, usize))> {
+    if row >= frame.rows as usize || frame.cols == 0 {
+        return None;
+    }
+    let mut first = row;
+    while first > 0 && frame.row_wraps(first - 1) {
+        first -= 1;
+    }
+    let mut last = row;
+    while last + 1 < frame.rows as usize && frame.row_wraps(last) {
+        last += 1;
+    }
+    Some(((first, 0), (last, frame.cols as usize - 1)))
+}
+
+/// Scrollback-stable selection produced by a terminal click gesture.
+///
+/// One click selects a cell, two select a word/punctuation run, and three or
+/// more select the complete logical line across soft wraps.
+pub fn selection_for_click(
+    frame: &Frame,
+    row: usize,
+    col: usize,
+    click_count: usize,
+    display_offset: usize,
+    history_size: usize,
+) -> Option<Selection> {
+    let (start, end) = match click_count {
+        0 | 1 => ((row, col), (row, col)),
+        2 => {
+            let (start, end) = word_bounds(frame, row, col)?;
+            ((row, start), (row, end))
+        }
+        _ => logical_line_bounds(frame, row)?,
+    };
+    Some(Selection {
+        start: (
+            Selection::viewport_row(start.0, display_offset, history_size),
+            start.1,
+        ),
+        end: (
+            Selection::viewport_row(end.0, display_offset, history_size),
+            end.1,
+        ),
+    })
 }
 
 /// Scrollback-stable selection for a match at the given display offset, or
@@ -457,20 +550,101 @@ mod tests {
 
     #[test]
     fn word_bounds_selects_a_runs_of_the_same_class() {
-        let frame = frame_with(&["hello world", "a+b  cd"]);
+        let frame = frame_with(&["hello world", "a+b,  cd"]);
         assert_eq!(word_bounds(&frame, 0, 1), Some((0, 4)));
         assert_eq!(word_bounds(&frame, 0, 7), Some((6, 10)));
-        // Punctuation is selected as its own run instead of swallowing the
-        // neighbouring words.
-        assert_eq!(word_bounds(&frame, 1, 1), Some((1, 1)));
-        assert_eq!(word_bounds(&frame, 1, 0), Some((0, 0)));
+        // Path/operator symbols stay part of the surrounding word.
+        assert_eq!(word_bounds(&frame, 1, 1), Some((0, 2)));
+        assert_eq!(word_bounds(&frame, 1, 0), Some((0, 2)));
+        // Ordinary punctuation still forms its own run.
+        assert_eq!(word_bounds(&frame, 1, 3), Some((3, 3)));
     }
 
     #[test]
-    fn line_bounds_covers_the_whole_visual_row() {
-        let frame = frame_with(&["hello"]);
-        assert_eq!(line_bounds(&frame, 0), Some((0, 4)));
-        assert_eq!(line_bounds(&frame, 9), None);
+    fn word_bounds_selects_quoted_paths_without_the_quotes() {
+        let path = "vcom/snicannjconklds/sancmsam/nsainix.txt";
+        let quoted = format!("'{path}'");
+        let frame = frame_with(&[quoted.as_str()]);
+        assert_eq!(word_bounds(&frame, 0, 8), Some((1, path.len())));
+        assert_eq!(
+            selected_text(
+                &frame,
+                Selection {
+                    start: (0, 1),
+                    end: (0, path.len()),
+                }
+            )
+            .as_deref(),
+            Some(path)
+        );
+
+        let double_quoted = format!("\"{path}\"");
+        let frame = frame_with(&[double_quoted.as_str()]);
+        assert_eq!(word_bounds(&frame, 0, 8), Some((1, path.len())));
+    }
+
+    #[test]
+    fn word_bounds_keeps_unquoted_paths_whole() {
+        let path = "vcom/snicannjconklds/sancmsam/nsainix.txt";
+        let frame = frame_with(&[path]);
+        assert_eq!(word_bounds(&frame, 0, 8), Some((0, path.len() - 1)));
+
+        let token = "a/b.c_d-e~f+g\\h";
+        let frame = frame_with(&[token]);
+        assert_eq!(word_bounds(&frame, 0, 7), Some((0, token.len() - 1)));
+
+        let frame = frame_with(&["a:@%#?=&b"]);
+        assert_eq!(
+            word_bounds(&frame, 0, 2),
+            Some((1, 7)),
+            "unspecified symbols remain ordinary punctuation"
+        );
+    }
+
+    #[test]
+    fn logical_line_bounds_follow_soft_wraps() {
+        let mut frame = frame_with(&["hello", "world", "next"]);
+        frame.wrapped_rows[0] = true;
+        assert_eq!(logical_line_bounds(&frame, 0), Some(((0, 0), (1, 4))));
+        assert_eq!(logical_line_bounds(&frame, 1), Some(((0, 0), (1, 4))));
+        assert_eq!(logical_line_bounds(&frame, 2), Some(((2, 0), (2, 4))));
+        assert_eq!(logical_line_bounds(&frame, 9), None);
+    }
+
+    #[test]
+    fn click_gestures_select_cell_word_and_logical_line() {
+        let mut frame = frame_with(&["hello", "world", "next"]);
+        frame.wrapped_rows[0] = true;
+
+        assert_eq!(
+            selection_for_click(&frame, 0, 1, 1, 0, 0),
+            Some(Selection {
+                start: (0, 1),
+                end: (0, 1),
+            })
+        );
+        assert_eq!(
+            selection_for_click(&frame, 2, 2, 2, 0, 0),
+            Some(Selection {
+                start: (2, 0),
+                end: (2, 3),
+            })
+        );
+        let line = selection_for_click(&frame, 1, 2, 3, 0, 0).expect("logical line");
+        assert_eq!(
+            selected_text(&frame, line).as_deref(),
+            Some("helloworld"),
+            "triple-click selects the complete soft-wrapped logical line"
+        );
+
+        // Viewport rows are converted back to scrollback-stable coordinates.
+        assert_eq!(
+            selection_for_click(&frame, 0, 1, 1, 5, 10),
+            Some(Selection {
+                start: (5, 1),
+                end: (5, 1),
+            })
+        );
     }
 
     #[test]
