@@ -5,7 +5,7 @@
 //! makes fast output and live window resizing safe: there is exactly one
 //! writer to the terminal state.
 
-use crate::color::Rgb;
+use crate::color::{Palette, Rgb};
 use alacritty_terminal::term::TermMode;
 
 /// Per-cell SGR attributes that affect painting.
@@ -202,6 +202,56 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Follow a palette change for a TUI that cached the terminal's default
+    /// foreground and background at startup.
+    ///
+    /// Codex 0.175 keeps that startup palette for the lifetime of its TUI. Its
+    /// monochrome chrome is emitted as truecolor mixes of the cached defaults,
+    /// so changing only [`crate::Palette`] leaves the composer on the old
+    /// surface while default foreground cells already take the new text
+    /// colour. Map only neutral colours near the old foreground/background
+    /// axis; saturated syntax accents are left untouched.
+    pub fn remap_cached_terminal_palette(&mut self, source: &Palette, target: &Palette) {
+        if source.foreground == target.foreground && source.background == target.background {
+            return;
+        }
+
+        for cell in &mut self.cells {
+            if !cell.bg_default {
+                cell.bg = remap_cached_axis_color(
+                    cell.bg,
+                    source.background,
+                    source.foreground,
+                    target.background,
+                    target.foreground,
+                );
+            }
+            if !matches!(
+                cell.fg,
+                colour if colour == target.foreground
+                    || colour == target.bright_foreground
+                    || colour == target.dim_foreground
+            ) {
+                cell.fg = remap_cached_axis_color(
+                    cell.fg,
+                    source.background,
+                    source.foreground,
+                    target.background,
+                    target.foreground,
+                );
+            }
+            if let Some(colour) = cell.style.underline_color {
+                cell.style.underline_color = Some(remap_cached_axis_color(
+                    colour,
+                    source.background,
+                    source.foreground,
+                    target.background,
+                    target.foreground,
+                ));
+            }
+        }
+    }
+
     pub fn empty(cols: u16, rows: u16) -> Self {
         Self {
             cols,
@@ -325,6 +375,65 @@ impl Frame {
     }
 }
 
+/// Map a cached truecolor within the old theme's neutral fg/bg axis onto the
+/// same position in the new theme. A generous perpendicular limit keeps soft
+/// grey title/border colours, while saturated accents fall through unchanged.
+fn remap_cached_axis_color(
+    colour: Rgb,
+    source_bg: Rgb,
+    source_fg: Rgb,
+    target_bg: Rgb,
+    target_fg: Rgb,
+) -> Rgb {
+    const MAX_AXIS_DISTANCE: f32 = 48.0;
+
+    let axis = [
+        source_fg.r as f32 - source_bg.r as f32,
+        source_fg.g as f32 - source_bg.g as f32,
+        source_fg.b as f32 - source_bg.b as f32,
+    ];
+    let norm = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+    if norm < 1.0 {
+        return colour;
+    }
+    let relative = [
+        colour.r as f32 - source_bg.r as f32,
+        colour.g as f32 - source_bg.g as f32,
+        colour.b as f32 - source_bg.b as f32,
+    ];
+    let amount = (relative[0] * axis[0] + relative[1] * axis[1] + relative[2] * axis[2]) / norm;
+    if !(-0.05..=1.05).contains(&amount) {
+        return colour;
+    }
+    let projected = [
+        source_bg.r as f32 + axis[0] * amount,
+        source_bg.g as f32 + axis[1] * amount,
+        source_bg.b as f32 + axis[2] * amount,
+    ];
+    let distance = [
+        colour.r as f32 - projected[0],
+        colour.g as f32 - projected[1],
+        colour.b as f32 - projected[2],
+    ];
+    let distance =
+        (distance[0] * distance[0] + distance[1] * distance[1] + distance[2] * distance[2]).sqrt();
+    if distance > MAX_AXIS_DISTANCE {
+        return colour;
+    }
+
+    let amount = amount.clamp(0.0, 1.0);
+    let channel = |background: u8, foreground: u8| {
+        (background as f32 + (foreground as f32 - background as f32) * amount)
+            .clamp(0.0, 255.0)
+            .round() as u8
+    };
+    Rgb::new(
+        channel(target_bg.r, target_fg.r),
+        channel(target_bg.g, target_fg.g),
+        channel(target_bg.b, target_fg.b),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,5 +516,48 @@ mod tests {
         after.wrapped_rows[0] = false;
 
         assert!(before.shows_same_picture(&after));
+    }
+
+    #[test]
+    fn cached_codex_grays_follow_a_scheme_switch_without_touching_accents() {
+        let source = Palette {
+            background: Rgb::new(11, 10, 17),
+            foreground: Rgb::new(241, 236, 247),
+            ..Palette::default()
+        };
+        let target = Palette {
+            background: Rgb::new(246, 241, 232),
+            foreground: Rgb::new(56, 58, 66),
+            ..Palette::default()
+        };
+        let mut frame = Frame::empty(3, 1);
+
+        // Codex's composer fill is a small monochrome lift from the cached
+        // background. Default text has already resolved to the new foreground.
+        frame.cells[0].bg = Rgb::new(31, 30, 36);
+        frame.cells[0].bg_default = false;
+        frame.cells[0].fg = target.foreground;
+        // Secondary chrome is a mix toward the cached foreground.
+        frame.cells[1].fg = Rgb::new(178, 174, 186);
+        frame.cells[1].bg = target.background;
+        frame.cells[1].bg_default = true;
+        // A syntax accent is not terminal-default-derived and must survive.
+        frame.cells[2].fg = Rgb::new(217, 119, 87);
+        frame.cells[2].bg = Rgb::new(31, 30, 36);
+        frame.cells[2].bg_default = false;
+
+        frame.remap_cached_terminal_palette(&source, &target);
+
+        assert!(
+            frame.cells[0].bg.r > 220,
+            "the cached dark fill stayed dark"
+        );
+        assert_eq!(frame.cells[0].fg, target.foreground);
+        assert!(
+            frame.cells[1].fg.r < 150,
+            "secondary chrome did not follow the light foreground"
+        );
+        assert_eq!(frame.cells[2].fg, Rgb::new(217, 119, 87));
+        assert!(frame.cells[2].bg.r > 220);
     }
 }
