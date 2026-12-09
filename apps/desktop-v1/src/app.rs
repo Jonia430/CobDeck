@@ -71,7 +71,8 @@ use crate::remote::{RemoteWindow, SshFormAuth, SshFormData, expand_remote_tilde}
 use crate::search_model::{ContentFileRow, SearchMode, group_search_hits, hit_count};
 use crate::terminal_pane::{PaneEvent, TerminalPane};
 use crate::tool_panel::{
-    FilesToolData, GitToolCommit, GitToolData, GitToolFile, SearchToolData, ToolPanel,
+    FilesGitData, FilesGitFile, FilesToolData, GitToolCommit, GitToolData, GitToolFile,
+    SearchToolData, ToolPanel,
 };
 use crate::ui::motion::{StatusMotion, reduced_motion, software_renderer};
 use crate::ui::password_toggle::PasswordToggle;
@@ -1226,6 +1227,8 @@ static LAYOUT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 struct GitFileRow {
     path: String,
     code: char,
+    /// The compact FILES marker (`M`, `A`, `U`, ...), matching 0.1.
+    label: char,
     orig_path: Option<String>,
     /// The row belongs to the staged section (`git diff --cached`) rather than
     /// the working-tree section.
@@ -1239,6 +1242,8 @@ struct GitInfo {
     behind: u32,
     commits: Vec<GitCommit>,
     files: Vec<GitFileRow>,
+    /// Paths Git reports as ignored. Directories keep Git's trailing slash.
+    ignored: Vec<String>,
     error: Option<SharedString>,
 }
 
@@ -1251,6 +1256,7 @@ impl Default for GitInfo {
             behind: 0,
             commits: Vec::new(),
             files: Vec::new(),
+            ignored: Vec::new(),
             error: None,
         }
     }
@@ -1299,18 +1305,21 @@ impl GitInfo {
                     let staged = file.staged.then(|| GitFileRow {
                         path: file.path.clone(),
                         code: if conflict { '!' } else { file.index },
+                        label: file.label.chars().next().unwrap_or('M'),
                         orig_path: file.orig_path.clone(),
                         staged: true,
                     });
                     let unstaged = file.unstaged.then(|| GitFileRow {
                         path: file.path.clone(),
                         code: if conflict { '!' } else { file.worktree },
+                        label: file.label.chars().next().unwrap_or('M'),
                         orig_path: file.orig_path.clone(),
                         staged: false,
                     });
                     staged.into_iter().chain(unstaged)
                 })
                 .collect(),
+            ignored: status.ignored,
             error: None,
         }
     }
@@ -1724,7 +1733,7 @@ impl Space {
         let mut children = HashMap::new();
         let mut dirs = HashSet::new();
         if let Backend::Local(fs) = &backend
-            && let Ok(listing) = fs.list("", false)
+            && let Ok(listing) = fs.list("", cx.global::<Prefs>().show_hidden_files)
         {
             for entry in &listing.entries {
                 if entry.kind == EntryKind::Dir {
@@ -3731,6 +3740,9 @@ impl DeckApp {
         self.active_ws = id.to_string();
         self.save_workspaces();
         self.ensure_space(id, window, cx);
+        let files_unloaded = self
+            .current_space()
+            .is_some_and(|space| !space.files.children.contains_key(""));
         // A disconnected remote host has no space and must not open a tab; its
         // saved layout is replayed after the reconnect.
         let needs_tab = self
@@ -3749,6 +3761,9 @@ impl DeckApp {
         {
             let ws_id = self.active_ws.clone();
             self.connect_remote_backend(ws_id, root, window, cx);
+        }
+        if files_unloaded {
+            self.reload_files(window, cx);
         }
         // Visiting a workspace acknowledges every finished turn in it, the way
         // 0.x treats a workspace visit; the visible pane is acknowledged again
@@ -3854,6 +3869,7 @@ impl DeckApp {
         // which panics on GPUI's executor (no Tokio reactor). The connect runs
         // on the process runtime and only its result comes back here.
         let connect_root = root.clone();
+        let show_hidden_files = cx.global::<Prefs>().show_hidden_files;
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
             let _ = tx
@@ -3885,7 +3901,7 @@ impl DeckApp {
                     return;
                 }
             };
-            let listing = backend.list("", false).resolve().await;
+            let listing = backend.list("", show_hidden_files).resolve().await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.host_generation != host_generation {
                     return;
@@ -5837,6 +5853,30 @@ impl DeckApp {
 
     // -- FILES -----------------------------------------------------------
 
+    /// Toggle hidden entries for the FILES tree and refresh every loaded tree
+    /// so the choice applies immediately. The preference is persisted.
+    pub(crate) fn toggle_hidden_files(
+        &mut self,
+        ws_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_ws != ws_id {
+            return;
+        }
+        prefs::update(cx, |prefs| {
+            prefs.show_hidden_files = !prefs.show_hidden_files;
+        });
+        for space in self.spaces.values_mut() {
+            space.files.children.clear();
+            space.files.dirs.clear();
+            space.files.rebuild(cx);
+        }
+        self.reload_files(window, cx);
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
     fn reload_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let skip = self
             .current_space()
@@ -5856,8 +5896,9 @@ impl DeckApp {
         };
         let ws_id = self.active_ws.clone();
         let host_generation = self.host_generation;
+        let show_hidden_files = cx.global::<Prefs>().show_hidden_files;
         cx.spawn_in(window, async move |this, cx| {
-            let result = backend.list("", false).resolve().await;
+            let result = backend.list("", show_hidden_files).resolve().await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.host_generation != host_generation {
                     return;
@@ -5937,8 +5978,9 @@ impl DeckApp {
             return;
         };
         let host_generation = self.host_generation;
+        let show_hidden_files = cx.global::<Prefs>().show_hidden_files;
         cx.spawn_in(window, async move |this, cx| {
-            let result = backend.list(&path, false).resolve().await;
+            let result = backend.list(&path, show_hidden_files).resolve().await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.host_generation != host_generation {
                     return;
@@ -11378,6 +11420,20 @@ impl DeckApp {
                 .last()
                 .map(|undo| SharedString::from(undo.label.clone())),
             remote: space.is_remote(),
+            git: FilesGitData {
+                repository: space.git.repo,
+                files: space
+                    .git
+                    .files
+                    .iter()
+                    .map(|file| FilesGitFile {
+                        path: file.path.clone(),
+                        label: file.label,
+                    })
+                    .collect(),
+                ignored: space.git.ignored.clone(),
+            },
+            show_hidden: cx.global::<Prefs>().show_hidden_files,
         };
         let search = SearchToolData {
             ws_id: self.active_ws.clone(),

@@ -4,7 +4,7 @@
 //! and reaches the shell through a weak handle only from input handlers, which
 //! keeps DockArea's child rendering outside the root entity's active update.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use cob_fs::FindHit;
 use gpui_kit::component::{
@@ -49,6 +49,113 @@ pub(crate) struct FilesToolData {
     /// This workspace's backend is SFTP; drags and clipboard entries from the
     /// other backend are refused by the shell.
     pub remote: bool,
+    /// The same Git snapshot as the GIT panel, reduced to the one-letter
+    /// decoration the file tree paints.
+    pub git: FilesGitData,
+    /// Whether dotfiles and dot-directories are listed.
+    pub show_hidden: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FilesGitData {
+    pub repository: bool,
+    pub files: Vec<FilesGitFile>,
+    pub ignored: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FilesGitFile {
+    pub path: String,
+    pub label: char,
+}
+
+#[derive(Default)]
+struct FilesGitIndex {
+    file_labels: HashMap<String, char>,
+    directory_labels: HashMap<String, char>,
+    ignored_exact: HashSet<String>,
+    ignored_directories: Vec<String>,
+}
+
+impl FilesGitIndex {
+    fn new(data: &FilesGitData) -> Self {
+        let mut index = Self::default();
+        if !data.repository {
+            return index;
+        }
+        for file in &data.files {
+            index.add_file_marker(file.path.clone(), file.label);
+            let mut parent = file.path.as_str();
+            while let Some((directory, _)) = parent.rsplit_once('/') {
+                index.add_directory_marker(directory.to_string(), file.label);
+                parent = directory;
+            }
+            index.add_directory_marker(String::new(), file.label);
+        }
+        for path in &data.ignored {
+            if let Some(directory) = path.strip_suffix('/') {
+                if !directory.is_empty() {
+                    index.ignored_directories.push(directory.to_string());
+                }
+            } else if !path.is_empty() {
+                index.ignored_exact.insert(path.clone());
+            }
+        }
+        index
+    }
+
+    fn add_file_marker(&mut self, path: String, label: char) {
+        Self::add_marker(&mut self.file_labels, path, label);
+    }
+
+    fn add_directory_marker(&mut self, path: String, label: char) {
+        Self::add_marker(&mut self.directory_labels, path, label);
+    }
+
+    fn add_marker(markers: &mut HashMap<String, char>, path: String, label: char) {
+        markers
+            .entry(path)
+            .and_modify(|current| {
+                if git_label_rank(label) < git_label_rank(*current) {
+                    *current = label;
+                }
+            })
+            .or_insert(label);
+    }
+
+    fn marker(&self, path: &str, is_dir: bool) -> Option<char> {
+        if is_dir {
+            self.directory_labels.get(path).copied()
+        } else {
+            self.file_labels.get(path).copied()
+        }
+    }
+
+    fn is_ignored(&self, path: &str) -> bool {
+        !path.is_empty()
+            && (self.ignored_exact.contains(path)
+                || self.ignored_directories.iter().any(|directory| {
+                    path == directory
+                        || path
+                            .strip_prefix(directory)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                }))
+    }
+}
+
+fn git_label_rank(label: char) -> u8 {
+    match label {
+        '!' => 0,
+        'D' => 1,
+        'M' => 2,
+        'T' => 3,
+        'R' => 4,
+        'C' => 5,
+        'A' => 6,
+        'U' => 7,
+        'I' => 8,
+        _ => 9,
+    }
 }
 
 #[derive(Clone)]
@@ -273,6 +380,8 @@ impl ToolPanel {
         let remote = data.remote;
         let clipboard = data.clipboard.clone();
         let undo_label = data.undo_label.clone();
+        let show_hidden = data.show_hidden;
+        let git = FilesGitIndex::new(&data.git);
 
         // The two closures below both need the row data; clone before moving
         // each into its closure.
@@ -314,6 +423,8 @@ impl ToolPanel {
                 // The tree's root row has the empty id; it is a directory even
                 // though only its children are listed in `dirs`.
                 let is_dir = path.is_empty() || row_dirs.contains(&path);
+                let ignored = git.is_ignored(&path);
+                let marker = git.marker(&path, is_dir);
                 let icon = if is_dir {
                     if entry.is_expanded() {
                         gpui_kit::assets::IconName::FolderOpen
@@ -325,10 +436,25 @@ impl ToolPanel {
                 } else {
                     gpui_kit::assets::IconName::FileText
                 };
-                let color = if is_dir {
+                let muted = cx.theme().muted_foreground;
+                let color = if ignored {
+                    muted
+                } else if is_dir {
                     cx.theme().primary
                 } else {
-                    cx.theme().muted_foreground
+                    muted
+                };
+                let text_color = if ignored {
+                    muted
+                } else {
+                    cx.theme().foreground
+                };
+                let marker_color = match marker {
+                    Some('A' | 'U') => cx.theme().success,
+                    Some('D' | '!') => cx.theme().danger,
+                    Some('M' | 'T') => cx.theme().warning,
+                    Some('R' | 'C') => cx.theme().accent,
+                    _ => muted,
                 };
                 let weak = row_weak.clone();
                 let ws_id = row_ws.clone();
@@ -357,7 +483,26 @@ impl ToolPanel {
                             .gap_2()
                             .items_center()
                             .child(Icon::new(icon).xsmall().text_color(color))
-                            .child(Label::new(entry.item().label.clone()).text_xs()),
+                            .child(
+                                Label::new(entry.item().label.clone())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_xs()
+                                    .text_color(text_color),
+                            )
+                            .when_some(marker, |this, marker| {
+                                this.child(
+                                    Label::new(marker.to_string())
+                                        .flex_shrink_0()
+                                        .w(px(12.0))
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(marker_color),
+                                )
+                            }),
                     )
                     .on_drag(drag, |drag, _, _, cx| {
                         cx.new(|_| FileDragGhost {
@@ -585,6 +730,25 @@ impl ToolPanel {
                             });
                         }),
                 );
+            }
+
+            {
+                let weak = menu_weak.clone();
+                let ws = menu_ws.clone();
+                let label = if show_hidden {
+                    format!("✓ {}", tr("显示隐藏文件"))
+                } else {
+                    tr("显示隐藏文件")
+                };
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    let weak = weak.clone();
+                    let ws = ws.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.toggle_hidden_files(&ws, window, cx);
+                        });
+                    });
+                }));
             }
 
             let _ = (window, cx);
@@ -1325,4 +1489,70 @@ fn has_code_extension(name: &str) -> bool {
                 | "ps1"
         )
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git_data(files: &[(&str, char)], ignored: &[&str]) -> FilesGitData {
+        FilesGitData {
+            repository: true,
+            files: files
+                .iter()
+                .map(|(path, label)| FilesGitFile {
+                    path: (*path).to_string(),
+                    label: *label,
+                })
+                .collect(),
+            ignored: ignored.iter().map(|path| (*path).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn files_show_one_letter_status_and_directories_aggregate_children() {
+        let index = FilesGitIndex::new(&git_data(
+            &[
+                ("src/main.rs", 'M'),
+                ("src/new.rs", 'U'),
+                ("src/deep/deleted.rs", 'D'),
+                ("src/conflict.rs", '!'),
+            ],
+            &[],
+        ));
+
+        assert_eq!(index.marker("src/main.rs", false), Some('M'));
+        assert_eq!(index.marker("src/new.rs", false), Some('U'));
+        assert_eq!(index.marker("src", true), Some('!'));
+        assert_eq!(index.marker("src/deep", true), Some('D'));
+        assert_eq!(index.marker("", true), Some('!'));
+        assert_eq!(index.marker("unchanged", false), None);
+    }
+
+    #[test]
+    fn ignored_directories_gray_their_descendants_but_not_siblings() {
+        let index = FilesGitIndex::new(&git_data(
+            &[],
+            &["target/", "debug.log", "packages/generated/"],
+        ));
+
+        assert!(index.is_ignored("target"));
+        assert!(index.is_ignored("target/debug/app.exe"));
+        assert!(index.is_ignored("debug.log"));
+        assert!(index.is_ignored("packages/generated"));
+        assert!(index.is_ignored("packages/generated/api.rs"));
+        assert!(!index.is_ignored("targets"));
+        assert!(!index.is_ignored("packages/source.rs"));
+    }
+
+    #[test]
+    fn a_non_repository_never_paints_git_state() {
+        let mut data = git_data(&[("src/main.rs", 'M')], &["target/"]);
+        data.repository = false;
+        let index = FilesGitIndex::new(&data);
+
+        assert_eq!(index.marker("src/main.rs", false), None);
+        assert_eq!(index.marker("src", true), None);
+        assert!(!index.is_ignored("target"));
+    }
 }

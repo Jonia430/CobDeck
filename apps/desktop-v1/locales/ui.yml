@@ -703,6 +703,9 @@ _version: 2
 "新建文件":
   en: "New file"
   zh-CN: "新建文件"
+"显示隐藏文件":
+  en: "Show Hidden Files"
+  zh-CN: "显示隐藏文件"
 "新建标签页":
   en: "New tab"
   zh-CN: "新建标签页"

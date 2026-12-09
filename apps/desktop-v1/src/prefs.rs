@@ -282,6 +282,9 @@ struct PersistedPrefs {
     /// Whether a connection made from a remote window joins that window.
     #[serde(default)]
     multi_host_window: bool,
+    /// Whether the FILES tree lists dotfiles and dot-directories.
+    #[serde(default = "default_true")]
+    show_hidden_files: bool,
     /// UI locale: `zh-CN` or `en`.
     #[serde(default = "default_language")]
     language: String,
@@ -362,6 +365,7 @@ impl Default for PersistedPrefs {
             agent_notifications: true,
             remember_ssh_sessions: true,
             multi_host_window: false,
+            show_hidden_files: true,
             language: default_language(),
             sidebar_workspaces_ratio: default_sidebar_workspaces_ratio(),
             window_width: None,
@@ -399,6 +403,8 @@ pub struct Prefs {
     pub remember_ssh_sessions: bool,
     /// Whether a connection made from a remote window joins that window.
     pub multi_host_window: bool,
+    /// Whether the FILES tree lists dotfiles and dot-directories.
+    pub show_hidden_files: bool,
     /// UI locale: `zh-CN` or `en`.
     pub language: String,
     /// Fraction of the left column occupied by the workspace section.
@@ -428,6 +434,7 @@ impl Default for Prefs {
             agent_notifications: true,
             remember_ssh_sessions: true,
             multi_host_window: false,
+            show_hidden_files: true,
             language: default_language(),
             sidebar_workspaces_ratio: default_sidebar_workspaces_ratio(),
             window_width: None,
@@ -649,6 +656,7 @@ fn load() -> Prefs {
         agent_notifications: persisted.agent_notifications,
         remember_ssh_sessions: persisted.remember_ssh_sessions,
         multi_host_window: persisted.multi_host_window,
+        show_hidden_files: persisted.show_hidden_files,
         language: crate::i18n::normalize(&persisted.language).to_string(),
         sidebar_workspaces_ratio: persisted
             .sidebar_workspaces_ratio
@@ -691,6 +699,7 @@ fn save(prefs: &Prefs) {
         agent_notifications: prefs.agent_notifications,
         remember_ssh_sessions: prefs.remember_ssh_sessions,
         multi_host_window: prefs.multi_host_window,
+        show_hidden_files: prefs.show_hidden_files,
         language: prefs.language.clone(),
         sidebar_workspaces_ratio: prefs.sidebar_workspaces_ratio,
         window_width: prefs.window_width,
@@ -854,6 +863,13 @@ mod tests {
             persisted.sidebar_workspaces_ratio,
             DEFAULT_SIDEBAR_WORKSPACES_RATIO
         );
+    }
+
+    #[test]
+    fn hidden_files_are_visible_by_default_for_new_and_existing_prefs() {
+        let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
+        assert!(persisted.show_hidden_files);
+        assert!(Prefs::default().show_hidden_files);
     }
 
     #[test]
