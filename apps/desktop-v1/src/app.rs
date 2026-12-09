@@ -8449,10 +8449,11 @@ impl DeckApp {
                         };
                         match opened {
                             Ok(()) => {
-                                // Joining an existing window leaves the form
-                                // up otherwise; the login already succeeded.
-                                this.dismiss_ssh();
-                                this.focus_active_tab(window, cx);
+                                // The form is content inside a gpui-kit native
+                                // dialog. Dropping `ssh_form` alone leaves the
+                                // dialog shell open with an empty body, so close
+                                // both the shell overlay and its dialog.
+                                this.close_overlays(window, cx);
                             }
                             Err(error) => {
                                 if let Some(form) = &mut this.ssh_form {
