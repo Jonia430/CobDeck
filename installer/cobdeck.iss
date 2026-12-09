@@ -57,7 +57,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 
 ; The product icon: setup.exe and the Programs-and-Features entry.
-SetupIconFile={#RepoRoot}\apps\desktop\assets\icon.ico
+SetupIconFile={#RepoRoot}\apps\desktop-v1\assets\icon.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName}
 
@@ -98,7 +98,7 @@ Source: "{#RepoRoot}\target\release\{#AppSourceExeName}"; DestDir: "{app}"; Dest
 Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\x64\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\x64\OpenConsole.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
-Source: "{#RepoRoot}\apps\desktop\resources\fonts\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "CaskaydiaMono.txt"; Flags: ignoreversion
+Source: "{#RepoRoot}\apps\desktop-v1\resources\fonts\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "CaskaydiaMono.txt"; Flags: ignoreversion
 Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "conpty.txt"; Flags: ignoreversion
 ; The default build links libghostty-vt (MIT) statically, so its license ships
 ; with the binary.

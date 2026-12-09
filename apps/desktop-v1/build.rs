@@ -34,4 +34,19 @@ fn main() {
 
     let out = PathBuf::from(env::var("OUT_DIR").expect("out dir")).join("themes_generated.rs");
     fs::write(&out, generated).expect("write generated theme list");
+
+    // Keep the 0.1 product mark for Explorer, the taskbar and the GPUI window
+    // class. Resource id 1 is the id GPUI's Windows backend loads.
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-changed=resources/cobdeck-v1.rc");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_resource::compile("resources/cobdeck-v1.rc", embed_resource::NONE)
+            .manifest_required()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "failed to embed the {} icon resource: {error}",
+                    cob_brand::NAME
+                )
+            });
+    }
 }

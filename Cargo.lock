@@ -1485,6 +1485,7 @@ dependencies = [
  "cob-workspace",
  "cob-xterm",
  "dirs 6.0.0",
+ "embed-resource",
  "env_logger",
  "gpui-kit",
  "log",

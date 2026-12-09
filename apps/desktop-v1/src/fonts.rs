@@ -1,9 +1,9 @@
 //! The bundled terminal and code font.
 //!
-//! The 1.0 shell reuses the CaskaydiaMono Nerd Font faces shipped with 0.x.
-//! Registering them into GPUI's text system makes a portable 1.0 build show
-//! Powerline separators, branch icons and other Nerd Font private-use glyphs
-//! without requiring the user to install a font.
+//! The 1.0 shell carries the CaskaydiaMono Nerd Font faces from 0.x in its own
+//! resources tree. Registering them into GPUI's text system makes a portable
+//! 1.0 build show Powerline separators, branch icons and other Nerd Font
+//! private-use glyphs without requiring the user to install a font.
 
 use std::borrow::Cow;
 
@@ -14,14 +14,11 @@ pub const BUNDLED_FONT_FAMILY: &str = "CaskaydiaMono Nerd Font Mono";
 /// GPUI's platform-specific UI family.
 pub const SYSTEM_UI_FONT_FAMILY: &str = ".SystemUIFont";
 
-const REGULAR: &[u8] =
-    include_bytes!("../../desktop/resources/fonts/CaskaydiaMonoNerdFontMono-Regular.ttf");
-const BOLD: &[u8] =
-    include_bytes!("../../desktop/resources/fonts/CaskaydiaMonoNerdFontMono-Bold.ttf");
-const ITALIC: &[u8] =
-    include_bytes!("../../desktop/resources/fonts/CaskaydiaMonoNerdFontMono-Italic.ttf");
+const REGULAR: &[u8] = include_bytes!("../resources/fonts/CaskaydiaMonoNerdFontMono-Regular.ttf");
+const BOLD: &[u8] = include_bytes!("../resources/fonts/CaskaydiaMonoNerdFontMono-Bold.ttf");
+const ITALIC: &[u8] = include_bytes!("../resources/fonts/CaskaydiaMonoNerdFontMono-Italic.ttf");
 const BOLD_ITALIC: &[u8] =
-    include_bytes!("../../desktop/resources/fonts/CaskaydiaMonoNerdFontMono-BoldItalic.ttf");
+    include_bytes!("../resources/fonts/CaskaydiaMonoNerdFontMono-BoldItalic.ttf");
 
 pub fn family() -> SharedString {
     SharedString::from(BUNDLED_FONT_FAMILY)

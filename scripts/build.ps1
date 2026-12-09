@@ -133,7 +133,7 @@ if ($Package) {
     )
     $licenses = Join-Path $dist 'LICENSES'
     New-Item -ItemType Directory -Force $licenses | Out-Null
-    Copy-Item (Join-Path $root 'apps\desktop\resources\fonts\LICENSE') (
+    Copy-Item (Join-Path $root 'apps\desktop-v1\resources\fonts\LICENSE') (
         Join-Path $licenses 'CaskaydiaMono.txt'
     )
     Copy-Item (Join-Path $root 'vendor\conpty\1.25.261109001\LICENSE') (

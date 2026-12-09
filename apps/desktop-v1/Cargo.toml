@@ -64,3 +64,7 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+cob-brand.workspace = true
+embed-resource = "3.0"

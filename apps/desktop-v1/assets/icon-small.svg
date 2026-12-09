@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="256" height="256" role="img" aria-label="CobDeck">
+  <!--
+    Simplified CobDeck mark for 16-24 px icon entries.
+    Same pink-to-coral-to-white gradient as the large icon, with the pane
+    divider and status bar removed so the mark stays readable when small.
+  -->
+  <defs>
+    <linearGradient id="edge" gradientUnits="userSpaceOnUse" x1="0" y1="3" x2="0" y2="97">
+      <stop offset="0" stop-color="#F040B0"/>
+      <stop offset="0.55" stop-color="#FF8E8E"/>
+      <stop offset="1" stop-color="#FFFFFF"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="3" y="3" width="94" height="94" rx="22" fill="#0D1117" stroke="url(#edge)" stroke-width="10"/>
+
+  <polyline points="28,35 46,50 28,65" fill="none" stroke="#FFFFFF" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="55" y1="65" x2="71" y2="65" stroke="#FFFFFF" stroke-width="12" stroke-linecap="round"/>
+</svg>
