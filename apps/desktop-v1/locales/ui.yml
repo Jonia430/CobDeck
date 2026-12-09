@@ -88,6 +88,9 @@ _version: 2
 "Ctrl+Alt+Shift+方向键":
   en: "Ctrl+Alt+Shift+Arrow keys"
   zh-CN: "Ctrl+Alt+Shift+方向键"
+"{label}（{shortcut}）":
+  en: "{label} ({shortcut})"
+  zh-CN: "{label}（{shortcut}）"
 "OneKey 保存失败：{error}":
   en: "Saving OneKey failed: {error}"
   zh-CN: "OneKey 保存失败：{error}"
@@ -820,6 +823,9 @@ _version: 2
 "最大化窗格":
   en: "Maximize pane"
   zh-CN: "最大化窗格"
+"最大化 / 还原窗格":
+  en: "Maximize / restore pane"
+  zh-CN: "最大化 / 还原窗格"
 "未保存的更改":
   en: "Unsaved changes"
   zh-CN: "未保存的更改"
@@ -1012,9 +1018,9 @@ _version: 2
 "设置":
   en: "Settings"
   zh-CN: "设置"
-"设置（Ctrl+Shift+O）":
-  en: "Settings (Ctrl+Shift+O)"
-  zh-CN: "设置（Ctrl+Shift+O）"
+"设置（Ctrl+,）":
+  en: "Settings (Ctrl+,)"
+  zh-CN: "设置（Ctrl+,）"
 "该文件类型没有内置预览":
   en: "No built-in preview for this file type"
   zh-CN: "该文件类型没有内置预览"

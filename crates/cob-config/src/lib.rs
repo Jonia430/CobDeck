@@ -34,10 +34,10 @@ pub enum EditorMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TerminalSelectionAction {
-    /// Copy the selection and clear the highlight, matching native terminals.
-    #[default]
+    /// Copy the selection and clear the highlight.
     CopyAndClear,
     /// Copy the selection but keep it available for a later right-click action.
+    #[default]
     CopyAndKeep,
     /// Leave the selection highlighted and wait for an explicit copy action.
     KeepOnly,
@@ -47,10 +47,10 @@ pub enum TerminalSelectionAction {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TerminalRightClickAction {
-    /// Paste the clipboard, matching CobDeck's historical behavior.
-    #[default]
+    /// Paste the clipboard.
     Paste,
     /// Copy a non-empty selection, or paste when nothing useful is selected.
+    #[default]
     CopyOrPaste,
     /// Open the same context menu as a right-click on the pane title.
     ShowMenu,
@@ -1145,11 +1145,11 @@ mod tests {
         );
         assert_eq!(
             settings.terminal_selection,
-            TerminalSelectionAction::CopyAndClear
+            TerminalSelectionAction::CopyAndKeep
         );
         assert_eq!(
             settings.terminal_right_click,
-            TerminalRightClickAction::Paste
+            TerminalRightClickAction::CopyOrPaste
         );
         assert_eq!(
             settings.terminal_middle_click,
@@ -1371,11 +1371,11 @@ mod tests {
         );
         assert_eq!(
             settings.terminal_selection,
-            TerminalSelectionAction::CopyAndClear
+            TerminalSelectionAction::CopyAndKeep
         );
         assert_eq!(
             settings.terminal_right_click,
-            TerminalRightClickAction::Paste
+            TerminalRightClickAction::CopyOrPaste
         );
         assert_eq!(
             settings.terminal_middle_click,

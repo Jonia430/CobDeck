@@ -30,9 +30,9 @@ EXE 同目录的 `.cobdeck`；仓库构建默认是 `target\debug\.cobdeck`。
 | 区域 | 实现 |
 |------|------|
 | 终端/分屏 | 真实本地 PTY（`cob-session`）；`cob-layout` 递归 pane 树支持左/右/上/下分屏、关闭、拖动分隔条、标题区拖动交换和 zoom；不可变 `Frame` 渲染（`cob-terminal-ui`） |
-| 输入 | 普通按键、方向键/功能键、IME 提交（走 `ElementInputHandler`）、Tab/Shift+Tab 交给 shell 补全、可配置终端控制键（默认 Ctrl+Shift+C/V 复制粘贴，Ctrl+A/E/U/K/W/R/L/Y 交给 readline/PSReadLine）、命令历史后缀提示（右箭头接受）、滚轮回滚 / alternate-screen 滚轮、FILES 行拖入终端插入绝对路径（本地/SSH 各自引号） |
+| 输入 | 普通按键、方向键/功能键、IME 提交（走 `ElementInputHandler`）、Tab/Shift+Tab 交给 shell 补全、可配置终端控制键（默认 Ctrl+Shift+C 复制、Ctrl+V 粘贴，Ctrl+A/E/U/K/W/R/L/Y 交给 readline/PSReadLine）、命令历史后缀提示（右箭头接受）、滚轮回滚 / alternate-screen 滚轮、FILES 行拖入终端插入绝对路径（本地/SSH 各自引号） |
 | 工作区 / 会话 | 本地目录列表，新建（输入路径）、切换、持久化到 `workspaces.json`；新安装默认打开用户主目录（`~`），不跟随启动目录；右键重命名/删除/分组/移动到新窗口，并可勾选“显示终端”（按工作区持久化）；分组行可展开、新建工作区与解散；远程窗口的目录列表与布局存放在 `remote/<user>@<host>-<port>/`。左侧另有 kit `SidebarGroup` 会话区，用 kit `v_resizable` 与工作区区分隔并可上下拖动；工作区可在左侧高度的 10%–90% 之间调整，默认 50%，比例写入 `prefs.json`。会话区默认只显示 Agent session，右键可切换当前工作区/全部会话，session 行右键只提供“关闭会话”，`+` 新建终端 |
-| SSH / 远程 | “连接 SSH…” 有三处入口：侧栏头部 `+` 下拉、侧栏空白处右键、命令面板；表单支持主机/端口/用户名 + 密码、私钥或 OneKey 认证 + 信任新主机密钥；默认每台主机独立窗口，`multi_host_window` 开启时远程窗口可加入多台主机（侧栏主机行、后台状态点、断开/关闭全部/移动到新窗口）；远程窗口可从侧栏空白处、主机行右键或命令面板打开新的本地窗口；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态/暂存/diff、文件名与内容搜索；密码、私钥口令和 OneKey 经 DPAPI 保存，后台主机可自动重连，`last-session.json` 在下次启动恢复上次窗口 |
+| SSH / 远程 | “连接 SSH…” 有三处入口：侧栏头部 `+` 下拉、侧栏空白处右键、命令面板；表单支持主机/端口/用户名 + 密码、私钥或 OneKey 认证 + 信任新主机密钥；默认使用多主机窗口，关闭 `multi_host_window` 时恢复为每台主机独立窗口（侧栏主机行、后台状态点、断开/关闭全部/移动到新窗口）；远程窗口可从侧栏空白处、主机行右键或命令面板打开新的本地窗口；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态/暂存/diff、文件名与内容搜索；密码、私钥口令和 OneKey 经 DPAPI 保存，后台主机可自动重连，`last-session.json` 在下次启动恢复上次窗口 |
 | 标签页 | 新建 / 关闭 / 切换 / 重命名；终端标签默认取最低未占用数字（`1`、`2`…，与 0.x 一致），文件标签仍显示文件名；拖动标签换位（复用 KIT `Tab` 的 `on_drag` / `on_drop`，拖到尾部空白移到末尾）；关闭标签会结束对应 shell；本地进程退出后可“重新启动”，SSH 断线时终端显示断线提示，连续按两次 Enter 可用原配置重连 |
 | FILES / 右侧面板 | FILES/SEARCH/GIT 是紧凑面板：顶部用 gpui-kit `TabBar::segmented()`，三个 `Tab` 均分宽度并带滑动指示器与文字过渡；拖动左边缘调整宽度、重启恢复宽度与可见性，没有 DockArea 的缩放/关闭省略号菜单。内容仍是真实 `cob-*` 数据 |
 | FILES 操作 | 右键新建文件/目录、复制/剪切/粘贴、重命名、复制路径、复制相对路径、打开文件位置（本地）、删除；选中文件或目录支持 `Ctrl+C` / `Ctrl+X` / `Ctrl+V` / `Del`；拖放移动、`Ctrl` 拖放复制；本机优先回收站，远程/不可回收时确认永久删除；最近 20 条操作可撤销；目标下有脏缓冲时拒绝删除/撤销 |
@@ -55,7 +55,7 @@ EXE 同目录的 `.cobdeck`；仓库构建默认是 `target\debug\.cobdeck`。
 | 状态动效 | 900 ms/80 ms 脉动；`COBDECK_FORCE_SOFTWARE` 降到 150 ms 采样；`COBDECK_REDUCE_MOTION` 或设置开关完全关闭；状态点是独立实体，脉动只重绘点 |
 | 标题栏 | ELY 风格：左侧品牌与路径；右侧命令面板、左侧栏开关、右侧栏开关、设置，再往右是系统窗口按钮；主题只在设置中切换；标签行的末尾保留新建终端 `+` |
 | 右键菜单 | 侧栏头部 `+` 下拉与侧栏空白处右键：新建工作区、新建分组、打开本地窗口、连接 SSH；主机行右键还提供打开本地窗口、断开、关闭全部与移动到新窗口；标签栏右键：新建终端、重命名、关闭标签、关闭左侧、关闭右侧、全部关闭、关闭所有文件（保留终端） |
-| 快捷键 | `Ctrl+Shift+P` 命令面板、`Ctrl+Shift+T` 新标签、`Ctrl+Shift+W` 关标签、`Ctrl+Shift+E` 右侧面板、`Ctrl+Shift+B` 侧栏、`Ctrl+Shift+O` 设置、`Ctrl+Shift+R` 刷新；`Ctrl+Alt+Shift+方向键` 四向分屏、`Ctrl+Alt+Shift+W` 关窗格、`Ctrl+Alt+Tab` 切换窗格 |
+| 快捷键 | `Ctrl+Shift+P` 命令面板、`Ctrl+Shift+T` 新标签、`Ctrl+Shift+W` 关标签、`Ctrl+Shift+E` 右侧面板、`Ctrl+Shift+B` 侧栏、`Ctrl+,` 设置、`Ctrl+Shift+R` 刷新；`Ctrl+Alt+Shift+方向键` 四向分屏、`Ctrl+Alt+Shift+W` 关窗格、`Ctrl+Shift+M` 最大化/还原窗格、`Ctrl+Shift+O` 打开终端目录工作区、`Ctrl+Alt+Tab` 切换窗格 |
 
 ## 组件
 

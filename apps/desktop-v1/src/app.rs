@@ -176,6 +176,8 @@ enum Cmd {
     SplitUp,
     SplitDown,
     ClosePane,
+    TogglePaneZoom,
+    OpenPaneWorkspace,
     FocusNextPane,
     ToggleDock,
     ToggleSidebar,
@@ -196,6 +198,8 @@ const COMMANDS: &[Cmd] = &[
     Cmd::SplitUp,
     Cmd::SplitDown,
     Cmd::ClosePane,
+    Cmd::TogglePaneZoom,
+    Cmd::OpenPaneWorkspace,
     Cmd::FocusNextPane,
     Cmd::ToggleDock,
     Cmd::ToggleSidebar,
@@ -217,6 +221,8 @@ fn command_shortcut_action(cmd: Cmd) -> Option<&'static str> {
         Cmd::SplitUp => "split_up",
         Cmd::SplitDown => "split_down",
         Cmd::ClosePane => "close_pane",
+        Cmd::TogglePaneZoom => "toggle_pane_zoom",
+        Cmd::OpenPaneWorkspace => "open_pane_workspace",
         Cmd::FocusNextPane => "focus_pane",
         Cmd::ToggleDock => "toggle_dock",
         Cmd::ToggleSidebar => "toggle_sidebar",
@@ -243,6 +249,8 @@ fn command_text(cmd: Cmd, prefs: &prefs::Prefs) -> (String, String) {
         Cmd::SplitUp => (tr("向上分屏"), shortcut),
         Cmd::SplitDown => (tr("向下分屏"), shortcut),
         Cmd::ClosePane => (tr("关闭当前窗格"), shortcut),
+        Cmd::TogglePaneZoom => (tr("最大化 / 还原窗格"), shortcut),
+        Cmd::OpenPaneWorkspace => (tr("打开或切换到该目录的工作区"), shortcut),
         Cmd::FocusNextPane => (tr("聚焦下一个窗格"), shortcut),
         Cmd::ToggleDock => (tr("显示 / 隐藏右侧面板"), shortcut),
         Cmd::ToggleSidebar => (tr("折叠 / 展开工作区侧栏"), shortcut),
@@ -256,6 +264,26 @@ fn command_text(cmd: Cmd, prefs: &prefs::Prefs) -> (String, String) {
     }
 }
 
+fn shortcut_tooltip(
+    label: impl Into<SharedString>,
+    action: &str,
+    prefs: &prefs::Prefs,
+) -> SharedString {
+    let label = label.into();
+    let Some(shortcut) = prefs
+        .shortcuts
+        .get(action)
+        .filter(|chord| !chord.is_empty())
+    else {
+        return label;
+    };
+    tr_args(
+        "{label}（{shortcut}）",
+        &[("label", label.to_string()), ("shortcut", shortcut.clone())],
+    )
+    .into()
+}
+
 fn app_shortcut_command(action: &str) -> Option<Cmd> {
     Some(match action {
         "new_tab" => Cmd::NewTab,
@@ -265,6 +293,8 @@ fn app_shortcut_command(action: &str) -> Option<Cmd> {
         "split_up" => Cmd::SplitUp,
         "split_down" => Cmd::SplitDown,
         "close_pane" => Cmd::ClosePane,
+        "toggle_pane_zoom" => Cmd::TogglePaneZoom,
+        "open_pane_workspace" => Cmd::OpenPaneWorkspace,
         "focus_pane" => Cmd::FocusNextPane,
         "toggle_dock" => Cmd::ToggleDock,
         "toggle_sidebar" => Cmd::ToggleSidebar,
@@ -304,6 +334,8 @@ fn command_icon(cmd: Cmd) -> IconName {
         Cmd::CloseTab => IconName::Close,
         Cmd::SplitLeft | Cmd::SplitRight | Cmd::SplitUp | Cmd::SplitDown => IconName::PanelLeft,
         Cmd::ClosePane => IconName::Close,
+        Cmd::TogglePaneZoom => IconName::Maximize2,
+        Cmd::OpenPaneWorkspace => IconName::FolderOpen,
         Cmd::FocusNextPane => IconName::SquareTerminal,
         Cmd::ToggleDock => IconName::PanelRight,
         Cmd::ToggleSidebar => IconName::PanelLeft,
@@ -1372,6 +1404,14 @@ mod app_shortcut_tests {
     fn every_global_shortcut_maps_to_its_shell_action() {
         assert_eq!(app_shortcut_command("new_tab"), Some(Cmd::NewTab));
         assert_eq!(app_shortcut_command("split_left"), Some(Cmd::SplitLeft));
+        assert_eq!(
+            app_shortcut_command("toggle_pane_zoom"),
+            Some(Cmd::TogglePaneZoom)
+        );
+        assert_eq!(
+            app_shortcut_command("open_pane_workspace"),
+            Some(Cmd::OpenPaneWorkspace)
+        );
         assert_eq!(app_shortcut_command("refresh"), Some(Cmd::Refresh));
         assert_eq!(app_shortcut_command("save"), None);
     }
@@ -8734,6 +8774,26 @@ impl DeckApp {
                     self.close_pane(&pane_id, window, cx);
                 }
             }
+            Cmd::TogglePaneZoom => {
+                let target = self.current_space().and_then(|space| {
+                    Some((
+                        space.active_tab()?.id.clone(),
+                        space.active_pane_id()?.to_string(),
+                    ))
+                });
+                if let Some((tab_id, pane_id)) = target {
+                    self.toggle_pane_zoom(&tab_id, &pane_id, cx);
+                }
+            }
+            Cmd::OpenPaneWorkspace => {
+                let pane_id = self
+                    .current_space()
+                    .and_then(Space::active_pane_id)
+                    .map(str::to_string);
+                if let Some(pane_id) = pane_id {
+                    self.open_workspace_at_pane(&pane_id, window, cx);
+                }
+            }
             Cmd::FocusNextPane => self.focus_next_pane(true, window, cx),
             Cmd::ToggleDock => self.toggle_tool_dock(window, cx),
             Cmd::ToggleSidebar => {
@@ -9776,7 +9836,7 @@ impl DeckApp {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Settings)
-                                    .tooltip(tr("设置（Ctrl+Shift+O）"))
+                                    .tooltip(tr("设置（Ctrl+,）"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_settings(window, cx);
                                     })),
@@ -11179,11 +11239,15 @@ impl DeckApp {
                     } else {
                         IconName::Maximize2
                     })
-                    .tooltip(if zoomed {
-                        tr("还原窗格")
-                    } else {
-                        tr("最大化窗格")
-                    })
+                    .tooltip(shortcut_tooltip(
+                        if zoomed {
+                            tr("还原窗格")
+                        } else {
+                            tr("最大化窗格")
+                        },
+                        "toggle_pane_zoom",
+                        cx.global::<Prefs>(),
+                    ))
                     .disabled(!can_zoom)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -11195,7 +11259,11 @@ impl DeckApp {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Columns2)
-                    .tooltip(tr("向右分屏"))
+                    .tooltip(shortcut_tooltip(
+                        tr("向右分屏"),
+                        "split_right",
+                        cx.global::<Prefs>(),
+                    ))
                     .on_click(cx.listener({
                         let tab = split_tab.clone();
                         let pane = split_pane.clone();
@@ -11210,7 +11278,11 @@ impl DeckApp {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Rows2)
-                    .tooltip(tr("向下分屏"))
+                    .tooltip(shortcut_tooltip(
+                        tr("向下分屏"),
+                        "split_down",
+                        cx.global::<Prefs>(),
+                    ))
                     .on_click(cx.listener({
                         let tab = split_tab;
                         let pane = split_pane;
@@ -11227,7 +11299,11 @@ impl DeckApp {
                 .ghost()
                 .xsmall()
                 .icon(IconName::FolderOpen)
-                .tooltip(tr("打开或切换到该目录的工作区"))
+                .tooltip(shortcut_tooltip(
+                    tr("打开或切换到该目录的工作区"),
+                    "open_pane_workspace",
+                    cx.global::<Prefs>(),
+                ))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.open_workspace_at_pane(&workspace_pane, window, cx);
@@ -11238,6 +11314,11 @@ impl DeckApp {
                     .ghost()
                     .xsmall()
                     .icon(IconName::Close)
+                    .tooltip(shortcut_tooltip(
+                        tr("关闭窗格"),
+                        "close_pane",
+                        cx.global::<Prefs>(),
+                    ))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.close_pane(&close_pane, window, cx);
@@ -12519,6 +12600,32 @@ fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Setting
                     ),
                     shortcut_item(
                         app.clone(),
+                        "save",
+                        tr("保存（编辑器内）"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "markdown_preview",
+                        tr("切换 Markdown 预览"),
+                        recording.as_deref(),
+                    ),
+                ]))
+                .group(SettingGroup::new().title(tr("终端")).items([
+                    shortcut_item(
+                        app.clone(),
+                        "terminal_copy",
+                        tr("复制"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "terminal_paste",
+                        tr("粘贴"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
                         "split_left",
                         tr("向左分屏"),
                         recording.as_deref(),
@@ -12549,6 +12656,18 @@ fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Setting
                     ),
                     shortcut_item(
                         app.clone(),
+                        "toggle_pane_zoom",
+                        tr("最大化 / 还原窗格"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "open_pane_workspace",
+                        tr("打开或切换到该目录的工作区"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
                         "focus_pane",
                         tr("切换窗格"),
                         recording.as_deref(),
@@ -12564,32 +12683,6 @@ fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Setting
                         app.clone(),
                         "zoom_reset",
                         tr("终端缩放复位"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "save",
-                        tr("保存（编辑器内）"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "markdown_preview",
-                        tr("切换 Markdown 预览"),
-                        recording.as_deref(),
-                    ),
-                ]))
-                .group(SettingGroup::new().title(tr("终端")).items([
-                    shortcut_item(
-                        app.clone(),
-                        "terminal_copy",
-                        tr("复制"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "terminal_paste",
-                        tr("粘贴"),
                         recording.as_deref(),
                     ),
                     shortcut_item(

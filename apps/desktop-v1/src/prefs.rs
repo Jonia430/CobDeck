@@ -153,6 +153,22 @@ pub const TERMINAL_SHORTCUT_ACTIONS: &[&str] = &[
     "terminal_yank",
 ];
 
+/// Pane and terminal-window actions. They are dispatched by the shell, but
+/// share the terminal focus scope for settings and conflict detection.
+pub const PANE_SHORTCUT_ACTIONS: &[&str] = &[
+    "split_left",
+    "split_right",
+    "split_up",
+    "split_down",
+    "close_pane",
+    "toggle_pane_zoom",
+    "open_pane_workspace",
+    "focus_pane",
+    "zoom_in",
+    "zoom_out",
+    "zoom_reset",
+];
+
 /// Application-level chords dispatched by the 1.0 shell. Keep this list in
 /// sync with the settings page and `DeckApp::app_shortcut_command`.
 pub const APP_SHORTCUT_ACTIONS: &[&str] = &[
@@ -163,15 +179,6 @@ pub const APP_SHORTCUT_ACTIONS: &[&str] = &[
     "toggle_dock",
     "toggle_sidebar",
     "refresh",
-    "split_left",
-    "split_right",
-    "split_up",
-    "split_down",
-    "close_pane",
-    "focus_pane",
-    "zoom_in",
-    "zoom_out",
-    "zoom_reset",
     "save",
     "markdown_preview",
 ];
@@ -179,23 +186,33 @@ pub const APP_SHORTCUT_ACTIONS: &[&str] = &[
 pub fn default_app_shortcuts() -> BTreeMap<String, String> {
     [
         ("palette", "Ctrl+Shift+P"),
-        ("settings", "Ctrl+Shift+O"),
+        ("settings", "Ctrl+,"),
         ("new_tab", "Ctrl+Shift+T"),
         ("close_tab", "Ctrl+Shift+W"),
         ("toggle_dock", "Ctrl+Shift+E"),
         ("toggle_sidebar", "Ctrl+Shift+B"),
         ("refresh", "Ctrl+Shift+R"),
+        ("save", "Ctrl+S"),
+        ("markdown_preview", "Ctrl+Shift+V"),
+    ]
+    .into_iter()
+    .map(|(action, chord)| (action.to_string(), chord.to_string()))
+    .collect()
+}
+
+pub fn default_pane_shortcuts() -> BTreeMap<String, String> {
+    [
         ("split_left", "Ctrl+Alt+Shift+Left"),
         ("split_right", "Ctrl+Alt+Shift+Right"),
         ("split_up", "Ctrl+Alt+Shift+Up"),
         ("split_down", "Ctrl+Alt+Shift+Down"),
         ("close_pane", "Ctrl+Alt+Shift+W"),
+        ("toggle_pane_zoom", "Ctrl+Shift+M"),
+        ("open_pane_workspace", "Ctrl+Shift+O"),
         ("focus_pane", "Ctrl+Alt+Tab"),
         ("zoom_in", "Ctrl+="),
         ("zoom_out", "Ctrl+-"),
         ("zoom_reset", "Ctrl+0"),
-        ("save", "Ctrl+S"),
-        ("markdown_preview", "Ctrl+Shift+V"),
     ]
     .into_iter()
     .map(|(action, chord)| (action.to_string(), chord.to_string()))
@@ -205,7 +222,7 @@ pub fn default_app_shortcuts() -> BTreeMap<String, String> {
 pub fn default_terminal_shortcuts() -> BTreeMap<String, String> {
     [
         ("terminal_copy", "Ctrl+Shift+C"),
-        ("terminal_paste", "Ctrl+Shift+V"),
+        ("terminal_paste", "Ctrl+V"),
         ("terminal_beginning_of_line", "Ctrl+A"),
         ("terminal_end_of_line", "Ctrl+E"),
         ("terminal_delete_to_start", "Ctrl+U"),
@@ -222,6 +239,7 @@ pub fn default_terminal_shortcuts() -> BTreeMap<String, String> {
 
 pub fn default_shortcuts() -> BTreeMap<String, String> {
     let mut shortcuts = default_app_shortcuts();
+    shortcuts.extend(default_pane_shortcuts());
     shortcuts.extend(default_terminal_shortcuts());
     shortcuts
 }
@@ -236,8 +254,14 @@ pub const MIN_WINDOW_SIZE: (f32, f32) = (980.0, 620.0);
 /// Margin kept free around a restored window on the current display.
 const WINDOW_MARGIN: f32 = 24.0;
 
+const PREFERENCES_DEFAULTS_VERSION: u32 = 1;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedPrefs {
+    /// One-time migration marker for changed product defaults. Zero means the
+    /// file predates this marker.
+    #[serde(default)]
+    defaults_version: u32,
     #[serde(default = "default_theme_id")]
     theme: String,
     /// One radius for every themed control. Legacy files without this field
@@ -280,7 +304,7 @@ struct PersistedPrefs {
     #[serde(default = "default_true")]
     remember_ssh_sessions: bool,
     /// Whether a connection made from a remote window joins that window.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     multi_host_window: bool,
     /// Whether the FILES tree lists dotfiles and dot-directories.
     #[serde(default = "default_true")]
@@ -349,6 +373,7 @@ fn default_true() -> bool {
 impl Default for PersistedPrefs {
     fn default() -> Self {
         Self {
+            defaults_version: PREFERENCES_DEFAULTS_VERSION,
             theme: default_theme_id(),
             corner_radius: default_corner_radius(),
             terminal_font_size: default_terminal_font_size(),
@@ -358,13 +383,13 @@ impl Default for PersistedPrefs {
             code_font_size: default_code_font_size(),
             copy_on_select: None,
             terminal_selection: None,
-            terminal_right_click: TerminalRightClickAction::Paste,
+            terminal_right_click: TerminalRightClickAction::CopyOrPaste,
             terminal_middle_click: TerminalMiddleClickAction::None,
             shortcuts: default_shortcuts(),
             status_motion: true,
             agent_notifications: true,
             remember_ssh_sessions: true,
-            multi_host_window: false,
+            multi_host_window: true,
             show_hidden_files: true,
             language: default_language(),
             sidebar_workspaces_ratio: default_sidebar_workspaces_ratio(),
@@ -426,14 +451,14 @@ impl Default for Prefs {
             ui_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
             code_font_size: default_code_font_size(),
-            terminal_selection: TerminalSelectionAction::CopyAndClear,
-            terminal_right_click: TerminalRightClickAction::Paste,
+            terminal_selection: TerminalSelectionAction::CopyAndKeep,
+            terminal_right_click: TerminalRightClickAction::CopyOrPaste,
             terminal_middle_click: TerminalMiddleClickAction::None,
             shortcuts: default_shortcuts(),
             status_motion: true,
             agent_notifications: true,
             remember_ssh_sessions: true,
-            multi_host_window: false,
+            multi_host_window: true,
             show_hidden_files: true,
             language: default_language(),
             sidebar_workspaces_ratio: default_sidebar_workspaces_ratio(),
@@ -486,7 +511,8 @@ impl Prefs {
 fn shortcut_category(action: &str) -> Option<bool> {
     if APP_SHORTCUT_ACTIONS.contains(&action) {
         Some(true)
-    } else if TERMINAL_SHORTCUT_ACTIONS.contains(&action) {
+    } else if PANE_SHORTCUT_ACTIONS.contains(&action) || TERMINAL_SHORTCUT_ACTIONS.contains(&action)
+    {
         Some(false)
     } else {
         None
@@ -524,6 +550,7 @@ fn normalize_shortcuts(shortcuts: &mut BTreeMap<String, String>) {
 
     for action in APP_SHORTCUT_ACTIONS
         .iter()
+        .chain(PANE_SHORTCUT_ACTIONS.iter())
         .chain(TERMINAL_SHORTCUT_ACTIONS.iter())
     {
         if shortcuts.contains_key(*action) {
@@ -560,10 +587,13 @@ pub fn matching_app_shortcut<'a>(
     shortcuts: &'a BTreeMap<String, String>,
     keystroke: &gpui_kit::Keystroke,
 ) -> Option<&'a str> {
-    APP_SHORTCUT_ACTIONS.iter().find_map(|action| {
-        let chord = shortcuts.get(*action)?;
-        (!chord.is_empty() && chord_matches(chord, keystroke)).then_some(*action)
-    })
+    APP_SHORTCUT_ACTIONS
+        .iter()
+        .chain(PANE_SHORTCUT_ACTIONS.iter())
+        .find_map(|action| {
+            let chord = shortcuts.get(*action)?;
+            (!chord.is_empty() && chord_matches(chord, keystroke)).then_some(*action)
+        })
 }
 
 pub fn matching_terminal_shortcut<'a>(
@@ -627,15 +657,46 @@ fn chord_matches(chord: &str, keystroke: &gpui_kit::Keystroke) -> bool {
     key == typed || key == character
 }
 
+fn migrate_persisted_defaults(persisted: &mut PersistedPrefs) {
+    if persisted.defaults_version >= PREFERENCES_DEFAULTS_VERSION {
+        return;
+    }
+
+    if persisted.shortcuts.get("settings").map(String::as_str) == Some("Ctrl+Shift+O") {
+        persisted
+            .shortcuts
+            .insert("settings".to_string(), "Ctrl+,".to_string());
+    }
+    if persisted
+        .shortcuts
+        .get("terminal_paste")
+        .map(String::as_str)
+        == Some("Ctrl+Shift+V")
+    {
+        persisted
+            .shortcuts
+            .insert("terminal_paste".to_string(), "Ctrl+V".to_string());
+    }
+    if persisted.terminal_selection == Some(TerminalSelectionAction::CopyAndClear) {
+        persisted.terminal_selection = Some(TerminalSelectionAction::CopyAndKeep);
+    }
+    if persisted.terminal_right_click == TerminalRightClickAction::Paste {
+        persisted.terminal_right_click = TerminalRightClickAction::CopyOrPaste;
+    }
+    persisted.multi_host_window = true;
+    persisted.defaults_version = PREFERENCES_DEFAULTS_VERSION;
+}
+
 fn load() -> Prefs {
     let path = prefs_path();
     let Ok(bytes) = std::fs::read(&path) else {
         return Prefs::default();
     };
-    let Ok(persisted) = serde_json::from_slice::<PersistedPrefs>(&bytes) else {
+    let Ok(mut persisted) = serde_json::from_slice::<PersistedPrefs>(&bytes) else {
         log::warn!("1.0 prefs: ignoring unreadable {}", path.display());
         return Prefs::default();
     };
+    migrate_persisted_defaults(&mut persisted);
     let terminal_selection =
         migrate_terminal_selection(persisted.terminal_selection, persisted.copy_on_select);
     let mut shortcuts = persisted.shortcuts;
@@ -677,12 +738,13 @@ fn migrate_terminal_selection(
     current.unwrap_or(match legacy_copy_on_select {
         Some(true) => TerminalSelectionAction::CopyAndKeep,
         Some(false) => TerminalSelectionAction::KeepOnly,
-        None => TerminalSelectionAction::CopyAndClear,
+        None => TerminalSelectionAction::CopyAndKeep,
     })
 }
 
 fn save(prefs: &Prefs) {
     let persisted = PersistedPrefs {
+        defaults_version: PREFERENCES_DEFAULTS_VERSION,
         theme: prefs.theme.to_string(),
         corner_radius: prefs.corner_radius,
         terminal_font_size: prefs.terminal_font_size,
@@ -955,10 +1017,33 @@ mod tests {
             Some("Ctrl+Shift+P")
         );
         assert_eq!(
-            prefs.terminal_selection,
-            TerminalSelectionAction::CopyAndClear
+            prefs.shortcuts.get("settings").map(String::as_str),
+            Some("Ctrl+,")
         );
-        assert_eq!(prefs.terminal_right_click, TerminalRightClickAction::Paste);
+        assert_eq!(
+            prefs.shortcuts.get("terminal_paste").map(String::as_str),
+            Some("Ctrl+V")
+        );
+        assert_eq!(
+            prefs.shortcuts.get("toggle_pane_zoom").map(String::as_str),
+            Some("Ctrl+Shift+M")
+        );
+        assert_eq!(
+            prefs
+                .shortcuts
+                .get("open_pane_workspace")
+                .map(String::as_str),
+            Some("Ctrl+Shift+O")
+        );
+        assert!(prefs.multi_host_window);
+        assert_eq!(
+            prefs.terminal_selection,
+            TerminalSelectionAction::CopyAndKeep
+        );
+        assert_eq!(
+            prefs.terminal_right_click,
+            TerminalRightClickAction::CopyOrPaste
+        );
         assert_eq!(prefs.terminal_middle_click, TerminalMiddleClickAction::None);
         assert_eq!(
             prefs
@@ -974,6 +1059,54 @@ mod tests {
                 .map(String::as_str),
             Some("Ctrl+U")
         );
+    }
+
+    #[test]
+    fn one_time_default_migration_updates_old_values_and_keeps_custom_chords() {
+        let mut persisted = PersistedPrefs {
+            defaults_version: 0,
+            terminal_selection: Some(TerminalSelectionAction::CopyAndClear),
+            terminal_right_click: TerminalRightClickAction::Paste,
+            multi_host_window: false,
+            ..Default::default()
+        };
+        persisted
+            .shortcuts
+            .insert("settings".to_string(), "Ctrl+Shift+O".to_string());
+        persisted
+            .shortcuts
+            .insert("terminal_paste".to_string(), "Ctrl+Shift+V".to_string());
+        persisted
+            .shortcuts
+            .insert("palette".to_string(), "Ctrl+Alt+P".to_string());
+
+        migrate_persisted_defaults(&mut persisted);
+
+        assert_eq!(persisted.defaults_version, PREFERENCES_DEFAULTS_VERSION);
+        assert_eq!(
+            persisted.shortcuts.get("settings").map(String::as_str),
+            Some("Ctrl+,")
+        );
+        assert_eq!(
+            persisted
+                .shortcuts
+                .get("terminal_paste")
+                .map(String::as_str),
+            Some("Ctrl+V")
+        );
+        assert_eq!(
+            persisted.shortcuts.get("palette").map(String::as_str),
+            Some("Ctrl+Alt+P")
+        );
+        assert_eq!(
+            persisted.terminal_selection,
+            Some(TerminalSelectionAction::CopyAndKeep)
+        );
+        assert_eq!(
+            persisted.terminal_right_click,
+            TerminalRightClickAction::CopyOrPaste
+        );
+        assert!(persisted.multi_host_window);
     }
 
     #[test]
@@ -1013,7 +1146,9 @@ mod tests {
         );
         assert_eq!(
             shortcuts.len(),
-            APP_SHORTCUT_ACTIONS.len() + TERMINAL_SHORTCUT_ACTIONS.len()
+            APP_SHORTCUT_ACTIONS.len()
+                + PANE_SHORTCUT_ACTIONS.len()
+                + TERMINAL_SHORTCUT_ACTIONS.len()
         );
     }
 
@@ -1030,6 +1165,20 @@ mod tests {
             "the same chord can serve the Markdown editor and terminal contexts"
         );
         assert!(!shortcut_conflict(&shortcuts, "terminal_paste"));
+
+        let mut shortcuts = default_shortcuts();
+        shortcuts.insert("terminal_paste".to_string(), "Ctrl+Shift+M".to_string());
+        assert!(
+            shortcut_conflict(&shortcuts, "toggle_pane_zoom"),
+            "pane actions share the terminal settings and conflict scope"
+        );
+        assert!(shortcut_conflict(&shortcuts, "terminal_paste"));
+
+        shortcuts.insert(
+            "terminal_copy".to_string(),
+            "Ctrl+Alt+Shift+Right".to_string(),
+        );
+        assert!(shortcut_conflict(&shortcuts, "split_right"));
     }
 
     #[test]
@@ -1044,7 +1193,7 @@ mod tests {
         );
         assert_eq!(
             migrate_terminal_selection(None, None),
-            TerminalSelectionAction::CopyAndClear
+            TerminalSelectionAction::CopyAndKeep
         );
         assert_eq!(
             migrate_terminal_selection(Some(TerminalSelectionAction::CopyAndKeep), Some(false)),
@@ -1064,6 +1213,14 @@ mod tests {
         assert_eq!(
             matching_terminal_shortcut(&shortcuts, &keystroke(true, true, "c")),
             Some("terminal_copy")
+        );
+        assert_eq!(
+            matching_terminal_shortcut(&shortcuts, &keystroke(true, false, "v")),
+            Some("terminal_paste")
+        );
+        assert_eq!(
+            matching_app_shortcut(&default_shortcuts(), &keystroke(true, true, "m")),
+            Some("toggle_pane_zoom")
         );
         assert_eq!(
             matching_terminal_shortcut(&shortcuts, &keystroke(true, false, "u")),
