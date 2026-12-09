@@ -1429,14 +1429,17 @@ fn prepare_watch_batch(root: &Path, paths: HashSet<PathBuf>, tree_changed: bool)
 /// file inside a collapsed directory does not invalidate its loaded ancestor:
 /// the ancestor's row is unchanged, and expanding it later reads fresh disk
 /// contents.
-fn loaded_dirs_for_watch(loaded_dirs: &HashSet<String>, paths: &[String]) -> Vec<String> {
+fn loaded_dirs_for_watch(
+    loaded_dirs: &HashMap<String, Vec<Entry>>,
+    paths: &[String],
+) -> Vec<String> {
     let mut affected = HashSet::new();
     for path in paths {
-        if loaded_dirs.contains(path) {
+        if loaded_dirs.contains_key(path) {
             affected.insert(path.clone());
         }
         let parent = parent_of(path).to_string();
-        if loaded_dirs.contains(&parent) {
+        if loaded_dirs.contains_key(&parent) {
             affected.insert(parent);
         }
     }
@@ -1462,7 +1465,7 @@ fn directory_stamp(root: &Path, relative: &str) -> Option<u128> {
 #[cfg(test)]
 mod watch_tests {
     use super::{WatchBatch, loaded_dirs_for_watch, prepare_watch_batch};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -1490,7 +1493,11 @@ mod watch_tests {
 
     #[test]
     fn only_loaded_directories_are_invalidated() {
-        let loaded = HashSet::from([String::new(), "tmp".to_string(), "target".to_string()]);
+        let loaded = HashMap::from([
+            (String::new(), Vec::new()),
+            ("tmp".to_string(), Vec::new()),
+            ("target".to_string(), Vec::new()),
+        ]);
         assert_eq!(
             loaded_dirs_for_watch(&loaded, &["tmp/new.txt".to_string()]),
             vec!["tmp".to_string()]
@@ -6449,11 +6456,10 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         if batch.tree_changed {
-            let loaded_dirs = self
+            let affected = self
                 .current_space()
-                .map(|space| space.files.children.keys().cloned().collect())
+                .map(|space| loaded_dirs_for_watch(&space.files.children, &batch.paths))
                 .unwrap_or_default();
-            let affected = loaded_dirs_for_watch(&loaded_dirs, &batch.paths);
             self.reload_watched_dirs(affected, window, cx);
         }
         // Any non-access filesystem event can change Git state. Whether the
