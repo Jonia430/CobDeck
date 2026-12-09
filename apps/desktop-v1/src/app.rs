@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use cob_fs::{Cancellation, DeleteOutcome, Entry, EntryKind, FindHit, FsError};
@@ -79,16 +78,6 @@ use crate::ui::password_toggle::PasswordToggle;
 use crate::ui::status::{self, Flags, Indicator, StatusTone};
 use crate::ui::status_mark::{StatusMarkSpec, StatusMarkView};
 use crate::window_close::window_close_message;
-
-/// The 1.0 shell keeps the product mark used by 0.1. The bitmap is carried in
-/// its own assets tree so merging 1.0 does not depend on the retired shell.
-/// GPUI's embedded-SVG path can shift the accent colour, so this stays a PNG.
-static TITLEBAR_LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
-    Arc::new(Image::from_bytes(
-        ImageFormat::Png,
-        include_bytes!("../assets/icon-titlebar.png").to_vec(),
-    ))
-});
 
 // ---------------------------------------------------------------------------
 // Actions and shortcuts
@@ -9715,7 +9704,34 @@ impl DeckApp {
                             .items_center()
                             .gap_1()
                             .window_control_area(gpui_kit::WindowControlArea::Drag)
-                            .child(img(TITLEBAR_LOGO.clone()).flex_shrink_0().size(px(16.0)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .size(px(16.0))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.0))
+                                    .bg(linear_gradient(
+                                        135.,
+                                        linear_color_stop(theme.primary_active, 0.),
+                                        linear_color_stop(theme.primary_hover, 1.),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .size(px(12.0))
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(2.0))
+                                            .bg(theme.background)
+                                            .child(
+                                                Icon::new(IconName::Terminal)
+                                                    .xsmall()
+                                                    .text_color(theme.foreground),
+                                            ),
+                                    ),
+                            )
                             .child(Label::new("CobDeck").text_xs().font_semibold())
                             .children(
                                 self.active_host.as_ref().map(|host| {
