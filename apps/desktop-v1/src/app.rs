@@ -900,11 +900,161 @@ impl Render for ResizeDragGhost {
 #[derive(Clone)]
 struct SidebarSections {
     workspace_rows: Vec<SidebarRow>,
-    session_rows: Vec<SidebarMenuItem>,
+    session_rows: Vec<SessionSidebarItem>,
     workspace_ratio: f32,
     collapsed: bool,
     sessions_show_all: bool,
     app: WeakEntity<DeckApp>,
+}
+
+#[derive(Clone)]
+struct SessionSidebarItem {
+    item: SidebarMenuItem,
+    collapsed_row: Option<SessionCollapsedRow>,
+    collapsed: bool,
+}
+
+impl SessionSidebarItem {
+    fn new(item: SidebarMenuItem, collapsed_row: SessionCollapsedRow) -> Self {
+        Self {
+            item,
+            collapsed_row: Some(collapsed_row),
+            collapsed: false,
+        }
+    }
+
+    fn placeholder(item: SidebarMenuItem) -> Self {
+        Self {
+            item,
+            collapsed_row: None,
+            collapsed: false,
+        }
+    }
+}
+
+impl Collapsible for SessionSidebarItem {
+    fn is_collapsed(&self) -> bool {
+        self.collapsed
+    }
+
+    fn collapsed(mut self, collapsed: bool) -> Self {
+        self.collapsed = collapsed;
+        self
+    }
+}
+
+impl SidebarItem for SessionSidebarItem {
+    fn render(
+        self,
+        id: impl Into<ElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement {
+        let id = id.into();
+        if !self.collapsed {
+            return self.item.render(id, window, cx).into_any_element();
+        }
+        self.collapsed_row
+            .map(|row| row.render(id, window, cx))
+            .unwrap_or_else(|| div().into_any_element())
+    }
+}
+
+#[derive(Clone)]
+struct SessionCollapsedRow {
+    title: SharedString,
+    active: bool,
+    indicator: Indicator,
+    mark: Option<(Entity<StatusMarkView>, StatusMarkSpec, bool)>,
+    app: WeakEntity<DeckApp>,
+    workspace_id: String,
+    tab_id: String,
+    pane_id: String,
+    closeable: bool,
+}
+
+impl SessionCollapsedRow {
+    fn render(self, id: ElementId, _window: &mut Window, cx: &mut App) -> AnyElement {
+        let Self {
+            title,
+            active,
+            indicator,
+            mark,
+            app,
+            workspace_id,
+            tab_id,
+            pane_id,
+            closeable,
+        } = self;
+        let theme = cx.theme();
+        let active_bg = theme.sidebar_accent;
+        let active_fg = theme.sidebar_accent_foreground;
+        let hover_bg = theme.sidebar_accent.opacity(0.8);
+        let hover_fg = theme.sidebar_accent_foreground;
+        let radius = theme.radius;
+        let mark = mark.map(|(view, spec, animate)| {
+            view.update(cx, |view, cx| view.set(spec, animate, cx));
+            view.into_any_element()
+        });
+        let lamp = mark.unwrap_or_else(|| {
+            div()
+                .size(px(STATUS_MARK_DIAMETER))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(indicator_color(cx, indicator.tone))
+                .into_any_element()
+        });
+        let click_app = app.clone();
+        let click_workspace = workspace_id.clone();
+        let click_tab = tab_id.clone();
+        let click_pane = pane_id.clone();
+        let menu_app = app.clone();
+        let menu_pane = pane_id.clone();
+        let tooltip = title.clone();
+
+        let row = h_flex()
+            .id(id)
+            .role(Role::TreeItem)
+            .aria_label(title)
+            .aria_selected(active)
+            .w_full()
+            .p_2()
+            .justify_center()
+            .rounded(radius)
+            .when(active, |row| row.bg(active_bg).text_color(active_fg))
+            .when(!active, |row| {
+                row.hover(move |row| row.bg(hover_bg).text_color(hover_fg))
+            })
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .on_click(move |_, window, cx| {
+                let _ = click_app.update(cx, |this, cx| {
+                    if this.active_ws != click_workspace {
+                        this.activate_workspace(&click_workspace, window, cx);
+                    }
+                    this.activate_pane(&click_tab, &click_pane, window, cx);
+                });
+            })
+            .child(lamp);
+
+        if closeable {
+            row.context_menu(move |menu, _window, _cx| {
+                let weak = menu_app.clone();
+                let pane_id = menu_pane.clone();
+                menu.item(menu_action(tr("关闭会话"), true, move |window, cx| {
+                    let weak = weak.clone();
+                    let pane_id = pane_id.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.close_pane(&pane_id, window, cx);
+                        });
+                    });
+                }))
+            })
+            .into_any_element()
+        } else {
+            row.into_any_element()
+        }
+    }
 }
 
 impl Collapsible for SidebarSections {
@@ -952,7 +1102,7 @@ impl SidebarItem for SidebarSections {
                     }),
             )
             .into_any_element();
-        let session_group = SidebarGroup::<SidebarMenuItem>::new(tr("会话"))
+        let session_group = SidebarGroup::<SessionSidebarItem>::new(tr("会话"))
             .collapsed(collapsed)
             .suffix(move |_, _| {
                 let weak = new_session_weak.clone();
@@ -1452,6 +1602,7 @@ const TAB_STRIP_INSET: f32 = (TAB_STRIP_HEIGHT - TAB_HOVER_HEIGHT) / 2.0;
 /// top of the tab strip's band instead of below it.
 const SIDEBAR_HEADER_INSET: f32 = 0.75;
 const SIDEBAR_HEADER_INSET_COLLAPSED: f32 = 0.5;
+const COLLAPSED_WORKSPACE_HEADER_HEIGHT: f32 = 20.0;
 /// The dock header draws its own 1px bottom border, and a fixed height keeps the
 /// border inside the box (the tab bar's wrapper adds its border on top of the
 /// strip), so it is one pixel taller to end on the same line.
@@ -11067,7 +11218,7 @@ impl DeckApp {
     /// Terminal sessions in the active workspace, or across all live
     /// workspaces when the session-area menu widens the scope. Plain terminals
     /// stay hidden until their workspace opts in, matching 0.1.
-    fn session_sidebar_rows(&self, cx: &mut Context<Self>) -> Vec<SidebarMenuItem> {
+    fn session_sidebar_rows(&self, cx: &mut Context<Self>) -> Vec<SessionSidebarItem> {
         let workspace_ids: Vec<String> = if self.sessions_show_all {
             let mut ids = vec![self.active_ws.clone()];
             ids.extend(
@@ -11125,6 +11276,7 @@ impl DeckApp {
                     } else {
                         SharedString::from(title)
                     };
+                    let collapsed_title = label.clone();
                     let indicator = status::session_indicator(
                         pane_status.status,
                         pane_status.finished_unread && !pane_status.visible,
@@ -11135,6 +11287,10 @@ impl DeckApp {
                         && tab.active_pane.as_deref() == Some(pane_id);
                     let tab_id = tab.id.clone();
                     let owned_pane_id = pane_id.to_string();
+                    let collapsed_app = cx.entity().downgrade();
+                    let collapsed_workspace = workspace_id.clone();
+                    let collapsed_tab = tab_id.clone();
+                    let collapsed_pane = owned_pane_id.clone();
                     let click_workspace = workspace_id.clone();
                     let activate_pane = owned_pane_id.clone();
                     let mut item =
@@ -11147,9 +11303,8 @@ impl DeckApp {
                                 this.activate_pane(&tab_id, &activate_pane, window, cx);
                             }));
 
-                    if let Some((mark, spec, animate)) =
-                        self.mark_parts(&self.session_marks, &owned_pane_id, indicator, cx)
-                    {
+                    let mark = self.mark_parts(&self.session_marks, &owned_pane_id, indicator, cx);
+                    if let Some((mark, spec, animate)) = mark.clone() {
                         let position = SharedString::from((tab_index + 1).to_string());
                         let muted = cx.theme().muted_foreground;
                         item = item.suffix(move |_, cx| {
@@ -11179,12 +11334,27 @@ impl DeckApp {
                             }))
                         });
                     }
-                    rows.push(item);
+                    rows.push(SessionSidebarItem::new(
+                        item,
+                        SessionCollapsedRow {
+                            title: collapsed_title,
+                            active,
+                            indicator,
+                            mark,
+                            app: collapsed_app,
+                            workspace_id: collapsed_workspace,
+                            tab_id: collapsed_tab,
+                            pane_id: collapsed_pane,
+                            closeable: active_workspace,
+                        },
+                    ));
                 }
             }
         }
         if rows.is_empty() && !has_terminal_panes {
-            rows.push(SidebarMenuItem::new(tr("暂无会话")).disable(true));
+            rows.push(SessionSidebarItem::placeholder(
+                SidebarMenuItem::new(tr("暂无会话")).disable(true),
+            ));
         }
         rows
     }
@@ -11203,16 +11373,26 @@ impl DeckApp {
         let header_weak = menu_weak.clone();
         let blank_weak = menu_weak;
         let section_app = cx.entity().downgrade();
-        // The header occupies the tab strip's band. `Sidebar` pads its header
-        // slot above the list, so this wrapper cancels that padding and the
-        // header inside it is inset by the strip's own margins: a hovered tab
-        // highlights 28px of the 36px strip, and the workspace header fills the
-        // same box so both controls light up the same size.
         let header_inset = if self.sidebar_collapsed {
             SIDEBAR_HEADER_INSET_COLLAPSED
         } else {
             SIDEBAR_HEADER_INSET
         };
+        let header_height = if self.sidebar_collapsed {
+            COLLAPSED_WORKSPACE_HEADER_HEIGHT
+        } else {
+            TAB_HOVER_HEIGHT
+        };
+        let header_margin = if self.sidebar_collapsed {
+            0.0
+        } else {
+            TAB_STRIP_INSET
+        };
+        // The header occupies the tab strip's band. `Sidebar` pads its header
+        // slot above the list, so this wrapper cancels that padding and the
+        // header inside it is inset by the strip's own margins: a hovered tab
+        // highlights 28px of the 36px strip, and the workspace header fills the
+        // same box so both controls light up the same size.
         let resize_handle = div()
             .id("v1-sidebar-resize")
             .occlude()
@@ -11250,22 +11430,33 @@ impl DeckApp {
                     .collapsible(SidebarCollapsible::Icon)
                     .collapsed(self.sidebar_collapsed)
                     .w(px(self.sidebar_width))
+                    // Keep the add-workspace entry in the icon rail, but drop
+                    // the label and use a compact header so the virtualized
+                    // sidebar does not gain a scrollbar.
                     .header(
                         // `w_full` because the slot is a flex row: without it the
                         // wrapper shrinks to the label and the header's
                         // `justify_between` has no space to push `+` to the edge.
                         div().w_full().mt(rems(-header_inset)).child(
                             SidebarHeader::new()
-                                .h(px(TAB_HOVER_HEIGHT))
-                                .my(px(TAB_STRIP_INSET))
+                                .h(px(header_height))
+                                .my(px(header_margin))
                                 .px_2()
                                 .py_0()
                                 .child(
                                     h_flex()
                                         .w_full()
                                         .items_center()
-                                        .justify_between()
-                                        .child(Label::new(tr("工作区")).text_xs().text_color(muted))
+                                        .when(self.sidebar_collapsed, |header| {
+                                            header.justify_center()
+                                        })
+                                        .when(!self.sidebar_collapsed, |header| {
+                                            header.justify_between().child(
+                                                Label::new(tr("工作区"))
+                                                    .text_xs()
+                                                    .text_color(muted),
+                                            )
+                                        })
                                         .child(
                                             Button::new("v1-add-workspace")
                                                 .ghost()
