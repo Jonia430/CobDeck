@@ -186,6 +186,10 @@ pub struct Frame {
     pub cols: u16,
     pub rows: u16,
     pub cells: Vec<FrameCell>,
+    /// One flag per visible row. `true` means this row continues on the next
+    /// row because the terminal soft-wrapped it; it was not followed by an
+    /// actual newline in the output.
+    pub wrapped_rows: Vec<bool>,
     pub cursor: Cursor,
     pub display_offset: usize,
     pub history_size: usize,
@@ -203,6 +207,7 @@ impl Frame {
             cols,
             rows,
             cells: vec![FrameCell::default(); cols as usize * rows as usize],
+            wrapped_rows: vec![false; rows as usize],
             cursor: Cursor::default(),
             display_offset: 0,
             history_size: 0,
@@ -230,11 +235,13 @@ impl Frame {
     /// sets a title, answers a device query or repaints the same cells bumps it
     /// without changing one pixel. The session actor uses this to skip
     /// publishing (and therefore skip a full-window repaint) in that case, so
-    /// everything the renderer reads is compared and the counter is not.
+    /// everything the renderer or clipboard path reads is compared and the
+    /// counter is not.
     pub fn shows_same_picture(&self, other: &Self) -> bool {
         self.cols == other.cols
             && self.rows == other.rows
             && self.cells == other.cells
+            && self.wrapped_rows == other.wrapped_rows
             && self.cursor == other.cursor
             && self.display_offset == other.display_offset
             && self.history_size == other.history_size
@@ -248,6 +255,11 @@ impl Frame {
             return None;
         }
         self.cells.get(row * self.cols as usize + col)
+    }
+
+    /// Whether a terminal soft-wrap joins this row to the next one.
+    pub fn row_wraps(&self, row: usize) -> bool {
+        self.wrapped_rows.get(row).copied().unwrap_or(false)
     }
 
     /// Whether every cell from `col` to the end of `row` is blank.
@@ -386,6 +398,13 @@ mod tests {
         after.cells[0].ch = 'x';
         assert!(!before.shows_same_picture(&after));
         after.cells[0].ch = before.cells[0].ch;
+
+        after.wrapped_rows[0] = true;
+        assert!(
+            !before.shows_same_picture(&after),
+            "copy semantics must see a wrap change even when the cells match"
+        );
+        after.wrapped_rows[0] = false;
 
         assert!(before.shows_same_picture(&after));
     }

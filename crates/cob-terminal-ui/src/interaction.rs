@@ -160,8 +160,10 @@ pub fn copyable_selection_text(frame: &Frame, selection: Option<Selection>) -> O
 /// The text a selection covers in the current viewport.
 ///
 /// The anchor can be partly or wholly outside the current viewport; only cells
-/// the frame can still read contribute. Trailing padding is trimmed per row so
-/// copying a wrapped line does not append the grid's blank columns.
+/// the frame can still read contribute. Rows joined by a terminal soft-wrap
+/// stay on one logical line; only an actual newline starts a new line. Trailing
+/// padding is trimmed at each logical-line end so copying does not append the
+/// grid's blank columns.
 pub fn selected_text(frame: &Frame, selection: Selection) -> Option<String> {
     if frame.rows == 0 {
         return None;
@@ -174,7 +176,7 @@ pub fn selected_text(frame: &Frame, selection: Selection) -> Option<String> {
     if first_row > last_row {
         return None;
     }
-    let mut rows = Vec::new();
+    let mut text = String::new();
     for row in first_row..=last_row {
         let frame_row = row as usize;
         let start = if row == selection.start.0 {
@@ -193,9 +195,17 @@ pub fn selected_text(frame: &Frame, selection: Selection) -> Option<String> {
                 line.push_str(&cell.text());
             }
         }
-        rows.push(line.trim_end().to_string());
+        let wraps_to_next = frame.row_wraps(frame_row);
+        if wraps_to_next {
+            text.push_str(&line);
+        } else {
+            text.push_str(line.trim_end());
+        }
+        if row < last_row && !wraps_to_next {
+            text.push('\n');
+        }
     }
-    (!rows.is_empty()).then(|| rows.join("\n"))
+    (!text.is_empty()).then_some(text)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -397,6 +407,51 @@ mod tests {
         assert_eq!(
             selected_text(&frame, reversed).as_deref(),
             Some("world\nsecond")
+        );
+    }
+
+    #[test]
+    fn selected_text_unwraps_soft_wrapped_rows() {
+        let mut frame = frame_with(&["hello wor", "ld", "next line"]);
+        frame.wrapped_rows[0] = true;
+
+        let soft_wrapped = Selection {
+            start: (0, 0),
+            end: (1, 1),
+        };
+        assert_eq!(
+            selected_text(&frame, soft_wrapped).as_deref(),
+            Some("hello world")
+        );
+
+        let hard_wrapped = Selection {
+            start: (0, 0),
+            end: (2, 4),
+        };
+        assert_eq!(
+            selected_text(&frame, hard_wrapped).as_deref(),
+            Some("hello world\nnext")
+        );
+    }
+
+    #[test]
+    fn copied_terminal_output_keeps_only_hard_newlines() {
+        let mut term = cob_term::Terminal::new(10, 4, 100);
+        term.feed(b"abcdefghijklmno\r\nnext");
+        let frame = term.frame();
+        let selection = Selection {
+            start: (
+                Selection::viewport_row(0, frame.display_offset, frame.history_size),
+                0,
+            ),
+            end: (
+                Selection::viewport_row(2, frame.display_offset, frame.history_size),
+                3,
+            ),
+        };
+        assert_eq!(
+            selected_text(&frame, selection).as_deref(),
+            Some("abcdefghijklmno\nnext")
         );
     }
 

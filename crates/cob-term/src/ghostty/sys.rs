@@ -29,6 +29,8 @@ pub type GhosttyKeyEncoder = *mut c_void;
 pub type GhosttyKeyEvent = *mut c_void;
 /// Packed cell value.
 pub type GhosttyCell = u64;
+/// Opaque row value.
+pub type GhosttyRow = u64;
 
 pub const SUCCESS: i32 = 0;
 pub const NO_VALUE: i32 = -4;
@@ -245,7 +247,13 @@ pub mod render_data {
 
 /// Render-state row data keys.
 pub mod row_data {
+    pub const RAW: i32 = 2;
     pub const CELLS: i32 = 3;
+}
+
+/// Screen-row data keys.
+pub mod screen_row_data {
+    pub const WRAP: i32 = 1;
 }
 
 /// Render-state row-cell data keys.
@@ -433,6 +441,7 @@ unsafe extern "C" {
         data: i32,
         out: *mut c_void,
     ) -> i32;
+    pub fn ghostty_row_get(row: GhosttyRow, data: i32, out: *mut c_void) -> i32;
     pub fn ghostty_render_state_row_cells_new(
         allocator: *const c_void,
         out: *mut GhosttyRenderStateRowCells,

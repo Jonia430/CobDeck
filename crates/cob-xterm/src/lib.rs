@@ -1555,7 +1555,31 @@ impl TerminalView {
         if let Some(frame) = &self.frame
             && let Some(text) = match self.selection {
                 Some(selection) => selected_text(frame, selection),
-                None => Some(frame.visible_text()),
+                None => {
+                    let last_row = frame.rows.saturating_sub(1) as usize;
+                    let last_col = frame.cols.saturating_sub(1) as usize;
+                    selected_text(
+                        frame,
+                        Selection {
+                            start: (
+                                Selection::viewport_row(
+                                    0,
+                                    frame.display_offset,
+                                    frame.history_size,
+                                ),
+                                0,
+                            ),
+                            end: (
+                                Selection::viewport_row(
+                                    last_row,
+                                    frame.display_offset,
+                                    frame.history_size,
+                                ),
+                                last_col,
+                            ),
+                        },
+                    )
+                }
             }
         {
             cx.write_to_clipboard(ClipboardItem::new_string(text));

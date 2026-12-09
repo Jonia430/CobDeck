@@ -764,6 +764,7 @@ impl Terminal {
         let cols = self.cols as usize;
         let rows = self.rows as usize;
         let mut cells = vec![FrameCell::default(); cols * rows];
+        let mut wrapped_rows = vec![false; rows];
         let mut hyperlinks: Vec<(u32, Arc<str>)> = Vec::new();
         let palette = self.palette;
 
@@ -785,6 +786,21 @@ impl Terminal {
                     sys::row_data::CELLS,
                     &mut cells_handle as *mut sys::GhosttyRenderStateRowCells as *mut c_void,
                 );
+                let mut raw_row = 0;
+                sys::ghostty_render_state_row_get(
+                    iterator,
+                    sys::row_data::RAW,
+                    &mut raw_row as *mut sys::GhosttyRow as *mut c_void,
+                );
+                let mut wrapped = false;
+                if sys::ghostty_row_get(
+                    raw_row,
+                    sys::screen_row_data::WRAP,
+                    &mut wrapped as *mut bool as *mut c_void,
+                ) == sys::SUCCESS
+                {
+                    wrapped_rows[row_index] = wrapped;
+                }
                 let mut column = 0usize;
                 while sys::ghostty_render_state_row_cells_next(cells_handle) {
                     if column >= cols {
@@ -870,6 +886,7 @@ impl Terminal {
             cols: self.cols,
             rows: self.rows,
             cells,
+            wrapped_rows,
             cursor,
             display_offset,
             history_size,

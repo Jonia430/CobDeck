@@ -395,6 +395,7 @@ impl Terminal {
         let display_offset = grid.display_offset();
         let history_size = grid.history_size();
         let mut cells = vec![FrameCell::default(); cols * rows];
+        let mut wrapped_rows = vec![false; rows];
         let mut hyperlinks: Vec<(u32, std::sync::Arc<str>)> = Vec::new();
 
         for indexed in grid.display_iter() {
@@ -405,6 +406,9 @@ impl Terminal {
             }
             let cell = indexed.cell;
             let flags = cell.flags;
+            if flags.contains(Flags::WRAPLINE) {
+                wrapped_rows[row as usize] = true;
+            }
             let (fg, bg) = self.palette.cell_colors(cell.fg, cell.bg, flags);
             // Only a cell that never received an SGR background may show the
             // pane surface. INVERSE swaps the two colours, so its resolved
@@ -472,6 +476,7 @@ impl Terminal {
             cols: cols as u16,
             rows: rows as u16,
             cells,
+            wrapped_rows,
             cursor: Cursor {
                 col: cursor_column as u16,
                 row: cursor_row.max(0) as u16,
@@ -704,6 +709,22 @@ mod tests {
         assert_eq!(frame.row_text(1).trim_end(), "world");
         assert_eq!(frame.cursor.row, 1);
         assert_eq!(frame.cursor.col, 5);
+    }
+
+    #[test]
+    fn frame_marks_only_soft_wrapped_rows() {
+        let mut term = Terminal::new(10, 4, 100);
+        term.feed(b"abcdefghijklmno\r\nnext");
+        let frame = term.frame();
+        assert!(
+            frame.row_wraps(0),
+            "the first ten columns continue on row 1"
+        );
+        assert!(
+            !frame.row_wraps(1),
+            "the explicit CRLF is a hard line break"
+        );
+        assert!(!frame.row_wraps(2));
     }
 
     /// A DIM/INVERSE/HIDDEN cell is painted from its resolved colours; the

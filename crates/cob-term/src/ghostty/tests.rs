@@ -18,6 +18,22 @@ fn basic_output() {
 }
 
 #[test]
+fn frame_marks_only_soft_wrapped_rows() {
+    let mut term = Terminal::new(10, 4, 100);
+    term.feed(b"abcdefghijklmno\r\nnext");
+    let frame = term.frame();
+    assert!(
+        frame.row_wraps(0),
+        "the first ten columns continue on row 1"
+    );
+    assert!(
+        !frame.row_wraps(1),
+        "the explicit CRLF is a hard line break"
+    );
+    assert!(!frame.row_wraps(2));
+}
+
+#[test]
 fn dim_inverse_and_hidden_paint_from_resolved_colors() {
     let mut term = Terminal::new(10, 2, 10);
     term.feed(b"\x1b[2;7mX\x1b[0m ");
