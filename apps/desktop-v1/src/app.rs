@@ -3150,6 +3150,7 @@ enum HostAction {
 /// What a text prompt will do with the typed value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PromptKind {
+    NewTab,
     NewFile { ws: String, dir: String },
     NewDir { ws: String, dir: String },
     RenameFile { ws: String, from: String },
@@ -4686,7 +4687,7 @@ impl DeckApp {
             .current_space()
             .is_none_or(|space| space.layout.tabs.is_empty())
         {
-            app.new_tab(window, cx);
+            app.create_terminal_tab(None, window, cx);
         }
         app.reconcile_marks(cx);
         // The moved panes carry their old window's visibility; the new window
@@ -5127,7 +5128,7 @@ impl DeckApp {
             .current_space()
             .is_none_or(|space| space.layout.tabs.is_empty());
         if needs_tab && (!self.is_remote() || self.remote.is_some()) {
-            self.new_tab(window, cx);
+            self.create_terminal_tab(None, window, cx);
         }
         // A previous SFTP handshake may have failed or been dropped while the
         // workspace was in the background; opening it retries the backend.
@@ -6172,7 +6173,38 @@ impl DeckApp {
 
     // -- tabs ------------------------------------------------------------
 
+    /// Ask for a terminal tab name before creating it. The lowest free number
+    /// is preselected, so Enter keeps the familiar numbered-title behavior.
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_title = self
+            .current_space()
+            .map(|space| {
+                next_numbered_title(space.layout.tabs.iter().map(|tab| tab.title.as_str()))
+            })
+            .unwrap_or_else(|| "1".to_string());
+        self.open_prompt(
+            PromptKind::NewTab,
+            tr("新建终端标签页"),
+            tr("标签名称"),
+            default_title,
+            window,
+            cx,
+        );
+        if let Some(prompt) = &self.prompt {
+            prompt
+                .input
+                .update(cx, |state, cx| state.select_all(window, cx));
+        }
+    }
+
+    /// Create the terminal pane and tab. User-initiated creation supplies a
+    /// name; automatic workspace recovery passes `None` for a numbered title.
+    fn create_terminal_tab(
+        &mut self,
+        title: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let pane_id = self.fresh_id('p');
         let tab_id = self.fresh_id('t');
         let pending = self.pending_session.take();
@@ -6198,7 +6230,12 @@ impl DeckApp {
             let cwd = space.root.clone();
             Self::install_local_terminal(space, pane_id.clone(), cwd, window, cx);
         }
-        let title = next_numbered_title(space.layout.tabs.iter().map(|tab| tab.title.as_str()));
+        let title = title
+            .map(|title| title.trim().to_string())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| {
+                next_numbered_title(space.layout.tabs.iter().map(|tab| tab.title.as_str()))
+            });
         let tab = TabLayout::new(tab_id, title, pane_id);
         space.insert_tab_after_same_kind(tab, PaneKindTag::Terminal);
         self.focus_active_tab(window, cx);
@@ -9068,6 +9105,21 @@ impl DeckApp {
             _ => false,
         };
         match kind {
+            PromptKind::NewTab => {
+                let title = if raw.is_empty() {
+                    self.current_space()
+                        .map(|space| {
+                            next_numbered_title(
+                                space.layout.tabs.iter().map(|tab| tab.title.as_str()),
+                            )
+                        })
+                        .unwrap_or_else(|| "1".to_string())
+                } else {
+                    raw
+                };
+                self.close_prompt(window, cx);
+                self.create_terminal_tab(Some(title), window, cx);
+            }
             PromptKind::RenameTab { tab_id } => {
                 if raw.is_empty() {
                     self.prompt_error(tr("名称不能为空"));
