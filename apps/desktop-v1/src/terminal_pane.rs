@@ -49,6 +49,7 @@ pub enum PaneEvent {
 #[derive(Clone, Debug)]
 pub struct PaneStatus {
     pub status: SessionStatus,
+    pub agent_id: Option<SharedString>,
     pub agent: Option<SharedString>,
     pub finished_unread: bool,
     pub exited: bool,
@@ -523,6 +524,7 @@ impl TerminalPane {
         let Some(session) = &self.session else {
             return PaneStatus {
                 status: SessionStatus::Starting,
+                agent_id: None,
                 agent: None,
                 finished_unread: false,
                 exited: self.exit.is_some(),
@@ -532,6 +534,10 @@ impl TerminalPane {
         let meta = session.meta();
         PaneStatus {
             status: meta.status,
+            agent_id: meta
+                .agent
+                .as_ref()
+                .map(|agent| SharedString::from(agent.id.clone())),
             agent: meta
                 .agent
                 .as_ref()

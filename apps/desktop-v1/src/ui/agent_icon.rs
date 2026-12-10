@@ -1,4 +1,4 @@
-//! LobeHub agent brand marks used by the Agent settings list.
+//! LobeHub agent brand marks used by Agent settings and sessions.
 //!
 //! The upstream package ships React components; CobDeck is a native GPUI app,
 //! so it embeds the matching monochrome SVGs from the package's static-svg
@@ -103,6 +103,11 @@ fn lobehub_icon(agent_id: &str) -> Option<Icon> {
 /// and catalog entries that do not yet have a public brand mark.
 pub(crate) fn agent_icon(agent_id: &str) -> Icon {
     lobehub_icon(agent_id).unwrap_or_else(|| Icon::new(IconName::Bot))
+}
+
+/// The brand mark for an Agent session, or the terminal glyph for a shell.
+pub(crate) fn session_icon(agent_id: Option<&str>) -> Icon {
+    agent_id.map_or_else(|| Icon::new(IconName::SquareTerminal), agent_icon)
 }
 
 #[cfg(test)]

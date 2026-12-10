@@ -77,7 +77,9 @@ use crate::tool_panel::{
     FilesGitData, FilesGitFile, FilesToolData, GitToolCommit, GitToolData, GitToolFile,
     SearchToolData, ToolPanel,
 };
-use crate::ui::agent_icon::agent_icon as agent_identity_icon;
+use crate::ui::agent_icon::{
+    agent_icon as agent_identity_icon, session_icon as session_identity_icon,
+};
 use crate::ui::motion::{StatusMotion, reduced_motion, software_renderer};
 use crate::ui::password_toggle::PasswordToggle;
 use crate::ui::status::{self, Flags, Indicator, StatusTone};
@@ -1150,6 +1152,7 @@ struct SessionCollapsedRow {
     title: SharedString,
     active: bool,
     indicator: Indicator,
+    icon: Icon,
     mark: Option<(Entity<StatusMarkView>, StatusMarkSpec, bool)>,
     app: WeakEntity<DeckApp>,
     workspace_id: String,
@@ -1164,6 +1167,7 @@ impl SessionCollapsedRow {
             title,
             active,
             indicator,
+            icon,
             mark,
             app,
             workspace_id,
@@ -1223,7 +1227,22 @@ impl SessionCollapsedRow {
                     this.activate_pane(&click_tab, &click_pane, window, cx);
                 });
             })
-            .child(lamp);
+            .child(
+                div()
+                    .relative()
+                    .size(px(12.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon.xsmall())
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(-2.0))
+                            .bottom(px(-1.0))
+                            .child(lamp),
+                    ),
+            );
 
         if closeable {
             row.context_menu(move |menu, _window, _cx| {
@@ -12228,15 +12247,16 @@ impl DeckApp {
                     let collapsed_pane = owned_pane_id.clone();
                     let click_workspace = workspace_id.clone();
                     let activate_pane = owned_pane_id.clone();
-                    let mut item =
-                        SidebarMenuItem::new(label)
-                            .active(active)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.active_ws != click_workspace {
-                                    this.activate_workspace(&click_workspace, window, cx);
-                                }
-                                this.activate_pane(&tab_id, &activate_pane, window, cx);
-                            }));
+                    let session_identity = session_identity_icon(pane_status.agent_id.as_deref());
+                    let mut item = SidebarMenuItem::new(label)
+                        .active(active)
+                        .icon(session_identity.clone().xsmall())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.active_ws != click_workspace {
+                                this.activate_workspace(&click_workspace, window, cx);
+                            }
+                            this.activate_pane(&tab_id, &activate_pane, window, cx);
+                        }));
                     let mark = self.mark_parts(&self.session_marks, &owned_pane_id, indicator, cx);
                     if let Some((mark, spec, animate)) = mark.clone() {
                         let position = SharedString::from((tab_index + 1).to_string());
@@ -12274,6 +12294,7 @@ impl DeckApp {
                             title: collapsed_title,
                             active,
                             indicator,
+                            icon: session_identity,
                             mark,
                             app: collapsed_app,
                             workspace_id: collapsed_workspace,
