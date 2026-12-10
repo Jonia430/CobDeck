@@ -356,6 +356,13 @@ enum PaneKind {
     Diff(Entity<DiffPane>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneKindTag {
+    Terminal,
+    Editor,
+    Diff,
+}
+
 struct PaneItem {
     kind: PaneKind,
     _sub: Option<Subscription>,
@@ -375,6 +382,14 @@ impl PaneItem {
             PaneKind::Terminal(_) => IconName::SquareTerminal,
             PaneKind::Editor(_) => IconName::FileText,
             PaneKind::Diff(_) => IconName::GitBranch,
+        }
+    }
+
+    fn kind_tag(&self) -> PaneKindTag {
+        match self.kind {
+            PaneKind::Terminal(_) => PaneKindTag::Terminal,
+            PaneKind::Editor(_) => PaneKindTag::Editor,
+            PaneKind::Diff(_) => PaneKindTag::Diff,
         }
     }
 
@@ -1585,9 +1600,9 @@ impl ToolDockAnimationState {
 #[cfg(test)]
 mod tool_dock_animation_tests {
     use super::{
-        Layout, SidebarDropTarget, SidebarRowTarget, TabLayout, ToolDockAnimationState,
-        WorkspaceAction, next_numbered_title, sidebar_drag_prefers_after, sidebar_row_preview,
-        tab_drop_after_target, workspace_action,
+        Layout, PaneKindTag, SidebarDropTarget, SidebarRowTarget, TabLayout,
+        ToolDockAnimationState, WorkspaceAction, insertion_after_last, next_numbered_title,
+        sidebar_drag_prefers_after, sidebar_row_preview, tab_drop_after_target, workspace_action,
     };
 
     #[test]
@@ -1691,6 +1706,39 @@ mod tool_dock_animation_tests {
         assert_eq!(next_numbered_title(["1", "2"].into_iter()), "3");
         assert_eq!(next_numbered_title(["1", "3"].into_iter()), "2");
         assert_eq!(next_numbered_title(["build", "1"].into_iter()), "2");
+    }
+
+    #[test]
+    fn a_new_tab_lands_after_the_last_tab_of_its_kind() {
+        assert_eq!(
+            insertion_after_last(std::iter::empty(), &PaneKindTag::Terminal),
+            None
+        );
+        assert_eq!(
+            insertion_after_last(
+                [Some(PaneKindTag::Terminal), Some(PaneKindTag::Editor)],
+                &Some(PaneKindTag::Terminal),
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            insertion_after_last(
+                [
+                    Some(PaneKindTag::Editor),
+                    Some(PaneKindTag::Terminal),
+                    Some(PaneKindTag::Editor),
+                ],
+                &Some(PaneKindTag::Terminal),
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            insertion_after_last(
+                [Some(PaneKindTag::Terminal), Some(PaneKindTag::Editor)],
+                &Some(PaneKindTag::Diff),
+            ),
+            None
+        );
     }
 
     #[test]
@@ -2583,6 +2631,37 @@ impl Space {
     fn pane_in_tab(&self, tab: &TabLayout) -> Option<&PaneItem> {
         tab.active_pane.as_deref().and_then(|id| self.panes.get(id))
     }
+
+    /// New tabs join their own kind before later groups. For example,
+    /// `[terminal, editor]` plus another terminal becomes
+    /// `[terminal, terminal, editor]`.
+    fn insert_tab_after_same_kind(&mut self, tab: TabLayout, kind: PaneKindTag) -> bool {
+        let insertion_index = insertion_after_last(
+            self.layout
+                .tabs
+                .iter()
+                .map(|tab| self.pane_in_tab(tab).map(PaneItem::kind_tag)),
+            &Some(kind),
+        )
+        .unwrap_or(self.layout.tabs.len());
+        self.layout.insert_tab(tab, insertion_index)
+    }
+}
+
+fn insertion_after_last<T: PartialEq>(
+    items: impl IntoIterator<Item = T>,
+    target: &T,
+) -> Option<usize> {
+    items
+        .into_iter()
+        .enumerate()
+        .fold(None, |last, (index, item)| {
+            if item == *target {
+                Some(index + 1)
+            } else {
+                last
+            }
+        })
 }
 
 /// A host menu action that must be confirmed before it runs.
@@ -5541,7 +5620,7 @@ impl DeckApp {
         }
         let title = next_numbered_title(space.layout.tabs.iter().map(|tab| tab.title.as_str()));
         let tab = TabLayout::new(tab_id, title, pane_id);
-        space.layout.add_tab(tab);
+        space.insert_tab_after_same_kind(tab, PaneKindTag::Terminal);
         self.focus_active_tab(window, cx);
         self.reconcile_marks(cx);
         self.sync_pane_visibility(cx);
@@ -7219,7 +7298,10 @@ impl DeckApp {
                             return;
                         };
                         Self::install_editor(space, pane_id.clone(), editor, window, cx);
-                        space.layout.add_tab(TabLayout::new(tab_id, title, pane_id));
+                        space.insert_tab_after_same_kind(
+                            TabLayout::new(tab_id, title, pane_id),
+                            PaneKindTag::Editor,
+                        );
                         if this.active_ws == ws_id {
                             this.focus_active_tab(window, cx);
                         }
@@ -7326,7 +7408,7 @@ impl DeckApp {
             return;
         };
         Self::install_diff(space, pane_id.clone(), diff, window, cx);
-        space.layout.add_tab(TabLayout::new(tab_id, title, pane_id));
+        space.insert_tab_after_same_kind(TabLayout::new(tab_id, title, pane_id), PaneKindTag::Diff);
         if self.active_ws == ws_id {
             self.focus_active_tab(window, cx);
         }
@@ -10122,7 +10204,21 @@ impl DeckApp {
         let tab_ids: HashSet<String> = self
             .spaces
             .values()
-            .flat_map(|space| space.layout.tabs.iter().map(|tab| tab.id.clone()))
+            .flat_map(|space| {
+                space
+                    .layout
+                    .tabs
+                    .iter()
+                    .filter(|tab| {
+                        tab.leaves().into_iter().any(|pane_id| {
+                            space
+                                .panes
+                                .get(pane_id)
+                                .is_some_and(|pane| pane.terminal().is_some())
+                        })
+                    })
+                    .map(|tab| tab.id.clone())
+            })
             .collect();
         self.tab_marks.retain(|id, _| tab_ids.contains(id));
         for id in tab_ids {
@@ -10212,7 +10308,7 @@ impl DeckApp {
         status::workspace_indicator(self.indicator_for(space.panes.values(), cx))
     }
 
-    fn tab_indicator_for(&self, space: &Space, tab: &TabLayout, cx: &App) -> Indicator {
+    fn tab_indicator_for(&self, space: &Space, tab: &TabLayout, cx: &App) -> Option<Indicator> {
         status::tab_indicator(
             self.indicator_for(
                 tab.leaves()
@@ -11814,14 +11910,13 @@ impl DeckApp {
                             .pane_in_tab(tab)
                             .map(PaneItem::icon)
                             .unwrap_or(IconName::SquareTerminal);
-                        // One dot per tab: attention > finished > working >
-                        // quiet, the same precedence as 0.x.
-                        let dot = self.mark_element(
-                            &self.tab_marks,
-                            &tab.id,
-                            self.tab_indicator_for(space, tab, cx),
-                            cx,
-                        );
+                        // Terminal tabs get one dot: attention > finished >
+                        // working > quiet, the same precedence as 0.x.
+                        let dot = self
+                            .tab_indicator_for(space, tab, cx)
+                            .and_then(|indicator| {
+                                self.mark_element(&self.tab_marks, &tab.id, indicator, cx)
+                            });
                         let drag = TabDrag {
                             tab_id: tab.id.clone(),
                             source_index: index,

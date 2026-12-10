@@ -475,6 +475,14 @@ impl Layout {
     }
 
     pub fn add_tab(&mut self, tab: TabLayout) -> bool {
+        let insertion_index = self.tabs.len();
+        self.insert_tab(tab, insertion_index)
+    }
+
+    /// Insert a tab at `insertion_index`, or at the end when the index is
+    /// beyond the current strip. The new tab becomes active just like
+    /// [`Self::add_tab`].
+    pub fn insert_tab(&mut self, tab: TabLayout, insertion_index: usize) -> bool {
         let leaves = tab.leaves();
         let mut unique_leaves = HashSet::new();
         let split_ids = tab.split_ids();
@@ -499,7 +507,7 @@ impl Layout {
             return false;
         }
         self.active_tab = Some(tab.id.clone());
-        self.tabs.push(tab);
+        self.tabs.insert(insertion_index.min(self.tabs.len()), tab);
         true
     }
 
@@ -930,6 +938,34 @@ mod tests {
         let removed = layout.remove_tab("t2").unwrap();
         assert_eq!(removed.id, "t2");
         assert_eq!(layout.active_tab.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn tabs_can_be_inserted_at_a_preferred_position() {
+        let mut layout = layout_with_tab();
+        layout.add_tab(TabLayout::new("t2", "file", "p2"));
+
+        assert!(layout.insert_tab(TabLayout::new("t3", "shell 2", "p3"), 1));
+        assert_eq!(
+            layout
+                .tabs
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t1", "t3", "t2"]
+        );
+        assert_eq!(layout.active_tab.as_deref(), Some("t3"));
+
+        assert!(layout.insert_tab(TabLayout::new("t4", "file 2", "p4"), usize::MAX));
+        assert_eq!(
+            layout
+                .tabs
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t1", "t3", "t2", "t4"]
+        );
+        assert_eq!(layout.active_tab.as_deref(), Some("t4"));
     }
 
     #[test]

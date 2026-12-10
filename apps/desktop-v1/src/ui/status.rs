@@ -79,14 +79,18 @@ impl Flags {
     }
 }
 
-/// A tab's indicator. `has_agent` folds every pane; a tab with no agent still
-/// gets a muted dot, and an all-exited tab gets red.
-pub fn tab_indicator(flags: Flags) -> Indicator {
+/// A tab's indicator. Only tabs that contain at least one terminal get a dot:
+/// editor and diff-only tabs have no session state to report. A terminal tab
+/// with no agent still gets a muted dot, and an all-exited tab gets red.
+pub fn tab_indicator(flags: Flags) -> Option<Indicator> {
+    if flags.panes == 0 {
+        return None;
+    }
     let mut indicator = agent_indicator(flags);
-    if indicator.tone == StatusTone::Muted && flags.panes > 0 && flags.exited == flags.panes {
+    if indicator.tone == StatusTone::Muted && flags.exited == flags.panes {
         indicator.tone = StatusTone::Danger;
     }
-    indicator
+    Some(indicator)
 }
 
 fn agent_indicator(flags: Flags) -> Indicator {
@@ -154,24 +158,26 @@ mod tests {
     #[test]
     fn an_idle_agent_with_nothing_unread_is_muted() {
         assert_eq!(
-            tab_indicator(flags(true, SessionStatus::Idle, false, false)).tone,
+            tab_indicator(flags(true, SessionStatus::Idle, false, false))
+                .unwrap()
+                .tone,
             StatusTone::Muted
         );
     }
 
     #[test]
     fn a_finished_unread_turn_is_green_and_steady() {
-        let indicator = tab_indicator(flags(true, SessionStatus::Idle, true, false));
+        let indicator = tab_indicator(flags(true, SessionStatus::Idle, true, false)).unwrap();
         assert_eq!(indicator.tone, StatusTone::Success);
         assert_eq!(indicator.motion, StatusMotion::Steady);
     }
 
     #[test]
     fn work_pulses_and_thinking_stays_steady() {
-        let working = tab_indicator(flags(true, SessionStatus::Working, false, false));
+        let working = tab_indicator(flags(true, SessionStatus::Working, false, false)).unwrap();
         assert_eq!(working.tone, StatusTone::Warning);
         assert_eq!(working.motion, StatusMotion::WORKING);
-        let thinking = tab_indicator(flags(true, SessionStatus::Thinking, false, false));
+        let thinking = tab_indicator(flags(true, SessionStatus::Thinking, false, false)).unwrap();
         assert_eq!(thinking.tone, StatusTone::Warning);
         assert_eq!(thinking.motion, StatusMotion::Steady);
     }
@@ -180,7 +186,7 @@ mod tests {
     fn attention_outranks_a_working_sibling() {
         let mut flags = flags(true, SessionStatus::Working, false, false);
         flags.add(true, SessionStatus::Blocked, false, false);
-        let indicator = tab_indicator(flags);
+        let indicator = tab_indicator(flags).unwrap();
         assert_eq!(indicator.tone, StatusTone::Danger);
         assert_eq!(indicator.motion, StatusMotion::Steady);
     }
@@ -189,17 +195,22 @@ mod tests {
     fn a_finished_turn_outranks_a_working_sibling() {
         let mut flags = flags(true, SessionStatus::Working, false, false);
         flags.add(true, SessionStatus::Idle, true, false);
-        let indicator = tab_indicator(flags);
+        let indicator = tab_indicator(flags).unwrap();
         assert_eq!(indicator.tone, StatusTone::Success);
         assert_eq!(indicator.motion, StatusMotion::Steady);
     }
 
     #[test]
     fn a_tab_without_an_agent_is_muted_unless_every_shell_exited() {
-        let quiet = tab_indicator(flags(false, SessionStatus::Idle, false, false));
+        let quiet = tab_indicator(flags(false, SessionStatus::Idle, false, false)).unwrap();
         assert_eq!(quiet.tone, StatusTone::Muted);
-        let exited = tab_indicator(flags(false, SessionStatus::Exited, false, true));
+        let exited = tab_indicator(flags(false, SessionStatus::Exited, false, true)).unwrap();
         assert_eq!(exited.tone, StatusTone::Danger);
+    }
+
+    #[test]
+    fn editor_and_diff_only_tabs_have_no_indicator() {
+        assert_eq!(tab_indicator(Flags::default()), None);
     }
 
     #[test]
