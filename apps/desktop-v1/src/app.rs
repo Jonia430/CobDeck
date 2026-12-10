@@ -881,20 +881,20 @@ fn sidebar_session_label(
 }
 
 /// Plain terminals stay out of the agent-focused session list unless the
-/// workspace opts in. This is the same default as 0.1.
+/// session view or their workspace opts in. This is the same default as 0.1.
 fn sidebar_session_visible(show_terminals: bool, has_agent: bool) -> bool {
     show_terminals || has_agent
 }
 
-fn sidebar_scope_shows_terminals(show_all: bool, workspace_show_terminals: bool) -> bool {
-    !show_all && workspace_show_terminals
+fn sidebar_shows_terminals(session_show_terminals: bool, workspace_show_terminals: bool) -> bool {
+    session_show_terminals || workspace_show_terminals
 }
 
 #[cfg(test)]
 mod sidebar_session_tests {
     use super::{
-        SIDEBAR_GROUP_INDENT, SIDEBAR_HOST_INDENT, sidebar_scope_shows_terminals,
-        sidebar_session_label, sidebar_session_visible, sidebar_tree_indent,
+        SIDEBAR_GROUP_INDENT, SIDEBAR_HOST_INDENT, sidebar_session_label, sidebar_session_visible,
+        sidebar_shows_terminals, sidebar_tree_indent,
     };
 
     #[test]
@@ -937,9 +937,11 @@ mod sidebar_session_tests {
     }
 
     #[test]
-    fn the_all_workspace_view_stays_agent_only() {
-        assert!(sidebar_scope_shows_terminals(false, true));
-        assert!(!sidebar_scope_shows_terminals(true, true));
+    fn terminal_visibility_is_independent_of_the_session_scope() {
+        assert!(!sidebar_shows_terminals(false, false));
+        assert!(sidebar_shows_terminals(true, false));
+        assert!(sidebar_shows_terminals(false, true));
+        assert!(sidebar_shows_terminals(true, true));
     }
 
     #[test]
@@ -983,6 +985,7 @@ struct SidebarSections {
     workspace_ratio: f32,
     collapsed: bool,
     sessions_show_all: bool,
+    sessions_show_terminals: bool,
     app: WeakEntity<DeckApp>,
 }
 
@@ -1285,6 +1288,7 @@ impl SidebarItem for SidebarSections {
     ) -> impl IntoElement {
         let collapsed = self.collapsed;
         let show_all = self.sessions_show_all;
+        let show_terminals = self.sessions_show_terminals;
         let split_app = self.app.clone();
         let session_weak = self.app.clone();
         let new_session_weak = self.app.clone();
@@ -1426,17 +1430,28 @@ impl SidebarItem for SidebarSections {
                                 .min_h_0()
                                 .overflow_y_scroll()
                                 .context_menu(move |menu, _window, _cx| {
-                                    let weak = session_weak.clone();
+                                    let terminal_weak = session_weak.clone();
+                                    let scope_weak = session_weak.clone();
                                     menu.item(
                                         menu_action(
-                                            if show_all {
-                                                tr("仅显示当前工作区")
-                                            } else {
-                                                tr("显示全部会话")
-                                            },
+                                            tr("显示终端"),
                                             true,
                                             move |_window, cx| {
-                                                let _ = weak.update(cx, |this, cx| {
+                                                let _ = terminal_weak.update(cx, |this, cx| {
+                                                    this.sessions_show_terminals = !show_terminals;
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )
+                                        .checked(show_terminals),
+                                    )
+                                    .item(PopupMenuItem::separator())
+                                    .item(
+                                        menu_action(
+                                            tr("显示主机全部会话"),
+                                            true,
+                                            move |_window, cx| {
+                                                let _ = scope_weak.update(cx, |this, cx| {
                                                     this.sessions_show_all = !show_all;
                                                     cx.notify();
                                                 });
@@ -3438,9 +3453,13 @@ pub struct DeckApp {
     workspace_marks: HashMap<String, Entity<StatusMarkView>>,
     tab_marks: HashMap<String, Entity<StatusMarkView>>,
     session_marks: HashMap<String, Entity<StatusMarkView>>,
-    /// Runtime-only scope for the session section: active workspace or all
-    /// live workspaces. 0.1 also resets this to current-only on launch.
+    /// Runtime-only scope for the session section: active workspace or every
+    /// live workspace on this host. 0.1 also resets this to current-only on
+    /// launch.
     sessions_show_all: bool,
+    /// Runtime-only type filter for the session section. It is independent of
+    /// the workspace scope above, so the host-wide view can include terminals.
+    sessions_show_terminals: bool,
     split_drag_active: bool,
     sidebar_collapsed: bool,
     sidebar_drop_target: Option<SidebarDropTarget>,
@@ -4799,6 +4818,7 @@ impl DeckApp {
             tab_marks: HashMap::new(),
             session_marks: HashMap::new(),
             sessions_show_all: false,
+            sessions_show_terminals: false,
             split_drag_active: false,
             sidebar_collapsed: false,
             sidebar_drop_target: None,
@@ -12169,9 +12189,9 @@ impl DeckApp {
         rows
     }
 
-    /// Terminal sessions in the active workspace, or across all live
-    /// workspaces when the session-area menu widens the scope. Plain terminals
-    /// stay hidden until their workspace opts in, matching 0.1.
+    /// Terminal sessions in the active workspace, or across every live
+    /// workspace on this host when the session-area menu widens the scope.
+    /// Plain terminals stay hidden until their workspace opts in, matching 0.1.
     fn session_sidebar_rows(&self, cx: &mut Context<Self>) -> Vec<SessionSidebarItem> {
         let workspace_ids: Vec<String> = if self.sessions_show_all {
             let mut ids = vec![self.active_ws.clone()];
@@ -12195,11 +12215,8 @@ impl DeckApp {
             let Some(workspace) = self.workspaces.get(&workspace_id) else {
                 continue;
             };
-            // The all-workspace view is an agent monitor; plain terminals are
-            // excluded even when their own workspace has opted into showing
-            // them (the 0.1 behavior).
             let show_terminals =
-                sidebar_scope_shows_terminals(self.sessions_show_all, workspace.show_terminals);
+                sidebar_shows_terminals(self.sessions_show_terminals, workspace.show_terminals);
             let workspace_name = workspace.name.clone();
             let Some(space) = self.spaces.get(&workspace_id) else {
                 continue;
@@ -12416,6 +12433,7 @@ impl DeckApp {
                         workspace_ratio: cx.global::<Prefs>().sidebar_workspaces_ratio,
                         collapsed: self.sidebar_collapsed,
                         sessions_show_all: self.sessions_show_all,
+                        sessions_show_terminals: self.sessions_show_terminals,
                         app: section_app,
                     }),
             )
