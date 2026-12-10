@@ -1174,14 +1174,18 @@ dependencies = [
 [[package]]
 name = "cob-brand"
 version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "cob-config"
 version = "0.2.0"
 dependencies = [
  "cob-agent",
+ "cob-brand",
  "cob-persist",
- "cob-theme",
  "log",
  "serde",
  "serde_json",

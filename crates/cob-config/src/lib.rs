@@ -110,10 +110,9 @@ fn normalize_font_choice(choice: FontChoice) -> FontChoice {
     }
 }
 
-/// Theme file ids. The palette itself lives in `cob-theme` as display data
-/// with no rendering dependency; this re-export keeps the durable identifier
-/// available to the settings layer.
-pub use cob_theme::ThemeId;
+/// Theme file ids are shared with the theme catalogue without making settings
+/// depend on the catalogue's palette and loading implementation.
+pub use cob_brand::ThemeId;
 
 impl Language {
     pub fn label(self) -> &'static str {
@@ -1112,7 +1111,7 @@ mod tests {
         assert_eq!(settings.theme, ThemeId::default());
         assert_eq!(
             settings.theme.as_str(),
-            cob_theme::DEFAULT_THEME,
+            cob_brand::DEFAULT_THEME,
             "a fresh install starts on Dusk"
         );
         assert_eq!(settings.font_size, 14.0);

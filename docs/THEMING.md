@@ -74,7 +74,7 @@ apps/desktop   渲染层：只读 ThemeSnapshot，不写颜色字面量，不再
 依赖方向（新增约束）：
 
 - `cob-theme` → `cob-term`（复用 `Rgb` / `Palette`）、`serde`、`toml`；**不依赖** `gpui`、`cob-config`、`cob-session`。
-- `cob-config` → `cob-theme`（只为了 `ThemeId` 类型）。
+- `cob-config` → `cob-brand`（只为了共享的 `ThemeId` 类型）。
 - `apps/desktop` → `cob-theme` + `cob-config`。
 - `cob-term` / `cob-session` / `cob-ssh` / `cob-git` **不得**依赖 `cob-theme`。
 
