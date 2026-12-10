@@ -12,18 +12,13 @@
 //! - a failed etag check surfaces Reload / Force instead of overwriting.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cob_fs::{FileContent, FsError, WriteResult};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::input::{
-    FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter, InputHighlighterFactory,
-};
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::Theme;
 use gpui_kit::component::{
@@ -39,11 +34,8 @@ use gpui_kit::{
     AnyElement, App, Bounds, Context, Corners, CursorStyle, DragMoveEvent, ElementId, Entity,
     EventEmitter, FocusHandle, HighlightStyle, ImgResourceLoader, MouseButton, MouseDownEvent,
     Pixels, Point, Render, Resource, ScrollDelta, ScrollEvent, SharedString, Size, Subscription,
-    Task, Window, canvas, div, px, relative,
+    Window, canvas, div, px, relative,
 };
-use ropey::Rope;
-use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
-use syntect::util::LinesWithEndings;
 
 use crate::backend::Backend;
 use crate::editor_model::{DiskVerdict, OpenBuffer};
@@ -55,13 +47,6 @@ use crate::image_viewer::{
 };
 use crate::markdown::{self, ImageBases, MAX_PREVIEW_BYTES};
 use crate::prefs::{self, AutoSaveMode, Prefs};
-
-const BACKGROUND_MARKDOWN_HIGHLIGHT_BYTES: usize = 1024;
-const BACKGROUND_HIGHLIGHT_DEBOUNCE: Duration = Duration::from_millis(75);
-
-static MARKDOWN_SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
-
-type NamedHighlights = Vec<(Range<usize>, &'static str)>;
 
 /// Signals the shell that the buffer's saved/clean state changed. The dirty
 /// flag drives the tab title, which the shell renders, so the pane must tell
@@ -86,259 +71,6 @@ pub enum SaveOutcome {
 }
 
 impl EventEmitter<EditorEvent> for EditorPane {}
-
-struct BackgroundMarkdownHighlighter {
-    language: SharedString,
-    highlights: Rc<RefCell<NamedHighlights>>,
-    generation: Rc<Cell<u64>>,
-    parse_task: Option<Task<()>>,
-}
-
-impl BackgroundMarkdownHighlighter {
-    fn new(language: &str) -> Self {
-        Self {
-            language: language.to_string().into(),
-            highlights: Rc::default(),
-            generation: Rc::default(),
-            parse_task: None,
-        }
-    }
-}
-
-impl InputHighlighter for BackgroundMarkdownHighlighter {
-    fn language(&self) -> SharedString {
-        self.language.clone()
-    }
-
-    fn update(
-        &mut self,
-        edit: Option<InputEdit>,
-        text: &Rope,
-        _folding: bool,
-        window: &mut Window,
-        cx: &mut Context<EditorState>,
-    ) {
-        if let Some(edit) = edit {
-            shift_highlights(&mut self.highlights.borrow_mut(), &edit);
-        }
-
-        let generation = self.generation.get().wrapping_add(1);
-        self.generation.set(generation);
-        let generation_ref = self.generation.clone();
-        let highlights = self.highlights.clone();
-        let language = self.language.to_string();
-        let text = text.to_string();
-        self.parse_task = Some(cx.spawn_in(window, async move |entity, cx| {
-            cx.background_executor()
-                .timer(BACKGROUND_HIGHLIGHT_DEBOUNCE)
-                .await;
-            let parsed = cx
-                .background_executor()
-                .spawn(async move { parse_markdown_highlights(&language, &text) })
-                .await;
-            if generation_ref.get() != generation {
-                return;
-            }
-            *highlights.borrow_mut() = parsed;
-            let _ = entity.update(cx, |_, cx| cx.notify());
-        }));
-    }
-
-    fn styles(
-        &self,
-        range: &Range<usize>,
-        resolver: &dyn HighlightStyleResolver,
-    ) -> Vec<(Range<usize>, HighlightStyle)> {
-        resolve_highlight_styles(&self.highlights.borrow(), range, resolver)
-    }
-
-    fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
-        Vec::new()
-    }
-}
-
-fn background_markdown_highlighter_factory() -> InputHighlighterFactory {
-    Rc::new(|language| {
-        Some(Box::new(BackgroundMarkdownHighlighter::new(language)) as Box<dyn InputHighlighter>)
-    })
-}
-
-fn parse_markdown_highlights(language: &str, text: &str) -> NamedHighlights {
-    let syntaxes = &*MARKDOWN_SYNTAXES;
-    let syntax = syntaxes
-        .find_syntax_by_token(language)
-        .or_else(|| syntaxes.find_syntax_by_extension("md"));
-    let Some(syntax) = syntax else {
-        return Vec::new();
-    };
-
-    let mut parser = ParseState::new(syntax);
-    let mut scopes = ScopeStack::new();
-    let mut names = HashMap::<Scope, Option<&'static str>>::new();
-    let mut highlights = NamedHighlights::new();
-    let mut offset = 0;
-
-    for line in LinesWithEndings::from(text) {
-        if let Ok(operations) = parser.parse_line(line, syntaxes) {
-            let mut cursor = 0;
-            for (index, operation) in operations {
-                push_highlight(
-                    offset + cursor..offset + index,
-                    &scopes,
-                    &mut names,
-                    &mut highlights,
-                );
-                let _ = scopes.apply(&operation);
-                cursor = index;
-            }
-            push_highlight(
-                offset + cursor..offset + line.len(),
-                &scopes,
-                &mut names,
-                &mut highlights,
-            );
-        }
-        offset += line.len();
-    }
-    highlights
-}
-
-fn push_highlight(
-    range: Range<usize>,
-    scopes: &ScopeStack,
-    names: &mut HashMap<Scope, Option<&'static str>>,
-    highlights: &mut NamedHighlights,
-) {
-    if range.is_empty() {
-        return;
-    }
-    let name = scopes
-        .scopes
-        .iter()
-        .rev()
-        .find_map(|scope| *names.entry(*scope).or_insert_with(|| semantic_name(*scope)));
-    if let Some(name) = name {
-        match highlights.last_mut() {
-            Some((last, last_name)) if last.end == range.start && *last_name == name => {
-                last.end = range.end;
-            }
-            _ => highlights.push((range, name)),
-        }
-    }
-}
-
-fn semantic_name(scope: Scope) -> Option<&'static str> {
-    let scope = scope.build_string();
-    let is = |prefix: &str| {
-        scope == prefix
-            || scope
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('.'))
-    };
-
-    if is("punctuation.definition.string")
-        || is("punctuation.definition.comment")
-        || is("invalid")
-        || is("meta")
-        || is("source")
-        || is("text")
-    {
-        return None;
-    }
-    Some(
-        if is("comment.block.documentation") || is("comment.line.documentation") {
-            "comment.doc"
-        } else if is("comment") {
-            "comment"
-        } else if is("constant.character.escape") {
-            "string.escape"
-        } else if is("string.regexp") {
-            "string.regex"
-        } else if is("string") {
-            "string"
-        } else if is("constant.numeric") {
-            "number"
-        } else if is("constant.language.boolean") {
-            "boolean"
-        } else if is("keyword.operator") {
-            "operator"
-        } else if is("keyword.control.import") || is("meta.preprocessor") {
-            "preproc"
-        } else if is("keyword") || is("storage.modifier") {
-            "keyword"
-        } else if is("entity.name.function") || is("support.function") || is("variable.function") {
-            "function"
-        } else if is("entity.name.section") || is("markup.heading") {
-            "title"
-        } else if is("markup.bold") {
-            "emphasis.strong"
-        } else if is("markup.italic") {
-            "emphasis"
-        } else if is("markup.underline.link") {
-            "link_uri"
-        } else if is("markup.raw") {
-            "text.literal"
-        } else if is("markup.list") {
-            "punctuation.list_marker"
-        } else if is("punctuation.section") || is("punctuation.definition.block") {
-            "punctuation.bracket"
-        } else if is("punctuation.separator") || is("punctuation.terminator") {
-            "punctuation.delimiter"
-        } else if is("punctuation") {
-            "punctuation"
-        } else if is("variable") {
-            "variable"
-        } else {
-            return None;
-        },
-    )
-}
-
-fn resolve_highlight_styles(
-    highlights: &NamedHighlights,
-    range: &Range<usize>,
-    resolver: &dyn HighlightStyleResolver,
-) -> Vec<(Range<usize>, HighlightStyle)> {
-    let first = highlights.partition_point(|(highlight, _)| highlight.end <= range.start);
-    let mut runs = Vec::new();
-    let mut cursor = range.start;
-
-    for (highlight, name) in &highlights[first..] {
-        if highlight.start >= range.end {
-            break;
-        }
-        let start = highlight.start.max(range.start);
-        let end = highlight.end.min(range.end);
-        if start >= end || end <= cursor {
-            continue;
-        }
-        if cursor < start {
-            runs.push((cursor..start, HighlightStyle::default()));
-        }
-        runs.push((start..end, resolver.style(name).unwrap_or_default()));
-        cursor = end;
-    }
-
-    if cursor < range.end {
-        runs.push((cursor..range.end, HighlightStyle::default()));
-    }
-    runs
-}
-
-fn shift_highlights(highlights: &mut NamedHighlights, edit: &InputEdit) {
-    let delta = edit.new_end_byte as isize - edit.old_end_byte as isize;
-    highlights.retain_mut(|(range, _)| {
-        if range.end <= edit.start_byte {
-            true
-        } else if range.start >= edit.old_end_byte {
-            range.start = range.start.saturating_add_signed(delta);
-            range.end = range.end.saturating_add_signed(delta);
-            true
-        } else {
-            false
-        }
-    });
-}
 
 pub struct EditorPane {
     path: SharedString,
@@ -413,8 +145,8 @@ impl EditorPane {
             .unwrap_or(&content.path)
             .to_string();
         let detail = describe(content);
-        // syntect resolves both names and extensions; the extension is the
-        // most reliable token (`rs` for Rust, `toml`, `json`, ...).
+        // The grammar registry resolves the extension token (`rs` for Rust,
+        // `toml`, `json`, ...).
         let language = content
             .path
             .rsplit_once('.')
@@ -433,18 +165,16 @@ impl EditorPane {
         );
         let base_dir = content.abs_path.parent().map(std::path::Path::to_path_buf);
         let text = content.text.clone();
-        let background_markdown = markdown && text.len() >= BACKGROUND_MARKDOWN_HIGHLIGHT_BYTES;
         let state_language = language.clone();
         let state = {
             // Reborrow so the `move` closure does not consume the caller's
             // `&mut Window`; `cx.new` calls it synchronously.
             let window = &mut *window;
             cx.new(move |cx| {
-                let mut state = EditorState::new(window, cx).default_value(text);
-                if background_markdown {
-                    state.set_highlighter_factory(background_markdown_highlighter_factory(), cx);
-                }
-                let mut state = state.language(state_language).soft_wrap(false);
+                let mut state = EditorState::new(window, cx)
+                    .default_value(text)
+                    .language(state_language)
+                    .soft_wrap(false);
                 if read_only {
                     state.set_readonly(true, cx);
                 }
@@ -1355,9 +1085,9 @@ impl Render for EditorPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.first_paint_logged {
             self.first_paint_logged = true;
-            // Evidence for the P1 large-file first-frame check; documents up
-            // to 64 KiB parse syntect synchronously in this paint, larger ones
-            // schedule a background parse.
+            // Evidence for the P1 large-file first-frame check. The KIT
+            // tree-sitter highlighter uses a small synchronous budget and
+            // completes oversized parses in the background.
             log::info!(
                 "1.0 editor: first paint of {} ({} B) after {} ms",
                 self.path,
@@ -1587,32 +1317,6 @@ impl Render for EditorPane {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct TestResolver;
-
-    impl HighlightStyleResolver for TestResolver {
-        fn style(&self, _: &str) -> Option<HighlightStyle> {
-            Some(HighlightStyle::default())
-        }
-    }
-
-    #[test]
-    fn background_markdown_highlighter_keeps_markdown_semantics() {
-        let highlights = parse_markdown_highlights("md", "# Title\n\n**bold** and *italic*\n");
-        let names = highlights.iter().map(|(_, name)| *name).collect::<Vec<_>>();
-        assert!(names.contains(&"title"));
-        assert!(names.contains(&"emphasis.strong"));
-        assert!(names.contains(&"emphasis"));
-    }
-
-    #[test]
-    fn highlight_styles_cover_the_requested_range_without_gaps() {
-        let highlights = vec![(1..2, "keyword"), (3..4, "string")];
-        let runs = resolve_highlight_styles(&highlights, &(0..5), &TestResolver);
-        assert_eq!(runs.first().map(|(range, _)| range.start), Some(0));
-        assert_eq!(runs.last().map(|(range, _)| range.end), Some(5));
-        assert!(runs.windows(2).all(|pair| pair[0].0.end == pair[1].0.start));
-    }
 
     #[test]
     fn markdown_inline_code_uses_the_active_theme_background() {

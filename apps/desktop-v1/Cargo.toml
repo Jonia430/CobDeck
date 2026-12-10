@@ -19,10 +19,9 @@ gpui-kit = { version = "0.11", default-features = false, features = [
     "gpui-fast",
     "component",
     "assets",
-    # Syntax colours come from syntect (~200 TextMate languages, a few MB).
-    # 1.0 only needs colouring, not a syntax tree; the highlighter factory
-    # stays replaceable if structural editing later needs tree-sitter.
-    "syntect",
+    # Native incremental parsing supplies syntax colours, folds and syntax
+    # context for every editor language.
+    "tree-sitter-languages",
 ] }
 cob-brand.workspace = true
 cob-term.workspace = true
@@ -50,17 +49,8 @@ anyhow.workspace = true
 rust-i18n.workspace = true
 async-channel.workspace = true
 tokio.workspace = true
-ropey = "=2.0.0-beta.1"
 serde.workspace = true
 serde_json.workspace = true
-syntect = { version = "=5.3.0", default-features = false, features = [
-    "parsing",
-    "default-syntaxes",
-    "regex-fancy",
-] }
-two-face = { version = "=0.4.5", default-features = false, features = [
-    "syntect-fancy",
-] }
 log.workspace = true
 env_logger.workspace = true
 notify.workspace = true
