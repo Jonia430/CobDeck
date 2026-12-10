@@ -33,6 +33,8 @@ use gpui_kit::prelude::*;
 const SEARCH_MATCH_LIMIT: usize = 2000;
 /// Minimum spacing between scrollback rescans while output streams.
 const SEARCH_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+/// Resting scrollbar width. Hover and drag restore the theme's hit-band width.
+const SCROLLBAR_LINE_WIDTH: f32 = 2.0;
 
 use cob_terminal_ui::{
     ScrollbarBase, Selection, TerminalElement, TerminalPaintCache, caret_move,
@@ -2684,28 +2686,30 @@ impl Render for TerminalView {
             && window.is_window_hovered()
             && self.scrollbar_hover_at(window.mouse_position());
         self.scrollbar.set_hovered(hovered);
-        let visible = self.scrollbar.is_visible();
+        let expanded = dragging || hovered;
         let thumb_color = if dragging {
             theme.scrollbar_thumb_hover
         } else {
             theme.scrollbar_thumb
         };
-        let scrollbar =
-            (visible && !frame.modes.mouse_reporting() && !frame.modes.alternate_screen)
-                .then(|| scrollbar_thumb(frame.history_size, frame.display_offset, frame.rows))
-                .flatten()
-                .map(|(top, height)| {
-                    // The hit band stays wide while the thumb is visible, so the
-                    // pointer never has to find a hairline target.
-                    div()
-                        .absolute()
-                        .top(relative(top))
-                        .right(px(0.0))
-                        .w(px(self.style.scrollbar_width))
-                        .h(relative(height))
-                        .rounded(theme.radius)
-                        .bg(thumb_color)
-                });
+        let scrollbar = (!frame.modes.mouse_reporting() && !frame.modes.alternate_screen)
+            .then(|| scrollbar_thumb(frame.history_size, frame.display_offset, frame.rows))
+            .flatten()
+            .map(|(top, height)| {
+                // Keep a hairline visible so scrollable history is discoverable;
+                // hover and drag reveal the theme-sized target.
+                div()
+                    .absolute()
+                    .top(relative(top))
+                    .right(px(0.0))
+                    .w(px(scrollbar_render_width(
+                        self.style.scrollbar_width,
+                        expanded,
+                    )))
+                    .h(relative(height))
+                    .rounded(theme.radius)
+                    .bg(thumb_color)
+            });
 
         let exited = self.exit.is_some();
         let bell = self
@@ -3152,6 +3156,14 @@ fn wheel_scroll_lines(delta: ScrollDelta) -> f32 {
     match delta {
         ScrollDelta::Lines(delta) => delta.y,
         ScrollDelta::Pixels(delta) => f32::from(delta.y) / 18.0,
+    }
+}
+
+fn scrollbar_render_width(configured_width: f32, expanded: bool) -> f32 {
+    if expanded {
+        configured_width
+    } else {
+        configured_width.min(SCROLLBAR_LINE_WIDTH)
     }
 }
 
@@ -4103,6 +4115,13 @@ mod tests {
         // The width is the theme's `scrollbar_width`, not a constant.
         assert!(super::scrollbar_hit(92.0, 100.0, 8.0));
         assert!(!super::scrollbar_hit(91.0, 100.0, 8.0));
+    }
+
+    #[test]
+    fn scrollbar_rests_as_a_hairline_and_expands_to_its_hit_band() {
+        assert_eq!(scrollbar_render_width(8.0, false), 2.0);
+        assert_eq!(scrollbar_render_width(8.0, true), 8.0);
+        assert_eq!(scrollbar_render_width(1.5, false), 1.5);
     }
 
     #[test]
