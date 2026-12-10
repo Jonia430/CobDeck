@@ -260,6 +260,15 @@ const WINDOW_MARGIN: f32 = 24.0;
 
 const PREFERENCES_DEFAULTS_VERSION: u32 = 1;
 
+/// The persisted layout shared by every Git diff tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffViewMode {
+    #[default]
+    Unified,
+    Split,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedPrefs {
     /// One-time migration marker for changed product defaults. Zero means the
@@ -285,6 +294,9 @@ struct PersistedPrefs {
     /// Editor / code font size (gpui-kit's `mono_font_size`).
     #[serde(default = "default_code_font_size")]
     code_font_size: f32,
+    /// Layout shared by every Git diff tab and remembered across launches.
+    #[serde(default)]
+    diff_mode: DiffViewMode,
     /// When dirty editor buffers are written automatically.
     #[serde(default)]
     auto_save: AutoSaveMode,
@@ -393,6 +405,7 @@ impl Default for PersistedPrefs {
             ui_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
             code_font_size: default_code_font_size(),
+            diff_mode: DiffViewMode::Unified,
             auto_save: AutoSaveMode::AfterDelay,
             preview_tabs: true,
             copy_on_select: None,
@@ -429,6 +442,8 @@ pub struct Prefs {
     pub ui_font_size: f32,
     /// Editor / code font size (gpui-kit's `mono_font_size`).
     pub code_font_size: f32,
+    /// Layout shared by every Git diff tab and remembered across launches.
+    pub diff_mode: DiffViewMode,
     /// When dirty editor buffers are written automatically.
     pub auto_save: AutoSaveMode,
     /// Whether opening a file or diff reuses one preview tab until it is
@@ -470,6 +485,7 @@ impl Default for Prefs {
             ui_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
             code_font_size: default_code_font_size(),
+            diff_mode: DiffViewMode::Unified,
             auto_save: AutoSaveMode::AfterDelay,
             preview_tabs: true,
             terminal_selection: TerminalSelectionAction::CopyAndKeep,
@@ -771,6 +787,7 @@ fn load() -> Prefs {
         ui_font_family: persisted.ui_font_family,
         ui_font_size: persisted.ui_font_size.clamp(11.0, 22.0),
         code_font_size: persisted.code_font_size.clamp(8.0, 32.0),
+        diff_mode: persisted.diff_mode,
         auto_save: persisted.auto_save,
         preview_tabs: persisted.preview_tabs,
         terminal_selection,
@@ -816,6 +833,7 @@ fn save(prefs: &Prefs) {
         ui_font_family: prefs.ui_font_family.clone(),
         ui_font_size: prefs.ui_font_size,
         code_font_size: prefs.code_font_size,
+        diff_mode: prefs.diff_mode,
         auto_save: prefs.auto_save,
         preview_tabs: prefs.preview_tabs,
         copy_on_select: None,
@@ -1005,6 +1023,16 @@ mod tests {
         let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
         assert!(persisted.preview_tabs);
         assert!(Prefs::default().preview_tabs);
+    }
+
+    #[test]
+    fn diff_layout_defaults_to_unified_and_round_trips_split() {
+        let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(persisted.diff_mode, DiffViewMode::Unified);
+        assert_eq!(Prefs::default().diff_mode, DiffViewMode::Unified);
+
+        let persisted: PersistedPrefs = serde_json::from_str(r#"{"diff_mode":"split"}"#).unwrap();
+        assert_eq!(persisted.diff_mode, DiffViewMode::Split);
     }
 
     #[test]

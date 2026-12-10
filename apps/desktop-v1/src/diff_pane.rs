@@ -36,9 +36,24 @@ use gpui_kit::{
 
 use crate::backend::Backend;
 use crate::i18n::{tr, tr_args};
+use crate::prefs::{self, DiffViewMode, Prefs};
 use crate::runtime;
 
 const REMOTE_DIFF_LIMIT: usize = 2 * 1024 * 1024;
+
+fn kit_diff_mode(mode: DiffViewMode) -> DiffMode {
+    match mode {
+        DiffViewMode::Unified => DiffMode::Unified,
+        DiffViewMode::Split => DiffMode::Split,
+    }
+}
+
+fn preference_diff_mode(mode: DiffMode) -> DiffViewMode {
+    match mode {
+        DiffMode::Split => DiffViewMode::Split,
+        _ => DiffViewMode::Unified,
+    }
+}
 
 gpui_kit::actions!(diff_find, [OpenFind]);
 
@@ -112,7 +127,7 @@ impl DiffPane {
             error: None,
             load_generation: 0,
             patch_text: String::new(),
-            mode: DiffMode::Unified,
+            mode: kit_diff_mode(cx.global::<Prefs>().diff_mode),
             find,
             find_open: false,
             find_matches: Vec::new(),
@@ -148,6 +163,10 @@ impl DiffPane {
             state.update(cx, |state, cx| state.set_mode(mode, cx));
         }
         cx.notify();
+    }
+
+    pub(crate) fn sync_preference_mode(&mut self, mode: DiffViewMode, cx: &mut Context<Self>) {
+        self.set_mode(kit_diff_mode(mode), cx);
     }
 
     fn move_change(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -397,6 +416,9 @@ impl DiffPane {
                             return;
                         };
                         this.set_mode(mode, cx);
+                        prefs::update(cx, |prefs| {
+                            prefs.diff_mode = preference_diff_mode(mode);
+                        });
                     })),
             )
             .child(div().flex_1())
@@ -790,6 +812,17 @@ impl Render for DiffPane {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preference_mode_maps_to_each_kit_diff_layout() {
+        assert_eq!(kit_diff_mode(DiffViewMode::Unified), DiffMode::Unified);
+        assert_eq!(kit_diff_mode(DiffViewMode::Split), DiffMode::Split);
+        assert_eq!(
+            preference_diff_mode(DiffMode::Unified),
+            DiffViewMode::Unified
+        );
+        assert_eq!(preference_diff_mode(DiffMode::Split), DiffViewMode::Split);
+    }
 
     #[test]
     fn diff_find_matches_both_sides_case_insensitively() {

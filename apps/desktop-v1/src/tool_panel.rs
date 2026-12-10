@@ -182,6 +182,12 @@ pub(crate) struct GitToolFile {
     pub staged: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitFileSelection {
+    path: String,
+    staged: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct GitToolCommit {
     pub hash: String,
@@ -203,6 +209,26 @@ pub(crate) struct GitToolData {
     pub message: Entity<InputState>,
     pub committing: bool,
     pub message_error: Option<SharedString>,
+}
+
+fn reconcile_git_selection(
+    files: &[GitToolFile],
+    selected: Option<GitFileSelection>,
+) -> Option<GitFileSelection> {
+    let selected = selected?;
+    if files
+        .iter()
+        .any(|file| file.path == selected.path && file.staged == selected.staged)
+    {
+        return Some(selected);
+    }
+    files
+        .iter()
+        .find(|file| file.path == selected.path)
+        .map(|file| GitFileSelection {
+            path: file.path.clone(),
+            staged: file.staged,
+        })
 }
 
 #[derive(Default)]
@@ -307,6 +333,7 @@ pub struct ToolPanel {
     git_graph_open: bool,
     git_staged_collapsed: bool,
     git_changes_collapsed: bool,
+    git_selected_file: Option<GitFileSelection>,
 }
 
 impl ToolPanel {
@@ -329,6 +356,7 @@ impl ToolPanel {
             git_graph_open: false,
             git_staged_collapsed: false,
             git_changes_collapsed: false,
+            git_selected_file: None,
         }
     }
 
@@ -350,6 +378,8 @@ impl ToolPanel {
                 cx.notify();
             });
         }
+        self.git_selected_file =
+            reconcile_git_selection(&data.files, self.git_selected_file.take());
         self.git = Some(data);
         cx.notify();
     }
@@ -360,6 +390,7 @@ impl ToolPanel {
         self.files = None;
         self.search = None;
         self.git = None;
+        self.git_selected_file = None;
         if let Some(list) = &self.git_commits {
             list.update(cx, |list, cx| {
                 list.delegate_mut().set_commits(Vec::new());
@@ -986,6 +1017,8 @@ impl ToolPanel {
         let committing = data.committing;
         let graph_open = self.git_graph_open;
         let commit_list = self.git_commits.as_ref();
+        let selected_file = self.git_selected_file.clone();
+        let panel = cx.entity().downgrade();
 
         let staged: Vec<&GitToolFile> = data.files.iter().filter(|file| file.staged).collect();
         let changes: Vec<&GitToolFile> = data.files.iter().filter(|file| !file.staged).collect();
@@ -1010,10 +1043,19 @@ impl ToolPanel {
                         let action_ws = ws_id.clone();
                         let action_path = path.clone();
                         let action_orig_path = orig_path.clone();
+                        let panel_weak = panel.clone();
+                        let selection = GitFileSelection {
+                            path: path.clone(),
+                            staged: section_staged,
+                        };
+                        let selected = selected_file.as_ref() == Some(&selection);
+                        let stage_panel = panel.clone();
+                        let stage_selection = selection.clone();
                         ListItem::new(SharedString::from(format!(
                             "v1-git-row-{}-{ix}",
                             if section_staged { "staged" } else { "changes" }
                         )))
+                        .selected(selected)
                         .h(px(30.0))
                         .px_3()
                         .child(
@@ -1072,7 +1114,14 @@ impl ToolPanel {
                                                 let ws = action_ws.clone();
                                                 let path = action_path.clone();
                                                 let orig_path = action_orig_path.clone();
+                                                let panel = stage_panel.clone();
+                                                let selection = stage_selection.clone();
                                                 window.defer(cx, move |window, cx| {
+                                                    let _ = panel.update(cx, |panel, cx| {
+                                                        panel.git_selected_file =
+                                                            Some(selection.clone());
+                                                        cx.notify();
+                                                    });
                                                     weak.update(cx, |this, cx| {
                                                         this.toggle_git_file(
                                                             &ws,
@@ -1095,7 +1144,13 @@ impl ToolPanel {
                             let ws_id = ws_id.clone();
                             let path = path.clone();
                             let orig_path = orig_path.clone();
+                            let panel_weak = panel_weak.clone();
+                            let selection = selection.clone();
                             window.defer(cx, move |window, cx| {
+                                let _ = panel_weak.update(cx, |panel, cx| {
+                                    panel.git_selected_file = Some(selection.clone());
+                                    cx.notify();
+                                });
                                 weak.update(cx, |this, cx| {
                                     this.open_diff(
                                         &ws_id,
@@ -1502,6 +1557,28 @@ fn has_code_extension(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_selection_follows_a_file_between_sections_and_clears_when_gone() {
+        let selected = GitFileSelection {
+            path: "src/lib.rs".to_string(),
+            staged: false,
+        };
+        let moved = vec![GitToolFile {
+            path: "src/lib.rs".to_string(),
+            code: 'M',
+            orig_path: None,
+            staged: true,
+        }];
+        assert_eq!(
+            reconcile_git_selection(&moved, Some(selected.clone())),
+            Some(GitFileSelection {
+                path: "src/lib.rs".to_string(),
+                staged: true,
+            })
+        );
+        assert_eq!(reconcile_git_selection(&[], Some(selected)), None);
+    }
 
     fn git_data(files: &[(&str, char)], ignored: &[&str]) -> FilesGitData {
         FilesGitData {

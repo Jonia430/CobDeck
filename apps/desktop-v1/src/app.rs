@@ -9801,6 +9801,7 @@ impl DeckApp {
         let palette = terminal_palette(cx);
         let font_size = px(prefs::terminal_size(cx));
         let preview_tabs = cx.global::<Prefs>().preview_tabs;
+        let diff_mode = cx.global::<Prefs>().diff_mode;
         for space in self.spaces.values_mut() {
             if !preview_tabs {
                 space.preview_tab_id = None;
@@ -9809,6 +9810,20 @@ impl DeckApp {
                 pane.update(cx, |pane, cx| {
                     pane.set_style(font_size, palette, cx);
                 });
+            }
+            for pane in space.panes.values().filter_map(PaneItem::diff) {
+                pane.update(cx, |pane, cx| {
+                    pane.sync_preference_mode(diff_mode, cx);
+                });
+            }
+        }
+        for slot in self.hosts.values_mut() {
+            for space in slot.state.spaces.values_mut() {
+                for pane in space.panes.values().filter_map(PaneItem::diff) {
+                    pane.update(cx, |pane, cx| {
+                        pane.sync_preference_mode(diff_mode, cx);
+                    });
+                }
             }
         }
         cx.notify();

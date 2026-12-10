@@ -215,6 +215,10 @@ impl ThemePackage {
             if let Some(highlight) = highlight {
                 theme.highlight_theme = highlight;
             }
+            let selected =
+                deepen_list_selection(theme.list_active, theme.foreground, theme.is_dark());
+            theme.list_active = selected;
+            theme.tokens.list_active.background = selected.into();
             let gutter = editor_gutter_background(theme);
             Arc::make_mut(&mut theme.highlight_theme)
                 .style
@@ -236,6 +240,13 @@ impl ThemePackage {
         chrome.window_radius = Some(corner_radius);
         chrome
     }
+}
+
+/// Keep the theme's selected-list hue, but mix it toward the foreground so the
+/// active Files/Git row is not washed out against the panel background.
+fn deepen_list_selection(active: Hsla, foreground: Hsla, dark: bool) -> Hsla {
+    let foreground_share = if dark { 0.14 } else { 0.10 };
+    foreground.mix_oklab(active, foreground_share)
 }
 
 /// Give the line-number column the editor's own colour instead of gpui-kit's
@@ -342,6 +353,20 @@ mod tests {
             assert_eq!(chrome.radius, Some(9));
             assert_eq!(chrome.radius_lg, Some(9));
             assert_eq!(chrome.window_radius, Some(9));
+        }
+    }
+
+    #[test]
+    fn selected_list_rows_move_toward_the_foreground() {
+        for (active, foreground, dark) in [(0x3a301a, 0xf4f1e8, true), (0xdbe6f5, 0x1d2733, false)]
+        {
+            let active: Hsla = gpui_kit::rgb(active).into();
+            let foreground: Hsla = gpui_kit::rgb(foreground).into();
+            let deeper = deepen_list_selection(active, foreground, dark);
+            assert!(
+                (deeper.l - foreground.l).abs() < (active.l - foreground.l).abs(),
+                "selected background should gain contrast against the panel"
+            );
         }
     }
 
