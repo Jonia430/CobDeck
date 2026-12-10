@@ -893,18 +893,26 @@ fn clamp_char_boundary(text: &str, offset: usize) -> usize {
     offset
 }
 
-impl EditorPane {
-    /// Map gpui-kit's theme tokens onto the preview's rich-text roles.
-    fn preview_style(&self, theme: &Theme) -> TextViewStyle {
-        TextViewStyle::default()
-            .with_foreground(theme.foreground)
-            .with_muted_foreground(theme.muted_foreground)
-            .with_link(theme.primary)
-            .with_selection(theme.selection)
-            .with_code_background(theme.accent)
-            .with_border(theme.border)
-    }
+/// Map gpui-kit's theme tokens onto the preview's rich-text roles.
+fn preview_style(theme: &Theme) -> TextViewStyle {
+    TextViewStyle::default()
+        .with_foreground(theme.foreground)
+        .with_muted_foreground(theme.muted_foreground)
+        .with_link(theme.primary)
+        .with_selection(theme.selection)
+        .with_code_background(theme.accent)
+        // `default()` carries the light palette's explicit inline-code
+        // background. Override it with the active theme instead of relying on
+        // the code-block fallback.
+        .with_inline_code(HighlightStyle {
+            background_color: Some(theme.accent),
+            ..Default::default()
+        })
+        .with_border(theme.border)
+        .with_dark(theme.is_dark())
+}
 
+impl EditorPane {
     /// The rendered Markdown body. The source is the live editor buffer, so a
     /// preview reflects unsaved edits; images are rewritten here (not by
     /// `TextView`) so remote URLs never turn into a network request.
@@ -938,7 +946,7 @@ impl EditorPane {
             ElementId::Name(SharedString::from(format!("v1-md-preview-{}", self.path))),
             SharedString::from(source),
         )
-        .style(self.preview_style(cx.theme()))
+        .style(preview_style(cx.theme()))
         .image_source(markdown::resolver(Arc::new(images)))
         .selectable(true)
         .scrollable(true)
@@ -1604,5 +1612,12 @@ mod tests {
         assert_eq!(runs.first().map(|(range, _)| range.start), Some(0));
         assert_eq!(runs.last().map(|(range, _)| range.end), Some(5));
         assert!(runs.windows(2).all(|pair| pair[0].0.end == pair[1].0.start));
+    }
+
+    #[test]
+    fn markdown_inline_code_uses_the_active_theme_background() {
+        let theme = Theme::default();
+        let style = preview_style(&theme);
+        assert_eq!(style.inline_code().background_color, Some(theme.accent));
     }
 }
