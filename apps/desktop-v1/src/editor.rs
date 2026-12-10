@@ -25,7 +25,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{Editor, EditorState, InputEvent},
+    input::{Editor, EditorState, GutterStyle, InputEvent},
     label::Label,
     v_flex,
 };
@@ -47,6 +47,23 @@ use crate::image_viewer::{
 };
 use crate::markdown::{self, ImageBases, MAX_PREVIEW_BYTES};
 use crate::prefs::{self, AutoSaveMode, Prefs};
+
+const GUTTER_FONT_SCALE: f32 = 0.78;
+const GUTTER_MIN_FONT_SIZE: f32 = 9.0;
+const GUTTER_GAP: f32 = 4.0;
+
+/// Keep line numbers visually subordinate to the code without giving up the
+/// editor's one-column-per-digit alignment. The default six-pixel gap and body
+/// font size make a five-digit gutter feel like a separate panel in large files.
+pub(crate) fn code_editor_gutter_style(cx: &App) -> GutterStyle {
+    GutterStyle::default()
+        .with_gap(px(GUTTER_GAP))
+        .with_line_number_font_size(px((f32::from(cx.theme().mono_font_size)
+            * GUTTER_FONT_SCALE)
+            .max(GUTTER_MIN_FONT_SIZE)))
+        .with_line_number_color(cx.theme().muted_foreground.opacity(0.82))
+        .with_active_line_number_color(cx.theme().muted_foreground)
+}
 
 /// Signals the shell that the buffer's saved/clean state changed. The dirty
 /// flag drives the tab title, which the shell renders, so the pane must tell
@@ -1302,6 +1319,7 @@ impl Render for EditorPane {
                 .min_h_0()
                 .child(
                     Editor::new(&self.state)
+                        .gutter_style(code_editor_gutter_style(cx))
                         .readonly(read_only)
                         .bordered(false)
                         .appearance(false)

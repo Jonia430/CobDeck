@@ -15,12 +15,12 @@
 //! place that pushes a package into the gpui-kit global.
 
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use cob_term::{Palette, Rgb};
 use gpui_kit::component::highlighter::HighlightTheme;
-use gpui_kit::component::{Theme, ThemeConfig, ThemeMode};
-use gpui_kit::{App, SharedString, px};
+use gpui_kit::component::{Colorize as _, Theme, ThemeConfig, ThemeMode};
+use gpui_kit::{App, Hsla, SharedString, px};
 use serde::Deserialize;
 
 include!(concat!(env!("OUT_DIR"), "/themes_generated.rs"));
@@ -215,6 +215,10 @@ impl ThemePackage {
             if let Some(highlight) = highlight {
                 theme.highlight_theme = highlight;
             }
+            let gutter = editor_gutter_background(theme);
+            Arc::make_mut(&mut theme.highlight_theme)
+                .style
+                .editor_gutter_background = Some(gutter);
             theme.mono_font_family = crate::fonts::family();
             theme.font_family = ui_font_family;
             theme.font_size = px(interface_rem_size(ui_font_size));
@@ -232,6 +236,16 @@ impl ThemePackage {
         chrome.window_radius = Some(corner_radius);
         chrome
     }
+}
+
+/// Give the line-number column the editor's own colour instead of gpui-kit's
+/// neutral white/black fallback. A small foreground tint keeps the column
+/// distinguishable without making it read as a separate surface.
+fn editor_gutter_background(theme: &Theme) -> Hsla {
+    let tint = if theme.is_dark() { 0.04 } else { 0.025 };
+    // `mix_oklab` gives `factor` to the receiver, so tint the theme foreground
+    // into the editor base rather than placing the editor colour in front.
+    theme.foreground.mix_oklab(theme.background, tint)
 }
 
 /// gpui-kit uses `text_sm` (0.875 rem) as its body size. The interface size
