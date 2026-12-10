@@ -1243,7 +1243,10 @@ impl SidebarItem for SidebarSections {
                                                 h_flex()
                                                     .id("v1-sidebar-collapsed-session-add")
                                                     .w_full()
-                                                    .h(px(TAB_HOVER_HEIGHT))
+                                                    // Match `SidebarGroup`'s 32px
+                                                    // header so the first session
+                                                    // starts at the expanded Y.
+                                                    .h(px(SIDEBAR_GROUP_HEADER_HEIGHT))
                                                     .flex_shrink_0()
                                                     .justify_center()
                                                     .child(
@@ -1720,6 +1723,8 @@ const SIDEBAR_HEADER_INSET_COLLAPSED: f32 = 0.5;
 const SIDEBAR_ICON_RAIL_PADDING: f32 = 8.0;
 /// The kit's `gap_2` between the sidebar header and content in icon mode.
 const SIDEBAR_ICON_RAIL_GAP: f32 = 8.0;
+/// Height of a `SidebarGroup` header in gpui-kit (`h_8`).
+const SIDEBAR_GROUP_HEADER_HEIGHT: f32 = 32.0;
 /// The dock header draws its own 1px bottom border, and a fixed height keeps the
 /// border inside the box (the tab bar's wrapper adds its border on top of the
 /// strip), so it is one pixel taller to end on the same line.
