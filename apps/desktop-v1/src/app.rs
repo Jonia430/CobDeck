@@ -11,6 +11,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use cob_agent::{
+    AgentHealth, AgentView, DiscoveryOptions, discover_local, resolve_registry, searchable_bins,
+};
 use cob_fs::{Cancellation, DeleteOutcome, Entry, EntryKind, FindHit, FsError};
 use cob_git::{CommitOptions, GitCommit, GitRepo, GitStatus, parse_log, parse_status};
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
@@ -567,12 +570,19 @@ enum SidebarRowDrag {
         id: String,
         label: String,
     },
+    Session {
+        workspace_id: String,
+        pane_id: String,
+        label: String,
+    },
 }
 
 impl SidebarRowDrag {
     fn label(&self) -> &str {
         match self {
-            Self::Workspace { label, .. } | Self::Group { label, .. } => label,
+            Self::Workspace { label, .. }
+            | Self::Group { label, .. }
+            | Self::Session { label, .. } => label,
         }
     }
 }
@@ -625,14 +635,29 @@ enum SidebarDropTarget {
         id: String,
         after_target: bool,
     },
+    Session {
+        workspace_id: String,
+        pane_id: String,
+        after_target: bool,
+    },
 }
 
 /// The stable part of a sidebar row's drop target. The actual before/after
 /// edge is resolved by the live preview or the drag direction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SidebarRowTarget {
-    Workspace { host: Option<String>, id: String },
-    Group { host: Option<String>, id: String },
+    Workspace {
+        host: Option<String>,
+        id: String,
+    },
+    Group {
+        host: Option<String>,
+        id: String,
+    },
+    Session {
+        workspace_id: String,
+        pane_id: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -717,6 +742,20 @@ fn sidebar_row_preview(
             highlight: false,
             insertion_after: Some(*after_target),
         },
+        (
+            Some(SidebarDropTarget::Session {
+                workspace_id,
+                pane_id,
+                after_target,
+            }),
+            SidebarRowTarget::Session {
+                workspace_id: row_workspace,
+                pane_id: row_pane,
+            },
+        ) if workspace_id == row_workspace && pane_id == row_pane => SidebarRowPreview {
+            highlight: true,
+            insertion_after: Some(*after_target),
+        },
         _ => SidebarRowPreview::default(),
     }
 }
@@ -727,6 +766,28 @@ fn sidebar_drag_prefers_after(source: Option<usize>, target: Option<usize>) -> b
     source
         .zip(target)
         .is_some_and(|(source, target)| source < target)
+}
+
+/// Move an id immediately before or after a target id. Workspace rows and
+/// session rows use the same insertion semantics.
+fn move_id_order(ids: &mut Vec<String>, id: &str, target_id: &str, after_target: bool) -> bool {
+    let Some(source_index) = ids.iter().position(|candidate| candidate == id) else {
+        return false;
+    };
+    let Some(target_index) = ids.iter().position(|candidate| candidate == target_id) else {
+        return false;
+    };
+    if source_index == target_index {
+        return false;
+    }
+    let mut insertion_index = target_index + usize::from(after_target);
+    if source_index < insertion_index {
+        insertion_index -= 1;
+    }
+    let unchanged = insertion_index == source_index;
+    let moved = ids.remove(source_index);
+    ids.insert(insertion_index.min(ids.len()), moved);
+    !unchanged
 }
 
 /// Dragging rightwards lands after the target; dragging leftwards lands before
@@ -927,6 +988,10 @@ struct SessionSidebarItem {
     item: SidebarMenuItem,
     collapsed_row: Option<SessionCollapsedRow>,
     collapsed: bool,
+    drag: Option<SidebarRowDrag>,
+    target: Option<SidebarRowTarget>,
+    preview: SidebarRowPreview,
+    drag_app: Option<WeakEntity<DeckApp>>,
 }
 
 impl SessionSidebarItem {
@@ -935,6 +1000,10 @@ impl SessionSidebarItem {
             item,
             collapsed_row: Some(collapsed_row),
             collapsed: false,
+            drag: None,
+            target: None,
+            preview: SidebarRowPreview::default(),
+            drag_app: None,
         }
     }
 
@@ -943,7 +1012,25 @@ impl SessionSidebarItem {
             item,
             collapsed_row: None,
             collapsed: false,
+            drag: None,
+            target: None,
+            preview: SidebarRowPreview::default(),
+            drag_app: None,
         }
+    }
+
+    fn draggable(
+        mut self,
+        drag: SidebarRowDrag,
+        target: SidebarRowTarget,
+        preview: SidebarRowPreview,
+        app: WeakEntity<DeckApp>,
+    ) -> Self {
+        self.drag = Some(drag);
+        self.target = Some(target);
+        self.preview = preview;
+        self.drag_app = Some(app);
+        self
     }
 }
 
@@ -966,12 +1053,94 @@ impl SidebarItem for SessionSidebarItem {
         cx: &mut App,
     ) -> impl IntoElement {
         let id = id.into();
-        if !self.collapsed {
-            return self.item.render(id, window, cx).into_any_element();
-        }
-        self.collapsed_row
-            .map(|row| row.render(id, window, cx))
-            .unwrap_or_else(|| div().into_any_element())
+        let Self {
+            item,
+            collapsed_row,
+            collapsed,
+            drag,
+            target,
+            preview,
+            drag_app,
+        } = self;
+        let row = if !collapsed {
+            item.render(id.clone(), window, cx).into_any_element()
+        } else {
+            collapsed_row
+                .map(|row| row.render(id.clone(), window, cx))
+                .unwrap_or_else(|| div().into_any_element())
+        };
+        let mut container = div()
+            .id(format!("{id}-drag"))
+            .relative()
+            .w_full()
+            .when(preview.highlight, |this| {
+                this.bg(cx.theme().tokens.sidebar_accent.opacity(0.35))
+            })
+            .child(row)
+            .when_some(preview.insertion_after, |this, after_target| {
+                this.child(sidebar_insertion_line(after_target, cx))
+            });
+        let (Some(drag), Some(row_target), Some(app)) = (drag, target, drag_app) else {
+            return container.into_any_element();
+        };
+
+        let drag_app = app.clone();
+        let move_app = app.clone();
+        let drop_app = app;
+        let drop_target = row_target.clone();
+        container = container
+            .cursor(gpui_kit::CursorStyle::OpenHand)
+            .on_drag(drag, move |drag, _offset, _window, cx| {
+                let _ = drag_app.update(cx, |this, cx| {
+                    this.set_sidebar_drop_target(None, cx);
+                });
+                let label = drag.label().to_string();
+                cx.new(move |_| SidebarDragGhost { label })
+            })
+            .on_drag_move::<SidebarRowDrag>(move |event, _window, cx| {
+                let over_target = event.bounds.contains(&event.event.position);
+                let target = if over_target {
+                    match (event.drag(cx), &row_target) {
+                        (
+                            SidebarRowDrag::Session {
+                                workspace_id,
+                                pane_id,
+                                ..
+                            },
+                            SidebarRowTarget::Session {
+                                workspace_id: row_workspace,
+                                pane_id: row_pane,
+                            },
+                        ) if workspace_id == row_workspace && pane_id != row_pane => {
+                            Some(SidebarDropTarget::Session {
+                                workspace_id: row_workspace.clone(),
+                                pane_id: row_pane.clone(),
+                                after_target: event.event.position.y >= event.bounds.center().y,
+                            })
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let _ = move_app.update(cx, |this, cx| {
+                    if target.is_some() || over_target {
+                        this.set_sidebar_drop_target(target, cx);
+                    }
+                });
+            })
+            .on_drop(move |drag: &SidebarRowDrag, window, cx| {
+                let drag = drag.clone();
+                let target = drop_target.clone();
+                let app = drop_app.clone();
+                window.defer(cx, move |_window, cx| {
+                    let _ = app.update(cx, |this, cx| {
+                        this.drop_sidebar_row(&drag, &target, cx);
+                    });
+                });
+            });
+
+        container.into_any_element()
     }
 }
 
@@ -1365,6 +1534,41 @@ fn style_workspace_sidebar_item(mut item: SidebarMenuItem, collapsed: bool) -> S
     item
 }
 
+fn sidebar_insertion_line(after_target: bool, cx: &App) -> AnyElement {
+    div()
+        .absolute()
+        .left(px(6.0))
+        .right(px(6.0))
+        .h(px(8.0))
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .size(px(5.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(cx.theme().primary),
+        )
+        .child(
+            div()
+                .h(px(2.0))
+                .flex_1()
+                .rounded_full()
+                .bg(cx.theme().primary),
+        )
+        .child(
+            div()
+                .size(px(5.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(cx.theme().primary),
+        )
+        .when(after_target, |line| line.bottom(px(-4.0)))
+        .when(!after_target, |line| line.top(px(-4.0)))
+        .into_any_element()
+}
+
 fn render_sidebar_row(
     row: SidebarRow,
     id: SharedString,
@@ -1390,39 +1594,7 @@ fn render_sidebar_row(
         })
         .child(item)
         .when_some(preview.insertion_after, |this, after_target| {
-            this.child(
-                div()
-                    .absolute()
-                    .left(px(6.0))
-                    .right(px(6.0))
-                    .h(px(8.0))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .size(px(5.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(cx.theme().primary),
-                    )
-                    .child(
-                        div()
-                            .h(px(2.0))
-                            .flex_1()
-                            .rounded_full()
-                            .bg(cx.theme().primary),
-                    )
-                    .child(
-                        div()
-                            .size(px(5.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(cx.theme().primary),
-                    )
-                    .when(after_target, |line| line.bottom(px(-4.0)))
-                    .when(!after_target, |line| line.top(px(-4.0))),
-            )
+            this.child(sidebar_insertion_line(after_target, cx))
         });
     let (Some(drag), Some(row_target)) = (row.drag, row_target) else {
         return container.into_any_element();
@@ -1601,8 +1773,9 @@ impl ToolDockAnimationState {
 mod tool_dock_animation_tests {
     use super::{
         Layout, PaneKindTag, SidebarDropTarget, SidebarRowTarget, TabLayout,
-        ToolDockAnimationState, WorkspaceAction, insertion_after_last, next_numbered_title,
-        sidebar_drag_prefers_after, sidebar_row_preview, tab_drop_after_target, workspace_action,
+        ToolDockAnimationState, WorkspaceAction, insertion_after_last, move_id_order,
+        next_numbered_title, sidebar_drag_prefers_after, sidebar_row_preview,
+        tab_drop_after_target, workspace_action,
     };
 
     #[test]
@@ -1673,6 +1846,17 @@ mod tool_dock_animation_tests {
     }
 
     #[test]
+    fn session_order_moves_use_before_and_after_edges() {
+        let mut order = vec!["p1".into(), "p2".into(), "p3".into()];
+        assert!(move_id_order(&mut order, "p1", "p3", true));
+        assert_eq!(order, ["p2", "p3", "p1"]);
+        assert!(move_id_order(&mut order, "p1", "p2", false));
+        assert_eq!(order, ["p1", "p2", "p3"]);
+        assert!(!move_id_order(&mut order, "p1", "p2", false));
+        assert!(!move_id_order(&mut order, "missing", "p2", false));
+    }
+
+    #[test]
     fn sidebar_preview_distinguishes_group_membership_from_group_order() {
         let group = SidebarRowTarget::Group {
             host: None,
@@ -1698,6 +1882,24 @@ mod tool_dock_animation_tests {
         );
         assert!(!reorder.highlight);
         assert_eq!(reorder.insertion_after, Some(true));
+    }
+
+    #[test]
+    fn session_preview_uses_the_same_insertion_line_as_workspaces() {
+        let target = SidebarRowTarget::Session {
+            workspace_id: "w1".into(),
+            pane_id: "p2".into(),
+        };
+        let preview = sidebar_row_preview(
+            Some(&SidebarDropTarget::Session {
+                workspace_id: "w1".into(),
+                pane_id: "p2".into(),
+                after_target: true,
+            }),
+            &target,
+        );
+        assert!(preview.highlight);
+        assert_eq!(preview.insertion_after, Some(true));
     }
 
     #[test]
@@ -3036,6 +3238,9 @@ pub struct DeckApp {
     /// entity owns the query, filtering and keyboard navigation.
     palette: Option<Entity<CommandState>>,
     settings_open: bool,
+    /// Resolved agent catalog and the PATH probe result shown in Settings.
+    agent_views: Vec<AgentView>,
+    agents_scanning: bool,
     /// Shortcut currently waiting for the next chord in Settings.
     recording_shortcut: Option<String>,
     _shortcut_interceptor: Option<Subscription>,
@@ -4364,6 +4569,8 @@ impl DeckApp {
             removed_layouts: Vec::new(),
             palette: None,
             settings_open: false,
+            agent_views: Vec::new(),
+            agents_scanning: false,
             recording_shortcut: None,
             _shortcut_interceptor: None,
             shell_overlay: None,
@@ -5171,6 +5378,34 @@ impl DeckApp {
         )
     }
 
+    /// Reorder one workspace's session rows without moving panes in the
+    /// terminal split layout. The pane ids are persisted on the workspace, so
+    /// the order survives workspace switches and restarts.
+    fn move_sidebar_session(
+        &mut self,
+        workspace_id: &str,
+        pane_id: &str,
+        target_pane_id: &str,
+        after_target: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut ids: Vec<String> = self
+            .session_sidebar_rows(cx)
+            .into_iter()
+            .filter_map(|item| item.collapsed_row)
+            .filter(|row| row.workspace_id == workspace_id)
+            .map(|row| row.pane_id)
+            .collect();
+        if !move_id_order(&mut ids, pane_id, target_pane_id, after_target) {
+            return false;
+        }
+        self.update_workspaces_on_host(
+            None,
+            |workspaces| workspaces.set_session_order(workspace_id, ids),
+            cx,
+        )
+    }
+
     fn move_group_on_host(
         &mut self,
         host_id: Option<&str>,
@@ -5210,6 +5445,7 @@ impl DeckApp {
         &self,
         drag: &SidebarRowDrag,
         target: &SidebarRowTarget,
+        cx: &mut Context<Self>,
     ) -> bool {
         match (drag, target) {
             (
@@ -5260,6 +5496,30 @@ impl DeckApp {
                 let target = group_ids.iter().position(|id| *id == target_id);
                 sidebar_drag_prefers_after(source, target)
             }
+            (
+                SidebarRowDrag::Session {
+                    workspace_id,
+                    pane_id,
+                    ..
+                },
+                SidebarRowTarget::Session {
+                    workspace_id: target_workspace,
+                    pane_id: target_pane,
+                },
+            ) if workspace_id == target_workspace => {
+                let sessions = self.session_sidebar_rows(cx);
+                let source = sessions.iter().position(|item| {
+                    item.collapsed_row.as_ref().is_some_and(|row| {
+                        &row.workspace_id == workspace_id && &row.pane_id == pane_id
+                    })
+                });
+                let target = sessions.iter().position(|item| {
+                    item.collapsed_row.as_ref().is_some_and(|row| {
+                        &row.workspace_id == target_workspace && &row.pane_id == target_pane
+                    })
+                });
+                sidebar_drag_prefers_after(source, target)
+            }
             _ => false,
         }
     }
@@ -5285,7 +5545,7 @@ impl DeckApp {
                         id: preview_id,
                         after_target,
                     }) if &preview_host == host && &preview_id == target_id => after_target,
-                    _ => self.fallback_sidebar_drop_after(drag, target),
+                    _ => self.fallback_sidebar_drop_after(drag, target, cx),
                 };
                 self.move_workspace_on_host(host.as_deref(), id, target_id, after_target, cx);
             }
@@ -5311,9 +5571,32 @@ impl DeckApp {
                         id: preview_id,
                         after_target,
                     }) if &preview_host == host && &preview_id == target_id => after_target,
-                    _ => self.fallback_sidebar_drop_after(drag, target),
+                    _ => self.fallback_sidebar_drop_after(drag, target, cx),
                 };
                 self.move_group_on_host(host.as_deref(), id, target_id, after_target, cx);
+            }
+            (
+                SidebarRowDrag::Session {
+                    workspace_id,
+                    pane_id,
+                    ..
+                },
+                SidebarRowTarget::Session {
+                    workspace_id: target_workspace,
+                    pane_id: target_pane,
+                },
+            ) if workspace_id == target_workspace => {
+                let after_target = match preview {
+                    Some(SidebarDropTarget::Session {
+                        workspace_id: preview_workspace,
+                        pane_id: preview_pane,
+                        after_target,
+                    }) if &preview_workspace == workspace_id && &preview_pane == target_pane => {
+                        after_target
+                    }
+                    _ => self.fallback_sidebar_drop_after(drag, target, cx),
+                };
+                self.move_sidebar_session(workspace_id, pane_id, target_pane, after_target, cx);
             }
             _ => {}
         }
@@ -9126,6 +9409,143 @@ impl DeckApp {
         cx.notify();
     }
 
+    /// Probe the resolved agent registry for the active host. The settings
+    /// list must be populated immediately from the catalog, while PATH and
+    /// version checks stay off the render thread.
+    fn scan_agents(&mut self, cx: &mut Context<Self>) {
+        if self.agents_scanning {
+            return;
+        }
+        self.agents_scanning = true;
+        if self.is_remote() {
+            self.scan_remote_agents(cx);
+        } else {
+            self.scan_local_agents(cx);
+        }
+        cx.notify();
+    }
+
+    fn scan_local_agents(&mut self, cx: &mut Context<Self>) {
+        let registry = resolve_registry(&[], &[]);
+        let project_root = self.workspaces.active_local_root().map(Path::to_path_buf);
+        let host_generation = self.host_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn_blocking(move || {
+            let views = discover_local(
+                &registry,
+                DiscoveryOptions {
+                    project_root: project_root.as_deref(),
+                    extra_path: None,
+                },
+            );
+            let _ = tx.send_blocking(views);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(views) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.host_generation != host_generation || this.is_remote() {
+                    return;
+                }
+                this.agent_views = views;
+                this.agents_scanning = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn scan_remote_agents(&mut self, cx: &mut Context<Self>) {
+        let Some(remote) = self.remote.clone() else {
+            self.agents_scanning = false;
+            self.agent_views.clear();
+            return;
+        };
+        let registry = resolve_registry(&[], &[]);
+        let mut probe_bins = Vec::new();
+        for agent in &registry {
+            for bin in searchable_bins(&agent.definition) {
+                if !probe_bins.iter().any(|candidate| candidate == bin) {
+                    probe_bins.push(bin.to_string());
+                }
+            }
+        }
+        let bins = probe_bins
+            .iter()
+            .map(|bin| cob_session::posix_quote(bin))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let script = format!(
+            "for b in {bins}; do p=$(command -v \"$b\" 2>/dev/null) || p=\"\"; printf '%s\\t%s\\n' \"$b\" \"$p\"; done"
+        );
+        let host_generation = self.host_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let result = remote
+                .control
+                .exec(&script, Duration::from_secs(8), 512 * 1024)
+                .await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.host_generation != host_generation || !this.is_remote() {
+                    return;
+                }
+                let paths: HashMap<String, String> = result
+                    .ok()
+                    .filter(|output| {
+                        output.exit_status == Some(0) && !output.rejected && !output.timed_out
+                    })
+                    .map(|output| {
+                        output
+                            .stdout_text()
+                            .lines()
+                            .filter_map(|line| line.split_once('\t'))
+                            .filter_map(|(bin, path)| {
+                                let path = path.trim();
+                                (!path.is_empty()).then(|| (bin.to_string(), path.to_string()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                this.agent_views = registry
+                    .into_iter()
+                    .map(|agent| {
+                        let path = searchable_bins(&agent.definition)
+                            .into_iter()
+                            .find_map(|bin| paths.get(bin).cloned());
+                        let installed = path.is_some();
+                        AgentView {
+                            agent,
+                            installed,
+                            path: path.map(PathBuf::from),
+                            version: None,
+                            health: if installed {
+                                AgentHealth::Ok
+                            } else {
+                                AgentHealth::Missing
+                            },
+                        }
+                    })
+                    .collect();
+                this.agents_scanning = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn rescan_agents(&mut self, cx: &mut Context<Self>) {
+        self.agents_scanning = false;
+        self.agent_views.clear();
+        self.scan_agents(cx);
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
         self.recording_shortcut = None;
@@ -9134,6 +9554,7 @@ impl DeckApp {
         self.add_ws_input = None;
         self.remote_picker = RemotePicker::default();
         self._add_ws_sub = None;
+        self.scan_agents(cx);
         self.show_overlay(Overlay::Settings, window, cx);
         cx.notify();
     }
@@ -11499,7 +11920,7 @@ impl DeckApp {
                     let label = if self.sessions_show_all {
                         SharedString::from(format!("{title}  ·  {workspace_name}"))
                     } else {
-                        SharedString::from(title)
+                        SharedString::from(title.clone())
                     };
                     let collapsed_title = label.clone();
                     let indicator = status::session_indicator(
@@ -11559,7 +11980,7 @@ impl DeckApp {
                             }))
                         });
                     }
-                    rows.push(SessionSidebarItem::new(
+                    let mut session_item = SessionSidebarItem::new(
                         item,
                         SessionCollapsedRow {
                             title: collapsed_title,
@@ -11572,7 +11993,25 @@ impl DeckApp {
                             pane_id: collapsed_pane,
                             closeable: active_workspace,
                         },
-                    ));
+                    );
+                    if !self.sessions_show_all && active_workspace {
+                        let target = SidebarRowTarget::Session {
+                            workspace_id: workspace_id.clone(),
+                            pane_id: owned_pane_id.clone(),
+                        };
+                        let preview = self.sidebar_row_preview_for(&target, cx);
+                        session_item = session_item.draggable(
+                            SidebarRowDrag::Session {
+                                workspace_id: workspace_id.clone(),
+                                pane_id: owned_pane_id,
+                                label: title,
+                            },
+                            target,
+                            preview,
+                            cx.entity().downgrade(),
+                        );
+                    }
+                    rows.push(session_item);
                 }
             }
         }
@@ -11580,6 +12019,20 @@ impl DeckApp {
             rows.push(SessionSidebarItem::placeholder(
                 SidebarMenuItem::new(tr("暂无会话")).disable(true),
             ));
+        } else if !self.sessions_show_all
+            && let Some(workspace) = self.workspaces.get(&self.active_ws)
+        {
+            let session_order = workspace.session_order();
+            rows.sort_by_key(|item| {
+                item.collapsed_row
+                    .as_ref()
+                    .and_then(|row| {
+                        session_order
+                            .iter()
+                            .position(|pane_id| pane_id == &row.pane_id)
+                    })
+                    .unwrap_or(usize::MAX)
+            });
         }
         rows
     }
@@ -11949,6 +12402,12 @@ impl DeckApp {
                             .on_drop(cx.listener(move |this, drag: &TabDrag, _window, cx| {
                                 this.reorder_tab_on_drop(&drag.tab_id, &drop_target, cx);
                             }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, _event, window, cx| {
+                                    this.select_tab(index, window, cx);
+                                }),
+                            )
                             .suffix(
                                 Button::new(("v1-close-tab", index))
                                     .ghost()
@@ -11964,7 +12423,8 @@ impl DeckApp {
             })
             .unwrap_or_default();
 
-        // Right-click anywhere on the tab strip targets the active tab. The
+        // A right-clicked tab selects itself before this strip menu opens;
+        // right-clicking blank strip space falls back to the active tab. The
         // menu is built from the shell's own actions so it cannot drift from
         // the palette and shortcuts.
         let menu_new = cx.entity().downgrade();
@@ -11974,21 +12434,9 @@ impl DeckApp {
         let menu_close_right = menu_new.clone();
         let menu_close_all = menu_new.clone();
         let menu_close_files = menu_new.clone();
-        let active_tab = self.current_space().and_then(|space| {
-            let tab = space.layout.active()?;
-            Some((tab.id.clone(), tab.title.clone()))
-        });
-        let (tab_count, active_position) = self
+        let tab_count = self
             .current_space()
-            .map(|space| {
-                let active_position = space.layout.active().and_then(|active| {
-                    space.layout.tabs.iter().position(|tab| tab.id == active.id)
-                });
-                (space.layout.tabs.len(), active_position)
-            })
-            .unwrap_or((0, None));
-        let has_left = active_position.is_some_and(|index| index > 0);
-        let has_right = active_position.is_some_and(|index| index + 1 < tab_count);
+            .map_or(0, |space| space.layout.tabs.len());
         let has_open_files = self.current_space().is_some_and(|space| {
             space.layout.tabs.iter().any(|tab| {
                 tab.leaves().into_iter().any(|pane_id| {
@@ -12004,7 +12452,7 @@ impl DeckApp {
             .bg(bg)
             .border_b_1()
             .border_color(border)
-            .context_menu(move |menu, _window, _cx| {
+            .context_menu(move |menu, _window, cx| {
                 let new_tab = menu_new.clone();
                 let rename_tab = menu_rename.clone();
                 let close_tab = menu_close.clone();
@@ -12012,7 +12460,28 @@ impl DeckApp {
                 let close_right = menu_close_right.clone();
                 let close_all = menu_close_all.clone();
                 let close_files = menu_close_files.clone();
-                let rename_target = active_tab.clone();
+                // The tab under the pointer selects itself before this menu
+                // opens, so resolve the target after the right-click update.
+                let active_target = rename_tab
+                    .update(cx, |this, _| {
+                        let space = this.current_space()?;
+                        let tab = space.layout.active()?;
+                        let position = space
+                            .layout
+                            .tabs
+                            .iter()
+                            .position(|candidate| candidate.id == tab.id)?;
+                        Some((tab.id.clone(), tab.title.clone(), position))
+                    })
+                    .ok()
+                    .flatten();
+                let has_left = active_target
+                    .as_ref()
+                    .is_some_and(|(_, _, index)| *index > 0);
+                let has_right = active_target
+                    .as_ref()
+                    .is_some_and(|(_, _, index)| *index + 1 < tab_count);
+                let rename_target = active_target.map(|(tab_id, title, _)| (tab_id, title));
                 menu.item(
                     PopupMenuItem::new(tr("新建终端"))
                         .icon(IconName::Plus)
@@ -12996,6 +13465,8 @@ impl DeckApp {
             .child(settings_view(
                 cx.entity().downgrade(),
                 self.recording_shortcut.clone(),
+                self.agent_views.clone(),
+                self.agents_scanning,
             ))
     }
 
@@ -13572,7 +14043,80 @@ fn terminal_middle_click_id(action: prefs::TerminalMiddleClickAction) -> &'stati
     }
 }
 
-fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Settings {
+fn settings_view(
+    app: WeakEntity<DeckApp>,
+    recording: Option<String>,
+    agent_views: Vec<AgentView>,
+    agents_scanning: bool,
+) -> Settings {
+    let zh = !crate::i18n::is_english();
+    let mut agent_views = agent_views;
+    if agent_views.is_empty() {
+        agent_views = resolve_registry(&[], &[])
+            .into_iter()
+            .map(|agent| AgentView {
+                agent,
+                installed: false,
+                path: None,
+                version: None,
+                health: AgentHealth::Missing,
+            })
+            .collect();
+    }
+    let mut agent_items = agent_views
+        .into_iter()
+        .map(|view| {
+            let definition = view.agent.definition;
+            let id = definition.id.clone();
+            let bin = definition.bin.clone();
+            let name = definition.localized_name(zh).to_string();
+            let installed = view.installed;
+            let status = if installed {
+                view.version.unwrap_or_else(|| tr("已安装"))
+            } else if agents_scanning {
+                tr("检测中…")
+            } else {
+                tr("未安装")
+            };
+            SettingItem::new(
+                name,
+                SettingField::render(move |_, _window, cx| {
+                    Label::new(status.clone())
+                        .text_xs()
+                        .text_color(if installed {
+                            cx.theme().success
+                        } else {
+                            cx.theme().muted_foreground
+                        })
+                }),
+            )
+            .keywords([id, bin])
+        })
+        .collect::<Vec<_>>();
+    let refresh_app = app.clone();
+    agent_items.insert(
+        0,
+        SettingItem::render(move |_, _, _| {
+            let app = refresh_app.clone();
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(Label::new(tr("当前主机上的 Agent")).text_sm())
+                .child(
+                    Button::new("refresh-agent-catalog")
+                        .ghost()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .tooltip(tr("刷新"))
+                        .disabled(agents_scanning)
+                        .on_click(move |_, _, cx| {
+                            let _ = app.update(cx, |this, cx| this.rescan_agents(cx));
+                        }),
+                )
+        }),
+    );
+
     Settings::new("v1-settings")
         .page(
             SettingPage::new(tr("外观"))
@@ -13834,7 +14378,6 @@ fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Setting
         .page(
             SettingPage::new("Agent")
                 .icon(IconName::SquareTerminal)
-                .description(tr("状态点与完成通知；状态本身由进程探测，始终开启"))
                 .group(
                     SettingGroup::new().title(tr("状态")).items([
                         SettingItem::new(
@@ -13858,7 +14401,8 @@ fn settings_view(app: WeakEntity<DeckApp>, recording: Option<String>) -> Setting
                         )
                         .description(tr("后台标签的 Agent 回合结束时弹出通知")),
                     ]),
-                ),
+                )
+                .group(SettingGroup::new().items(agent_items)),
         )
         .page(
             SettingPage::new(tr("快捷键"))

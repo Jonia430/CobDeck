@@ -1300,3 +1300,42 @@ _version: 2
 "无操作":
   en: "No action"
   zh-CN: "无操作"
+"鼠标":
+  en: "Mouse"
+  zh-CN: "鼠标"
+"Agent 注册目录、安装状态、状态动效与完成通知":
+  en: "Agent catalog, installation state, status motion and completion notifications"
+  zh-CN: "Agent 注册目录、安装状态、状态动效与完成通知"
+"刷新 Agent 注册目录":
+  en: "Refresh agent catalog"
+  zh-CN: "刷新 Agent 注册目录"
+"已注册 Agent":
+  en: "Registered agents"
+  zh-CN: "已注册 Agent"
+"已注册 {count} 个 Agent，其中 {builtin} 个为内置支持":
+  en: "{count} registered agents, including {builtin} built-in"
+  zh-CN: "已注册 {count} 个 Agent，其中 {builtin} 个为内置支持"
+"内置支持":
+  en: "built-in"
+  zh-CN: "内置支持"
+"自定义注册":
+  en: "custom"
+  zh-CN: "自定义注册"
+"已安装":
+  en: "installed"
+  zh-CN: "已安装"
+"检测中…":
+  en: "checking…"
+  zh-CN: "检测中…"
+"未安装":
+  en: "not installed"
+  zh-CN: "未安装"
+"当前主机上的 Agent":
+  en: "Agents on this host"
+  zh-CN: "当前主机上的 Agent"
+"安装状态来自当前 SSH 主机 PATH":
+  en: "Installation state comes from PATH on the current SSH host"
+  zh-CN: "安装状态来自当前 SSH 主机 PATH"
+"安装状态来自本机 PATH；刷新不会重启会话":
+  en: "Installation state comes from the local PATH; refreshing does not restart sessions"
+  zh-CN: "安装状态来自本机 PATH；刷新不会重启会话"
