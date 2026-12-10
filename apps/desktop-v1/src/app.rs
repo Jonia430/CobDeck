@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use cob_agent::{
     AgentHealth, AgentView, DiscoveryOptions, discover_local, resolve_registry, searchable_bins,
@@ -77,6 +77,7 @@ use crate::tool_panel::{
     FilesGitData, FilesGitFile, FilesToolData, GitToolCommit, GitToolData, GitToolFile,
     SearchToolData, ToolPanel,
 };
+use crate::ui::agent_icon::agent_icon as agent_identity_icon;
 use crate::ui::motion::{StatusMotion, reduced_motion, software_renderer};
 use crate::ui::password_toggle::PasswordToggle;
 use crate::ui::status::{self, Flags, Indicator, StatusTone};
@@ -1772,10 +1773,10 @@ impl ToolDockAnimationState {
 #[cfg(test)]
 mod tool_dock_animation_tests {
     use super::{
-        Layout, PaneKindTag, SidebarDropTarget, SidebarRowTarget, TabLayout,
+        Layout, PaneKindTag, SidebarDropTarget, SidebarRowTarget, SplitDirection, TabLayout,
         ToolDockAnimationState, WorkspaceAction, insertion_after_last, move_id_order,
-        next_numbered_title, sidebar_drag_prefers_after, sidebar_row_preview,
-        tab_drop_after_target, workspace_action,
+        next_numbered_title, reusable_preview_tab_id, sidebar_drag_prefers_after,
+        sidebar_row_preview, tab_drop_after_target, workspace_action,
     };
 
     #[test]
@@ -1944,6 +1945,35 @@ mod tool_dock_animation_tests {
     }
 
     #[test]
+    fn preview_tab_reuse_requires_a_live_single_reusable_pane() {
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("terminal", "1", "p1"));
+        layout.add_tab(TabLayout::new("file", "main.rs", "p2"));
+
+        assert_eq!(
+            reusable_preview_tab_id(Some("file"), &layout, |pane| pane == "p2"),
+            Some("file")
+        );
+        assert_eq!(
+            reusable_preview_tab_id(Some("file"), &layout, |_| false),
+            None
+        );
+        assert_eq!(
+            reusable_preview_tab_id(Some("missing"), &layout, |_| true),
+            None
+        );
+        assert_eq!(
+            reusable_preview_tab_id(Some("terminal"), &layout, |_| false),
+            None
+        );
+        assert!(layout.split_pane("file", "p2", SplitDirection::Row, "split", "p3", 0.5));
+        assert_eq!(
+            reusable_preview_tab_id(Some("file"), &layout, |_| true),
+            None
+        );
+    }
+
+    #[test]
     fn pane_quick_open_switches_or_creates_without_duplicates() {
         assert_eq!(workspace_action(None, Some("w1")), WorkspaceAction::Create);
         assert_eq!(
@@ -1993,12 +2023,18 @@ const GIT_LOG_LIMIT: usize = 15;
 const WATCH_QUIET_DURATION: Duration = Duration::from_millis(350);
 const MAX_WATCH_PATHS: usize = 4096;
 
+enum WatchMessage {
+    Event(notify::Result<notify::Event>),
+    Stop,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct WatchBatch {
     /// Workspace-relative paths. Path names are never filtered: visibility is
     /// decided by the loaded tree, not by a dependency/build directory list.
     paths: Vec<String>,
-    tree_changed: bool,
+    /// Paths from structural events. Content writes only refresh Git.
+    tree_paths: Vec<String>,
     /// The burst exceeded the path cap and must conservatively refresh every
     /// loaded directory once, after the filesystem becomes quiet.
     overflow: bool,
@@ -2013,21 +2049,22 @@ impl WatchBatch {
 fn collect_watch_event(
     result: notify::Result<notify::Event>,
     paths: &mut HashSet<PathBuf>,
-    tree_changed: &mut bool,
+    tree_paths: &mut HashSet<PathBuf>,
     overflow: &mut bool,
 ) {
     if let Ok(event) = result
         && !matches!(event.kind, notify::EventKind::Access(_))
     {
-        if !matches!(
+        let structural = !matches!(
             event.kind,
             notify::EventKind::Modify(notify::event::ModifyKind::Data(_))
-        ) {
-            *tree_changed = true;
-        }
+        );
         for path in event.paths {
             if paths.len() < MAX_WATCH_PATHS {
-                paths.insert(path);
+                paths.insert(path.clone());
+                if structural && tree_paths.len() < MAX_WATCH_PATHS {
+                    tree_paths.insert(path);
+                }
             } else {
                 *overflow = true;
             }
@@ -2038,21 +2075,24 @@ fn collect_watch_event(
 fn prepare_watch_batch(
     root: &Path,
     paths: HashSet<PathBuf>,
-    tree_changed: bool,
+    tree_paths: HashSet<PathBuf>,
     overflow: bool,
 ) -> WatchBatch {
-    let mut relative_paths = Vec::new();
-    for path in paths {
-        let Ok(relative) = path.strip_prefix(root) else {
-            continue;
-        };
-        relative_paths.push(relative.to_string_lossy().replace('\\', "/"));
+    fn relative_paths(root: &Path, paths: HashSet<PathBuf>) -> Vec<String> {
+        let mut relative = Vec::new();
+        for path in paths {
+            let Ok(path) = path.strip_prefix(root) else {
+                continue;
+            };
+            relative.push(path.to_string_lossy().replace('\\', "/"));
+        }
+        relative.sort_unstable();
+        relative.dedup();
+        relative
     }
-    relative_paths.sort_unstable();
-    relative_paths.dedup();
     WatchBatch {
-        paths: relative_paths,
-        tree_changed,
+        paths: relative_paths(root, paths),
+        tree_paths: relative_paths(root, tree_paths),
         overflow,
     }
 }
@@ -2064,16 +2104,59 @@ fn prepare_watch_batch(
 /// contents.
 fn loaded_dirs_for_watch(
     loaded_dirs: &HashMap<String, Vec<Entry>>,
+    known_dirs: &HashSet<String>,
     paths: &[String],
 ) -> Vec<String> {
+    fn vcs_metadata(path: &str) -> bool {
+        path.split('/')
+            .any(|component| matches!(component, ".git" | ".hg" | ".svn" | ".jj"))
+    }
+
+    fn direct_child<'a>(ancestor: &str, path: &'a str) -> &'a str {
+        let rest = if ancestor.is_empty() {
+            path
+        } else {
+            path.strip_prefix(ancestor)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or(path)
+        };
+        rest.split('/').next().unwrap_or(rest)
+    }
+
     let mut affected = HashSet::new();
     for path in paths {
-        if loaded_dirs.contains_key(path) {
-            affected.insert(path.clone());
+        if path.is_empty() || vcs_metadata(path) {
+            continue;
         }
-        let parent = parent_of(path).to_string();
-        if loaded_dirs.contains_key(&parent) {
-            affected.insert(parent);
+        if loaded_dirs.contains_key(path) {
+            affected.insert(path.to_string());
+            let parent = parent_of(path);
+            if loaded_dirs.contains_key(parent) {
+                affected.insert(parent.to_string());
+            }
+            continue;
+        }
+        let mut ancestor = path.as_str();
+        while !loaded_dirs.contains_key(ancestor) {
+            if ancestor.is_empty() {
+                break;
+            }
+            ancestor = parent_of(ancestor);
+        }
+        if !loaded_dirs.contains_key(ancestor) {
+            continue;
+        }
+        // A direct child changes the visible row even when directory mtimes are
+        // too coarse to change. A deep path under an already-known collapsed
+        // child changes no visible row until that child is expanded.
+        let child = direct_child(ancestor, path);
+        let child_path = if ancestor.is_empty() {
+            child.to_string()
+        } else {
+            format!("{ancestor}/{child}")
+        };
+        if parent_of(path) == ancestor || !known_dirs.contains(&child_path) {
+            affected.insert(ancestor.to_string());
         }
     }
     let mut affected: Vec<_> = affected.into_iter().collect();
@@ -2081,25 +2164,59 @@ fn loaded_dirs_for_watch(
     affected
 }
 
-fn modified_stamp(path: &Path) -> Option<u128> {
-    std::fs::metadata(path)
-        .ok()?
-        .modified()
-        .ok()?
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_nanos())
+fn watcher_event_is_current(
+    tool_visible: bool,
+    active_ws: &str,
+    watcher_ws: &str,
+    watcher_generation: u64,
+    current_generation: u64,
+) -> bool {
+    tool_visible && active_ws == watcher_ws && watcher_generation == current_generation
 }
 
-fn directory_stamp(root: &Path, relative: &str) -> Option<u128> {
-    modified_stamp(&root.join(relative))
+fn run_files_watcher_events(
+    event_rx: std::sync::mpsc::Receiver<WatchMessage>,
+    watch_root: PathBuf,
+    tx: async_channel::Sender<WatchBatch>,
+) {
+    loop {
+        let first = match event_rx.recv() {
+            Ok(WatchMessage::Event(event)) => event,
+            Ok(WatchMessage::Stop) | Err(_) => return,
+        };
+        let mut paths = HashSet::new();
+        let mut tree_paths = HashSet::new();
+        let mut overflow = false;
+        collect_watch_event(first, &mut paths, &mut tree_paths, &mut overflow);
+        loop {
+            match event_rx.recv_timeout(WATCH_QUIET_DURATION) {
+                Ok(WatchMessage::Event(event)) => {
+                    collect_watch_event(event, &mut paths, &mut tree_paths, &mut overflow);
+                }
+                Ok(WatchMessage::Stop) => return,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        let batch = prepare_watch_batch(&watch_root, paths, tree_paths, overflow);
+        if batch.is_empty() {
+            continue;
+        }
+        if tx.send_blocking(batch).is_err() {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
 mod watch_tests {
-    use super::{WatchBatch, loaded_dirs_for_watch, prepare_watch_batch};
+    use super::{
+        WatchBatch, WatchMessage, loaded_dirs_for_watch, prepare_watch_batch,
+        run_files_watcher_events, watcher_event_is_current,
+    };
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     #[test]
     fn watcher_batches_do_not_filter_path_names() {
@@ -2111,7 +2228,7 @@ mod watch_tests {
             PathBuf::from(root.join(".git/index")),
         ]);
         assert_eq!(
-            prepare_watch_batch(root, paths, true, false),
+            prepare_watch_batch(root, paths.clone(), paths, false),
             WatchBatch {
                 paths: vec![
                     ".git/index".to_string(),
@@ -2119,7 +2236,26 @@ mod watch_tests {
                     "target/debug/app.exe".to_string(),
                     "tmp/a.txt".to_string(),
                 ],
-                tree_changed: true,
+                tree_paths: vec![
+                    ".git/index".to_string(),
+                    "node_modules/pkg/a.js".to_string(),
+                    "target/debug/app.exe".to_string(),
+                    "tmp/a.txt".to_string(),
+                ],
+                overflow: false,
+            }
+        );
+    }
+
+    #[test]
+    fn content_only_events_refresh_git_without_invalidating_the_tree() {
+        let root = Path::new("workspace");
+        let paths = HashSet::from([PathBuf::from(root.join("src/main.rs"))]);
+        assert_eq!(
+            prepare_watch_batch(root, paths, HashSet::new(), false),
+            WatchBatch {
+                paths: vec!["src/main.rs".to_string()],
+                tree_paths: Vec::new(),
                 overflow: false,
             }
         );
@@ -2132,22 +2268,67 @@ mod watch_tests {
             ("tmp".to_string(), Vec::new()),
             ("target".to_string(), Vec::new()),
         ]);
+        let known = HashSet::from([
+            "tmp".to_string(),
+            "target".to_string(),
+            "target/deep".to_string(),
+        ]);
         assert_eq!(
-            loaded_dirs_for_watch(&loaded, &["tmp/new.txt".to_string()]),
+            loaded_dirs_for_watch(&loaded, &known, &["tmp/new.txt".to_string()]),
             vec!["tmp".to_string()]
         );
         assert_eq!(
-            loaded_dirs_for_watch(&loaded, &["target".to_string()]),
+            loaded_dirs_for_watch(&loaded, &known, &["target".to_string()]),
             vec!["".to_string(), "target".to_string()]
         );
         assert!(
-            loaded_dirs_for_watch(&loaded, &["target/deep/a.o".to_string()]).is_empty(),
+            loaded_dirs_for_watch(&loaded, &known, &["target/deep/a.o".to_string()]).is_empty(),
             "an event inside a collapsed directory does not change a visible row"
         );
         assert!(
-            loaded_dirs_for_watch(&loaded, &[".git/index".to_string()]).is_empty(),
+            loaded_dirs_for_watch(&loaded, &known, &[".git/index".to_string()]).is_empty(),
             "Git metadata is handled by the Git refresh, not the visible tree"
         );
+        assert!(
+            loaded_dirs_for_watch(&loaded, &known, &["vendor/.git/index".to_string()]).is_empty(),
+            "nested VCS metadata is hidden at every level"
+        );
+    }
+
+    #[test]
+    fn a_deep_new_directory_invalidates_its_loaded_ancestor() {
+        let loaded = HashMap::from([(String::new(), Vec::new()), ("src".to_string(), Vec::new())]);
+        let known = HashSet::from(["src".to_string()]);
+
+        assert_eq!(
+            loaded_dirs_for_watch(&loaded, &known, &["src/new/deep/file.rs".to_string()]),
+            vec!["src".to_string()]
+        );
+    }
+
+    #[test]
+    fn watcher_events_are_scoped_to_the_active_workspace_generation() {
+        assert!(watcher_event_is_current(true, "w2", "w2", 7, 7));
+        assert!(!watcher_event_is_current(true, "w1", "w2", 7, 7));
+        assert!(!watcher_event_is_current(true, "w2", "w2", 6, 7));
+        assert!(!watcher_event_is_current(false, "w2", "w2", 7, 7));
+    }
+
+    #[test]
+    fn watcher_stop_signal_exits_the_event_thread() {
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let (batch_tx, _batch_rx) = async_channel::bounded(1);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            run_files_watcher_events(event_rx, PathBuf::from("workspace"), batch_tx);
+            let _ = done_tx.send(());
+        });
+
+        event_tx.send(WatchMessage::Stop).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the watcher thread must exit when its workspace is left");
+        thread.join().unwrap();
     }
 }
 
@@ -2338,10 +2519,6 @@ mod app_shortcut_tests {
 struct FileTree {
     tree: Entity<TreeState>,
     children: HashMap<String, Vec<Entry>>,
-    /// Last local directory metadata stamp recorded after a successful list.
-    /// Watcher events use it to ignore duplicate structural notifications after
-    /// the visible directory already matches disk.
-    dir_stamps: HashMap<String, u128>,
     dirs: HashSet<String>,
     expanded: HashSet<String>,
     root_label: SharedString,
@@ -2418,29 +2595,15 @@ impl FileTree {
         self.children.insert(path.to_string(), entries);
     }
 
-    fn set_dir_stamp(&mut self, path: &str, stamp: Option<u128>) {
-        match stamp {
-            Some(stamp) => {
-                self.dir_stamps.insert(path.to_string(), stamp);
-            }
-            None => {
-                self.dir_stamps.remove(path);
-            }
-        }
-    }
-
     /// Drop the cache for one directory and everything below it, so the next
     /// listing rebuilds it.
     fn clear_children(&mut self, dir: &str) {
         if dir.is_empty() {
             self.children.clear();
-            self.dir_stamps.clear();
             return;
         }
         let prefix = format!("{dir}/");
         self.children
-            .retain(|path, _| path != dir && !path.starts_with(&prefix));
-        self.dir_stamps
             .retain(|path, _| path != dir && !path.starts_with(&prefix));
     }
 
@@ -2465,11 +2628,6 @@ impl FileTree {
             .into_iter()
             .map(|(path, entries)| (remap(&path, from, to), entries))
             .collect();
-        let stamps = std::mem::take(&mut self.dir_stamps);
-        self.dir_stamps = stamps
-            .into_iter()
-            .map(|(path, stamp)| (remap(&path, from, to), stamp))
-            .collect();
         let dirs = std::mem::take(&mut self.dirs);
         self.dirs = dirs
             .into_iter()
@@ -2485,13 +2643,11 @@ impl FileTree {
     fn forget_subtree(&mut self, path: &str) {
         if path.is_empty() {
             self.children.clear();
-            self.dir_stamps.clear();
             self.dirs.clear();
             self.expanded.clear();
             return;
         }
         self.children.retain(|key, _| !is_within(key, path));
-        self.dir_stamps.retain(|key, _| !is_within(key, path));
         let prefix = format!("{path}/");
         self.dirs
             .retain(|dir| dir != path && !dir.starts_with(&prefix));
@@ -2681,6 +2837,12 @@ struct Space {
     backend_connecting: bool,
     layout: Layout,
     panes: HashMap<String, PaneItem>,
+    /// The single, replaceable file/diff tab for this workspace. Runtime-only:
+    /// a restored layout starts with regular tabs.
+    preview_tab_id: Option<String>,
+    /// Invalidates an earlier async file read when the user opens something
+    /// else before it finishes.
+    preview_open_generation: u64,
     /// Editor and diff panes waiting for the workspace's SFTP backend before
     /// their remote content can be read.
     pending_remote_panes: HashMap<String, PendingRemotePane>,
@@ -2713,7 +2875,6 @@ impl Space {
         let mut files = FileTree {
             tree: cx.new(|cx| TreeState::new(cx)),
             children: HashMap::new(),
-            dir_stamps: HashMap::new(),
             dirs: HashSet::new(),
             expanded: HashSet::new(),
             root_label,
@@ -2740,6 +2901,8 @@ impl Space {
             backend_connecting: false,
             layout: Layout::new(),
             panes: HashMap::new(),
+            preview_tab_id: None,
+            preview_open_generation: 0,
             pending_remote_panes: HashMap::new(),
             files,
             git: GitInfo::default(),
@@ -2769,7 +2932,6 @@ impl Space {
         let mut files = FileTree {
             tree: cx.new(|cx| TreeState::new(cx)),
             children: HashMap::new(),
-            dir_stamps: HashMap::new(),
             dirs: HashSet::new(),
             expanded: HashSet::new(),
             root_label,
@@ -2794,6 +2956,8 @@ impl Space {
             backend_connecting: false,
             layout: Layout::new(),
             panes: HashMap::new(),
+            preview_tab_id: None,
+            preview_open_generation: 0,
             pending_remote_panes: HashMap::new(),
             files,
             git: GitInfo::default(),
@@ -2834,6 +2998,41 @@ impl Space {
         tab.active_pane.as_deref().and_then(|id| self.panes.get(id))
     }
 
+    fn reusable_preview_tab_id(&self, cx: &App) -> Option<String> {
+        reusable_preview_tab_id(self.preview_tab_id.as_deref(), &self.layout, |pane_id| {
+            self.panes
+                .get(pane_id)
+                .is_some_and(|pane| pane.is_file() && !pane.is_dirty(cx))
+        })
+        .map(str::to_string)
+    }
+
+    /// Keep the preview tab in place, but replace its one file pane.
+    fn replace_preview_file_pane(&mut self, tab_id: &str, pane_id: &str, title: &str) -> bool {
+        let old_pane_id = {
+            let Some(tab) = self.layout.tab(tab_id) else {
+                return false;
+            };
+            let leaves = tab.leaves();
+            if leaves.len() != 1 {
+                return false;
+            }
+            leaves[0].to_string()
+        };
+        if old_pane_id == pane_id || !self.panes.contains_key(&old_pane_id) {
+            return false;
+        }
+        self.panes.remove(&old_pane_id);
+        let Some(tab) = self.layout.tab_mut(tab_id) else {
+            return false;
+        };
+        tab.title = title.to_string();
+        tab.root = Some(PaneNode::leaf(pane_id.to_string()));
+        tab.active_pane = Some(pane_id.to_string());
+        tab.zoomed_pane = None;
+        self.layout.activate_tab(tab_id)
+    }
+
     /// New tabs join their own kind before later groups. For example,
     /// `[terminal, editor]` plus another terminal becomes
     /// `[terminal, terminal, editor]`.
@@ -2848,6 +3047,17 @@ impl Space {
         .unwrap_or(self.layout.tabs.len());
         self.layout.insert_tab(tab, insertion_index)
     }
+}
+
+fn reusable_preview_tab_id<'a>(
+    preview_tab_id: Option<&'a str>,
+    layout: &'a Layout,
+    is_reusable_pane: impl FnOnce(&str) -> bool,
+) -> Option<&'a str> {
+    let tab_id = preview_tab_id?;
+    let tab = layout.tab(tab_id)?;
+    let leaves = tab.leaves();
+    (leaves.len() == 1 && is_reusable_pane(leaves[0])).then_some(tab_id)
 }
 
 fn insertion_after_last<T: PartialEq>(
@@ -3195,6 +3405,11 @@ pub struct DeckApp {
     /// Recursive watcher for the active local workspace; present only while
     /// the right dock is visible.
     files_watcher: Option<notify::RecommendedWatcher>,
+    /// Workspace id owned by `files_watcher`; cleared with the watcher so an
+    /// event cannot cross a workspace or host switch.
+    files_watcher_workspace: Option<String>,
+    /// Wakes the watcher thread immediately when its workspace is left.
+    files_watcher_stop: Option<std::sync::mpsc::Sender<WatchMessage>>,
     /// Invalidates queued watcher events after hiding or switching workspaces.
     watcher_generation: u64,
     /// Invalidates an older root/expanded-directory reload.
@@ -3400,6 +3615,10 @@ impl DeckApp {
         if self.active_host_id().as_deref() == Some(host_id) {
             return;
         }
+        // The watcher belongs to the installed host. Drop it before moving
+        // that host's state into the background so no old path tree can keep
+        // receiving events while the target host is installed.
+        self.stop_files_watcher();
         // Results that belong to the host being left must not land in the
         // next host's flat state, even when both use `w1` ids.
         self.host_generation = self.host_generation.wrapping_add(1);
@@ -3577,6 +3796,7 @@ impl DeckApp {
             self.activate_workspace(workspace_id, window, cx);
         } else if self.workspaces.activate(workspace_id) {
             // Offline: highlight the row; its panes return after a reconnect.
+            self.stop_files_watcher();
             self.active_ws = workspace_id.to_string();
             self.save_workspaces();
             self.reconcile_marks(cx);
@@ -3713,6 +3933,7 @@ impl DeckApp {
         self.git_generation = self.git_generation.wrapping_add(1);
         self.search_generation = self.search_generation.wrapping_add(1);
         if self.active_host_id().as_deref() == Some(host_id) {
+            self.stop_files_watcher();
             self.persist_layouts(cx);
             self.pending_session = None;
             for space in self.spaces.values() {
@@ -3774,6 +3995,7 @@ impl DeckApp {
         self.search_generation = self.search_generation.wrapping_add(1);
         let is_active = self.active_host_id().as_deref() == Some(host_id);
         if is_active {
+            self.stop_files_watcher();
             self.persist_layouts(cx);
             let ids: Vec<String> = self
                 .workspaces
@@ -4510,6 +4732,11 @@ impl DeckApp {
                 // restoring window writes nothing until it resolves.
                 this.record_last_session();
                 this.check_open_editors(window, cx);
+            } else if matches!(
+                cx.global::<Prefs>().auto_save,
+                prefs::AutoSaveMode::OnWindowChange
+            ) {
+                this.autosave_all_editors(window, cx);
             }
         });
         let app_quit_sub = cx.on_app_quit(|this, cx| {
@@ -4545,6 +4772,8 @@ impl DeckApp {
             tool_width: layouts.tool.width,
             tool_visible: layouts.tool.visible,
             files_watcher: None,
+            files_watcher_workspace: None,
+            files_watcher_stop: None,
             watcher_generation: 0,
             files_generation: 0,
             workspace_marks: HashMap::new(),
@@ -5911,6 +6140,46 @@ impl DeckApp {
         cx.notify();
     }
 
+    /// Put a newly installed file pane in the workspace's preview tab, or in a
+    /// new pin-able tab when preview tabs are disabled or unavailable.
+    fn place_file_tab(
+        &mut self,
+        ws_id: &str,
+        title: String,
+        pane_id: String,
+        kind: PaneKindTag,
+        cx: &App,
+    ) -> bool {
+        let preview_enabled = cx.global::<Prefs>().preview_tabs;
+        let preview_tab_id = self.spaces.get(ws_id).and_then(|space| {
+            preview_enabled
+                .then(|| space.reusable_preview_tab_id(cx))
+                .flatten()
+        });
+        if let Some(tab_id) = preview_tab_id {
+            if let Some(space) = self.spaces.get_mut(ws_id) {
+                if space.replace_preview_file_pane(&tab_id, &pane_id, &title) {
+                    return true;
+                }
+            }
+        }
+
+        let tab_id = self.fresh_id('t');
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return false;
+        };
+        if !preview_enabled {
+            space.preview_tab_id = None;
+        }
+        if !space.insert_tab_after_same_kind(TabLayout::new(tab_id.clone(), title, pane_id), kind) {
+            return false;
+        }
+        if preview_enabled {
+            space.preview_tab_id = Some(tab_id);
+        }
+        true
+    }
+
     fn fresh_id(&self, prefix: char) -> String {
         let mut serial = LAYOUT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
         let now = std::time::SystemTime::now()
@@ -6485,6 +6754,9 @@ impl DeckApp {
         };
         let mut removed_any = false;
         for tab_id in tab_ids {
+            if space.preview_tab_id.as_deref() == Some(tab_id.as_str()) {
+                space.preview_tab_id = None;
+            }
             let Some(removed) = space.layout.remove_tab(tab_id) else {
                 continue;
             };
@@ -6563,6 +6835,9 @@ impl DeckApp {
         space.pending_remote_panes.remove(pane_id);
         if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
             space.layout.remove_tab(&tab_id);
+            if space.preview_tab_id.as_deref() == Some(tab_id.as_str()) {
+                space.preview_tab_id = None;
+            }
         }
         self.focus_active_tab(window, cx);
         self.reconcile_marks(cx);
@@ -7010,14 +7285,21 @@ impl DeckApp {
         }
     }
 
-    /// Save the active editor. Returns whether the file was written.
+    /// Pin the active preview tab, then save it when it is an editor. Returns
+    /// whether the file was written.
     fn save_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(editor) = self
-            .current_space()
-            .and_then(Space::active_pane)
-            .and_then(PaneItem::editor)
-            .cloned()
-        else {
+        let Some((tab_id, editor)) = self.current_space().and_then(|space| {
+            let tab = space.active_tab()?;
+            Some((tab.id.clone(), space.active_pane()?.editor().cloned()))
+        }) else {
+            return false;
+        };
+        if let Some(space) = self.current_space_mut() {
+            if space.preview_tab_id.as_deref() == Some(tab_id.as_str()) {
+                space.preview_tab_id = None;
+            }
+        }
+        let Some(editor) = editor else {
             return false;
         };
         editor.update(cx, |pane, cx| pane.save(window, cx, false)) == SaveOutcome::Saved
@@ -7039,6 +7321,21 @@ impl DeckApp {
             .unwrap_or_default();
         for editor in editors {
             editor.update(cx, |pane, cx| pane.check_external(window, cx));
+        }
+    }
+
+    fn autosave_all_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editors: Vec<Entity<EditorPane>> = self
+            .spaces
+            .values()
+            .flat_map(|space| space.panes.values())
+            .filter_map(PaneItem::editor)
+            .cloned()
+            .collect();
+        for editor in editors {
+            editor.update(cx, |pane, cx| {
+                pane.autosave_if_needed(window, cx);
+            });
         }
     }
 
@@ -7122,7 +7419,11 @@ impl DeckApp {
     /// Drop the active watcher and invalidate any event already queued for
     /// the UI thread. Hiding the dock calls this immediately.
     fn stop_files_watcher(&mut self) {
+        if let Some(stop) = self.files_watcher_stop.take() {
+            let _ = stop.send(WatchMessage::Stop);
+        }
         self.files_watcher = None;
+        self.files_watcher_workspace = None;
         self.watcher_generation = self.watcher_generation.wrapping_add(1);
         self.files_generation = self.files_generation.wrapping_add(1);
     }
@@ -7144,8 +7445,9 @@ impl DeckApp {
         };
         let (tx, rx) = async_channel::bounded(1);
         let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let stop_tx = event_tx.clone();
         let mut watcher = match notify::recommended_watcher(move |result| {
-            let _ = event_tx.send(result);
+            let _ = event_tx.send(WatchMessage::Event(result));
         }) {
             Ok(watcher) => watcher,
             Err(error) => {
@@ -7158,43 +7460,26 @@ impl DeckApp {
             return;
         }
         self.files_watcher = Some(watcher);
+        self.files_watcher_stop = Some(stop_tx);
         let watcher_generation = self.watcher_generation;
+        let watcher_ws = self.active_ws.clone();
+        self.files_watcher_workspace = Some(watcher_ws.clone());
 
         let watch_root = root.clone();
-        std::thread::spawn(move || {
-            while let Ok(first) = event_rx.recv() {
-                let mut paths = HashSet::new();
-                let mut tree_changed = false;
-                let mut overflow = false;
-                collect_watch_event(first, &mut paths, &mut tree_changed, &mut overflow);
-                loop {
-                    match event_rx.recv_timeout(WATCH_QUIET_DURATION) {
-                        Ok(event) => {
-                            collect_watch_event(
-                                event,
-                                &mut paths,
-                                &mut tree_changed,
-                                &mut overflow,
-                            );
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-                    }
-                }
-                let batch = prepare_watch_batch(&watch_root, paths, tree_changed, overflow);
-                if batch.is_empty() {
-                    continue;
-                }
-                if tx.send_blocking(batch).is_err() {
-                    return;
-                }
-            }
-        });
+        std::thread::spawn(move || run_files_watcher_events(event_rx, watch_root, tx));
 
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(batch) = rx.recv().await {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    if !this.tool_visible || this.watcher_generation != watcher_generation {
+                    if this.files_watcher_workspace.as_deref() != Some(watcher_ws.as_str())
+                        || !watcher_event_is_current(
+                            this.tool_visible,
+                            &this.active_ws,
+                            &watcher_ws,
+                            watcher_generation,
+                            this.watcher_generation,
+                        )
+                    {
                         return;
                     }
                     this.handle_watch_batch(batch, window, cx);
@@ -7210,7 +7495,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if batch.tree_changed {
+        if !batch.tree_paths.is_empty() {
             let affected = self
                 .current_space()
                 .map(|space| {
@@ -7219,7 +7504,11 @@ impl DeckApp {
                         dirs.sort();
                         dirs
                     } else {
-                        loaded_dirs_for_watch(&space.files.children, &batch.paths)
+                        loaded_dirs_for_watch(
+                            &space.files.children,
+                            &space.files.dirs,
+                            &batch.tree_paths,
+                        )
                     }
                 })
                 .unwrap_or_default();
@@ -7230,9 +7519,9 @@ impl DeckApp {
         self.refresh_git_async(cx);
     }
 
-    /// Re-list only loaded directories whose local metadata stamp changed.
-    /// Directory mtime is a cheap structural-change hint, while the watcher
-    /// event remains the source of truth for Git content changes.
+    /// Re-list only loaded directories affected by a coalesced structural
+    /// event batch. The event is the source of truth: a preserved or coarse
+    /// directory mtime must not suppress a visible change.
     fn reload_watched_dirs(
         &mut self,
         dirs: Vec<String>,
@@ -7248,20 +7537,7 @@ impl DeckApp {
         let Some(backend) = space.backend.clone() else {
             return;
         };
-        let local_root = (!space.is_remote()).then(|| space.root.clone());
-        let mut changed = Vec::new();
-        for dir in dirs {
-            let stamp = local_root
-                .as_deref()
-                .and_then(|root| directory_stamp(root, &dir));
-            if stamp.is_some() && space.files.dir_stamps.get(&dir).copied() == stamp {
-                continue;
-            }
-            changed.push((dir, stamp));
-        }
-        if changed.is_empty() {
-            return;
-        }
+        let changed = dirs;
 
         let ws_id = self.active_ws.clone();
         let host_generation = self.host_generation;
@@ -7271,9 +7547,9 @@ impl DeckApp {
         cx.spawn_in(window, async move |this, cx| {
             let mut loaded = Vec::new();
             let mut missing = Vec::new();
-            for (dir, stamp) in changed {
+            for dir in changed {
                 match backend.list(&dir, show_hidden_files).resolve().await {
-                    Ok(listing) => loaded.push((dir, listing.entries, stamp)),
+                    Ok(listing) => loaded.push((dir, listing.entries)),
                     Err(FsError::NotFound(_)) => missing.push(dir),
                     Err(_) => {}
                 }
@@ -7295,9 +7571,8 @@ impl DeckApp {
                 for dir in missing {
                     space.files.forget_subtree(&dir);
                 }
-                for (dir, entries, stamp) in loaded {
+                for (dir, entries) in loaded {
                     space.files.insert_children(&dir, entries);
-                    space.files.set_dir_stamp(&dir, stamp);
                 }
                 space.files.rebuild(cx);
                 this.refresh_tool_panels(cx);
@@ -7323,7 +7598,6 @@ impl DeckApp {
         });
         for space in self.spaces.values_mut() {
             space.files.children.clear();
-            space.files.dir_stamps.clear();
             space.files.dirs.clear();
             space.files.rebuild(cx);
         }
@@ -7356,27 +7630,17 @@ impl DeckApp {
         };
         let ws_id = self.active_ws.clone();
         let host_generation = self.host_generation;
-        let local_root = self
-            .current_space()
-            .filter(|space| !space.is_remote())
-            .map(|space| space.root.clone());
         self.files_generation = self.files_generation.wrapping_add(1);
         let files_generation = self.files_generation;
         let show_hidden_files = cx.global::<Prefs>().show_hidden_files;
         cx.spawn_in(window, async move |this, cx| {
-            let root_stamp = local_root
-                .as_deref()
-                .and_then(|root| directory_stamp(root, ""));
             let root = backend.list("", show_hidden_files).resolve().await;
             let mut children = Vec::new();
             if root.is_ok() {
                 for directory in expanded {
-                    let stamp = local_root
-                        .as_deref()
-                        .and_then(|root| directory_stamp(root, &directory));
                     if let Ok(listing) = backend.list(&directory, show_hidden_files).resolve().await
                     {
-                        children.push((directory, listing.entries, stamp));
+                        children.push((directory, listing.entries));
                     }
                 }
             }
@@ -7394,13 +7658,10 @@ impl DeckApp {
                 match root {
                     Ok(listing) => {
                         space.files.children.clear();
-                        space.files.dir_stamps.clear();
                         space.files.dirs.clear();
                         space.files.insert_children("", listing.entries);
-                        space.files.set_dir_stamp("", root_stamp);
-                        for (path, entries, stamp) in children {
+                        for (path, entries) in children {
                             space.files.insert_children(&path, entries);
-                            space.files.set_dir_stamp(&path, stamp);
                         }
                         space.files.rebuild(cx);
                     }
@@ -7469,15 +7730,7 @@ impl DeckApp {
         };
         let host_generation = self.host_generation;
         let show_hidden_files = cx.global::<Prefs>().show_hidden_files;
-        let local_root = self
-            .spaces
-            .get(&ws_id)
-            .filter(|space| !space.is_remote())
-            .map(|space| space.root.clone());
         cx.spawn_in(window, async move |this, cx| {
-            let stamp = local_root
-                .as_deref()
-                .and_then(|root| directory_stamp(root, &path));
             let result = backend.list(&path, show_hidden_files).resolve().await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.host_generation != host_generation {
@@ -7487,7 +7740,6 @@ impl DeckApp {
                     Ok(listing) => {
                         if let Some(space) = this.spaces.get_mut(&ws_id) {
                             space.files.insert_children(&path, listing.entries);
-                            space.files.set_dir_stamp(&path, stamp);
                             space.files.rebuild(cx);
                         }
                     }
@@ -7526,6 +7778,11 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return;
+        };
+        space.preview_open_generation = space.preview_open_generation.wrapping_add(1);
+        let preview_generation = space.preview_open_generation;
         let existing = self.spaces.get(ws_id).and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
                 pane.editor()
@@ -7571,20 +7828,34 @@ impl DeckApp {
                 if this.host_generation != host_generation {
                     return;
                 }
+                if this
+                    .spaces
+                    .get(&ws_id)
+                    .is_none_or(|space| space.preview_open_generation != preview_generation)
+                {
+                    return;
+                }
                 match result {
                     Ok(content) => {
                         let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
                         let title = editor.read(cx).title().to_string();
                         let pane_id = this.fresh_id('p');
-                        let tab_id = this.fresh_id('t');
                         let Some(space) = this.spaces.get_mut(&ws_id) else {
                             return;
                         };
                         Self::install_editor(space, pane_id.clone(), editor, window, cx);
-                        space.insert_tab_after_same_kind(
-                            TabLayout::new(tab_id, title, pane_id),
+                        if !this.place_file_tab(
+                            &ws_id,
+                            title,
+                            pane_id.clone(),
                             PaneKindTag::Editor,
-                        );
+                            cx,
+                        ) {
+                            if let Some(space) = this.spaces.get_mut(&ws_id) {
+                                space.panes.remove(&pane_id);
+                            }
+                            return;
+                        }
                         if this.active_ws == ws_id {
                             this.focus_active_tab(window, cx);
                         }
@@ -7633,6 +7904,10 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return;
+        };
+        space.preview_open_generation = space.preview_open_generation.wrapping_add(1);
         let existing = self.spaces.get(ws_id).and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
                 pane.diff()
@@ -7686,12 +7961,16 @@ impl DeckApp {
         });
         let title = diff.read(cx).title().to_string();
         let pane_id = self.fresh_id('p');
-        let tab_id = self.fresh_id('t');
         let Some(space) = self.spaces.get_mut(ws_id) else {
             return;
         };
         Self::install_diff(space, pane_id.clone(), diff, window, cx);
-        space.insert_tab_after_same_kind(TabLayout::new(tab_id, title, pane_id), PaneKindTag::Diff);
+        if !self.place_file_tab(&ws_id, title, pane_id.clone(), PaneKindTag::Diff, cx) {
+            if let Some(space) = self.spaces.get_mut(ws_id) {
+                space.panes.remove(&pane_id);
+            }
+            return;
+        }
         if self.active_ws == ws_id {
             self.focus_active_tab(window, cx);
         }
@@ -9383,7 +9662,11 @@ impl DeckApp {
     fn apply_prefs(&mut self, cx: &mut Context<Self>) {
         let palette = terminal_palette(cx);
         let font_size = px(prefs::terminal_size(cx));
-        for space in self.spaces.values() {
+        let preview_tabs = cx.global::<Prefs>().preview_tabs;
+        for space in self.spaces.values_mut() {
+            if !preview_tabs {
+                space.preview_tab_id = None;
+            }
             for pane in space.panes.values().filter_map(PaneItem::terminal) {
                 pane.update(cx, |pane, cx| {
                     pane.set_style(font_size, palette, cx);
@@ -10537,7 +10820,13 @@ impl DeckApp {
             return false;
         };
         let action = action.to_string();
-        if action == "save" && !focused_editor_input(window) {
+        if action == "save"
+            && !focused_editor_input(window)
+            && !self
+                .current_space()
+                .and_then(Space::active_pane)
+                .is_some_and(PaneItem::is_file)
+        {
             return false;
         }
         if action == "markdown_preview" && !focused_markdown_editor(window) {
@@ -11948,7 +12237,6 @@ impl DeckApp {
                                 }
                                 this.activate_pane(&tab_id, &activate_pane, window, cx);
                             }));
-
                     let mark = self.mark_parts(&self.session_marks, &owned_pane_id, indicator, cx);
                     if let Some((mark, spec, animate)) = mark.clone() {
                         let position = SharedString::from((tab_index + 1).to_string());
@@ -12354,6 +12642,7 @@ impl DeckApp {
                                 .get(pane_id)
                                 .is_some_and(|pane| pane.is_dirty(cx))
                         });
+                        let preview = space.preview_tab_id.as_deref() == Some(tab.id.as_str());
                         let title = if dirty {
                             SharedString::from(format!("{} ●", tab.title))
                         } else {
@@ -12376,7 +12665,7 @@ impl DeckApp {
                             title: title.clone(),
                         };
                         let drop_target = tab.id.clone();
-                        Tab::new()
+                        let mut tab_element = Tab::new()
                             .label(title)
                             .prefix(
                                 h_flex()
@@ -12417,7 +12706,11 @@ impl DeckApp {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.close_tab(index, window, cx);
                                     })),
-                            )
+                            );
+                        if preview {
+                            tab_element = tab_element.italic();
+                        }
+                        tab_element
                     })
                     .collect()
             })
@@ -14043,6 +14336,36 @@ fn terminal_middle_click_id(action: prefs::TerminalMiddleClickAction) -> &'stati
     }
 }
 
+fn auto_save_id(mode: prefs::AutoSaveMode) -> &'static str {
+    match mode {
+        prefs::AutoSaveMode::Off => "off",
+        prefs::AutoSaveMode::AfterDelay => "after-delay",
+        prefs::AutoSaveMode::OnFocusChange => "on-focus-change",
+        prefs::AutoSaveMode::OnWindowChange => "on-window-change",
+    }
+}
+
+fn auto_save_from_id(id: &str) -> prefs::AutoSaveMode {
+    match id {
+        "off" => prefs::AutoSaveMode::Off,
+        "on-focus-change" => prefs::AutoSaveMode::OnFocusChange,
+        "on-window-change" => prefs::AutoSaveMode::OnWindowChange,
+        _ => prefs::AutoSaveMode::AfterDelay,
+    }
+}
+
+fn auto_save_options() -> Vec<(SharedString, SharedString)> {
+    [
+        ("off", tr("关闭")),
+        ("after-delay", tr("延迟后")),
+        ("on-focus-change", tr("焦点变化时")),
+        ("on-window-change", tr("窗口失焦时")),
+    ]
+    .into_iter()
+    .map(|(id, label)| (SharedString::from(id), SharedString::from(label)))
+    .collect()
+}
+
 fn settings_view(
     app: WeakEntity<DeckApp>,
     recording: Option<String>,
@@ -14068,6 +14391,7 @@ fn settings_view(
         .map(|view| {
             let definition = view.agent.definition;
             let id = definition.id.clone();
+            let icon_id = id.clone();
             let bin = definition.bin.clone();
             let name = definition.localized_name(zh).to_string();
             let installed = view.installed;
@@ -14078,18 +14402,33 @@ fn settings_view(
             } else {
                 tr("未安装")
             };
-            SettingItem::new(
-                name,
-                SettingField::render(move |_, _window, cx| {
-                    Label::new(status.clone())
-                        .text_xs()
-                        .text_color(if installed {
-                            cx.theme().success
-                        } else {
-                            cx.theme().muted_foreground
-                        })
-                }),
-            )
+            SettingItem::render(move |_, _window, cx| {
+                h_flex()
+                    .w_full()
+                    .min_h(px(20.0))
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(agent_identity_icon(&icon_id).xsmall())
+                            .child(Label::new(name.clone()).text_sm()),
+                    )
+                    .child(
+                        Label::new(status.clone())
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(if installed {
+                                cx.theme().success
+                            } else {
+                                cx.theme().muted_foreground
+                            }),
+                    )
+            })
             .keywords([id, bin])
         })
         .collect::<Vec<_>>();
@@ -14102,7 +14441,7 @@ fn settings_view(
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(Label::new(tr("当前主机上的 Agent")).text_sm())
+                .child(Label::new(tr("Agent列表")).text_sm())
                 .child(
                     Button::new("refresh-agent-catalog")
                         .ghost()
@@ -14270,6 +14609,37 @@ fn settings_view(
                 ),
         )
         .page(
+            SettingPage::new(tr("编辑器"))
+                .icon(IconName::FileText)
+                .group(
+                SettingGroup::new().items([
+                    SettingItem::new(
+                        tr("自动保存"),
+                        SettingField::dropdown(
+                            auto_save_options(),
+                            |cx| SharedString::from(auto_save_id(cx.global::<Prefs>().auto_save)),
+                            |value, cx| {
+                                let mode = auto_save_from_id(value.as_ref());
+                                prefs::update(cx, |prefs| prefs.auto_save = mode);
+                            },
+                        ),
+                    ),
+                    SettingItem::new(
+                        tr("预览标签页"),
+                        SettingField::switch(
+                            |cx| cx.global::<Prefs>().preview_tabs,
+                            |value, cx| {
+                                prefs::update(cx, |prefs| prefs.preview_tabs = value);
+                            },
+                        ),
+                    )
+                    .description(tr(
+                        "打开文件或 diff 时复用同一个标签页；按 Ctrl+S 固定后，再打开会新建标签页",
+                    )),
+                ]),
+            ),
+        )
+        .page(
             SettingPage::new(tr("鼠标"))
                 .icon(IconName::SquareTerminal)
                 .description(tr("选中、右键与中键行为"))
@@ -14377,7 +14747,7 @@ fn settings_view(
         )
         .page(
             SettingPage::new("Agent")
-                .icon(IconName::SquareTerminal)
+                .icon(IconName::Bot)
                 .group(
                     SettingGroup::new().title(tr("状态")).items([
                         SettingItem::new(

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub use cob_config::{
-    TerminalMiddleClickAction, TerminalRightClickAction, TerminalSelectionAction,
+    AutoSaveMode, TerminalMiddleClickAction, TerminalRightClickAction, TerminalSelectionAction,
 };
 use gpui_kit::{App, Global, SharedString};
 use serde::{Deserialize, Serialize};
@@ -281,6 +281,13 @@ struct PersistedPrefs {
     /// Editor / code font size (gpui-kit's `mono_font_size`).
     #[serde(default = "default_code_font_size")]
     code_font_size: f32,
+    /// When dirty editor buffers are written automatically.
+    #[serde(default)]
+    auto_save: AutoSaveMode,
+    /// Whether opening a file or diff reuses one preview tab until it is
+    /// pinned with Save.
+    #[serde(default = "default_true")]
+    preview_tabs: bool,
     /// Legacy 1.0 boolean. Kept only so an existing prefs file can migrate to
     /// the three-state 0.1 selection policy without changing behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -337,6 +344,7 @@ fn default_terminal_font_size() -> f32 {
 pub const DEFAULT_CORNER_RADIUS: f32 = 6.0;
 pub const MIN_CORNER_RADIUS: f32 = 0.0;
 pub const MAX_CORNER_RADIUS: f32 = 24.0;
+pub const AUTO_SAVE_DELAY_MS: u64 = 350;
 
 fn default_corner_radius() -> f32 {
     DEFAULT_CORNER_RADIUS
@@ -381,6 +389,8 @@ impl Default for PersistedPrefs {
             ui_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
             code_font_size: default_code_font_size(),
+            auto_save: AutoSaveMode::AfterDelay,
+            preview_tabs: true,
             copy_on_select: None,
             terminal_selection: None,
             terminal_right_click: TerminalRightClickAction::CopyOrPaste,
@@ -415,6 +425,11 @@ pub struct Prefs {
     pub ui_font_size: f32,
     /// Editor / code font size (gpui-kit's `mono_font_size`).
     pub code_font_size: f32,
+    /// When dirty editor buffers are written automatically.
+    pub auto_save: AutoSaveMode,
+    /// Whether opening a file or diff reuses one preview tab until it is
+    /// pinned with Save.
+    pub preview_tabs: bool,
     pub terminal_selection: TerminalSelectionAction,
     pub terminal_right_click: TerminalRightClickAction,
     pub terminal_middle_click: TerminalMiddleClickAction,
@@ -451,6 +466,8 @@ impl Default for Prefs {
             ui_font_family: String::new(),
             ui_font_size: default_ui_font_size(),
             code_font_size: default_code_font_size(),
+            auto_save: AutoSaveMode::AfterDelay,
+            preview_tabs: true,
             terminal_selection: TerminalSelectionAction::CopyAndKeep,
             terminal_right_click: TerminalRightClickAction::CopyOrPaste,
             terminal_middle_click: TerminalMiddleClickAction::None,
@@ -709,6 +726,8 @@ fn load() -> Prefs {
         ui_font_family: persisted.ui_font_family,
         ui_font_size: persisted.ui_font_size.clamp(11.0, 22.0),
         code_font_size: persisted.code_font_size.clamp(8.0, 32.0),
+        auto_save: persisted.auto_save,
+        preview_tabs: persisted.preview_tabs,
         terminal_selection,
         terminal_right_click: persisted.terminal_right_click,
         terminal_middle_click: persisted.terminal_middle_click,
@@ -752,6 +771,8 @@ fn save(prefs: &Prefs) {
         ui_font_family: prefs.ui_font_family.clone(),
         ui_font_size: prefs.ui_font_size,
         code_font_size: prefs.code_font_size,
+        auto_save: prefs.auto_save,
+        preview_tabs: prefs.preview_tabs,
         copy_on_select: None,
         terminal_selection: Some(prefs.terminal_selection),
         terminal_right_click: prefs.terminal_right_click,
@@ -932,6 +953,21 @@ mod tests {
         let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
         assert!(persisted.show_hidden_files);
         assert!(Prefs::default().show_hidden_files);
+    }
+
+    #[test]
+    fn preview_tabs_are_enabled_by_default_for_new_and_existing_prefs() {
+        let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
+        assert!(persisted.preview_tabs);
+        assert!(Prefs::default().preview_tabs);
+    }
+
+    #[test]
+    fn autosave_uses_the_01_delay_default_for_new_and_existing_prefs() {
+        let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(persisted.auto_save, AutoSaveMode::AfterDelay);
+        assert_eq!(Prefs::default().auto_save, AutoSaveMode::AfterDelay);
+        assert_eq!(AUTO_SAVE_DELAY_MS, 350);
     }
 
     #[test]

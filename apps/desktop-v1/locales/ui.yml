@@ -1018,6 +1018,30 @@ _version: 2
 "编辑器与 diff 的等宽字号":
   en: "Monospace size for the editor and diff"
   zh-CN: "编辑器与 diff 的等宽字号"
+"编辑器":
+  en: "Editor"
+  zh-CN: "编辑器"
+"自动保存":
+  en: "Auto save"
+  zh-CN: "自动保存"
+"关闭":
+  en: "Off"
+  zh-CN: "关闭"
+"延迟后":
+  en: "After delay"
+  zh-CN: "延迟后"
+"焦点变化时":
+  en: "On focus change"
+  zh-CN: "焦点变化时"
+"窗口失焦时":
+  en: "On window change"
+  zh-CN: "窗口失焦时"
+"预览标签页":
+  en: "Preview tabs"
+  zh-CN: "预览标签页"
+"打开文件或 diff 时复用同一个标签页；按 Ctrl+S 固定后，再打开会新建标签页":
+  en: "Reuse one tab when opening files or diffs; Ctrl+S pins it so the next open creates a new tab"
+  zh-CN: "打开文件或 diff 时复用同一个标签页；按 Ctrl+S 固定后，再打开会新建标签页"
 "聚焦下一个窗格":
   en: "Focus next pane"
   zh-CN: "聚焦下一个窗格"
@@ -1333,6 +1357,9 @@ _version: 2
 "当前主机上的 Agent":
   en: "Agents on this host"
   zh-CN: "当前主机上的 Agent"
+"Agent列表":
+  en: "Agent list"
+  zh-CN: "Agent列表"
 "安装状态来自当前 SSH 主机 PATH":
   en: "Installation state comes from PATH on the current SSH host"
   zh-CN: "安装状态来自当前 SSH 主机 PATH"

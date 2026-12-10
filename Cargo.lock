@@ -1490,10 +1490,13 @@ dependencies = [
  "gpui-kit",
  "log",
  "notify",
+ "ropey",
  "rust-i18n",
  "serde",
  "serde_json",
+ "syntect",
  "tokio",
+ "two-face",
  "windows-sys 0.61.2",
 ]
 
