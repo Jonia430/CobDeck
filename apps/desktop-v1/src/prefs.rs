@@ -176,6 +176,8 @@ pub const APP_SHORTCUT_ACTIONS: &[&str] = &[
     "settings",
     "new_tab",
     "close_tab",
+    "next_tab",
+    "prev_tab",
     "toggle_dock",
     "toggle_sidebar",
     "refresh",
@@ -189,6 +191,8 @@ pub fn default_app_shortcuts() -> BTreeMap<String, String> {
         ("settings", "Ctrl+,"),
         ("new_tab", "Ctrl+Shift+T"),
         ("close_tab", "Ctrl+Shift+W"),
+        ("next_tab", "Ctrl+→"),
+        ("prev_tab", "Ctrl+←"),
         ("toggle_dock", "Ctrl+Shift+E"),
         ("toggle_sidebar", "Ctrl+Shift+B"),
         ("refresh", "Ctrl+Shift+R"),
@@ -202,10 +206,10 @@ pub fn default_app_shortcuts() -> BTreeMap<String, String> {
 
 pub fn default_pane_shortcuts() -> BTreeMap<String, String> {
     [
-        ("split_left", "Ctrl+Alt+Shift+Left"),
-        ("split_right", "Ctrl+Alt+Shift+Right"),
-        ("split_up", "Ctrl+Alt+Shift+Up"),
-        ("split_down", "Ctrl+Alt+Shift+Down"),
+        ("split_left", "Ctrl+Alt+Shift+←"),
+        ("split_right", "Ctrl+Alt+Shift+→"),
+        ("split_up", "Ctrl+Alt+Shift+↑"),
+        ("split_down", "Ctrl+Alt+Shift+↓"),
         ("close_pane", "Ctrl+Alt+Shift+W"),
         ("toggle_pane_zoom", "Ctrl+Shift+M"),
         ("open_pane_workspace", "Ctrl+Shift+O"),
@@ -564,6 +568,9 @@ fn normalize_shortcuts(shortcuts: &mut BTreeMap<String, String>) {
         *shortcuts = defaults;
         return;
     }
+    for chord in shortcuts.values_mut() {
+        *chord = normalize_shortcut_chord(chord);
+    }
 
     for action in APP_SHORTCUT_ACTIONS
         .iter()
@@ -637,11 +644,52 @@ pub fn format_shortcut(keystroke: &gpui_kit::Keystroke) -> String {
         parts.push("Shift".to_string());
     }
     let key = if keystroke.key.eq_ignore_ascii_case("space") {
-        "SPACE"
+        "SPACE".to_string()
     } else {
-        keystroke.key.as_str()
+        match canonical_key_token(&keystroke.key) {
+            "left" => "←".to_string(),
+            "right" => "→".to_string(),
+            "up" => "↑".to_string(),
+            "down" => "↓".to_string(),
+            _ => keystroke.key.to_uppercase(),
+        }
     };
-    parts.push(key.to_uppercase());
+    parts.push(key);
+    parts.join("+")
+}
+
+fn canonical_key_token(key: &str) -> &str {
+    if key.eq_ignore_ascii_case("left") || key.eq_ignore_ascii_case("arrowleft") || key == "←" {
+        "left"
+    } else if key.eq_ignore_ascii_case("right")
+        || key.eq_ignore_ascii_case("arrowright")
+        || key == "→"
+    {
+        "right"
+    } else if key.eq_ignore_ascii_case("up") || key.eq_ignore_ascii_case("arrowup") || key == "↑"
+    {
+        "up"
+    } else if key.eq_ignore_ascii_case("down")
+        || key.eq_ignore_ascii_case("arrowdown")
+        || key == "↓"
+    {
+        "down"
+    } else {
+        key
+    }
+}
+
+fn normalize_shortcut_chord(chord: &str) -> String {
+    let mut parts = chord.split('+').collect::<Vec<_>>();
+    if let Some(key) = parts.last_mut() {
+        *key = match canonical_key_token(key) {
+            "left" => "←",
+            "right" => "→",
+            "up" => "↑",
+            "down" => "↓",
+            _ => key,
+        };
+    }
     parts.join("+")
 }
 
@@ -664,14 +712,11 @@ fn chord_matches(chord: &str, keystroke: &gpui_kit::Keystroke) -> bool {
     {
         return false;
     }
-    let key = key.to_ascii_lowercase();
-    let typed = keystroke.key.to_ascii_lowercase();
-    let character = keystroke
-        .key_char
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    key == typed || key == character
+    let key = canonical_key_token(key);
+    let typed = canonical_key_token(&keystroke.key);
+    let character = keystroke.key_char.as_deref().map(canonical_key_token);
+    key.eq_ignore_ascii_case(typed)
+        || character.is_some_and(|character| key.eq_ignore_ascii_case(character))
 }
 
 fn migrate_persisted_defaults(persisted: &mut PersistedPrefs) {
@@ -1061,6 +1106,14 @@ mod tests {
             Some("Ctrl+V")
         );
         assert_eq!(
+            prefs.shortcuts.get("next_tab").map(String::as_str),
+            Some("Ctrl+→")
+        );
+        assert_eq!(
+            prefs.shortcuts.get("prev_tab").map(String::as_str),
+            Some("Ctrl+←")
+        );
+        assert_eq!(
             prefs.shortcuts.get("toggle_pane_zoom").map(String::as_str),
             Some("Ctrl+Shift+M")
         );
@@ -1210,11 +1263,31 @@ mod tests {
         );
         assert!(shortcut_conflict(&shortcuts, "terminal_paste"));
 
-        shortcuts.insert(
-            "terminal_copy".to_string(),
-            "Ctrl+Alt+Shift+Right".to_string(),
-        );
+        shortcuts.insert("terminal_copy".to_string(), "Ctrl+Alt+Shift+→".to_string());
         assert!(shortcut_conflict(&shortcuts, "split_right"));
+    }
+
+    #[test]
+    fn directional_shortcuts_use_arrows_and_accept_legacy_names() {
+        assert_eq!(format_shortcut(&keystroke(true, false, "left")), "Ctrl+←");
+        assert_eq!(format_shortcut(&keystroke(true, false, "right")), "Ctrl+→");
+
+        let mut shortcuts = default_shortcuts();
+        shortcuts.insert("prev_tab".to_string(), "Ctrl+Left".to_string());
+        shortcuts.insert("next_tab".to_string(), "Ctrl+Right".to_string());
+        normalize_shortcuts(&mut shortcuts);
+        assert_eq!(
+            shortcuts.get("prev_tab").map(String::as_str),
+            Some("Ctrl+←")
+        );
+        assert_eq!(
+            shortcuts.get("next_tab").map(String::as_str),
+            Some("Ctrl+→")
+        );
+        assert_eq!(
+            matching_app_shortcut(&shortcuts, &keystroke(true, false, "right")),
+            Some("next_tab")
+        );
     }
 
     #[test]
@@ -1261,6 +1334,14 @@ mod tests {
         assert_eq!(
             matching_terminal_shortcut(&shortcuts, &keystroke(true, false, "u")),
             Some("terminal_delete_to_start")
+        );
+        assert_eq!(
+            matching_app_shortcut(&default_shortcuts(), &keystroke(true, false, "right")),
+            Some("next_tab")
+        );
+        assert_eq!(
+            matching_app_shortcut(&default_shortcuts(), &keystroke(true, false, "left")),
+            Some("prev_tab")
         );
     }
 

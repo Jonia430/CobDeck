@@ -274,6 +274,12 @@ _version: 2
 "关闭标签页":
   en: "Close tab"
   zh-CN: "关闭标签页"
+"下一个标签页":
+  en: "Next tab"
+  zh-CN: "下一个标签页"
+"上一个标签页":
+  en: "Previous tab"
+  zh-CN: "上一个标签页"
 "有 {files} 个文件未保存，{terminals} 个终端仍在运行。关闭标签页会丢弃修改并终止正在运行的程序。":
   en: "{files} files are unsaved and {terminals} terminals are still running. Closing the tabs will discard the changes and terminate the running programs."
   zh-CN: "有 {files} 个文件未保存，{terminals} 个终端仍在运行。关闭标签页会丢弃修改并终止正在运行的程序。"

@@ -178,6 +178,8 @@ impl ToolKind {
 enum Cmd {
     NewTab,
     CloseTab,
+    NextTab,
+    PrevTab,
     SplitLeft,
     SplitRight,
     SplitUp,
@@ -200,6 +202,8 @@ enum Cmd {
 const COMMANDS: &[Cmd] = &[
     Cmd::NewTab,
     Cmd::CloseTab,
+    Cmd::NextTab,
+    Cmd::PrevTab,
     Cmd::SplitLeft,
     Cmd::SplitRight,
     Cmd::SplitUp,
@@ -223,6 +227,8 @@ fn command_shortcut_action(cmd: Cmd) -> Option<&'static str> {
     Some(match cmd {
         Cmd::NewTab => "new_tab",
         Cmd::CloseTab => "close_tab",
+        Cmd::NextTab => "next_tab",
+        Cmd::PrevTab => "prev_tab",
         Cmd::SplitLeft => "split_left",
         Cmd::SplitRight => "split_right",
         Cmd::SplitUp => "split_up",
@@ -251,6 +257,8 @@ fn command_text(cmd: Cmd, prefs: &prefs::Prefs) -> (String, String) {
     match cmd {
         Cmd::NewTab => (tr("新建终端标签页"), shortcut),
         Cmd::CloseTab => (tr("关闭当前标签页"), shortcut),
+        Cmd::NextTab => (tr("下一个标签页"), shortcut),
+        Cmd::PrevTab => (tr("上一个标签页"), shortcut),
         Cmd::SplitLeft => (tr("向左分屏"), shortcut),
         Cmd::SplitRight => (tr("向右分屏"), shortcut),
         Cmd::SplitUp => (tr("向上分屏"), shortcut),
@@ -295,6 +303,8 @@ fn app_shortcut_command(action: &str) -> Option<Cmd> {
     Some(match action {
         "new_tab" => Cmd::NewTab,
         "close_tab" => Cmd::CloseTab,
+        "next_tab" => Cmd::NextTab,
+        "prev_tab" => Cmd::PrevTab,
         "split_left" => Cmd::SplitLeft,
         "split_right" => Cmd::SplitRight,
         "split_up" => Cmd::SplitUp,
@@ -339,6 +349,7 @@ fn command_icon(cmd: Cmd) -> IconName {
     match cmd {
         Cmd::NewTab => IconName::SquareTerminal,
         Cmd::CloseTab => IconName::Close,
+        Cmd::NextTab | Cmd::PrevTab => IconName::SquareTerminal,
         Cmd::SplitLeft | Cmd::SplitRight | Cmd::SplitUp | Cmd::SplitDown => IconName::PanelLeft,
         Cmd::ClosePane => IconName::Close,
         Cmd::TogglePaneZoom => IconName::Maximize2,
@@ -797,6 +808,14 @@ fn move_id_order(ids: &mut Vec<String>, id: &str, target_id: &str, after_target:
 /// it. This makes moving either direction to the adjacent tab possible.
 fn tab_drop_after_target(source_index: usize, target_index: usize) -> bool {
     source_index < target_index
+}
+
+fn relative_tab_index(current: usize, len: usize, forward: bool) -> usize {
+    if forward {
+        (current + 1) % len
+    } else {
+        (current + len - 1) % len
+    }
 }
 
 /// Default tab titles are the lowest free positive number ("1", "2", ...),
@@ -2510,7 +2529,7 @@ mod file_shortcut_tests {
 
 #[cfg(test)]
 mod app_shortcut_tests {
-    use super::{Cmd, app_shortcut_command, shortcut_can_record};
+    use super::{Cmd, app_shortcut_command, relative_tab_index, shortcut_can_record};
 
     fn keystroke(control: bool, key: &str) -> gpui_kit::Keystroke {
         gpui_kit::Keystroke {
@@ -2526,6 +2545,8 @@ mod app_shortcut_tests {
     #[test]
     fn every_global_shortcut_maps_to_its_shell_action() {
         assert_eq!(app_shortcut_command("new_tab"), Some(Cmd::NewTab));
+        assert_eq!(app_shortcut_command("next_tab"), Some(Cmd::NextTab));
+        assert_eq!(app_shortcut_command("prev_tab"), Some(Cmd::PrevTab));
         assert_eq!(app_shortcut_command("split_left"), Some(Cmd::SplitLeft));
         assert_eq!(
             app_shortcut_command("toggle_pane_zoom"),
@@ -2537,6 +2558,14 @@ mod app_shortcut_tests {
         );
         assert_eq!(app_shortcut_command("refresh"), Some(Cmd::Refresh));
         assert_eq!(app_shortcut_command("save"), None);
+    }
+
+    #[test]
+    fn tab_switching_wraps_in_both_directions() {
+        assert_eq!(relative_tab_index(0, 3, true), 1);
+        assert_eq!(relative_tab_index(2, 3, true), 0);
+        assert_eq!(relative_tab_index(0, 3, false), 2);
+        assert_eq!(relative_tab_index(1, 3, false), 0);
     }
 
     #[test]
@@ -7301,6 +7330,24 @@ impl DeckApp {
         }
     }
 
+    fn select_relative_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((current, len)) = self.current_space().map(|space| {
+            let current = space
+                .layout
+                .active_tab
+                .as_deref()
+                .and_then(|active| space.layout.tabs.iter().position(|tab| tab.id == active))
+                .unwrap_or(0);
+            (current, space.layout.tabs.len())
+        }) else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        self.select_tab(relative_tab_index(current, len, forward), window, cx);
+    }
+
     /// Give focus to the active control: the terminal, the editor, or the
     /// shell itself when no tab is open.
     fn focus_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -10748,6 +10795,8 @@ impl DeckApp {
                     .unwrap_or(0);
                 self.close_tab(index, window, cx);
             }
+            Cmd::NextTab => self.select_relative_tab(true, window, cx),
+            Cmd::PrevTab => self.select_relative_tab(false, window, cx),
             Cmd::SplitLeft => self.split_active(SplitDirection::Row, true, window, cx),
             Cmd::SplitRight => self.split_active(SplitDirection::Row, false, window, cx),
             Cmd::SplitUp => self.split_active(SplitDirection::Column, true, window, cx),
@@ -14494,6 +14543,7 @@ fn settings_view(
                 )
         }),
     );
+    let reset_shortcuts_app = app.clone();
 
     Settings::new("v1-settings")
         .page(
@@ -14816,6 +14866,17 @@ fn settings_view(
         .page(
             SettingPage::new(tr("快捷键"))
                 .icon(IconName::Command)
+                .title_suffix(move |_, _| {
+                    let app = reset_shortcuts_app.clone();
+                    Button::new("v1-reset-shortcuts")
+                        .outline()
+                        .small()
+                        .label(tr("恢复默认"))
+                        .on_click(move |_, _, cx| {
+                            prefs::reset_shortcuts(cx);
+                            let _ = app.update(cx, |_, cx| cx.notify());
+                        })
+                })
                 .description(tr("点击组合键后重新录制；退格清除，Esc 取消"))
                 .group(SettingGroup::new().title(tr("全局")).items([
                     shortcut_item(app.clone(), "palette", tr("命令面板"), recording.as_deref()),
@@ -14830,6 +14891,18 @@ fn settings_view(
                         app.clone(),
                         "close_tab",
                         tr("关闭标签页"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "next_tab",
+                        tr("下一个标签页"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "prev_tab",
+                        tr("上一个标签页"),
                         recording.as_deref(),
                     ),
                     shortcut_item(
@@ -14984,16 +15057,6 @@ fn settings_view(
                         "terminal_yank",
                         tr("粘贴已删除文本"),
                         recording.as_deref(),
-                    ),
-                    SettingItem::new(
-                        tr("恢复全部默认快捷键"),
-                        SettingField::<SharedString>::render(|_, _, _cx| {
-                            Button::new("v1-reset-shortcuts")
-                                .outline()
-                                .small()
-                                .label(tr("恢复默认"))
-                                .on_click(|_, _, cx| prefs::reset_shortcuts(cx))
-                        }),
                     ),
                 ])),
         )
