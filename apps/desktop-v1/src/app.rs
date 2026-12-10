@@ -1018,6 +1018,10 @@ impl SessionCollapsedRow {
             .aria_label(title)
             .aria_selected(active)
             .w_full()
+            // Match the expanded `SidebarMenuItem` and Workspace icon row.
+            // Without the fixed height the 8px row gap yields a 30px pitch
+            // instead of the expanded list's larger row rhythm.
+            .h(px(TAB_HOVER_HEIGHT))
             .p_2()
             .justify_center()
             .rounded(radius)
@@ -1125,24 +1129,27 @@ impl SidebarItem for SidebarSections {
         // list item. Give the split an explicit height for the space below
         // the title bar, sidebar header and content padding; otherwise the
         // divider can only travel to the initial content height.
+        let available_section_height = (window.viewport_size().height.as_f32()
+            - TITLEBAR_HEIGHT
+            - TAB_STRIP_HEIGHT
+            - SIDEBAR_SECTION_PADDING)
+            .max(1.0);
         let icon_rail_overhead = if collapsed {
-            SIDEBAR_ICON_RAIL_PADDING * 2.0 + SIDEBAR_ICON_RAIL_GAP
+            SIDEBAR_ICON_RAIL_PADDING * 2.0
         } else {
             0.0
         };
-        let section_height = (window.viewport_size().height.as_f32()
-            - TITLEBAR_HEIGHT
-            - TAB_STRIP_HEIGHT
-            - SIDEBAR_SECTION_PADDING
-            - icon_rail_overhead)
-            .max(1.0);
-        let min_height = section_height * prefs::MIN_SIDEBAR_WORKSPACES_RATIO;
-        let max_height = section_height * prefs::MAX_SIDEBAR_WORKSPACES_RATIO;
+        let section_height = (available_section_height - icon_rail_overhead).max(1.0);
+        // The rail's extra container padding must not change the split ratio:
+        // both states use the full height as the workspace/session reference.
+        let min_height = available_section_height * prefs::MIN_SIDEBAR_WORKSPACES_RATIO;
+        let max_height = available_section_height * prefs::MAX_SIDEBAR_WORKSPACES_RATIO;
         let workspace_ratio = self.workspace_ratio.clamp(
             prefs::MIN_SIDEBAR_WORKSPACES_RATIO,
             prefs::MAX_SIDEBAR_WORKSPACES_RATIO,
         );
-        let workspace_height = (section_height * workspace_ratio).clamp(min_height, max_height);
+        let workspace_height =
+            (available_section_height * workspace_ratio).clamp(min_height, max_height);
 
         div()
             .id("v1-sidebar-sections")
@@ -1162,7 +1169,7 @@ impl SidebarItem for SidebarSections {
                         let Some(height) = state.read(cx).sizes().first().copied() else {
                             return;
                         };
-                        let ratio = (f32::from(height) / section_height).clamp(
+                        let ratio = (f32::from(height) / available_section_height).clamp(
                             prefs::MIN_SIDEBAR_WORKSPACES_RATIO,
                             prefs::MAX_SIDEBAR_WORKSPACES_RATIO,
                         );
