@@ -106,6 +106,24 @@ _version: 2
 "SSH 连接在后台打开，完成后自动进入终端":
   en: "The SSH connection opens in the background and enters the terminal when ready"
   zh-CN: "SSH 连接在后台打开，完成后自动进入终端"
+"从历史主机填入":
+  en: "Fill from a saved host"
+  zh-CN: "从历史主机填入"
+"历史主机":
+  en: "Saved hosts"
+  zh-CN: "历史主机"
+"还没有历史主机；连接成功后会自动出现在这里":
+  en: "No saved hosts yet. Successful connections appear here."
+  zh-CN: "还没有历史主机；连接成功后会自动出现在这里"
+"该已保存会话没有可用的凭据；主机和用户已填入，请重新输入密码或选择认证方式。":
+  en: "This saved session has no usable credentials. Its host and user were filled in; enter the password again or choose another sign-in method."
+  zh-CN: "该已保存会话没有可用的凭据；主机和用户已填入，请重新输入密码或选择认证方式。"
+"无法读取已保存会话：{error}":
+  en: "Could not read the saved session: {error}"
+  zh-CN: "无法读取已保存会话：{error}"
+"该已保存会话的 OneKey 已不可用。":
+  en: "The OneKey for this saved session is no longer available."
+  zh-CN: "该已保存会话的 OneKey 已不可用。"
 "SSH 连接已断开":
   en: "SSH connection closed"
   zh-CN: "SSH 连接已断开"

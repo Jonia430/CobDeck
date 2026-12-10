@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use cob_connections::{SavedAuth, SavedOneKey, SavedSessions};
+use cob_connections::{SavedAuth, SavedOneKey, SavedSession, SavedSessions};
 use cob_ssh::{SshAuth, SshConfig};
 
 use crate::i18n::tr;
@@ -96,6 +96,21 @@ pub(crate) fn one_keys() -> Vec<SavedOneKey> {
     SavedSessions::load_or_default(&prefs::ssh_sessions_path())
         .one_keys()
         .to_vec()
+}
+
+/// Profiles for the SSH picker, most recently used first.
+pub(crate) fn saved_sessions() -> Vec<SavedSession> {
+    let mut sessions = SavedSessions::load_or_default(&prefs::ssh_sessions_path())
+        .sessions()
+        .to_vec();
+    sessions.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| left.host.cmp(&right.host))
+            .then_with(|| left.user.cmp(&right.user))
+    });
+    sessions
 }
 
 pub(crate) fn one_key_login(id: &str) -> Result<Option<(String, String)>, String> {

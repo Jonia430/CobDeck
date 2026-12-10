@@ -32,7 +32,10 @@ use gpui_kit::component::{
     dialog::DialogFooter,
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{
+        Input, InputEvent, InputGroup, InputGroupAddon, InputGroupAddonAlignment, InputGroupButton,
+        InputGroupInput, InputState,
+    },
     label::Label,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
@@ -3180,6 +3183,7 @@ enum SshAuthChoice {
 }
 
 struct SshForm {
+    saved_sessions: Vec<cob_connections::SavedSession>,
     host: Entity<InputState>,
     port: Entity<InputState>,
     user: Entity<InputState>,
@@ -10174,6 +10178,7 @@ impl DeckApp {
             InputState::new(window, cx).placeholder(tr("OneKey 名称（例如 公司跳板机）"))
         });
         self.ssh_form = Some(SshForm {
+            saved_sessions: crate::connections::saved_sessions(),
             host: host.clone(),
             port,
             user,
@@ -10200,6 +10205,135 @@ impl DeckApp {
         window.defer(cx, move |window, cx| {
             host.update(cx, |state, cx| state.focus(window, cx));
         });
+        cx.notify();
+    }
+
+    /// Fill the SSH form from a saved profile. Credentials stay encrypted
+    /// until this selection resolves them; connecting remains an explicit
+    /// second action so the user can change a rotated password first.
+    fn fill_saved_ssh(
+        &mut self,
+        session: cob_connections::SavedSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.ssh_form else {
+            return;
+        };
+        form.host
+            .update(cx, |state, cx| state.set_value(&session.host, window, cx));
+        form.port.update(cx, |state, cx| {
+            state.set_value(session.port.to_string(), window, cx)
+        });
+        form.user
+            .update(cx, |state, cx| state.set_value(&session.user, window, cx));
+        form.password
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        form.passphrase
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        form.trust_new = session.accept_unknown_host_key;
+        form.one_key_id = None;
+        form.error = None;
+        match &session.auth {
+            cob_connections::SavedAuth::Password { .. } => {
+                form.auth = SshAuthChoice::Password;
+            }
+            cob_connections::SavedAuth::Key { path, .. } => {
+                form.auth = SshAuthChoice::Key;
+                let path = path.to_string_lossy().into_owned();
+                form.key_path
+                    .update(cx, |state, cx| state.set_value(path, window, cx));
+            }
+            cob_connections::SavedAuth::OneKey { key_id } => {
+                form.auth = SshAuthChoice::OneKey;
+                form.one_key_id = Some(key_id.clone());
+            }
+        }
+
+        let login = match crate::connections::saved_login(
+            &session.user,
+            &session.host,
+            session.port,
+        ) {
+            Ok(Some(login)) => login,
+            Ok(None) => {
+                if let Some(form) = &mut self.ssh_form {
+                    form.error = Some(
+                            tr("该已保存会话没有可用的凭据；主机和用户已填入，请重新输入密码或选择认证方式。")
+                                .into(),
+                        );
+                    match form.auth {
+                        SshAuthChoice::Password => {
+                            form.password
+                                .update(cx, |state, cx| state.focus(window, cx));
+                        }
+                        SshAuthChoice::Key => {
+                            form.passphrase
+                                .update(cx, |state, cx| state.focus(window, cx));
+                        }
+                        SshAuthChoice::OneKey => {}
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                if let Some(form) = &mut self.ssh_form {
+                    form.error = Some(
+                        tr_args(
+                            "无法读取已保存会话：{error}",
+                            &[("error", error.to_string())],
+                        )
+                        .into(),
+                    );
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        form.user
+            .update(cx, |state, cx| state.set_value(&login.user, window, cx));
+        form.trust_new = login.accept_unknown_host_key;
+        form.error = None;
+        match login.auth {
+            SavedLoginAuth::Password(password) => {
+                form.auth = SshAuthChoice::Password;
+                form.one_key_id = None;
+                form.password
+                    .update(cx, |state, cx| state.set_value(password, window, cx));
+            }
+            SavedLoginAuth::Key { path, passphrase } => {
+                form.auth = SshAuthChoice::Key;
+                form.one_key_id = None;
+                let path = path.to_string_lossy().into_owned();
+                form.key_path
+                    .update(cx, |state, cx| state.set_value(path, window, cx));
+                form.passphrase.update(cx, |state, cx| {
+                    state.set_value(passphrase.unwrap_or_default(), window, cx)
+                });
+            }
+            SavedLoginAuth::OneKey { .. } => {
+                form.auth = SshAuthChoice::OneKey;
+                let cob_connections::SavedAuth::OneKey { key_id } = &session.auth else {
+                    form.error = Some(tr("该已保存会话的 OneKey 已不可用。").into());
+                    cx.notify();
+                    return;
+                };
+                form.one_key_id = Some(key_id.clone());
+            }
+        }
+        match form.auth {
+            SshAuthChoice::Password => {
+                form.password
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }
+            SshAuthChoice::Key => {
+                form.passphrase
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }
+            SshAuthChoice::OneKey => {}
+        }
         cx.notify();
     }
 
@@ -14095,6 +14229,41 @@ impl DeckApp {
         let auth = form.auth;
         let save_as_one_key = form.save_as_one_key;
         let selected_one_key = form.one_key_id.clone();
+        let history_sessions = form.saved_sessions.clone();
+        let history_app = cx.entity().downgrade();
+        let host_history = InputGroupButton::new("v1-ssh-host-history")
+            .accessibility_label(tr("从历史主机填入"))
+            .dropdown_caret(true)
+            .tooltip(tr("从历史主机填入"))
+            .disabled(connecting || history_sessions.is_empty())
+            .dropdown_menu_with_anchor(
+                gpui_kit::Anchor::TopRight,
+                move |mut menu, _window, _cx| {
+                    menu = menu.item(PopupMenuItem::label(tr("历史主机")));
+                    if history_sessions.is_empty() {
+                        return menu.item(PopupMenuItem::label(tr(
+                            "还没有历史主机；连接成功后会自动出现在这里",
+                        )));
+                    }
+                    for session in history_sessions.iter().cloned() {
+                        let app = history_app.clone();
+                        menu = menu.item(menu_action(
+                            session.display_label(),
+                            true,
+                            move |window, cx| {
+                                let app = app.clone();
+                                let session = session.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = app.update(cx, |this, cx| {
+                                        this.fill_saved_ssh(session, window, cx);
+                                    });
+                                });
+                            },
+                        ));
+                    }
+                    menu
+                },
+            );
         // Every field row focuses its own input on mouse down. gpui-kit's
         // Input also focuses itself, but the first click on a freshly created
         // row can land on the frame's auto-focus instead: the field paints, the
@@ -14227,7 +14396,16 @@ impl DeckApp {
                                 }),
                             )
                             .child(Label::new(tr("主机")).text_xs())
-                            .child(Input::new(&form.host)),
+                            .child(
+                                InputGroup::new("v1-ssh-host-group")
+                                    .input(InputGroupInput::new(&form.host))
+                                    .addon(
+                                        InputGroupAddon::new("v1-ssh-host-history-addon")
+                                            .align(InputGroupAddonAlignment::InlineEnd)
+                                            .pr(px(0.0))
+                                            .child(host_history),
+                                    ),
+                            ),
                     )
                     .child(
                         v_flex()
