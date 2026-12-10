@@ -1,4 +1,4 @@
-//! The terminal renderer shared by the 0.x desktop and the 1.0 shell.
+//! The immutable-frame renderer used by the shared `cob-xterm` widget.
 //!
 //! It paints immutable `cob_term::Frame` snapshots; it never parses bytes and
 //! never owns session state, so both application shells can consume it.
@@ -12,14 +12,11 @@ use std::time::Instant;
 
 use cob_term::{CursorShape, Frame, FrameCell, Palette, Rgb};
 
-mod interaction;
-
 use gpui::{
     BorderStyle, Bounds, Element, Font, GlobalElementId, Hsla, InspectorElementId, LayoutId,
     Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, UnderlineStyle, Window,
     point, px, size,
 };
-pub use interaction::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {

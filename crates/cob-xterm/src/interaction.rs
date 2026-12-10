@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use cob_term::{Frame, SearchMatch};
 use regex::Regex;
 
-use crate::Selection;
+use crate::renderer::Selection;
 
 static LINK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s<>()\[\]{}"']+"#).expect("url regex"));

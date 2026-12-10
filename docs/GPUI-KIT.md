@@ -128,7 +128,7 @@
 
 - **状态**：已完成第一版。分支 `feat/1.0-gpui-kit` 新增 `apps/desktop-v1`（二进制 `cobdeck-v1`），是一个**真实可用**的本地终端工作区，不再是 mock demo；`apps/kit-demo` 保留作纯视觉对照。
 - **复用**：`cob-term` / `cob-session` 提供真实 PTY 与不可变帧；`cob-fs` 提供文件树与文件名搜索；`cob-git` 提供状态；`cob-workspace` 提供工作区列表与持久化；`cob-persist` 负责原子写。
-- **共享渲染器**：把 `apps/desktop/src/ui/terminal.rs` 提取为 `crates/cob-terminal-ui`（依赖 `cob-term` + `gpui-fast`，不含 0.x 的 app 状态）。0.x 的 `ui::terminal` 改为重导出，1.0 的 `TerminalPane` 直接使用同一个 `TerminalElement`；终端绘制只有一份实现。
+- **共享渲染器**：把 `apps/desktop/src/ui/terminal.rs` 提取为独立渲染模块，现由 `crates/cob-xterm` 持有（依赖 `cob-term` + `gpui-fast`，不含 0.x 的 app 状态）。0.x 的 `ui::terminal` 改为重导出，1.0 的 `TerminalPane` 直接使用同一个 `TerminalElement`；终端绘制只有一份实现。
 - **第一版覆盖**：真实本地终端标签、IME 提交与 Ctrl+Shift+V 粘贴、窗口缩放 reflow；本地工作区新建/切换；FILES 懒加载树；SEARCH 文件名模糊查找（后台线程 + 代际取消）；GIT 状态与“暂存全部”；基于 gpui-kit `Editor` 的只读文件标签；命令面板；设置（深浅主题、终端/界面字号）；状态栏；七组快捷键。
 - **ui 组件**：`TitleBar`、`Sidebar` 系列、`TabBar`/`Tab`、`Tree`/`TreeState`、`ListItem`、`Input`/`InputState`、`Editor`/`EditorState`、`Button`、`Settings`/`SettingField`、`StatusBar`，全部来自 `gpui-kit 0.11`；图标使用 `AllAssets`。
 - **文件查看**：不再手写只读列表，改用 gpui-kit 的 `Editor` / `EditorState`（只读模式），行号、软换行、选区、查找与右键菜单由组件提供；`gpui-kit` 启用 `syntect` feature，≤64 KiB 的文件有语法着色。可编辑 + 保存/脏标记/etag 冲突/关闭保护仍属于后续阶段。
@@ -176,15 +176,17 @@
 
 ### KIT-X `cob-xterm` 可复用终端组件（已完成，2026-12-09）
 
-- **边界**：`cob-term` 继续拥有 VT 网格与输入协议，`cob-session` 拥有 PTY/SSH actor，
-  `cob-terminal-ui` 继续只负责不可变 `Frame` 的绘制；新增 `cob-xterm` 持有 GPUI
-  终端视图的键盘/IME、选区/剪贴板、历史建议、搜索、右键请求与滚动交互。
+- **边界**：`cob-term` 继续拥有 VT 网格与输入协议，`cob-session` 拥有 PTY/SSH actor；
+  `cob-xterm` 同时持有不可变 `Frame` 的绘制，以及 GPUI 终端视图的键盘/IME、选区/
+  剪贴板、历史建议、搜索、右键请求与滚动交互。
 - **适配层**：0.x 的 `ui::terminal_view` 变成重导出，1.0 的 `TerminalPane` 只保留
   本地/SSH 传输、重连、Agent 轮询与 pane 生命周期。两边不再各自维护一套交互实现。
 - **主题**：`TerminalStyle::from_gpui_kit` 从 gpui-kit 全局 `Theme` 读取代码字体、
   字号、滚动条与搜索栏颜色；16 色 ANSI palette 仍由主题包显式提供，因为 gpui-kit
   没有终端调色板概念。
-- **验证**：`cob-xterm` 35 项、1.0 105 项、0.x 306 项测试通过，分层检查通过。
+- **渲染层合并（2026-12-11）**：原独立绘制 crate 的 `TerminalElement`、绘制缓存、
+  选区与滚动条几何及测试已迁入 `cob-xterm`；两个 shell 和 CI 都只依赖该 crate。
+- **验证**：`cob-xterm`、1.0 与 0.x 终端测试通过，分层检查通过。
 
 ## 五、风险与依赖
 

@@ -1341,17 +1341,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cob-terminal-ui"
-version = "0.2.0"
-dependencies = [
- "cob-brand",
- "cob-term",
- "gpui-fast",
- "log",
- "regex",
-]
-
-[[package]]
 name = "cob-theme"
 version = "0.2.0"
 dependencies = [
@@ -1381,10 +1370,10 @@ dependencies = [
  "cob-history",
  "cob-session",
  "cob-term",
- "cob-terminal-ui",
  "gpui-fast",
  "gpui-kit",
  "log",
+ "regex",
 ]
 
 [[package]]
@@ -1410,7 +1399,6 @@ dependencies = [
  "cob-session",
  "cob-ssh",
  "cob-term",
- "cob-terminal-ui",
  "cob-theme",
  "cob-workspace",
  "cob-xterm",
@@ -1461,7 +1449,6 @@ dependencies = [
  "cob-session",
  "cob-ssh",
  "cob-term",
- "cob-terminal-ui",
  "cob-workspace",
  "cob-xterm",
  "dirs 6.0.0",

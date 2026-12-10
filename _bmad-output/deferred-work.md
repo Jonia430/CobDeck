@@ -2,7 +2,7 @@
 
 ## Extract a reusable `cob-xterm` GPUI terminal component
 
-Status: completed 2026-12-09.
+Status: completed 2026-12-09. Renderer consolidation completed 2026-12-11.
 
 Source: architecture review after the 1.0 terminal interaction alignment.
 
@@ -28,12 +28,13 @@ Implemented:
 - Terminal chrome is derived from the gpui-kit global theme. The ANSI palette
   remains explicit because gpui-kit does not model terminal colours.
 
-Target boundary:
+Target boundary (renderer moved into `cob-xterm` on 2026-12-11):
 
 - Keep `cob-term` as the VT/model and input-protocol layer.
 - Keep `cob-session` as the local PTY/SSH session actor.
-- Keep `cob-terminal-ui` as the low-level GPUI renderer.
-- Add `cob-xterm` as the reusable high-level GPUI terminal widget. It should own
+- Keep the immutable-frame renderer, paint cache and pointer helpers in
+  `cob-xterm` as private modules with stable root re-exports.
+- Keep `cob-xterm` as the reusable high-level GPUI terminal widget. It owns
   keyboard/IME, selection/copy/paste, history suggestions, search and context
   menu behavior without depending on `Prefs`, workspace models or SSH forms.
 - Reduce `desktop-v1::TerminalPane` and 0.x `TerminalView` to thin adapters that

@@ -29,19 +29,18 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 
+mod interaction;
+mod renderer;
+
+pub use interaction::*;
+pub use renderer::*;
+
 /// Upper bound on scrollback matches; the session actor allocates the result.
 const SEARCH_MATCH_LIMIT: usize = 2000;
 /// Minimum spacing between scrollback rescans while output streams.
 const SEARCH_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 /// Resting scrollbar width. Hover and drag restore the theme's hit-band width.
 const SCROLLBAR_LINE_WIDTH: f32 = 2.0;
-
-use cob_terminal_ui::{
-    ScrollbarBase, Selection, TerminalElement, TerminalPaintCache, caret_move,
-    copyable_selection_text, grid_size, link_at, match_scroll_offset, metrics, pane_is_measurable,
-    scrollbar_hit, scrollbar_offset, scrollbar_thumb, selected_text, selection_for_click,
-    selection_for_match,
-};
 
 type PendingBounds = Arc<Mutex<Option<(Bounds<Pixels>, f32, f32)>>>;
 
@@ -3503,7 +3502,6 @@ fn line_from_frame(frame: &Frame, anchor: (u16, u16)) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cob_terminal_ui::selection_spans_text;
 
     fn style() -> TerminalStyle {
         TerminalStyle {

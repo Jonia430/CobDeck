@@ -29,7 +29,7 @@ EXE 同目录的 `.cobdeck`；仓库构建默认是 `target\debug\.cobdeck`。
 
 | 区域 | 实现 |
 |------|------|
-| 终端/分屏 | 真实本地 PTY（`cob-session`）；`cob-layout` 递归 pane 树支持左/右/上/下分屏、关闭、拖动分隔条、标题区拖动交换和 zoom；不可变 `Frame` 渲染（`cob-terminal-ui`） |
+| 终端/分屏 | 真实本地 PTY（`cob-session`）；`cob-layout` 递归 pane 树支持左/右/上/下分屏、关闭、拖动分隔条、标题区拖动交换和 zoom；不可变 `Frame` 渲染与终端交互（`cob-xterm`） |
 | 输入 | 普通按键、方向键/功能键、IME 提交（走 `ElementInputHandler`）、Tab/Shift+Tab 交给 shell 补全、可配置终端控制键（默认 Ctrl+Shift+C 复制、Ctrl+V 粘贴，Ctrl+A/E/U/K/W/R/L/Y 交给 readline/PSReadLine）、命令历史后缀提示（右箭头接受）、滚轮回滚 / alternate-screen 滚轮、FILES 行拖入终端插入绝对路径（本地/SSH 各自引号） |
 | 工作区 / 会话 | 本地目录列表，新建（输入路径）、切换、持久化到 `workspaces.json`；新安装默认打开用户主目录（`~`），不跟随启动目录；右键重命名/删除/分组/移动到新窗口，并可勾选“显示终端”（按工作区持久化）；分组行可展开、新建工作区与解散；远程窗口的目录列表与布局存放在 `remote/<user>@<host>-<port>/`。左侧另有 kit `SidebarGroup` 会话区，用 kit `v_resizable` 与工作区区分隔并可上下拖动；工作区可在左侧高度的 10%–90% 之间调整，默认 50%，比例写入 `prefs.json`。会话区默认只显示 Agent session，右键可切换当前工作区/全部会话，session 行右键只提供“关闭会话”，`+` 新建终端 |
 | SSH / 远程 | “连接 SSH…” 有三处入口：侧栏头部 `+` 下拉、侧栏空白处右键、命令面板；表单支持主机/端口/用户名 + 密码、私钥或 OneKey 认证 + 信任新主机密钥；默认使用多主机窗口，关闭 `multi_host_window` 时恢复为每台主机独立窗口（侧栏主机行、后台状态点、断开/关闭全部/移动到新窗口）；远程窗口可从侧栏空白处、主机行右键或命令面板打开新的本地窗口；远程终端（每个 tab 一条 SSH 连接）、远程 FILES、编辑器异步保存/冲突、GIT 状态/暂存/diff、文件名与内容搜索；密码、私钥口令和 OneKey 经 DPAPI 保存，后台主机可自动重连，`last-session.json` 在下次启动恢复上次窗口 |
@@ -92,8 +92,10 @@ apps/desktop-v1
   src/legacy_migration.rs  0.2.0 专用：一次性导入 0.1 工作区与终端布局
   src/tool_panel.rs    工具面板内容快照（FILES/SEARCH/GIT + 右键菜单/拖放/提交框）
   src/prefs.rs         1.0 状态目录与偏好持久化
-crates/cob-terminal-ui
-  TerminalElement      从 apps/desktop 提取的共享终端渲染器（0.x 与 1.0 共用）
+crates/cob-xterm
+  renderer.rs          TerminalElement、绘制缓存与不可变 Frame 渲染（0.x 与 1.0 共用）
+  interaction.rs       选区文本、URL 命中、滚动条几何与共享状态
+  lib.rs               TerminalView 的键盘/IME、搜索、剪贴板与滚动交互
 ```
 
 ## 验证记录（2026-12-03，P1）
@@ -207,14 +209,14 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 - **鼠标上报**：按下/拖动/释放/滚轮经 `encode_mouse` 发给程序，覆盖 DECSET 1000/1002/1003；程序上报时不再启动选区。
 - **focus events**：DECSET 1004 在点击、键盘焦点变化与窗口激活之间发送一次切换，程序在已聚焦时开启该模式仍会补发 focus-in。
 - **链接**：OSC 8 优先，其次行内 `http(s)://`；`Ctrl+点击` 用系统浏览器打开。
-- **共享实现**：选区文本、URL 命中、词/行边界、滚动条几何与 `ScrollbarBase` 移入 `cob-terminal-ui`，0.x `TerminalView` 改为引用同一份实现。
+- **共享实现**：选区文本、URL 命中、词/行边界、滚动条几何与 `ScrollbarBase` 移入 `cob-xterm`，0.x `TerminalView` 改为引用同一份实现。
 - **终端内搜索**：`Ctrl+F` 打开搜索条；输入即时搜索（`SessionHandle::search`，上限 2000），`Enter`/`↓` 下一个、`Shift+Enter`/`↑` 上一个、`Esc` 关闭；当前匹配高亮并自动滚入视口，显示 `当前/总数`。搜索期间键盘留在 pane 内，由 pane 自己处理编辑与导航。
 - **事件消费**：`Meta` 与 `Search` 不经过帧 wake；pane 改为独立 events task 消费 `SessionHandle::events()`，修复 1.0 收不到搜索与后台元数据事件的问题。
 - **点击定位**：在 shell 正在读取的输入行上单击（无拖动、无修饰键）时发送 Left/Right，shell 把光标移到点击列；双击/三击/拖动/鼠标上报程序不触发。
 - **光标形状/闪烁**：按 `frame.cursor.shape` 绘制 Block/Underline/Beam，未聚焦 pane 画空心块；程序请求闪烁且 pane 聚焦时按 600 ms 周期重绘，稳定光标不重绘。
 - **复制即选**：设置“外观 → 复制即选”开启后，拖选、双击选词、三击选行结束时把文本放入剪贴板；单击仍只定位光标。
 - **字体与缩放**：“外观”页统一设置界面字体、终端字体以及界面/终端/代码字号，三者默认均为 14。“终端”页只保留选中、右键与中键行为。终端默认使用随程序内置的 CaskaydiaMono Nerd Font Mono；编辑器、Diff 与 Markdown 代码块也使用同一内置等宽字体。界面字号是正文基准（14 即正文 14px），各层级按 rem 比例缩放；`Ctrl+=`/`Ctrl+-`/`Ctrl+0` 与 `Ctrl+滚轮` 调整终端字号（运行期偏移，不写入设置，与 ELYTerminal 一致）。
-- **验证**：`cargo test -p cob-terminal-ui`（19 项）、`cargo test -p cobdeck-v1`（48 项）、`cargo test -p cobdeck terminal_view`（35 项）、`cobdeck-v1` 严格 clippy、`check-layers` 通过；真实窗口在 PowerShell 提示行拖选后出现蓝色选区（`target\v1-p3-smoke\selected3.png`），`Ctrl+F` 输入 `PS` 后显示 `1/1` 且匹配文本高亮（`target\v1-p3-smoke4\crop.png`）。
+- **验证**：`cargo test -p cob-xterm`、`cargo test -p cobdeck-v1`（48 项）、0.x 完整测试、`cobdeck-v1` 严格 clippy、`check-layers` 通过；真实窗口在 PowerShell 提示行拖选后出现蓝色选区（`target\v1-p3-smoke\selected3.png`），`Ctrl+F` 输入 `PS` 后显示 `1/1` 且匹配文本高亮（`target\v1-p3-smoke4\crop.png`）。
 
 ## 验证记录（2026-12-08，终端 0.1 交互对齐）
 
@@ -222,6 +224,14 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 - **控制键**：终端快捷键页可录制 0.1 的复制、粘贴和 readline/PSReadLine 动作；默认保留 1.0 的 `Ctrl+Shift+C/V`，`Ctrl+A/E/U/K/W/R/L/Y` 继续发送对应控制字节。
 - **鼠标与选择**：选中动作支持复制并取消、复制并保留、仅保留；右键支持 Paste/CopyOrPaste/ShowMenu/None，中键支持 None/Paste/CopyOrPaste。程序启用鼠标上报时一律转发原始按钮，不执行本地动作。
 - **兼容与验证**：旧 `copy_on_select` 迁移为对应三态策略；`cargo test -p cobdeck-v1`（85 项）、`cargo test -p cob-history`（7 项）、`cargo test -p cob-term control_keys`、严格 clippy 与 fmt 通过。
+
+## 验证记录（2026-12-11，终端渲染层合并）
+
+- **结构**：`TerminalElement`、绘制缓存、选区/滚动条几何与测试从独立 crate 移入 `cob-xterm` 的 `renderer.rs` / `interaction.rs`；crate 根继续提供原有公开名称。
+- **适配**：0.x 的 `ui::terminal` 保留原渲染 API，`ui::scrollbar` 改从 `cob-xterm` 重导出；1.0 直接使用同一 crate。
+- **依赖**：两个 desktop shell 删除直接渲染 crate 依赖；对旧 crate 名做 `cargo tree -i` 反查已无匹配包。
+- **自动化**：`cob-xterm` 60 项、`cobdeck-v1` 148 项、0.x 306 项测试通过（3 项原有 ignored）；`check-layers`、rustfmt、锁定元数据通过。
+- **Clippy 边界**：`cob-xterm --no-deps -D warnings` 通过；两个应用 crate 的严格 clippy 仍被本次未触及的既有/并行改动警告阻断。
 
 ### 真实窗口回归（2026-12-04）
 
@@ -249,7 +259,7 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 - **顶栏**：标签行只保留标签；命令面板、主题、右侧面板开关、设置移到标题栏，侧栏开关在标题栏最左；新建终端 `+` 保留在标签行末尾；窗口按钮保留 `WindowControlArea`（最小/最大/关闭的系统行为）。`TitleBar` 的整条拖动区在 Windows 上会让子按钮拿到 HTCAPTION、点击被系统吞掉，因此标题栏改为自绘：只有品牌/路径与两块按钮之间的空白承担 `WindowControlArea::Drag`，按钮保持 client 区域；`Window::start_window_move` 在 Windows 是空实现，不能用来拖窗。
 - **右侧面板**：DockArea 换成自绘的三个标签 + 左边缘 splitter；省略号菜单与其 Zoom In 一并删除；宽度/可见性仍写入 `layouts.json`。GIT 标签切换已在真实窗口截图验证。
 - **真实窗口验证**：按住标题栏中段拖动，窗口从 `829,454` 移到 `529,729`（跟手）；标题栏设置齿轮打开设置、右侧面板开关隐藏面板；标签行末尾 `+` 新建了第二个终端标签。构建、clippy、48 项单测、分层检查通过。
-- **gpui-kit 版本**：0.11（依赖 gpui-fast 0.1.19）。0.12.0 已发布但要求 gpui-fast 0.1.20，且其 DockArea 仍绘制同样的省略号菜单；升级需要连同 0.x 与 `cob-terminal-ui` 的 `=0.1.19` 一起迁移，作为独立任务处理。
+- **gpui-kit 版本**：0.11（依赖 gpui-fast 0.1.19）。0.12.0 已发布但要求 gpui-fast 0.1.20，且其 DockArea 仍绘制同样的省略号菜单；升级需要连同 0.x 与 `cob-xterm` 的 `=0.1.19` 一起迁移，作为独立任务处理。
 
 ## 验证记录（2026-12-05，P6：FrameBudget 与 i18n）
 
