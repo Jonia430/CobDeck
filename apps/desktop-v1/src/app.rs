@@ -1125,8 +1125,8 @@ impl SidebarItem for SidebarSections {
         // list item. Give the split an explicit height for the space below
         // the title bar, sidebar header and content padding; otherwise the
         // divider can only travel to the initial content height.
-        let icon_rail_padding = if collapsed {
-            SIDEBAR_ICON_RAIL_PADDING * 2.0
+        let icon_rail_overhead = if collapsed {
+            SIDEBAR_ICON_RAIL_PADDING * 2.0 + SIDEBAR_ICON_RAIL_GAP
         } else {
             0.0
         };
@@ -1134,7 +1134,7 @@ impl SidebarItem for SidebarSections {
             - TITLEBAR_HEIGHT
             - TAB_STRIP_HEIGHT
             - SIDEBAR_SECTION_PADDING
-            - icon_rail_padding)
+            - icon_rail_overhead)
             .max(1.0);
         let min_height = section_height * prefs::MIN_SIDEBAR_WORKSPACES_RATIO;
         let max_height = section_height * prefs::MAX_SIDEBAR_WORKSPACES_RATIO;
@@ -1148,11 +1148,13 @@ impl SidebarItem for SidebarSections {
             .id("v1-sidebar-sections")
             .w_full()
             .h(px(section_height))
-            // The icon rail adds vertical padding around the list while the
-            // expanded sidebar only adds horizontal padding. Cancel the top
-            // half here so the first row keeps the same painted y position.
+            // The icon rail adds vertical padding around the list. The kit's
+            // header/content gap is already absorbed by the shorter collapsed
+            // header band, so cancel only the leading list padding here. Use a
+            // layout margin rather than a relative visual offset: the latter
+            // can be clipped by the virtualized list.
             .when(collapsed, |sections| {
-                sections.relative().top(px(-SIDEBAR_ICON_RAIL_PADDING))
+                sections.mt(px(-SIDEBAR_ICON_RAIL_PADDING))
             })
             .child(
                 v_resizable(id)
@@ -1277,36 +1279,56 @@ fn workspace_sidebar_header(
     } else {
         SIDEBAR_HEADER_INSET
     };
+    // The collapsed kit inserts an 8px gap below the header. Shorten the
+    // layout band by that amount so the list starts on the same Y as expanded.
+    let header_band_height = if collapsed {
+        TAB_STRIP_HEIGHT - SIDEBAR_ICON_RAIL_GAP
+    } else {
+        TAB_STRIP_HEIGHT
+    };
     // `w_full` because the slot is a flex row: without it the wrapper shrinks
     // to the label and the header's `justify_between` has no edge to reach.
-    div().w_full().mt(rems(-header_inset)).child(
-        SidebarHeader::new()
-            .h(px(TAB_HOVER_HEIGHT))
-            .my(px(TAB_STRIP_INSET))
-            .px_2()
-            .py_0()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .when(collapsed, |header| header.justify_center())
-                    .when(!collapsed, |header| {
-                        header
-                            .justify_between()
-                            .child(Label::new(tr("工作区")).text_xs().text_color(muted))
-                    })
-                    .child(
-                        Button::new("v1-add-workspace")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .tooltip(tr("新建工作区 / 分组，或连接 SSH"))
-                            .dropdown_menu(move |menu, _window, _cx| {
-                                workspace_area_menu(menu, app.clone())
-                            }),
-                    ),
-            ),
-    )
+    // The kit gives the header slot different top padding when it collapses.
+    // Cancel that padding here, then place the same fixed-height row at the
+    // same visual Y in both states. Do not put vertical margins on the row:
+    // those made the `+` drift even though the content below was offset to
+    // match.
+    div()
+        .w_full()
+        .h(px(header_band_height))
+        .flex()
+        .items_center()
+        .mt(rems(-header_inset))
+        .child(
+            SidebarHeader::new()
+                .w_full()
+                .h(px(TAB_HOVER_HEIGHT))
+                .px_2()
+                .py_0()
+                .relative()
+                .top(px(if collapsed { TAB_STRIP_INSET } else { 0.0 }))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .when(collapsed, |header| header.justify_center())
+                        .when(!collapsed, |header| {
+                            header
+                                .justify_between()
+                                .child(Label::new(tr("工作区")).text_xs().text_color(muted))
+                        })
+                        .child(
+                            Button::new("v1-add-workspace")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .tooltip(tr("新建工作区 / 分组，或连接 SSH"))
+                                .dropdown_menu(move |menu, _window, _cx| {
+                                    workspace_area_menu(menu, app.clone())
+                                }),
+                        ),
+                ),
+        )
 }
 
 fn style_workspace_sidebar_item(mut item: SidebarMenuItem, collapsed: bool) -> SidebarMenuItem {
@@ -1696,6 +1718,8 @@ const SIDEBAR_HEADER_INSET: f32 = 0.75;
 const SIDEBAR_HEADER_INSET_COLLAPSED: f32 = 0.5;
 /// Padding on each vertical edge of the virtualized list in the icon rail.
 const SIDEBAR_ICON_RAIL_PADDING: f32 = 8.0;
+/// The kit's `gap_2` between the sidebar header and content in icon mode.
+const SIDEBAR_ICON_RAIL_GAP: f32 = 8.0;
 /// The dock header draws its own 1px bottom border, and a fixed height keeps the
 /// border inside the box (the tab bar's wrapper adds its border on top of the
 /// strip), so it is one pixel taller to end on the same line.
