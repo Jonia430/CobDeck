@@ -684,8 +684,15 @@ struct SidebarRowPreview {
 }
 
 #[derive(Clone)]
+struct SidebarStatusLamp {
+    indicator: Indicator,
+    mark: Option<(Entity<StatusMarkView>, StatusMarkSpec, bool)>,
+}
+
+#[derive(Clone)]
 struct SidebarRow {
     item: SidebarMenuItem,
+    status_lamp: Option<SidebarStatusLamp>,
     drag: Option<SidebarRowDrag>,
     target: Option<SidebarRowTarget>,
     preview: SidebarRowPreview,
@@ -695,6 +702,7 @@ impl SidebarRow {
     fn plain(item: SidebarMenuItem) -> Self {
         Self {
             item,
+            status_lamp: None,
             drag: None,
             target: None,
             preview: SidebarRowPreview::default(),
@@ -709,10 +717,16 @@ impl SidebarRow {
     ) -> Self {
         Self {
             item,
+            status_lamp: None,
             drag: Some(drag),
             target: Some(target),
             preview,
         }
+    }
+
+    fn with_status_lamp(mut self, lamp: Option<SidebarStatusLamp>) -> Self {
+        self.status_lamp = lamp;
+        self
     }
 }
 
@@ -1014,7 +1028,9 @@ struct SidebarSections {
 #[derive(Clone)]
 struct SessionSidebarItem {
     item: SidebarMenuItem,
-    collapsed_row: Option<SessionCollapsedRow>,
+    status_lamp: Option<SidebarStatusLamp>,
+    workspace_id: Option<String>,
+    pane_id: Option<String>,
     collapsed: bool,
     drag: Option<SidebarRowDrag>,
     target: Option<SidebarRowTarget>,
@@ -1023,10 +1039,18 @@ struct SessionSidebarItem {
 }
 
 impl SessionSidebarItem {
-    fn new(item: SidebarMenuItem, collapsed_row: SessionCollapsedRow) -> Self {
+    fn new(
+        item: SidebarMenuItem,
+        workspace_id: String,
+        pane_id: String,
+        indicator: Indicator,
+        mark: Option<(Entity<StatusMarkView>, StatusMarkSpec, bool)>,
+    ) -> Self {
         Self {
             item,
-            collapsed_row: Some(collapsed_row),
+            status_lamp: Some(SidebarStatusLamp { indicator, mark }),
+            workspace_id: Some(workspace_id),
+            pane_id: Some(pane_id),
             collapsed: false,
             drag: None,
             target: None,
@@ -1038,7 +1062,9 @@ impl SessionSidebarItem {
     fn placeholder(item: SidebarMenuItem) -> Self {
         Self {
             item,
-            collapsed_row: None,
+            status_lamp: None,
+            workspace_id: None,
+            pane_id: None,
             collapsed: false,
             drag: None,
             target: None,
@@ -1083,20 +1109,16 @@ impl SidebarItem for SessionSidebarItem {
         let id = id.into();
         let Self {
             item,
-            collapsed_row,
+            status_lamp,
+            workspace_id: _,
+            pane_id: _,
             collapsed,
             drag,
             target,
             preview,
             drag_app,
         } = self;
-        let row = if !collapsed {
-            item.render(id.clone(), window, cx).into_any_element()
-        } else {
-            collapsed_row
-                .map(|row| row.render(id.clone(), window, cx))
-                .unwrap_or_else(|| div().into_any_element())
-        };
+        let row = render_sidebar_item(item, id.clone(), collapsed, status_lamp, window, cx);
         let mut container = div()
             .id(format!("{id}-drag"))
             .relative()
@@ -1169,124 +1191,6 @@ impl SidebarItem for SessionSidebarItem {
             });
 
         container.into_any_element()
-    }
-}
-
-#[derive(Clone)]
-struct SessionCollapsedRow {
-    title: SharedString,
-    active: bool,
-    indicator: Indicator,
-    icon: Icon,
-    mark: Option<(Entity<StatusMarkView>, StatusMarkSpec, bool)>,
-    app: WeakEntity<DeckApp>,
-    workspace_id: String,
-    tab_id: String,
-    pane_id: String,
-    closeable: bool,
-}
-
-impl SessionCollapsedRow {
-    fn render(self, id: ElementId, _window: &mut Window, cx: &mut App) -> AnyElement {
-        let Self {
-            title,
-            active,
-            indicator,
-            icon,
-            mark,
-            app,
-            workspace_id,
-            tab_id,
-            pane_id,
-            closeable,
-        } = self;
-        let theme = cx.theme();
-        let active_bg = theme.sidebar_accent;
-        let active_fg = theme.sidebar_accent_foreground;
-        let hover_bg = theme.sidebar_accent.opacity(0.8);
-        let hover_fg = theme.sidebar_accent_foreground;
-        let radius = theme.radius;
-        let mark = mark.map(|(view, spec, animate)| {
-            view.update(cx, |view, cx| view.set(spec, animate, cx));
-            view.into_any_element()
-        });
-        let lamp = mark.unwrap_or_else(|| {
-            div()
-                .size(px(STATUS_MARK_DIAMETER))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(indicator_color(cx, indicator.tone))
-                .into_any_element()
-        });
-        let click_app = app.clone();
-        let click_workspace = workspace_id.clone();
-        let click_tab = tab_id.clone();
-        let click_pane = pane_id.clone();
-        let menu_app = app.clone();
-        let menu_pane = pane_id.clone();
-        let tooltip = title.clone();
-
-        let row = h_flex()
-            .id(id)
-            .role(Role::TreeItem)
-            .aria_label(title)
-            .aria_selected(active)
-            .w_full()
-            // Match the expanded `SidebarMenuItem` and Workspace icon row.
-            // Without the fixed height the 8px row gap yields a 30px pitch
-            // instead of the expanded list's larger row rhythm.
-            .h(px(TAB_HOVER_HEIGHT))
-            .p_2()
-            .justify_center()
-            .rounded(radius)
-            .when(active, |row| row.bg(active_bg).text_color(active_fg))
-            .when(!active, |row| {
-                row.hover(move |row| row.bg(hover_bg).text_color(hover_fg))
-            })
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            .on_click(move |_, window, cx| {
-                let _ = click_app.update(cx, |this, cx| {
-                    if this.active_ws != click_workspace {
-                        this.activate_workspace(&click_workspace, window, cx);
-                    }
-                    this.activate_pane(&click_tab, &click_pane, window, cx);
-                });
-            })
-            .child(
-                div()
-                    .relative()
-                    .size(px(12.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon.xsmall())
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(-2.0))
-                            .bottom(px(-1.0))
-                            .child(lamp),
-                    ),
-            );
-
-        if closeable {
-            row.context_menu(move |menu, _window, _cx| {
-                let weak = menu_app.clone();
-                let pane_id = menu_pane.clone();
-                menu.item(menu_action(tr("关闭会话"), true, move |window, cx| {
-                    let weak = weak.clone();
-                    let pane_id = pane_id.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.close_pane(&pane_id, window, cx);
-                        });
-                    });
-                }))
-            })
-            .into_any_element()
-        } else {
-            row.into_any_element()
-        }
     }
 }
 
@@ -1586,9 +1490,119 @@ fn style_workspace_sidebar_item(mut item: SidebarMenuItem, collapsed: bool) -> S
     if collapsed {
         // The kit's text branch fixes its row at h_7. Give the icon branch the
         // same fixed height so switching labels for icons cannot move the row.
-        item = item.icon(IconName::SquareTerminal).h(px(TAB_HOVER_HEIGHT));
+        item = item
+            .icon(Icon::new(IconName::SquareTerminal).xsmall())
+            .h(px(TAB_HOVER_HEIGHT));
     }
     item
+}
+
+fn render_sidebar_item(
+    item: SidebarMenuItem,
+    id: ElementId,
+    collapsed: bool,
+    status_lamp: Option<SidebarStatusLamp>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let item = item
+        .collapsed(collapsed)
+        .when(collapsed, |item| item.h(px(TAB_HOVER_HEIGHT)))
+        .render(id, window, cx)
+        .into_any_element();
+    let Some(lamp) = status_lamp.filter(|_| collapsed) else {
+        return item;
+    };
+    let lamp = sidebar_status_lamp(lamp, cx);
+
+    div()
+        .relative()
+        .w_full()
+        .child(item)
+        // The kit hides suffixes in icon-collapse mode. Paint the same lamp
+        // over the centered icon so workspace and session rows stay aligned.
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div().relative().size(px(12.0)).child(
+                        div()
+                            .absolute()
+                            .right(px(-2.0))
+                            .bottom(px(-1.0))
+                            .debug_selector(|| "sidebar-status-lamp".into())
+                            .child(lamp),
+                    ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn sidebar_status_lamp(lamp: SidebarStatusLamp, cx: &mut App) -> AnyElement {
+    if let Some((mark, spec, animate)) = lamp.mark {
+        mark.update(cx, |view, cx| view.set(spec, animate, cx));
+        return div().flex_shrink_0().child(mark).into_any_element();
+    }
+    div()
+        .size(px(STATUS_MARK_DIAMETER))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(indicator_color(cx, lamp.indicator.tone))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod sidebar_lamp_tests {
+    use super::{
+        Icon, IconName, Indicator, SidebarMenuItem, SidebarStatusLamp, StatusMotion, StatusTone,
+        render_sidebar_item,
+    };
+    use gpui_kit::component::Sizable as _;
+    use gpui_kit::{
+        Context, IntoElement, ParentElement as _, Render, Styled as _, TestAppContext, Window, div,
+        px,
+    };
+
+    struct LampHarness {
+        collapsed: bool,
+    }
+
+    impl Render for LampHarness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let lamp = SidebarStatusLamp {
+                indicator: Indicator {
+                    tone: StatusTone::Warning,
+                    motion: StatusMotion::Steady,
+                },
+                mark: None,
+            };
+            div().w(px(40.0)).child(render_sidebar_item(
+                SidebarMenuItem::new("Workspace")
+                    .icon(Icon::new(IconName::SquareTerminal).xsmall()),
+                "workspace-lamp".into(),
+                self.collapsed,
+                Some(lamp),
+                window,
+                cx,
+            ))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_collapsed_row_keeps_its_status_lamp_over_the_icon(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_, cx) = cx.add_window_view(|_, _| LampHarness { collapsed: true });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(
+            cx.debug_bounds("sidebar-status-lamp").is_some(),
+            "icon-collapse mode must draw the row's status lamp"
+        );
+    }
 }
 
 fn sidebar_insertion_line(after_target: bool, cx: &App) -> AnyElement {
@@ -1636,11 +1650,14 @@ fn render_sidebar_row(
 ) -> AnyElement {
     let preview = row.preview;
     let row_target = row.target.clone();
-    let item = row
-        .item
-        .collapsed(collapsed)
-        .render(id.clone(), window, cx)
-        .into_any_element();
+    let item = render_sidebar_item(
+        row.item,
+        id.clone().into(),
+        collapsed,
+        row.status_lamp,
+        window,
+        cx,
+    );
     let mut container = div()
         .id(SharedString::from(format!("{id}-drag")))
         .relative()
@@ -5694,9 +5711,8 @@ impl DeckApp {
         let mut ids: Vec<String> = self
             .session_sidebar_rows(cx)
             .into_iter()
-            .filter_map(|item| item.collapsed_row)
-            .filter(|row| row.workspace_id == workspace_id)
-            .map(|row| row.pane_id)
+            .filter(|item| item.workspace_id.as_deref() == Some(workspace_id))
+            .filter_map(|item| item.pane_id)
             .collect();
         if !move_id_order(&mut ids, pane_id, target_pane_id, after_target) {
             return false;
@@ -5811,14 +5827,12 @@ impl DeckApp {
             ) if workspace_id == target_workspace => {
                 let sessions = self.session_sidebar_rows(cx);
                 let source = sessions.iter().position(|item| {
-                    item.collapsed_row.as_ref().is_some_and(|row| {
-                        &row.workspace_id == workspace_id && &row.pane_id == pane_id
-                    })
+                    item.workspace_id.as_ref() == Some(workspace_id)
+                        && item.pane_id.as_ref() == Some(pane_id)
                 });
                 let target = sessions.iter().position(|item| {
-                    item.collapsed_row.as_ref().is_some_and(|row| {
-                        &row.workspace_id == target_workspace && &row.pane_id == target_pane
-                    })
+                    item.workspace_id.as_ref() == Some(target_workspace)
+                        && item.pane_id.as_ref() == Some(target_pane)
                 });
                 sidebar_drag_prefers_after(source, target)
             }
@@ -12497,7 +12511,6 @@ impl DeckApp {
                     } else {
                         SharedString::from(title.clone())
                     };
-                    let collapsed_title = label.clone();
                     let indicator = status::session_indicator(
                         pane_status.status,
                         pane_status.finished_unread && !pane_status.visible,
@@ -12508,10 +12521,6 @@ impl DeckApp {
                         && tab.active_pane.as_deref() == Some(pane_id);
                     let tab_id = tab.id.clone();
                     let owned_pane_id = pane_id.to_string();
-                    let collapsed_app = cx.entity().downgrade();
-                    let collapsed_workspace = workspace_id.clone();
-                    let collapsed_tab = tab_id.clone();
-                    let collapsed_pane = owned_pane_id.clone();
                     let click_workspace = workspace_id.clone();
                     let activate_pane = owned_pane_id.clone();
                     let session_identity = session_identity_icon(pane_status.agent_id.as_deref());
@@ -12557,18 +12566,10 @@ impl DeckApp {
                     }
                     let mut session_item = SessionSidebarItem::new(
                         item,
-                        SessionCollapsedRow {
-                            title: collapsed_title,
-                            active,
-                            indicator,
-                            icon: session_identity,
-                            mark,
-                            app: collapsed_app,
-                            workspace_id: collapsed_workspace,
-                            tab_id: collapsed_tab,
-                            pane_id: collapsed_pane,
-                            closeable: active_workspace,
-                        },
+                        workspace_id.clone(),
+                        owned_pane_id.clone(),
+                        indicator,
+                        mark,
                     );
                     if !self.sessions_show_all && active_workspace {
                         let target = SidebarRowTarget::Session {
@@ -12600,13 +12601,9 @@ impl DeckApp {
         {
             let session_order = workspace.session_order();
             rows.sort_by_key(|item| {
-                item.collapsed_row
+                item.pane_id
                     .as_ref()
-                    .and_then(|row| {
-                        session_order
-                            .iter()
-                            .position(|pane_id| pane_id == &row.pane_id)
-                    })
+                    .and_then(|pane_id| session_order.iter().position(|id| id == pane_id))
                     .unwrap_or(usize::MAX)
             });
         }
@@ -12707,6 +12704,8 @@ impl DeckApp {
             .spaces
             .get(&id)
             .and_then(|space| self.space_indicator(space, cx));
+        let mark = indicator
+            .and_then(|indicator| self.mark_parts(&self.workspace_marks, &id, indicator, cx));
         let weak = cx.entity().downgrade();
         let activate_id = id.clone();
         let mut item = SidebarMenuItem::new(name)
@@ -12720,7 +12719,7 @@ impl DeckApp {
         item = style_workspace_sidebar_item(item, self.sidebar_collapsed);
         if let Some(indicator) = indicator {
             let fallback = indicator_color(cx, indicator.tone);
-            match self.mark_parts(&self.workspace_marks, &id, indicator, cx) {
+            match mark.clone() {
                 Some((mark, spec, animate)) => {
                     // `suffix` takes an `Fn`, so the element is built on each
                     // call instead of moving one captured element out.
@@ -12743,6 +12742,10 @@ impl DeckApp {
                 }
             }
         }
+        let status_lamp = indicator.map(|indicator| SidebarStatusLamp {
+            indicator,
+            mark: mark.clone(),
+        });
         let groups: Vec<(String, String)> = self
             .workspaces
             .groups()
@@ -12902,6 +12905,7 @@ impl DeckApp {
             target,
             preview,
         )
+        .with_status_lamp(status_lamp)
     }
 
     fn tab_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
