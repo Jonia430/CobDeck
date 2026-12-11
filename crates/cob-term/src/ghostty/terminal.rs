@@ -1,6 +1,6 @@
 //! libghostty-vt backed terminal.
 //!
-//! Same public contract as the alacritty backend: one writer, immutable
+//! One writer, immutable
 //! [`Frame`] snapshots, no second grid. The VT state itself lives in the
 //! vendored native library; this module only marshals bytes in and frames out.
 //!
@@ -602,8 +602,8 @@ impl Terminal {
         true
     }
 
-    /// The post-resize visibility repair belongs to the alacritty fork; the
-    /// Ghostty reflow has no equivalent, so these are recorded no-ops.
+    /// The Ghostty reflow has no post-resize visibility repair, so these are
+    /// recorded no-ops.
     pub fn note_pty_resize(&mut self) {}
 
     pub fn settle_post_resize_repaint(&mut self) -> bool {
@@ -1432,9 +1432,8 @@ impl Drop for Terminal {
 /// Resolve one cell's style against the pushed palette.
 ///
 /// Ghostty reports the raw SGR intent (palette index, RGB, or none) plus
-/// attribute flags. The resolved `fg`/`bg` here follow the same rules as the
-/// alacritty backend's [`Palette::cell_colors`]: bold brightens ANSI 0-7,
-/// faint dims, inverse swaps, and hidden paints the background.
+/// attribute flags. The resolved `fg`/`bg` brighten ANSI 0-7 for bold, dim for
+/// faint, swap for inverse, and paint the background for hidden.
 fn resolve_style(
     style: &sys::Style,
     palette: &Palette,

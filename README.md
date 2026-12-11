@@ -20,7 +20,7 @@
 | 层 | 现在 |
 | --- | --- |
 | UI | gpui-fast 0.1.19（Zed GPUI fork） |
-| 终端内核 | libghostty-vt（默认；alacritty 仅作临时迁移回退） |
+| 终端内核 | libghostty-vt 1.0.1 |
 | PTY / SSH | portable-pty 0.9 / russh 0.64 |
 | 异步 | Tokio |
 

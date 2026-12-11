@@ -17,12 +17,6 @@ path = "src/main.rs"
 name = "cobdeck-demo"
 path = "src/bin/cobdeck-demo.rs"
 
-[features]
-# The libghostty-vt kernel is the default. The temporary old-kernel escape is
-# `COBDECK_TERM_BACKEND=alacritty`; a missing native library is a build error.
-default = ["vt-ghostty"]
-vt-ghostty = ["cob-session/vt-ghostty"]
-
 [dependencies]
 cob-brand.workspace = true
 cob-term.workspace = true

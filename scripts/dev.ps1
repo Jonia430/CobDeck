@@ -4,7 +4,6 @@
 #   .\scripts\dev.ps1 -NoBuild     # relaunch the last binary immediately
 #   .\scripts\dev.ps1 -Release     # release binary
 #   .\scripts\dev.ps1 -Watch       # rebuild + relaunch on every save
-#   .\scripts\dev.ps1 -Alacritty   # old alacritty_terminal kernel
 #
 # On feat/1.0-gpui-kit this builds apps/desktop-v1 (Cargo package
 # cobdeck-v1), while keeping the historical script names and switches.
@@ -14,20 +13,12 @@
 param(
     [switch]$Release,
     [switch]$NoBuild,
-    [switch]$Watch,
-    [switch]$Ghostty,
-    [switch]$Alacritty
+    [switch]$Watch
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'env.ps1')
 Set-Location $root
-
-if ($Ghostty -and $Alacritty) {
-    throw '-Ghostty and -Alacritty are mutually exclusive; libghostty-vt is the default.'
-}
-$env:COBDECK_TERM_BACKEND = if ($Alacritty) { 'alacritty' } else { 'ghostty' }
-if (-not $Alacritty) { Assert-GhosttyCargoDefault }
 
 $profileName = if ($Release) { 'release' } else { 'debug' }
 $exe = Join-Path $root "target\$profileName\cobdeck-v1.exe"

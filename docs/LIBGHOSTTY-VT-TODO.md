@@ -1,8 +1,7 @@
 # libghostty-vt 集成：待验证与未完成清单
 
-更新于 2026-12-09。`vt-ghostty` 已是 `cob-term` / `cob-session` 的 Cargo 默认
-feature；普通 build/test/run 与脚本使用同一后端。缺少原生库时构建直接失败，
-`COBDECK_TERM_BACKEND=alacritty` 只保留到删除回退内核的迁移阶段。
+更新于 2026-12-11。libghostty-vt 是 `cob-term` 的唯一终端内核；
+普通 build/test/run 与脚本使用同一后端。缺少原生库时构建直接失败，没有回退内核。
 背景、实测数字与设计见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md) §12。
 
 标记：`[ ]` 待做 / `[~]` 部分完成 / `[x]` 已完成。按“是否阻塞默认启用”排序。
@@ -36,7 +35,7 @@ feature；普通 build/test/run 与脚本使用同一后端。缺少原生库时
 
 - [x] 定位根因：pane 窄于 `PTY_MIN_COLS`（20 列）时 PTY 仍按 20 列运行，ConPTY 的 20 列重绘在更窄的网格里折行上滚；不是 Ghostty reflow 丢行（纯 `60→12` reflow 探针内容完整，开头仍在视口）。
 - [x] 试过 `resize_pull_scrollback = true`：对 ConPTY 重绘无效（重绘按自己的 20 列缓冲覆盖），维持本地 `false`。
-- [x] `conpty_resize_updates_dimensions_and_keeps_the_prompt` 改为按后端分支断言：alacritty 仍断言 prompt 开头可见；Ghostty 断言开头在 scrollback、向上滚动可见、拉宽后完整。
+- [x] `conpty_resize_updates_dimensions_and_keeps_the_prompt` 断言开头在 scrollback、向上滚动可见、拉宽后完整。
 - [x] 写入 `docs/LIMITATIONS.md` 与 `docs/RESIZE.md`；两个后端 `cob-session` 均 56 passed。
 - [ ] 若后续 libghostty-vt 暴露网格/视口边界改写接口，再实现等价修复；vendor 升级时复查（`LIBGHOSTTY-VT.md` §12.4）。
 - [ ] 删除 vendor 补丁前，先移植/保留三个 vendor 测试的语义。
@@ -54,12 +53,12 @@ feature；普通 build/test/run 与脚本使用同一后端。缺少原生库时
 
 ### A4. 发布与产品接线
 
-- [x] `scripts/build.ps1 -Ghostty`（debug/release/package/run 都传 `--features vt-ghostty`）。
-- [x] `scripts/test.ps1 -Ghostty`（工作区用 `--features cobdeck/vt-ghostty`，单包用 `vt-ghostty`）。
+- [x] `scripts/build.ps1` 始终构建唯一内核。
+- [x] `scripts/test.ps1` 始终测试唯一内核。
 - [x] 打包：默认包复制 `LICENSES\libghostty-vt.txt`，并在 `PORTABLE.txt` 注明默认终端内核。
-- [x] 设置页 About 增加“终端内核”一行（`libghostty-vt 1.0.1 (MIT, experimental)` / `alacritty_terminal 0.26`）。
-- [x] release + `scripts/verify-portable.ps1`（带 feature）通过（2026-11-21：`-Release -Package -Ghostty`，26 个导入全部为 Windows 系统 DLL，含 `ntdll`；`LICENSES\libghostty-vt.txt` 与 `PORTABLE.txt` 声明均已生成）。
-- [x] 默认后端：2026-12-09 起 `vt-ghostty` 是 `cob-term` / `cob-session` 的 Cargo 默认；裸 cargo 命令不再依赖脚本传 feature，缺库直接失败，`-Alacritty` 通过迁移环境变量显式切回。
+- [x] 设置页 About 增加“终端内核”一行（`libghostty-vt 1.0.1 (MIT, experimental)`）。
+- [x] release + `scripts/verify-portable.ps1` 通过；`LICENSES\libghostty-vt.txt` 与 `PORTABLE.txt` 声明均已生成。
+- [x] 单内核：2026-12-11 起仓库只剩 libghostty-vt，没有 Cargo feature、环境变量或脚本开关可选择其他内核。
 - [ ] 若 MSVC 目标要支持：DLL 侧载与每个测试二进制的 DLL 复制。
 
 ## B. S1 遗留（不阻塞启用，但影响收益）
@@ -77,10 +76,10 @@ feature；普通 build/test/run 与脚本使用同一后端。缺少原生库时
 
 ## C. S3 清理（明确暂缓：能不删就不删）
 
-- [ ] 删除 `vendor/alacritty_terminal`、`[patch.crates-io]`、双后端：Windows GNU Ghostty 已由 CI 锁定；Linux/macOS 若进入正式发布矩阵，先补齐各自的 Ghostty 库构建/分发。
+- [x] 删除旧内核源码、依赖、vendor 副本、feature、环境变量和脚本开关；仓库只剩 libghostty-vt。
 - [ ] Linux（Zig 0.17 或发行版包）/ macOS（XCFramework）构建与分发。
 - [ ] 删除后同步更新 `docs/LIMITATIONS.md`（第 15/17/18 行）、`docs/RESIZE.md`、`docs/BUILD.md`、`CLAUDE.md`。
-- [~] `scripts/test.ps1` 已有 `-Ghostty` 开关（一次跑一个后端）；是否合并成一条命令跑两遍矩阵，等收口时再定。
+- [x] `scripts/test.ps1` 只测试唯一内核，不再有后端开关或多轮矩阵。
 
 ## D. S4 可选（独立排期，不与启用捆绑）
 
@@ -101,23 +100,23 @@ feature；普通 build/test/run 与脚本使用同一后端。缺少原生库时
 - [x] 本地真实窗口冒烟（含强制软件渲染策略）。
 - [x] S2 输入第一批：Kitty 协议交给库的 key encoder；`win32_input`/xterm 路径逐字节不变。
 - [x] 顶部折行差异：按后端分支断言，写入 `LIMITATIONS.md` / `RESIZE.md`，两个后端 `cob-session` 均 56 passed。
-- [x] 发布接线：`build.ps1 -Ghostty`、`test.ps1 -Ghostty`、`LICENSES\libghostty-vt.txt`、`PORTABLE.txt`、About 内核行；`-Release -Package -Ghostty` 通过。
+- [x] 发布接线：`build.ps1`、`test.ps1`、`LICENSES\libghostty-vt.txt`、`PORTABLE.txt`、About 内核行。
 - [x] S1 遗留第一批：可变字素 + DEC 2027、跨折行搜索与 Unicode 变体折叠、Kitty graphics/DA 策略钉死。
-- [x] `cargo test -p cob-term --features vt-ghostty` 51 passed；`cob-session` 56 passed；`cobdeck` 290 passed。
+- [x] 单内核契约测试通过；当前测试数量以实际运行结果为准。
 
 ## F. 复现命令
 
 ```powershell
 # 构建（Windows GNU，先 . scripts\env.ps1）
-cargo build -p cobdeck --features vt-ghostty
-cargo build -p cobdeck --release --features vt-ghostty
-.\scripts\build.ps1 -Release -Package -Ghostty      # 脚本 + 打包/导入表检查
+cargo build -p cobdeck
+cargo build -p cobdeck --release
+.\scripts\build.ps1 -Release -Package               # 脚本 + 打包/导入表检查
 
 # 测试
-cargo test -p cob-term --features vt-ghostty        # 51
-cargo test -p cob-session --features vt-ghostty     # 56（与默认后端相同）
-.\scripts\test.ps1 -Ghostty                         # 整个 workspace（cobdeck/vt-ghostty）
-cargo test --workspace --no-run                     # 两种 feature 都能编译
+cargo test -p cob-term
+cargo test -p cob-session
+.\scripts\test.ps1                                  # 整个 workspace
+cargo test --workspace --no-run
 
 # 软件渲染策略冒烟
 $env:COBDECK_FORCE_SOFTWARE = '1'

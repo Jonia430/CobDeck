@@ -161,25 +161,3 @@ function Install-ConPtyRuntime([string]$TargetDir) {
         Copy-Item (Join-Path $source $name) (Join-Path $TargetDir $name) -Force
     }
 }
-
-# Catch a Cargo-manifest regression even though the wrapper scripts also set
-# COBDECK_TERM_BACKEND explicitly. Plain `cargo build/test/run` relies on these
-# package defaults, so CI and local wrappers must prove they still select
-# Ghostty before running the backend-specific tests.
-function Assert-GhosttyCargoDefault {
-    $metadataJson = & cargo metadata --format-version 1 --no-deps
-    if ($LASTEXITCODE -ne 0) {
-        throw 'cargo metadata failed while checking terminal backend defaults'
-    }
-    $metadata = $metadataJson | ConvertFrom-Json
-    foreach ($name in @('cob-term', 'cob-session')) {
-        $package = $metadata.packages | Where-Object { $_.name -eq $name } | Select-Object -First 1
-        if (-not $package) {
-            throw "cargo metadata did not contain $name"
-        }
-        $defaultFeatures = @($package.features.default)
-        if ($defaultFeatures -notcontains 'vt-ghostty') {
-            throw "$name no longer defaults to vt-ghostty; plain cargo builds would silently select the legacy backend"
-        }
-    }
-}

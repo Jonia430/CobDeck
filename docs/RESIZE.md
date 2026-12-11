@@ -69,7 +69,7 @@ actor:      feed A,B,C   →   term.resize(40,24) → pty/ssh.resize
 ```
 
 - A/B/C 是在旧宽度下产生的，先按旧宽度解析；
-- `term.resize` 触发 alacritty_terminal 的 reflow（scrollback 也参与）；
+- `term.resize` 触发 libghostty-vt 的 reflow（scrollback 也参与）；
 - 之后到达的 E/F 才按新宽度解析；
 - UI 在 resize 期间收到的是“resize 前最后一帧”或“resize 后第一帧”，不会收到半帧。
 
@@ -270,12 +270,12 @@ fn interleaved_resize_during_flood_never_duplicates() {
 ## 仍然存在的物理限制
 
 - resize 与程序收到 `SIGWINCH`/ConPTY resize 之间总有毫秒级窗口；程序在这段时间内输出的字节按旧宽度解析，属于终端语义的正常行为，不是重复。
-- DEC 2026 synchronized output 由依赖的 `vte 0.15` 实现：`CSI ? 2026 h` 之后的字节进入同步缓冲，`CSI ? 2026 l` 时一次性写入网格，所以 UI 不会看到半帧。`vte` 只记录 150ms 超时，不负责触发；alacritty 的 event loop 会调用 `stop_sync`，CobDeck 没有 event loop，因此由 session actor 的 8ms tick 调用 `Terminal::flush_sync_if_expired` 执行同一策略，程序卡在同步块里也不会永远冻结输出。见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P8 与 [PRODUCT.md](PRODUCT.md) 第 3.1 节。
+- DEC 2026 synchronized output 由 libghostty-vt 记录模式；宿主的 session actor 每 8ms 调用 `Terminal::flush_sync_if_expired`，150ms 后主动释放卡住的同步块，程序不发送 `l` 时输出也不会永久冻结。见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P8 与 [PRODUCT.md](PRODUCT.md) 第 3.1 节。
 - 极端情况下（单行超长、宽字符跨边界），reflow 的折行位置由 VT 内核决定；测试保证的是“内容不重复/不丢失”，不是“每一行视觉上完全不变”。向 Ghostty 看齐时，soft-wrap reflow 与 ConPTY「不从 scrollback 回拉」也走 P8，而不是第二份远端 VT。
 
 ### soft-wrap reflow 与 ConPTY
 
-- 列宽 reflow 由 `alacritty_terminal` 完成。`soft_wrapped_content_survives_continuous_column_changes` 用 16 条 70 字符长行穿过 9 组宽度（8–90 列），每步断言把网格按行拼接后与原始内容完全一致：内容不丢、不重复。
-- 已修正 vendored `alacritty_terminal 0.26` 的顶部锚定（`vendor/alacritty_terminal/PATCHES.md`）：缩窄列时，如果当前逻辑行会跨入 scrollback，而屏幕底部存在可回收的空白行，就把可见窗口向前移动相应行数，并把窗口长度同步缩短——被揭示的历史行进入视口，底部空白行被消费；不会把空白行旋进最旧的 scrollback，也没有旧内容被丢弃。如果这样会把光标挤到另一行（光标正停在底部空白行），则放弃本次修复，避免后续输入覆盖正文。这样 prompt 的逻辑行开头仍在实时视口，普通 scrollback 的内容顺序不变。`shrinking_keeps_the_current_prompt_start_visible` 覆盖连续 `40 → 20 → 12 → 9 → 12 → 20` 列变化，每一步都断言 prompt 开头可见、光标跟随内容、`display_offset == 0` 且内容恰好一次；`reveal_does_not_insert_blank_scrollback_lines` 与 `reveal_refuses_to_clamp_the_cursor_onto_text` 固定上述两个边界。注意 `reveal_wrapped_top_line` 修的是“跨视口顶部的逻辑行”，不额外判断它是否属于光标行。
-- 高度增加时 `alacritty_terminal 0.26` 的 `Grid::grow_lines` 总是 `from_history = min(history_size, lines_added)`，即从 scrollback 回拉；`Config` 没有 `resize_pull_scrollback` 开关。本次 vendor 的补丁只修顶部锚定，不改变 no-pull；因此本地 ConPTY 与 SSH 仍共用回拉行为。`stream_resize_keeps_output_ordered_and_updates_dimensions` 固定了 actor 侧 resize 与输出同队列、尺寸和内容正确的契约。
-- `vt-ghostty` 后端没有 `reveal_wrapped_top_line` 的等价物：libghostty-vt 1.0.1 只暴露 `RESIZE_PULL_SCROLLBACK`（管“增长/列 reflow 是否回拉”）与视图滚动，没有改写网格边界的接口。所以 pane 窄于 `PTY_MIN_COLS`（20 列）时，ConPTY 的 20 列重绘把提示符开头推进 scrollback，Ghostty 后端不会把它拉回视口；`conpty_resize_updates_dimensions_and_keeps_the_prompt` 在 `vt-ghostty` 下改为断言“开头在 scrollback 中、向上滚动可见、拉宽后完整”，内容不丢失的契约不变。本地 ConPTY 的 no-pull 在 Ghostty 侧已接线（`resize_pull_scrollback = false`）。
+- 列宽 reflow 由 libghostty-vt 完成。`soft_wrapped_content_survives_continuous_column_changes` 用 16 条 70 字符长行穿过 9 组宽度（8–90 列），每步断言把网格按行拼接后与原始内容完全一致：内容不丢、不重复。
+- `reflow_keeps_content_exactly_once` 与 `interleaved_resize_during_flood_never_duplicates` 固定内容恰好出现一次的契约。
+- 本地 ConPTY 使用 `resize_pull_scrollback = false`，增高时不会从 scrollback 回拉；SSH/Unix PTY 保持 `true`。`stream_resize_keeps_output_ordered_and_updates_dimensions` 固定 actor 侧 resize 与输出同队列、尺寸和内容正确的契约。
+- libghostty-vt 1.0.1 只暴露 `RESIZE_PULL_SCROLLBACK` 与视图滚动，没有改写网格边界的接口。pane 窄于 `PTY_MIN_COLS`（20 列）时，ConPTY 的 20 列重绘可能把提示符开头推进 scrollback；`conpty_resize_updates_dimensions_and_keeps_the_prompt` 断言“开头在 scrollback 中、向上滚动可见、拉宽后完整”，内容不丢失的契约不变。

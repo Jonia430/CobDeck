@@ -1,9 +1,8 @@
-//! Links libghostty-vt for the default terminal backend.
+//! Links libghostty-vt for the terminal kernel.
 //!
-//! Ghostty is the default product backend. `vt-ghostty` requests it from Cargo,
-//! while `COBDECK_TERM_BACKEND=alacritty` is the explicit migration escape hatch
-//! until the old kernel is removed. A missing native library is a build error,
-//! not a silent fallback: a successful build must report the backend it linked.
+//! libghostty-vt is the only terminal kernel. A missing native library is a
+//! build error, not a fallback: a successful build must report the library it
+//! linked.
 
 use std::path::PathBuf;
 
@@ -11,31 +10,7 @@ const VERSION: &str = "1.0.1";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rustc-check-cfg=cfg(vt_ghostty_backend)");
-    println!("cargo:rerun-if-env-changed=COBDECK_TERM_BACKEND");
     println!("cargo:rerun-if-env-changed=COBDECK_GHOSTTY_LIB_DIR");
-
-    let requested_backend = match std::env::var("COBDECK_TERM_BACKEND") {
-        Ok(value) => match value.as_str() {
-            "alacritty" => false,
-            "ghostty" => true,
-            other => panic!(
-                "unsupported COBDECK_TERM_BACKEND={other:?}; expected `ghostty` or `alacritty`"
-            ),
-        },
-        Err(std::env::VarError::NotPresent) => {
-            std::env::var_os("CARGO_FEATURE_VT_GHOSTTY").is_some()
-        }
-        Err(std::env::VarError::NotUnicode(_)) => {
-            panic!("COBDECK_TERM_BACKEND must contain valid UTF-8")
-        }
-    };
-    if !requested_backend {
-        println!(
-            "cargo:warning=terminal backend: alacritty_terminal (temporary migration fallback)"
-        );
-        return;
-    }
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -54,11 +29,10 @@ fn main() {
         }
         None => {
             panic!(
-                "libghostty-vt {VERSION} is the default terminal backend but is only \
+                "libghostty-vt {VERSION} is the terminal backend but is only \
                  vendored for x86_64-pc-windows-gnu. The requested target is \
                  {target_arch}-{target_os}-{target_env}. Point COBDECK_GHOSTTY_LIB_DIR \
-                 at a compatible lib directory, or set COBDECK_TERM_BACKEND=alacritty \
-                 for the temporary migration fallback."
+                 at a compatible lib directory."
             );
         }
     };
@@ -104,7 +78,4 @@ fn main() {
     if target_os == "windows" {
         println!("cargo:rustc-link-lib=ntdll");
     }
-    // The crate selects the backend from this cfg, not from the feature: the
-    // feature only expresses intent.
-    println!("cargo:rustc-cfg=vt_ghostty_backend");
 }

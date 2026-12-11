@@ -1,8 +1,7 @@
 //! Contract tests for the libghostty-vt backend.
 //!
-//! These mirror the backend-independent assertions of the alacritty tests.
-//! Reflow/pull/top-anchor expectations differ by design and are covered in
-//! `docs/LIBGHOSTTY-VT.md`, not here.
+//! Reflow, pull and top-anchor expectations are covered in
+//! `docs/LIBGHOSTTY-VT.md`.
 
 use super::*;
 
@@ -517,10 +516,10 @@ fn search_folds_non_ascii_case_with_query_variants() {
 
 /// The identity a program probes must not drift with a vendor upgrade.
 ///
-/// libghostty-vt answers DA1 as VT220 + ANSI color (`?62;22`); the alacritty
-/// backend answers `?6` (VT102). Keeping the library's more capable response
-/// is deliberate -- apps that gate colour on DA1 keep it -- and this test makes
-/// a future default change fail loudly instead of silently changing identity.
+/// libghostty-vt answers DA1 as VT220 + ANSI color (`?62;22`). Keeping its more
+/// capable response is deliberate -- apps that gate colour on DA1 keep it --
+/// and this test makes a future default change fail loudly instead of silently
+/// changing identity.
 #[test]
 fn device_attribute_identity_is_pinned() {
     let mut term = Terminal::new(20, 5, 100);

@@ -3031,19 +3031,11 @@ mod tests {
         // prompt wraps. Whether the extra rows scroll its start into scrollback
         // depends on how much content the shell had on screen -- a clean prompt
         // sitting at the top merely re-wraps in place -- so the outcome differs
-        // between machines and shells. The alacritty backend repairs a scrolled
-        // start by moving the viewport boundary (`reveal_wrapped_top_line`);
-        // libghostty-vt 1.0.1 exposes no grid surgery and cannot. What both
-        // backends must guarantee is that the start is not lost: it is either
-        // still the first visible line, or it is in scrollback and scrolling up
-        // shows it.
-        if !cob_term::GHOSTTY_BACKEND {
-            assert!(
-                first_visible_content(&frame).is_some_and(|line| line.starts_with("PS ")),
-                "prompt start disappeared after the ConPTY repaint:\n{}",
-                frame.visible_text()
-            );
-        } else if !first_visible_content(&frame).is_some_and(|line| line.starts_with("PS ")) {
+        // between machines and shells. libghostty-vt 1.0.1 exposes no grid
+        // surgery, so it must guarantee that the start is not lost: it is
+        // either still the first visible line, or it is in scrollback and
+        // scrolling up shows it.
+        if !first_visible_content(&frame).is_some_and(|line| line.starts_with("PS ")) {
             assert!(
                 frame.history_size > 0,
                 "the wrapped prompt start is neither visible nor in scrollback:\n{}",

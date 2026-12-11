@@ -1,7 +1,6 @@
-//! cob-term — a backend-agnostic terminal core.
+//! cob-term — the terminal core.
 //!
-//! It wraps a VT emulator (libghostty-vt when the target can link it,
-//! alacritty_terminal otherwise) and exposes:
+//! It wraps libghostty-vt and exposes:
 //!
 //! - an ordered `Terminal` that is fed bytes and resized on one thread,
 //! - immutable `Frame` snapshots for a renderer,
@@ -13,32 +12,15 @@
 
 mod color;
 mod frame;
-#[cfg(vt_ghostty_backend)]
 mod ghostty;
 mod input;
-#[cfg(not(vt_ghostty_backend))]
-mod terminal;
 
 pub use color::{Palette, Rgb};
 pub use frame::{Cursor, CursorShape, Frame, FrameCell, Modes, MouseMode, Style};
-#[cfg(vt_ghostty_backend)]
 pub use ghostty::terminal::{SearchMatch, Terminal, TerminalOutput};
 pub use input::{
     Key, Modifiers, MouseButton, MouseKind, encode_key, encode_mouse, encode_paste, encode_text,
 };
-#[cfg(not(vt_ghostty_backend))]
-pub use terminal::{SearchMatch, Terminal, TerminalOutput};
-
-/// Which VT kernel this build actually linked.
-///
-/// Ghostty is requested by default. The build script emits
-/// `vt_ghostty_backend` only when the target has a usable libghostty-vt
-/// library; a missing library fails the build. The alacritty path exists only
-/// when `COBDECK_TERM_BACKEND=alacritty` is explicitly set for migration
-/// verification. Anything that reports the kernel (Settings > About) or
-/// branches on backend-specific behaviour must read this, not
-/// `cfg!(feature = "vt-ghostty")`.
-pub const GHOSTTY_BACKEND: bool = cfg!(vt_ghostty_backend);
 
 /// Backend-neutral construction options.
 ///

@@ -3,11 +3,10 @@
 //!
 //! This intentionally covers the common xterm protocol (including application
 //! cursor keys and bracketed paste). A program that enables the Kitty keyboard
-//! protocol (`CSI > flags u`) is the one exception: with the `vt-ghostty`
-//! backend its flags reach `Modes::kitty_keyboard` and `encode_key` hands the
-//! event to `ghostty::keys`, the kernel's encoder. Every other program keeps
-//! the byte-identical xterm output below, and the alacritty backend never
-//! reports the flags.
+//! protocol (`CSI > flags u`) is the one exception: its flags reach
+//! `Modes::kitty_keyboard` and `encode_key` hands the event to
+//! `ghostty::keys`, the kernel's encoder. Every other program keeps the
+//! byte-identical xterm output below.
 //!
 //! Win32 input mode (DECSET 9001) is only used for text. ConPTY requests it
 //! when the console program reads raw input records (codex's TUI does), and in
@@ -96,7 +95,6 @@ pub fn encode_key(key: Key, mods: Modifiers, modes: Modes) -> Option<Vec<u8>> {
     // `CSI u`; the two are never mixed. The record path below (reachable only
     // with `win32_input`) wins when both are somehow set, because ConPTY's
     // console programs cannot read escaping sequences.
-    #[cfg(vt_ghostty_backend)]
     if !modes.win32_input && modes.kitty_keyboard != 0 {
         return crate::ghostty::keys::encode_key(key, mods, modes);
     }
@@ -837,7 +835,6 @@ mod tests {
 
     /// Kitty's protocol is the only thing that changes the encoding: a
     /// program that never sent `CSI > flags u` keeps the xterm bytes above.
-    #[cfg(vt_ghostty_backend)]
     mod kitty {
         use super::*;
 

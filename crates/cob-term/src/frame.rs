@@ -6,16 +6,13 @@
 //! writer to the terminal state.
 
 use crate::color::{Palette, Rgb};
-use alacritty_terminal::term::TermMode;
 
 /// Per-cell SGR attributes that affect painting.
 ///
 /// Only attributes the renderer must act on beyond colour live here. DIM,
-/// INVERSE and HIDDEN are intentionally absent: [`Palette::cell_colors`]
+/// INVERSE and HIDDEN are intentionally absent: the Ghostty style resolver
 /// already folds them into the final `fg`/`bg` of a [`FrameCell`], so carrying
 /// the flags would give the renderer a second way to apply them.
-///
-/// [`Palette::cell_colors`]: crate::Palette::cell_colors
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
     pub bold: bool,
@@ -140,9 +137,8 @@ pub struct Modes {
     /// Kitty keyboard protocol flags, pushed by the program with
     /// `CSI > flags u`. Zero keeps `encode_key` on its byte-for-byte xterm
     /// path; a non-zero value hands key encoding to the Ghostty key encoder
-    /// (`ghostty::keys`, `vt-ghostty` only), which is what disambiguates
-    /// Ctrl+I from Tab and Shift+Enter from Enter. The alacritty backend never
-    /// reports non-zero.
+    /// (`ghostty::keys`), which disambiguates Ctrl+I from Tab and Shift+Enter
+    /// from Enter.
     pub kitty_keyboard: u8,
     /// DECSET 9001: the program asked for Win32 input mode records. When set,
     /// non-ASCII text has to be encoded as `CSI Vk;Sc;Uc;Kd;Cs;Rc _` records;
@@ -152,29 +148,6 @@ pub struct Modes {
 }
 
 impl Modes {
-    pub fn from_term_mode(mode: TermMode) -> Self {
-        let mouse_mode = if mode.contains(TermMode::MOUSE_MOTION) {
-            MouseMode::Motion
-        } else if mode.contains(TermMode::MOUSE_DRAG) {
-            MouseMode::Drag
-        } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
-            MouseMode::Click
-        } else {
-            MouseMode::Off
-        };
-        Self {
-            app_cursor: mode.contains(TermMode::APP_CURSOR),
-            bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
-            mouse_mode,
-            sgr_mouse: mode.contains(TermMode::SGR_MOUSE),
-            alternate_screen: mode.contains(TermMode::ALT_SCREEN),
-            show_cursor: mode.contains(TermMode::SHOW_CURSOR),
-            focus_events: mode.contains(TermMode::FOCUS_IN_OUT),
-            win32_input: mode.contains(TermMode::WIN32_INPUT),
-            kitty_keyboard: 0,
-        }
-    }
-
     pub fn mouse_reporting(self) -> bool {
         self.mouse_mode != MouseMode::Off
     }

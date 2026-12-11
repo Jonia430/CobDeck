@@ -1,8 +1,5 @@
 //! Terminal colors and the default built-in palette.
 
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::vte::ansi::{Color, NamedColor};
-
 /// A plain 24-bit color. Deliberately independent from the GUI backend.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rgb {
@@ -91,76 +88,6 @@ impl Default for Palette {
 }
 
 impl Palette {
-    /// Resolve one cell's foreground/background, applying SGR attributes.
-    pub fn cell_colors(&self, fg: Color, bg: Color, flags: Flags) -> (Rgb, Rgb) {
-        let mut fg = self.resolve(fg, flags.contains(Flags::BOLD));
-        let mut bg = self.resolve(bg, false);
-
-        if flags.contains(Flags::DIM) {
-            fg = fg.mix(self.background, 0.35);
-        }
-        if flags.contains(Flags::INVERSE) {
-            std::mem::swap(&mut fg, &mut bg);
-        }
-        if flags.contains(Flags::HIDDEN) {
-            fg = bg;
-        }
-        (fg, bg)
-    }
-
-    /// Resolve a color, brightening ANSI 0-7 when bold is requested.
-    pub fn resolve(&self, color: Color, bold: bool) -> Rgb {
-        match color {
-            Color::Spec(rgb) => Rgb::new(rgb.r, rgb.g, rgb.b),
-            Color::Indexed(index) => {
-                let index = if bold && index < 8 { index + 8 } else { index };
-                self.indexed(index)
-            }
-            Color::Named(name) => self.named(name, bold),
-        }
-    }
-
-    fn named(&self, name: NamedColor, bold: bool) -> Rgb {
-        use NamedColor::*;
-        match name {
-            Foreground => {
-                if bold {
-                    self.bright_foreground
-                } else {
-                    self.foreground
-                }
-            }
-            Background => self.background,
-            Cursor => self.cursor,
-            Black => self.ansi[if bold { 8 } else { 0 }],
-            Red => self.ansi[if bold { 9 } else { 1 }],
-            Green => self.ansi[if bold { 10 } else { 2 }],
-            Yellow => self.ansi[if bold { 11 } else { 3 }],
-            Blue => self.ansi[if bold { 12 } else { 4 }],
-            Magenta => self.ansi[if bold { 13 } else { 5 }],
-            Cyan => self.ansi[if bold { 14 } else { 6 }],
-            White => self.ansi[if bold { 15 } else { 7 }],
-            BrightBlack => self.ansi[8],
-            BrightRed => self.ansi[9],
-            BrightGreen => self.ansi[10],
-            BrightYellow => self.ansi[11],
-            BrightBlue => self.ansi[12],
-            BrightMagenta => self.ansi[13],
-            BrightCyan => self.ansi[14],
-            BrightWhite => self.ansi[15],
-            BrightForeground => self.bright_foreground,
-            DimForeground => self.dim_foreground,
-            DimBlack => self.ansi[0].scale(0.66),
-            DimRed => self.ansi[1].scale(0.66),
-            DimGreen => self.ansi[2].scale(0.66),
-            DimYellow => self.ansi[3].scale(0.66),
-            DimBlue => self.ansi[4].scale(0.66),
-            DimMagenta => self.ansi[5].scale(0.66),
-            DimCyan => self.ansi[6].scale(0.66),
-            DimWhite => self.ansi[7].scale(0.66),
-        }
-    }
-
     /// Resolve an xterm 256-color index.
     pub fn indexed(&self, index: u8) -> Rgb {
         match index {
@@ -186,26 +113,14 @@ impl Palette {
 mod tests {
     use super::*;
 
-    /// DIM, INVERSE and HIDDEN have exactly one representation: the resolved
-    /// `fg`/`bg`. `FrameCell::style` deliberately carries none of them.
     #[test]
-    fn dim_inverse_and_hidden_are_resolved_into_the_cell_colors() {
+    fn indexed_colors_cover_the_ansi_cube_and_grayscale_ramp() {
         let palette = Palette::default();
-        let fg = Color::Named(NamedColor::Foreground);
-        let bg = Color::Named(NamedColor::Background);
-        let (plain_fg, plain_bg) = palette.cell_colors(fg, bg, Flags::empty());
-
-        let (dim_fg, dim_bg) = palette.cell_colors(fg, bg, Flags::DIM);
-        assert_ne!(dim_fg, plain_fg);
-        assert_eq!(dim_fg, plain_fg.mix(palette.background, 0.35));
-        assert_eq!(dim_bg, plain_bg);
-
-        let (inverse_fg, inverse_bg) = palette.cell_colors(fg, bg, Flags::INVERSE);
-        assert_eq!(inverse_fg, plain_bg);
-        assert_eq!(inverse_bg, plain_fg);
-
-        let (hidden_fg, hidden_bg) = palette.cell_colors(fg, bg, Flags::HIDDEN);
-        assert_eq!(hidden_fg, hidden_bg);
-        assert_ne!(hidden_fg, plain_fg);
+        assert_eq!(palette.indexed(1), palette.ansi[1]);
+        assert_eq!(palette.indexed(16), Rgb::new(0, 0, 0));
+        assert_eq!(palette.indexed(196), Rgb::new(255, 0, 0));
+        assert_eq!(palette.indexed(231), Rgb::new(255, 255, 255));
+        assert_eq!(palette.indexed(232), Rgb::new(8, 8, 8));
+        assert_eq!(palette.indexed(255), Rgb::new(238, 238, 238));
     }
 }

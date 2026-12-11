@@ -6,12 +6,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-[features]
-# Sessions use the product terminal backend unless the migration fallback is
-# explicitly selected in `cob-term`.
-default = ["vt-ghostty"]
-vt-ghostty = ["cob-term/vt-ghostty"]
-
 [dependencies]
 cob-brand.workspace = true
 cob-term.workspace = true

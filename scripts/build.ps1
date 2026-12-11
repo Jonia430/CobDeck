@@ -5,7 +5,6 @@
 #   .\scripts\build.ps1 -Release -Package # portable directory + zip
 #   .\scripts\build.ps1 -Run              # build and launch
 #   .\scripts\build.ps1 -Release -Sign    # build, then sign the exe
-#   .\scripts\build.ps1 -Alacritty        # force alacritty_terminal
 #
 # On feat/1.0-gpui-kit this builds apps/desktop-v1 (Cargo package
 # cobdeck-v1), while keeping the historical command names and switches.
@@ -16,17 +15,12 @@
 # target\dist\CobDeck-win64-<version>\CobDeck.exe plus a zip. The version
 # comes from [workspace.package] in Cargo.toml.
 #
-# libghostty-vt is the Cargo default. -Alacritty selects the temporary
-# migration fallback; -Ghostty is accepted for compatibility.
-
 param(
     [switch]$Release,
     [switch]$Run,
     [switch]$Sign,
     [switch]$SelfSigned,
-    [switch]$Package,
-    [switch]$Ghostty,
-    [switch]$Alacritty
+    [switch]$Package
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,16 +30,10 @@ Set-Location $root
 if ($Package -and -not $Release) {
     throw '-Package requires -Release.'
 }
-if ($Ghostty -and $Alacritty) {
-    throw '-Ghostty and -Alacritty are mutually exclusive; libghostty-vt is the default.'
-}
 if ($Release -and (-not $env:GPUI_FXC_PATH -or -not (Test-Path $env:GPUI_FXC_PATH))) {
     throw 'release builds need fxc.exe or the fxc shim at target\tools\fxc.exe. Run .\scripts\build.ps1 -Release again after fixing the shim build.'
 }
 
-$useGhostty = -not $Alacritty
-$env:COBDECK_TERM_BACKEND = if ($useGhostty) { 'ghostty' } else { 'alacritty' }
-if ($useGhostty) { Assert-GhosttyCargoDefault }
 $profileName = if ($Release) { 'release' } else { 'debug' }
 $exeDir = Join-Path $root "target\$profileName"
 $binary = Join-Path $exeDir 'cobdeck-v1.exe'
@@ -140,11 +128,9 @@ if ($Package) {
     Copy-Item (Join-Path $root 'vendor\conpty\1.25.261109001\LICENSE') (
         Join-Path $licenses 'conpty.txt'
     )
-    if ($useGhostty) {
-        Copy-Item (Join-Path $root 'vendor\libghostty-vt\1.0.1\x86_64-windows-gnu\LICENSE') (
-            Join-Path $licenses 'libghostty-vt.txt'
-        )
-    }
+    Copy-Item (Join-Path $root 'vendor\libghostty-vt\1.0.1\x86_64-windows-gnu\LICENSE') (
+        Join-Path $licenses 'libghostty-vt.txt'
+    )
 
     $notices = @"
 CobDeck $version for Windows x64
@@ -171,13 +157,11 @@ Optional integrations:
 The executable is unsigned. Windows SmartScreen may warn when opening a newly
 downloaded copy.
 "@
-    if ($useGhostty) {
-        $notices += @"
+    $notices += @"
 
 This build uses the libghostty-vt terminal kernel.
 libghostty-vt is MIT licensed; see LICENSES\libghostty-vt.txt.
 "@
-    }
     Set-Content -Path (Join-Path $dist 'PORTABLE.txt') -Value $notices -Encoding utf8
 
     Compress-Archive -Path (Join-Path $dist '*') -DestinationPath $zip

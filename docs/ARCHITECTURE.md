@@ -23,7 +23,7 @@ crates/cob-session  (actor, threads)
    └── StreamPeer ◄──── cob-ssh (russh + tokio)
    ▼
 crates/cob-term  (pure)
-   alacritty_terminal VT + grid + reflow
+   libghostty-vt VT + grid + reflow
 ```
 
 - `cob-term` 不依赖 GPUI、不依赖 PTY/SSH，可单测。
@@ -75,8 +75,6 @@ UI 每帧:  Resize{cols,rows} → 命令队列（只保留最新 pending）
 actor tick:
   1. 先消化已经到达的旧尺寸输出（最多 512 KiB）
   2. 未 HoldResize 时应用最新 pending：terminal.resize(cols, rows) → 网格 reflow
-     （本地与 SSH 共用 vendored alacritty 的顶部折行锚定，见
-      vendor/alacritty_terminal/PATCHES.md）
   3. terminal.resize 改变了尺寸 → pending_sync = true
   4. 尺寸稳定 150ms 且未 HoldPty → backend.resize(clamp(cols,20), rows)
      成功后 note_pty_resize()；程序 repaint 安静后 settle_post_resize_repaint()
@@ -226,7 +224,7 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 ## 后续扩展点
 
 - **split pane**：布局树放在 `apps/desktop`，每个 pane 仍是一个独立 `TerminalView` + `SessionHandle`；终端层不需要改。
-- **选择/搜索**：在 `cob-term` 里基于 `alacritty_terminal` 的 selection API 生成选区，Frame 增加 selection 字段。
+- **选择/搜索**：在 `cob-term` 里基于 libghostty-vt 的 selection/search API 生成结果，Frame 增加 selection 字段。
 - **Agent 状态**：actor 每 100ms 从同一个 `Terminal` 读取可见屏幕（`visible_lines`），连同 OSC 7501/133 一起交给 `cob-agent::StatusTracker`。运行中客户端版本来自本地或 SSH 的 `--version` 探测；同一 Agent 可有多份 TOML，按精确版本、semver 范围、通用清单依次选择。没有适用 manifest 时进入 `Unknown`，不会套用不匹配版本或伪装成 Idle。用户 override 每秒递归检查并在约 1 秒内热重载，规则变化会强制重新评估当前屏幕。判定顺序是集成上报 → 可见审批 UI → 适用屏幕清单 → 通用启发式；状态只作为 `SessionEvent` 发布，不复制网格、不影响 VT。
 - **文件树/编辑器/Git**：直接走本地文件系统或 SFTP，不需要 PTY 通道。
 - **替换终端内核**：`cob-term` 的公开 API 是 `feed/resize/frame`，可以在不改 UI 的情况下换成 Ghostty 的 `libghostty-vt`（评估与计划见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)）。

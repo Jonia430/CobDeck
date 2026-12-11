@@ -2275,18 +2275,10 @@ impl CobDeckApp {
                 "Windows 10 22H2 / Windows 11（x64）· Direct3D 11 显卡驱动",
             ))
             .into_any_element();
-        // Which VT kernel this build linked, so a bug report says it without
-        // asking the user to read the build flags. The const comes from the
-        // build script, so a target that could not link libghostty-vt reports
-        // alacritty even though the feature was requested.
-        let kernel = if cob_term::GHOSTTY_BACKEND {
-            self.tr(
-                "libghostty-vt 1.0.1 (MIT, experimental)",
-                "libghostty-vt 1.0.1（MIT，实验）",
-            )
-        } else {
-            self.tr("alacritty_terminal 0.26", "alacritty_terminal 0.26")
-        };
+        let kernel = self.tr(
+            "libghostty-vt 1.0.1 (MIT, experimental)",
+            "libghostty-vt 1.0.1（MIT，实验）",
+        );
         let rows = vec![
             settings_row(
                 theme,

@@ -35,7 +35,6 @@ version = "0.2.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.90"
-authors = ["CobDeck contributors"]
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -51,7 +50,6 @@ async-channel = "2.5"
 parking_lot = "0.12"
 log = "0.4"
 env_logger = "0.11"
-alacritty_terminal = "0.26"
 portable-pty = "0.9"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "fs"] }
 russh = { version = "0.64", default-features = false, features = ["ring", "rsa", "flate2"] }
@@ -96,14 +94,6 @@ cob-search = { path = "crates/cob-search" }
 cob-remote = { path = "crates/cob-remote" }
 cob-secret = { path = "crates/cob-secret" }
 cob-connections = { path = "crates/cob-connections" }
-
-[patch.crates-io]
-# CobDeck keeps the wrapped cursor line visible while narrowing a pane. The
-# upstream 0.26 reflow anchors the line end to the old screen row, pushing the
-# prompt prefix into scrollback. Keep the fork limited to that resize policy so
-# it can be removed once upstream exposes the same behavior. The delta and the
-# reapply/verify steps live in vendor/alacritty_terminal/PATCHES.md.
-alacritty_terminal = { path = "vendor/alacritty_terminal" }
 
 [profile.dev]
 opt-level = 1

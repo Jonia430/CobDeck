@@ -4,7 +4,7 @@
 
 ## 终端内核支持矩阵
 
-libghostty-vt 是唯一默认终端内核；alacritty_terminal 只作为删除前的临时迁移逃生口。
+libghostty-vt 是唯一终端内核。
 
 | 目标 | 发布支持 | 开发构建 | libghostty-vt 来源 |
 | --- | --- | --- | --- |
@@ -13,10 +13,9 @@ libghostty-vt 是唯一默认终端内核；alacritty_terminal 只作为删除�
 | Linux x86_64 | 暂不发布 | 条件支持，需自备兼容库和 GPUI 图形依赖 | `COBDECK_GHOSTTY_LIB_DIR` |
 | macOS | 暂不发布 | 条件支持，需自备兼容库 | `COBDECK_GHOSTTY_LIB_DIR` |
 
-缺少所需原生库时，构建会直接失败并打印目标三元组与配置方法，不再静默回退。
-临时验证旧内核时显式设置 `COBDECK_TERM_BACKEND=alacritty`；该开关会随第 5 步删除。
+缺少所需原生库时，构建会直接失败并打印目标三元组与配置方法，没有回退内核。
 `.github/workflows/terminal-kernel.yml` 在 Windows GNU 上验证 vendored Ghostty 库、
-终端核心、Frame 渲染器和 session/PTY；库缺失或默认 feature 被改回 alacritty 时 CI 会失败。
+终端核心、Frame 渲染器和 session/PTY；库缺失时 CI 会失败。
 
 ## Windows（推荐：Rust GNU，无需 Visual Studio）
 
@@ -134,10 +133,8 @@ cargo test --workspace
 - `reflow_keeps_content_exactly_once`：300 行编号内容，连续 80→31→120→72 列 resize，每个编号恰好出现一次；
 - `interleaved_resize_during_flood_never_duplicates`：8 个不同宽度，每轮 80 行输出后立即 resize，640 个编号全部恰好一次。
 
-`Cargo.toml` 通过 `[patch.crates-io]` 使用 `vendor/alacritty_terminal`（0.26.0
-的窄补丁，见该目录的 `PATCHES.md`）。它不是 workspace 成员，因此它的行为由
-`cob-term` 的 resize/reveal 测试覆盖；升级 `alacritty_terminal` 时必须重新应用
-补丁并按 `PATCHES.md` 的验证命令跑一遍。
+终端核心直接链接 vendored libghostty-vt，不使用 Cargo 依赖补丁。升级原生库后
+应重新运行 `cob-term` 的 reflow、resize 和协议契约测试。
 
 ### 真实窗口冒烟与帧预算
 
@@ -192,20 +189,18 @@ cargo test --workspace
 
 `conpty.dll` / `OpenConsole.exe` 是微软官方的 ConPTY 主机（`Microsoft.Windows.Console.ConPTY` 1.25.261109001，MIT，微软签名；见 `vendor/conpty/`）。`portable-pty` 会优先加载 exe 同目录的 `conpty.dll`。必须带这两个文件的原因：**系统内置的 ConPTY 不转发“程序隐藏光标之后的光标移动”**，而 Claude Code / Codex 这类 agent TUI 会先隐藏真实光标、再把它移到输入框插入点——用系统 ConPTY 时终端永远收不到那个位置，输入法合成文本和候选框就停在上一帧末尾（输入框最后的位置）。实测字节流：系统 ConPTY 在 `ESC[?25l` 之后不再输出 `CUP`，OpenConsole 版本会输出。`scripts/build.ps1` / `dev.ps1` 会把这两个文件复制到构建产物旁边；不使用这些脚本的裸 `cargo run` 仍会回落到系统 ConPTY（输入法锚点问题依旧存在）。
 
-终端内核与迁移回退：
+终端内核：
 
 ```powershell
-.\scripts\build.ps1                       # 默认内核（libghostty-vt）
-.\scripts\build.ps1 -Alacritty            # 旧的 alacritty_terminal 内核
-.\scripts\build.ps1 -Release -Package     # 打包默认内核 + MIT 声明
-.\scripts\run.ps1                         # 构建并启动（默认内核）
-.\scripts\dev.ps1                         # 增量构建并启动（默认内核）
-.\scripts\test.ps1                        # 整个 workspace 用默认内核跑测试
-.\scripts\test.ps1 -Alacritty             # 整个 workspace 用旧后端跑测试
-.\scripts\test.ps1 -Package cob-term      # 单包默认使用 Ghostty
+.\scripts\build.ps1                       # 构建（libghostty-vt）
+.\scripts\build.ps1 -Release -Package     # 打包 + MIT 声明
+.\scripts\run.ps1                         # 构建并启动
+.\scripts\dev.ps1                         # 增量构建并启动
+.\scripts\test.ps1                        # 整个 workspace 跑测试
+.\scripts\test.ps1 -Package cob-term      # 单包测试
 ```
 
-`vendor/libghostty-vt/1.0.1/x86_64-windows-gnu/` 是官方预编译的 Windows GNU 静态库（MIT，`SHA256SUMS` 锁定）。`cob-term` 与 `cob-session` 的默认 feature 已经启用 Ghostty，所以裸 `cargo build/test/run` 与脚本走同一后端；发布脚本复制 `LICENSES\libghostty-vt.txt` 并在 `PORTABLE.txt` 中注明。`-Alacritty` 设置 `COBDECK_TERM_BACKEND=alacritty`，仅用于第 5 步前的迁移验证。其他目标缺少库时构建失败；通过 Zig 构建库并设置 `COBDECK_GHOSTTY_LIB_DIR` 后继续。背景与已知差距见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)、[LIBGHOSTTY-VT-TODO.md](LIBGHOSTTY-VT-TODO.md)。
+`vendor/libghostty-vt/1.0.1/x86_64-windows-gnu/` 是官方预编译的 Windows GNU 静态库（MIT，`SHA256SUMS` 锁定）。裸 `cargo build/test/run` 与脚本始终使用这一内核；发布脚本复制 `LICENSES\libghostty-vt.txt` 并在 `PORTABLE.txt` 中注明。其他目标缺少库时构建失败；通过 Zig 构建库并设置 `COBDECK_GHOSTTY_LIB_DIR` 后继续。背景与已知差距见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)、[LIBGHOSTTY-VT-TODO.md](LIBGHOSTTY-VT-TODO.md)。
 
 `-Package` 会调用 `scripts/verify-portable.ps1` 检查导入表：只允许 Windows 10/11 自带的系统 DLL，出现 `libgcc_s_seh-1.dll`、`libstdc++-6.dll`、`libwinpthread-1.dll`、`VCRUNTIME140.dll` 等非系统依赖时直接失败；同时检查 exe 中没有泄漏 `src/platform/windows/shaders.hlsl` 构建路径。`conpty.dll` 是运行时按名字加载的（不在导入表里），由发布脚本单独复制。目标机器只需要 Windows 10/11 x64 和可用的 Direct3D 11 显卡驱动，不需要安装 VC++ 运行库、.NET、WebView2、MinGW 运行时或本项目的构建输出。可选工具只有 `git.exe`（GIT 面板）和 PowerShell/CMD（本地 shell）。
 

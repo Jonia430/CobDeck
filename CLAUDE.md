@@ -30,7 +30,7 @@ powershell -ExecutionPolicy Bypass -File ./scripts/sign.ps1 -SelfSigned # sign a
 
 The scripts set up MinGW (`PATH`, `CC`, `DLLTOOL`), redirect `TEMP` into `target\tmp`, and copy `libktmw32.a` into the GNU sysroot. Plain `cargo run` on Windows GNU will fail without that environment. With the MSVC toolchain, or on Linux/macOS, plain `cargo run -p cobdeck` works.
 
-The terminal kernel is `libghostty-vt` by default in `cob-term` and `cob-session`; ordinary `cargo build/test/run` must not depend on a script passing `vt-ghostty`. `scripts/build.ps1 -Alacritty` / `scripts/test.ps1 -Alacritty` set `COBDECK_TERM_BACKEND=alacritty` for temporary migration verification. The official release target is Windows GNU x64 with the vendored library. MSVC, Linux and macOS require `COBDECK_GHOSTTY_LIB_DIR` and a compatible build; a missing library is a hard build error, never a silent fallback. On Linux the GPUI X11/Wayland dev libraries are required, the lockfile pins `libc` 0.2.189 (do not `cargo update` it), and small-memory machines need `CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0` or `rustc` gets OOM-killed.
+The terminal kernel is `libghostty-vt` in `cob-term`; there is no backend feature, environment switch or fallback kernel. The official release target is Windows GNU x64 with the vendored library. MSVC, Linux and macOS require `COBDECK_GHOSTTY_LIB_DIR` and a compatible build; a missing library is a hard build error. On Linux the GPUI X11/Wayland dev libraries are required, the lockfile pins `libc` 0.2.189 (do not `cargo update` it), and small-memory machines need `CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0` or `rustc` gets OOM-killed.
 
 Logs go to `cobdeck.log` in the state directory: a repository build writes `target\debug\.cobdeck\cobdeck.log`, and an install whose program directory is not writable falls back to `%LOCALAPPDATA%\cobdeck\cobdeck.log`.
 
@@ -39,7 +39,6 @@ Tests:
 ```powershell
 powershell -ExecutionPolicy Bypass -File ./scripts/test.ps1                    # cargo test --workspace
 powershell -ExecutionPolicy Bypass -File ./scripts/test.ps1 -Package cob-term
-powershell -ExecutionPolicy Bypass -File ./scripts/test.ps1 -Alacritty         # test the alacritty_terminal kernel
 cargo test -p cob-term                                                         # pure crate, no Windows env needed
 cargo test -p cob-term reflow_keeps_content_exactly_once                       # single test (runs in both kernels)
 cargo test -p cob-session                                                      # real PTY + agent attribution
@@ -77,10 +76,10 @@ crates/cob-session
         ▼
 crates/cob-term
   pure VT/grid/scrollback/frame snapshot + key/mouse encoding
-  (libghostty-vt kernel by default; alacritty_terminal fallback)
+  (libghostty-vt kernel)
 ```
 
-The two kernels live side by side under `crates/cob-term/src/` (`terminal.rs` for the temporary alacritty migration fallback, `ghostty/` for the default libghostty-vt backend), cfg-gated behind the same `Terminal` API. Build-time kernel selection is in `crates/cob-term/build.rs`; both implementations carry the reflow/flood regression tests until the fallback is removed. Ghostty is requested by default and a requested-but-missing native library fails the build, so anything that reports or branches on the kernel must read `cob_term::GHOSTTY_BACKEND`, never `cfg!(feature = "vt-ghostty")`.
+The terminal kernel lives under `crates/cob-term/src/ghostty/`; `build.rs` links the platform-specific libghostty-vt archive and a missing native library fails the build. There is one `Terminal` implementation, so code must not branch on a backend identity or select one with Cargo features.
 
 `cob-term` must not depend on GPUI, PTY or SSH. `cob-session` must not depend on GPUI. `cob-ssh` must not know about windows. `cob-theme` is display data and must not depend on GPUI; `cob-term` / `cob-session` / `cob-ssh` / `cob-git` must never depend on `cob-theme` (`scripts/check-layers.ps1` enforces both). Terminal presentation is shared: `crates/cob-xterm` owns `TerminalElement`, the frame paint cache and the GPUI terminal view; both desktop shells consume it, and it must not know either app's state. Most other crates are pure, testable domain logic: `cob-layout` (tabs/recursive splits), `cob-workspace` (workspace list, sidebar groups + `state.json`), `cob-fs` (workspace-scoped files), `cob-fsops` (shared local/SFTP mutation + save decisions), `cob-git`, `cob-gitcmd` (local/SSH Git command construction + path/revision validation), `cob-scm` (SCM sections/resources/view model), `cob-explorer` (lazy tree, nesting, globs), `cob-search`, `cob-remote` (SFTP FS), `cob-history` (shell command history + single-command suggestion model), `cob-theme` (built-in palettes as display data; no `gpui`), `cob-config`, `cob-connections`, `cob-secret`, `cob-agent` (catalog, process attribution, screen manifests, status machine), `cob-brand`, `cob-persist` (atomic JSON writes).
 
@@ -204,7 +203,7 @@ Agent attribution is **process-only** — typed commands never create an agent. 
 - `docs/AGENT-OSC7501.md` — **planned, not implemented**: aligning the OSC 7501 parser with Program Status Protocol rev 0.4 (records by id, kinds, progress, query reply, OSC 9;4), the ELYTerminal comparison and the P0–P2 implementation plan.
 - `docs/VSCODE-PARITY.md` — Explorer / editor / search / SCM alignment design, phase plan and REA evidence.
 - `docs/VSCODE-PARITY-TODO.md` — remaining Explorer / SCM / search / editor work plus terminal quality (P8), prioritized.
-- `docs/LIBGHOSTTY-VT.md` — libghostty-vt 换核的评估与 S0 实测；`docs/LIBGHOSTTY-VT-TODO.md` — 待验证与未完成清单（已合入 master；`vt-ghostty` 现在是默认内核，无 vendored 库的目标构建时回退 alacritty，`-Alacritty` 可显式切回）。
+- `docs/LIBGHOSTTY-VT.md` — libghostty-vt 换核的评估与实测；`docs/LIBGHOSTTY-VT-TODO.md` — 待验证与未完成清单（libghostty-vt 是唯一内核）。
 - `docs/CODE-REVIEW-2026-11-01.md` — the 2026-11-01 review, the per-finding verdicts and fix status, and §9.7's done/todo overview (encapsulation Phase 3, performance backlog, remaining P1 IDs). Update it when picking up one of those items.
 - `docs/PERF-AUDIT-2026-11-10.md` — software-render (WARP) cost audit with per-finding IDs and status; `docs/PERF-NO-GPU-2026-11-12.md` — measured frame-cost fixes and the splitter-drag attribution; `docs/PERF-VERIFY.md` — the manual visual-verification checklist (use `COBDECK_FORCE_SOFTWARE=1`).
 - `docs/SSH-CONNECTION-REUSE.md` — **proposal only, not implemented**: one re-connectable transport per remote window instead of one full SSH connection per shell pane. The current code still builds a connection per tab/split, and that shape is what keeps `probe_agent`/`probe_shell_cwd` correct.

@@ -6,15 +6,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-[features]
-# libghostty-vt is the product backend. The alacritty kernel remains available
-# only as an explicit migration fallback via `COBDECK_TERM_BACKEND=alacritty`.
-default = ["vt-ghostty"]
-vt-ghostty = []
-
 [dependencies]
-alacritty_terminal.workspace = true
-parking_lot.workspace = true
 cob-brand.workspace = true
 
 [dev-dependencies]
