@@ -349,6 +349,9 @@ struct PersistedPrefs {
     /// Release host used by the startup and manual update checks.
     #[serde(default)]
     update_source: UpdateSource,
+    /// Whether the app checks the selected release host during startup.
+    #[serde(default = "default_true")]
+    auto_check_updates: bool,
     /// The windowed size the last run left; `None` before the first save.
     #[serde(default)]
     window_width: Option<f32>,
@@ -432,6 +435,7 @@ impl Default for PersistedPrefs {
             language: default_language(),
             sidebar_workspaces_ratio: default_sidebar_workspaces_ratio(),
             update_source: UpdateSource::default(),
+            auto_check_updates: true,
             window_width: None,
             window_height: None,
         }
@@ -482,6 +486,8 @@ pub struct Prefs {
     pub sidebar_workspaces_ratio: f32,
     /// Release host used for version checks.
     pub update_source: UpdateSource,
+    /// Whether the app checks for updates during startup.
+    pub auto_check_updates: bool,
     /// The windowed size the last run left; `None` before the first save.
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
@@ -514,6 +520,7 @@ impl Default for Prefs {
             language: default_language(),
             sidebar_workspaces_ratio: default_sidebar_workspaces_ratio(),
             update_source: UpdateSource::default(),
+            auto_check_updates: true,
             window_width: None,
             window_height: None,
         }
@@ -819,6 +826,7 @@ fn load() -> Prefs {
             .sidebar_workspaces_ratio
             .clamp(MIN_SIDEBAR_WORKSPACES_RATIO, MAX_SIDEBAR_WORKSPACES_RATIO),
         update_source: persisted.update_source,
+        auto_check_updates: persisted.auto_check_updates,
         window_width: persisted
             .window_width
             .filter(|size| size.is_finite() && *size > 0.0),
@@ -865,6 +873,7 @@ fn save(prefs: &Prefs) {
         language: prefs.language.clone(),
         sidebar_workspaces_ratio: prefs.sidebar_workspaces_ratio,
         update_source: prefs.update_source,
+        auto_check_updates: prefs.auto_check_updates,
         window_width: prefs.window_width,
         window_height: prefs.window_height,
     };
@@ -1044,6 +1053,17 @@ mod tests {
         let persisted: PersistedPrefs =
             serde_json::from_str(r#"{"update_source":"github"}"#).unwrap();
         assert_eq!(persisted.update_source, UpdateSource::Github);
+    }
+
+    #[test]
+    fn automatic_update_checks_default_to_enabled() {
+        let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
+        assert!(persisted.auto_check_updates);
+        assert!(Prefs::default().auto_check_updates);
+
+        let persisted: PersistedPrefs =
+            serde_json::from_str(r#"{"auto_check_updates":false}"#).unwrap();
+        assert!(!persisted.auto_check_updates);
     }
 
     #[test]

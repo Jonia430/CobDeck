@@ -1387,6 +1387,9 @@ _version: 2
 "检查更新":
   en: "Check for updates"
   zh-CN: "检查更新"
+"自动检查更新":
+  en: "Check for updates automatically"
+  zh-CN: "自动检查更新"
 "关于":
   en: "About"
   zh-CN: "关于"
@@ -1510,6 +1513,15 @@ _version: 2
 "版本 {version} 下载完成":
   en: "Version {version} downloaded"
   zh-CN: "版本 {version} 下载完成"
+"关闭并安装":
+  en: "Close and install"
+  zh-CN: "关闭并安装"
+"不保存并安装":
+  en: "Discard and install"
+  zh-CN: "不保存并安装"
+"无法启动更新安装程序":
+  en: "Could not start the update installer"
+  zh-CN: "无法启动更新安装程序"
 "版本 {version} 下载失败":
   en: "Version {version} failed to download"
   zh-CN: "版本 {version} 下载失败"

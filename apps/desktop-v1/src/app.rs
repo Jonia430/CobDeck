@@ -3589,6 +3589,8 @@ pub struct DeckApp {
     /// The native window close was blocked while the unsaved-buffer
     /// confirmation is open.
     pending_window_close: bool,
+    /// Downloaded installer waiting for unsaved changes to be resolved.
+    pending_install: Option<PathBuf>,
     /// The window's first SSH shell, consumed by the active workspace's first
     /// restored pane (or by a new tab when the layout is empty).
     pending_session: Option<SshSession>,
@@ -4923,6 +4925,7 @@ impl DeckApp {
             git_generation: 0,
             pending_close: None,
             pending_window_close: false,
+            pending_install: None,
             pending_session: None,
             _search_sub: search_sub,
             _add_ws_sub: None,
@@ -4949,7 +4952,9 @@ impl DeckApp {
             });
         }));
         app.install_close_guard(window, cx);
-        app.check_updates(window, false, cx);
+        if cx.global::<Prefs>().auto_check_updates {
+            app.check_updates(window, false, cx);
+        }
         app
     }
 
@@ -5036,6 +5041,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let body = window_close_message(&titles);
+        let installing = self.pending_install.is_some();
         let last_window = cx.windows().len() <= 1;
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, _cx| {
@@ -5057,18 +5063,35 @@ impl DeckApp {
                         .child(
                             Button::new("v1-window-close-discard")
                                 .danger()
-                                .label(tr("不保存并退出"))
+                                .label(if installing {
+                                    tr("不保存并安装")
+                                } else {
+                                    tr("不保存并退出")
+                                })
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
-                                    let _ = discard.update(cx, |this, cx| {
-                                        this.kill_all_sessions(cx);
-                                    });
-                                    window.defer(cx, move |window, cx| {
-                                        window.remove_window();
-                                        if last_window {
-                                            cx.quit();
-                                        }
-                                    });
+                                    let pending_install = discard
+                                        .update(cx, |this, _| {
+                                            this.pending_window_close = false;
+                                            this.pending_install.take()
+                                        })
+                                        .ok()
+                                        .flatten();
+                                    if let Some(path) = pending_install {
+                                        let _ = discard.update(cx, |this, cx| {
+                                            this.launch_downloaded_update(path, window, cx);
+                                        });
+                                    } else {
+                                        let _ = discard.update(cx, |this, cx| {
+                                            this.kill_all_sessions(cx);
+                                        });
+                                        window.defer(cx, move |window, cx| {
+                                            window.remove_window();
+                                            if last_window {
+                                                cx.quit();
+                                            }
+                                        });
+                                    }
                                 }),
                         ),
                 )
@@ -5076,6 +5099,7 @@ impl DeckApp {
                     let _ = view.update(cx, |this, cx| {
                         if this.pending_window_close {
                             this.pending_window_close = false;
+                            this.pending_install = None;
                             cx.notify();
                         }
                     });
@@ -10177,6 +10201,50 @@ impl DeckApp {
         self.update_download_generation = self.update_download_generation.wrapping_add(1);
         self.update_download = UpdateDownload::Cancelled { version };
         cx.notify();
+    }
+
+    fn install_downloaded_update(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let titles = self.dirty_editor_titles(cx);
+        if titles.is_empty() {
+            self.launch_downloaded_update(path, window, cx);
+            return;
+        }
+
+        self.pending_install = Some(path);
+        self.pending_window_close = true;
+        window.close_dialog(cx);
+        let view = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.confirm_window_close(titles, window, cx);
+            });
+        });
+    }
+
+    fn launch_downloaded_update(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_install = None;
+        self.pending_window_close = false;
+        match crate::platform::launch_file(&path) {
+            Ok(()) => {
+                self.kill_all_sessions(cx);
+                cx.quit();
+            }
+            Err(error) => {
+                log::warn!("launch update installer {}: {error}", path.display());
+                window.push_notification(Notification::error(tr("无法启动更新安装程序")), cx);
+                cx.notify();
+            }
+        }
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -15539,6 +15607,7 @@ fn software_update_item(
                 let _ = check_app.update(cx, |this, cx| this.check_updates(window, true, cx));
             });
         let current_source = cx.global::<Prefs>().update_source;
+        let auto_check_updates = cx.global::<Prefs>().auto_check_updates;
         let source_app = app.clone();
         let source_button = Button::new("v1-update-source")
             .outline()
@@ -15611,6 +15680,27 @@ fn software_update_item(
                                 .text_color(cx.theme().muted_foreground),
                         )
                         .child(source_button),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            Label::new(tr("自动检查更新"))
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            Checkbox::new("v1-auto-check-updates")
+                                .checked(auto_check_updates)
+                                .on_click(|checked: &bool, _, cx| {
+                                    prefs::update(cx, |prefs| {
+                                        prefs.auto_check_updates = *checked;
+                                    });
+                                }),
+                        ),
                 ),
         );
 
@@ -15751,20 +15841,35 @@ fn update_available_card(
                 )
                 .into_any_element()
         }
-        UpdateDownload::Downloaded { version, path } => v_flex()
-            .gap_1()
-            .child(
-                Label::new(tr_args("版本 {version} 下载完成", &[("version", version)]))
-                    .text_sm()
-                    .text_color(cx.theme().success),
-            )
-            .child(
-                Label::new(path.display().to_string())
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .truncate(),
-            )
-            .into_any_element(),
+        UpdateDownload::Downloaded { version, path } => {
+            let install_app = app.clone();
+            let install_path = path.clone();
+            v_flex()
+                .gap_2()
+                .child(
+                    Label::new(tr_args("版本 {version} 下载完成", &[("version", version)]))
+                        .text_sm()
+                        .text_color(cx.theme().success),
+                )
+                .child(
+                    Label::new(path.display().to_string())
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .truncate(),
+                )
+                .child(
+                    Button::new("v1-install-downloaded-update")
+                        .primary()
+                        .label(tr("关闭并安装"))
+                        .on_click(move |_, window, cx| {
+                            let path = install_path.clone();
+                            let _ = install_app.update(cx, |this, cx| {
+                                this.install_downloaded_update(path, window, cx);
+                            });
+                        }),
+                )
+                .into_any_element()
+        }
         UpdateDownload::Failed { version } => h_flex()
             .items_center()
             .gap_3()
