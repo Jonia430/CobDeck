@@ -45,8 +45,6 @@ pub(crate) struct FilesToolData {
     /// The window's file clipboard, so Paste is disabled when it holds a path
     /// from another backend.
     pub clipboard: Option<FileClipboard>,
-    /// The label of the newest undoable mutation, if any.
-    pub undo_label: Option<SharedString>,
     /// This workspace's backend is SFTP; drags and clipboard entries from the
     /// other backend are refused by the shell.
     pub remote: bool,
@@ -411,7 +409,6 @@ impl ToolPanel {
         let tree = data.tree.clone();
         let remote = data.remote;
         let clipboard = data.clipboard.clone();
-        let undo_label = data.undo_label.clone();
         let show_hidden = data.show_hidden;
         let git = FilesGitIndex::new(&data.git);
 
@@ -422,31 +419,6 @@ impl ToolPanel {
         let row_ws = ws_id.clone();
         let menu_weak = weak.clone();
         let menu_ws = ws_id.clone();
-
-        let undo_button = undo_label.map(|label| {
-            let weak = weak.clone();
-            let ws = ws_id.clone();
-            h_flex()
-                .px_2()
-                .py_1()
-                .child(
-                    Button::new("v1-files-undo")
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(gpui_kit::assets::IconName::Undo2))
-                        .label(tr_args("撤销：{label}", &[("label", label.to_string())]))
-                        .on_click(move |_, window, cx| {
-                            let weak = weak.clone();
-                            let ws = ws.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.undo_file_op(&ws, window, cx);
-                                });
-                            });
-                        }),
-                )
-                .into_any_element()
-        });
 
         let tree_element = Tree::new(
             &tree,
@@ -789,7 +761,6 @@ impl ToolPanel {
 
         v_flex()
             .size_full()
-            .children(undo_button)
             .child(div().flex_1().min_h_0().py_2().child(tree_element))
             .into_any_element()
     }
