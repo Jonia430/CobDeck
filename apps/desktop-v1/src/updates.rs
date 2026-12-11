@@ -13,9 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
-pub const GITHUB_REPOSITORY: &str = "https://github.com/Jonia430/CobDeck/releases";
-pub const GITEE_REPOSITORY: &str = "https://gitee.com/jonia430/cob-deck/releases";
+pub const GITHUB_REPOSITORY: &str = "https://github.com/Jonia430/CobDeck";
+pub const GITEE_REPOSITORY: &str = "https://gitee.com/jonia430/cob-deck";
 
+const GITHUB_RELEASES_PAGE: &str = "https://github.com/Jonia430/CobDeck/releases";
+const GITEE_RELEASES_PAGE: &str = "https://gitee.com/jonia430/cob-deck/releases";
 const GITHUB_LATEST_RELEASE: &str = "https://api.github.com/repos/Jonia430/CobDeck/releases/latest";
 const GITHUB_RELEASES: &str = "https://api.github.com/repos/Jonia430/CobDeck/releases?per_page=10";
 const GITEE_LATEST_RELEASE: &str =
@@ -45,10 +47,10 @@ pub enum UpdateSource {
 }
 
 impl UpdateSource {
-    pub const fn repository_url(self) -> &'static str {
+    fn release_page_url(self) -> &'static str {
         match self {
-            Self::Github => GITHUB_REPOSITORY,
-            Self::Gitee => GITEE_REPOSITORY,
+            Self::Github => GITHUB_RELEASES_PAGE,
+            Self::Gitee => GITEE_RELEASES_PAGE,
         }
     }
 
@@ -118,7 +120,6 @@ pub enum UpdateDownload {
     #[default]
     Idle,
     Downloading {
-        version: String,
         progress: u8,
         cancel: Cancellation,
     },
@@ -127,9 +128,6 @@ pub enum UpdateDownload {
         path: PathBuf,
     },
     Failed {
-        version: String,
-    },
-    Cancelled {
         version: String,
     },
 }
@@ -252,7 +250,7 @@ fn parse_release(source: UpdateSource, body: &[u8]) -> Result<ReleaseInfo, Strin
         .get("html_url")
         .and_then(Value::as_str)
         .filter(|url| !url.trim().is_empty())
-        .unwrap_or(source.repository_url())
+        .unwrap_or(source.release_page_url())
         .to_string();
     let asset = release
         .get("assets")

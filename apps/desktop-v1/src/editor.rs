@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use cob_fs::{FileContent, FsError, WriteResult};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::input::{Rope, RopeExt};
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::Theme;
 use gpui_kit::component::highlighter::{GrammarConfig, LanguageRegistry};
@@ -382,6 +383,24 @@ impl EditorPane {
         }
     }
 
+    /// Move the caret to the start of a one-based line and reveal it.
+    ///
+    /// Setting the selection on a rendered editor also scrolls the line into
+    /// view. For a newly opened tab this selection is applied before its first
+    /// layout, which makes that layout reveal the requested line.
+    pub(crate) fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        if line == 0 || self.image || self.binary {
+            return;
+        }
+        let offset = {
+            let state = self.state.read(cx);
+            line_start_offset(state.text(), line)
+        };
+        self.state.update(cx, |state, cx| {
+            state.set_selected_range(offset..offset, cx);
+        });
+    }
+
     /// Toggle the rendered Markdown view. Files without Markdown handling
     /// leave the shortcut untouched.
     pub(crate) fn toggle_markdown_preview(
@@ -672,6 +691,12 @@ fn describe(content: &FileContent) -> String {
             ],
         )
     }
+}
+
+/// Byte offset at the start of a one-based line. A stale search result that
+/// points past the new end of the file lands at the end of the buffer.
+fn line_start_offset(text: &Rope, line: usize) -> usize {
+    text.line_start_offset(line.saturating_sub(1))
 }
 
 fn human_size(bytes: u64) -> String {
@@ -1406,6 +1431,16 @@ mod tests {
         let theme = Theme::default();
         let style = preview_style(&theme);
         assert_eq!(style.inline_code().background_color, Some(theme.accent));
+    }
+
+    #[test]
+    fn search_lines_map_to_the_first_byte_of_each_line() {
+        let text = Rope::from("alpha\n中文字\n\ntail");
+        assert_eq!(line_start_offset(&text, 1), 0);
+        assert_eq!(line_start_offset(&text, 2), 6);
+        assert_eq!(line_start_offset(&text, 3), 16);
+        assert_eq!(line_start_offset(&text, 4), 17);
+        assert_eq!(line_start_offset(&text, 99), text.len());
     }
 
     #[test]

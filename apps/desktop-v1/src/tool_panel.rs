@@ -927,7 +927,13 @@ impl ToolPanel {
                                     let weak = weak.clone();
                                     window.defer(cx, move |window, cx| {
                                         let _ = weak.update(cx, |this, cx| {
-                                            this.open_file(&ws_id, &path, window, cx);
+                                            this.open_file_at(
+                                                &ws_id,
+                                                &path,
+                                                Some(line),
+                                                window,
+                                                cx,
+                                            );
                                         });
                                     });
                                 })

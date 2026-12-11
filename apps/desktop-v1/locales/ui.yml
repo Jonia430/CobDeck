@@ -1417,6 +1417,9 @@ _version: 2
 "更新源":
   en: "Update source"
   zh-CN: "更新源"
+"更新渠道":
+  en: "Update channel"
+  zh-CN: "更新渠道"
 "启动时自动在后台检查；请求失败不会影响主程序使用":
   en: "Checks in the background at startup; request failures do not affect the app"
   zh-CN: "启动时自动在后台检查；请求失败不会影响主程序使用"
@@ -1555,12 +1558,15 @@ _version: 2
 "下载更新":
   en: "Download update"
   zh-CN: "下载更新"
+"立即下载":
+  en: "Download now"
+  zh-CN: "立即下载"
 "打开下载页":
   en: "Open download page"
   zh-CN: "打开下载页"
 "版本 {version}":
   en: "Version {version}"
   zh-CN: "版本 {version}"
-"原生、GPU 加速的终端工作台，为本地与远程 AI Agent 工作流提供稳定、快速的体验。":
-  en: "A native, GPU-accelerated terminal workspace built for fast, reliable local and remote AI-agent workflows."
-  zh-CN: "原生、GPU 加速的终端工作台，为本地与远程 AI Agent 工作流提供稳定、快速的体验。"
+"为 Agent CLI 打造的终端工作台——一个窗口管理多个工作区，支持 Agent 状态跟踪、终端分屏、文件与 Git 管理，并可切换到 SSH 模式连接多台远程主机。":
+  en: "A terminal workbench built for Agent CLIs. Manage multiple workspaces in one window, track agent status, split terminals, handle files and Git, and switch to SSH mode to connect to multiple remote hosts."
+  zh-CN: "为 Agent CLI 打造的终端工作台——一个窗口管理多个工作区，支持 Agent 状态跟踪、终端分屏、文件与 Git 管理，并可切换到 SSH 模式连接多台远程主机。"

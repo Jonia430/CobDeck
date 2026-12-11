@@ -23,8 +23,8 @@ use cob_ssh::{SshAuth, SshConfig, SshSession};
 use cob_workspace::{SidebarNode, WorkspaceSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Collapsible, Disableable as _, Icon, Selectable as _, Sizable as _,
-    StyledExt as _, TitleBar, WindowExt as _,
+    ActiveTheme as _, Collapsible, Disableable as _, Icon, IndexPath, Selectable as _,
+    Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
     animation::{EffectTransition, ease_in_out_cubic},
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
@@ -44,10 +44,13 @@ use gpui_kit::component::{
     progress::Progress,
     resizable::{resizable_panel, v_resizable},
     scroll::ScrollableElement as _,
+    searchable_list::SearchableVec,
+    select::{Select, SelectEvent, SelectState},
     setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
     sidebar::{
         Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarItem, SidebarMenuItem,
     },
+    switch::Switch,
     tab::{Tab, TabBar},
     tooltip::Tooltip,
     tree::{TreeEvent, TreeItem, TreeState},
@@ -3456,6 +3459,8 @@ struct HostSlot {
     state: HostState,
 }
 
+type UpdateChannelSelect = SelectState<SearchableVec<&'static str>>;
+
 pub struct DeckApp {
     workspaces: WorkspaceSet,
     active_ws: String,
@@ -3556,6 +3561,9 @@ pub struct DeckApp {
     update_check: UpdateCheck,
     /// Invalidates a release response after the update source changes.
     update_generation: u64,
+    /// Native single-select used by the update channel row.
+    update_channel_select: Entity<UpdateChannelSelect>,
+    _update_channel_sub: Subscription,
     /// Download state and cancellation for the available release.
     update_download: UpdateDownload,
     /// Invalidates progress events after cancellation or a source change.
@@ -4829,6 +4837,34 @@ impl DeckApp {
                 }
             },
         );
+        let update_channel = cx.global::<Prefs>().update_source;
+        let update_channel_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(vec!["GitHub", "Gitee"]),
+                Some(IndexPath::new(match update_channel {
+                    updates::UpdateSource::Github => 0,
+                    updates::UpdateSource::Gitee => 1,
+                })),
+                window,
+                cx,
+            )
+        });
+        let update_channel_sub = cx.subscribe(
+            &update_channel_select,
+            |this, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
+                let SelectEvent::Confirm(Some(value)) = event else {
+                    return;
+                };
+                this.set_update_source(
+                    if value.eq_ignore_ascii_case("github") {
+                        updates::UpdateSource::Github
+                    } else {
+                        updates::UpdateSource::Gitee
+                    },
+                    cx,
+                );
+            },
+        );
         let prefs_sub = cx.observe_global::<Prefs>(|this, cx| this.apply_prefs(cx));
         // External edits are noticed when the user returns to the window, not
         // by a watcher; stat is cheap and only the active workspace is read.
@@ -4909,6 +4945,8 @@ impl DeckApp {
             agents_scanning: false,
             update_check: UpdateCheck::Idle,
             update_generation: 0,
+            update_channel_select,
+            _update_channel_sub: update_channel_sub,
             update_download: UpdateDownload::Idle,
             update_download_generation: 0,
             recording_shortcut: None,
@@ -7963,6 +8001,20 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_file_at(ws_id, path, None, window, cx);
+    }
+
+    /// Open a file and, when a one-based `line` is supplied, place and reveal
+    /// the caret on that line. Content-search hits use this path; plain file
+    /// opens keep their previous cursor and scroll behavior.
+    pub(crate) fn open_file_at(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(space) = self.spaces.get_mut(ws_id) else {
             return;
         };
@@ -7990,7 +8042,12 @@ impl DeckApp {
                     self.persist_layouts(cx);
                 }
             }
-            editor.update(cx, |pane, cx| pane.check_external(window, cx));
+            editor.update(cx, |pane, cx| {
+                pane.check_external(window, cx);
+                if let Some(line) = line {
+                    pane.go_to_line(line, cx);
+                }
+            });
             return;
         }
 
@@ -8022,7 +8079,13 @@ impl DeckApp {
                 }
                 match result {
                     Ok(content) => {
-                        let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
+                        let editor = cx.new(|cx| {
+                            let mut editor = EditorPane::new(window, cx, &content, backend);
+                            if let Some(line) = line {
+                                editor.go_to_line(line, cx);
+                            }
+                            editor
+                        });
                         let title = editor.read(cx).title().to_string();
                         let pane_id = this.fresh_id('p');
                         let Some(space) = this.spaces.get_mut(&ws_id) else {
@@ -8358,16 +8421,24 @@ impl DeckApp {
 
     fn open_first_search_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ws_id = self.active_ws.clone();
-        let path = self
+        let target = self
             .current_space()
             .and_then(|space| match self.search_mode {
-                SearchMode::Names => space.search.names.first().map(|hit| hit.path.clone()),
-                SearchMode::Content => space.search.content.first().map(|file| file.path.clone()),
+                SearchMode::Names => space
+                    .search
+                    .names
+                    .first()
+                    .map(|hit| (hit.path.clone(), None)),
+                SearchMode::Content => space.search.content.first().and_then(|file| {
+                    file.hits
+                        .first()
+                        .map(|hit| (file.path.clone(), Some(hit.line)))
+                }),
             });
-        let Some(path) = path else {
+        let Some((path, line)) = target else {
             return;
         };
-        self.open_file(&ws_id, &path, window, cx);
+        self.open_file_at(&ws_id, &path, line, window, cx);
     }
 
     // -- FILES operations ------------------------------------------------
@@ -10131,7 +10202,6 @@ impl DeckApp {
         self.update_download_generation = self.update_download_generation.wrapping_add(1);
         let generation = self.update_download_generation;
         self.update_download = UpdateDownload::Downloading {
-            version: version.clone(),
             progress: 0,
             cancel: cancel.clone(),
         };
@@ -10190,16 +10260,12 @@ impl DeckApp {
     }
 
     fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
-        let UpdateDownload::Downloading {
-            version, cancel, ..
-        } = &self.update_download
-        else {
+        let UpdateDownload::Downloading { cancel, .. } = &self.update_download else {
             return;
         };
         cancel.cancel();
-        let version = version.clone();
         self.update_download_generation = self.update_download_generation.wrapping_add(1);
-        self.update_download = UpdateDownload::Cancelled { version };
+        self.update_download = UpdateDownload::Idle;
         cx.notify();
     }
 
@@ -14301,6 +14367,7 @@ impl DeckApp {
                 self.agent_views.clone(),
                 self.agents_scanning,
                 self.update_check.clone(),
+                self.update_channel_select.clone(),
                 self.update_download.clone(),
             ))
     }
@@ -14958,6 +15025,7 @@ fn settings_view(
     agent_views: Vec<AgentView>,
     agents_scanning: bool,
     update_check: UpdateCheck,
+    update_channel_select: Entity<UpdateChannelSelect>,
     update_download: UpdateDownload,
 ) -> Settings {
     let zh = !crate::i18n::is_english();
@@ -15569,6 +15637,7 @@ fn settings_view(
                 .group(SettingGroup::new().items([software_update_item(
                     update_check,
                     update_download,
+                    update_channel_select,
                     update_app,
                 )])),
         )
@@ -15584,16 +15653,18 @@ fn settings_view(
 fn software_update_item(
     update_check: UpdateCheck,
     update_download: UpdateDownload,
+    update_channel_select: Entity<UpdateChannelSelect>,
     app: WeakEntity<DeckApp>,
 ) -> SettingItem {
     SettingItem::render(move |_, _, cx| {
         let checking = update_check.is_checking();
         let downloading = update_download.is_downloading();
         let disabled = checking || downloading;
+        let control_width = px(104.0);
         let check_app = app.clone();
         let check_button = Button::new("v1-check-updates")
             .primary()
-            .w(px(112.0))
+            .w(control_width)
             .icon(IconName::RefreshCw)
             .label(if checking {
                 tr("检查中…")
@@ -15606,39 +15677,13 @@ fn software_update_item(
             .on_click(move |_, window, cx| {
                 let _ = check_app.update(cx, |this, cx| this.check_updates(window, true, cx));
             });
-        let current_source = cx.global::<Prefs>().update_source;
         let auto_check_updates = cx.global::<Prefs>().auto_check_updates;
-        let source_app = app.clone();
-        let source_button = Button::new("v1-update-source")
-            .outline()
-            .w(px(112.0))
-            .label(current_source.to_string())
-            .dropdown_caret(true)
+        let update_channel_control = Select::new(&update_channel_select)
+            .w(control_width)
+            .menu_width(control_width)
+            .accessibility_label(tr("更新渠道"))
             .disabled(disabled)
-            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
-                let github_app = source_app.clone();
-                let gitee_app = source_app.clone();
-                menu.min_w(px(112.0))
-                    .max_w(px(112.0))
-                    .item(
-                        PopupMenuItem::new("GitHub")
-                            .checked(current_source == updates::UpdateSource::Github)
-                            .on_click(move |_, _, cx| {
-                                let _ = github_app.update(cx, |this, cx| {
-                                    this.set_update_source(updates::UpdateSource::Github, cx);
-                                });
-                            }),
-                    )
-                    .item(
-                        PopupMenuItem::new("Gitee")
-                            .checked(current_source == updates::UpdateSource::Gitee)
-                            .on_click(move |_, _, cx| {
-                                let _ = gitee_app.update(cx, |this, cx| {
-                                    this.set_update_source(updates::UpdateSource::Gitee, cx);
-                                });
-                            }),
-                    )
-            });
+            .into_any_element();
         let version_separator = if crate::i18n::is_english() {
             ": "
         } else {
@@ -15675,11 +15720,11 @@ fn software_update_item(
                         .justify_between()
                         .gap_4()
                         .child(
-                            Label::new(tr("更新源"))
+                            Label::new(tr("更新渠道"))
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground),
                         )
-                        .child(source_button),
+                        .child(update_channel_control),
                 )
                 .child(
                     h_flex()
@@ -15693,7 +15738,8 @@ fn software_update_item(
                                 .text_color(cx.theme().muted_foreground),
                         )
                         .child(
-                            Checkbox::new("v1-auto-check-updates")
+                            Switch::new("v1-auto-check-updates")
+                                .accessibility_label(tr("自动检查更新"))
                                 .checked(auto_check_updates)
                                 .on_click(|checked: &bool, _, cx| {
                                     prefs::update(cx, |prefs| {
@@ -15830,9 +15876,10 @@ fn update_available_card(
                 )
                 .child(
                     Button::new("v1-cancel-update-download")
-                        .ghost()
+                        .outline()
                         .small()
                         .icon(IconName::X)
+                        .label(tr("取消"))
                         .tooltip(tr("取消下载"))
                         .on_click(move |_, _, cx| {
                             let _ =
@@ -15878,23 +15925,11 @@ fn update_available_card(
                     .text_sm()
                     .text_color(cx.theme().danger),
             )
-            .child(download_button(tr("重新下载")))
-            .into_any_element(),
-        UpdateDownload::Cancelled { version } => h_flex()
-            .items_center()
-            .gap_3()
-            .child(
-                Label::new(tr_args(
-                    "版本 {version} 下载已取消",
-                    &[("version", version)],
-                ))
-                .text_sm(),
-            )
-            .child(download_button(tr("重新下载")))
+            .child(download_button(tr("立即下载")))
             .into_any_element(),
         UpdateDownload::Idle => {
             if release.asset.is_some() {
-                download_button(tr("下载更新")).into_any_element()
+                download_button(tr("立即下载")).into_any_element()
             } else {
                 Link::new("v1-open-release-page")
                     .href(release.url.clone())
@@ -15973,7 +16008,7 @@ fn about_item() -> SettingItem {
                     )
                     .child(
                         Label::new(tr(
-                            "原生、GPU 加速的终端工作台，为本地与远程 AI Agent 工作流提供稳定、快速的体验。",
+                            "为 Agent CLI 打造的终端工作台——一个窗口管理多个工作区，支持 Agent 状态跟踪、终端分屏、文件与 Git 管理，并可切换到 SSH 模式连接多台远程主机。",
                         ))
                         .text_sm()
                         .text_center()
@@ -15984,14 +16019,20 @@ fn about_item() -> SettingItem {
                             .items_center()
                             .gap_6()
                             .child(
-                                Link::new("v1-about-github")
-                                    .href(updates::GITHUB_REPOSITORY)
-                                    .child(Label::new("GitHub").text_sm()),
+                                Button::new("v1-about-github")
+                                    .link()
+                                    .label("GitHub")
+                                    .on_click(|_, _, cx| {
+                                        cx.open_url(updates::GITHUB_REPOSITORY);
+                                    }),
                             )
                             .child(
-                                Link::new("v1-about-gitee")
-                                    .href(updates::GITEE_REPOSITORY)
-                                    .child(Label::new("Gitee").text_sm()),
+                                Button::new("v1-about-gitee")
+                                    .link()
+                                    .label("Gitee")
+                                    .on_click(|_, _, cx| {
+                                        cx.open_url(updates::GITEE_REPOSITORY);
+                                    }),
                             ),
                     ),
             )
