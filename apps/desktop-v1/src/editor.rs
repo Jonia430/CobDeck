@@ -21,6 +21,7 @@ use cob_fs::{FileContent, FsError, WriteResult};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::text::{TextView, TextViewStyle};
 use gpui_kit::component::Theme;
+use gpui_kit::component::highlighter::{GrammarConfig, LanguageRegistry};
 use gpui_kit::component::{
     ActiveTheme as _, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -47,6 +48,76 @@ use crate::image_viewer::{
 };
 use crate::markdown::{self, ImageBases, MAX_PREVIEW_BYTES};
 use crate::prefs::{self, AutoSaveMode, Prefs};
+
+const TCL_HIGHLIGHTS_QUERY: &str = r#"
+(comment) @comment
+(command name: (_) @function)
+(variable_substitution) @variable
+(escaped_character) @string.escape
+(number) @number
+(quoted_word) @string
+[
+  (if)
+  (elseif)
+  (else)
+  (foreach)
+  (while)
+  (procedure)
+  (set)
+  (expr_cmd)
+  (catch)
+  (try)
+  (finally)
+  (namespace)
+  (global)
+] @keyword
+"#;
+
+pub(crate) fn register_extra_grammars() {
+    let registry = LanguageRegistry::singleton();
+    let dockerfile = GrammarConfig::new(
+        "dockerfile",
+        tree_sitter_containerfile::LANGUAGE.into(),
+        Vec::new(),
+        tree_sitter_containerfile::HIGHLIGHTS_QUERY,
+        "",
+        "",
+    );
+    registry.register("dockerfile", &dockerfile);
+    registry.register("containerfile", &dockerfile);
+
+    let tcl = GrammarConfig::new(
+        "tcl",
+        tree_sitter_tcl::LANGUAGE.into(),
+        Vec::new(),
+        TCL_HIGHLIGHTS_QUERY,
+        "",
+        "",
+    );
+    registry.register("tcl", &tcl);
+    registry.register("tk", &tcl);
+}
+
+fn editor_language(path: &str, fallback: &str) -> String {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    if name == "dockerfile"
+        || name.starts_with("dockerfile.")
+        || name == "containerfile"
+        || name.starts_with("containerfile.")
+    {
+        return "dockerfile".to_string();
+    }
+    match name.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("dockerfile" | "containerfile") => "dockerfile".to_string(),
+        Some("tcl" | "tk") => "tcl".to_string(),
+        Some(extension) => extension.to_string(),
+        None => fallback.to_string(),
+    }
+}
 
 const GUTTER_FONT_SCALE: f32 = 0.78;
 const GUTTER_MIN_FONT_SIZE: f32 = 9.0;
@@ -162,13 +233,7 @@ impl EditorPane {
             .unwrap_or(&content.path)
             .to_string();
         let detail = describe(content);
-        // The grammar registry resolves the extension token (`rs` for Rust,
-        // `toml`, `json`, ...).
-        let language = content
-            .path
-            .rsplit_once('.')
-            .map(|(_, extension)| extension.to_string())
-            .unwrap_or_else(|| content.language.clone());
+        let language = editor_language(&content.path, &content.language);
         // A truncated read holds only the first TEXT_LIMIT bytes; saving it
         // back would destroy the rest of the file, so it is never writable.
         let read_only = content.binary || content.truncated;
@@ -1341,5 +1406,30 @@ mod tests {
         let theme = Theme::default();
         let style = preview_style(&theme);
         assert_eq!(style.inline_code().background_color, Some(theme.accent));
+    }
+
+    #[test]
+    fn extra_editor_languages_are_detected_by_filename_and_extension() {
+        assert_eq!(editor_language("Dockerfile", "text"), "dockerfile");
+        assert_eq!(editor_language("Dockerfile.dev", "text"), "dockerfile");
+        assert_eq!(editor_language("Containerfile", "text"), "dockerfile");
+        assert_eq!(editor_language("deploy.dockerfile", "text"), "dockerfile");
+        assert_eq!(editor_language("script.TCL", "text"), "tcl");
+        assert_eq!(editor_language("script.tk", "text"), "tcl");
+        assert_eq!(editor_language("index.html", "text"), "html");
+        assert_eq!(editor_language("style.css", "text"), "css");
+    }
+
+    #[test]
+    fn dockerfile_and_tcl_highlight_queries_compile() {
+        register_extra_grammars();
+        for language in ["dockerfile", "tcl"] {
+            let config = LanguageRegistry::singleton()
+                .language(language)
+                .expect("extra grammar registered");
+            let grammar = config.language.expect("grammar present");
+            tree_sitter::Query::new(&grammar, &config.highlights)
+                .unwrap_or_else(|error| panic!("{language} query: {error}"));
+        }
     }
 }

@@ -112,6 +112,7 @@ fn main() {
         .run(|cx: &mut App| {
             fonts::install(cx);
             gpui_kit::init(cx);
+            editor::register_extra_grammars();
             prefs::install(cx);
             app::bind_keys(cx);
 

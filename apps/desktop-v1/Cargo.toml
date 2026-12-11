@@ -19,9 +19,20 @@ gpui-kit = { version = "0.11", default-features = false, features = [
     "gpui-fast",
     "component",
     "assets",
-    # Native incremental parsing supplies syntax colours, folds and syntax
-    # context for every editor language.
-    "tree-sitter-languages",
+    # Core language grammars only. Unsupported languages stay plain text until
+    # the optional grammar package path is implemented.
+    "tree-sitter",
+    "tree-sitter-bash",
+    "tree-sitter-css",
+    "tree-sitter-html",
+    "tree-sitter-javascript",
+    "tree-sitter-markdown",
+    "tree-sitter-python",
+    "tree-sitter-rust",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
 ] }
 cob-brand.workspace = true
 cob-term.workspace = true
@@ -50,6 +61,9 @@ async-channel.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+bca-tree-sitter-tcl = "=2.6.0"
+tree-sitter = "=0.26.13"
+tree-sitter-containerfile = "=0.9.2"
 log.workspace = true
 env_logger.workspace = true
 notify.workspace = true
