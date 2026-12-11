@@ -15678,11 +15678,15 @@ fn software_update_item(
                 let _ = check_app.update(cx, |this, cx| this.check_updates(window, true, cx));
             });
         let auto_check_updates = cx.global::<Prefs>().auto_check_updates;
-        let update_channel_control = Select::new(&update_channel_select)
+        let update_channel_control = div()
             .w(control_width)
-            .menu_width(control_width)
-            .accessibility_label(tr("更新渠道"))
-            .disabled(disabled)
+            .flex_shrink_0()
+            .child(
+                Select::new(&update_channel_select)
+                    .menu_width(control_width)
+                    .accessibility_label(tr("更新渠道"))
+                    .disabled(disabled),
+            )
             .into_any_element();
         let version_separator = if crate::i18n::is_english() {
             ": "
