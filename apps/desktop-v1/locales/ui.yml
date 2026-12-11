@@ -673,9 +673,6 @@ _version: 2
 "撤销失败：{error}":
   en: "Undo failed: {error}"
   zh-CN: "撤销失败：{error}"
-"撤销：{label}":
-  en: "Undo: {label}"
-  zh-CN: "撤销：{label}"
 "操作失败：{error}":
   en: "Operation failed: {error}"
   zh-CN: "操作失败：{error}"
@@ -1387,3 +1384,141 @@ _version: 2
 "安装状态来自本机 PATH；刷新不会重启会话":
   en: "Installation state comes from the local PATH; refreshing does not restart sessions"
   zh-CN: "安装状态来自本机 PATH；刷新不会重启会话"
+"检查更新":
+  en: "Check for updates"
+  zh-CN: "检查更新"
+"从 GitHub 或 Gitee 检索最新发行版":
+  en: "Look up the latest release on GitHub or Gitee"
+  zh-CN: "从 GitHub 或 Gitee 检索最新发行版"
+"版本更新":
+  en: "Version updates"
+  zh-CN: "版本更新"
+"软件信息与源码仓库":
+  en: "Software information and source repositories"
+  zh-CN: "软件信息与源码仓库"
+"软件信息":
+  en: "Software information"
+  zh-CN: "软件信息"
+"软件名称":
+  en: "Software name"
+  zh-CN: "软件名称"
+"版本":
+  en: "Version"
+  zh-CN: "版本"
+"源码仓库":
+  en: "Source repositories"
+  zh-CN: "源码仓库"
+"更新源":
+  en: "Update source"
+  zh-CN: "更新源"
+"启动时自动在后台检查；请求失败不会影响主程序使用":
+  en: "Checks in the background at startup; request failures do not affect the app"
+  zh-CN: "启动时自动在后台检查；请求失败不会影响主程序使用"
+"版本状态":
+  en: "Version status"
+  zh-CN: "版本状态"
+"尚未检查":
+  en: "Not checked yet"
+  zh-CN: "尚未检查"
+"启动时会自动检查新版本":
+  en: "A new version check starts automatically"
+  zh-CN: "启动时会自动检查新版本"
+"正在从 {source} 检查…":
+  en: "Checking {source}…"
+  zh-CN: "正在从 {source} 检查…"
+"当前版本 {version}":
+  en: "Current version {version}"
+  zh-CN: "当前版本 {version}"
+"已是最新版本 {version}":
+  en: "You are on the latest version, {version}"
+  zh-CN: "已是最新版本 {version}"
+"已通过 {source} 完成检查":
+  en: "Checked successfully through {source}"
+  zh-CN: "已通过 {source} 完成检查"
+"发现新版本 {version}":
+  en: "New version available: {version}"
+  zh-CN: "发现新版本 {version}"
+"当前版本 {current} · 更新源 {source}":
+  en: "Current version {current} · Update source {source}"
+  zh-CN: "当前版本 {current} · 更新源 {source}"
+"检查失败，请稍后重试":
+  en: "Update check failed; try again later"
+  zh-CN: "检查失败，请稍后重试"
+"未能从 {source} 获取版本；不影响继续使用":
+  en: "Could not get a version from {source}; the app remains usable"
+  zh-CN: "未能从 {source} 获取版本；不影响继续使用"
+"查看新版本":
+  en: "View new version"
+  zh-CN: "查看新版本"
+"检查中…":
+  en: "Checking…"
+  zh-CN: "检查中…"
+"立即检查":
+  en: "Check now"
+  zh-CN: "立即检查"
+"当前已是最新版本（{version}）":
+  en: "You are on the latest version ({version})"
+  zh-CN: "当前已是最新版本（{version}）"
+"当前版本":
+  en: "Current version"
+  zh-CN: "当前版本"
+"已是最新版本":
+  en: "You are up to date"
+  zh-CN: "已是最新版本"
+"你正在使用版本 {version}，无需更新。":
+  en: "You are using version {version}; no update is needed."
+  zh-CN: "你正在使用版本 {version}，无需更新。"
+"检查更新失败":
+  en: "Update check failed"
+  zh-CN: "检查更新失败"
+"无法连接到更新服务器，请检查网络或代理设置。":
+  en: "Could not connect to the update server. Check your network or proxy settings."
+  zh-CN: "无法连接到更新服务器，请检查网络或代理设置。"
+"检查更新失败，请稍后重试":
+  en: "Update check failed; try again later"
+  zh-CN: "检查更新失败，请稍后重试"
+"版本 {version} 下载完成":
+  en: "Version {version} downloaded"
+  zh-CN: "版本 {version} 下载完成"
+"版本 {version} 下载失败":
+  en: "Version {version} failed to download"
+  zh-CN: "版本 {version} 下载失败"
+"版本 {version} 下载已取消":
+  en: "Download of version {version} was cancelled"
+  zh-CN: "版本 {version} 下载已取消"
+"下载更新失败，请稍后重试":
+  en: "Update download failed; try again later"
+  zh-CN: "下载更新失败，请稍后重试"
+"下载中 {percent}%":
+  en: "Downloading {percent}%"
+  zh-CN: "下载中 {percent}%"
+"更新下载进度":
+  en: "Update download progress"
+  zh-CN: "更新下载进度"
+"取消下载":
+  en: "Cancel download"
+  zh-CN: "取消下载"
+"下载完成":
+  en: "Download complete"
+  zh-CN: "下载完成"
+"下载失败":
+  en: "Download failed"
+  zh-CN: "下载失败"
+"重新下载":
+  en: "Download again"
+  zh-CN: "重新下载"
+"下载已取消":
+  en: "Download cancelled"
+  zh-CN: "下载已取消"
+"下载更新":
+  en: "Download update"
+  zh-CN: "下载更新"
+"打开下载页":
+  en: "Open download page"
+  zh-CN: "打开下载页"
+"版本 {version}":
+  en: "Version {version}"
+  zh-CN: "版本 {version}"
+"原生、GPU 加速的终端工作台，为本地与远程 AI Agent 工作流提供稳定、快速的体验。":
+  en: "A native, GPU-accelerated terminal workspace built for fast, reliable local and remote AI-agent workflows."
+  zh-CN: "原生、GPU 加速的终端工作台，为本地与远程 AI Agent 工作流提供稳定、快速的体验。"

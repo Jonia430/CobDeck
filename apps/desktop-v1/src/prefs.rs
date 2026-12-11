@@ -16,6 +16,8 @@ pub use cob_config::{
 use gpui_kit::{App, Global, SharedString};
 use serde::{Deserialize, Serialize};
 
+use crate::updates::UpdateSource;
+
 /// Environment override for the 1.0 state directory.
 pub const STATE_DIR_ENV: &str = "COBDECK_V1_STATE_DIR";
 
@@ -108,6 +110,12 @@ pub fn last_session_path() -> PathBuf {
 /// same policy as 0.x: the app-owned file keeps a trusted key across runs.
 pub fn known_hosts_fallback() -> PathBuf {
     ensure_state_dir().join("known_hosts")
+}
+
+/// Downloaded update packages live under the app-owned state directory rather
+/// than the install directory, which may be read-only for per-user installs.
+pub fn updates_dir() -> PathBuf {
+    ensure_state_dir().join("updates")
 }
 
 /// Per-host state directory. A remote window owns its workspace list and
@@ -338,6 +346,9 @@ struct PersistedPrefs {
     /// Fraction of the left column occupied by the workspace section.
     #[serde(default = "default_sidebar_workspaces_ratio")]
     sidebar_workspaces_ratio: f32,
+    /// Release host used by the startup and manual update checks.
+    #[serde(default)]
+    update_source: UpdateSource,
     /// The windowed size the last run left; `None` before the first save.
     #[serde(default)]
     window_width: Option<f32>,
@@ -420,6 +431,7 @@ impl Default for PersistedPrefs {
             show_hidden_files: true,
             language: default_language(),
             sidebar_workspaces_ratio: default_sidebar_workspaces_ratio(),
+            update_source: UpdateSource::default(),
             window_width: None,
             window_height: None,
         }
@@ -468,6 +480,8 @@ pub struct Prefs {
     pub language: String,
     /// Fraction of the left column occupied by the workspace section.
     pub sidebar_workspaces_ratio: f32,
+    /// Release host used for version checks.
+    pub update_source: UpdateSource,
     /// The windowed size the last run left; `None` before the first save.
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
@@ -499,6 +513,7 @@ impl Default for Prefs {
             show_hidden_files: true,
             language: default_language(),
             sidebar_workspaces_ratio: default_sidebar_workspaces_ratio(),
+            update_source: UpdateSource::default(),
             window_width: None,
             window_height: None,
         }
@@ -803,6 +818,7 @@ fn load() -> Prefs {
         sidebar_workspaces_ratio: persisted
             .sidebar_workspaces_ratio
             .clamp(MIN_SIDEBAR_WORKSPACES_RATIO, MAX_SIDEBAR_WORKSPACES_RATIO),
+        update_source: persisted.update_source,
         window_width: persisted
             .window_width
             .filter(|size| size.is_finite() && *size > 0.0),
@@ -848,6 +864,7 @@ fn save(prefs: &Prefs) {
         show_hidden_files: prefs.show_hidden_files,
         language: prefs.language.clone(),
         sidebar_workspaces_ratio: prefs.sidebar_workspaces_ratio,
+        update_source: prefs.update_source,
         window_width: prefs.window_width,
         window_height: prefs.window_height,
     };
@@ -1016,6 +1033,17 @@ mod tests {
         let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
         assert!(persisted.show_hidden_files);
         assert!(Prefs::default().show_hidden_files);
+    }
+
+    #[test]
+    fn update_source_defaults_to_gitee_and_persists_github() {
+        let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(persisted.update_source, UpdateSource::Gitee);
+        assert_eq!(Prefs::default().update_source, UpdateSource::Gitee);
+
+        let persisted: PersistedPrefs =
+            serde_json::from_str(r#"{"update_source":"github"}"#).unwrap();
+        assert_eq!(persisted.update_source, UpdateSource::Github);
     }
 
     #[test]

@@ -34,6 +34,7 @@ mod terminal_pane;
 mod theme;
 mod tool_panel;
 mod ui;
+mod updates;
 mod window_close;
 
 use std::io::Write;

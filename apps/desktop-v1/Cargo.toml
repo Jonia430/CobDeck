@@ -61,6 +61,12 @@ async-channel.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+semver.workspace = true
+# GPUI already links this maintained reqwest fork. Reuse the same package so
+# the update lookup adds no second HTTP/TLS stack to the portable executable.
+reqwest = { package = "gpui-pre-reqwest", version = "0.12.15", default-features = false, features = [
+    "rustls-tls-native-roots",
+] }
 bca-tree-sitter-tcl = "=2.6.0"
 tree-sitter = "=0.26.13"
 tree-sitter-containerfile = "=0.9.2"

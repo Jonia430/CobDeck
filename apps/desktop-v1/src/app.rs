@@ -23,24 +23,29 @@ use cob_ssh::{SshAuth, SshConfig, SshSession};
 use cob_workspace::{SidebarNode, WorkspaceSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Collapsible, Disableable as _, Icon, Selectable as _, Sizable as _,
-    StyledExt as _, TitleBar, WindowExt as _,
+    ActiveTheme as _, Collapsible, Disableable as _, Icon, IndexPath, Selectable as _,
+    Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
     animation::{EffectTransition, ease_in_out_cubic},
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
+    combobox::{Combobox, ComboboxEvent, ComboboxState},
     command::{Command, CommandItem, CommandState},
     dialog::DialogFooter,
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
+    group_box::{GroupBox, GroupBoxVariants as _},
     h_flex,
     input::{
         Input, InputEvent, InputGroup, InputGroupAddon, InputGroupAddonAlignment, InputGroupButton,
         InputGroupInput, InputState,
     },
     label::Label,
+    link::Link,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
+    progress::Progress,
     resizable::{resizable_panel, v_resizable},
     scroll::ScrollableElement as _,
+    searchable_list::SearchableVec,
     setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
     sidebar::{
         Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarItem, SidebarMenuItem,
@@ -87,6 +92,7 @@ use crate::ui::motion::{StatusMotion, reduced_motion, software_renderer};
 use crate::ui::password_toggle::PasswordToggle;
 use crate::ui::status::{self, Flags, Indicator, StatusTone};
 use crate::ui::status_mark::{StatusMarkSpec, StatusMarkView};
+use crate::updates::{self, UpdateCheck, UpdateDownload};
 use crate::window_close::window_close_message;
 
 // ---------------------------------------------------------------------------
@@ -3450,6 +3456,8 @@ struct HostSlot {
     state: HostState,
 }
 
+type UpdateSourceCombobox = ComboboxState<SearchableVec<&'static str>>;
+
 pub struct DeckApp {
     workspaces: WorkspaceSet,
     active_ws: String,
@@ -3545,6 +3553,18 @@ pub struct DeckApp {
     /// Resolved agent catalog and the PATH probe result shown in Settings.
     agent_views: Vec<AgentView>,
     agents_scanning: bool,
+    /// Latest background/manual release lookup. This is display-only state;
+    /// failures never propagate into the workspace lifecycle.
+    update_check: UpdateCheck,
+    /// Invalidates a release response after the update source changes.
+    update_generation: u64,
+    /// Native single-select ComboBox used by Software Update.
+    update_source_combo: Entity<UpdateSourceCombobox>,
+    _update_source_sub: Subscription,
+    /// Download state and cancellation for the available release.
+    update_download: UpdateDownload,
+    /// Invalidates progress events after cancellation or a source change.
+    update_download_generation: u64,
     /// Shortcut currently waiting for the next chord in Settings.
     recording_shortcut: Option<String>,
     _shortcut_interceptor: Option<Subscription>,
@@ -4812,6 +4832,45 @@ impl DeckApp {
                 }
             },
         );
+        let update_source = cx.global::<Prefs>().update_source;
+        let update_source_combo = cx.new(|cx| {
+            ComboboxState::new(
+                SearchableVec::new(vec!["GitHub", "Gitee"]),
+                vec![IndexPath::new(match update_source {
+                    updates::UpdateSource::Github => 0,
+                    updates::UpdateSource::Gitee => 1,
+                })],
+                window,
+                cx,
+            )
+        });
+        let update_source_sub = cx.subscribe(
+            &update_source_combo,
+            |this, _, event: &ComboboxEvent<SearchableVec<&'static str>>, cx| {
+                let ComboboxEvent::Change(values) = event else {
+                    return;
+                };
+                let Some(value) = values.first() else {
+                    return;
+                };
+                let source = if (*value).eq_ignore_ascii_case("github") {
+                    updates::UpdateSource::Github
+                } else {
+                    updates::UpdateSource::Gitee
+                };
+                if cx.global::<Prefs>().update_source == source {
+                    return;
+                }
+                if let UpdateDownload::Downloading { cancel, .. } = &this.update_download {
+                    cancel.cancel();
+                }
+                this.update_download_generation = this.update_download_generation.wrapping_add(1);
+                prefs::update(cx, |prefs| prefs.update_source = source);
+                this.update_check = UpdateCheck::Idle;
+                this.update_download = UpdateDownload::Idle;
+                cx.notify();
+            },
+        );
         let prefs_sub = cx.observe_global::<Prefs>(|this, cx| this.apply_prefs(cx));
         // External edits are noticed when the user returns to the window, not
         // by a watcher; stat is cheap and only the active workspace is read.
@@ -4890,6 +4949,12 @@ impl DeckApp {
             settings_open: false,
             agent_views: Vec::new(),
             agents_scanning: false,
+            update_check: UpdateCheck::Idle,
+            update_generation: 0,
+            update_source_combo,
+            _update_source_sub: update_source_sub,
+            update_download: UpdateDownload::Idle,
+            update_download_generation: 0,
             recording_shortcut: None,
             _shortcut_interceptor: None,
             shell_overlay: None,
@@ -4930,6 +4995,7 @@ impl DeckApp {
             });
         }));
         app.install_close_guard(window, cx);
+        app.check_updates(window, false, cx);
         app
     }
 
@@ -10000,6 +10066,150 @@ impl DeckApp {
         self.scan_agents(cx);
     }
 
+    /// Check the selected release host without holding up startup or the UI.
+    /// The request has its own timeout, and every transport/API/parse failure
+    /// lands in `UpdateCheck::Failed` rather than becoming an application
+    /// error.
+    fn check_updates(&mut self, window: &mut Window, notify: bool, cx: &mut Context<Self>) {
+        if self.update_check.is_checking() {
+            return;
+        }
+        if let UpdateDownload::Downloading { cancel, .. } = &self.update_download {
+            cancel.cancel();
+        }
+        self.update_download_generation = self.update_download_generation.wrapping_add(1);
+        self.update_download = UpdateDownload::Idle;
+        let source = cx.global::<Prefs>().update_source;
+        self.update_generation = self.update_generation.wrapping_add(1);
+        let generation = self.update_generation;
+        self.update_check = UpdateCheck::Checking;
+
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let result = updates::check(source).await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.update_generation != generation {
+                    return;
+                }
+                if notify {
+                    match &result {
+                        UpdateCheck::UpToDate { version, .. } => {
+                            window.push_notification(
+                                Notification::success(tr_args(
+                                    "当前已是最新版本（{version}）",
+                                    &[("version", version.clone())],
+                                )),
+                                cx,
+                            );
+                        }
+                        UpdateCheck::Failed => {
+                            window.push_notification(
+                                Notification::error(tr("检查更新失败，请稍后重试")),
+                                cx,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                this.update_check = result;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn start_update_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(release) = self.update_check.available_release().cloned() else {
+            return;
+        };
+        let Some(asset) = release.asset.clone() else {
+            cx.open_url(&release.url);
+            return;
+        };
+        let version = release.version;
+        let cancel = Cancellation::new();
+        self.update_download_generation = self.update_download_generation.wrapping_add(1);
+        let generation = self.update_download_generation;
+        self.update_download = UpdateDownload::Downloading {
+            version: version.clone(),
+            progress: 0,
+            cancel: cancel.clone(),
+        };
+
+        let (tx, rx) = async_channel::bounded(16);
+        crate::runtime::runtime().spawn(async move {
+            updates::download_asset(asset, prefs::updates_dir(), cancel, tx).await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.update_download_generation != generation {
+                        return;
+                    }
+                    match event {
+                        updates::DownloadEvent::Progress(progress) => {
+                            if let UpdateDownload::Downloading {
+                                progress: current, ..
+                            } = &mut this.update_download
+                            {
+                                *current = progress;
+                                cx.notify();
+                            }
+                        }
+                        updates::DownloadEvent::Finished(path) => {
+                            this.update_download = UpdateDownload::Downloaded {
+                                version: version.clone(),
+                                path,
+                            };
+                            window.push_notification(
+                                Notification::success(tr_args(
+                                    "版本 {version} 下载完成",
+                                    &[("version", version.clone())],
+                                )),
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                        updates::DownloadEvent::Failed(error) => {
+                            log::warn!("update download failed: {error}");
+                            this.update_download = UpdateDownload::Failed {
+                                version: version.clone(),
+                            };
+                            window.push_notification(
+                                Notification::error(tr("下载更新失败，请稍后重试")),
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        let UpdateDownload::Downloading {
+            version, cancel, ..
+        } = &self.update_download
+        else {
+            return;
+        };
+        cancel.cancel();
+        let version = version.clone();
+        self.update_download_generation = self.update_download_generation.wrapping_add(1);
+        self.update_download = UpdateDownload::Cancelled { version };
+        cx.notify();
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
         self.recording_shortcut = None;
@@ -13866,10 +14076,6 @@ impl DeckApp {
             tree: space.files.tree.clone(),
             dirs: space.files.dirs.clone(),
             clipboard: self.file_clipboard.clone(),
-            undo_label: space
-                .undo
-                .last()
-                .map(|undo| SharedString::from(undo.label.clone())),
             remote: space.is_remote(),
             git: FilesGitData {
                 repository: space.git.repo,
@@ -14053,6 +14259,9 @@ impl DeckApp {
                 self.recording_shortcut.clone(),
                 self.agent_views.clone(),
                 self.agents_scanning,
+                self.update_check.clone(),
+                self.update_source_combo.clone(),
+                self.update_download.clone(),
             ))
     }
 
@@ -14708,6 +14917,9 @@ fn settings_view(
     recording: Option<String>,
     agent_views: Vec<AgentView>,
     agents_scanning: bool,
+    update_check: UpdateCheck,
+    update_source_combo: Entity<UpdateSourceCombobox>,
+    update_download: UpdateDownload,
 ) -> Settings {
     let zh = !crate::i18n::is_english();
     let mut agent_views = agent_views;
@@ -14793,6 +15005,7 @@ fn settings_view(
         }),
     );
     let reset_shortcuts_app = app.clone();
+    let update_app = app.clone();
 
     Settings::new("v1-settings")
         .page(
@@ -15309,6 +15522,358 @@ fn settings_view(
                     ),
                 ])),
         )
+        .page(
+            SettingPage::new(tr("检查更新"))
+                .icon(IconName::RefreshCw)
+                .description(tr("从 GitHub 或 Gitee 检索最新发行版"))
+                .resettable(false)
+                .group(SettingGroup::new().items([software_update_item(
+                    update_check,
+                    update_download,
+                    update_source_combo,
+                    update_app,
+                )])),
+        )
+        .page(
+            SettingPage::new(tr("关于"))
+                .icon(IconName::Info)
+                .description(tr("软件信息与源码仓库"))
+                .resettable(false)
+                .group(SettingGroup::new().items([about_item()])),
+        )
+}
+
+fn software_update_item(
+    update_check: UpdateCheck,
+    update_download: UpdateDownload,
+    update_source_combo: Entity<UpdateSourceCombobox>,
+    app: WeakEntity<DeckApp>,
+) -> SettingItem {
+    SettingItem::render(move |_, _, cx| {
+        let checking = update_check.is_checking();
+        let downloading = update_download.is_downloading();
+        let disabled = checking || downloading;
+        let check_app = app.clone();
+        let check_button = Button::new("v1-check-updates")
+            .outline()
+            .icon(IconName::RefreshCw)
+            .label(if checking {
+                tr("检查中…")
+            } else {
+                tr("检查更新")
+            })
+            .disabled(disabled)
+            .on_click(move |_, window, cx| {
+                let _ = check_app.update(cx, |this, cx| this.check_updates(window, true, cx));
+            });
+
+        let control_card = GroupBox::new()
+            .id("v1-update-controls-card")
+            .outline()
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_4()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(Label::new(tr("当前版本")).text_sm())
+                            .child(
+                                Label::new(format!("v{}", cob_brand::VERSION))
+                                    .text_sm()
+                                    .font_semibold(),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(Label::new(tr("更新源")).text_sm())
+                            .child(
+                                Combobox::new(&update_source_combo)
+                                    .w(px(200.0))
+                                    .menu_width(px(200.0))
+                                    .disabled(disabled),
+                            ),
+                    )
+                    .child(check_button),
+            );
+
+        let mut content = v_flex().w_full().gap_4().child(control_card);
+
+        if let Some(release) = update_check.available_release().cloned() {
+            content = content.child(update_available_card(
+                release,
+                update_download.clone(),
+                app.clone(),
+                cx,
+            ));
+        } else {
+            match &update_check {
+                UpdateCheck::UpToDate { version } => {
+                    content = content.child(update_result_card(
+                        IconName::CircleCheck,
+                        tr("已是最新版本"),
+                        tr_args(
+                            "你正在使用版本 {version}，无需更新。",
+                            &[("version", format!("v{version}"))],
+                        ),
+                        cx.theme().success,
+                    ));
+                }
+                UpdateCheck::Failed => {
+                    content = content.child(update_result_card(
+                        IconName::TriangleAlert,
+                        tr("检查更新失败"),
+                        tr("无法连接到更新服务器，请检查网络或代理设置。"),
+                        cx.theme().danger,
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        content
+    })
+    .keywords([
+        "check updates",
+        "version",
+        "更新",
+        "版本",
+        "GitHub",
+        "Gitee",
+    ])
+}
+
+fn update_result_card(
+    icon: IconName,
+    title: String,
+    detail: String,
+    color: gpui_kit::Hsla,
+) -> AnyElement {
+    GroupBox::new()
+        .id("v1-update-result-card")
+        .outline()
+        .child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap_3()
+                .child(Icon::new(icon).large().text_color(color))
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap_1()
+                        .child(Label::new(title).text_sm().font_semibold())
+                        .child(Label::new(detail).text_sm().text_color(color)),
+                ),
+        )
+        .into_any_element()
+}
+
+fn update_available_card(
+    release: updates::ReleaseInfo,
+    download: UpdateDownload,
+    app: WeakEntity<DeckApp>,
+    cx: &App,
+) -> AnyElement {
+    let version = release.version.clone();
+    let download_button = |label: String| {
+        let app = app.clone();
+        Button::new("v1-download-update")
+            .primary()
+            .icon(IconName::Download)
+            .label(label)
+            .on_click(move |_, window, cx| {
+                let _ = app.update(cx, |this, cx| this.start_update_download(window, cx));
+            })
+    };
+
+    let action = match download {
+        UpdateDownload::Downloading { progress, .. } => {
+            let cancel_app = app.clone();
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            Label::new(tr_args(
+                                "下载中 {percent}%",
+                                &[("percent", progress.to_string())],
+                            ))
+                            .text_xs(),
+                        )
+                        .child(
+                            Progress::new("v1-update-download-progress")
+                                .value(progress as f32)
+                                .large()
+                                .w_full()
+                                .accessibility_label(tr("更新下载进度")),
+                        ),
+                )
+                .child(
+                    Button::new("v1-cancel-update-download")
+                        .ghost()
+                        .small()
+                        .icon(IconName::X)
+                        .tooltip(tr("取消下载"))
+                        .on_click(move |_, _, cx| {
+                            let _ =
+                                cancel_app.update(cx, |this, cx| this.cancel_update_download(cx));
+                        }),
+                )
+                .into_any_element()
+        }
+        UpdateDownload::Downloaded { version, path } => v_flex()
+            .gap_1()
+            .child(
+                Label::new(tr_args("版本 {version} 下载完成", &[("version", version)]))
+                    .text_sm()
+                    .text_color(cx.theme().success),
+            )
+            .child(
+                Label::new(path.display().to_string())
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .truncate(),
+            )
+            .into_any_element(),
+        UpdateDownload::Failed { version } => h_flex()
+            .items_center()
+            .gap_3()
+            .child(
+                Label::new(tr_args("版本 {version} 下载失败", &[("version", version)]))
+                    .text_sm()
+                    .text_color(cx.theme().danger),
+            )
+            .child(download_button(tr("重新下载")))
+            .into_any_element(),
+        UpdateDownload::Cancelled { version } => h_flex()
+            .items_center()
+            .gap_3()
+            .child(
+                Label::new(tr_args(
+                    "版本 {version} 下载已取消",
+                    &[("version", version)],
+                ))
+                .text_sm(),
+            )
+            .child(download_button(tr("重新下载")))
+            .into_any_element(),
+        UpdateDownload::Idle => {
+            if release.asset.is_some() {
+                download_button(tr("下载更新")).into_any_element()
+            } else {
+                Link::new("v1-open-release-page")
+                    .href(release.url.clone())
+                    .child(Label::new(tr("打开下载页")).text_sm())
+                    .into_any_element()
+            }
+        }
+    };
+
+    GroupBox::new()
+        .id("v1-update-available-card")
+        .outline()
+        .child(
+            v_flex()
+                .gap_4()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_3()
+                        .child(Icon::new(IconName::Download).large())
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    Label::new(tr_args(
+                                        "发现新版本 {version}",
+                                        &[("version", version)],
+                                    ))
+                                    .text_lg()
+                                    .font_semibold(),
+                                )
+                                .child(
+                                    Label::new(tr_args(
+                                        "当前版本 {version}",
+                                        &[("version", cob_brand::VERSION.to_string())],
+                                    ))
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground),
+                                ),
+                        ),
+                )
+                .child(action),
+        )
+        .into_any_element()
+}
+
+fn about_item() -> SettingItem {
+    SettingItem::render(move |_, _, cx| {
+        GroupBox::new()
+            .id("v1-about-card")
+            .outline()
+            .child(
+                v_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Icon::default()
+                            .data(include_bytes!("../assets/icon.svg"))
+                            .size(px(64.0))
+                            .text_color(cx.theme().foreground),
+                    )
+                    .child(
+                        Label::new(cob_brand::NAME)
+                            .text_lg()
+                            .font_semibold(),
+                    )
+                    .child(
+                        Label::new(tr_args(
+                            "版本 {version}",
+                            &[("version", cob_brand::VERSION.to_string())],
+                        ))
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        Label::new(tr(
+                            "原生、GPU 加速的终端工作台，为本地与远程 AI Agent 工作流提供稳定、快速的体验。",
+                        ))
+                        .text_sm()
+                        .text_center()
+                        .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_6()
+                            .child(
+                                Link::new("v1-about-github")
+                                    .href(updates::GITHUB_REPOSITORY)
+                                    .child(Label::new("GitHub").text_sm()),
+                            )
+                            .child(
+                                Link::new("v1-about-gitee")
+                                    .href(updates::GITEE_REPOSITORY)
+                                    .child(Label::new("Gitee").text_sm()),
+                            ),
+                    ),
+            )
+    })
+    .keywords(["about", "GitHub", "Gitee", "仓库", "版本"])
 }
 
 /// The workspace opened when no saved state exists: the user's home directory

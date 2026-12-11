@@ -47,6 +47,13 @@ C:\msys64\usr\bin\pacman.exe -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-b
 
 测试：`cargo test --workspace`（`scripts/test.ps1` 还会跑 crate 边界检查）。
 
+## 源码仓库
+
+- [GitHub 仓库](https://github.com/Jonia430/CobDeck)
+- [Gitee 仓库](https://gitee.com/jonia430/cob-deck)
+
+设置页的“检查更新”可以从 GitHub 或 Gitee 检索最新版本，并可在两种更新源之间切换。
+
 ## 使用
 
 完整功能与快捷键见 [docs/USAGE.md](docs/USAGE.md)：`Ctrl+B c` 新建 tab，`Ctrl+B %` / `Ctrl+B "` 分屏，`Ctrl+Shift+P` 命令面板，`Ctrl+,` 设置；SSH 入口在工作区 `+` 菜单、空白处右键和命令面板。
