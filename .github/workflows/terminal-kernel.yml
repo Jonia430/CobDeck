@@ -29,6 +29,8 @@ jobs:
   windows-gnu-ghostty:
     runs-on: windows-2022
     timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
     steps:
       - uses: actions/checkout@v4
 
@@ -41,8 +43,14 @@ jobs:
       - name: Select Rust GNU toolchain
         shell: powershell
         run: |
-          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
-          rustup default stable-x86_64-pc-windows-gnu
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          rustup default $env:RUSTUP_TOOLCHAIN
+
+          rustc -vV
+          $hostTriple = ((rustc -vV | Select-String '^host:').Line -replace '^host:\s*', '').Trim()
+          if ($hostTriple -ne 'x86_64-pc-windows-gnu') {
+            throw "Expected x86_64-pc-windows-gnu, got $hostTriple"
+          }
 
       - name: Terminal core
         shell: powershell
