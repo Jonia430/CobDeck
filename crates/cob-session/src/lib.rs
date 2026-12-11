@@ -6,6 +6,8 @@
 //! which is what keeps fast output and live resizes coherent.
 
 mod actor;
+#[cfg(windows)]
+mod console_input;
 mod osc;
 mod process;
 mod process_tree;

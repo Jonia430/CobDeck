@@ -12,7 +12,9 @@ use crossbeam_channel::{Receiver as CbReceiver, Sender as CbSender, select};
 use parking_lot::Mutex;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use cob_term::{Frame, Palette, SearchMatch, Terminal, TerminalOutput, encode_paste, encode_text};
+use cob_term::{
+    Frame, Modes, Palette, SearchMatch, Terminal, TerminalOutput, encode_paste, encode_text,
+};
 
 use cob_agent::{
     AgentRef, AgentSource, MetaChange, ProcessMatch, Screen, SessionMeta, StatusTracker,
@@ -578,6 +580,9 @@ impl StreamPeer {
 
 trait Backend: Send {
     fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()>;
+    fn paste(&mut self, text: &str, modes: Modes) -> anyhow::Result<()> {
+        self.write(&encode_paste(text, modes))
+    }
     fn resize(&mut self, cols: u16, rows: u16) -> anyhow::Result<()>;
     fn close(&mut self);
 }
@@ -597,6 +602,32 @@ impl Backend for LocalBackend {
         self.writer.write_all(bytes)?;
         self.writer.flush()?;
         Ok(())
+    }
+
+    fn paste(&mut self, text: &str, modes: Modes) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        if modes.win32_input
+            && text.len() >= crate::console_input::MIN_DIRECT_PASTE_BYTES
+            && let Some(pid) = self.shell_pid
+        {
+            match crate::console_input::try_paste(pid, text) {
+                Ok(true) => {
+                    log::debug!(
+                        "direct console paste for session {pid}: {} bytes enqueued in one burst",
+                        text.len()
+                    );
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    log::debug!(
+                        "direct console paste unavailable for session {pid}: {error}; \
+                         falling back to the PTY"
+                    );
+                }
+            }
+        }
+        self.write(&encode_paste(text, modes))
     }
 
     fn resize(&mut self, cols: u16, rows: u16) -> anyhow::Result<()> {
@@ -1316,8 +1347,10 @@ impl Actor {
                 }
                 let change = self.tracker.input(self.now_ms());
                 self.sync_meta(change, false);
-                let bytes = encode_paste(&text, self.terminal.modes());
-                self.write_pty(&bytes);
+                let modes = self.terminal.modes();
+                if let Err(error) = self.backend.paste(&text, modes) {
+                    self.emit_error(format!("write failed: {error}"));
+                }
                 true
             }
             Command::Resize {
