@@ -1387,6 +1387,9 @@ _version: 2
 "检查更新":
   en: "Check for updates"
   zh-CN: "检查更新"
+"关于":
+  en: "About"
+  zh-CN: "关于"
 "从 GitHub 或 Gitee 检索最新发行版":
   en: "Look up the latest release on GitHub or Gitee"
   zh-CN: "从 GitHub 或 Gitee 检索最新发行版"
@@ -1474,6 +1477,33 @@ _version: 2
 "无法连接到更新服务器，请检查网络或代理设置。":
   en: "Could not connect to the update server. Check your network or proxy settings."
   zh-CN: "无法连接到更新服务器，请检查网络或代理设置。"
+"正在获取最新版本…":
+  en: "Getting the latest version…"
+  zh-CN: "正在获取最新版本…"
+"当前已是最新版本":
+  en: "You are up to date"
+  zh-CN: "当前已是最新版本"
+"暂时无法检查更新":
+  en: "Unable to check for updates right now"
+  zh-CN: "暂时无法检查更新"
+"保持 CobDeck 为最新版本":
+  en: "Keep CobDeck up to date"
+  zh-CN: "保持 CobDeck 为最新版本"
+"重新检查":
+  en: "Check again"
+  zh-CN: "重新检查"
+"暂时无法连接更新服务器":
+  en: "Unable to reach the update server right now"
+  zh-CN: "暂时无法连接更新服务器"
+"请检查网络或代理设置，然后重新检查。":
+  en: "Check your network or proxy settings, then try again."
+  zh-CN: "请检查网络或代理设置，然后重新检查。"
+"版本 {version} 可用":
+  en: "Version {version} is available"
+  zh-CN: "版本 {version} 可用"
+"当前版本 v{version}":
+  en: "Current version v{version}"
+  zh-CN: "当前版本 v{version}"
 "检查更新失败，请稍后重试":
   en: "Update check failed; try again later"
   zh-CN: "检查更新失败，请稍后重试"

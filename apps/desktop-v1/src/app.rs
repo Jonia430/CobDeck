@@ -23,12 +23,11 @@ use cob_ssh::{SshAuth, SshConfig, SshSession};
 use cob_workspace::{SidebarNode, WorkspaceSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Collapsible, Disableable as _, Icon, IndexPath, Selectable as _,
-    Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
+    ActiveTheme as _, Collapsible, Disableable as _, Icon, Selectable as _, Sizable as _,
+    StyledExt as _, TitleBar, WindowExt as _,
     animation::{EffectTransition, ease_in_out_cubic},
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
-    combobox::{Combobox, ComboboxEvent, ComboboxState},
     command::{Command, CommandItem, CommandState},
     dialog::DialogFooter,
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
@@ -45,7 +44,6 @@ use gpui_kit::component::{
     progress::Progress,
     resizable::{resizable_panel, v_resizable},
     scroll::ScrollableElement as _,
-    searchable_list::SearchableVec,
     setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
     sidebar::{
         Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarItem, SidebarMenuItem,
@@ -109,6 +107,7 @@ gpui_kit::actions!(
         CopySelectedFile,
         CutSelectedFile,
         PasteSelectedFile,
+        UndoSelectedFile,
         DeleteSelectedFile,
         ToggleDock,
         ToggleSidebar,
@@ -132,6 +131,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-c", CopySelectedFile, Some("Tree")),
         KeyBinding::new("ctrl-x", CutSelectedFile, Some("Tree")),
         KeyBinding::new("ctrl-v", PasteSelectedFile, Some("Tree")),
+        KeyBinding::new("ctrl-z", UndoSelectedFile, Some("Tree")),
         KeyBinding::new("delete", DeleteSelectedFile, Some("Tree")),
         KeyBinding::new("ctrl-f", OpenFind, Some("Diff")),
     ]);
@@ -3456,8 +3456,6 @@ struct HostSlot {
     state: HostState,
 }
 
-type UpdateSourceCombobox = ComboboxState<SearchableVec<&'static str>>;
-
 pub struct DeckApp {
     workspaces: WorkspaceSet,
     active_ws: String,
@@ -3558,9 +3556,6 @@ pub struct DeckApp {
     update_check: UpdateCheck,
     /// Invalidates a release response after the update source changes.
     update_generation: u64,
-    /// Native single-select ComboBox used by Software Update.
-    update_source_combo: Entity<UpdateSourceCombobox>,
-    _update_source_sub: Subscription,
     /// Download state and cancellation for the available release.
     update_download: UpdateDownload,
     /// Invalidates progress events after cancellation or a source change.
@@ -4832,45 +4827,6 @@ impl DeckApp {
                 }
             },
         );
-        let update_source = cx.global::<Prefs>().update_source;
-        let update_source_combo = cx.new(|cx| {
-            ComboboxState::new(
-                SearchableVec::new(vec!["GitHub", "Gitee"]),
-                vec![IndexPath::new(match update_source {
-                    updates::UpdateSource::Github => 0,
-                    updates::UpdateSource::Gitee => 1,
-                })],
-                window,
-                cx,
-            )
-        });
-        let update_source_sub = cx.subscribe(
-            &update_source_combo,
-            |this, _, event: &ComboboxEvent<SearchableVec<&'static str>>, cx| {
-                let ComboboxEvent::Change(values) = event else {
-                    return;
-                };
-                let Some(value) = values.first() else {
-                    return;
-                };
-                let source = if (*value).eq_ignore_ascii_case("github") {
-                    updates::UpdateSource::Github
-                } else {
-                    updates::UpdateSource::Gitee
-                };
-                if cx.global::<Prefs>().update_source == source {
-                    return;
-                }
-                if let UpdateDownload::Downloading { cancel, .. } = &this.update_download {
-                    cancel.cancel();
-                }
-                this.update_download_generation = this.update_download_generation.wrapping_add(1);
-                prefs::update(cx, |prefs| prefs.update_source = source);
-                this.update_check = UpdateCheck::Idle;
-                this.update_download = UpdateDownload::Idle;
-                cx.notify();
-            },
-        );
         let prefs_sub = cx.observe_global::<Prefs>(|this, cx| this.apply_prefs(cx));
         // External edits are noticed when the user returns to the window, not
         // by a watcher; stat is cheap and only the active workspace is read.
@@ -4951,8 +4907,6 @@ impl DeckApp {
             agents_scanning: false,
             update_check: UpdateCheck::Idle,
             update_generation: 0,
-            update_source_combo,
-            _update_source_sub: update_source_sub,
             update_download: UpdateDownload::Idle,
             update_download_generation: 0,
             recording_shortcut: None,
@@ -10066,6 +10020,21 @@ impl DeckApp {
         self.scan_agents(cx);
     }
 
+    fn set_update_source(&mut self, source: updates::UpdateSource, cx: &mut Context<Self>) {
+        if cx.global::<Prefs>().update_source == source {
+            return;
+        }
+        if let UpdateDownload::Downloading { cancel, .. } = &self.update_download {
+            cancel.cancel();
+        }
+        self.update_download_generation = self.update_download_generation.wrapping_add(1);
+        self.update_generation = self.update_generation.wrapping_add(1);
+        prefs::update(cx, |prefs| prefs.update_source = source);
+        self.update_check = UpdateCheck::Idle;
+        self.update_download = UpdateDownload::Idle;
+        cx.notify();
+    }
+
     /// Check the selected release host without holding up startup or the UI.
     /// The request has its own timeout, and every transport/API/parse failure
     /// lands in `UpdateCheck::Failed` rather than becoming an application
@@ -11933,6 +11902,10 @@ impl Render for DeckApp {
             }))
             .on_action(cx.listener(|this, _: &PasteSelectedFile, window, cx| {
                 this.paste_selected_file(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &UndoSelectedFile, window, cx| {
+                let ws_id = this.active_ws.clone();
+                this.undo_file_op(&ws_id, window, cx);
             }))
             .on_action(cx.listener(|this, _: &DeleteSelectedFile, window, cx| {
                 this.delete_selected_file(window, cx);
@@ -14260,7 +14233,6 @@ impl DeckApp {
                 self.agent_views.clone(),
                 self.agents_scanning,
                 self.update_check.clone(),
-                self.update_source_combo.clone(),
                 self.update_download.clone(),
             ))
     }
@@ -14918,7 +14890,6 @@ fn settings_view(
     agent_views: Vec<AgentView>,
     agents_scanning: bool,
     update_check: UpdateCheck,
-    update_source_combo: Entity<UpdateSourceCombobox>,
     update_download: UpdateDownload,
 ) -> Settings {
     let zh = !crate::i18n::is_english();
@@ -15530,7 +15501,6 @@ fn settings_view(
                 .group(SettingGroup::new().items([software_update_item(
                     update_check,
                     update_download,
-                    update_source_combo,
                     update_app,
                 )])),
         )
@@ -15546,7 +15516,6 @@ fn settings_view(
 fn software_update_item(
     update_check: UpdateCheck,
     update_download: UpdateDownload,
-    update_source_combo: Entity<UpdateSourceCombobox>,
     app: WeakEntity<DeckApp>,
 ) -> SettingItem {
     SettingItem::render(move |_, _, cx| {
@@ -15555,10 +15524,13 @@ fn software_update_item(
         let disabled = checking || downloading;
         let check_app = app.clone();
         let check_button = Button::new("v1-check-updates")
-            .outline()
+            .primary()
+            .w(px(112.0))
             .icon(IconName::RefreshCw)
             .label(if checking {
                 tr("检查中…")
+            } else if update_check.available_release().is_some() {
+                tr("重新检查")
             } else {
                 tr("检查更新")
             })
@@ -15566,43 +15538,81 @@ fn software_update_item(
             .on_click(move |_, window, cx| {
                 let _ = check_app.update(cx, |this, cx| this.check_updates(window, true, cx));
             });
-
-        let control_card = GroupBox::new()
-            .id("v1-update-controls-card")
+        let current_source = cx.global::<Prefs>().update_source;
+        let source_app = app.clone();
+        let source_button = Button::new("v1-update-source")
             .outline()
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_4()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(Label::new(tr("当前版本")).text_sm())
-                            .child(
-                                Label::new(format!("v{}", cob_brand::VERSION))
-                                    .text_sm()
-                                    .font_semibold(),
-                            ),
+            .w(px(112.0))
+            .label(current_source.to_string())
+            .dropdown_caret(true)
+            .disabled(disabled)
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
+                let github_app = source_app.clone();
+                let gitee_app = source_app.clone();
+                menu.min_w(px(112.0))
+                    .max_w(px(112.0))
+                    .item(
+                        PopupMenuItem::new("GitHub")
+                            .checked(current_source == updates::UpdateSource::Github)
+                            .on_click(move |_, _, cx| {
+                                let _ = github_app.update(cx, |this, cx| {
+                                    this.set_update_source(updates::UpdateSource::Github, cx);
+                                });
+                            }),
                     )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(Label::new(tr("更新源")).text_sm())
-                            .child(
-                                Combobox::new(&update_source_combo)
-                                    .w(px(200.0))
-                                    .menu_width(px(200.0))
-                                    .disabled(disabled),
-                            ),
+                    .item(
+                        PopupMenuItem::new("Gitee")
+                            .checked(current_source == updates::UpdateSource::Gitee)
+                            .on_click(move |_, _, cx| {
+                                let _ = gitee_app.update(cx, |this, cx| {
+                                    this.set_update_source(updates::UpdateSource::Gitee, cx);
+                                });
+                            }),
                     )
-                    .child(check_button),
-            );
+            });
+        let version_separator = if crate::i18n::is_english() {
+            ": "
+        } else {
+            "："
+        };
+
+        let control_card = GroupBox::new().id("v1-update-main-card").outline().child(
+            v_flex()
+                .w_full()
+                .gap_4()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            Label::new(format!(
+                                "{}{}v{}",
+                                tr("当前版本"),
+                                version_separator,
+                                cob_brand::VERSION
+                            ))
+                            .text_sm()
+                            .font_semibold(),
+                        )
+                        .child(check_button),
+                )
+                .child(div().h(px(1.0)).w_full().bg(cx.theme().border))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            Label::new(tr("更新源"))
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(source_button),
+                ),
+        );
 
         let mut content = v_flex().w_full().gap_4().child(control_card);
 
@@ -15624,14 +15634,16 @@ fn software_update_item(
                             &[("version", format!("v{version}"))],
                         ),
                         cx.theme().success,
+                        cx,
                     ));
                 }
                 UpdateCheck::Failed => {
                     content = content.child(update_result_card(
                         IconName::TriangleAlert,
-                        tr("检查更新失败"),
-                        tr("无法连接到更新服务器，请检查网络或代理设置。"),
+                        tr("暂时无法连接更新服务器"),
+                        tr("请检查网络或代理设置，然后重新检查。"),
                         cx.theme().danger,
+                        cx,
                     ));
                 }
                 _ => {}
@@ -15655,6 +15667,7 @@ fn update_result_card(
     title: String,
     detail: String,
     color: gpui_kit::Hsla,
+    cx: &App,
 ) -> AnyElement {
     GroupBox::new()
         .id("v1-update-result-card")
@@ -15670,7 +15683,11 @@ fn update_result_card(
                         .min_w_0()
                         .gap_1()
                         .child(Label::new(title).text_sm().font_semibold())
-                        .child(Label::new(detail).text_sm().text_color(color)),
+                        .child(
+                            Label::new(detail)
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        ),
                 ),
         )
         .into_any_element()
@@ -15782,40 +15799,41 @@ fn update_available_card(
         }
     };
 
-    GroupBox::new()
-        .id("v1-update-available-card")
-        .outline()
+    v_flex()
+        .w_full()
+        .gap_4()
+        .p_3()
+        .rounded_md()
+        .bg(cx.theme().tokens.group_box)
         .child(
-            v_flex()
-                .gap_4()
+            h_flex()
+                .items_center()
+                .gap_3()
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap_3()
-                        .child(Icon::new(IconName::Download).large())
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    Label::new(tr_args(
-                                        "发现新版本 {version}",
-                                        &[("version", version)],
-                                    ))
-                                    .text_lg()
-                                    .font_semibold(),
-                                )
-                                .child(
-                                    Label::new(tr_args(
-                                        "当前版本 {version}",
-                                        &[("version", cob_brand::VERSION.to_string())],
-                                    ))
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground),
-                                ),
-                        ),
+                    Icon::new(IconName::Download)
+                        .large()
+                        .text_color(cx.theme().primary),
                 )
-                .child(action),
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            Label::new(tr_args("版本 {version} 可用", &[("version", version)]))
+                                .text_sm()
+                                .font_semibold(),
+                        )
+                        .child(
+                            Label::new(tr_args(
+                                "当前版本 v{version}",
+                                &[("version", cob_brand::VERSION.to_string())],
+                            ))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                        ),
+                ),
         )
+        .child(action)
         .into_any_element()
 }
 

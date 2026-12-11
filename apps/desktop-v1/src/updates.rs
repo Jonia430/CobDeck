@@ -24,6 +24,17 @@ const GITEE_RELEASES: &str =
     "https://gitee.com/api/v5/repos/jonia430/cob-deck/releases?page=1&per_page=10";
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
+}
+
 /// The release host used for automatic and manual version checks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -162,7 +173,10 @@ pub async fn check(source: UpdateSource) -> UpdateCheck {
         {
             Ok(response) => response,
             Err(error) => {
-                log::debug!("update check: {source} request failed: {error}");
+                log::debug!(
+                    "update check: {source} request failed: {}",
+                    error_chain(&error)
+                );
                 continue;
             }
         };
