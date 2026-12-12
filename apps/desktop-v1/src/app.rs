@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use cob_agent::{
@@ -95,6 +96,15 @@ use crate::ui::status::{self, Flags, Indicator, StatusTone};
 use crate::ui::status_mark::{StatusMarkSpec, StatusMarkView};
 use crate::updates::{self, UpdateCheck, UpdateDownload};
 use crate::window_close::window_close_message;
+
+/// The product mark keeps its embedded colors; GPUI's monochrome SVG path
+/// would turn its opaque background into a solid text-colored block.
+static APP_LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../assets/icon-titlebar.png").to_vec(),
+    ))
+});
 
 // ---------------------------------------------------------------------------
 // Actions and shortcuts
@@ -12371,34 +12381,7 @@ impl DeckApp {
                             .items_center()
                             .gap_1()
                             .window_control_area(gpui_kit::WindowControlArea::Drag)
-                            .child(
-                                div()
-                                    .flex()
-                                    .size(px(16.0))
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(4.0))
-                                    .bg(linear_gradient(
-                                        135.,
-                                        linear_color_stop(theme.primary_active, 0.),
-                                        linear_color_stop(theme.primary_hover, 1.),
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .size(px(12.0))
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(2.0))
-                                            .bg(theme.background)
-                                            .child(
-                                                Icon::new(IconName::Terminal)
-                                                    .xsmall()
-                                                    .text_color(theme.foreground),
-                                            ),
-                                    ),
-                            )
+                            .child(img(APP_LOGO.clone()).flex_shrink_0().size(px(16.0)))
                             .child(Label::new("CobDeck").text_xs().font_semibold())
                             .children(
                                 self.active_host.as_ref().map(|host| {
@@ -15786,6 +15769,30 @@ fn software_update_item(
                         cx,
                     ));
                 }
+                UpdateCheck::NoReleases { source } => {
+                    content = content.child(update_result_card(
+                        IconName::Info,
+                        tr("该渠道尚未发布可用版本"),
+                        tr_args(
+                            "{source} 仓库目前没有公开的 Release，发布后即可在这里检查更新。",
+                            &[("source", source.to_string())],
+                        ),
+                        cx.theme().primary,
+                        cx,
+                    ));
+                }
+                UpdateCheck::RateLimited { source } => {
+                    content = content.child(update_result_card(
+                        IconName::TriangleAlert,
+                        tr("该更新渠道请求过于频繁"),
+                        tr_args(
+                            "{source} API 已达到访问上限，请切换代理节点或稍后重试。",
+                            &[("source", source.to_string())],
+                        ),
+                        cx.theme().danger,
+                        cx,
+                    ));
+                }
                 _ => {}
             }
         }
@@ -15992,10 +15999,9 @@ fn about_item() -> SettingItem {
                     .items_center()
                     .gap_3()
                     .child(
-                        Icon::default()
-                            .data(include_bytes!("../assets/icon.svg"))
-                            .size(px(64.0))
-                            .text_color(cx.theme().foreground),
+                        img(APP_LOGO.clone())
+                            .flex_shrink_0()
+                            .size(px(64.0)),
                     )
                     .child(
                         Label::new(cob_brand::NAME)

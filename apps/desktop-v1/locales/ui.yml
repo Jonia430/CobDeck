@@ -1504,6 +1504,18 @@ _version: 2
 "请检查网络或代理设置，然后重新检查。":
   en: "Check your network or proxy settings, then try again."
   zh-CN: "请检查网络或代理设置，然后重新检查。"
+"该渠道尚未发布可用版本":
+  en: "No releases are available on this channel"
+  zh-CN: "该渠道尚未发布可用版本"
+"{source} 仓库目前没有公开的 Release，发布后即可在这里检查更新。":
+  en: "{source} does not have a published release yet. Update checks will work after one is published."
+  zh-CN: "{source} 仓库目前没有公开的 Release，发布后即可在这里检查更新。"
+"该更新渠道请求过于频繁":
+  en: "This update channel is rate limited"
+  zh-CN: "该更新渠道请求过于频繁"
+"{source} API 已达到访问上限，请切换代理节点或稍后重试。":
+  en: "The {source} API limit has been reached. Switch proxy nodes or try again later."
+  zh-CN: "{source} API 已达到访问上限，请切换代理节点或稍后重试。"
 "版本 {version} 可用":
   en: "Version {version} is available"
   zh-CN: "版本 {version} 可用"

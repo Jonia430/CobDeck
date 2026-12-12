@@ -93,6 +93,8 @@ pub enum UpdateCheck {
     Checking,
     UpToDate { version: String },
     Available { release: ReleaseInfo },
+    NoReleases { source: UpdateSource },
+    RateLimited { source: UpdateSource },
     Failed,
 }
 
@@ -162,6 +164,8 @@ pub async fn check(source: UpdateSource) -> UpdateCheck {
     };
 
     let mut newest = None;
+    let mut empty_release_list = false;
+    let mut rate_limited = false;
     for endpoint in source.release_endpoints() {
         let response = match client
             .get(*endpoint)
@@ -179,6 +183,13 @@ pub async fn check(source: UpdateSource) -> UpdateCheck {
             }
         };
         if !response.status().is_success() {
+            rate_limited |= response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || (response.status() == reqwest::StatusCode::FORBIDDEN
+                    && response
+                        .headers()
+                        .get("x-ratelimit-remaining")
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| value.trim() == "0"));
             log::debug!("update check: {source} returned HTTP {}", response.status());
             continue;
         }
@@ -197,7 +208,12 @@ pub async fn check(source: UpdateSource) -> UpdateCheck {
             }
         };
         let release = match parse_release(source, &bytes) {
-            Ok(release) => release,
+            Ok(Some(release)) => release,
+            Ok(None) => {
+                empty_release_list = true;
+                log::debug!("update check: {source} has no published releases");
+                continue;
+            }
             Err(error) => {
                 log::debug!("update check: {source} response was ignored: {error}");
                 continue;
@@ -212,7 +228,13 @@ pub async fn check(source: UpdateSource) -> UpdateCheck {
     }
 
     let Some(latest) = newest else {
-        return UpdateCheck::Failed;
+        return if rate_limited {
+            UpdateCheck::RateLimited { source }
+        } else if empty_release_list {
+            UpdateCheck::NoReleases { source }
+        } else {
+            UpdateCheck::Failed
+        };
     };
     match version_is_newer(&latest.version, cob_brand::VERSION) {
         Ok(true) => UpdateCheck::Available { release: latest },
@@ -226,17 +248,19 @@ pub async fn check(source: UpdateSource) -> UpdateCheck {
     }
 }
 
-fn parse_release(source: UpdateSource, body: &[u8]) -> Result<ReleaseInfo, String> {
+fn parse_release(source: UpdateSource, body: &[u8]) -> Result<Option<ReleaseInfo>, String> {
     let value: Value =
         serde_json::from_slice(body).map_err(|error| format!("invalid JSON: {error}"))?;
     let release = if let Some(releases) = value.as_array() {
-        releases
-            .first()
-            .ok_or_else(|| "release list was empty".to_string())?
+        let Some(release) = releases.first() else {
+            return Ok(None);
+        };
+        release
     } else if let Some(releases) = value.get("data").and_then(Value::as_array) {
-        releases
-            .first()
-            .ok_or_else(|| "release list was empty".to_string())?
+        let Some(release) = releases.first() else {
+            return Ok(None);
+        };
+        release
     } else {
         &value
     };
@@ -261,11 +285,11 @@ fn parse_release(source: UpdateSource, body: &[u8]) -> Result<ReleaseInfo, Strin
                 .filter_map(parse_asset)
                 .min_by_key(|asset| asset_priority(&asset.name))
         });
-    Ok(ReleaseInfo {
+    Ok(Some(ReleaseInfo {
         version,
         url,
         asset,
-    })
+    }))
 }
 
 fn parse_asset(asset: &Value) -> Option<ReleaseAsset> {
@@ -461,7 +485,8 @@ mod tests {
                 }]
             }"#,
         )
-        .unwrap();
+        .unwrap()
+        .expect("release");
         assert_eq!(release.version, "0.3.0");
         assert!(release.url.ends_with("/v0.3.0"));
         assert_eq!(
@@ -485,12 +510,18 @@ mod tests {
                 }]
             }]"#,
         )
-        .unwrap();
+        .unwrap()
+        .expect("release");
         assert_eq!(release.version, "0.4.0");
         assert_eq!(
             release.asset.as_ref().and_then(|asset| asset.size),
             Some(5678)
         );
+    }
+
+    #[test]
+    fn empty_release_list_is_not_a_parse_failure() {
+        assert_eq!(parse_release(UpdateSource::Github, br#"[]"#), Ok(None));
     }
 
     #[test]
