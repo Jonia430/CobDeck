@@ -26,7 +26,7 @@ use serde::Deserialize;
 include!(concat!(env!("OUT_DIR"), "/themes_generated.rs"));
 
 /// The theme a fresh install opens with. It must be one of the built-ins.
-pub const DEFAULT_THEME_ID: &str = "graphite";
+pub const DEFAULT_THEME_ID: &str = "dawn";
 
 /// Parsed built-in packages, ordered by their data's `order` field.
 static CATALOG: LazyLock<Vec<ThemePackage>> = LazyLock::new(|| {
@@ -77,6 +77,10 @@ pub struct ThemePackage {
     pub name_zh: String,
     /// Catalog order: lower comes first in the settings list and the cycle.
     pub order: i32,
+    /// Optional colour for FILES tree icons. A very bright `primary` (a neon
+    /// lime, say) reads as glare at 14 px, so a package may pin a calmer
+    /// accent; without one the icons follow `primary`.
+    icon: Option<u32>,
     chrome: ThemeConfig,
     terminal: TerminalColors,
 }
@@ -89,6 +93,8 @@ struct RawTheme {
     name_zh: String,
     #[serde(default)]
     order: i32,
+    #[serde(default)]
+    icon: Option<String>,
     chrome: ThemeConfig,
     terminal: RawTerminal,
 }
@@ -140,11 +146,17 @@ impl ThemePackage {
         if chrome.name.trim().is_empty() {
             chrome.name = raw.name.clone().into();
         }
+        let icon = raw
+            .icon
+            .as_deref()
+            .map(|value| parse("icon", value))
+            .transpose()?;
         Ok(Self {
             id,
             name: raw.name,
             name_zh: raw.name_zh,
             order: raw.order,
+            icon,
             chrome,
             terminal,
         })
@@ -185,6 +197,14 @@ impl ThemePackage {
     /// grid paints one; the package authors it as part of the terminal half.
     pub fn selection(&self) -> u32 {
         self.terminal.selection
+    }
+
+    /// The colour of FILES tree icons. Falls back to the theme's `primary`
+    /// when the package does not pin a calmer accent.
+    pub fn icon_color(&self, theme: &Theme) -> Hsla {
+        self.icon
+            .map(|hex| gpui_kit::rgb(hex).into())
+            .unwrap_or(theme.primary)
     }
 
     /// Push the package into the gpui-kit global. The interface and code font
@@ -354,6 +374,16 @@ mod tests {
             assert_eq!(chrome.radius_lg, Some(9));
             assert_eq!(chrome.window_radius, Some(9));
         }
+    }
+
+    /// FILES icons follow `primary` unless a package pins a calmer accent,
+    /// so a neon main colour does not glare at tree-row size.
+    #[test]
+    fn explorer_icons_follow_primary_unless_the_package_pins_one() {
+        let theme = Theme::default();
+        assert_eq!(default_theme().icon_color(&theme), theme.primary);
+        let lime = get("lime").expect("lime theme");
+        assert_eq!(lime.icon_color(&theme), gpui_kit::rgb(0x00ad43).into());
     }
 
     #[test]

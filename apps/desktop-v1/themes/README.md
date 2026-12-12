@@ -8,10 +8,10 @@
 
 ```json
 {
-  "id": "graphite",
-  "name": "Graphite",
-  "name_zh": "石墨",
-  "order": 0,
+  "id": "dawn",
+  "name": "Dawn",
+  "name_zh": "晨雾",
+  "order": 10,
   "chrome": { "...gpui-kit ThemeConfig..." },
   "terminal": { "...终端调色板..." }
 }
@@ -19,7 +19,10 @@
 
 - `id`：持久化在 `prefs.json` 的稳定标识，不能重复。
 - `name` / `name_zh`：英文与中文显示名；主题名是数据，不走 `locales/ui.yml`。
-- `order`：目录顺序，最小的一项是新安装的默认主题（`graphite`）。
+- `order`：目录顺序，数字越小越靠前；新安装的默认主题由 `src/theme.rs` 的
+  `DEFAULT_THEME_ID` 决定，目前是 `dawn`（晨雾）。
+- `icon`（可选）：FILES 树里文件/文件夹图标的颜色；不写则跟随 `primary`。
+  主色很亮（如霓虹绿）时用它指定一个更沉的强调色。
 - `chrome`：gpui-kit `ThemeConfig`。`mode` 为 `dark` 或 `light`；`colors` 使用
   gpui-kit 的点号键（如 `sidebar.background`、`tab.active.foreground`）。
 - `terminal`：`ansi` 必须正好 16 项；`foreground`、`background`、`cursor`、

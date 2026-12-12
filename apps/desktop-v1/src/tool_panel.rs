@@ -32,6 +32,7 @@ use crate::app::{
 };
 use crate::file_ops::{FileClipboard, FileDrag, FileDragGhost, clipboard_path, parent_of};
 use crate::i18n::{tr, tr_args};
+use crate::prefs::Prefs;
 use crate::search_model::{ContentFileRow, SearchMode};
 
 const GIT_GRAPH_HEIGHT: f32 = 180.0;
@@ -441,10 +442,14 @@ impl ToolPanel {
                     gpui_kit::assets::IconName::FileText
                 };
                 let muted = cx.theme().muted_foreground;
+                let icon_color = cx
+                    .global::<Prefs>()
+                    .theme_package()
+                    .icon_color(cx.theme());
                 let color = if ignored {
                     muted
                 } else if is_dir {
-                    cx.theme().primary
+                    icon_color
                 } else {
                     muted
                 };
