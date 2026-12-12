@@ -2434,43 +2434,49 @@ fn install_kit_theme(
 
 fn kit_selection(
     action: cob_config::TerminalSelectionAction,
-) -> cob_xterm::TerminalSelectionAction {
+) -> cob_term_gpui::TerminalSelectionAction {
     match action {
         cob_config::TerminalSelectionAction::CopyAndClear => {
-            cob_xterm::TerminalSelectionAction::CopyAndClear
+            cob_term_gpui::TerminalSelectionAction::CopyAndClear
         }
         cob_config::TerminalSelectionAction::CopyAndKeep => {
-            cob_xterm::TerminalSelectionAction::CopyAndKeep
+            cob_term_gpui::TerminalSelectionAction::CopyAndKeep
         }
         cob_config::TerminalSelectionAction::KeepOnly => {
-            cob_xterm::TerminalSelectionAction::KeepOnly
+            cob_term_gpui::TerminalSelectionAction::KeepOnly
         }
     }
 }
 
 fn kit_right_click(
     action: cob_config::TerminalRightClickAction,
-) -> cob_xterm::TerminalRightClickAction {
+) -> cob_term_gpui::TerminalRightClickAction {
     match action {
-        cob_config::TerminalRightClickAction::Paste => cob_xterm::TerminalRightClickAction::Paste,
+        cob_config::TerminalRightClickAction::Paste => {
+            cob_term_gpui::TerminalRightClickAction::Paste
+        }
         cob_config::TerminalRightClickAction::CopyOrPaste => {
-            cob_xterm::TerminalRightClickAction::CopyOrPaste
+            cob_term_gpui::TerminalRightClickAction::CopyOrPaste
         }
         cob_config::TerminalRightClickAction::ShowMenu => {
-            cob_xterm::TerminalRightClickAction::ShowMenu
+            cob_term_gpui::TerminalRightClickAction::ShowMenu
         }
-        cob_config::TerminalRightClickAction::None => cob_xterm::TerminalRightClickAction::None,
+        cob_config::TerminalRightClickAction::None => cob_term_gpui::TerminalRightClickAction::None,
     }
 }
 
 fn kit_middle_click(
     action: cob_config::TerminalMiddleClickAction,
-) -> cob_xterm::TerminalMiddleClickAction {
+) -> cob_term_gpui::TerminalMiddleClickAction {
     match action {
-        cob_config::TerminalMiddleClickAction::None => cob_xterm::TerminalMiddleClickAction::None,
-        cob_config::TerminalMiddleClickAction::Paste => cob_xterm::TerminalMiddleClickAction::Paste,
+        cob_config::TerminalMiddleClickAction::None => {
+            cob_term_gpui::TerminalMiddleClickAction::None
+        }
+        cob_config::TerminalMiddleClickAction::Paste => {
+            cob_term_gpui::TerminalMiddleClickAction::Paste
+        }
         cob_config::TerminalMiddleClickAction::CopyOrPaste => {
-            cob_xterm::TerminalMiddleClickAction::CopyOrPaste
+            cob_term_gpui::TerminalMiddleClickAction::CopyOrPaste
         }
     }
 }

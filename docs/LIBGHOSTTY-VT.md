@@ -35,13 +35,13 @@ libghostty-vt 1.0.1（[文档](https://lib.ghostty.org/vt/index.html)、[安装]
 
 ## 2. 现有接缝与真实影响面
 
-`cob-term` 是全仓库唯一依赖 VT 内核的 crate，链接 vendored libghostty-vt。会话 actor 是唯一写者，UI 只消费不可变 `Frame`；`FrameSink` 用 `shows_same_picture` 去重，至多每 8 ms 发布一次（软件渲染 33 ms）。
+`cob-term-core` 是全仓库唯一依赖 VT 内核的 crate，链接 vendored libghostty-vt。会话 actor 是唯一写者，UI 只消费不可变 `Frame`；`FrameSink` 用 `shows_same_picture` 去重，至多每 8 ms 发布一次（软件渲染 33 ms）。
 
 ### 2.1 方法映射（S1 的退出条件以此表为准）
 
 原文的 `new, feed, resize, ...` 省略号掩盖了 actor 与 UI 实际调用的方法。下表是完整清单；“模拟”表示在新后端内实现等价行为并保留测试：
 
-| `cob-term` 方法 | 用途 | Ghostty 映射 | 迁移动作 |
+| `cob-term-core` 方法 | 用途 | Ghostty 映射 | 迁移动作 |
 | --- | --- | --- | --- |
 | `new(cols, rows, scrollback)` | 建终端 | `ghostty_terminal_new` + 选项 | 在 session 线程闭包内构造；设置 scrollback 行/字节上限、pull 策略 |
 | `feed(bytes)` | 唯一写入口 | `ghostty_terminal_vt_write` | 同步 effect 回调；禁止回调内重入/阻塞 |
@@ -77,7 +77,7 @@ libghostty-vt 1.0.1（[文档](https://lib.ghostty.org/vt/index.html)、[安装]
 
 ### 2.4 影响面
 
-`cob-term` 内部实现、`Modes`/`FrameCell` 公开类型、`encode_*` 适配、构建脚本；`cob-session` 需要改构造位置、9001 扫描、pull 选项、OSC 52 策略、同步输出期间的 agent 屏幕轮询；UI 侧 S2 才改输入编码。**“`cob-session` 不产生 diff”不再作为 S1 门槛**——它既做不到，也会掩盖必要的改动。
+`cob-term-core` 内部实现、`Modes`/`FrameCell` 公开类型、`encode_*` 适配、构建脚本；`cob-session` 需要改构造位置、9001 扫描、pull 选项、OSC 52 策略、同步输出期间的 agent 屏幕轮询；UI 侧 S2 才改输入编码。**“`cob-session` 不产生 diff”不再作为 S1 门槛**——它既做不到，也会掩盖必要的改动。
 
 ## 3. 收益与证据
 
@@ -145,14 +145,14 @@ S0 只回答“能不能链接、成本多少、行为差在哪”，范围必�
 
 | 阶段 | 时间 | 内容 | 退出条件 | 收益/止损 |
 | --- | --- | --- | --- | --- |
-| S1 内核替换 | 1–2 周 | `cob-term` 内新增 ghostty 后端；feed/effects、resize、frame、modes、scroll、search、dump/visible_lines；完整方法映射表；`FrameCell`/`Modes` 公开类型变更 | `cargo test -p cob-term` 全绿（resize 断言按新语义重写）；方法映射表逐项有实现/删除理由；单帧预算达标；struct 静态断言通过 | 拿到 #4–#8、#10 的基础；若取帧或搜索超预算，回退 Option 0 |
+| S1 内核替换 | 1–2 周 | `cob-term-core` 内新增 ghostty 后端；feed/effects、resize、frame、modes、scroll、search、dump/visible_lines；完整方法映射表；`FrameCell`/`Modes` 公开类型变更 | `cargo test -p cob-term-core` 全绿（resize 断言按新语义重写）；方法映射表逐项有实现/删除理由；单帧预算达标；struct 静态断言通过 | 拿到 #4–#8、#10 的基础；若取帧或搜索超预算，回退 Option 0 |
 | S2 输入迁移 | 1 周 | `Modes` 扩字段；key 编码换 Ghostty；9001 扫描器；win32 lone ESC；kitty/win32 优先级；鼠标/粘贴保持 | 键位/输入法回归矩阵（死键、AltGr、IME、Shift+Enter、中文引号）；无输入延迟回退 | 兑现 #2；若编码器质量不达标，S2 不合并，S1 回答 kitty 不支持 |
 | S3 打开收益 | 1 周 | ConPTY `pull=false`、CSI 16 t、kitty flags；删除 vendor 补丁前先移植 3 个测试；更新 LIMITATIONS/RESIZE/CLAUDE.md | 真实窗口 smoke（`scripts/smoke.ps1`）+ PowerShell/cmd/Claude Code/vim/helix/SSH+tmux；`cargo test --workspace` 绿 | 兑现 #1、#3、#5–#9；若 no-pull 的空白行 UX 不可接受，撤回该项或只对 ConPTY 局部启用 |
 | S4 可选 | 独立排期 | 亚行平滑滚动、Kitty graphics、selection 迁移、搜索增量、字素 UI | 各自单独验收，不与 S1–S3 捆在一起 | 每项单独 kill |
 
 ### 6.3 单一内核
 
-- 2026-12-11 起 libghostty-vt 是 `cob-term` 的唯一内核；裸 `cargo build/test/run` 与脚本一致。Windows GNU 使用 vendored 静态库；其他目标必须用 `COBDECK_GHOSTTY_LIB_DIR` 指向兼容库，否则构建失败。
+- 2026-12-11 起 libghostty-vt 是 `cob-term-core` 的唯一内核；裸 `cargo build/test/run` 与脚本一致。Windows GNU 使用 vendored 静态库；其他目标必须用 `COBDECK_GHOSTTY_LIB_DIR` 指向兼容库，否则构建失败。
 - 没有后端 feature、环境变量或脚本开关。旧实现、依赖和 vendor 副本均已删除。
 - 测试覆盖 `Frame` 契约、去重、reflow、pull、顶部折行、输入编码、搜索和协议身份；新增平台前先补齐对应 Ghostty 构建/分发。
 
@@ -160,7 +160,7 @@ S0 只回答“能不能链接、成本多少、行为差在哪”，范围必�
 
 ### 7.1 代码结构与 FFI
 
-放在 `crates/cob-term/src/ghostty/`（`sys.rs`、`terminal.rs`、`render.rs`、`input.rs`），保持 `cob-term` 不依赖 GPUI/PTY/SSH。
+放在 `crates/cob-term-core/src/ghostty/`（`sys.rs`、`terminal.rs`、`render.rs`、`input.rs`），保持 `cob-term-core` 不依赖 GPUI/PTY/SSH。
 
 - 手写最小 FFI 绑定，**符号清单从 1.0.1 头文件导出**（不是“约 40 个”）；为每个定长 struct/union 写 `size_of`/`offset_of` 静态断言。
 - 不用 `bindgen`，避免构建期依赖；社区 Rust 封装只作 spike 参考。
@@ -219,7 +219,7 @@ ghostty_render_state_update(state, terminal)
 - `Frame.shows_same_picture`、`FrameSink` 去重、8 ms 发布不变；任何新增可见字段必须加进比较。
 - 字素：若保留 §3 #4，`FrameCell.zero: [char; 2]` 扩为可变字素存储（如 `Arc<str>`），同时改 UI 文本绘制、选区和 `shows_same_picture`；否则在收益表中删除该条。
 - 宽字符：从 Ghostty cell 宽度推导 `wide/spacer`；光标落在 spacer 上时映射到左侧 base cell。
-- 颜色：只保留一个权威。建议把主题 palette 推入终端后，**只从推送的 palette 解析标签**，不再让 `cob-term::Palette` 做第二套上色；`SetPalette` 必须原子更新两边（若保留两套，则必须镜像并加一致性测试）。
+- 颜色：只保留一个权威。建议把主题 palette 推入终端后，**只从推送的 palette 解析标签**，不再让 `cob-term-core::Palette` 做第二套上色；`SetPalette` 必须原子更新两边（若保留两套，则必须镜像并加一致性测试）。
 - OSC 8：用 `ghostty_grid_ref_hyperlink_uri` 重建 `Frame.hyperlinks`，保持现有 binary search 结构。
 - `Modes`：S1 只加 `kitty_keyboard`；S2 补齐 encoder 需要的 keypad、backarrow、modifyOtherKeys、numlock。`DATA_MODE` 的鼠标优先级/SGR/focus/alt-screen 用表驱动测试：`?1/?2004/?1000/?1002/?1003/?1006/?1049/?25/?1004`。
 - 滚动条：固定换算 `history_size = total_rows - rows`，`display_offset` = live 之上的行数；用 10k 行 fixture 对比新旧滚动条拇指；把 `DATA_SCROLLBAR` 首次读取的 O(pages) 计入 8 ms 预算。
@@ -261,8 +261,8 @@ ghostty_render_state_update(state, terminal)
 ### 7.8 构建与分发
 
 - vendor：`vendor/libghostty-vt/1.0.1/x86_64-windows-gnu/{include,lib}` + `LICENSE` + `SHA256SUMS` + 来源说明；升级重新下载、校验、跑全量测试。发布包附 MIT 版权声明（About 页/第三方许可）。
-- `crates/cob-term/build.rs`：`target_env = gnu` 时输出 `cargo:rustc-link-search`、`-l static=ghostty-vt-static`、`-l ntdll`；MSVC 目标改用 DLL 并随 exe 分发，或明确不支持。
-- 原生库使 `cargo test -p cob-term` 不再是纯 crate：S1 就要更新 BUILD.md、`scripts/test.ps1`、贡献者说明；MSVC 路径为每个测试二进制复制 DLL，Windows GNU 路径走静态链接。
+- `crates/cob-term-core/build.rs`：`target_env = gnu` 时输出 `cargo:rustc-link-search`、`-l static=ghostty-vt-static`、`-l ntdll`；MSVC 目标改用 DLL 并随 exe 分发，或明确不支持。
+- 原生库使 `cargo test -p cob-term-core` 不再是纯 crate：S1 就要更新 BUILD.md、`scripts/test.ps1`、贡献者说明；MSVC 路径为每个测试二进制复制 DLL，Windows GNU 路径走静态链接。
 - S0/S1 必须用生产链接方式验证：`rust-lld` + `scripts/verify-portable.ps1`，不能只测 gcc 探针。
 - Linux/macOS：Linux 需 Zig 0.17 或发行版包；macOS 用官方 XCFramework（S0 复核切片）。没有兼容库时构建失败，不回退到其他内核。
 - 启动日志打印 `ghostty_version()`/`build_info`；1.x 次版本升级要拒绝不匹配的 DLL/静态库，避免定长结构体尺寸漂移。
@@ -361,7 +361,7 @@ ghostty_render_state_update(state, terminal)
 ### 12.2 分支实现
 
 - `vendor/libghostty-vt/`：1.0.1 头文件、静态库、导入库、LICENSE、`SHA256SUMS`、来源说明。
-- `crates/cob-term`：`build.rs` 链接静态库；`src/ghostty/{sys,terminal,keys,tests}.rs`；没有 backend feature。实现 `Terminal` 的全部方法（帧、滚动、搜索、dump、可见行、模式、palette、同步输出），`Modes` 新增 `kitty_keyboard: u8`，`Palette` 改为 `Copy`。**reflow/flood 两个回归测试（每个 token 恰好出现一次）通过**。
+- `crates/cob-term-core`：`build.rs` 链接静态库；`src/ghostty/{sys,terminal,keys,tests}.rs`；没有 backend feature。实现 `Terminal` 的全部方法（帧、滚动、搜索、dump、可见行、模式、palette、同步输出），`Modes` 新增 `kitty_keyboard: u8`，`Palette` 改为 `Copy`。**reflow/flood 两个回归测试（每个 token 恰好出现一次）通过**。
 - **S2 输入（第一批）**：程序用 `CSI > flags u` 打开 Kitty 键盘协议后，`Modes.kitty_keyboard` 非零，`encode_key` 交给 `ghostty/keys.rs`（库的 key encoder，`ALT_ESC_PREFIX = true`、Windows 上 macOS option-as-alt 关闭、backarrow 关闭）。flags 为 0 时仍走原 xterm 编码，字节逐字节不变；DECSET 9001 的记录编码优先于 Kitty，两种协议不会混发。这项改动解决了 Ctrl+I/Tab、Shift+Enter/Enter、Esc/序列前缀无法区分的问题。
 - **S1 遗留（第一批）**：`FrameCell.zero` 由 `[char;2]` 改为 `Box<[char]>`（空切片不分配），DEC 2027 默认开启——ZWJ 家庭 emoji 一个 cell 装下整簇；搜索 `SearchMatch` 增加 `end_line`，跨软折行命中在 UI 里完整高亮；非 ASCII 查询按 lower/upper/title 变体合并（库只折叠 ASCII）；Kitty graphics 与 DA 身份用测试钉住（图形应答 `OK` 但暂不渲染；DA1 `?62;22`）。
 - `crates/cob-session`：`Terminal` 改在 actor 线程闭包内构造（Ghostty 句柄 `!Send`，文档 §2.2 的要求）；Windows 本地会话传 `resize_pull_scrollback = false`。
@@ -370,7 +370,7 @@ ghostty_render_state_update(state, terminal)
 验收（本机）：
 
 ```powershell
-cargo test -p cob-term                            # 内核契约 + Kitty 编码 + 字素/搜索/身份
+cargo test -p cob-term-core                            # 内核契约 + Kitty 编码 + 字素/搜索/身份
 cargo test -p cob-session                         # PTY/SSH actor
 cargo test -p cobdeck                             # 0.x shell
 cargo check -p cobdeck --all-targets
@@ -405,7 +405,7 @@ cargo check -p cobdeck --all-targets
 
 - 2026-11-21：S0 实测完成；分支 `feat/libghostty-vt` 落地 feature 后端、actor 线程内构造、Windows ConPTY no-pull 接线与 24 个后端契约测试。数字与差距见 §12。
 - 2026-11-21：S2 输入第一批——Kitty 键盘协议交给库的 key encoder，xterm/9001 路径保持不变；新增 6 个测试（Ctrl+I/Tab、Shift+Enter、Esc、非拉丁字符、9001 优先、flags 经终端到帧）。
-- 2026-11-21：S1 遗留第一批——可变字素 + DEC 2027 默认开启、跨软折行搜索（`end_line`）与非 ASCII 大小写变体、Kitty graphics 与 DA 身份钉死；`cob-term` 51 / `cob-session` 56 / `cobdeck` 290 通过。
+- 2026-11-21：S1 遗留第一批——可变字素 + DEC 2027 默认开启、跨软折行搜索（`end_line`）与非 ASCII 大小写变体、Kitty graphics 与 DA 身份钉死；`cob-term-core` 51 / `cob-session` 56 / `cobdeck` 290 通过。
 
 ### 12.5 SSH 与多宿主评估（2026-11-21）
 

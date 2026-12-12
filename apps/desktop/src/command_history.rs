@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 
 use async_channel::{Receiver, Sender};
 use cob_history::{CommandHistory, DEFAULT_LIMIT};
-use cob_xterm::TerminalHistory;
+use cob_term_gpui::TerminalHistory;
 
 /// The on-disk form. A version-less object leaves room for a future migration
 /// without changing the file name.

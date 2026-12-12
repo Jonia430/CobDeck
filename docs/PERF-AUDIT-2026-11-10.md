@@ -1,7 +1,7 @@
 # CobDeck 性能审计：无 GPU（WARP 软渲染）路径
 
 日期：2026-11-10
-范围：`apps/desktop` 全部渲染/交互路径 + `cob-session` / `cob-term` / `cob-git` / `cob-scm` / 文件监视与持久化
+范围：`apps/desktop` 全部渲染/交互路径 + `cob-session` / `cob-term-core` / `cob-git` / `cob-scm` / 文件监视与持久化
 方法：五路静态审计（终端、dock 面板、编辑器/Markdown、外壳/模态、运行时）+ 对照 GPUI 0.2.2 源码 + 一处微基准
 状态：审计报告，未改动任何产品代码
 
@@ -53,7 +53,7 @@ GPUI 0.2.2 的 D3D11 后端每帧：`ClearRenderTargetView` 清整窗 → 按 pr
 
 ### 1.3 已确认做对了的部分（本轮不重复报告）
 
-有界 feed 队列与背压、帧 latest-wins 合流、颜色在 `cob-term` 内解析、`TerminalElement` 只画 `Frame`、Git/搜索/Markdown 解析/diff 行模型按 revision 缓存、`FileDrag` 与上下文菜单用 `Rc` 共享、dock/侧栏收起时跳过构建、进程快照 1 s TTL 共享、SFTP 通道许可、`is_software()` 帧间隔与 motion 降级、`FrameBudget` + `paint_stats` 计时、`ui/text_field` 的 `ShapedLine` 缓存。
+有界 feed 队列与背压、帧 latest-wins 合流、颜色在 `cob-term-core` 内解析、`TerminalElement` 只画 `Frame`、Git/搜索/Markdown 解析/diff 行模型按 revision 缓存、`FileDrag` 与上下文菜单用 `Rc` 共享、dock/侧栏收起时跳过构建、进程快照 1 s TTL 共享、SFTP 通道许可、`is_software()` 帧间隔与 motion 降级、`FrameBudget` + `paint_stats` 计时、`ui/text_field` 的 `ShapedLine` 缓存。
 
 ---
 
@@ -242,7 +242,7 @@ if run_start < col { window.paint_quad(gpui::fill(rect, to_hsla(run_color))); }
 
 **为什么贵**：同一块窗格面积每帧被纯色填充 3 次（root div 底色 + 元素 quad + 每行 run），WARP 下是纯 overdraw。1160×756 的窗格 ≈ 87.7 万像素，3 次 ≈ 263 万像素/帧，而字形像素只有约 40 万。这是"每帧每 pane 无条件发生、与内容无关"的最大一笔纯像素浪费。
 
-`text_segments` 每行还新建 `Vec<Segment>`，每个非空格调用 `cell.text()` → `String::with_capacity(1+zero_len)`（`crates/cob-term/src/frame.rs:66-78`），ASCII 合并时 `push_str` 进 run 后丢弃，run 再 `SharedString::from`（`terminal.rs:243-248`）拷一次。145×42 全屏 TUI 约 5000–6000 次分配/帧。
+`text_segments` 每行还新建 `Vec<Segment>`，每个非空格调用 `cell.text()` → `String::with_capacity(1+zero_len)`（`crates/cob-term-core/src/frame.rs:66-78`），ASCII 合并时 `push_str` 进 run 后丢弃，run 再 `SharedString::from`（`terminal.rs:243-248`）拷一次。145×42 全屏 TUI 约 5000–6000 次分配/帧。
 
 **实测（本机 release，`target/tmp/alloc_probe.rs`，模拟 145×42、80% 单元格有字）**：逐单元格 `String` + 每段 `Arc<str>` = **0.776 ms/帧**；复用缓冲区 = **0.178 ms/帧**，省 77%。`paint_stats` 本机整段 paint 均值 0.52 ms——同一量级，说明分配占终端 paint 的大头。
 
@@ -314,7 +314,7 @@ match service.write_file_encoded(&path, &text, encoding, eol, expected, force) {
 
 ### P1-05 不可见 pane 与 stash 的工作区仍按 33 ms 造整帧
 
-**位置**：`apps/desktop/src/app/panes.rs:325`（**唯一**设置点）、`app/remote.rs:544`、`app/workspaces.rs:339`；`crates/cob-term/src/terminal.rs:296-302`
+**位置**：`apps/desktop/src/app/panes.rs:325`（**唯一**设置点）、`app/remote.rs:544`、`app/workspaces.rs:339`；`crates/cob-term-core/src/terminal.rs:296-302`
 
 **为什么贵**：`frame_interval` 只在建 pane 时设一次，之后无论是否可见都不变。非活动 tab 的 pane、`spaces` 里 stash 的工作区仍每 33 ms 做 `terminal.frame()`（`vec![FrameCell::default(); cols*rows]` 全视口扫描 + 调色板解析）并 publish（`actor.rs:1367-1380`），UI 端 wake 循环照样换 Arc 并 `cx.notify()`（`terminal_view.rs:232-256`，`frame=None` 时也 notify）。后台 `yes`/构建日志会持续把整窗拉去重绘。
 
@@ -501,7 +501,7 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 | P2-13 | `app.rs:2610-2616` | `focus_editor_pending` 每帧 `on_next_frame` 重试，拿不到焦点就逐帧空转 | 加重试上限（如 3 次） |
 | P2-14 | `ui/kit/row.rs:167`；`gpui div.rs:2068-2078` | 每个可交互元素每帧 1 个 boxed hover `StyleRefinement` + 1 个 boxed listener + 1 个 hitbox；列表越密，每帧分配与每次鼠标事件成本越高 | 列表级单 hover（行容器一个 `on_mouse_move` 求 index），`kit::row` 加 `hover: false` 变体给虚拟列表 |
 | P2-15 | `gpui uniform_list.rs:34-44, 262, 338` | 每帧每列表 `Box::new` processor，`measure_item` 在 layout+prepaint 各调一次（第 0 行被构建 2–3 次），每次调用一个 `Vec` | processor 与行数据一起按 revision 缓存；固定行高的列表绕开测量 |
-| P2-16 | `crates/cob-term/src/terminal.rs:296-345`、`actor.rs:1367-1380` | 每次发布整帧重建（195 KB 分配 + 逐格转换）；内容没变的输出（`\r`、OSC、DEC 2026）也会真发布 | `FrameSink` 交还旧 `Arc<Frame>` 复用 cells；发布前比较新旧 cells + cursor/modes |
+| P2-16 | `crates/cob-term-core/src/terminal.rs:296-345`、`actor.rs:1367-1380` | 每次发布整帧重建（195 KB 分配 + 逐格转换）；内容没变的输出（`\r`、OSC、DEC 2026）也会真发布 | `FrameSink` 交还旧 `Arc<Frame>` 复用 cells；发布前比较新旧 cells + cursor/modes |
 | P2-17 | `ui/terminal_view.rs:232-256` | 事件任务对每次唤醒都 notify，`frame=None` 也 notify；actor 持续输出时每 250 ms 强发一次 Meta | `frame.is_none()` 早退；Meta 只在 `meta_key` 变化时 notify |
 | P2-18 | `crates/cob-git/src/lib.rs:110-125` | git 子进程 20 ms 轮询 `try_wait` + 每命令 2–3 个读管道线程 | 阻塞 `wait()` + 单看门狗超时 |
 | P2-19 | `apps/desktop/src/app/ssh.rs:406-443` | 远程 agent 探针每 pane 每 2 s 一次 exec + 远端 `ps`，未按软渲染降频 | `is_software()` → 5–10 s；空闲退避到 15 s |

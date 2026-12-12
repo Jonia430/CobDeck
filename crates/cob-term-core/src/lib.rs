@@ -1,4 +1,4 @@
-//! cob-term — the terminal core.
+//! cob-term-core — the headless terminal core.
 //!
 //! It wraps libghostty-vt and exposes:
 //!

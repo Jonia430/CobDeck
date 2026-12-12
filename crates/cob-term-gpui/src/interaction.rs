@@ -7,7 +7,7 @@
 
 use std::sync::LazyLock;
 
-use cob_term::{Frame, SearchMatch};
+use cob_term_core::{Frame, SearchMatch};
 use regex::Regex;
 
 use crate::renderer::Selection;
@@ -529,7 +529,7 @@ mod tests {
 
     #[test]
     fn copied_terminal_output_keeps_only_hard_newlines() {
-        let mut term = cob_term::Terminal::new(10, 4, 100);
+        let mut term = cob_term_core::Terminal::new(10, 4, 100);
         term.feed(b"abcdefghijklmno\r\nnext");
         let frame = term.frame();
         let selection = Selection {

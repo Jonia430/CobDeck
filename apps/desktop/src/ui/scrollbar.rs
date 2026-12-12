@@ -1,10 +1,10 @@
 //! Shared state for custom-painted scrollbars.
 //!
-//! The state machine lives in `cob-xterm` so both shells use the same
+//! The state machine lives in `cob-term-gpui` so both shells use the same
 //! hover/drag/activity rule as the terminal and editor lists. Re-exported here
 //! to keep the 0.x module path.
 
-pub(crate) use cob_xterm::ScrollbarBase;
+pub(crate) use cob_term_gpui::ScrollbarBase;
 
 /// Which axis an editor scrollbar represents. The editor keeps its own axis
 /// type because the state machine itself is shared, not the list semantics.

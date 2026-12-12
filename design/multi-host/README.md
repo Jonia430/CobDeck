@@ -202,7 +202,7 @@
    **没有数据迁移**；只有 `last-session.json` 要升 v2（主机列表 + 当前主机）。
 
 好消息：每个 pane 的 `SshControl` / `RemoteFs` / 标题 / FILES·GIT·SEARCH 分叉本来就是 per-pane 的，
-**`cob-session` / `cob-ssh` / `cob-term` 一行都不用动**。
+**`cob-session` / `cob-ssh` / `cob-term-core` 一行都不用动**。
 
 ---
 

@@ -1,6 +1,6 @@
 # libghostty-vt 集成：待验证与未完成清单
 
-更新于 2026-12-11。libghostty-vt 是 `cob-term` 的唯一终端内核；
+更新于 2026-12-11。libghostty-vt 是 `cob-term-core` 的唯一终端内核；
 普通 build/test/run 与脚本使用同一后端。缺少原生库时构建直接失败，没有回退内核。
 背景、实测数字与设计见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md) §12。
 
@@ -113,7 +113,7 @@ cargo build -p cobdeck --release
 .\scripts\build.ps1 -Release -Package               # 脚本 + 打包/导入表检查
 
 # 测试
-cargo test -p cob-term
+cargo test -p cob-term-core
 cargo test -p cob-session
 .\scripts\test.ps1                                  # 整个 workspace
 cargo test --workspace --no-run

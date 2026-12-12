@@ -190,7 +190,7 @@
 
 ## P0-17 主题调色板到不了终端单元格 ✅
 
-- **位置：** `crates/cob-term/src/terminal.rs:97,111,259`；`apps/desktop/src/ui/terminal.rs` 渲染 `cell.fg/bg`
+- **位置：** `crates/cob-term-core/src/terminal.rs:97,111,259`；`apps/desktop/src/ui/terminal.rs` 渲染 `cell.fg/bg`
 - **触发：** 切换到任意非默认主题。
 - **机制：** `Terminal::new` 固定 `Palette::default()`；`set_palette` 全仓无调用者；`Command` 无调色板变体。`frame()` 用内置调色板预解析每个单元格颜色，主题只影响画布填充与光标。
 - **后果：** 13/14 个主题的终端文字/背景仍是内置暗色；程序查询 OSC 4/10/11 得到用户未选择的调色板。
@@ -275,21 +275,21 @@
 | TERM-02 | `SessionHandle` 公开可变状态 | `actor.rs:47-87` | 任何持有者可改写 meta、替换 frames、偷走事件；字段私有 + 方法 + 单一消费者约束 | ☑ |
 | TERM-03 | `Feed::Eof` 是空操作；Exit 可能先于尾部字节 | `actor.rs:603,678,214,487` | 尾部输出丢失；Eof 应触发 finish 或在 Exit 后 drain | ✅ |
 | TERM-04 | 命令与输出不是同一有序队列 | `actor.rs:505-521,579-601` | `select!` 公平性决定顺序；Paste/Focus 可能读到过期 modes；统一队列或为每个命令加 drain | ✅ |
-| TERM-05 | 尺寸钳制三处不一致 | `actor.rs:602-604`；`cob-term/terminal.rs:171-173`；`cob-ssh/lib.rs:692-696` | 网格 2×1、PTY 0×0；让 Terminal 成为唯一钳制者并返回实际尺寸 | ✅ |
-| TERM-06 | `frame()` 消费 bell 且不改 generation | `cob-term/terminal.rs:259,334` | latest-wins 丢弃帧时 bell 丢失；不能靠 generation 判断新帧；bell 双路径且 UI 不消费 | ☑ |
-| TERM-07 | OSC 颜色索引映射错误 | `cob-term/terminal.rs:153-161` | 256/257/258 应映射 fg/bg/cursor，当前全返回 fg | ☑ |
-| TERM-08 | 宽字符光标未校正 | `cob-term/terminal.rs` frame() | 光标画在 spacer 半边；参考 alacritty RenderableCursor | ☑ |
-| TERM-09 | `Frame` 丢 hyperlink / underline_color；零宽字符截断为 2 | `cob-term/frame.rs` | OSC 8 链接、SGR 58 无法渲染；渲染文本与检测文本不一致 | ☑ |
-| TERM-10 | `FrameCell.style` 与已解析颜色重复应用 | `cob-term/frame.rs` | dim/inverse/hidden 可能被应用两次；明确“颜色已解析”或移除字段 | ☑ |
-| TERM-11 | 括号粘贴注入 | `cob-term/input.rs:232-242` | 文本含 `ESC[201~` 可提前结束粘贴并注入按键；过滤 ESC | ☑ |
-| TERM-12 | 鼠标编码缺修饰符、模式折叠、坐标钳 255 | `cob-term/input.rs` | Ctrl/Shift 点击丢失；经典协议上限 223 | ☑ |
-| TERM-13 | 单元格像素尺寸恒为 0 | `cob-term/terminal.rs:145-153` | CSI 14/16 回复 0×0；由 UI 提供 metrics | ☑ |
+| TERM-05 | 尺寸钳制三处不一致 | `actor.rs:602-604`；`cob-term-core/terminal.rs:171-173`；`cob-ssh/lib.rs:692-696` | 网格 2×1、PTY 0×0；让 Terminal 成为唯一钳制者并返回实际尺寸 | ✅ |
+| TERM-06 | `frame()` 消费 bell 且不改 generation | `cob-term-core/terminal.rs:259,334` | latest-wins 丢弃帧时 bell 丢失；不能靠 generation 判断新帧；bell 双路径且 UI 不消费 | ☑ |
+| TERM-07 | OSC 颜色索引映射错误 | `cob-term-core/terminal.rs:153-161` | 256/257/258 应映射 fg/bg/cursor，当前全返回 fg | ☑ |
+| TERM-08 | 宽字符光标未校正 | `cob-term-core/terminal.rs` frame() | 光标画在 spacer 半边；参考 alacritty RenderableCursor | ☑ |
+| TERM-09 | `Frame` 丢 hyperlink / underline_color；零宽字符截断为 2 | `cob-term-core/frame.rs` | OSC 8 链接、SGR 58 无法渲染；渲染文本与检测文本不一致 | ☑ |
+| TERM-10 | `FrameCell.style` 与已解析颜色重复应用 | `cob-term-core/frame.rs` | dim/inverse/hidden 可能被应用两次；明确“颜色已解析”或移除字段 | ☑ |
+| TERM-11 | 括号粘贴注入 | `cob-term-core/input.rs:232-242` | 文本含 `ESC[201~` 可提前结束粘贴并注入按键；过滤 ESC | ☑ |
+| TERM-12 | 鼠标编码缺修饰符、模式折叠、坐标钳 255 | `cob-term-core/input.rs` | Ctrl/Shift 点击丢失；经典协议上限 223 | ☑ |
+| TERM-13 | 单元格像素尺寸恒为 0 | `cob-term-core/terminal.rs:145-153` | CSI 14/16 回复 0×0；由 UI 提供 metrics | ☑ |
 | TERM-14 | `publish_now` 绕过 8ms 节流（Scroll） | `actor.rs:614-622,805-815` | 滚轮每事件分配整帧；统一走 publish | ✅ |
 | TERM-15 | `FrameSink.wake` 投递无测试 | `actor.rs:72-75`；`terminal_view.rs:51-67` | 删除 wake 后 UI 冻结但测试全绿 | ☑ |
 | TERM-16 | reader/waiter 线程 spawn 错误被丢弃；读错误当 EOF | `actor.rs:447-476` | pane 无输出/永无 Exited；处理错误并 kill backend | ☑ |
-| TERM-17 | 滚轮滚动无效果断言 | `cob-term/terminal.rs:240-253` | 方向写反测试仍绿 | ☑ |
-| TERM-18 | kitty 键盘协议文档与实现不符 | `cob-term/input.rs` 模块文档 | 文档声称已识别但未实现；修正文档或实现 | ☑ |
-| TERM-19 | OSC 标题/OSC 52 端到端无测试 | `cob-term/terminal.rs:50-64,126-166` | 标题驱动 Agent 状态与复制可静默失效 | ☑ |
+| TERM-17 | 滚轮滚动无效果断言 | `cob-term-core/terminal.rs:240-253` | 方向写反测试仍绿 | ☑ |
+| TERM-18 | kitty 键盘协议文档与实现不符 | `cob-term-core/input.rs` 模块文档 | 文档声称已识别但未实现；修正文档或实现 | ☑ |
+| TERM-19 | OSC 标题/OSC 52 端到端无测试 | `cob-term-core/terminal.rs:50-64,126-166` | 标题驱动 Agent 状态与复制可静默失效 | ☑ |
 
 ## 3.2 Agent 状态（AGT）
 
@@ -300,7 +300,7 @@
 | AGT-03 | watcher 每会话全表扫描；BFS 只取前 128 个 | `process.rs` | N 个 pane = N 次全量扫描；深层 Agent 不可见 | ☑ |
 | AGT-04 | 非 Windows/Linux 静默不支持 | `process.rs` | macOS 永远无本地归因，无日志/文档 | ☑ |
 | AGT-05 | 状态三份副本 | `actor.rs:86,484,552-559` | tracker/meta/事件不同步；单一来源或明确权威 | ✅ |
-| AGT-06 | 两套 OSC 标题解析器 | `cob-term/terminal.rs`；`cob-agent/status.rs` | 标题与终端显示可不同；从 cob-term 消费事件 | ☑ |
+| AGT-06 | 两套 OSC 标题解析器 | `cob-term-core/terminal.rs`；`cob-agent/status.rs` | 标题与终端显示可不同；从 cob-term-core 消费事件 | ☑ |
 | AGT-07 | `waiting` 被每个非空 chunk 覆盖 | `cob-agent/status.rs` feed | 5 分钟 latch 失效 | ☑ |
 | AGT-08 | OSC 7501 task 未过滤控制字符 | `cob-agent/status.rs` parse_osc | 终端输出可注入换行/控制字符到状态 | ☑ |
 | AGT-09 | `set_agent` 无条件清空 screen 检测/诊断 | `cob-agent/status.rs` | 进程扫描每次清空状态；无变化时提前返回 | ☑ |
@@ -567,9 +567,9 @@
 |---|---|---|---|
 | TEST-01 | resize 与在途输出并发 | `cob-session/actor.rs:938-953` | 发送输出后立即 resize，断言 token 恰好一次 |
 | TEST-02 | `FrameSink.wake` 投递 | `actor.rs:72-75` | 阻塞 `wake.recv()` 后断言 frame |
-| TEST-03 | 主题调色板进入 `FrameCell` | `cob-term/terminal.rs` | 非默认 Palette 断言 cell fg/bg |
-| TEST-04 | OSC 标题 / OSC 52 | `cob-term/terminal.rs` | 投喂 OSC 0/2/52 断言输出 |
-| TEST-05 | 终端滚动效果 | `cob-term/terminal.rs:240-253` | 断言 display_offset |
+| TEST-03 | 主题调色板进入 `FrameCell` | `cob-term-core/terminal.rs` | 非默认 Palette 断言 cell fg/bg |
+| TEST-04 | OSC 标题 / OSC 52 | `cob-term-core/terminal.rs` | 投喂 OSC 0/2/52 断言输出 |
+| TEST-05 | 终端滚动效果 | `cob-term-core/terminal.rs:240-253` | 断言 display_offset |
 | TEST-06 | 远程 `--untracked-files=all` | `scm.rs:1432` | 抽取命令构建函数并断言 |
 | TEST-07 | 远程带匹配 etag 写入 | `sftp_e2e.rs` | read → write(etag) → 返回 etag → 再写 |
 | TEST-08 | known_hosts fallback | `cob-ssh/lib.rs:513-527` | 抽取候选列表函数单测 |
@@ -859,7 +859,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 **4. 并行工作（已随 `3a46e0d` 合入）**
 
-- [x] `apps/desktop/src/ui/terminal_view.rs`（滚动条拖拽、历史区方向键）、`crates/cob-session/src/actor.rs`（`Command::ScrollTo`）、`crates/cob-term/src/terminal.rs`（`Terminal::scroll_to`）：已随 `3a46e0d` 合入并跑过全量测试
+- [x] `apps/desktop/src/ui/terminal_view.rs`（滚动条拖拽、历史区方向键）、`crates/cob-session/src/actor.rs`（`Command::ScrollTo`）、`crates/cob-term-core/src/terminal.rs`（`Terminal::scroll_to`）：已随 `3a46e0d` 合入并跑过全量测试
 
 **5. 交互延迟（§9.21，2026-11-06 记录）**
 
@@ -1013,11 +1013,11 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 ### ENC-03 会话标题：只剩 `SessionMeta.title`
 
-原先同一份 OSC 0/2 标题被解析三次、存三份：`cob-term::Terminal`（vte/alacritty）、`cob-agent::OscScanner`（进 `SessionMeta.title`）、`Frame.title`（随帧下发）。侧栏读 `SessionMeta`，终端测试读 `Frame`，两处可能不同。
+原先同一份 OSC 0/2 标题被解析三次、存三份：`cob-term-core::Terminal`（vte/alacritty）、`cob-agent::OscScanner`（进 `SessionMeta.title`）、`Frame.title`（随帧下发）。侧栏读 `SessionMeta`，终端测试读 `Frame`，两处可能不同。
 
 | 改动 | 结果 |
 | --- | --- |
-| `cob-term` 删除 `Terminal::title`、`Terminal.title`、`TerminalOutput.title`、`Frame.title`、`EventListener` 的标题存储 | 模拟器不再保存第二份标题；OSC 0/2 仍被完整消费 |
+| `cob-term-core` 删除 `Terminal::title`、`Terminal.title`、`TerminalOutput.title`、`Frame.title`、`EventListener` 的标题存储 | 模拟器不再保存第二份标题；OSC 0/2 仍被完整消费 |
 | `SessionEvent::Title` 删除 | 没有消费者；事件枚举不再携带重复标题 |
 | `cob-agent::StatusTracker` 增加 `title()` 访问器 | actor 的屏幕检测 `Screen.title` 也改用 tracker 标题 |
 | 新增 actor 测试 `the_session_title_comes_from_the_meta_tracker` | `spawn_stream` 写入 OSC 标题后，`SessionHandle::meta().title` 是唯一可见结果 |
@@ -1042,12 +1042,12 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | 位置 | 改动 |
 | --- | --- |
 | `cob-explorer::ExplorerState` | `nodes / selection / anchor / sort / filter / show_hidden / nesting / nested_collapsed / badges` 改为私有；新增 `nodes()`、`is_empty()`、`show_hidden()`、`single_selection()`、`set_show_hidden()`、`set_filter()`、`set_nesting()`、`set_badges()`；`find_mut` 删除，排序与选择剪枝不能再被绕过 |
-| `cob-term::Frame::row_text` | 逐行用 `get(start..start + cols)` 校验单元格缓冲区长度；畸形帧（截断的测试帧或未来的生产者 bug）返回空串而不是越界 panic，新增 `a_truncated_cell_buffer_reads_as_empty_instead_of_panicking` |
+| `cob-term-core::Frame::row_text` | 逐行用 `get(start..start + cols)` 校验单元格缓冲区长度；畸形帧（截断的测试帧或未来的生产者 bug）返回空串而不是越界 panic，新增 `a_truncated_cell_buffer_reads_as_empty_instead_of_panicking` |
 | `cob-layout::Layout` | 改为手写 `Deserialize`，反序列化后强制 `normalize()`：不存在的活动 tab/pane 被修复、split 比例被夹到 `MIN_RATIO..MAX_RATIO`；新增 `deserialization_normalizes_stale_tabs_and_panes`。`AppSettings::load` 与 `WorkspaceSet::load` 原本就归一化 |
 
 ### 验证
 
-- `cargo test -p cob-term -p cob-agent -p cob-explorer -p cob-layout`：全部通过（cob-layout 6 条，含新的反序列化归一化用例）。
+- `cargo test -p cob-term-core -p cob-agent -p cob-explorer -p cob-layout`：全部通过（cob-layout 6 条，含新的反序列化归一化用例）。
 - `cargo test -p cob-session`：33 通过（新增标题来源测试）。
 - `cargo test -p cobdeck`：131 通过。
 - `cargo fmt --all -- --check` 通过；clippy 仅剩既有风格 warning。
@@ -1187,7 +1187,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 ### 验证
 
-- `cargo test --workspace`：全绿（cobdeck 150 通过、1 ignored；cob-agent 78；cob-term 26；其余 crate 全部通过）。
+- `cargo test --workspace`：全绿（cobdeck 150 通过、1 ignored；cob-agent 78；cob-term-core 26；其余 crate 全部通过）。
 - `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets` 无新增 warning。
 - 未做 GUI 冒烟：可视响铃、diff 横向滚动、远程 reveal 与快捷键冲突标记都是绘制/交互路径，只有单元测试覆盖底层模型。
 
@@ -1324,13 +1324,13 @@ FILES 面板此前在 `file_list_view` 里每帧调用 `build_file_rows`，即�
 
 按 §9.7「待办」逐条复核了当前代码（EDT-15、UI-11 已在更早轮次修好），本轮关闭剩余条目；少数条目按产品/成本决定标记为「接受」，理由见本节末尾。
 
-验证：`cargo test --workspace` 全绿（cobdeck 185 通过、4 ignored；cob-session 43、cob-agent 94、cob-term 34、cob-git 55、cob-gitcmd 10、cob-config 19、cob-layout 13、cob-workspace 14、cob-fs 44、cob-search 28、cob-ssh 18 通过 / 1 ignored、cob-remote 8），`cargo fmt --all -- --check` 通过。
+验证：`cargo test --workspace` 全绿（cobdeck 185 通过、4 ignored；cob-session 43、cob-agent 94、cob-term-core 34、cob-git 55、cob-gitcmd 10、cob-config 19、cob-layout 13、cob-workspace 14、cob-fs 44、cob-search 28、cob-ssh 18 通过 / 1 ignored、cob-remote 8），`cargo fmt --all -- --check` 通过。
 
 | 范围 | 落地修复 | 回归测试 |
 | --- | --- | --- |
 | TERM-01 | 命令队列有界：本地 UI→actor `crossbeam_channel::bounded(256)`，SSH actor→transport `tokio::mpsc::channel(256)`；写入保持阻塞发送，字节不丢弃、不重排；`SessionHandle::drop` 用 `try_send(Kill)` 避免析构阻塞 | `a_slow_actor_backpressures_the_command_queue` / `a_stalled_stream_transport_backpressures_the_actor` |
 | TERM-02 | `id`/`label`/`kind`/`shell_pid` 私有并提供访问器；事件流改为不可克隆的 `SessionEvents`（`recv`/`try_recv`），单消费者由类型保证 | 现有 actor/会话测试 |
-| TERM-10 | 删除 `Style` 的 `dim`/`inverse`/`hidden`（颜色已在 `cob-term` 解析），保留一份表示 | `dim_inverse_and_hidden_are_resolved_into_the_cell_colors` / `dim_inverse_and_hidden_paint_from_resolved_colors` |
+| TERM-10 | 删除 `Style` 的 `dim`/`inverse`/`hidden`（颜色已在 `cob-term-core` 解析），保留一份表示 | `dim_inverse_and_hidden_are_resolved_into_the_cell_colors` / `dim_inverse_and_hidden_paint_from_resolved_colors` |
 | AGT-03 | 进程后代按 BFS 逆序、最深优先分类后再应用 128 上限，深层脚本宿主不再被浅层进程挤掉 | `the_deepest_descendant_is_classified_despite_the_cap` |
 | AGT-04 | 不支持的平台只告警一次（`Once`），不再静默 | 现有平台分支 |
 | AGT-12 | `detect` 的 id/别名→清单映射由 `builtin_catalog()` 派生；规则 #30（`progress_bar_working`）与 #41（Amp `osc_title_idle`）按规则 id 断言 | `manifest_rules_are_asserted_by_id` / `every_manifest_is_reachable_from_the_catalog` |

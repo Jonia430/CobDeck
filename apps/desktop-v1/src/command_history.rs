@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 
 use async_channel::{Receiver, Sender};
 use cob_history::{CommandHistory, DEFAULT_LIMIT};
-use cob_xterm::TerminalHistory;
+use cob_term_gpui::TerminalHistory;
 
 #[derive(Default, serde::Deserialize, serde::Serialize)]
 struct HistoryFile {

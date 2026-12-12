@@ -12,7 +12,7 @@ use crossbeam_channel::{Receiver as CbReceiver, Sender as CbSender, select};
 use parking_lot::Mutex;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use cob_term::{
+use cob_term_core::{
     Frame, Modes, Palette, SearchMatch, Terminal, TerminalOutput, encode_paste, encode_text,
 };
 
@@ -340,7 +340,7 @@ impl SessionHandle {
         let _ = self.cmd.send(Command::Kill);
     }
 
-    /// Recolour every cell the terminal draws. `cob-term` resolves colours
+    /// Recolour every cell the terminal draws. `cob-term-core` resolves colours
     /// while building a frame, so the actor must be told when the theme
     /// changes; the UI never repaints cells itself.
     pub fn set_palette(&self, palette: Palette) {
@@ -855,7 +855,7 @@ struct ActorConfig {
     /// The pane's shell draws its command line through the Windows console's
     /// legacy attributes, so an explicit ANSI black background from it means the
     /// console default. See
-    /// [`cob_term::TerminalOptions::black_background_is_default`].
+    /// [`cob_term_core::TerminalOptions::black_background_is_default`].
     black_background_is_default: bool,
 }
 
@@ -899,7 +899,7 @@ fn spawn_actor(
             // Windows ConPTY must not pull scrollback when the viewport grows:
             // the host repaints into the taller grid instead, and pulling
             // replays history. Unix PTYs and SSH keep the pull.
-            let options = cob_term::TerminalOptions {
+            let options = cob_term_core::TerminalOptions {
                 resize_pull_scrollback: !(cfg!(windows) && kind == SessionKind::Local),
                 black_background_is_default,
             };
@@ -2338,7 +2338,7 @@ mod tests {
         peer.output(b"hi");
         assert!(wait_for_text(&handle, "hi", Duration::from_secs(2)));
 
-        let desired = cob_term::Rgb::new(1, 2, 3);
+        let desired = cob_term_core::Rgb::new(1, 2, 3);
         let mut palette = Palette::default();
         palette.foreground = desired;
         // Cells inherit the default foreground until a program sets one.
@@ -2383,8 +2383,8 @@ mod tests {
         assert!(wait_for_text(&handle, "X", Duration::from_secs(2)));
 
         let target = Palette {
-            background: cob_term::Rgb::new(246, 241, 232),
-            foreground: cob_term::Rgb::new(56, 58, 66),
+            background: cob_term_core::Rgb::new(246, 241, 232),
+            foreground: cob_term_core::Rgb::new(56, 58, 66),
             ..Palette::default()
         };
         handle.set_palette(target);
@@ -2422,7 +2422,7 @@ mod tests {
         ));
 
         handle.set_palette(Palette {
-            background: cob_term::Rgb::new(255, 255, 255),
+            background: cob_term_core::Rgb::new(255, 255, 255),
             ..Palette::default()
         });
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -3065,7 +3065,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn powershell_moves_by_word_with_ctrl_arrows() {
-        use cob_term::{Key, Modifiers, encode_key};
+        use cob_term_core::{Key, Modifiers, encode_key};
 
         let handle = spawn_local(SessionConfig {
             cols: 100,

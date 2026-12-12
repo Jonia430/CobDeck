@@ -100,7 +100,7 @@
 - **dock / layout**：`cob-layout` 与 pane 拖拽是产品资产。
 - **FILES / SCM / SEARCH 行**：revision 缓存、prepaint 命中、`kit::fill` 玻璃规则。
 - **单元格文本输入**：IME 规则与 `ui/text_field.rs` 强绑定。
-- **终端渲染**：`Frame` 快照与 `cob-term` 契约，与组件库无关。
+- **终端渲染**：`Frame` 快照与 `cob-term-core` 契约，与组件库无关。
 
 ### KIT-5 1.0 UI 层全面改用 gpui-kit 组件（待办）
 
@@ -127,8 +127,8 @@
 ### KIT-5-v1 第一版 CobDeck（已完成，2026-12-02）
 
 - **状态**：已完成第一版。分支 `feat/1.0-gpui-kit` 新增 `apps/desktop-v1`（二进制 `cobdeck-v1`），是一个**真实可用**的本地终端工作区，不再是 mock demo；`apps/kit-demo` 保留作纯视觉对照。
-- **复用**：`cob-term` / `cob-session` 提供真实 PTY 与不可变帧；`cob-fs` 提供文件树与文件名搜索；`cob-git` 提供状态；`cob-workspace` 提供工作区列表与持久化；`cob-persist` 负责原子写。
-- **共享渲染器**：把 `apps/desktop/src/ui/terminal.rs` 提取为独立渲染模块，现由 `crates/cob-xterm` 持有（依赖 `cob-term` + `gpui-fast`，不含 0.x 的 app 状态）。0.x 的 `ui::terminal` 改为重导出，1.0 的 `TerminalPane` 直接使用同一个 `TerminalElement`；终端绘制只有一份实现。
+- **复用**：`cob-term-core` / `cob-session` 提供真实 PTY 与不可变帧；`cob-fs` 提供文件树与文件名搜索；`cob-git` 提供状态；`cob-workspace` 提供工作区列表与持久化；`cob-persist` 负责原子写。
+- **共享渲染器**：把 `apps/desktop/src/ui/terminal.rs` 提取为独立渲染模块，现由 `crates/cob-term-gpui` 持有（依赖 `cob-term-core` + `gpui-fast`，不含 0.x 的 app 状态）。0.x 的 `ui::terminal` 改为重导出，1.0 的 `TerminalPane` 直接使用同一个 `TerminalElement`；终端绘制只有一份实现。
 - **第一版覆盖**：真实本地终端标签、IME 提交与 Ctrl+Shift+V 粘贴、窗口缩放 reflow；本地工作区新建/切换；FILES 懒加载树；SEARCH 文件名模糊查找（后台线程 + 代际取消）；GIT 状态与“暂存全部”；基于 gpui-kit `Editor` 的只读文件标签；命令面板；设置（深浅主题、终端/界面字号）；状态栏；七组快捷键。
 - **ui 组件**：`TitleBar`、`Sidebar` 系列、`TabBar`/`Tab`、`Tree`/`TreeState`、`ListItem`、`Input`/`InputState`、`Editor`/`EditorState`、`Button`、`Settings`/`SettingField`、`StatusBar`，全部来自 `gpui-kit 0.11`；图标使用 `AllAssets`。
 - **文件查看**：不再手写只读列表，改用 gpui-kit 的 `Editor` / `EditorState`（只读模式），行号、软换行、选区、查找与右键菜单由组件提供；`gpui-kit` 启用 `syntect` feature，≤64 KiB 的文件有语法着色。可编辑 + 保存/脏标记/etag 冲突/关闭保护仍属于后续阶段。
@@ -174,10 +174,10 @@
 - **仍未覆盖**：i18n、`cob-theme` 毛玻璃/主题包适配、`FrameBudget` P95 自动降级。
 - **验证边界**：本环境无交互桌面且与 P5 并行开发，真实窗口截图与全部单测需在 Windows 合并后补。
 
-### KIT-X `cob-xterm` 可复用终端组件（已完成，2026-12-09）
+### KIT-X `cob-term-gpui` 可复用终端组件（已完成，2026-12-09）
 
-- **边界**：`cob-term` 继续拥有 VT 网格与输入协议，`cob-session` 拥有 PTY/SSH actor；
-  `cob-xterm` 同时持有不可变 `Frame` 的绘制，以及 GPUI 终端视图的键盘/IME、选区/
+- **边界**：`cob-term-core` 继续拥有 VT 网格与输入协议，`cob-session` 拥有 PTY/SSH actor；
+  `cob-term-gpui` 同时持有不可变 `Frame` 的绘制，以及 GPUI 终端视图的键盘/IME、选区/
   剪贴板、历史建议、搜索、右键请求与滚动交互。
 - **适配层**：0.x 的 `ui::terminal_view` 变成重导出，1.0 的 `TerminalPane` 只保留
   本地/SSH 传输、重连、Agent 轮询与 pane 生命周期。两边不再各自维护一套交互实现。
@@ -185,8 +185,8 @@
   字号、滚动条与搜索栏颜色；16 色 ANSI palette 仍由主题包显式提供，因为 gpui-kit
   没有终端调色板概念。
 - **渲染层合并（2026-12-11）**：原独立绘制 crate 的 `TerminalElement`、绘制缓存、
-  选区与滚动条几何及测试已迁入 `cob-xterm`；两个 shell 和 CI 都只依赖该 crate。
-- **验证**：`cob-xterm`、1.0 与 0.x 终端测试通过，分层检查通过。
+  选区与滚动条几何及测试已迁入 `cob-term-gpui`；两个 shell 和 CI 都只依赖该 crate。
+- **验证**：`cob-term-gpui`、1.0 与 0.x 终端测试通过，分层检查通过。
 
 ## 五、风险与依赖
 

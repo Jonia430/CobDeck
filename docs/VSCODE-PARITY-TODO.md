@@ -136,7 +136,7 @@
    - Claude Code（2.1.316）已完成（2026-10-31）：采集器、逐场景结论与三处规则修正见 [AGENT-STATUS.md](AGENT-STATUS.md)。其余五个 agent 待安装后沿用 `agent_ui_capture.rs` 逐项核对；未安装时不另找替代品，也不影响阶段二其余项收口。
 2. **S2 屏幕清单缺失区域（P4，由 S1 结论驱动）**：`osc_progress`（OSC 9;4）、`prompt_box_body`、`after_last_prompt_marker` / `before_current_prompt_marker`、`last_non_empty_above_prompt_box`。目前用 `whole_recent` / `bottom_non_empty_lines` 近似；只有 S1 证明近似会误判时才实现，避免为对齐而过度设计。
    - 2026-10-31：S1 只发现 `/btw` 的 `bottom_non_empty_lines` 近似问题，已改用整屏匹配修正；暂无证据表明需要新增这些区域，保持不实现。
-   - 2026-11-06：随 Agent 范围冻结，**决定不实现**。真要实现需要让 `cob-term` 帧快照额外暴露 OSC 9;4 进度与提示符行范围，改动终端内核换不来可验证的收益；若将来真实误判出现，先在 `detect.rs` 里加合成用例，再按需打开。
+   - 2026-11-06：随 Agent 范围冻结，**决定不实现**。真要实现需要让 `cob-term-core` 帧快照额外暴露 OSC 9;4 进度与提示符行范围，改动终端内核换不来可验证的收益；若将来真实误判出现，先在 `detect.rs` 里加合成用例，再按需打开。
 3. **S3 更多 agent 清单（P4，2026-11-06 取消）**：原计划的 aider / crush / goose 不做。Agent 支持只覆盖 Herdr 内置的 6 个，不新增清单；这条只保留为决策记录。
 4. **S4 远端边缘环境（2026-11-06 完成合成覆盖）**：BusyBox `ps`（字段/列差异）、容器内 sshd（进程树布局不同）、fish 登录 shell（`$$` 不可用）。产物是 `identify_agent_from_ps` 的合成输入测试、`probe_agent` 的安全降级，以及可选的真实主机 e2e。
    - 2026-11-01 完成 fish：探测命令改为 `sh -c '…'`，从探测 shell 向上走最多 4 层找到同时拥有交互 shell 兄弟的 sshd 根；合成测试覆盖 `fish -c sh -c …` 与非 shell 兄弟。
@@ -369,12 +369,12 @@
 
 从 [LIMITATIONS.md](LIMITATIONS.md) 挑出可改、可测、不依赖真机的条目修复。
 
-- [x] 终端搜索覆盖 scrollback：`cob_term::Terminal::search` 在 actor 线程扫描 history + 可视屏幕，返回 `SearchMatch { line, start_col, end_col }`（grid 坐标，宽字符按首列）；`SessionHandle::search` 走 `Command::Search`，结果放在 handle 的 `SearchSnapshot` 里，`SessionEvent::Search` 只做唤醒；`TerminalView` 把 grid 行按 frame 的 `display_offset` 换算成可视区 Selection，跳转时自动滚动（已在视口内则不动），输出滚动导致行号失效时最多每 250 ms 重新扫描一次。测试：`search_reaches_scrollback_and_reports_columns`、`search_columns_skip_wide_character_spacers`、`search_caps_results_and_ignores_an_empty_query`、`scrollback_search_runs_on_the_actor_and_reports_history_lines`、`a_search_match_maps_through_the_scroll_offset`、`a_search_match_scrolls_into_view_only_when_needed`；
+- [x] 终端搜索覆盖 scrollback：`cob_term_core::Terminal::search` 在 actor 线程扫描 history + 可视屏幕，返回 `SearchMatch { line, start_col, end_col }`（grid 坐标，宽字符按首列）；`SessionHandle::search` 走 `Command::Search`，结果放在 handle 的 `SearchSnapshot` 里，`SessionEvent::Search` 只做唤醒；`TerminalView` 把 grid 行按 frame 的 `display_offset` 换算成可视区 Selection，跳转时自动滚动（已在视口内则不动），输出滚动导致行号失效时最多每 250 ms 重新扫描一次。测试：`search_reaches_scrollback_and_reports_columns`、`search_columns_skip_wide_character_spacers`、`search_caps_results_and_ignores_an_empty_query`、`scrollback_search_runs_on_the_actor_and_reports_history_lines`、`a_search_match_maps_through_the_scroll_offset`、`a_search_match_scrolls_into_view_only_when_needed`；
 - [x] 远程搜索 context lines：`SearchPlan` 仅在 SEARCH 面板的 Matches 模式加 `grep -C n`（n = `context_lines`，上限 20，与本地一致）；解析 `./path-line-text` 上下文行和 `--` 分组，两个命中之间的上下文同时归属两者的 before/after，与本地 walker 一致；`RemoteContentHit` 增加前后上下文，经 `remote_content_hit` 进入 `SearchHit`。测试：`remote_matches_request_and_attach_context_lines`、`context_and_separator_lines_are_not_hits`；
 - [x] 远程 FILES 应用 `.gitignore`（后来已撤销）：`RemoteFs::list` 曾读取工作区根到当前目录链上的每个 `.gitignore` 与根 `.git/info/exclude` 并匹配；现在 FILES 完全不读忽略文件（本地与远程一致），只由搜索/快速打开使用。远程**搜索**仍不读 `.gitignore`。
 - [x] 剪贴板剪切到资源管理器：本地 FILES 的 `Ctrl+X` 与右键 Cut 现在除 `CF_HDROP` 外写入私有格式 `Preferred DropEffect = DROPEFFECT_MOVE`，从资源管理器/桌面粘贴时移动文件；复制路径不变，SSH 远程路径仍只在应用内。手动验收：`cargo test -p cobdeck system_clipboard -- --ignored`（会替换系统剪贴板）；
 - [x] 界面提示本地化：应用自己生成的错误/提示（Git 面板、SEARCH、命令面板、编辑器、SSH 表单、工作区对话框、自定义 Agent 弹窗、最近工作区标题）全部改走 `tr`；仅 Git/SSH/文件系统后端直接返回的错误文本可能仍为英文（已在 LIMITATIONS 写明）；
-- [x] 验证：`cargo test -p cob-term` 32 通过、`cargo test -p cob-session --lib` 40 通过、`cargo test -p cob-search` 25 通过、`cargo test -p cob-remote` 8 通过、`cargo test -p cobdeck` 188 通过、`cargo fmt --all -- --check` 通过。
+- [x] 验证：`cargo test -p cob-term-core` 32 通过、`cargo test -p cob-session --lib` 40 通过、`cargo test -p cob-search` 25 通过、`cargo test -p cob-remote` 8 通过、`cargo test -p cobdeck` 188 通过、`cargo fmt --all -- --check` 通过。
 
 ## 2026-11-08 已完成：主题快照 P2 与帧预算复测
 

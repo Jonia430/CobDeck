@@ -7,7 +7,7 @@ members = [
     # The first real 1.0 shell: local terminal workspace on gpui-kit.
     "apps/desktop-v1",
     "crates/cob-brand",
-    "crates/cob-xterm",
+    "crates/cob-term-gpui",
     "crates/cob-agent",
     "crates/cob-config",
     "crates/cob-fs",
@@ -25,7 +25,7 @@ members = [
     "crates/cob-session",
     "crates/cob-ssh",
     "crates/cob-connections",
-    "crates/cob-term",
+    "crates/cob-term-core",
     "crates/cob-theme",
     "crates/cob-workspace",
 ]
@@ -73,8 +73,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 cob-brand = { path = "crates/cob-brand" }
-cob-term = { path = "crates/cob-term" }
-cob-xterm = { path = "crates/cob-xterm" }
+cob-term-core = { path = "crates/cob-term-core" }
+cob-term-gpui = { path = "crates/cob-term-gpui" }
 cob-theme = { path = "crates/cob-theme" }
 cob-session = { path = "crates/cob-session" }
 cob-ssh = { path = "crates/cob-ssh" }

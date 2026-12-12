@@ -5,7 +5,7 @@
 //! palette, foreground/background, cursor and selection. There is no second
 //! ANSI table here, so adding a theme never means touching this file.
 
-use cob_term::Palette;
+use cob_term_core::Palette;
 use gpui_kit::App;
 
 use crate::prefs::Prefs;

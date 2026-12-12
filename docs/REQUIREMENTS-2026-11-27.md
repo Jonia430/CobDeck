@@ -208,15 +208,15 @@
 
 ### GL-2 非毛玻璃下终端选中态不可见
 
-- **现状**：终端单元格颜色在 `cob-term` 内解析，选中背景使用主题 `selection_bg`（`cob-theme/src/lib.rs:107`），是 `mix(panel, accent, 0.30)`。毛玻璃关闭后窗口背景为透明/纯色，选中色与背景对比不足，用户以为无法选中。
-- **改动**：在非毛玻璃（`theme.glass() == None` 或 `window_blur` 关闭）时提高选中对比：要么 `selection_bg` 随材质切换（主题快照层面），要么终端渲染对选中区做不透明度补偿。注意 CLAUDE.md 要求：终端单元格颜色由 `cob-term` 解析，`TerminalView::apply_style` / `Command::SetPalette` 是唯一入口，不能在 UI 里重绘。
+- **现状**：终端单元格颜色在 `cob-term-core` 内解析，选中背景使用主题 `selection_bg`（`cob-theme/src/lib.rs:107`），是 `mix(panel, accent, 0.30)`。毛玻璃关闭后窗口背景为透明/纯色，选中色与背景对比不足，用户以为无法选中。
+- **改动**：在非毛玻璃（`theme.glass() == None` 或 `window_blur` 关闭）时提高选中对比：要么 `selection_bg` 随材质切换（主题快照层面），要么终端渲染对选中区做不透明度补偿。注意 CLAUDE.md 要求：终端单元格颜色由 `cob-term-core` 解析，`TerminalView::apply_style` / `Command::SetPalette` 是唯一入口，不能在 UI 里重绘。
 - **验收**：关闭毛玻璃（含关闭模糊）后，终端拖选内容清晰可辨；浅色与深色主题各验证一次；毛玻璃开启时不回退。
 - **纠偏（2026-11-28）**：终端选中色此前**没有**使用主题：`palette_bg`（`ui/terminal.rs`）写死 `0x364F6B`，且拆成三个两位十六进制数绕过了 `no_colour_literals_outside_theme` 的扫描。`theme.selection_bg` 只被编辑器和 diff 使用。
 - **状态**：已完成（2026-11-28），真实窗口验证通过。改动：
   1. `cob-theme::UiPalette::selection_fill(frosted)`：毛玻璃表面用主题值；不透明表面把 `selection_bg` 往 `accent` 再混 35%，作为「无半透明层托底」时的对比补偿。终端与编辑器共用同一个派生函数。
   2. 终端：`TerminalStyle` 新增 `selection_bg`，由 `terminal_style()` 按 `pane_surface().is_some() && window_blur` 计算；`TerminalElement` 用它替换硬编码色，`StyleChange` 增加 paint-only 的 `selection` 标记。`window_blur` 开关现在会调用 `apply_terminal_style`，否则切换模糊后颜色不刷新。
   3. 编辑器/diff：`ThemeSnapshot` 增加按窗口记录的 `selection_opaque`（无毛玻璃编辑面，或关闭模糊时为真），`theme.selection()` 返回对应的填充色；`selection_highlight`、删除行尾标记与 diff 的新行标记全部改走它。
-  4. 仍然遵守架构约束：选中高亮是 UI overlay，不是单元格颜色；`Command::SetPalette` 未被新增用途，`cob-term` 不感知 selection。
+  4. 仍然遵守架构约束：选中高亮是 UI overlay，不是单元格颜色；`Command::SetPalette` 未被新增用途，`cob-term-core` 不感知 selection。
   5. 顺带修了一个启动时序缺陷：第一次 `apply_terminal_style` 早于平台背景材质生效，`backdrop_active` 尚为 false，导致 `pane_surface()` 与选中色一直按「不透明」计算且不再重推。`sync_window_material` 现在返回材质结果是否变化，`render` 用 `cx.defer` 在帧末重推一次终端样式（不在 render 中直接更新子视图）。
   - 单测：`cargo test -p cobdeck --bins` 341 通过；`cargo test -p cob-theme` 28 通过（新增 `a_solid_surface_strengthens_the_selection_towards_the_accent` 与 `selection_fill_stays_visible_on_the_terminal_background`）；`cargo fmt --all -- --check` 干净；clippy 维持 604 条既有基线。
   - 真实窗口（隔离 `COBDECK_STATE_DIR` 的 debug 实例，150% DPI，`target/verify-gl2/`；`terminal_selection = keep-only` 以便截图保留选区）：
@@ -323,7 +323,7 @@
 
 ### VT-1 删除 alacritty 回退内核（已于 2026-12-11 完成）
 
-- **实施结果（2026-12-11）**：旧实现、依赖、vendor 副本、Cargo feature、环境变量和脚本开关均已删除；`cob-term` 只链接 libghostty-vt。
+- **实施结果（2026-12-11）**：旧实现、依赖、vendor 副本、Cargo feature、环境变量和脚本开关均已删除；`cob-term-core` 只链接 libghostty-vt。
 - **平台影响**：Windows GNU x64 使用仓库内静态库；Linux/macOS/MSVC 必须提供 `COBDECK_GHOSTTY_LIB_DIR` 或兼容构建，缺少原生库时构建直接失败。
 - **验证要求**：终端契约、PTY/SSH actor、渲染器和两个桌面壳共用同一内核构建链；文档与 About 只报告 libghostty-vt。
 

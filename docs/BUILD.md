@@ -116,7 +116,7 @@ cargo run -p cobdeck-v1
 
 ```bash
 # 终端核心：基本输出、reflow、快速输出 + 连续 resize 不重复
-cargo test -p cob-term
+cargo test -p cob-term-core
 
 # SSH：进程内 ruSSH server，真实走 TCP / host key / 公钥认证 / PTY / shell / 字节回显
 cargo test -p cob-ssh --test ssh_e2e
@@ -134,7 +134,7 @@ cargo test --workspace
 - `interleaved_resize_during_flood_never_duplicates`：8 个不同宽度，每轮 80 行输出后立即 resize，640 个编号全部恰好一次。
 
 终端核心直接链接 vendored libghostty-vt，不使用 Cargo 依赖补丁。升级原生库后
-应重新运行 `cob-term` 的 reflow、resize 和协议契约测试。
+应重新运行 `cob-term-core` 的 reflow、resize 和协议契约测试。
 
 ### 真实窗口冒烟与帧预算
 
@@ -197,7 +197,7 @@ cargo test --workspace
 .\scripts\run.ps1                         # 构建并启动
 .\scripts\dev.ps1                         # 增量构建并启动
 .\scripts\test.ps1                        # 整个 workspace 跑测试
-.\scripts\test.ps1 -Package cob-term      # 单包测试
+.\scripts\test.ps1 -Package cob-term-core      # 单包测试
 ```
 
 `vendor/libghostty-vt/1.0.1/x86_64-windows-gnu/` 是官方预编译的 Windows GNU 静态库（MIT，`SHA256SUMS` 锁定）。裸 `cargo build/test/run` 与脚本始终使用这一内核；发布脚本复制 `LICENSES\libghostty-vt.txt` 并在 `PORTABLE.txt` 中注明。其他目标缺少库时构建失败；通过 Zig 构建库并设置 `COBDECK_GHOSTTY_LIB_DIR` 后继续。背景与已知差距见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)、[LIBGHOSTTY-VT-TODO.md](LIBGHOSTTY-VT-TODO.md)。

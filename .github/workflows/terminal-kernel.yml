@@ -6,9 +6,9 @@ on:
       - ".github/workflows/terminal-kernel.yml"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "crates/cob-term/**"
+      - "crates/cob-term-core/**"
       - "crates/cob-session/**"
-      - "crates/cob-xterm/**"
+      - "crates/cob-term-gpui/**"
       - "scripts/env.ps1"
       - "scripts/test.ps1"
       - "vendor/libghostty-vt/**"
@@ -17,9 +17,9 @@ on:
       - ".github/workflows/terminal-kernel.yml"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "crates/cob-term/**"
+      - "crates/cob-term-core/**"
       - "crates/cob-session/**"
-      - "crates/cob-xterm/**"
+      - "crates/cob-term-gpui/**"
       - "scripts/env.ps1"
       - "scripts/test.ps1"
       - "vendor/libghostty-vt/**"
@@ -54,7 +54,7 @@ jobs:
 
       - name: Terminal core
         shell: powershell
-        run: .\scripts\test.ps1 -Package cob-term
+        run: .\scripts\test.ps1 -Package cob-term-core
 
       - name: Session actor and local PTY
         shell: powershell
@@ -64,4 +64,4 @@ jobs:
         shell: powershell
         run: |
           . .\scripts\env.ps1
-          cargo test -p cob-xterm
+          cargo test -p cob-term-gpui

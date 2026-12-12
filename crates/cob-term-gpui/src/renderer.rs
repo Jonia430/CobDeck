@@ -1,6 +1,6 @@
-//! The immutable-frame renderer used by the shared `cob-xterm` widget.
+//! The immutable-frame renderer used by the shared `cob-term-gpui` widget.
 //!
-//! It paints immutable `cob_term::Frame` snapshots; it never parses bytes and
+//! It paints immutable `cob_term_core::Frame` snapshots; it never parses bytes and
 //! never owns session state, so both application shells can consume it.
 
 use std::cell::RefCell;
@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use cob_term::{CursorShape, Frame, FrameCell, Palette, Rgb};
+use cob_term_core::{CursorShape, Frame, FrameCell, Palette, Rgb};
 
 use gpui::{
     BorderStyle, Bounds, Element, Font, GlobalElementId, Hsla, InspectorElementId, LayoutId,
@@ -591,7 +591,7 @@ mod paint_stats {
 struct Segment {
     col: usize,
     text: String,
-    style: cob_term::Style,
+    style: cob_term_core::Style,
     fg: Rgb,
 }
 

@@ -17,7 +17,7 @@
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
-use cob_term::{Palette, Rgb};
+use cob_term_core::{Palette, Rgb};
 use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::{Colorize as _, Theme, ThemeConfig, ThemeMode};
 use gpui_kit::{App, Hsla, SharedString, px};

@@ -19,8 +19,8 @@ path = "src/bin/cobdeck-demo.rs"
 
 [dependencies]
 cob-brand.workspace = true
-cob-term.workspace = true
-cob-xterm.workspace = true
+cob-term-core.workspace = true
+cob-term-gpui.workspace = true
 cob-theme.workspace = true
 cob-session.workspace = true
 cob-ssh.workspace = true

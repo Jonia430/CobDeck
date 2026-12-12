@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::{PaletteInputs, Scheme, ThemeId, UiPalette, derive_palette, mix};
-use cob_term::Rgb;
+use cob_term_core::Rgb;
 
 /// Only schema version 1 exists.
 pub const SCHEMA: u32 = 1;

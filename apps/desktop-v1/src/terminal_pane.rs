@@ -1,8 +1,8 @@
-//! Transport and lifecycle adapter for the shared `cob-xterm` widget.
+//! Transport and lifecycle adapter for the shared `cob-term-gpui` widget.
 //!
 //! PTY/SSH creation, remote reconnects, Agent polling and pane status remain
 //! application concerns. Keyboard, IME, selection, clipboard, search,
-//! scrollback and history suggestions are owned by `cob-xterm`.
+//! scrollback and history suggestions are owned by `cob-term-gpui`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -12,7 +12,7 @@ use std::time::Duration;
 use cob_agent::{SessionStatus, resolve_registry};
 use cob_session::{ProcessActivity, SessionConfig, SessionHandle, spawn_local};
 use cob_ssh::{SshConfig, SshControl};
-use cob_xterm::{
+use cob_term_gpui::{
     TerminalCommand, TerminalConfig, TerminalMiddleClickAction, TerminalRightClickAction,
     TerminalSelectionAction, TerminalShortcutResolver, TerminalStyle, TerminalView,
     TerminalViewEvent,
@@ -112,7 +112,7 @@ pub struct TerminalPane {
     base_title: SharedString,
     custom_title: Option<SharedString>,
     font_size: Pixels,
-    palette: cob_term::Palette,
+    palette: cob_term_core::Palette,
     history: Arc<CommandHistoryStore>,
     shortcut: TerminalShortcutResolver,
     visible: bool,
@@ -131,7 +131,7 @@ impl TerminalPane {
         cx: &mut Context<Self>,
         cwd: PathBuf,
         font_size: Pixels,
-        palette: cob_term::Palette,
+        palette: cob_term_core::Palette,
     ) -> Self {
         let session = Self::start_session(&cwd, palette);
         let history = CommandHistoryStore::load(prefs::local_history_path());
@@ -152,7 +152,7 @@ impl TerminalPane {
         config: SshConfig,
         start_dir: Option<String>,
         font_size: Pixels,
-        palette: cob_term::Palette,
+        palette: cob_term_core::Palette,
     ) -> Self {
         let history = CommandHistoryStore::load(prefs::remote_history_path(
             &config.user,
@@ -195,7 +195,7 @@ impl TerminalPane {
         start_dir: Option<String>,
         session: cob_ssh::SshSession,
         font_size: Pixels,
-        palette: cob_term::Palette,
+        palette: cob_term_core::Palette,
     ) -> Self {
         let history = CommandHistoryStore::load(prefs::remote_history_path(
             &config.user,
@@ -227,7 +227,7 @@ impl TerminalPane {
         history: Arc<CommandHistoryStore>,
         base_title: SharedString,
         font_size: Pixels,
-        palette: cob_term::Palette,
+        palette: cob_term_core::Palette,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self {
@@ -256,7 +256,7 @@ impl TerminalPane {
         this
     }
 
-    fn start_session(cwd: &std::path::Path, palette: cob_term::Palette) -> Arc<SessionHandle> {
+    fn start_session(cwd: &std::path::Path, palette: cob_term_core::Palette) -> Arc<SessionHandle> {
         let config = SessionConfig {
             cwd: Some(cwd.to_path_buf()),
             cols: 120,
@@ -347,7 +347,7 @@ impl TerminalPane {
 
     fn start_remote(
         transport: &Transport,
-        palette: cob_term::Palette,
+        palette: cob_term_core::Palette,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Task<()> {
         let Transport::Remote { config, .. } = transport else {
@@ -374,7 +374,7 @@ impl TerminalPane {
     fn finish_remote(
         &mut self,
         result: Result<Result<cob_ssh::SshSession, anyhow::Error>, tokio::time::error::Elapsed>,
-        palette: cob_term::Palette,
+        palette: cob_term_core::Palette,
         cx: &mut Context<Self>,
     ) {
         self.connecting = false;
@@ -632,7 +632,7 @@ impl TerminalPane {
     pub fn set_style(
         &mut self,
         font_size: Pixels,
-        palette: cob_term::Palette,
+        palette: cob_term_core::Palette,
         cx: &mut Context<Self>,
     ) {
         self.font_size = font_size;

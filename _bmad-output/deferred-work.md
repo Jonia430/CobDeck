@@ -1,6 +1,6 @@
 # Deferred Work
 
-## Extract a reusable `cob-xterm` GPUI terminal component
+## Extract a reusable `cob-term-gpui` GPUI terminal component
 
 Status: completed 2026-12-09. Renderer consolidation completed 2026-12-11.
 
@@ -19,7 +19,7 @@ Current gap:
 
 Implemented:
 
-- Added `crates/cob-xterm`, owning terminal frame subscription, keyboard/IME,
+- Added `crates/cob-term-gpui`, owning terminal frame subscription, keyboard/IME,
   selection/copy/paste, history suggestions, search, context-menu requests and
   scrollback input.
 - Both `apps/desktop/src/ui/terminal_view.rs` and
@@ -28,13 +28,13 @@ Implemented:
 - Terminal chrome is derived from the gpui-kit global theme. The ANSI palette
   remains explicit because gpui-kit does not model terminal colours.
 
-Target boundary (renderer moved into `cob-xterm` on 2026-12-11):
+Target boundary (renderer moved into `cob-term-gpui` on 2026-12-11):
 
-- Keep `cob-term` as the VT/model and input-protocol layer.
+- Keep `cob-term-core` as the VT/model and input-protocol layer.
 - Keep `cob-session` as the local PTY/SSH session actor.
 - Keep the immutable-frame renderer, paint cache and pointer helpers in
-  `cob-xterm` as private modules with stable root re-exports.
-- Keep `cob-xterm` as the reusable high-level GPUI terminal widget. It owns
+  `cob-term-gpui` as private modules with stable root re-exports.
+- Keep `cob-term-gpui` as the reusable high-level GPUI terminal widget. It owns
   keyboard/IME, selection/copy/paste, history suggestions, search and context
   menu behavior without depending on `Prefs`, workspace models or SSH forms.
 - Reduce `desktop-v1::TerminalPane` and 0.x `TerminalView` to thin adapters that
@@ -44,13 +44,13 @@ Suggested migration:
 
 1. Define `TerminalViewConfig`, `TerminalBackend` and outgoing terminal events.
 2. Move pure interaction/state helpers behind unit tests first.
-3. Move the GPUI view and input handlers into `cob-xterm`.
+3. Move the GPUI view and input handlers into `cob-term-gpui`.
 4. Switch 1.0 to the component while preserving the terminal correctness contract.
 5. Switch 0.x to the same component and delete the duplicate interaction code.
 
 Acceptance signal:
 
-- Both desktop shells build their terminal panes from `cob-xterm`.
+- Both desktop shells build their terminal panes from `cob-term-gpui`.
 - Tab completion, Right history acceptance, IME, mouse reporting, search,
   selection policies and clipboard behavior have one implementation.
-- `cob-xterm` has no dependency on 1.0 preferences or workspace application state.
+- `cob-term-gpui` has no dependency on 1.0 preferences or workspace application state.

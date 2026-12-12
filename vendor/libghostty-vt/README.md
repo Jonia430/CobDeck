@@ -9,9 +9,9 @@
 Contents kept here:
 
 - `include/` — the 1.0.1 C headers the hand-written bindings in
-  `crates/cob-term/src/ghostty/sys.rs` are transcribed from.
+  `crates/cob-term-core/src/ghostty/sys.rs` are transcribed from.
 - `lib/ghostty-vt-static.lib` — the static archive used by the Windows GNU
-  build (`feature = "vt-ghostty"`). `crates/cob-term/build.rs` stages a
+  build (`feature = "vt-ghostty"`). `crates/cob-term-core/build.rs` stages a
   hard link as `libghostty-vt-static.a` because rustc's rlib metadata check
   only finds GNU-named archives.
 - `lib/ghostty-vt.lib` — the import library for a DLL build. Not used yet;
@@ -21,7 +21,7 @@ Contents kept here:
 zip checksum, replace this directory, then run
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File ./scripts/test.ps1 -Package cob-term
+powershell -ExecutionPolicy Bypass -File ./scripts/test.ps1 -Package cob-term-core
 ```
 
 and the `vt-ghostty` test run. A minor-version change can add trailing fields to

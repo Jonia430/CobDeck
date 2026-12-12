@@ -1,7 +1,7 @@
 # Run the workspace tests with the same Windows GNU environment as build.ps1.
 #
 #   .\scripts\test.ps1                      # workspace tests
-#   .\scripts\test.ps1 -Package cob-term    # one package
+#   .\scripts\test.ps1 -Package cob-term-core    # one package
 param([string]$Package = '')
 
 $ErrorActionPreference = 'Stop'

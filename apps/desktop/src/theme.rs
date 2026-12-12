@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
-use cob_term::Palette as TerminalPalette;
+use cob_term_core::Palette as TerminalPalette;
 use gpui::Rgba;
 
 pub use cob_theme::{

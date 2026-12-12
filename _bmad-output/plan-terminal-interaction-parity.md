@@ -81,7 +81,7 @@ uncommitted pane workspace-quick-open work.
 - `apps/desktop-v1/README.md`, `docs/1.0-REFACTOR.md` - record the feature and
   its verification boundary.
 - Reuse `cob-config::{TerminalSelectionAction, TerminalRightClickAction,
-  TerminalMiddleClickAction}`, `cob-history` and existing `cob-term` key
+  TerminalMiddleClickAction}`, `cob-history` and existing `cob-term-core` key
   encoding. Reuse `PopupMenu` for ShowMenu rather than creating a second menu
   framework. The 0.1 `TerminalView` is the behavioral reference for history,
   Right acceptance, shell-painted prediction and Tab ownership.
@@ -127,7 +127,7 @@ uncommitted pane workspace-quick-open work.
 - Implemented directly in the main session after the delegated builder returned
   without accepting its task.
 - The final matrix audit is covered by the new prefs and terminal tests, plus
-  the existing `cob-history` and `cob-term` tests run during verification.
+  the existing `cob-history` and `cob-term-core` tests run during verification.
 - The interactive-desktop real-window pass could not run because this execution
   session exposed no visible `cobdeck-v1` process. CLI verification is complete.
 
@@ -169,7 +169,7 @@ policy because terminal protocol correctness outranks UI convenience.
 - `cargo check -p cobdeck-v1` - expected: successful build check.
 - `cargo fmt --all -- --check` - expected: no formatting diff.
 - `cargo clippy -p cobdeck-v1 --no-deps -- -D warnings` - expected: no warnings.
-- `cargo test -p cob-term control_keys` - expected: control-key encoding remains intact.
+- `cargo test -p cob-term-core control_keys` - expected: control-key encoding remains intact.
 
 **Manual checks (if no CLI):**
 - Open Settings > Terminal and verify all three mouse/selection dropdowns and

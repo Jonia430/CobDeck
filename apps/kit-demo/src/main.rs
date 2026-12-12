@@ -182,12 +182,12 @@ const GIT_ROWS: &[GitRow] = &[
 
 const SEARCH_HITS: &[(&str, &str, &str)] = &[
     (
-        "crates/cob-term/src/terminal.rs",
+        "crates/cob-term-core/src/terminal.rs",
         "pub struct Terminal",
         "pub struct Terminal {",
     ),
     (
-        "crates/cob-term/src/ghostty/mod.rs",
+        "crates/cob-term-core/src/ghostty/mod.rs",
         "Terminal",
         "impl Terminal {",
     ),
@@ -1193,16 +1193,19 @@ fn mock_file_tree() -> TreeItem {
         .expanded(true)
         .child(
             TreeItem::new("crates", "crates").expanded(true).children([
-                TreeItem::new("crates/cob-term", "cob-term")
+                TreeItem::new("crates/cob-term-core", "cob-term-core")
                     .expanded(true)
                     .children([
-                        TreeItem::new("crates/cob-term/src", "src")
+                        TreeItem::new("crates/cob-term-core/src", "src")
                             .expanded(true)
                             .children([
-                                TreeItem::new("crates/cob-term/src/ghostty", "ghostty"),
-                                TreeItem::new("crates/cob-term/src/terminal.rs", "terminal.rs"),
+                                TreeItem::new("crates/cob-term-core/src/ghostty", "ghostty"),
+                                TreeItem::new(
+                                    "crates/cob-term-core/src/terminal.rs",
+                                    "terminal.rs",
+                                ),
                             ]),
-                        TreeItem::new("crates/cob-term/Cargo.toml", "Cargo.toml"),
+                        TreeItem::new("crates/cob-term-core/Cargo.toml", "Cargo.toml"),
                     ]),
                 TreeItem::new("crates/cob-session", "cob-session"),
             ]),

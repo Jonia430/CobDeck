@@ -1,4 +1,4 @@
-//! A reusable GPUI terminal widget.
+//! `cob-term-gpui`: a reusable GPUI terminal widget.
 //!
 //! The widget owns terminal interaction and presentation, but not PTY/SSH
 //! transport, workspace models, preferences or agent lifecycle. Applications
@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use cob_agent::{AgentRef, SessionMeta, SessionStatus};
 use cob_history::CommandSuggestion;
 use cob_session::{ProcessActivity, SessionEvent, SessionHandle};
-use cob_term::{
+use cob_term_core::{
     Frame, Key, Modes, Modifiers, MouseKind, Palette, SearchMatch, encode_key, encode_mouse,
 };
 use gpui::{
@@ -2009,8 +2009,8 @@ impl TerminalView {
                 Some(button) => Some((button, MouseKind::Drag)),
                 // DECSET 1003 also reports motion with no button held; the
                 // encoder ignores the button for `Motion`.
-                None if modes.mouse_mode == cob_term::MouseMode::Motion => {
-                    Some((cob_term::MouseButton::Left, MouseKind::Motion))
+                None if modes.mouse_mode == cob_term_core::MouseMode::Motion => {
+                    Some((cob_term_core::MouseButton::Left, MouseKind::Motion))
                 }
                 None => None,
             };
@@ -2169,7 +2169,7 @@ impl TerminalView {
             .and_then(|frame| copyable_selection_text(frame, self.selection))
             .is_some();
         let action = right_click_action(self.style.right_click_action, selection_has_text);
-        self.on_aux_mouse_down(cob_term::MouseButton::Right, action, event, window, cx);
+        self.on_aux_mouse_down(cob_term_core::MouseButton::Right, action, event, window, cx);
     }
 
     fn on_middle_mouse_down(
@@ -2184,14 +2184,20 @@ impl TerminalView {
             .and_then(|frame| copyable_selection_text(frame, self.selection))
             .is_some();
         let action = middle_click_action(self.style.middle_click_action, selection_has_text);
-        self.on_aux_mouse_down(cob_term::MouseButton::Middle, action, event, window, cx);
+        self.on_aux_mouse_down(
+            cob_term_core::MouseButton::Middle,
+            action,
+            event,
+            window,
+            cx,
+        );
     }
 
     /// Right and middle clicks share focus, mouse-reporting and paste logic.
     /// Only the configured non-reporting action and encoded button differ.
     fn on_aux_mouse_down(
         &mut self,
-        button: cob_term::MouseButton,
+        button: cob_term_core::MouseButton,
         action: AuxClickAction,
         event: &gpui::MouseDownEvent,
         window: &mut Window,
@@ -2266,7 +2272,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.on_aux_mouse_up(cob_term::MouseButton::Right, event, window, cx);
+        self.on_aux_mouse_up(cob_term_core::MouseButton::Right, event, window, cx);
     }
 
     fn on_middle_mouse_up(
@@ -2275,12 +2281,12 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.on_aux_mouse_up(cob_term::MouseButton::Middle, event, window, cx);
+        self.on_aux_mouse_up(cob_term_core::MouseButton::Middle, event, window, cx);
     }
 
     fn on_aux_mouse_up(
         &mut self,
-        button: cob_term::MouseButton,
+        button: cob_term_core::MouseButton,
         event: &gpui::MouseUpEvent,
         window: &mut Window,
         _cx: &mut Context<Self>,
@@ -2965,11 +2971,11 @@ impl Render for TerminalView {
     }
 }
 
-fn translate_mouse_button(button: gpui::MouseButton) -> Option<cob_term::MouseButton> {
+fn translate_mouse_button(button: gpui::MouseButton) -> Option<cob_term_core::MouseButton> {
     match button {
-        MouseButton::Left => Some(cob_term::MouseButton::Left),
-        MouseButton::Middle => Some(cob_term::MouseButton::Middle),
-        MouseButton::Right => Some(cob_term::MouseButton::Right),
+        MouseButton::Left => Some(cob_term_core::MouseButton::Left),
+        MouseButton::Middle => Some(cob_term_core::MouseButton::Middle),
+        MouseButton::Right => Some(cob_term_core::MouseButton::Right),
         _ => None,
     }
 }
@@ -3170,7 +3176,7 @@ fn scrollbar_render_width(configured_width: f32, expanded: bool) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WheelAction {
     /// The program asked for mouse reporting: report the notch as a button.
-    Mouse(cob_term::MouseButton),
+    Mouse(cob_term_core::MouseButton),
     /// A full-screen program without mouse reporting. The alternate screen
     /// has no scrollback to move, so the wheel becomes cursor keys, matching
     /// xterm's `alternateScroll` and every mainstream terminal.
@@ -3194,9 +3200,9 @@ fn wheel_action(delta: ScrollDelta, modes: Modes) -> WheelAction {
         // One notch is one button event whatever line distance the platform
         // reports; only the direction matters.
         let button = if lines > 0 {
-            cob_term::MouseButton::WheelUp
+            cob_term_core::MouseButton::WheelUp
         } else {
-            cob_term::MouseButton::WheelDown
+            cob_term_core::MouseButton::WheelDown
         };
         return WheelAction::Mouse(button);
     }
@@ -3505,7 +3511,7 @@ mod tests {
 
     fn style() -> TerminalStyle {
         TerminalStyle {
-            palette: cob_term::Palette::default(),
+            palette: cob_term_core::Palette::default(),
             font_family: SharedString::from("Test Mono"),
             font_size: 14.0,
             padding: 6.0,
@@ -3584,7 +3590,7 @@ mod tests {
         let mut recoloured = base.clone();
         // Decimal components: a hex literal here would trip the
         // "no colour literals outside theme.rs" audit.
-        recoloured.palette.background = cob_term::Rgb::new(1, 2, 3);
+        recoloured.palette.background = cob_term_core::Rgb::new(1, 2, 3);
         let change = recoloured.change_from(&base);
         assert!(change.palette, "palette change detected");
         assert!(!change.metrics, "a colour does not resize the grid");
@@ -3987,9 +3993,9 @@ mod tests {
         assert_eq!(caret_move(&frame, 0, 3, false), None);
         frame.modes.alternate_screen = false;
 
-        frame.modes.mouse_mode = cob_term::MouseMode::Click;
+        frame.modes.mouse_mode = cob_term_core::MouseMode::Click;
         assert_eq!(caret_move(&frame, 0, 3, false), None);
-        frame.modes.mouse_mode = cob_term::MouseMode::Off;
+        frame.modes.mouse_mode = cob_term_core::MouseMode::Off;
 
         frame.display_offset = 3;
         assert_eq!(caret_move(&frame, 0, 3, false), None);
@@ -4036,16 +4042,16 @@ mod tests {
         );
         // Mouse-reporting program: one button event per notch.
         let mouse = Modes {
-            mouse_mode: cob_term::MouseMode::Click,
+            mouse_mode: cob_term_core::MouseMode::Click,
             ..Modes::default()
         };
         assert_eq!(
             wheel_action(notch(true), mouse),
-            WheelAction::Mouse(cob_term::MouseButton::WheelUp)
+            WheelAction::Mouse(cob_term_core::MouseButton::WheelUp)
         );
         assert_eq!(
             wheel_action(notch(false), mouse),
-            WheelAction::Mouse(cob_term::MouseButton::WheelDown)
+            WheelAction::Mouse(cob_term_core::MouseButton::WheelDown)
         );
         // Full-screen program without mouse (vim's default, less, htop):
         // there is no scrollback to move, so the wheel becomes cursor keys.
@@ -4068,12 +4074,12 @@ mod tests {
         // `set mouse=a` gets mouse events, not arrows.
         let alt_mouse = Modes {
             alternate_screen: true,
-            mouse_mode: cob_term::MouseMode::Click,
+            mouse_mode: cob_term_core::MouseMode::Click,
             ..Modes::default()
         };
         assert_eq!(
             wheel_action(notch(true), alt_mouse),
-            WheelAction::Mouse(cob_term::MouseButton::WheelUp)
+            WheelAction::Mouse(cob_term_core::MouseButton::WheelUp)
         );
         // A fast trackpad flick is capped so one event cannot flood the PTY.
         let flick = ScrollDelta::Lines(Point { x: 0.0, y: 80.0 });

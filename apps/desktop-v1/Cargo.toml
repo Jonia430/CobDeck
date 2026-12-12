@@ -35,8 +35,8 @@ gpui-kit = { version = "0.11", default-features = false, features = [
     "tree-sitter-yaml",
 ] }
 cob-brand.workspace = true
-cob-term.workspace = true
-cob-xterm.workspace = true
+cob-term-core.workspace = true
+cob-term-gpui.workspace = true
 cob-session.workspace = true
 cob-agent.workspace = true
 cob-ssh.workspace = true

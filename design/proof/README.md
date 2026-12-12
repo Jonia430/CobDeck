@@ -21,7 +21,7 @@ CobDeck 的一套明暗双主题，加一张按真实尺寸做的界面样张。
 读的是 `crates/cob-theme` + `apps/desktop/src/theme.rs` + `docs/THEMING.md`。结论压缩成四句：
 
 1. **主题是数据**：`foundation` 七个必填色 → `derive_palette()` 用一个 `mix()` 算出 40 多个槽位；`semantic` 五个色、`components` 39 个槽可以逐项覆盖；`metrics` 只有五项（两个圆角、描边、终端内缩、滚动条）；`terminal` 的 16 色 ANSI 可以整体接管。
-2. **内核不认识主题**：`cob-term` / `cob-session` 只收 `Palette`，`ThemeSnapshot` 是渲染层的一次性快照，`revision` 变化才推给终端 actor。
+2. **内核不认识主题**：`cob-term-core` / `cob-session` 只收 `Palette`，`ThemeSnapshot` 是渲染层的一次性快照，`revision` 变化才推给终端 actor。
 3. **交互样式只在 kit**：行、按钮、弹层、标签页都只有一份实现，feature 传语义（`RowState`、`Tone`），不传颜色。
 4. **主题管不到的地方**：行高（26 / 22 / 18）、字号（14 / 12）、字距、字体族（只有终端字体可换）、阴影曲线（`ui/material.rs` 固定）。所以"好看"不能靠主题换字体、换尺寸，只能靠颜色分工、底色分层、1px 线和留白。
 

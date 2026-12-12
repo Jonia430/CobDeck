@@ -107,7 +107,7 @@ actor:      feed A,B,C   →   term.resize(40,24) → pty/ssh.resize
 - 1.0-v1 拖动期间当前可见 prompt/普通终端内容跟随 pane 宽度实时 reflow，但启动的程序仍按拖动前的 PTY 宽度输出；松手后才让程序按最终尺寸重排。这样 UI 跟手，同时避免 TUI 把每个中间宽度写入 scrollback。
 - 每次 `Command::Resize` 都会刷新两种 hold 的计时，所以长拖动不会因为 2 秒无操作而中途失效；只有真的不再收到 resize 时才按超时兜底。
 - **程序 repaint 之后的一次性修复**：PTY/SSH resize 成功后 `Terminal::note_pty_resize` 武装一个 one-shot；等程序对 SIGWINCH 的 repaint 安静下来（至少 150ms、且 60ms 无新输出，2s 截止），actor 再调用 `settle_post_resize_repaint` 查看顶部折行。若程序 repaint 把 prompt 前缀推回 scrollback，就再执行一次同一套可见性修复。hold 期间不执行该修复。
-- 实现位置：`crates/cob-session/src/actor.rs`（`pending_resize`/`pending_sync`/`PTY_SYNC_SETTLE`/`PTY_MIN_COLS`/`HOLD_TIMEOUT`/`HoldResize`/`HoldPty`）、`crates/cob-term/src/terminal.rs`（`note_pty_resize`/`settle_post_resize_repaint`）与 `apps/desktop/src/app/shell.rs`（`begin_split_drag`/`end_split_drag`）。
+- 实现位置：`crates/cob-session/src/actor.rs`（`pending_resize`/`pending_sync`/`PTY_SYNC_SETTLE`/`PTY_MIN_COLS`/`HOLD_TIMEOUT`/`HoldResize`/`HoldPty`）、`crates/cob-term-core/src/terminal.rs`（`note_pty_resize`/`settle_post_resize_repaint`）与 `apps/desktop/src/app/shell.rs`（`begin_split_drag`/`end_split_drag`）。
 
 ## 待办：过渡期窄宽度与 Agent 历史（2026-11-18）
 
@@ -169,7 +169,7 @@ Agent TUI（Claude Code 的 Ink）在收到 `SIGWINCH` 后按**当前 PTY 宽度
   路径。
 - 评估是否对 agent pane 提高 `PTY_MIN_COLS`（例如 40/60）。代价：真正很窄的 pane
   会让程序按更宽宽度排版，出现水平裁切；这是产品取舍，不是纯 bug 修复。
-- 回归测试：上述过渡期间 PTY 只收到最终稳定尺寸；`cob-term` 的 reflow/flood 用例
+- 回归测试：上述过渡期间 PTY 只收到最终稳定尺寸；`cob-term-core` 的 reflow/flood 用例
   保持绿色。
 - 验收：pane 任意尺寸变化后，Agent 新输出按当前宽度排版；历史不再出现 10–20 列碎片。
 - **2026-11-20 已完成一项**：退化测量（0 或不足一个 cell，含最小化 / 隐藏 / 未布局
@@ -202,7 +202,7 @@ Agent TUI（Claude Code 的 Ink）在收到 `SIGWINCH` 后按**当前 PTY 宽度
   不存在第二条字节通路，也没有快照重放；
 - 示例里两份内容的折行宽度不同，说明是程序在**两个宽度上各打印了一次**；同一个网格
   不会把一段文字按两种宽度各排一遍；
-- `cob-term` 的 flood/resize 测试（本文件“测试证据”一节）断言每个 token 恰好出现一次。
+- `cob-term-core` 的 flood/resize 测试（本文件“测试证据”一节）断言每个 token 恰好出现一次。
 
 ### 根因
 
@@ -243,7 +243,7 @@ resize 只改变显示层而不改变 agent 的逻辑尺寸。该方案能消除
 
 ## 测试证据
 
-`crates/cob-term/src/terminal.rs`：
+`crates/cob-term-core/src/terminal.rs`：
 
 ```rust
 #[test]

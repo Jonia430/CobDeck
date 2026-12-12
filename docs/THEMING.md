@@ -20,7 +20,7 @@
 
 ### 目标
 
-1. **内核零主题依赖**：`cob-term` / `cob-session` / `cob-ssh` / `cob-git` 不认识 `Theme`，只认纯数据 `Palette`。这条现在成立，后续不得破坏。
+1. **内核零主题依赖**：`cob-term-core` / `cob-session` / `cob-ssh` / `cob-git` 不认识 `Theme`，只认纯数据 `Palette`。这条现在成立，后续不得破坏。
 2. **主题是数据不是代码**：新增一个主题 = 放一个 `themes/*.toml`，不改代码、不发版。
 3. **显示层是 `(state, theme)` 的函数**：渲染只读快照，不读全局可变状态；同一个状态配不同主题，只应产生不同像素。
 4. **主题只覆盖显示**：颜色、字体、安全子集内的度量、语法色。不参与布局语义、会话判定、Git 判定、键位。
@@ -39,8 +39,8 @@
 
 ### 2.1 已经成立的部分
 
-- **内核侧**：`FrameCell` 直接携带解析后的 `Rgb`（[frame.rs](../crates/cob-term/src/frame.rs:31)），颜色在 `Terminal::frame()` 里按当前 `Palette` 解析进 cell（[terminal.rs](../crates/cob-term/src/terminal.rs:302)）。UI 只画快照，不重涂单元格。
-- **入口唯一**：主题切换走 `SessionHandle::set_palette` → `Command::SetPalette` → actor 重解析并重发帧（[actor.rs](../crates/cob-session/src/actor.rs:185)、[terminal.rs](../crates/cob-term/src/terminal.rs:124)）。只动颜色，不动字节/网格。
+- **内核侧**：`FrameCell` 直接携带解析后的 `Rgb`（[frame.rs](../crates/cob-term-core/src/frame.rs:31)），颜色在 `Terminal::frame()` 里按当前 `Palette` 解析进 cell（[terminal.rs](../crates/cob-term-core/src/terminal.rs:302)）。UI 只画快照，不重涂单元格。
+- **入口唯一**：主题切换走 `SessionHandle::set_palette` → `Command::SetPalette` → actor 重解析并重发帧（[actor.rs](../crates/cob-session/src/actor.rs:185)、[terminal.rs](../crates/cob-term-core/src/terminal.rs:124)）。只动颜色，不动字节/网格。
 - **UI 单入口**：`apps/desktop/src` 内 801 处 `theme::*` 调用，`theme.rs` 之外 **0 处** `rgb(0x…)` 颜色字面量，所有颜色经 `rgba(hex)` 进 GPUI。
 - **12 个示例主题文件**（`crates/cob-theme/themes/*.toml`，编译进二进制，首次启动写入 `<state>/themes/`）+ 对比度/终端可读性单测。2026-11-11 起不再有“内置主题/用户主题”之分：`Theme` 枚举和 Rust `CATALOG` 已删除，所有主题都按目录里的 `.toml` 加载，示例文件可以直接编辑或删除。
 
@@ -58,7 +58,7 @@
 ## 3. 目标架构
 
 ```text
-cob-term / cob-session / cob-ssh / cob-git          只认 Palette（纯数据）
+cob-term-core / cob-session / cob-ssh / cob-git          只认 Palette（纯数据）
         ▲  Command::SetPalette（唯一入口，保持不变）
         │
 cob-theme（新增，纯 crate，无 gpui）
@@ -73,10 +73,10 @@ apps/desktop   渲染层：只读 ThemeSnapshot，不写颜色字面量，不再
 
 依赖方向（新增约束）：
 
-- `cob-theme` → `cob-term`（复用 `Rgb` / `Palette`）、`serde`、`toml`；**不依赖** `gpui`、`cob-config`、`cob-session`。
+- `cob-theme` → `cob-term-core`（复用 `Rgb` / `Palette`）、`serde`、`toml`；**不依赖** `gpui`、`cob-config`、`cob-session`。
 - `cob-config` → `cob-brand`（只为了共享的 `ThemeId` 类型）。
 - `apps/desktop` → `cob-theme` + `cob-config`。
-- `cob-term` / `cob-session` / `cob-ssh` / `cob-git` **不得**依赖 `cob-theme`。
+- `cob-term-core` / `cob-session` / `cob-ssh` / `cob-git` **不得**依赖 `cob-theme`。
 
 数据流：`themes/*.toml` → `ThemeDoc`（解析 + 校验）→ `Theme`（已解析的颜色）→ `ThemeSnapshot`（派生完成、可直接绘制）→ 渲染层读快照 + 向各 pane 推 `palette`。
 
@@ -309,16 +309,16 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 ### P0 边界固化（0.5 天，无行为变化）
 
-- [x] **P0-1** 新增 `scripts/check-layers.ps1`：`cargo metadata` + `ConvertFrom-Json`，断言 `cob-term` / `cob-session` / `cob-ssh` / `cob-git` 的依赖闭包不含 `cob-theme` 与 `gpui`；在 `scripts/test.ps1` 末尾调用（增量 < 1s）。2026-11-07 完成并实测通过。
+- [x] **P0-1** 新增 `scripts/check-layers.ps1`：`cargo metadata` + `ConvertFrom-Json`，断言 `cob-term-core` / `cob-session` / `cob-ssh` / `cob-git` 的依赖闭包不含 `cob-theme` 与 `gpui`；在 `scripts/test.ps1` 末尾调用（增量 < 1s）。2026-11-07 完成并实测通过。
 - [x] **P0-2** `apps/desktop` 新增单测 `no_colour_literals_outside_theme`：用 `CARGO_MANIFEST_DIR` 遍历 `src`，断言颜色字面量只允许出现在 `theme.rs`。当前代码里颜色字面量是裸十六进制（6/8 位），不是 `rgb(0x` / `hsla(`；测试按实际写法匹配，允许清单写在测试内并注明原因。2026-11-07 完成。
 - [x] **P0-3** 更新 [ARCHITECTURE.md](ARCHITECTURE.md) 第 58 行附近，补一句“主题是显示数据，内核只认 `Palette`；扩展见 THEMING.md”。该句已存在，2026-11-07 核对。
 - [x] **P0-4** 本文档合入，README / CLAUDE.md 的文档索引加链接。README 与 CLAUDE.md 已链接，2026-11-07 核对。
 
-**验收**：`cargo test --workspace` 绿；`scripts/check-layers.ps1` 通过；故意在 `cob-term` 加 `cob-theme` 依赖时脚本失败。
+**验收**：`cargo test --workspace` 绿；`scripts/check-layers.ps1` 通过；故意在 `cob-term-core` 加 `cob-theme` 依赖时脚本失败。
 
 ### P1 主题包与运行时加载（2–3 天）
 
-- [x] **P1-1** 新建 `crates/cob-theme`：依赖 `cob-term`、`serde`、`toml`、`thiserror` + workspace 的 `log`；暴露 `ThemeDoc`（内部）/ `Theme` / `ThemeData` / `ThemeId` / `load_dir` / `load_all` / `builtins`。2026-11-08 按实际实现改写：`ThemeSnapshot` 属于渲染层（`apps/desktop/src/theme.rs`），刻意留在 crate 外，因为它是“一次主题应用 + revision”的 GPUI 侧概念。
+- [x] **P1-1** 新建 `crates/cob-theme`：依赖 `cob-term-core`、`serde`、`toml`、`thiserror` + workspace 的 `log`；暴露 `ThemeDoc`（内部）/ `Theme` / `ThemeData` / `ThemeId` / `load_dir` / `load_all` / `builtins`。2026-11-08 按实际实现改写：`ThemeSnapshot` 属于渲染层（`apps/desktop/src/theme.rs`），刻意留在 crate 外，因为它是“一次主题应用 + revision”的 GPUI 侧概念。
   - 2026-11-07 进度：crate 已建并加入 workspace，`Theme` / `Scheme` / `ThemeSpec` / `UiPalette` / `CATALOG` / 派生规则已迁入，单测随迁通过；`ThemeDoc` / `ThemeId` / `ThemeData` / `load_dir` / `load_all` / `builtins` 已实现，`toml` 已接入。`ThemeSnapshot` 留待 P2。`UiPalette.overlay` 改为 RGB `u32`，由渲染层加 alpha，避免 crate 依赖 `gpui`。
 - [x] **P1-2** 把 [theme.rs](../apps/desktop/src/theme.rs) 的 `ThemeSpec`、`palette()` 派生、`mix`、light/dark 规则搬进 `cob-theme`（`resolve.rs` / `derive.rs`），带原样单测。2026-11-07 完成（派生入口为 `derive_palette(PaletteInputs)`，TOML 与内置目录共用同一函数）；`theme.rs` 只保留进程级 `ActiveTheme`、GPUI `Rgba` 转换与访问器。
 - [x] **P1-3** 12 个示例主题写成 `crates/cob-theme/themes/*.toml`，以 `include_str!` 编译进二进制，首次启动由 `ensure_examples()` 写入 `themes/`。2026-11-11 起 `Theme` 枚举、`CATALOG`、`spec()`、`builtin_data()` 删除；示例 TOML 与普通文件走同一条加载路径，`example_themes()` 只用于校验示例与测试。
@@ -359,7 +359,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] **P4-2** `TerminalStyle { palette, font_family, font_size, padding, scrollbar_width }` + `TerminalView::apply_style`（2026-11-08）。`apply_style` 是唯一调用 `SessionHandle::set_palette` 的地方：调色板变化才推 actor；度量（字体/字号/内缩/滚动条）变化会清掉 `painted_bounds` 并把 `last_size` 归零，下一帧必然重新测网格并发 resize。内核仍然只收 `Palette`。
 - [x] **P4-3** 行高单一来源（2026-11-08）：`LIST_ROW_HEIGHT = 24`（FILES/GIT）、`SEARCH_ROW_HEIGHT = 22`、`EDITOR_LINE_HEIGHT = 18`（编辑器、diff 行与 gap 条），声明在 [app.rs](../apps/desktop/src/app.rs) 顶部并替换了各模块的字面量；编辑器的命中测试（`editor_line_column`）本来就与 `EDITOR_LINE_HEIGHT` 共用同一常量。P5 后列表行高改为由 kit 提供（`kit::ROW_HEIGHT`/`kit::COMPACT_ROW_HEIGHT`，`LIST_ROW_HEIGHT` 成为它们的别名，`SEARCH_ROW_HEIGHT` 删除）。`uniform_list` 的行高由 GPUI 量第一个 item 得出、行索引不缓存，所以没有可加 `metrics.revision` 的键；真正依赖度量的缓存是终端的 `last_size`/`painted_bounds`，由 `apply_style` 失效（见 P4-2）。行高本身仍不可主题化，留给 P6。
 - [x] **P4-4** 主题字体（2026-11-08）：`resolve_theme_font` 用 `text_system().all_font_names()` 解析 `theme.font_family`；已安装就用作终端字体，未安装则 `log::warn!` 并回退内置 Nerd Font。解析发生在窗口构造时（启动主题）和 `install_theme`（换主题）两处；设置页字号下方显示当前字体，回退时显示“主题字体 "X" 未安装，已回退到 …”的 warn 色提示。
-- [x] **P4-5** 单测（2026-11-08）：`grid_size_reserves_the_theme_padding`（内缩改变列/行数，极端内缩仍保 2×1）、`a_style_change_is_split_into_palette_and_metrics`（换色只推 palette、换字体/字号/内缩/滚动条只重测网格、无变化返回 false）、`the_style_reads_metrics_from_the_snapshot`。reflow 断言（“每个 token 恰好出现一次”）在 `cob-term` 中仍然通过。
+- [x] **P4-5** 单测（2026-11-08）：`grid_size_reserves_the_theme_padding`（内缩改变列/行数，极端内缩仍保 2×1）、`a_style_change_is_split_into_palette_and_metrics`（换色只推 palette、换字体/字号/内缩/滚动条只重测网格、无变化返回 false）、`the_style_reads_metrics_from_the_snapshot`。reflow 断言（“每个 token 恰好出现一次”）在 `cob-term-core` 中仍然通过。
 
 **验收**：改圆角/内边距只影响外观；改字号后终端不串行、点击命中不偏移；帧预算不回归。
 

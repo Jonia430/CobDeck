@@ -133,7 +133,7 @@ fn main() {
         // gpui-kit's global theme/state. Initializing the component layer here
         // also installs gpui-base.
         gpui_kit::init(cx);
-        cob_xterm::bind_terminal_keys(cx);
+        cob_term_gpui::bind_terminal_keys(cx);
         fonts::install(cx);
         let state_path = app::default_state_path();
         let detection_dir = std::env::var_os(cob_brand::AGENT_DETECTION_DIR_ENV)
