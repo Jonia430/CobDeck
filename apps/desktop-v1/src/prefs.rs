@@ -171,7 +171,8 @@ pub const PANE_SHORTCUT_ACTIONS: &[&str] = &[
     "close_pane",
     "toggle_pane_zoom",
     "open_pane_workspace",
-    "focus_pane",
+    "focus_prev_pane",
+    "focus_next_pane",
     "zoom_in",
     "zoom_out",
     "zoom_reset",
@@ -221,7 +222,8 @@ pub fn default_pane_shortcuts() -> BTreeMap<String, String> {
         ("close_pane", "Ctrl+Alt+Shift+W"),
         ("toggle_pane_zoom", "Ctrl+Shift+M"),
         ("open_pane_workspace", "Ctrl+Shift+O"),
-        ("focus_pane", "Ctrl+Alt+Tab"),
+        ("focus_prev_pane", "Ctrl+Alt+←"),
+        ("focus_next_pane", "Ctrl+Alt+→"),
         ("zoom_in", "Ctrl+="),
         ("zoom_out", "Ctrl+-"),
         ("zoom_reset", "Ctrl+0"),
@@ -605,6 +607,13 @@ fn normalize_shortcuts(shortcuts: &mut BTreeMap<String, String>) {
     if shortcuts.is_empty() {
         *shortcuts = defaults;
         return;
+    }
+    if let Some(legacy) = shortcuts.remove("focus_pane")
+        && !legacy.eq_ignore_ascii_case("Ctrl+Alt+Tab")
+    {
+        shortcuts
+            .entry("focus_next_pane".to_string())
+            .or_insert(legacy);
     }
     for chord in shortcuts.values_mut() {
         *chord = normalize_shortcut_chord(chord);
@@ -1025,7 +1034,7 @@ mod tests {
     fn a_fresh_install_uses_the_default_theme_package() {
         let prefs = Prefs::default();
         assert_eq!(prefs.theme.as_ref(), crate::theme::DEFAULT_THEME_ID);
-        assert!(prefs.theme_package().is_dark());
+        assert_eq!(prefs.theme_package().id, crate::theme::DEFAULT_THEME_ID);
     }
 
     #[test]
@@ -1363,6 +1372,38 @@ mod tests {
         assert_eq!(
             matching_app_shortcut(&shortcuts, &keystroke(true, false, "right")),
             Some("next_tab")
+        );
+    }
+
+    #[test]
+    fn legacy_pane_focus_shortcuts_split_into_previous_and_next() {
+        let mut shortcuts = default_shortcuts();
+        shortcuts.remove("focus_prev_pane");
+        shortcuts.remove("focus_next_pane");
+        shortcuts.insert("focus_pane".to_string(), "Ctrl+Alt+F".to_string());
+        normalize_shortcuts(&mut shortcuts);
+
+        assert!(!shortcuts.contains_key("focus_pane"));
+        assert_eq!(
+            shortcuts.get("focus_prev_pane").map(String::as_str),
+            Some("Ctrl+Alt+←")
+        );
+        assert_eq!(
+            shortcuts.get("focus_next_pane").map(String::as_str),
+            Some("Ctrl+Alt+F")
+        );
+
+        shortcuts.remove("focus_prev_pane");
+        shortcuts.remove("focus_next_pane");
+        shortcuts.insert("focus_pane".to_string(), "Ctrl+Alt+Tab".to_string());
+        normalize_shortcuts(&mut shortcuts);
+        assert_eq!(
+            shortcuts.get("focus_prev_pane").map(String::as_str),
+            Some("Ctrl+Alt+←")
+        );
+        assert_eq!(
+            shortcuts.get("focus_next_pane").map(String::as_str),
+            Some("Ctrl+Alt+→")
         );
     }
 

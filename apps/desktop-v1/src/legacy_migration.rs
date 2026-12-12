@@ -224,6 +224,7 @@ fn map_legacy_layouts(legacy: LegacyLayoutStore) -> LayoutStore {
                     cwd: pane.cwd.clone(),
                     staged: None,
                     orig_path: None,
+                    external: false,
                 },
             );
         }

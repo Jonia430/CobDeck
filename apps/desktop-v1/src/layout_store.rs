@@ -43,6 +43,10 @@ pub struct PaneRecord {
     /// Diff tabs for renames: the path on the other side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orig_path: Option<String>,
+    /// A local file opened outside the workspace. Its backend is restored at
+    /// the file's parent instead of the workspace root.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub external: bool,
 }
 
 impl PaneRecord {
@@ -54,6 +58,7 @@ impl PaneRecord {
             cwd: Some(cwd.into()),
             staged: None,
             orig_path: None,
+            external: false,
         }
     }
 
@@ -65,6 +70,19 @@ impl PaneRecord {
             cwd: None,
             staged: None,
             orig_path: None,
+            external: false,
+        }
+    }
+
+    pub fn external_editor(title: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            kind: PaneKind::Editor,
+            title: title.into(),
+            path: Some(path.into()),
+            cwd: None,
+            staged: None,
+            orig_path: None,
+            external: true,
         }
     }
 
@@ -81,8 +99,13 @@ impl PaneRecord {
             cwd: None,
             staged: Some(staged),
             orig_path,
+            external: false,
         }
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -291,6 +314,15 @@ mod tests {
         assert_eq!(store.tool.width, MIN_TOOL_WIDTH);
         assert!(store.tool.visible);
         assert_eq!(store.sidebar, SidebarDockLayout::default());
+    }
+
+    #[test]
+    fn external_editor_records_round_trip() {
+        let record = PaneRecord::external_editor("outside.txt", "D:/outside.txt");
+        let bytes = serde_json::to_vec(&record).unwrap();
+        let restored: PaneRecord = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored, record);
+        assert!(restored.external);
     }
 
     #[test]

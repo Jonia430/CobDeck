@@ -58,6 +58,42 @@ impl Backend {
         LocalFs::new(root).map(Self::Local)
     }
 
+    /// Open one explicit local file that is outside the active workspace.
+    ///
+    /// The backend is rooted at the file's parent, so the editor keeps the
+    /// usual containment checks for reloads and saves while the command
+    /// palette can still address a file anywhere the user points it at.
+    pub(crate) fn external_local_file(path: &Path) -> Result<(Self, String, FileContent), FsError> {
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|_| FsError::NotFound(path.display().to_string()))?;
+        if !canonical.is_file() {
+            return Err(FsError::BadPath(path.display().to_string()));
+        }
+        let parent = canonical
+            .parent()
+            .ok_or_else(|| FsError::BadPath(canonical.display().to_string()))?
+            .to_path_buf();
+        let backend_path = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| FsError::BadPath(canonical.display().to_string()))?
+            .to_string();
+        let backend = Self::local(&parent)?;
+        let content = match backend.read_file(&backend_path) {
+            FsReply::Ready(result) => result?,
+            FsReply::Pending(_) => {
+                return Err(FsError::Unsupported(
+                    "local file read returned asynchronously".to_string(),
+                ));
+            }
+        };
+        let mut content = content;
+        content.path = canonical.to_string_lossy().into_owned();
+        content.abs_path = canonical;
+        content.root = Some(parent);
+        Ok((backend, backend_path, content))
+    }
+
     /// Resolve a remote workspace root over SFTP. Fails when the root is not
     /// an absolute directory on the server.
     pub(crate) async fn connect_remote(control: SshControl, root: String) -> anyhow::Result<Self> {
@@ -523,5 +559,55 @@ pub(crate) fn content_from_remote(root: &str, file: cob_remote::RemoteFile) -> F
         truncated: file.truncated,
         encoding: file.encoding,
         eol: file.eol,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "cobdeck-v1-backend-{name}-{}-{nanos}",
+            std::process::id(),
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn an_external_file_keeps_save_and_reload_inside_its_parent() {
+        let root = temp_dir("external-file");
+        let file = root.join("outside.txt");
+        std::fs::write(&file, "before\n").unwrap();
+
+        let (backend, backend_path, content) = Backend::external_local_file(&file).unwrap();
+        assert_eq!(backend_path, "outside.txt");
+        assert_eq!(content.text, "before\n");
+        assert_eq!(
+            content.path,
+            std::fs::canonicalize(&file).unwrap().display().to_string()
+        );
+
+        let result = match backend.write_file_encoded(
+            &backend_path,
+            "after\n",
+            content.encoding,
+            content.eol,
+            Some(&content.etag),
+            false,
+        ) {
+            FsReply::Ready(result) => result,
+            FsReply::Pending(_) => panic!("a local write must complete synchronously"),
+        };
+        assert!(result.is_ok());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }

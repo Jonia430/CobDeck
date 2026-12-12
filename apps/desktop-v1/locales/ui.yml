@@ -1060,6 +1060,9 @@ _version: 2
 "打开文件或 diff 时复用同一个标签页；按 Ctrl+S 固定后，再打开会新建标签页":
   en: "Reuse one tab when opening files or diffs; Ctrl+S pins it so the next open creates a new tab"
   zh-CN: "打开文件或 diff 时复用同一个标签页；按 Ctrl+S 固定后，再打开会新建标签页"
+"聚焦上一个窗格":
+  en: "Focus previous pane"
+  zh-CN: "聚焦上一个窗格"
 "聚焦下一个窗格":
   en: "Focus next pane"
   zh-CN: "聚焦下一个窗格"

@@ -29,7 +29,7 @@ use gpui_kit::component::{
     animation::{EffectTransition, ease_in_out_cubic},
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
-    command::{Command, CommandItem, CommandState},
+    command::{Command, CommandGroup, CommandItem, CommandState},
     dialog::DialogFooter,
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     group_box::{GroupBox, GroupBoxVariants as _},
@@ -38,6 +38,7 @@ use gpui_kit::component::{
         Input, InputEvent, InputGroup, InputGroupAddon, InputGroupAddonAlignment, InputGroupButton,
         InputGroupInput, InputState,
     },
+    kbd::Kbd,
     label::Label,
     link::Link,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -132,6 +133,7 @@ gpui_kit::actions!(
         SplitPaneUp,
         SplitPaneDown,
         ClosePane,
+        FocusPreviousPane,
         FocusNextPane,
         ZoomTerminalIn,
         ZoomTerminalOut,
@@ -209,6 +211,7 @@ enum Cmd {
     ClosePane,
     TogglePaneZoom,
     OpenPaneWorkspace,
+    FocusPreviousPane,
     FocusNextPane,
     ToggleDock,
     ToggleSidebar,
@@ -217,8 +220,6 @@ enum Cmd {
     NewLocalWindow,
     ConnectSsh,
     Refresh,
-    ToggleStatusMotion,
-    ToggleNotifications,
 }
 
 const COMMANDS: &[Cmd] = &[
@@ -226,13 +227,12 @@ const COMMANDS: &[Cmd] = &[
     Cmd::CloseTab,
     Cmd::NextTab,
     Cmd::PrevTab,
-    Cmd::SplitLeft,
     Cmd::SplitRight,
-    Cmd::SplitUp,
     Cmd::SplitDown,
     Cmd::ClosePane,
     Cmd::TogglePaneZoom,
     Cmd::OpenPaneWorkspace,
+    Cmd::FocusPreviousPane,
     Cmd::FocusNextPane,
     Cmd::ToggleDock,
     Cmd::ToggleSidebar,
@@ -241,9 +241,61 @@ const COMMANDS: &[Cmd] = &[
     Cmd::NewLocalWindow,
     Cmd::ConnectSsh,
     Cmd::Refresh,
-    Cmd::ToggleStatusMotion,
-    Cmd::ToggleNotifications,
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteGroup {
+    Terminal,
+    Workspace,
+    View,
+    Connections,
+    Settings,
+}
+
+const PALETTE_GROUPS: &[PaletteGroup] = &[
+    PaletteGroup::Terminal,
+    PaletteGroup::Workspace,
+    PaletteGroup::View,
+    PaletteGroup::Connections,
+    PaletteGroup::Settings,
+];
+
+impl PaletteGroup {
+    fn label(self) -> String {
+        match self {
+            Self::Terminal => tr("终端"),
+            Self::Workspace => tr("工作区"),
+            Self::View => tr("界面"),
+            Self::Connections => tr("连接"),
+            Self::Settings => tr("设置"),
+        }
+    }
+
+    fn commands(self) -> &'static [Cmd] {
+        match self {
+            Self::Terminal => &[
+                Cmd::NewTab,
+                Cmd::CloseTab,
+                Cmd::NextTab,
+                Cmd::PrevTab,
+                Cmd::SplitRight,
+                Cmd::SplitDown,
+                Cmd::ClosePane,
+                Cmd::TogglePaneZoom,
+                Cmd::FocusPreviousPane,
+                Cmd::FocusNextPane,
+            ],
+            Self::Workspace => &[
+                Cmd::AddWorkspace,
+                Cmd::OpenPaneWorkspace,
+                Cmd::NewLocalWindow,
+            ],
+            Self::View => &[Cmd::ToggleDock, Cmd::ToggleSidebar, Cmd::Refresh],
+            Self::Connections => &[Cmd::ConnectSsh],
+            Self::Settings => &[Cmd::Settings],
+        }
+    }
+}
 
 fn command_shortcut_action(cmd: Cmd) -> Option<&'static str> {
     Some(match cmd {
@@ -258,16 +310,13 @@ fn command_shortcut_action(cmd: Cmd) -> Option<&'static str> {
         Cmd::ClosePane => "close_pane",
         Cmd::TogglePaneZoom => "toggle_pane_zoom",
         Cmd::OpenPaneWorkspace => "open_pane_workspace",
-        Cmd::FocusNextPane => "focus_pane",
+        Cmd::FocusPreviousPane => "focus_prev_pane",
+        Cmd::FocusNextPane => "focus_next_pane",
         Cmd::ToggleDock => "toggle_dock",
         Cmd::ToggleSidebar => "toggle_sidebar",
         Cmd::Settings => "settings",
         Cmd::Refresh => "refresh",
-        Cmd::AddWorkspace
-        | Cmd::NewLocalWindow
-        | Cmd::ConnectSsh
-        | Cmd::ToggleStatusMotion
-        | Cmd::ToggleNotifications => return None,
+        Cmd::AddWorkspace | Cmd::NewLocalWindow | Cmd::ConnectSsh => return None,
     })
 }
 
@@ -288,6 +337,7 @@ fn command_text(cmd: Cmd, prefs: &prefs::Prefs) -> (String, String) {
         Cmd::ClosePane => (tr("关闭当前窗格"), shortcut),
         Cmd::TogglePaneZoom => (tr("最大化 / 还原窗格"), shortcut),
         Cmd::OpenPaneWorkspace => (tr("打开或切换到该目录的工作区"), shortcut),
+        Cmd::FocusPreviousPane => (tr("聚焦上一个窗格"), shortcut),
         Cmd::FocusNextPane => (tr("聚焦下一个窗格"), shortcut),
         Cmd::ToggleDock => (tr("显示 / 隐藏右侧面板"), shortcut),
         Cmd::ToggleSidebar => (tr("折叠 / 展开工作区侧栏"), shortcut),
@@ -296,8 +346,6 @@ fn command_text(cmd: Cmd, prefs: &prefs::Prefs) -> (String, String) {
         Cmd::NewLocalWindow => (tr("打开本地窗口"), String::new()),
         Cmd::ConnectSsh => (tr("连接 SSH…"), String::new()),
         Cmd::Refresh => (tr("刷新文件树与 Git 状态"), shortcut),
-        Cmd::ToggleStatusMotion => (tr("切换 Agent 状态动效"), String::new()),
-        Cmd::ToggleNotifications => (tr("切换 Agent 完成通知"), String::new()),
     }
 }
 
@@ -334,12 +382,48 @@ fn app_shortcut_command(action: &str) -> Option<Cmd> {
         "close_pane" => Cmd::ClosePane,
         "toggle_pane_zoom" => Cmd::TogglePaneZoom,
         "open_pane_workspace" => Cmd::OpenPaneWorkspace,
-        "focus_pane" => Cmd::FocusNextPane,
+        "focus_prev_pane" => Cmd::FocusPreviousPane,
+        "focus_next_pane" | "focus_pane" => Cmd::FocusNextPane,
         "toggle_dock" => Cmd::ToggleDock,
         "toggle_sidebar" => Cmd::ToggleSidebar,
         "refresh" => Cmd::Refresh,
         _ => return None,
     })
+}
+
+/// Strip quotes that Explorer and shells add when they copy a path.
+fn palette_path_text(query: &str) -> Option<&str> {
+    let text = query.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'"' | b'\'') && bytes[bytes.len() - 1] == bytes[0] {
+        let inner = &text[1..text.len() - 1];
+        return (!inner.trim().is_empty()).then_some(inner);
+    }
+    Some(text)
+}
+
+/// Resolve a command-palette query that names a real file. Relative paths are
+/// resolved from the active workspace, while absolute paths may point anywhere
+/// on the local machine.
+fn palette_file_path(query: &str, workspace_root: Option<&Path>) -> Option<PathBuf> {
+    let text = palette_path_text(query)?;
+    let requested = PathBuf::from(text);
+    let candidate = if requested.is_absolute() {
+        requested
+    } else {
+        workspace_root?.join(requested)
+    };
+    let canonical = std::fs::canonicalize(candidate).ok()?;
+    canonical.is_file().then_some(canonical)
+}
+
+fn workspace_file_path(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    (!relative.is_empty()).then_some(relative)
 }
 
 fn shortcut_can_record(keystroke: &gpui_kit::Keystroke) -> bool {
@@ -376,6 +460,7 @@ fn command_icon(cmd: Cmd) -> IconName {
         Cmd::ClosePane => IconName::Close,
         Cmd::TogglePaneZoom => IconName::Maximize2,
         Cmd::OpenPaneWorkspace => IconName::FolderOpen,
+        Cmd::FocusPreviousPane => IconName::SquareTerminal,
         Cmd::FocusNextPane => IconName::SquareTerminal,
         Cmd::ToggleDock => IconName::PanelRight,
         Cmd::ToggleSidebar => IconName::PanelLeft,
@@ -384,9 +469,51 @@ fn command_icon(cmd: Cmd) -> IconName {
         Cmd::NewLocalWindow => IconName::SquareTerminal,
         Cmd::ConnectSsh => IconName::Globe,
         Cmd::Refresh => IconName::RefreshCw,
-        Cmd::ToggleStatusMotion => IconName::SquareTerminal,
-        Cmd::ToggleNotifications => IconName::Bell,
     }
+}
+
+fn palette_shortcut_keystroke(shortcut: &str) -> Option<gpui_kit::Keystroke> {
+    let mut modifiers = gpui_kit::Modifiers::default();
+    let mut key = None;
+    for part in shortcut.split('+') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => modifiers.control = true,
+            "alt" | "option" => modifiers.alt = true,
+            "shift" => modifiers.shift = true,
+            "cmd" | "command" | "meta" | "win" => modifiers.platform = true,
+            "←" | "left" | "arrowleft" => key = Some("left".to_string()),
+            "→" | "right" | "arrowright" => key = Some("right".to_string()),
+            "↑" | "up" | "arrowup" => key = Some("up".to_string()),
+            "↓" | "down" | "arrowdown" => key = Some("down".to_string()),
+            "" => {}
+            other => key = Some(other.to_string()),
+        }
+    }
+    Some(gpui_kit::Keystroke {
+        modifiers,
+        key: key?,
+        key_char: None,
+    })
+}
+
+fn palette_command_item(command: Cmd, prefs: &prefs::Prefs) -> CommandItem {
+    let (label, shortcut) = command_text(command, prefs);
+    let display_label = label.clone();
+    let display_shortcut = shortcut.clone();
+    let icon = command_icon(command);
+    CommandItem::new()
+        .label(label)
+        .keywords([shortcut])
+        .child(move |_, _| {
+            let kbd = palette_shortcut_keystroke(&display_shortcut).map(Kbd::new);
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(Icon::new(icon).size_4())
+                .child(div().flex_1().min_w_0().child(display_label.clone()))
+                .children(kbd)
+        })
 }
 
 enum PaneKind {
@@ -2568,7 +2695,11 @@ mod file_shortcut_tests {
 
 #[cfg(test)]
 mod app_shortcut_tests {
-    use super::{Cmd, app_shortcut_command, relative_tab_index, shortcut_can_record};
+    use super::{
+        COMMANDS, Cmd, PALETTE_GROUPS, app_shortcut_command, command_text,
+        palette_shortcut_keystroke, relative_tab_index, shortcut_can_record,
+    };
+    use crate::prefs::Prefs;
 
     fn keystroke(control: bool, key: &str) -> gpui_kit::Keystroke {
         gpui_kit::Keystroke {
@@ -2615,6 +2746,122 @@ mod app_shortcut_tests {
             !shortcut_can_record(&keystroke(false, "a")),
             "bare printable keys stay available to the focused surface"
         );
+    }
+
+    #[test]
+    fn command_palette_omits_left_and_up_splits_and_shows_shortcuts() {
+        assert!(!COMMANDS.contains(&Cmd::SplitLeft));
+        assert!(!COMMANDS.contains(&Cmd::SplitUp));
+        assert!(COMMANDS.contains(&Cmd::SplitRight));
+        assert!(COMMANDS.contains(&Cmd::SplitDown));
+
+        let prefs = Prefs::default();
+        let (new_tab_label, new_tab_hint) = command_text(Cmd::NewTab, &prefs);
+        assert!(!new_tab_label.is_empty());
+        assert_eq!(new_tab_hint, "Ctrl+Shift+T");
+        assert_eq!(command_text(Cmd::SplitRight, &prefs).1, "Ctrl+Alt+Shift+→");
+    }
+
+    #[test]
+    fn command_palette_groups_cover_every_command_once() {
+        let grouped = PALETTE_GROUPS
+            .iter()
+            .flat_map(|group| group.commands().iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(grouped.len(), COMMANDS.len());
+        for command in COMMANDS {
+            assert_eq!(
+                grouped
+                    .iter()
+                    .filter(|grouped_command| *grouped_command == command)
+                    .count(),
+                1,
+                "{command:?} must appear in exactly one palette group"
+            );
+        }
+    }
+
+    #[test]
+    fn palette_shortcut_strings_become_native_kbd_keystrokes() {
+        let split = palette_shortcut_keystroke("Ctrl+Alt+Shift+→").unwrap();
+        assert!(split.modifiers.control);
+        assert!(split.modifiers.alt);
+        assert!(split.modifiers.shift);
+        assert_eq!(split.key, "right");
+
+        let settings = palette_shortcut_keystroke("Ctrl+,").unwrap();
+        assert!(settings.modifiers.control);
+        assert_eq!(settings.key, ",");
+    }
+}
+
+#[cfg(test)]
+mod command_palette_path_tests {
+    use super::{palette_file_path, palette_path_text, workspace_file_path};
+    use std::path::PathBuf;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("cobdeck-v1-palette-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn copied_quoted_paths_are_accepted() {
+        assert_eq!(
+            palette_path_text("  C:\\notes.txt  "),
+            Some("C:\\notes.txt")
+        );
+        assert_eq!(
+            palette_path_text("\"C:\\notes with spaces.txt\""),
+            Some("C:\\notes with spaces.txt")
+        );
+        assert_eq!(
+            palette_path_text("'C:\\notes with spaces.txt'"),
+            Some("C:\\notes with spaces.txt")
+        );
+        assert_eq!(palette_path_text("   "), None);
+    }
+
+    #[test]
+    fn workspace_and_external_files_resolve_to_canonical_paths() {
+        let root = temp_root("paths");
+        let workspace_file = root.join("inside.txt");
+        std::fs::write(&workspace_file, "inside").unwrap();
+        let canonical_workspace_file = std::fs::canonicalize(&workspace_file).unwrap();
+
+        assert_eq!(
+            palette_file_path("inside.txt", Some(&root)),
+            Some(canonical_workspace_file.clone())
+        );
+        assert_eq!(
+            palette_file_path(&format!("\"{}\"", workspace_file.display()), Some(&root)),
+            Some(canonical_workspace_file.clone())
+        );
+        assert_eq!(
+            workspace_file_path(
+                &std::fs::canonicalize(&root).unwrap(),
+                &canonical_workspace_file
+            ),
+            Some("inside.txt".to_string())
+        );
+
+        let outside_dir = temp_root("outside");
+        let outside_file = outside_dir.join("note.txt");
+        std::fs::write(&outside_file, "outside").unwrap();
+        assert_eq!(
+            palette_file_path(&outside_file.display().to_string(), Some(&root)),
+            Some(std::fs::canonicalize(&outside_file).unwrap())
+        );
+        assert_eq!(palette_file_path("missing.txt", Some(&root)), None);
+
+        std::fs::remove_file(workspace_file).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        std::fs::remove_file(outside_file).unwrap();
+        std::fs::remove_dir(outside_dir).unwrap();
     }
 }
 
@@ -3581,10 +3828,9 @@ pub struct DeckApp {
     /// Shortcut currently waiting for the next chord in Settings.
     recording_shortcut: Option<String>,
     _shortcut_interceptor: Option<Subscription>,
-    /// The shell overlay currently shown in a gpui-kit `Dialog`. The booleans
-    /// above say what the app is doing; this says which dialog is on screen,
-    /// so opening another one closes it first and `close_overlays` never
-    /// closes a confirmation dialog that isn't ours.
+    /// The shell overlay currently shown. Dialogs use gpui-kit's dialog layer;
+    /// the command palette is rendered inline so its native `Command` keeps
+    /// ownership of the surface instead of being wrapped in another frame.
     shell_overlay: Option<Overlay>,
     add_ws_open: bool,
     add_ws_input: Option<Entity<InputState>>,
@@ -6695,10 +6941,20 @@ impl DeckApp {
                             terminal.read(cx).title().to_string(),
                             terminal.read(cx).cwd_display(),
                         ),
-                        PaneKind::Editor(editor) => PaneRecord::editor(
-                            editor.read(cx).title().to_string(),
-                            editor.read(cx).path().to_string(),
-                        ),
+                        PaneKind::Editor(editor) => {
+                            let editor = editor.read(cx);
+                            if editor.is_external() {
+                                PaneRecord::external_editor(
+                                    editor.title().to_string(),
+                                    editor.path().to_string(),
+                                )
+                            } else {
+                                PaneRecord::editor(
+                                    editor.title().to_string(),
+                                    editor.path().to_string(),
+                                )
+                            }
+                        }
                         PaneKind::Diff(diff) => {
                             let diff = diff.read(cx);
                             PaneRecord::diff(
@@ -8133,6 +8389,87 @@ impl DeckApp {
             });
         })
         .detach();
+    }
+
+    /// Open a path entered in the command palette. Files inside the active
+    /// workspace keep the normal workspace backend; any other local file gets
+    /// a backend rooted at its parent so reload and save still work.
+    fn open_palette_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlays(window, cx);
+        if self.is_remote() {
+            window.push_notification(
+                Notification::info(tr("命令面板中的文件路径目前仅支持本地窗口")),
+                cx,
+            );
+            return;
+        }
+        let root = self.current_space().map(|space| space.root.clone());
+        if let Some(root) = root
+            && let Some(relative) = workspace_file_path(&root, &path)
+        {
+            let ws_id = self.active_ws.clone();
+            self.open_file_at(&ws_id, &relative, None, window, cx);
+            return;
+        }
+        self.open_external_file(path, window, cx);
+    }
+
+    fn open_external_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let path_label = path.to_string_lossy().into_owned();
+        let existing = self.current_space().and_then(|space| {
+            space.panes.iter().find_map(|(pane_id, pane)| {
+                let editor = pane.editor()?;
+                let is_match = {
+                    let editor = editor.read(cx);
+                    editor.is_external() && editor.path().as_ref() == path_label
+                };
+                is_match.then(|| (pane_id.clone(), editor.clone()))
+            })
+        });
+        if let Some((pane_id, editor)) = existing {
+            if let Some(tab_id) = self
+                .current_space()
+                .and_then(|space| space.layout.pane_tab(&pane_id))
+                .map(|tab| tab.id.clone())
+            {
+                self.activate_pane(&tab_id, &pane_id, window, cx);
+            }
+            editor.update(cx, |editor, cx| editor.check_external(window, cx));
+            return;
+        }
+
+        let (backend, backend_path, content) =
+            match crate::backend::Backend::external_local_file(&path) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    window.push_notification(
+                        Notification::error(tr_args(
+                            "无法打开文件 {path}：{error}",
+                            &[("path", path_label), ("error", error.to_string())],
+                        )),
+                        cx,
+                    );
+                    return;
+                }
+            };
+        let editor =
+            cx.new(|cx| EditorPane::new_external(window, cx, &content, backend, backend_path));
+        let title = editor.read(cx).title().to_string();
+        let pane_id = self.fresh_id('p');
+        let ws_id = self.active_ws.clone();
+        let Some(space) = self.spaces.get_mut(&ws_id) else {
+            return;
+        };
+        Self::install_editor(space, pane_id.clone(), editor, window, cx);
+        if !self.place_file_tab(&ws_id, title, pane_id.clone(), PaneKindTag::Editor, cx) {
+            if let Some(space) = self.spaces.get_mut(&ws_id) {
+                space.panes.remove(&pane_id);
+            }
+            return;
+        }
+        self.focus_active_tab(window, cx);
+        self.persist_layouts(cx);
+        cx.notify();
     }
 
     pub(crate) fn activate_path(
@@ -11162,7 +11499,7 @@ impl DeckApp {
         // Only close a dialog when one of ours was open: `close_overlays` also
         // runs before every command, and must not dismiss a confirmation
         // dialog that has nothing to do with the shell's overlays.
-        if self.shell_overlay.take().is_some() {
+        if self.shell_overlay.take().is_some_and(Overlay::uses_dialog) {
             window.close_dialog(cx);
         }
         self.focus_active_tab(window, cx);
@@ -11368,6 +11705,7 @@ impl DeckApp {
                     self.open_workspace_at_pane(&pane_id, window, cx);
                 }
             }
+            Cmd::FocusPreviousPane => self.focus_next_pane(false, window, cx),
             Cmd::FocusNextPane => self.focus_next_pane(true, window, cx),
             Cmd::ToggleDock => self.toggle_tool_dock(window, cx),
             Cmd::ToggleSidebar => {
@@ -11381,14 +11719,6 @@ impl DeckApp {
             Cmd::Refresh => {
                 self.reload_files(window, cx);
                 self.refresh_git(cx);
-            }
-            Cmd::ToggleStatusMotion => {
-                prefs::update(cx, |prefs| prefs.status_motion = !prefs.status_motion);
-            }
-            Cmd::ToggleNotifications => {
-                prefs::update(cx, |prefs| {
-                    prefs.agent_notifications = !prefs.agent_notifications;
-                });
             }
         }
     }
@@ -11836,6 +12166,17 @@ fn master_record_restore(
     }
 
     if record.kind == PersistedPaneKind::Editor
+        && record.external
+        && let Some(path) = record.path.as_deref()
+        && let Ok((backend, backend_path, content)) = Backend::external_local_file(Path::new(path))
+    {
+        let editor =
+            cx.new(|cx| EditorPane::new_external(window, cx, &content, backend, backend_path));
+        DeckApp::install_editor(space, pane_id.to_string(), editor, window, cx);
+        return;
+    }
+
+    if record.kind == PersistedPaneKind::Editor
         && let Some(path) = record.path.as_deref()
         && let Some(backend) = space.backend.clone()
         && let crate::backend::FsReply::Ready(Ok(content)) = backend.read_file(path)
@@ -12016,8 +12357,13 @@ impl Render for DeckApp {
         self.remember_window_size(window, cx);
         let sidebar_entity = cx.entity();
         let dock_entity = cx.entity();
+        let palette_overlay = self
+            .palette
+            .as_ref()
+            .map(|_| self.palette_inline_overlay(window, cx));
 
         let root = v_flex()
+            .relative()
             .size_full()
             .bg(bg)
             .text_color(fg)
@@ -12087,6 +12433,9 @@ impl Render for DeckApp {
                 if let Some(pane_id) = pane_id {
                     this.close_pane(&pane_id, window, cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &FocusPreviousPane, window, cx| {
+                this.focus_next_pane(false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusNextPane, window, cx| {
                 this.focus_next_pane(true, window, cx);
@@ -12175,7 +12524,8 @@ impl Render for DeckApp {
                             ),
                     )
                     .child(self.tool_dock(window, cx)),
-            );
+            )
+            .children(palette_overlay);
 
         if self.record_frame_time(frame_started, cx) {
             // Motion was degraded; repaint once so the frame without the pulse
@@ -12197,6 +12547,26 @@ enum Overlay {
     AddWorkspace,
     SshForm,
     Prompt,
+}
+
+impl Overlay {
+    fn uses_dialog(self) -> bool {
+        !matches!(self, Self::Palette)
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::Overlay;
+
+    #[test]
+    fn the_command_palette_is_inline_while_dialogs_keep_the_dialog_layer() {
+        assert!(!Overlay::Palette.uses_dialog());
+        assert!(Overlay::Settings.uses_dialog());
+        assert!(Overlay::AddWorkspace.uses_dialog());
+        assert!(Overlay::SshForm.uses_dialog());
+        assert!(Overlay::Prompt.uses_dialog());
+    }
 }
 
 fn overlay_title(overlay: Overlay) -> SharedString {
@@ -14255,8 +14625,16 @@ impl DeckApp {
     /// scrim, the surface and the keyboard, so the shell only supplies the
     /// card through [`OverlayContent`].
     fn show_overlay(&mut self, overlay: Overlay, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shell_overlay.replace(overlay).is_some() {
+        if self
+            .shell_overlay
+            .replace(overlay)
+            .is_some_and(Overlay::uses_dialog)
+        {
             window.close_dialog(cx);
+        }
+        if !overlay.uses_dialog() {
+            cx.notify();
+            return;
         }
         let weak = cx.entity().downgrade();
         let content = cx.new(|cx| OverlayContent::new(weak.clone(), overlay, cx));
@@ -14358,6 +14736,46 @@ impl DeckApp {
     /// The gpui-kit command palette: `CommandState` owns the query field,
     /// filtering, selection and Enter/Esc/arrow keys; this only supplies the
     /// command list and runs the confirmed row.
+    fn palette_inline_overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let card = self.palette_card(window, cx);
+        div()
+            .id("v1-palette-inline")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .py_4()
+            .px_4()
+            .bg(cx.theme().overlay)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.close_overlays(window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("v1-palette-inline-card")
+                    .occlude()
+                    .w_full()
+                    .max_w(px(680.0))
+                    .shadow_lg()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _event, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(card),
+            )
+            .into_any_element()
+    }
+
     fn palette_card(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(state) = self.palette.as_ref() else {
             return div().into_any_element();
@@ -14365,15 +14783,43 @@ impl DeckApp {
         let weak = cx.entity().downgrade();
         let cancel = weak.clone();
         let prefs = cx.global::<Prefs>().clone();
-        let items: Vec<CommandItem> = COMMANDS
-            .iter()
-            .map(|cmd| {
-                let (label, _hint) = command_text(*cmd, &prefs);
+        let query = state.read(cx).query(cx);
+        let workspace_root = self.current_space().map(|space| space.root.as_path());
+        let path_candidate = (!self.is_remote())
+            .then(|| palette_file_path(&query, workspace_root))
+            .flatten();
+        let mut items = Vec::with_capacity(COMMANDS.len() + usize::from(path_candidate.is_some()));
+        let mut command = Command::new(state);
+        let mut has_previous_group = false;
+        if let Some(path) = path_candidate.as_ref() {
+            let path_text = path.to_string_lossy().into_owned();
+            items.push(
                 CommandItem::new()
-                    .label(label)
-                    .icon(Icon::new(command_icon(*cmd)))
-            })
-            .collect();
+                    .label(tr_args("打开文件：{path}", &[("path", path_text.clone())]))
+                    .keywords([query.to_string(), path_text])
+                    .icon(Icon::new(IconName::FileText)),
+            );
+        }
+        if let Some(path_item) = items.into_iter().next() {
+            command = command.group(CommandGroup::new().label(tr("建议")).item(path_item));
+            has_previous_group = true;
+        }
+        for group in PALETTE_GROUPS {
+            if has_previous_group {
+                command = command.separator();
+            }
+            command = command.group(
+                CommandGroup::new().label(group.label()).items(
+                    group
+                        .commands()
+                        .iter()
+                        .map(|cmd| palette_command_item(*cmd, &prefs)),
+                ),
+            );
+            has_previous_group = true;
+        }
+        let path_offset = usize::from(path_candidate.is_some());
+        let palette_path = path_candidate;
 
         v_flex()
             .id("v1-palette-card")
@@ -14381,13 +14827,22 @@ impl DeckApp {
             .w_full()
             .overflow_hidden()
             .child(
-                Command::new(state)
-                    .bordered(false)
+                command
+                    .bordered(true)
                     .max_h(px(420.0))
                     .placeholder(tr("输入命令…"))
-                    .items(items)
                     .on_confirm(move |path, window, cx| {
-                        if let Some(cmd) = COMMANDS.get(path.row).copied() {
+                        if path_offset == 1 && path.section == 0 && path.row == 0 {
+                            if let Some(path) = palette_path.clone() {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.open_palette_file(path, window, cx);
+                                });
+                            }
+                        } else if let Some(cmd) = PALETTE_GROUPS
+                            .get(path.section.saturating_sub(path_offset))
+                            .and_then(|group| group.commands().get(path.row))
+                            .copied()
+                        {
                             let _ = weak.update(cx, |this, cx| {
                                 this.run_command(cmd, window, cx);
                             });
@@ -15545,8 +16000,14 @@ fn settings_view(
                     ),
                     shortcut_item(
                         app.clone(),
-                        "focus_pane",
-                        tr("切换窗格"),
+                        "focus_prev_pane",
+                        tr("聚焦上一个窗格"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "focus_next_pane",
+                        tr("聚焦下一个窗格"),
                         recording.as_deref(),
                     ),
                     shortcut_item(app.clone(), "zoom_in", tr("终端放大"), recording.as_deref()),

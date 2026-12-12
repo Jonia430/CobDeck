@@ -163,6 +163,10 @@ impl EventEmitter<EditorEvent> for EditorPane {}
 
 pub struct EditorPane {
     path: SharedString,
+    /// Path used to address the file through `backend`. Workspace editors use
+    /// the same relative path as `path`; an external editor is rooted at the
+    /// file's parent and addresses it by file name.
+    backend_path: SharedString,
     title: SharedString,
     state: Entity<EditorState>,
     pane_focus: FocusHandle,
@@ -227,6 +231,27 @@ impl EditorPane {
         content: &FileContent,
         backend: Backend,
     ) -> Self {
+        Self::new_with_backend_path(window, cx, content, backend, content.path.clone())
+    }
+
+    /// Create an editor opened from an explicit path outside the workspace.
+    pub(crate) fn new_external(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        content: &FileContent,
+        backend: Backend,
+        backend_path: String,
+    ) -> Self {
+        Self::new_with_backend_path(window, cx, content, backend, backend_path)
+    }
+
+    fn new_with_backend_path(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        content: &FileContent,
+        backend: Backend,
+        backend_path: String,
+    ) -> Self {
         let name = content
             .path
             .rsplit(['/', '\\'])
@@ -282,6 +307,7 @@ impl EditorPane {
         );
         Self {
             path: content.path.clone().into(),
+            backend_path: backend_path.into(),
             title: name.into(),
             state,
             pane_focus: cx.focus_handle(),
@@ -326,6 +352,10 @@ impl EditorPane {
         &self.path
     }
 
+    pub(crate) fn is_external(&self) -> bool {
+        self.path != self.backend_path
+    }
+
     /// Follow a rename of the file or one of its parent directories.
     ///
     /// The buffer, its saved baseline and its etag move with the entry, so a
@@ -360,6 +390,7 @@ impl EditorPane {
             Some("md" | "markdown" | "mdx")
         );
         self.path = new_path.clone().into();
+        self.backend_path = new_path.clone().into();
         if let Some(root) = &self.root {
             // `root` only exists for a local workspace; a remote editor keeps
             // its display-only absolute path untouched.
@@ -489,7 +520,7 @@ impl EditorPane {
         let eol = self.buffer.eol;
         let expected = self.buffer.etag.clone();
         let reply = self.backend.write_file_encoded(
-            &self.path,
+            &self.backend_path,
             &text,
             encoding,
             eol,
@@ -554,7 +585,7 @@ impl EditorPane {
     /// Replace the buffer with the file on disk, discarding unsaved edits.
     /// A failed read keeps the buffer and reports the error instead.
     pub fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let reply = self.backend.read_file(&self.path);
+        let reply = self.backend.read_file(&self.backend_path);
         match reply {
             crate::backend::FsReply::Ready(result) => {
                 self.apply_read(result, window, cx);
@@ -631,7 +662,7 @@ impl EditorPane {
         if self.read_only {
             return;
         }
-        let reply = self.backend.stat(&self.path);
+        let reply = self.backend.stat(&self.backend_path);
         match reply {
             crate::backend::FsReply::Ready(Ok(entry)) => self.apply_stat(entry, window, cx),
             crate::backend::FsReply::Ready(Err(_)) => {
