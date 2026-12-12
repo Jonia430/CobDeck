@@ -41,6 +41,7 @@ $imports = @(
 
 $allowedExact = @(
     'advapi32.dll',
+    'bcrypt.dll',
     'bcryptprimitives.dll',
     'combase.dll',
     'comctl32.dll',
