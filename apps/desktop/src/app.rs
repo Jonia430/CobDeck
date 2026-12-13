@@ -44,7 +44,7 @@ use gpui_kit::component::{
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
     progress::Progress,
-    resizable::{resizable_panel, v_resizable},
+    resizable::{HandleEdge, resizable_panel, resize_handle, v_resizable},
     scroll::ScrollableElement as _,
     searchable_list::SearchableVec,
     select::{Select, SelectEvent, SelectState},
@@ -1869,12 +1869,10 @@ fn render_sidebar_row(
 }
 
 const MIN_TOOL_WIDTH: f32 = 220.0;
-const SIDEBAR_RESIZE_HANDLE_WIDTH: f32 = 5.0;
 /// Extra left inset for workspaces and groups nested under a host row.
 const SIDEBAR_HOST_INDENT: f32 = 16.0;
 /// Extra left inset for workspaces nested under a group row.
 const SIDEBAR_GROUP_INDENT: f32 = 24.0;
-const TOOL_RESIZE_HANDLE_WIDTH: f32 = 5.0;
 const TOOL_DOCK_TRANSITION_DURATION: Duration = Duration::from_millis(200);
 
 fn sidebar_tree_indent(nested_under_host: bool, in_group: bool) -> f32 {
@@ -13301,14 +13299,8 @@ impl DeckApp {
         // header inside it is inset by the strip's own margins: a hovered tab
         // highlights 28px of the 36px strip, and the workspace header fills the
         // same box so both controls light up the same size.
-        let resize_handle = div()
-            .id("v1-sidebar-resize")
-            .occlude()
-            .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
-            .w(px(SIDEBAR_RESIZE_HANDLE_WIDTH))
-            .h_full()
-            .flex_shrink_0()
-            .bg(cx.theme().sidebar)
+        let resize_handle = resize_handle("v1-sidebar-resize", Axis::Horizontal)
+            .inside(HandleEdge::Trailing)
             .on_drag(SidebarDrag, move |_drag, _, _, cx| {
                 cx.new(|_| ResizeDragGhost)
             })
@@ -13330,6 +13322,7 @@ impl DeckApp {
         // in the workspace list's blank-area right-click menu, with the
         // command palette as the third path (CLAUDE.md, "SSH entry").
         h_flex()
+            .relative()
             .h_full()
             .flex_shrink_0()
             .context_menu(move |menu, _window, _cx| workspace_area_menu(menu, blank_weak.clone()))
@@ -14050,15 +14043,8 @@ impl DeckApp {
         };
         let border = cx.theme().border;
         let bg = cx.theme().tab_bar;
-        let handle = div()
-            .id("v1-dock-resize")
-            .occlude()
-            .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
-            .w(px(TOOL_RESIZE_HANDLE_WIDTH))
-            .h_full()
-            .flex_shrink_0()
-            .border_l_1()
-            .border_color(border)
+        let handle = resize_handle("v1-dock-resize", Axis::Horizontal)
+            .inside(HandleEdge::Leading)
             .on_drag(DockDrag, move |_drag, _, _, cx| cx.new(|_| ResizeDragGhost))
             .on_mouse_up(
                 MouseButton::Left,
@@ -14088,52 +14074,48 @@ impl DeckApp {
                     .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             });
 
-        h_flex()
+        v_flex()
+            .relative()
+            .w(px(self.tool_width))
             .h_full()
+            .min_w_0()
             .flex_shrink_0()
-            .child(handle)
+            .bg(bg)
             .child(
-                v_flex()
-                    .w(px(self.tool_width))
-                    .h_full()
-                    .min_w_0()
+                div()
+                    .w_full()
+                    .h(px(TOOL_HEADER_HEIGHT))
                     .flex_shrink_0()
-                    .bg(bg)
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .border_b_1()
+                    .border_color(border)
                     .child(
-                        div()
+                        TabBar::new("v1-tool-tabs")
+                            .segmented()
                             .w_full()
-                            .h(px(TOOL_HEADER_HEIGHT))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .px_2()
-                            .border_b_1()
-                            .border_color(border)
-                            .child(
-                                TabBar::new("v1-tool-tabs")
-                                    .segmented()
-                                    .w_full()
-                                    .selected_index(self.tool_tab.index())
-                                    .on_click(cx.listener(|this, index: &usize, _window, cx| {
-                                        let kind = match index {
-                                            0 => ToolKind::Files,
-                                            1 => ToolKind::Search,
-                                            _ => ToolKind::Git,
-                                        };
-                                        this.set_tool_tab(kind, cx);
-                                    }))
-                                    .children(tool_tabs),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(panel),
+                            .selected_index(self.tool_tab.index())
+                            .on_click(cx.listener(|this, index: &usize, _window, cx| {
+                                let kind = match index {
+                                    0 => ToolKind::Files,
+                                    1 => ToolKind::Search,
+                                    _ => ToolKind::Git,
+                                };
+                                this.set_tool_tab(kind, cx);
+                            }))
+                            .children(tool_tabs),
                     ),
             )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(panel),
+            )
+            .child(handle)
             .into_any_element()
     }
 
@@ -14142,7 +14124,7 @@ impl DeckApp {
     /// closing, then release it after the animation.
     fn tool_dock(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let target_width = if self.tool_visible {
-            self.tool_width + TOOL_RESIZE_HANDLE_WIDTH
+            self.tool_width
         } else {
             0.0
         };
