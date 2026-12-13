@@ -4,6 +4,7 @@
 //! never owns session state, so both application shells can consume it.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -178,10 +179,11 @@ pub struct TerminalElement {
 /// Shaping dominates a terminal repaint on a software renderer: a 145×42 screen
 /// holds one to two thousand text runs, and building a `ShapedLine` positions
 /// glyphs even when the only thing that changed is one prompt line. The cache
-/// compares each row's cells with the previous frame and re-shapes only the
-/// rows that differ, so output that rewrites the bottom row leaves the other
-/// 41 rows' shaped lines untouched. Frames that are not repainted by the actor
-/// at all (selection, hover, cursor blink) reuse every row.
+/// keys rows by their scrollback-stable line rather than their current viewport
+/// position. Scrolling therefore moves cached rows with their content; cells
+/// are still compared before reuse, so a line that actually changes is always
+/// re-shaped. Frames that are not repainted by the actor at all (selection,
+/// hover, cursor blink) reuse every row.
 #[derive(Default)]
 pub struct TerminalPaintCache {
     /// Dimensions the cache was built for. `frame_cols` is the frame's stride,
@@ -195,11 +197,13 @@ pub struct TerminalPaintCache {
     timestamp_font: Option<Font>,
     timestamp_font_size: Pixels,
     timestamp_color: Option<Hsla>,
-    timestamps: Vec<Option<CachedTimestamp>>,
+    timestamps: Vec<CachedTimestampRow>,
 }
 
 #[derive(Default)]
 struct CachedRow {
+    /// Scrollback-stable identity of this row in the previous frame.
+    key: Option<isize>,
     /// The frame row the segments were shaped from, for change detection.
     cells: Vec<FrameCell>,
     segments: Vec<CachedSegment>,
@@ -215,6 +219,12 @@ struct CachedTimestamp {
     line: ShapedLine,
 }
 
+#[derive(Default)]
+struct CachedTimestampRow {
+    key: Option<isize>,
+    cached: Option<CachedTimestamp>,
+}
+
 impl TerminalPaintCache {
     fn sync(
         &mut self,
@@ -224,19 +234,31 @@ impl TerminalPaintCache {
         scale: f32,
         rows: usize,
         window: &mut Window,
-    ) {
+    ) -> usize {
         let frame_cols = frame.cols as usize;
         let font_changed =
             self.font.as_ref() != Some(font) || self.font_size != font_size || self.scale != scale;
-        if self.rows != rows || self.frame_cols != frame_cols || font_changed {
+        let reset = self.rows != rows || self.frame_cols != frame_cols || font_changed;
+        if reset {
             self.rows = rows;
             self.frame_cols = frame_cols;
             self.font = Some(font.clone());
             self.font_size = font_size;
             self.scale = scale;
             self.rows_cache.clear();
-            self.rows_cache.resize_with(rows, CachedRow::default);
         }
+        let already_ordered = !reset
+            && self.rows_cache.len() == rows
+            && self
+                .rows_cache
+                .iter()
+                .enumerate()
+                .all(|(row, cached)| cached.key == Some(scrollback_row(frame, row)));
+        if !already_ordered {
+            let old_rows = std::mem::take(&mut self.rows_cache);
+            self.rows_cache = rows_in_view_order(old_rows, frame, rows);
+        }
+        let mut shaped_runs = 0;
         for row in 0..rows {
             let start = row * frame_cols;
             let expected = frame.cells.get(start..start + frame_cols);
@@ -283,46 +305,62 @@ impl TerminalPaintCache {
                     std::slice::from_ref(&run),
                     None,
                 );
+                shaped_runs += 1;
                 cached.segments.push(CachedSegment {
                     col: segment.col,
                     line,
                 });
             }
         }
+        shaped_runs
     }
 
     fn sync_timestamps(
         &mut self,
+        frame: &Frame,
         timestamps: &[Option<SharedString>],
         font: &Font,
         font_size: Pixels,
         color: Hsla,
         rows: usize,
         window: &mut Window,
-    ) {
-        if self.timestamps.len() != rows
+    ) -> usize {
+        let reset = self.timestamps.len() != rows
             || self.timestamp_font.as_ref() != Some(font)
             || self.timestamp_font_size != font_size
-            || self.timestamp_color != Some(color)
-        {
+            || self.timestamp_color != Some(color);
+        if reset {
             self.timestamp_font = Some(font.clone());
             self.timestamp_font_size = font_size;
             self.timestamp_color = Some(color);
             self.timestamps.clear();
-            self.timestamps.resize_with(rows, || None);
+        }
+        let already_ordered = !reset
+            && self.timestamps.len() == rows
+            && self
+                .timestamps
+                .iter()
+                .enumerate()
+                .all(|(row, cached)| cached.key == Some(scrollback_row(frame, row)));
+        if !already_ordered {
+            let old_rows = std::mem::take(&mut self.timestamps);
+            self.timestamps = timestamp_rows_in_view_order(old_rows, frame, rows);
         }
 
+        let mut shaped_runs = 0;
         for row in 0..rows {
             let text = timestamps.get(row).and_then(Clone::clone);
             let cached = &mut self.timestamps[row];
-            if text
-                .as_ref()
-                .is_some_and(|text| cached.as_ref().is_some_and(|cached| cached.text == *text))
-            {
+            if text.as_ref().is_some_and(|text| {
+                cached
+                    .cached
+                    .as_ref()
+                    .is_some_and(|cached| cached.text == *text)
+            }) {
                 continue;
             }
             let Some(text) = text else {
-                *cached = None;
+                cached.cached = None;
                 continue;
             };
             let run = TextRun {
@@ -339,9 +377,61 @@ impl TerminalPaintCache {
                 std::slice::from_ref(&run),
                 None,
             );
-            *cached = Some(CachedTimestamp { text, line });
+            shaped_runs += 1;
+            cached.cached = Some(CachedTimestamp { text, line });
+        }
+        shaped_runs
+    }
+}
+
+/// Stable identity of one visible physical row. Scrolling changes
+/// `display_offset` and the viewport position together, leaving this value
+/// unchanged for the same line of terminal output.
+fn scrollback_row(frame: &Frame, row: usize) -> isize {
+    Selection::viewport_row(row, frame.display_offset, frame.history_size)
+}
+
+/// Put the previous frame's cached rows in the current viewport's order.
+/// Rows that are no longer visible are dropped, while rows that merely moved
+/// keep their shaped glyphs and cells for the comparison in [`sync`].
+fn rows_in_view_order(old_rows: Vec<CachedRow>, frame: &Frame, rows: usize) -> Vec<CachedRow> {
+    let mut by_key = HashMap::with_capacity(old_rows.len());
+    for mut row in old_rows {
+        if let Some(key) = row.key.take() {
+            by_key.insert(key, row);
         }
     }
+
+    let mut ordered = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let key = scrollback_row(frame, row);
+        let mut cached = by_key.remove(&key).unwrap_or_default();
+        cached.key = Some(key);
+        ordered.push(cached);
+    }
+    ordered
+}
+
+fn timestamp_rows_in_view_order(
+    old_rows: Vec<CachedTimestampRow>,
+    frame: &Frame,
+    rows: usize,
+) -> Vec<CachedTimestampRow> {
+    let mut by_key = HashMap::with_capacity(old_rows.len());
+    for mut row in old_rows {
+        if let Some(key) = row.key.take() {
+            by_key.insert(key, row);
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(rows);
+    for row in 0..rows {
+        let key = scrollback_row(frame, row);
+        let mut cached = by_key.remove(&key).unwrap_or_default();
+        cached.key = Some(key);
+        ordered.push(cached);
+    }
+    ordered
 }
 
 /// A cached row can be reused only when the frame still has exactly those
@@ -439,11 +529,12 @@ impl Element for TerminalElement {
             .map(|selection| selection.to_viewport(frame.display_offset, frame.history_size));
         // Shape only the rows that changed since the last paint. The cache
         // borrow ends before the row loop so painting can borrow it again.
-        {
+        let shaped_runs = {
             let scale = window.scale_factor();
             let mut cache = self.cache.borrow_mut();
-            cache.sync(&frame, &self.font, self.font_size, scale, rows, window);
-            cache.sync_timestamps(
+            let shaped_rows = cache.sync(&frame, &self.font, self.font_size, scale, rows, window);
+            let shaped_timestamps = cache.sync_timestamps(
+                &frame,
                 &self.timestamps,
                 &self.font,
                 self.timestamp_font_size,
@@ -451,7 +542,8 @@ impl Element for TerminalElement {
                 rows,
                 window,
             );
-        }
+            shaped_rows + shaped_timestamps
+        };
         let cache = self.cache.borrow();
         // In opaque mode the pane quad above already has the terminal
         // background, so default cells need no span. While frosted, `None`
@@ -476,7 +568,7 @@ impl Element for TerminalElement {
                 window.paint_quad(gpui::fill(rect, to_hsla(run.color)));
             }
 
-            if let Some(timestamp) = cache.timestamps[row].as_ref() {
+            if let Some(timestamp) = cache.timestamps[row].cached.as_ref() {
                 let _ = timestamp.line.paint(
                     point(origin.x, y),
                     line_h,
@@ -660,7 +752,7 @@ impl Element for TerminalElement {
             }
         }
         if let Some(started) = paint_started {
-            paint_stats::record(started.elapsed());
+            paint_stats::record(started.elapsed(), shaped_runs);
         }
     }
 }
@@ -668,8 +760,8 @@ impl Element for TerminalElement {
 /// Self-timing for the terminal paint pass.
 ///
 /// GPUI's frame callback is not observable from the app, so the element times
-/// its own paint. Shaping every visible segment on every frame is the cost
-/// PERF-03 wants measured before a `ShapedLine` cache is worth its complexity.
+/// its own paint and reports how many text runs had to be shaped, which makes
+/// cache reuse visible in logs during scrollback tests.
 /// Enabled like `FrameBudget`: always in debug, or with
 /// `COBDECK_FRAME_BUDGET=1` in a release build (plus `RUST_LOG=cobdeck=debug`).
 mod paint_stats {
@@ -679,6 +771,8 @@ mod paint_stats {
     static FRAMES: AtomicU64 = AtomicU64::new(0);
     static TOTAL_NS: AtomicU64 = AtomicU64::new(0);
     static MAX_NS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_SHAPED: AtomicU64 = AtomicU64::new(0);
+    static MAX_SHAPED: AtomicU64 = AtomicU64::new(0);
 
     pub fn enabled() -> bool {
         *ENABLED.get_or_init(|| {
@@ -686,16 +780,22 @@ mod paint_stats {
         })
     }
 
-    pub fn record(elapsed: std::time::Duration) {
+    pub fn record(elapsed: std::time::Duration, shaped_runs: usize) {
         let ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        let shaped_runs = shaped_runs.min(u64::MAX as usize) as u64;
         let frames = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
         let total = TOTAL_NS.fetch_add(ns, Ordering::Relaxed) + ns;
         MAX_NS.fetch_max(ns, Ordering::Relaxed);
+        let total_shaped = TOTAL_SHAPED.fetch_add(shaped_runs, Ordering::Relaxed) + shaped_runs;
+        MAX_SHAPED.fetch_max(shaped_runs, Ordering::Relaxed);
         if frames.is_multiple_of(300) {
             let average = total as f64 / frames as f64 / 1_000_000.0;
             let peak = MAX_NS.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+            let shaped_average = total_shaped as f64 / frames as f64;
+            let shaped_peak = MAX_SHAPED.load(Ordering::Relaxed);
             log::debug!(
-                "terminal paint: avg {average:.2} ms, max {peak:.2} ms over {frames} frames"
+                "terminal paint: avg {average:.2} ms, max {peak:.2} ms, \
+                 shaped runs avg {shaped_average:.1}, max {shaped_peak} over {frames} frames"
             );
         }
     }
@@ -957,6 +1057,41 @@ mod tests {
         changed[1].fg = row[1].fg;
         changed[3].style.bold = true;
         assert!(!row_matches(&changed, Some(row)), "a style change");
+    }
+
+    #[test]
+    fn a_scrollback_row_keeps_its_identity_as_the_viewport_moves() {
+        let mut frame = Frame::empty(4, 4);
+        frame.history_size = 10;
+        assert_eq!(scrollback_row(&frame, 0), 10);
+
+        frame.display_offset = 3;
+        assert_eq!(scrollback_row(&frame, 3), 10);
+        assert_eq!(scrollback_row(&frame, 0), 7);
+    }
+
+    #[test]
+    fn cached_rows_move_with_their_scrollback_lines() {
+        let mut live = Frame::empty(1, 4);
+        live.history_size = 10;
+        let mut old = rows_in_view_order(Vec::new(), &live, 4);
+        for (row, ch) in ['A', 'B', 'C', 'D'].into_iter().enumerate() {
+            old[row].cells = vec![FrameCell {
+                ch,
+                ..FrameCell::default()
+            }];
+        }
+
+        let mut scrolled = Frame::empty(1, 4);
+        scrolled.history_size = 10;
+        scrolled.display_offset = 2;
+        let moved = rows_in_view_order(old, &scrolled, 4);
+
+        assert_eq!(moved[0].key, Some(8));
+        assert!(moved[0].cells.is_empty(), "a newly exposed row is new");
+        assert_eq!(moved[2].key, Some(10));
+        assert_eq!(moved[2].cells[0].ch, 'A');
+        assert_eq!(moved[3].cells[0].ch, 'B');
     }
 
     /// P4-5: a theme metric change must recompute the grid. Padding is

@@ -91,7 +91,7 @@ try {
     Set-ProcessSetting 'COBDECK_FRAME_BUDGET' '1'
     Set-ProcessSetting 'COBDECK_FRAME_TRACE' $(if ($FrameTrace) { '1' } else { $null })
     Set-ProcessSetting 'COBDECK_STATE_DIR' $stateDir
-    Set-ProcessSetting 'RUST_LOG' 'cobdeck=debug'
+    Set-ProcessSetting 'RUST_LOG' 'cobdeck=debug,cob_term_gpui=debug'
 
     Write-Host "partial redraw: $PartialRedraw ($(if ($partialValue) { $partialValue } else { 'adapter default' }))"
     Write-Host "force software: $ForceSoftware"
