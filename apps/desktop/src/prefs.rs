@@ -215,7 +215,7 @@ pub fn default_pane_shortcuts() -> BTreeMap<String, String> {
     [
         ("split_right", "Ctrl+Shift+→"),
         ("split_down", "Ctrl+Shift+↓"),
-        ("close_pane", "Ctrl+Alt+Shift+W"),
+        ("close_pane", "Ctrl+Shift+X"),
         ("toggle_pane_zoom", "Ctrl+Shift+M"),
         ("open_pane_workspace", "Ctrl+Shift+O"),
         ("focus_prev_pane", "Ctrl+Alt+←"),
@@ -264,7 +264,7 @@ pub const MIN_WINDOW_SIZE: (f32, f32) = (980.0, 620.0);
 /// Margin kept free around a restored window on the current display.
 const WINDOW_MARGIN: f32 = 24.0;
 
-const PREFERENCES_DEFAULTS_VERSION: u32 = 2;
+const PREFERENCES_DEFAULTS_VERSION: u32 = 3;
 
 /// The persisted layout shared by every Git diff tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -777,6 +777,7 @@ fn migrate_persisted_defaults(persisted: &mut PersistedPrefs) {
     for (action, old_default, new_default) in [
         ("split_right", "Ctrl+Alt+Shift+→", "Ctrl+Shift+→"),
         ("split_down", "Ctrl+Alt+Shift+↓", "Ctrl+Shift+↓"),
+        ("close_pane", "Ctrl+Alt+Shift+W", "Ctrl+Shift+X"),
     ] {
         if persisted
             .shortcuts
@@ -1307,6 +1308,29 @@ mod tests {
         assert_eq!(
             persisted.shortcuts.get("split_down").map(String::as_str),
             Some("Ctrl+Shift+↓")
+        );
+    }
+
+    #[test]
+    fn close_pane_uses_ctrl_shift_x_and_migrates_the_legacy_default() {
+        let shortcuts = default_shortcuts();
+        assert_eq!(
+            matching_app_shortcut(&shortcuts, &keystroke(true, true, "x")),
+            Some("close_pane")
+        );
+
+        let mut persisted = PersistedPrefs {
+            defaults_version: 2,
+            ..Default::default()
+        };
+        persisted
+            .shortcuts
+            .insert("close_pane".to_string(), "Ctrl+Alt+Shift+W".to_string());
+        migrate_persisted_defaults(&mut persisted);
+
+        assert_eq!(
+            persisted.shortcuts.get("close_pane").map(String::as_str),
+            Some("Ctrl+Shift+X")
         );
     }
 
