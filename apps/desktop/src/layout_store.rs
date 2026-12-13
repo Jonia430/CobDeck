@@ -47,6 +47,10 @@ pub struct PaneRecord {
     /// the file's parent instead of the workspace root.
     #[serde(default, skip_serializing_if = "is_false")]
     pub external: bool,
+    /// Per-terminal wall-clock gutter preference. Missing in older layouts and
+    /// intentionally independent of the preference for future terminals.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub show_line_timestamps: bool,
 }
 
 impl PaneRecord {
@@ -59,7 +63,13 @@ impl PaneRecord {
             staged: None,
             orig_path: None,
             external: false,
+            show_line_timestamps: false,
         }
+    }
+
+    pub fn with_line_timestamps(mut self, show: bool) -> Self {
+        self.show_line_timestamps = show;
+        self
     }
 
     pub fn editor(title: impl Into<String>, path: impl Into<String>) -> Self {
@@ -71,6 +81,7 @@ impl PaneRecord {
             staged: None,
             orig_path: None,
             external: false,
+            show_line_timestamps: false,
         }
     }
 
@@ -83,6 +94,7 @@ impl PaneRecord {
             staged: None,
             orig_path: None,
             external: true,
+            show_line_timestamps: false,
         }
     }
 
@@ -100,6 +112,7 @@ impl PaneRecord {
             staged: Some(staged),
             orig_path,
             external: false,
+            show_line_timestamps: false,
         }
     }
 }
@@ -284,7 +297,7 @@ mod tests {
         let mut panes = BTreeMap::new();
         panes.insert(
             "p1".to_string(),
-            PaneRecord::terminal("PowerShell", "D:/work"),
+            PaneRecord::terminal("PowerShell", "D:/work").with_line_timestamps(true),
         );
         let store = LayoutStore {
             workspaces: BTreeMap::from([("w1".to_string(), WorkspaceLayout { layout, panes })]),
@@ -298,6 +311,10 @@ mod tests {
         let bytes = serde_json::to_vec(&store).unwrap();
         let restored: LayoutStore = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(restored, store);
+        assert!(
+            restored.workspaces["w1"].panes["p1"].show_line_timestamps,
+            "per-terminal timestamp choices must survive restart"
+        );
     }
 
     #[test]

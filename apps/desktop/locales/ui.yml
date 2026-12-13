@@ -1018,6 +1018,15 @@ _version: 2
 "终端字号":
   en: "Terminal font size"
   zh-CN: "终端字号"
+"显示行时间":
+  en: "Show line timestamps"
+  zh-CN: "显示行时间"
+"新建终端默认显示时间":
+  en: "Show timestamps by default in new terminals"
+  zh-CN: "新建终端默认显示时间"
+"只影响之后新建的终端；可在标题栏右键菜单单独切换":
+  en: "Only affects terminals opened later; toggle each terminal from its title-bar context menu"
+  zh-CN: "只影响之后新建的终端；可在标题栏右键菜单单独切换"
 "终端放大":
   en: "Zoom in terminal"
   zh-CN: "终端放大"

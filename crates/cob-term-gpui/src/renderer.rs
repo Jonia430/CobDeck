@@ -76,7 +76,18 @@ pub fn grid_size(
     line_height: Pixels,
     padding: Pixels,
 ) -> (u16, u16) {
-    let width = (bounds.size.width - padding * 2.0).max(cell_width);
+    grid_size_with_left_inset(bounds, cell_width, line_height, padding, px(0.0))
+}
+
+/// Grid dimensions after reserving a non-terminal left gutter.
+pub(crate) fn grid_size_with_left_inset(
+    bounds: Bounds<Pixels>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    padding: Pixels,
+    left_inset: Pixels,
+) -> (u16, u16) {
+    let width = (bounds.size.width - padding * 2.0 - left_inset).max(cell_width);
     let height = (bounds.size.height - padding * 2.0).max(line_height);
     let cols = ((width / cell_width).floor() as i64).clamp(2, 500) as u16;
     let rows = ((height / line_height).floor() as i64).clamp(1, 300) as u16;
@@ -98,7 +109,17 @@ pub fn pane_is_measurable(
     line_height: Pixels,
     padding: Pixels,
 ) -> bool {
-    bounds.size.width - padding * 2.0 >= cell_width
+    pane_is_measurable_with_left_inset(bounds, cell_width, line_height, padding, px(0.0))
+}
+
+pub(crate) fn pane_is_measurable_with_left_inset(
+    bounds: Bounds<Pixels>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    padding: Pixels,
+    left_inset: Pixels,
+) -> bool {
+    bounds.size.width - padding * 2.0 - left_inset >= cell_width
         && bounds.size.height - padding * 2.0 >= line_height
 }
 
@@ -143,6 +164,13 @@ pub struct TerminalElement {
     /// after the shell cursor as dim placeholder text and never enters the
     /// frame or the PTY.
     pub suggestion: Option<String>,
+    /// Formatted wall-clock label for each visible row. `None` keeps an empty
+    /// gutter slot, including blank terminal lines.
+    pub timestamps: Vec<Option<SharedString>>,
+    /// Width reserved to the left of the terminal grid for timestamps.
+    pub timestamp_width: Pixels,
+    /// Smaller monospace size used by the timestamp gutter.
+    pub timestamp_font_size: Pixels,
 }
 
 /// Per-row shaped text kept between frames.
@@ -164,6 +192,10 @@ pub struct TerminalPaintCache {
     font_size: Pixels,
     scale: f32,
     rows_cache: Vec<CachedRow>,
+    timestamp_font: Option<Font>,
+    timestamp_font_size: Pixels,
+    timestamp_color: Option<Hsla>,
+    timestamps: Vec<Option<CachedTimestamp>>,
 }
 
 #[derive(Default)]
@@ -175,6 +207,11 @@ struct CachedRow {
 
 struct CachedSegment {
     col: usize,
+    line: ShapedLine,
+}
+
+struct CachedTimestamp {
+    text: SharedString,
     line: ShapedLine,
 }
 
@@ -253,6 +290,58 @@ impl TerminalPaintCache {
             }
         }
     }
+
+    fn sync_timestamps(
+        &mut self,
+        timestamps: &[Option<SharedString>],
+        font: &Font,
+        font_size: Pixels,
+        color: Hsla,
+        rows: usize,
+        window: &mut Window,
+    ) {
+        if self.timestamps.len() != rows
+            || self.timestamp_font.as_ref() != Some(font)
+            || self.timestamp_font_size != font_size
+            || self.timestamp_color != Some(color)
+        {
+            self.timestamp_font = Some(font.clone());
+            self.timestamp_font_size = font_size;
+            self.timestamp_color = Some(color);
+            self.timestamps.clear();
+            self.timestamps.resize_with(rows, || None);
+        }
+
+        for row in 0..rows {
+            let text = timestamps.get(row).and_then(Clone::clone);
+            let cached = &mut self.timestamps[row];
+            if text
+                .as_ref()
+                .is_some_and(|text| cached.as_ref().is_some_and(|cached| cached.text == *text))
+            {
+                continue;
+            }
+            let Some(text) = text else {
+                *cached = None;
+                continue;
+            };
+            let run = TextRun {
+                len: text.len(),
+                font: font.clone(),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = window.text_system().shape_line(
+                text.clone(),
+                font_size,
+                std::slice::from_ref(&run),
+                None,
+            );
+            *cached = Some(CachedTimestamp { text, line });
+        }
+    }
 }
 
 /// A cached row can be reused only when the frame still has exactly those
@@ -306,7 +395,13 @@ impl Element for TerminalElement {
         _window: &mut Window,
         _cx: &mut gpui::App,
     ) -> Self::PrepaintState {
-        let (cols, rows) = grid_size(bounds, self.cell_width, self.line_height, self.padding);
+        let (cols, rows) = grid_size_with_left_inset(
+            bounds,
+            self.cell_width,
+            self.line_height,
+            self.padding,
+            self.timestamp_width,
+        );
         Prepaint { cols, rows }
     }
 
@@ -334,6 +429,7 @@ impl Element for TerminalElement {
         let paint_started = paint_stats::enabled().then(Instant::now);
         // The grid starts after the theme's inset.
         let origin = bounds.origin + point(self.padding, self.padding);
+        let content_origin = origin + point(self.timestamp_width, px(0.0));
 
         let frame = self.frame.clone();
         let cell_w = self.cell_width;
@@ -347,6 +443,14 @@ impl Element for TerminalElement {
             let scale = window.scale_factor();
             let mut cache = self.cache.borrow_mut();
             cache.sync(&frame, &self.font, self.font_size, scale, rows, window);
+            cache.sync_timestamps(
+                &self.timestamps,
+                &self.font,
+                self.timestamp_font_size,
+                to_hsla(self.palette.dim_foreground),
+                rows,
+                window,
+            );
         }
         let cache = self.cache.borrow();
         // In opaque mode the pane quad above already has the terminal
@@ -366,10 +470,24 @@ impl Element for TerminalElement {
             background_runs(&frame, row, cols, base, selection, selection_bg, &mut runs);
             for run in &runs {
                 let rect = Bounds::new(
-                    point(origin.x + cell_w * run.start as f32, y),
+                    point(content_origin.x + cell_w * run.start as f32, y),
                     size(cell_w * (run.end - run.start) as f32, line_h),
                 );
                 window.paint_quad(gpui::fill(rect, to_hsla(run.color)));
+            }
+
+            if let Some(timestamp) = cache.timestamps[row].as_ref() {
+                let right_padding = px(6.0);
+                let available = (self.timestamp_width - right_padding).max(px(0.0));
+                let x = origin.x + (available - timestamp.line.width).max(px(0.0));
+                let _ = timestamp.line.paint(
+                    point(x, y),
+                    line_h,
+                    TextAlign::Left,
+                    Some(available),
+                    window,
+                    cx,
+                );
             }
 
             // Cursor is painted behind the glyphs so text remains readable.
@@ -389,7 +507,7 @@ impl Element for TerminalElement {
                     1.0
                 };
                 let rect = Bounds::new(
-                    point(origin.x + cell_w * col as f32, y),
+                    point(content_origin.x + cell_w * col as f32, y),
                     size(cell_w * cursor_cells, line_h),
                 );
                 let color = Hsla::from(gpui::Rgba {
@@ -430,7 +548,7 @@ impl Element for TerminalElement {
             // on their own so they start at their own column.
             for segment in &cache.rows_cache[row].segments {
                 let _ = segment.line.paint(
-                    point(origin.x + cell_w * segment.col as f32, y),
+                    point(content_origin.x + cell_w * segment.col as f32, y),
                     line_h,
                     TextAlign::Left,
                     None,
@@ -456,7 +574,7 @@ impl Element for TerminalElement {
             let col = frame.cursor.col as usize;
             if row < rows && col < cols {
                 let suggestion_origin = point(
-                    origin.x + cell_w * col as f32,
+                    content_origin.x + cell_w * col as f32,
                     origin.y + line_h * row as f32,
                 );
                 let foreground = self.palette.foreground;
@@ -504,7 +622,7 @@ impl Element for TerminalElement {
             let col = frame.cursor.col as usize;
             if row < rows && col < cols {
                 let preedit_origin = point(
-                    origin.x + cell_w * col as f32,
+                    content_origin.x + cell_w * col as f32,
                     origin.y + line_h * row as f32,
                 );
                 let color = to_hsla(self.palette.foreground);

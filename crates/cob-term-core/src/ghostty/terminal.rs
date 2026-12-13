@@ -767,6 +767,16 @@ impl Terminal {
         self.scroll_metrics().1
     }
 
+    /// Number of physical lines in scrollback plus the live viewport.
+    ///
+    /// Absolute line indices (`history_size + viewport_row - display_offset`)
+    /// stay stable as lines move from the screen into history, which lets the
+    /// session actor attach timestamps without changing the terminal grid.
+    pub fn total_rows(&self) -> usize {
+        let (history, _) = self.scroll_metrics();
+        history + self.rows as usize
+    }
+
     /// `(history_size, display_offset)` from the scrollbar.
     fn scroll_metrics(&self) -> (usize, usize) {
         let mut bar = sys::Scrollbar::default();
@@ -936,6 +946,7 @@ impl Terminal {
             modes,
             generation: self.generation,
             hyperlinks,
+            row_timestamps: Vec::new(),
         }
     }
 

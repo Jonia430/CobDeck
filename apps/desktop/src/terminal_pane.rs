@@ -113,6 +113,7 @@ pub struct TerminalPane {
     custom_title: Option<SharedString>,
     font_size: Pixels,
     palette: cob_term_core::Palette,
+    line_timestamps: bool,
     history: Arc<CommandHistoryStore>,
     shortcut: TerminalShortcutResolver,
     visible: bool,
@@ -132,6 +133,7 @@ impl TerminalPane {
         cwd: PathBuf,
         font_size: Pixels,
         palette: cob_term_core::Palette,
+        line_timestamps: bool,
     ) -> Self {
         let session = Self::start_session(&cwd, palette);
         let history = CommandHistoryStore::load(prefs::local_history_path());
@@ -143,6 +145,7 @@ impl TerminalPane {
             base_title,
             font_size,
             palette,
+            line_timestamps,
             cx,
         )
     }
@@ -153,6 +156,7 @@ impl TerminalPane {
         start_dir: Option<String>,
         font_size: Pixels,
         palette: cob_term_core::Palette,
+        line_timestamps: bool,
     ) -> Self {
         let history = CommandHistoryStore::load(prefs::remote_history_path(
             &config.user,
@@ -175,6 +179,7 @@ impl TerminalPane {
             custom_title: None,
             font_size,
             palette,
+            line_timestamps,
             history,
             shortcut: shortcut_resolver(cx),
             visible: false,
@@ -196,6 +201,7 @@ impl TerminalPane {
         session: cob_ssh::SshSession,
         font_size: Pixels,
         palette: cob_term_core::Palette,
+        line_timestamps: bool,
     ) -> Self {
         let history = CommandHistoryStore::load(prefs::remote_history_path(
             &config.user,
@@ -217,6 +223,7 @@ impl TerminalPane {
             base_title,
             font_size,
             palette,
+            line_timestamps,
             cx,
         )
     }
@@ -228,6 +235,7 @@ impl TerminalPane {
         base_title: SharedString,
         font_size: Pixels,
         palette: cob_term_core::Palette,
+        line_timestamps: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self {
@@ -240,6 +248,7 @@ impl TerminalPane {
             custom_title: None,
             font_size,
             palette,
+            line_timestamps,
             history,
             shortcut: shortcut_resolver(cx),
             visible: false,
@@ -305,6 +314,7 @@ impl TerminalPane {
         .with_font_family(font_family)
         .with_font_size(f32::from(self.font_size))
         .with_padding(4.0)
+        .with_line_timestamps(self.line_timestamps)
     }
 
     fn on_view_event(&mut self, event: &TerminalViewEvent, cx: &mut Context<Self>) {
@@ -490,6 +500,27 @@ impl TerminalPane {
 
     pub fn title(&self) -> SharedString {
         resolved_title(self.custom_title.as_ref(), &self.base_title)
+    }
+
+    pub fn line_timestamps(&self) -> bool {
+        self.line_timestamps
+    }
+
+    /// Change this terminal only. The global preference is consulted when a
+    /// pane is created, never while an existing pane is styled.
+    pub fn set_line_timestamps(&mut self, show: bool, cx: &mut Context<Self>) -> bool {
+        if self.line_timestamps == show {
+            return false;
+        }
+        self.line_timestamps = show;
+        if let Some(view) = self.view.clone() {
+            let style = self.style(cx);
+            view.update(cx, |view, cx| {
+                view.apply_style(style, cx);
+            });
+        }
+        cx.notify();
+        true
     }
 
     /// Set a user-facing pane title. The shell label remains the fallback for

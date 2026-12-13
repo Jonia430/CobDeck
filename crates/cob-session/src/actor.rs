@@ -1,11 +1,12 @@
 //! The per-session actor. All terminal mutations happen here.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_channel::{Receiver, Sender};
 use crossbeam_channel::{Receiver as CbReceiver, Sender as CbSender, select};
@@ -347,6 +348,12 @@ impl SessionHandle {
         let _ = self.cmd.send(Command::SetPalette(palette));
     }
 
+    /// Enable or disable the per-line wall-clock metadata carried by frames.
+    /// The setting is presentation-only and never changes terminal bytes.
+    pub fn set_line_timestamps(&self, enabled: bool) {
+        let _ = self.cmd.send(Command::SetLineTimestamps(enabled));
+    }
+
     /// Raise or lower the minimum gap between published frames. The UI uses a
     /// longer interval when GPUI selected a software rasterizer; frames stay
     /// latest-wins, so only intermediate pictures are dropped, never bytes.
@@ -487,6 +494,8 @@ enum Command {
     MarkSeen,
     /// Replace the terminal palette (theme switch).
     SetPalette(Palette),
+    /// Include wall-clock timestamps for visible terminal lines.
+    SetLineTimestamps(bool),
     /// Minimum gap between published frames. The UI raises this on a software
     /// renderer: a full-window redraw cannot keep up with 125 frames per
     /// second, and building a viewport snapshot for every dropped frame is
@@ -909,6 +918,7 @@ fn spawn_actor(
                 id,
                 terminal,
                 frames: thread_frames,
+                line_timestamps: LineTimestamps::default(),
                 events: events_tx,
                 backend,
                 dirty: true,
@@ -1102,10 +1112,155 @@ fn clamp_frame_interval(interval: Duration) -> Duration {
     interval.clamp(Duration::from_millis(4), Duration::from_millis(250))
 }
 
+/// Timestamp metadata keyed by the terminal's stable absolute line index.
+///
+/// The durable terminal state remains the single authority for cells. This
+/// tracker shows the latest output time on the active physical line, then
+/// freezes it when the cursor moves below that line. It is disabled unless the
+/// user asks the pane to show timestamps.
+const MAX_TIMESTAMP_ROWS: usize = 20_000;
+
+#[derive(Debug, Default)]
+struct LineTimestamps {
+    enabled: bool,
+    base: usize,
+    observed_total: usize,
+    times: VecDeque<Option<SystemTime>>,
+    signatures: VecDeque<Option<u64>>,
+    completed: VecDeque<bool>,
+}
+
+impl LineTimestamps {
+    fn set_enabled(&mut self, enabled: bool, total: usize) {
+        self.enabled = enabled;
+        self.times.clear();
+        self.signatures.clear();
+        self.completed.clear();
+        self.base = total.saturating_sub(MAX_TIMESTAMP_ROWS);
+        self.observed_total = total;
+        if enabled {
+            self.times.resize(total - self.base, None);
+            self.signatures.resize(total - self.base, None);
+            self.completed.resize(total - self.base, false);
+        }
+    }
+
+    /// Close the previously open line and any physical lines created earlier
+    /// in this output chunk. The final new line stays open until the cursor
+    /// moves below it. This catches lines that scroll through faster than the
+    /// UI can publish frames.
+    fn advance_total(&mut self, total: usize, now: SystemTime) {
+        if !self.enabled {
+            return;
+        }
+        if total < self.observed_total || self.times.is_empty() {
+            self.set_enabled(true, total);
+            return;
+        }
+        if total == self.observed_total {
+            return;
+        }
+        // Any line known to contain content before a growth event is now
+        // above the current cursor and therefore complete.
+        for (index, time) in self.times.iter_mut().enumerate() {
+            if !self.completed[index] && self.signatures[index].is_some() {
+                *time = Some(now);
+                self.completed[index] = true;
+            }
+        }
+
+        let old_total = self.observed_total;
+        for absolute in old_total..total {
+            self.times.push_back(Some(now));
+            self.signatures.push_back(None);
+            self.completed.push_back(absolute + 1 < total);
+        }
+        self.observed_total = total;
+        self.trim();
+    }
+
+    /// Return one timestamp slot per visible row. The active row carries its
+    /// latest output time and is refreshed while output continues. Once the
+    /// cursor moves below it, that completion time is frozen.
+    fn stamp_frame(&mut self, frame: &Frame, now: SystemTime) -> Vec<Option<SystemTime>> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        self.advance_total(frame.history_size + frame.rows as usize, now);
+        let mut row_times = vec![None; frame.rows as usize];
+        let live_cursor = frame.history_size.saturating_add(frame.cursor.row as usize);
+        for row in 0..frame.rows as usize {
+            let absolute =
+                frame.history_size as isize + row as isize - frame.display_offset as isize;
+            if absolute < 0 {
+                continue;
+            }
+            let absolute = absolute as usize;
+            let Some(index) = absolute.checked_sub(self.base) else {
+                continue;
+            };
+            if index >= self.times.len() {
+                continue;
+            }
+
+            if frame.blank_from(row, 0) {
+                self.times[index] = None;
+                self.signatures[index] = None;
+                self.completed[index] = false;
+                continue;
+            }
+
+            let signature = row_signature(frame, row);
+            if self.signatures[index].is_none() {
+                self.signatures[index] = Some(signature);
+            }
+            if absolute == live_cursor {
+                self.times[index] = Some(now);
+                self.completed[index] = false;
+            } else if !self.completed[index] {
+                self.times[index] = Some(now);
+                self.completed[index] = true;
+            }
+            row_times[row] = self.times[index];
+        }
+        row_times
+    }
+
+    fn trim(&mut self) {
+        while self.times.len() > MAX_TIMESTAMP_ROWS {
+            self.times.pop_front();
+            self.signatures.pop_front();
+            self.completed.pop_front();
+            self.base += 1;
+        }
+    }
+}
+
+fn row_signature(frame: &Frame, row: usize) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for col in 0..frame.cols as usize {
+        let Some(cell) = frame.cell(row, col) else {
+            break;
+        };
+        if cell.spacer {
+            continue;
+        }
+        hash ^= cell.ch as u32 as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        for ch in cell.zero.iter() {
+            hash ^= *ch as u32 as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
 struct Actor {
     id: SessionId,
     terminal: Terminal,
     frames: FrameSink,
+    /// Wall-clock line metadata for the visible timestamp gutter.
+    line_timestamps: LineTimestamps,
     events: Sender<SessionEvent>,
     backend: Box<dyn Backend>,
     dirty: bool,
@@ -1505,6 +1660,12 @@ impl Actor {
                 self.publish_now();
                 true
             }
+            Command::SetLineTimestamps(enabled) => {
+                self.line_timestamps
+                    .set_enabled(enabled, self.terminal.total_rows());
+                self.publish_now();
+                true
+            }
             Command::SetFrameInterval(interval) => {
                 // Clamp so a caller cannot starve the UI or make it thrash.
                 self.frame_interval = clamp_frame_interval(interval);
@@ -1730,6 +1891,8 @@ impl Actor {
             return;
         }
         let output = self.terminal.feed(bytes);
+        self.line_timestamps
+            .advance_total(self.terminal.total_rows(), SystemTime::now());
         let change = self.tracker.feed(bytes, self.now_ms());
         self.sync_meta(change, false);
         if let Some(path) = self.cwd_osc.feed(bytes) {
@@ -1831,6 +1994,7 @@ impl Actor {
         if let Some(source) = self.cached_terminal_palette {
             frame.remap_cached_terminal_palette(&source, self.terminal.palette());
         }
+        frame.row_timestamps = self.line_timestamps.stamp_frame(&frame, SystemTime::now());
         let frame = Arc::new(frame);
         if self.frames.publish(frame) {
             log::trace!("publishing frame for session {}", self.id);
@@ -1869,6 +2033,59 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn active_line_time_updates_then_freezes_on_the_next_line() {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let refreshed = started + Duration::from_secs(1);
+        let completed = started + Duration::from_secs(2);
+        let later = started + Duration::from_secs(3);
+        let mut timestamps = LineTimestamps::default();
+        timestamps.set_enabled(true, 2);
+
+        let mut frame = Frame::empty(4, 2);
+        frame.cells[0].ch = 'A';
+        assert_eq!(timestamps.stamp_frame(&frame, started)[0], Some(started));
+        assert_eq!(
+            timestamps.stamp_frame(&frame, refreshed)[0],
+            Some(refreshed),
+            "the active line's provisional time follows output"
+        );
+
+        // The cursor moving to a new line freezes the previous line's time.
+        frame.cells[1].ch = 'B';
+        frame.cursor.row = 1;
+        assert_eq!(
+            timestamps.stamp_frame(&frame, completed)[0],
+            Some(completed)
+        );
+        assert_eq!(timestamps.stamp_frame(&frame, later)[0], Some(completed));
+        assert_eq!(timestamps.stamp_frame(&frame, later)[1], Some(later));
+
+        // Clear-screen writes blank the row, so reused content starts fresh.
+        frame.cells[0].ch = ' ';
+        frame.cells[1].ch = ' ';
+        assert_eq!(timestamps.stamp_frame(&frame, later)[0], None);
+        frame.cells[0].ch = 'C';
+        frame.cursor.row = 0;
+        assert_eq!(timestamps.stamp_frame(&frame, later)[0], Some(later));
+    }
+
+    #[test]
+    fn fast_output_timestamps_every_new_physical_line() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let mut timestamps = LineTimestamps::default();
+        timestamps.set_enabled(true, 2);
+        timestamps.advance_total(5, now);
+
+        let mut frame = Frame::empty(4, 2);
+        frame.history_size = 3;
+        frame.cells[0].ch = 'A';
+        frame.cells[4].ch = 'B';
+        frame.cursor.row = 1;
+        let row_times = timestamps.stamp_frame(&frame, now);
+        assert_eq!(row_times, vec![Some(now), Some(now)]);
+    }
 
     fn wait_for_text(handle: &SessionHandle, needle: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;

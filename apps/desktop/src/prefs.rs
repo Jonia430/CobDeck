@@ -326,9 +326,9 @@ struct PersistedPrefs {
     terminal_right_click: TerminalRightClickAction,
     #[serde(default)]
     terminal_middle_click: TerminalMiddleClickAction,
-    /// Show a wall-clock gutter beside terminal output.
-    #[serde(default)]
-    terminal_line_timestamps: bool,
+    /// Initial wall-clock gutter setting for newly opened terminals.
+    #[serde(default, alias = "terminal_line_timestamps")]
+    default_terminal_line_timestamps: bool,
     #[serde(default)]
     shortcuts: BTreeMap<String, String>,
     /// Whether a working agent's status dot pulses.
@@ -433,7 +433,7 @@ impl Default for PersistedPrefs {
             terminal_selection: None,
             terminal_right_click: TerminalRightClickAction::CopyOrPaste,
             terminal_middle_click: TerminalMiddleClickAction::None,
-            terminal_line_timestamps: false,
+            default_terminal_line_timestamps: false,
             shortcuts: default_shortcuts(),
             status_motion: true,
             agent_notifications: true,
@@ -476,8 +476,9 @@ pub struct Prefs {
     pub terminal_selection: TerminalSelectionAction,
     pub terminal_right_click: TerminalRightClickAction,
     pub terminal_middle_click: TerminalMiddleClickAction,
-    /// Show a non-copyable wall-clock gutter beside terminal output.
-    pub terminal_line_timestamps: bool,
+    /// Initial line-timestamp setting for newly opened terminals. Existing
+    /// terminals keep their own setting.
+    pub default_terminal_line_timestamps: bool,
     /// Configurable terminal chords keyed by the 0.1 action names.
     pub shortcuts: BTreeMap<String, String>,
     /// Whether a working agent's status dot pulses.
@@ -521,7 +522,7 @@ impl Default for Prefs {
             terminal_selection: TerminalSelectionAction::CopyAndKeep,
             terminal_right_click: TerminalRightClickAction::CopyOrPaste,
             terminal_middle_click: TerminalMiddleClickAction::None,
-            terminal_line_timestamps: false,
+            default_terminal_line_timestamps: false,
             shortcuts: default_shortcuts(),
             status_motion: true,
             agent_notifications: true,
@@ -862,7 +863,7 @@ fn load() -> Prefs {
         terminal_selection,
         terminal_right_click: persisted.terminal_right_click,
         terminal_middle_click: persisted.terminal_middle_click,
-        terminal_line_timestamps: persisted.terminal_line_timestamps,
+        default_terminal_line_timestamps: persisted.default_terminal_line_timestamps,
         shortcuts,
         status_motion: persisted.status_motion,
         agent_notifications: persisted.agent_notifications,
@@ -912,7 +913,7 @@ fn save(prefs: &Prefs) {
         terminal_selection: Some(prefs.terminal_selection),
         terminal_right_click: prefs.terminal_right_click,
         terminal_middle_click: prefs.terminal_middle_click,
-        terminal_line_timestamps: prefs.terminal_line_timestamps,
+        default_terminal_line_timestamps: prefs.default_terminal_line_timestamps,
         shortcuts: prefs.shortcuts.clone(),
         status_motion: prefs.status_motion,
         agent_notifications: prefs.agent_notifications,
@@ -1286,7 +1287,7 @@ mod tests {
             TerminalRightClickAction::CopyOrPaste
         );
         assert_eq!(prefs.terminal_middle_click, TerminalMiddleClickAction::None);
-        assert!(!prefs.terminal_line_timestamps);
+        assert!(!prefs.default_terminal_line_timestamps);
         assert_eq!(
             prefs
                 .shortcuts

@@ -6,6 +6,7 @@
 //! writer to the terminal state.
 
 use crate::color::{Palette, Rgb};
+use std::time::SystemTime;
 
 /// Per-cell SGR attributes that affect painting.
 ///
@@ -172,6 +173,12 @@ pub struct Frame {
     /// can look one up without scanning. Cells outside an OSC 8 span fall back
     /// to URL detection over the row text.
     pub hyperlinks: Vec<(u32, std::sync::Arc<str>)>,
+    /// Wall-clock output time for each visible line. While a line is active
+    /// this is its latest output time; once the cursor moves below it, the
+    /// value is fixed to the line's completion time. This is presentation
+    /// metadata and never enters terminal cells or clipboard text. Empty when
+    /// line timestamps are disabled.
+    pub row_timestamps: Vec<Option<SystemTime>>,
 }
 
 impl Frame {
@@ -237,6 +244,7 @@ impl Frame {
             modes: Modes::default(),
             generation: 0,
             hyperlinks: Vec::new(),
+            row_timestamps: Vec::new(),
         }
     }
 
@@ -270,6 +278,7 @@ impl Frame {
             && self.history_size == other.history_size
             && self.modes == other.modes
             && self.hyperlinks == other.hyperlinks
+            && self.row_timestamps == other.row_timestamps
     }
 
     #[inline]
@@ -487,6 +496,13 @@ mod tests {
             "copy semantics must see a wrap change even when the cells match"
         );
         after.wrapped_rows[0] = false;
+
+        after.row_timestamps = vec![None, Some(SystemTime::UNIX_EPOCH)];
+        assert!(
+            !before.shows_same_picture(&after),
+            "timestamp metadata is visible and must invalidate the frame"
+        );
+        after.row_timestamps.clear();
 
         assert!(before.shows_same_picture(&after));
     }

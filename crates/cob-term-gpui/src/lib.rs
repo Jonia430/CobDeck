@@ -10,6 +10,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use chrono::{DateTime, Local};
 use cob_agent::{AgentRef, SessionMeta, SessionStatus};
 use cob_history::CommandSuggestion;
 use cob_session::{ProcessActivity, SessionEvent, SessionHandle};
@@ -41,6 +42,10 @@ const SEARCH_MATCH_LIMIT: usize = 2000;
 const SEARCH_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 /// Resting scrollbar width. Hover and drag restore the theme's hit-band width.
 const SCROLLBAR_LINE_WIDTH: f32 = 2.0;
+/// Width reserved for `HH:MM:SS.fff`, plus visual separation from the grid.
+const TIMESTAMP_GUTTER_CELLS: f32 = 13.0;
+/// Timestamps are secondary information and stay subordinate to output.
+const TIMESTAMP_FONT_SCALE: f32 = 0.78;
 
 type PendingBounds = Arc<Mutex<Option<(Bounds<Pixels>, f32, f32)>>>;
 
@@ -398,6 +403,8 @@ pub struct TerminalStyle {
     pub right_click_action: TerminalRightClickAction,
     /// The action for a middle click not claimed by mouse reporting.
     pub middle_click_action: TerminalMiddleClickAction,
+    /// Show a non-selectable wall-clock gutter beside each terminal line.
+    pub line_timestamps: bool,
 }
 
 impl TerminalStyle {
@@ -425,6 +432,7 @@ impl TerminalStyle {
             selection_action,
             right_click_action,
             middle_click_action,
+            line_timestamps: false,
         }
     }
 
@@ -442,6 +450,7 @@ impl TerminalStyle {
             selection_action: TerminalSelectionAction::default(),
             right_click_action: TerminalRightClickAction::default(),
             middle_click_action: TerminalMiddleClickAction::default(),
+            line_timestamps: false,
         }
     }
 
@@ -462,6 +471,7 @@ impl TerminalStyle {
             interaction: self.selection_action != old.selection_action
                 || self.right_click_action != old.right_click_action
                 || self.middle_click_action != old.middle_click_action,
+            line_timestamps: self.line_timestamps != old.line_timestamps,
         }
     }
 }
@@ -485,6 +495,11 @@ impl TerminalStyle {
 
     pub fn with_padding(mut self, padding: f32) -> Self {
         self.padding = padding;
+        self
+    }
+
+    pub fn with_line_timestamps(mut self, show: bool) -> Self {
+        self.line_timestamps = show;
         self
     }
 }
@@ -532,6 +547,9 @@ struct StyleChange {
     /// Selection and right-click policy changed. No session or paint update is
     /// needed, but the view still owns the new values.
     interaction: bool,
+    /// The timestamp gutter was toggled. This changes both the usable grid
+    /// width and the metadata the actor attaches to frames.
+    line_timestamps: bool,
 }
 
 impl StyleChange {
@@ -542,6 +560,7 @@ impl StyleChange {
             && !self.behind
             && !self.selection
             && !self.interaction
+            && !self.line_timestamps
     }
 }
 
@@ -552,6 +571,9 @@ pub struct TerminalView {
     /// Palette, font, inset and scrollbar width, replaced only by
     /// [`TerminalView::apply_style`].
     style: TerminalStyle,
+    /// Effective presentation state: the pane preference minus Agent TUI and
+    /// alternate-screen suppression.
+    timestamps_visible: bool,
     /// Cell metrics for the current font. `metrics()` shapes a probe glyph, and
     /// pointer moves resolve a cell on every event, so the result is cached
     /// under `(font family, font size)` instead of re-shaped per hit test.
@@ -691,6 +713,7 @@ impl TerminalView {
                     this.note_focus_mode(frame.modes.focus_events);
                     this.frame = Some(frame);
                     this.last_frame_at = std::time::Instant::now();
+                    this.refresh_timestamp_visibility();
                     // Output shifts scrollback line numbers; refresh an
                     // open search so its matches and count stay honest.
                     this.refresh_search_if_stale();
@@ -739,6 +762,7 @@ impl TerminalView {
                             let key = MetaKey::of(&this.session.meta());
                             if this.meta_key.as_ref() != Some(&key) {
                                 this.meta_key = Some(key);
+                                this.refresh_timestamp_visibility();
                                 cx.emit(TerminalViewEvent::MetaChanged);
                                 true
                             } else {
@@ -789,6 +813,7 @@ impl TerminalView {
             frame: None,
             focus_handle,
             style: TerminalStyle::process_default(),
+            timestamps_visible: false,
             metrics_cache: RefCell::new(None),
             last_size: (0, 0),
             initial_size_sent: false,
@@ -877,6 +902,37 @@ impl TerminalView {
         (cell_width, line_height)
     }
 
+    fn refresh_timestamp_visibility(&mut self) {
+        let alternate_screen = self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.modes.alternate_screen);
+        let visible = line_timestamps_can_show(
+            self.style.line_timestamps,
+            alternate_screen,
+            agent_owns_screen(&self.session.meta()),
+        );
+        if visible == self.timestamps_visible {
+            return;
+        }
+        self.timestamps_visible = visible;
+        // Suppression changes the usable terminal width, like toggling the
+        // preference. Force the next paint probe to resize the grid.
+        *self
+            .painted_bounds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        self.last_size = (0, 0);
+    }
+
+    fn timestamp_width(&self, cell_width: Pixels) -> Pixels {
+        if self.timestamps_visible {
+            cell_width * TIMESTAMP_GUTTER_CELLS
+        } else {
+            px(0.0)
+        }
+    }
+
     fn clear_ime_preedit(&mut self) {
         self.ime_preedit.clear();
         self.ime_preedit_selection = None;
@@ -915,11 +971,12 @@ impl TerminalView {
         // `grid_size` would return its 2×1 floor, which reflows the scrollback
         // into two columns and is then synced to the program. Keep the grid at
         // its last real size until the pane is measured again.
-        if !pane_is_measurable(
+        if !pane_is_measurable_with_left_inset(
             bounds,
             px(cell_width),
             px(line_height),
             px(self.style.padding),
+            self.timestamp_width(px(cell_width)),
         ) {
             return;
         }
@@ -966,12 +1023,16 @@ impl TerminalView {
             return false;
         }
         self.style = style;
+        self.refresh_timestamp_visibility();
         // The actor still only knows a palette; this is the single place that
         // decides when it needs a new one.
         if change.palette {
             self.session.set_palette(self.style.palette);
         }
-        if change.metrics {
+        if change.line_timestamps {
+            self.session.set_line_timestamps(self.style.line_timestamps);
+        }
+        if change.metrics || change.line_timestamps {
             *self
                 .painted_bounds
                 .lock()
@@ -1816,7 +1877,10 @@ impl TerminalView {
             ..Default::default()
         };
         let (cell_width, line_height) = self.cell_metrics(window, &font, px(self.style.font_size));
-        let x = position.x - bounds.origin.x - px(self.style.padding);
+        let x = position.x
+            - bounds.origin.x
+            - px(self.style.padding)
+            - self.timestamp_width(cell_width);
         let y = position.y - bounds.origin.y - px(self.style.padding);
         if x < px(0.0) || y < px(0.0) {
             return None;
@@ -2581,7 +2645,11 @@ impl EntityInputHandler for TerminalView {
         // immediately after the inline preedit.
         let advance = cell_width * self.ime_preedit.chars().count() as f32;
         let origin = gpui::point(
-            element_bounds.origin.x + padding + cell_width * frame.cursor.col as f32 + advance,
+            element_bounds.origin.x
+                + padding
+                + self.timestamp_width(cell_width)
+                + cell_width * frame.cursor.col as f32
+                + advance,
             element_bounds.origin.y + padding + line_height * frame.cursor.row as f32,
         );
         Some(Bounds::new(origin, gpui::size(cell_width, line_height)))
@@ -2632,6 +2700,7 @@ impl Render for TerminalView {
         let font_size = px(self.style.font_size);
         let padding = px(self.style.padding);
         let (cell_width, line_height) = self.cell_metrics(window, &font, font_size);
+        let timestamp_width = self.timestamp_width(cell_width);
 
         // The paint probe writes the measured bounds into the mutex instead of
         // updating the view mid-paint; consume it here so the grid resize (and
@@ -2644,7 +2713,13 @@ impl Render for TerminalView {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some((bounds, cell_w, line_h)) = pending {
-            let (cols, rows) = grid_size(bounds, px(cell_w), px(line_h), padding);
+            let (cols, rows) = grid_size_with_left_inset(
+                bounds,
+                px(cell_w),
+                px(line_h),
+                padding,
+                self.timestamp_width(px(cell_w)),
+            );
             self.apply_bounds(bounds, cols, rows, cell_w, line_h);
         }
 
@@ -2673,6 +2748,17 @@ impl Render for TerminalView {
                 .suggestion
                 .as_ref()
                 .map(|suggestion| suggestion.suffix().to_string()),
+            timestamps: if self.timestamps_visible {
+                frame
+                    .row_timestamps
+                    .iter()
+                    .map(|timestamp| timestamp.map(format_line_timestamp))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            timestamp_width,
+            timestamp_font_size: font_size * TIMESTAMP_FONT_SCALE,
         };
 
         // A thin scrollback thumb on the right edge. Full-screen programs and
@@ -2809,11 +2895,12 @@ impl Render for TerminalView {
                                     return;
                                 };
                                 let _ = view.update(cx, |this, _cx| {
-                                    let (cols, rows) = grid_size(
+                                    let (cols, rows) = grid_size_with_left_inset(
                                         bounds,
                                         px(cell_width),
                                         px(line_height),
                                         px(this.style.padding),
+                                        this.timestamp_width(px(cell_width)),
                                     );
                                     this.apply_bounds(bounds, cols, rows, cell_width, line_height);
                                 });
@@ -2969,6 +3056,11 @@ impl Render for TerminalView {
                 )
             })
     }
+}
+
+fn format_line_timestamp(timestamp: std::time::SystemTime) -> SharedString {
+    let local: DateTime<Local> = timestamp.into();
+    SharedString::from(local.format("%H:%M:%S%.3f").to_string())
 }
 
 fn translate_mouse_button(button: gpui::MouseButton) -> Option<cob_term_core::MouseButton> {
@@ -3235,6 +3327,14 @@ fn agent_owns_screen(meta: &SessionMeta) -> bool {
         || evidence.visible_blocker
         || evidence.visible_working
         || evidence.integration.is_some()
+}
+
+fn line_timestamps_can_show(
+    enabled: bool,
+    alternate_screen: bool,
+    agent_owns_screen: bool,
+) -> bool {
+    enabled && !alternate_screen && !agent_owns_screen
 }
 
 /// Whether a command below the shell is consuming terminal input.
@@ -3524,7 +3624,16 @@ mod tests {
             selection_action: TerminalSelectionAction::CopyAndClear,
             right_click_action: TerminalRightClickAction::Paste,
             middle_click_action: TerminalMiddleClickAction::None,
+            line_timestamps: false,
         }
+    }
+
+    #[test]
+    fn timestamps_hide_for_agent_and_alternate_screen_views() {
+        assert!(line_timestamps_can_show(true, false, false));
+        assert!(!line_timestamps_can_show(false, false, false));
+        assert!(!line_timestamps_can_show(true, true, false));
+        assert!(!line_timestamps_can_show(true, false, true));
     }
 
     #[test]

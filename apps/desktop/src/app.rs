@@ -79,6 +79,7 @@ use crate::layout_store::{
     WorkspaceLayout,
 };
 use crate::palette::terminal_palette;
+use crate::pane_dock::{PaneDockContent, PaneDockLab, PaneDockSeed, PaneDockSnapshot};
 use crate::pane_frame::{PaneDrag, PaneFrame};
 use crate::prefs::{self, Prefs};
 use crate::remote::{RemoteWindow, SshFormAuth, SshFormData, expand_remote_tilde};
@@ -3750,6 +3751,8 @@ pub struct DeckApp {
     /// only events from the window that owns it.
     window_id: WindowId,
     tool_panels: Vec<Entity<ToolPanel>>,
+    /// Experimental Dock-backed pane areas, keyed by host/workspace/tab.
+    pane_docks: HashMap<String, Entity<PaneDockLab>>,
     /// The right panel's visible tab. Runtime-only; the panel always opens on
     /// FILES.
     tool_tab: ToolKind,
@@ -5166,6 +5169,7 @@ impl DeckApp {
             root_focus: cx.focus_handle(),
             window_id: window.window_handle().window_id(),
             tool_panels: Vec::new(),
+            pane_docks: HashMap::new(),
             tool_tab: ToolKind::Files,
             tool_width: layouts.tool.width,
             tool_visible: layouts.tool.visible,
@@ -6670,9 +6674,28 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalPane> {
+        let line_timestamps = cx.global::<Prefs>().default_terminal_line_timestamps;
+        Self::install_local_terminal_with_line_timestamps(
+            space,
+            pane_id,
+            cwd,
+            line_timestamps,
+            window,
+            cx,
+        )
+    }
+
+    fn install_local_terminal_with_line_timestamps(
+        space: &mut Space,
+        pane_id: String,
+        cwd: PathBuf,
+        line_timestamps: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalPane> {
         let palette = terminal_palette(cx);
         let font_size = px(prefs::terminal_size(cx));
-        let pane = cx.new(|cx| TerminalPane::new(cx, cwd, font_size, palette));
+        let pane = cx.new(|cx| TerminalPane::new(cx, cwd, font_size, palette, line_timestamps));
         Self::add_terminal_item(space, pane_id, pane.clone(), window, cx);
         pane
     }
@@ -6688,13 +6711,45 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalPane> {
+        let line_timestamps = cx.global::<Prefs>().default_terminal_line_timestamps;
+        Self::install_remote_terminal_with_line_timestamps(
+            space,
+            pane_id,
+            config,
+            start_dir,
+            session,
+            line_timestamps,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_remote_terminal_with_line_timestamps(
+        space: &mut Space,
+        pane_id: String,
+        config: SshConfig,
+        start_dir: Option<String>,
+        session: Option<SshSession>,
+        line_timestamps: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalPane> {
         let palette = terminal_palette(cx);
         let font_size = px(prefs::terminal_size(cx));
         let pane = cx.new(|cx| match session {
             Some(session) => TerminalPane::from_remote_session(
-                cx, config, start_dir, session, font_size, palette,
+                cx,
+                config,
+                start_dir,
+                session,
+                font_size,
+                palette,
+                line_timestamps,
             ),
-            None => TerminalPane::new_remote(cx, config, start_dir, font_size, palette),
+            None => {
+                TerminalPane::new_remote(cx, config, start_dir, font_size, palette, line_timestamps)
+            }
         });
         Self::add_terminal_item(space, pane_id, pane.clone(), window, cx);
         pane
@@ -6937,10 +6992,14 @@ impl DeckApp {
                         continue;
                     };
                     let record = match &pane.kind {
-                        PaneKind::Terminal(terminal) => PaneRecord::terminal(
-                            terminal.read(cx).title().to_string(),
-                            terminal.read(cx).cwd_display(),
-                        ),
+                        PaneKind::Terminal(terminal) => {
+                            let terminal = terminal.read(cx);
+                            PaneRecord::terminal(
+                                terminal.title().to_string(),
+                                terminal.cwd_display(),
+                            )
+                            .with_line_timestamps(terminal.line_timestamps())
+                        }
                         PaneKind::Editor(editor) => {
                             let editor = editor.read(cx);
                             if editor.is_external() {
@@ -12107,6 +12166,7 @@ fn master_record_restore(
     window: &mut Window,
     cx: &mut Context<DeckApp>,
 ) {
+    let show_line_timestamps = record.show_line_timestamps;
     if let Some(config) = remote_config {
         match record.kind {
             PersistedPaneKind::Editor if record.path.is_some() => {
@@ -12138,12 +12198,13 @@ fn master_record_restore(
             .or_else(|| space.remote_root.clone());
         let title = record.title.clone();
         let session = pending.take();
-        let pane = DeckApp::install_remote_terminal(
+        let pane = DeckApp::install_remote_terminal_with_line_timestamps(
             space,
             pane_id.to_string(),
             config,
             start,
             session,
+            show_line_timestamps,
             window,
             cx,
         );
@@ -12193,7 +12254,14 @@ fn master_record_restore(
         .filter(|path| path.is_dir())
         .unwrap_or_else(|| space.root.clone());
     let title = record.title;
-    let pane = DeckApp::install_local_terminal(space, pane_id.to_string(), cwd, window, cx);
+    let pane = DeckApp::install_local_terminal_with_line_timestamps(
+        space,
+        pane_id.to_string(),
+        cwd,
+        show_line_timestamps,
+        window,
+        cx,
+    );
     if !title.is_empty() {
         pane.update(cx, |pane, cx| pane.rename(title, cx));
     }
@@ -13859,7 +13927,7 @@ impl DeckApp {
             )
     }
 
-    fn main_area(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn main_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(space) = self.current_space() else {
             return div().flex_1().into_any_element();
         };
@@ -13875,6 +13943,9 @@ impl DeckApp {
                 )
                 .into_any_element();
         };
+        if crate::pane_dock::enabled() {
+            return self.pane_dock_area(window, cx);
+        }
         if let Some(pane_id) = tab.zoomed_pane() {
             self.render_pane(tab.id.as_str(), pane_id, cx)
         } else if let Some(root) = &tab.root {
@@ -13882,6 +13953,141 @@ impl DeckApp {
         } else {
             div().flex_1().into_any_element()
         }
+    }
+
+    fn pane_dock_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
+        let active_ws = self.active_ws.clone();
+        let Some(space) = self.current_space() else {
+            return div().flex_1().into_any_element();
+        };
+        let Some(tab) = space.layout.active() else {
+            return div().flex_1().into_any_element();
+        };
+        let tab_id = tab.id.clone();
+        let root = tab.root.clone();
+        let active = tab.active_pane.clone();
+        let seeds = tab
+            .leaves()
+            .into_iter()
+            .map(|pane_id| {
+                let fallback_title = space
+                    .panes
+                    .get(pane_id)
+                    .map(|pane| pane.title(cx))
+                    .unwrap_or_else(|| tr("正在恢复远程文件…").into());
+                let content = match space.panes.get(pane_id).map(|pane| &pane.kind) {
+                    Some(PaneKind::Terminal(pane)) => PaneDockContent::Terminal(pane.clone()),
+                    Some(PaneKind::Editor(pane)) => PaneDockContent::Editor(pane.clone()),
+                    Some(PaneKind::Diff(pane)) => PaneDockContent::Diff(pane.clone()),
+                    None => PaneDockContent::Missing(fallback_title.clone()),
+                };
+                PaneDockSeed::new(pane_id.to_string(), fallback_title, content)
+            })
+            .collect::<Vec<_>>();
+        let snapshot = PaneDockSnapshot {
+            root,
+            active,
+            seeds,
+        };
+        let key = format!("{host_id}:{active_ws}:{tab_id}");
+        let owner = cx.entity().downgrade();
+        let area = if let Some(area) = self.pane_docks.get(&key).cloned() {
+            area
+        } else {
+            let created = cx.new(|cx| {
+                PaneDockLab::new(
+                    owner,
+                    SharedString::from(format!("cobdeck-pane-dock-{key}")),
+                    tab_id.clone(),
+                    snapshot.clone(),
+                    window,
+                    cx,
+                )
+            });
+            self.pane_docks.insert(key, created.clone());
+            created
+        };
+        area.update(cx, |area, cx| {
+            area.sync(snapshot, window, cx);
+        });
+        area.into_any_element()
+    }
+
+    pub(crate) fn dock_pane_activated(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        if !space.layout.activate_tab(tab_id) || !space.layout.set_active_pane(tab_id, pane_id) {
+            return;
+        }
+        if let Some(editor) = space.panes.get(pane_id).and_then(PaneItem::editor).cloned() {
+            editor.update(cx, |pane, cx| pane.check_external(window, cx));
+        }
+        self.focus_active_tab(window, cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn dock_pane_split(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        direction: SplitDirection,
+        new_first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.split_pane(tab_id, pane_id, direction, new_first, window, cx);
+    }
+
+    pub(crate) fn dock_pane_toggle_timestamps(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        self.toggle_terminal_line_timestamps(pane_id, cx);
+    }
+
+    pub(crate) fn dock_pane_rename(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_pane(tab_id, pane_id, window, cx);
+        self.begin_rename_pane(pane_id, title, window, cx);
+    }
+
+    pub(crate) fn dock_pane_toggle_zoom(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_pane_zoom(tab_id, pane_id, cx);
+    }
+
+    pub(crate) fn dock_pane_open_workspace(
+        &mut self,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_workspace_at_pane(pane_id, window, cx);
+    }
+
+    pub(crate) fn dock_pane_close(
+        &mut self,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_pane(pane_id, window, cx);
     }
 
     fn render_pane_node(
@@ -14060,6 +14266,10 @@ impl DeckApp {
         let zoomed = tab.zoomed_pane() == Some(pane_id);
         let can_zoom = tab.can_zoom();
         let title = pane.title(cx);
+        let show_line_timestamps = match &pane.kind {
+            PaneKind::Terminal(terminal) => terminal.read(cx).line_timestamps(),
+            PaneKind::Editor(_) | PaneKind::Diff(_) => false,
+        };
         let content = match &pane.kind {
             PaneKind::Terminal(terminal) => terminal.clone().into_any_element(),
             PaneKind::Editor(editor) => editor.clone().into_any_element(),
@@ -14103,6 +14313,7 @@ impl DeckApp {
                     let menu_split_right = menu_app.clone();
                     let menu_split_down = menu_app.clone();
                     let menu_zoom = menu_app.clone();
+                    let menu_timestamps = menu_app.clone();
                     let menu_close = menu_app;
                     let menu_tab = tab_id.to_string();
                     let menu_pane = pane_id.to_string();
@@ -14120,6 +14331,8 @@ impl DeckApp {
                         let zoom_app = menu_zoom.clone();
                         let zoom_tab = menu_tab.clone();
                         let zoom_pane = menu_pane.clone();
+                        let timestamps_app = menu_timestamps.clone();
+                        let timestamps_pane = menu_pane.clone();
                         let close_app = menu_close.clone();
                         let close_pane = menu_pane.clone();
                         menu.item(
@@ -14133,6 +14346,16 @@ impl DeckApp {
                                             window,
                                             cx,
                                         );
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(tr("显示行时间"))
+                                .icon(IconName::Clock)
+                                .checked(show_line_timestamps)
+                                .on_click(move |_, _, cx| {
+                                    let _ = timestamps_app.update(cx, |this, cx| {
+                                        this.toggle_terminal_line_timestamps(&timestamps_pane, cx);
                                     });
                                 }),
                         )
@@ -14349,6 +14572,22 @@ impl DeckApp {
                     })),
             )
             .into_any_element()
+    }
+
+    fn toggle_terminal_line_timestamps(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let terminal = self
+            .current_space()
+            .and_then(|space| space.panes.get(pane_id))
+            .and_then(PaneItem::terminal)
+            .cloned();
+        let Some(terminal) = terminal else {
+            return;
+        };
+        let show = terminal.read(cx).line_timestamps();
+        if terminal.update(cx, |terminal, cx| terminal.set_line_timestamps(!show, cx)) {
+            self.persist_layouts(cx);
+            cx.notify();
+        }
     }
 
     fn toggle_pane_zoom(&mut self, tab_id: &str, pane_id: &str, cx: &mut Context<Self>) {
@@ -15776,6 +16015,18 @@ fn settings_view(
                             ),
                         )
                         .description(tr("只影响终端网格")),
+                        SettingItem::new(
+                            tr("新建终端默认显示时间"),
+                            SettingField::switch(
+                                |cx| cx.global::<Prefs>().default_terminal_line_timestamps,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| {
+                                        prefs.default_terminal_line_timestamps = value;
+                                    });
+                                },
+                            ),
+                        )
+                        .description(tr("只影响之后新建的终端；可在标题栏右键菜单单独切换")),
                     ]),
                 ),
         )
