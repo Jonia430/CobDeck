@@ -10,12 +10,13 @@
 //! deliberately not reproduced here (see `docs/1.0-REFACTOR.md`, P5). If the
 //! native component is not enough, those actions can be added back later.
 
-use std::{ops::Range, time::Duration};
+use std::{cell::Cell, ops::Range, rc::Rc, time::Duration};
 
 use cob_git::{FileDiff, GitRepo};
 use cob_gitcmd::{PathPlatform, show_file};
 use cob_remote::{RemoteFs, RemoteFsError};
 use cob_ssh::SshControl;
+use gpui_kit::base::AutoScroll;
 use gpui_kit::component::diff::{
     Diff, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
 };
@@ -30,8 +31,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Entity, Focusable as _, IntoElement, Render, SharedString, Subscription,
-    Window, div, px,
+    AnyElement, AnyWindowHandle, Bounds, Context, Entity, Focusable as _, InputEvent as _,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
+    ScrollDelta, ScrollEvent, SharedString, Subscription, Window, canvas, div, px,
 };
 
 use crate::backend::Backend;
@@ -40,6 +42,17 @@ use crate::prefs::{self, DiffViewMode, Prefs};
 use crate::runtime;
 
 const REMOTE_DIFF_LIMIT: usize = 2 * 1024 * 1024;
+const SELECTION_SCROLL_EDGE: Pixels = px(16.0);
+const SELECTION_SCROLL_RAMP: Pixels = px(80.0);
+const SELECTION_SCROLL_MIN_STEP: Pixels = px(12.0);
+const SELECTION_SCROLL_MAX_STEP: Pixels = px(64.0);
+
+#[derive(Clone, Copy)]
+struct DiffSelectionDrag {
+    position: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    window: AnyWindowHandle,
+}
 
 fn kit_diff_mode(mode: DiffViewMode) -> DiffMode {
     match mode {
@@ -88,6 +101,14 @@ pub struct DiffPane {
     find_open: bool,
     find_matches: Vec<DiffMatch>,
     find_index: usize,
+    /// The code viewport, recorded by a transparent canvas used only for
+    /// pointer tracking. Toolbar and find-bar bounds must not start scrolling.
+    diff_viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// A left-button drag that began inside the code viewport.
+    selection_drag: Option<DiffSelectionDrag>,
+    /// KIT's selection mask consumes the synthetic wheel in its capture phase,
+    /// so the app pairs each wheel step with a held-pointer move.
+    selection_auto_scroll: AutoScroll,
     _find_sub: Subscription,
 }
 
@@ -132,6 +153,9 @@ impl DiffPane {
             find_open: false,
             find_matches: Vec::new(),
             find_index: 0,
+            diff_viewport: Rc::new(Cell::new(None)),
+            selection_drag: None,
+            selection_auto_scroll: AutoScroll::default(),
             _find_sub: find_sub,
         };
         this.load(cx);
@@ -263,6 +287,7 @@ impl DiffPane {
     /// Reload the patch from disk. Cheap enough to run on the UI thread for
     /// the local backend: it is one `git diff` plus parsing.
     pub(crate) fn load(&mut self, cx: &mut Context<Self>) {
+        self.stop_selection_auto_scroll();
         self.error = None;
         self.empty = false;
         self.state = None;
@@ -332,6 +357,106 @@ impl DiffPane {
         })
         .detach();
         cx.notify();
+    }
+
+    fn begin_selection_drag(
+        &mut self,
+        position: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.diff_viewport.get() else {
+            return;
+        };
+        // Leave the bottom and right scrollbar lanes to their own gestures.
+        const SCROLLBAR_GUARD: Pixels = px(12.0);
+        if !bounds.contains(&position)
+            || position.y >= bounds.bottom() - SCROLLBAR_GUARD
+            || position.x >= bounds.right() - SCROLLBAR_GUARD
+        {
+            return;
+        }
+        self.selection_auto_scroll.stop();
+        self.selection_drag = Some(DiffSelectionDrag {
+            position,
+            bounds,
+            window: window.window_handle(),
+        });
+        cx.notify();
+    }
+
+    fn update_selection_drag(
+        &mut self,
+        position: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.diff_viewport.get() else {
+            self.stop_selection_auto_scroll();
+            return;
+        };
+        let Some(drag) = self.selection_drag.as_mut() else {
+            return;
+        };
+        drag.position = position;
+        drag.bounds = bounds;
+        drag.window = window.window_handle();
+
+        let delta = horizontal_selection_autoscroll_delta(position.x, bounds);
+        self.selection_auto_scroll
+            .set(delta, cx, |delta, this, cx| {
+                let Some(drag) = this.selection_drag else {
+                    this.selection_auto_scroll.stop();
+                    return;
+                };
+                const HIT_TEST_INSET: Pixels = px(1.0);
+                let position = Point {
+                    x: drag.position.x.clamp(
+                        drag.bounds.left() + HIT_TEST_INSET,
+                        drag.bounds.right() - HIT_TEST_INSET,
+                    ),
+                    y: drag.position.y.clamp(
+                        drag.bounds.top() + HIT_TEST_INSET,
+                        drag.bounds.bottom() - HIT_TEST_INSET,
+                    ),
+                };
+                let window = drag.window;
+                cx.defer(move |cx| {
+                    _ = window.update(cx, |_, window, cx| {
+                        // Move the held cursor over the previous frame's visible
+                        // text before scrolling; the mask stops the wheel before
+                        // its bubble listeners, so the wheel alone cannot extend
+                        // the selection.
+                        window.dispatch_event(
+                            MouseMoveEvent {
+                                position,
+                                pressed_button: Some(MouseButton::Left),
+                                ..Default::default()
+                            }
+                            .to_platform_input(),
+                            cx,
+                        );
+                        window.dispatch_event(
+                            ScrollEvent {
+                                position,
+                                delta: ScrollDelta::Pixels(Point {
+                                    x: -delta,
+                                    y: px(0.0),
+                                }),
+                                ..Default::default()
+                            }
+                            .to_platform_input(),
+                            cx,
+                        );
+                    });
+                });
+            });
+        cx.notify();
+    }
+
+    fn stop_selection_auto_scroll(&mut self) {
+        self.selection_auto_scroll.stop();
+        self.selection_drag = None;
     }
 
     fn apply_diff(&mut self, diff: Option<FileDiff>, cx: &mut Context<Self>) {
@@ -738,6 +863,30 @@ fn next_match_index(current: usize, count: usize, backward: bool) -> Option<usiz
     })
 }
 
+fn horizontal_selection_autoscroll_delta(
+    pointer_x: Pixels,
+    bounds: Bounds<Pixels>,
+) -> Option<Pixels> {
+    let left_trigger = bounds.left() + SELECTION_SCROLL_EDGE;
+    let right_trigger = bounds.right() - SELECTION_SCROLL_EDGE;
+    let ramp = SELECTION_SCROLL_EDGE + SELECTION_SCROLL_RAMP;
+    if pointer_x > right_trigger {
+        let intensity = ((pointer_x - right_trigger) / ramp).min(1.0);
+        Some(
+            SELECTION_SCROLL_MIN_STEP
+                + intensity * (SELECTION_SCROLL_MAX_STEP - SELECTION_SCROLL_MIN_STEP),
+        )
+    } else if pointer_x < left_trigger {
+        let intensity = ((left_trigger - pointer_x) / ramp).min(1.0);
+        Some(
+            -(SELECTION_SCROLL_MIN_STEP
+                + intensity * (SELECTION_SCROLL_MAX_STEP - SELECTION_SCROLL_MIN_STEP)),
+        )
+    } else {
+        None
+    }
+}
+
 impl Render for DiffPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
@@ -805,13 +954,152 @@ impl Render for DiffPane {
             div().flex_1().into_any_element()
         };
 
-        body.child(div().flex_1().min_h_0().child(content))
+        let viewport_for_layout = self.diff_viewport.clone();
+        let weak_for_drag = cx.entity().downgrade();
+        let viewport_for_drag = self.diff_viewport.clone();
+        let selection_scroll_overlay = div()
+            .debug_selector(|| "v1-diff-selection-autoscroll".into())
+            .absolute()
+            .inset_0()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        viewport_for_layout.set(Some(bounds));
+                    },
+                    move |_, _, window, _| {
+                        let down_weak = weak_for_drag.clone();
+                        let down_viewport = viewport_for_drag.clone();
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                            if phase.capture()
+                                && event.button == MouseButton::Left
+                                && down_viewport
+                                    .get()
+                                    .is_some_and(|bounds| bounds.contains(&event.position))
+                                && let Some(state) = down_weak.upgrade()
+                            {
+                                state.update(cx, |this, cx| {
+                                    this.begin_selection_drag(event.position, window, cx);
+                                });
+                            }
+                        });
+
+                        let move_weak = weak_for_drag.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase.capture()
+                                && event.pressed_button == Some(MouseButton::Left)
+                                && let Some(state) = move_weak.upgrade()
+                            {
+                                state.update(cx, |this, cx| {
+                                    this.update_selection_drag(event.position, window, cx);
+                                });
+                            }
+                        });
+
+                        let up_weak = weak_for_drag;
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase.capture()
+                                && event.button == MouseButton::Left
+                                && let Some(state) = up_weak.upgrade()
+                            {
+                                state.update(cx, |this, _| this.stop_selection_auto_scroll());
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            );
+
+        body.child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(content)
+                .child(selection_scroll_overlay),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use gpui_kit::base::TextSelection;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{ElementId, Modifiers, TestAppContext, VisualTestContext, point};
+
+    struct DiffPaneHarness {
+        pane: Entity<DiffPane>,
+    }
+
+    impl Render for DiffPaneHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.pane.clone())
+        }
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn long_diff_repository() -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("tmp")
+            .join(format!(
+                "diff-selection-autoscroll-{}-{unique}",
+                std::process::id()
+            ));
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "--quiet"]);
+        git(&root, &["config", "user.name", "CobDeck Test"]);
+        git(&root, &["config", "user.email", "test@cobdeck.invalid"]);
+
+        let prefix = "0123456789abcdef";
+        let old = format!("{}old\n", prefix.repeat(160));
+        let new = format!("{}new\n", prefix.repeat(160));
+        fs::write(root.join("long.txt"), old).unwrap();
+        git(&root, &["add", "long.txt"]);
+        git(&root, &["commit", "--quiet", "-m", "baseline"]);
+        fs::write(root.join("long.txt"), new).unwrap();
+        root
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+    }
+
+    fn source_lefts(cx: &mut VisualTestContext) -> Vec<Pixels> {
+        cx.update(|window, _| {
+            gpui_kit::base::test_support::find_all(window, &[], &ElementId::from("source"))
+                .into_iter()
+                .map(|source| source.bounds().left())
+                .collect()
+        })
+    }
 
     #[test]
     fn preference_mode_maps_to_each_kit_diff_layout() {
@@ -822,6 +1110,131 @@ mod tests {
             DiffViewMode::Unified
         );
         assert_eq!(preference_diff_mode(DiffMode::Split), DiffViewMode::Split);
+    }
+
+    #[test]
+    fn horizontal_selection_autoscroll_ramps_only_near_visible_edges() {
+        let bounds = Bounds::from_corners(
+            Point {
+                x: px(10.0),
+                y: px(20.0),
+            },
+            Point {
+                x: px(210.0),
+                y: px(120.0),
+            },
+        );
+        assert_eq!(
+            horizontal_selection_autoscroll_delta(px(110.0), bounds),
+            None
+        );
+
+        let inside_right = horizontal_selection_autoscroll_delta(px(200.0), bounds).unwrap();
+        let beyond_right = horizontal_selection_autoscroll_delta(px(400.0), bounds).unwrap();
+        assert!(inside_right > px(0.0));
+        assert_eq!(beyond_right, SELECTION_SCROLL_MAX_STEP);
+        assert!(beyond_right > inside_right);
+
+        let beyond_left = horizontal_selection_autoscroll_delta(px(-100.0), bounds).unwrap();
+        assert_eq!(beyond_left, -SELECTION_SCROLL_MAX_STEP);
+    }
+
+    #[gpui_kit::test]
+    fn dragging_a_diff_selection_past_the_right_edge_scrolls_and_extends(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            prefs::install(cx);
+        });
+        let root = long_diff_repository();
+        let backend = Backend::local(&root).unwrap();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let pane = cx
+                .new(|cx| DiffPane::new(backend, "long.txt".to_string(), None, false, window, cx));
+            let harness = cx.new(|_| DiffPaneHarness { pane });
+            gpui_kit::base::Root::new(harness, window, cx)
+        });
+        for _ in 0..4 {
+            draw(cx);
+        }
+
+        let body = cx
+            .debug_bounds("v1-diff-selection-autoscroll")
+            .expect("the diff viewport is painted");
+        let source = cx
+            .update(|window, _| {
+                gpui_kit::base::test_support::find_all(window, &[], &ElementId::from("source"))
+                    .into_iter()
+                    .map(|source| source.bounds())
+                    .find(|bounds| bounds.size.width > px(1000.0))
+            })
+            .expect("the long source line is painted");
+        let before = source_lefts(cx);
+        let start = point(source.left() + px(4.0), source.center().y);
+        let edge = point(body.right() - px(2.0), source.center().y);
+
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: start,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: edge,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+        });
+        draw(cx);
+        let initially_selected = cx.update(|window, cx| TextSelection::selected_text(window, cx));
+        assert!(
+            !initially_selected.is_empty(),
+            "no selection from {start:?} to {edge:?}; source={source:?}, body={body:?}"
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(240));
+        cx.run_until_parked();
+        draw(cx);
+
+        let after = source_lefts(cx);
+        assert!(
+            before
+                .iter()
+                .zip(&after)
+                .any(|(before, after)| after < before),
+            "the held selection must scroll the code: {before:?} -> {after:?}"
+        );
+        let selected = cx.update(|window, cx| TextSelection::selected_text(window, cx));
+        assert!(
+            selected.len() > initially_selected.len(),
+            "the selection must extend into revealed text: {} -> {} bytes",
+            initially_selected.len(),
+            selected.len()
+        );
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: edge,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+        });
     }
 
     #[test]
