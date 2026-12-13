@@ -367,6 +367,7 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
             .flex_1()
             .gap_1()
             .overflow_hidden();
+        let multiple_tabs = visible.len() > 1;
         for index in visible {
             let panel = &group.panels()[index];
             let Some(handle) = PanelHandle::of(panel) else {
@@ -378,14 +379,16 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
                 .id(("cobdeck-pane-tab", index))
                 .relative()
                 .h_full()
-                .min_w(px(96.0))
-                .max_w(px(260.0))
                 .px_3()
                 .flex()
                 .items_center()
                 .overflow_hidden()
-                .when(selected, |this| this.bg(cx.theme().popover))
-                .when(!selected, |this| {
+                .when(!multiple_tabs, |this| this.flex_1())
+                .when(multiple_tabs, |this| this.min_w(px(96.0)).max_w(px(260.0)))
+                .when(multiple_tabs && selected, |this| {
+                    this.bg(cx.theme().popover)
+                })
+                .when(multiple_tabs && !selected, |this| {
                     this.text_color(cx.theme().muted_foreground)
                 })
                 .child(title)
