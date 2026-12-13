@@ -14242,6 +14242,7 @@ impl DeckApp {
         let search = SearchToolData {
             ws_id: self.active_ws.clone(),
             input: self.search.clone(),
+            query: space.search.query.clone(),
             mode: self.search_mode,
             status: search_status(space, self.search_mode),
             error: space.search.error.clone(),

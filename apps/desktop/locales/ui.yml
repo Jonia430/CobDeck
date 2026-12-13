@@ -1,4 +1,10 @@
 _version: 2
+"折叠文件结果":
+  en: "Collapse file results"
+  zh-CN: "折叠文件结果"
+"展开文件结果":
+  en: "Expand file results"
+  zh-CN: "展开文件结果"
 "自动换行（关闭时支持横向滚动）":
   en: "Soft wrap (off enables horizontal scrolling)"
   zh-CN: "自动换行（关闭时支持横向滚动）"

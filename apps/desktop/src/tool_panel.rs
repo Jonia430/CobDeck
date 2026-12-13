@@ -17,6 +17,7 @@ use gpui_kit::component::{
     label::Label,
     list::{List, ListDelegate, ListItem, ListState},
     menu::{ContextMenuExt as _, PopupMenuItem},
+    scroll::ScrollableElement as _,
     tree::{Tree, TreeEntry, TreeState},
     v_flex,
 };
@@ -162,6 +163,9 @@ fn git_label_rank(label: char) -> u8 {
 pub(crate) struct SearchToolData {
     pub ws_id: String,
     pub input: Entity<InputState>,
+    /// The query these rows belong to. The panel resets per-file folding when
+    /// a new query or mode replaces the previous result set.
+    pub query: String,
     pub mode: SearchMode,
     pub status: SharedString,
     pub error: Option<SharedString>,
@@ -333,6 +337,8 @@ pub struct ToolPanel {
     git_staged_collapsed: bool,
     git_changes_collapsed: bool,
     git_selected_file: Option<GitFileSelection>,
+    search_collapsed_files: HashSet<String>,
+    search_context: Option<(String, SearchMode, String)>,
 }
 
 impl ToolPanel {
@@ -356,6 +362,8 @@ impl ToolPanel {
             git_staged_collapsed: false,
             git_changes_collapsed: false,
             git_selected_file: None,
+            search_collapsed_files: HashSet::new(),
+            search_context: None,
         }
     }
 
@@ -365,6 +373,11 @@ impl ToolPanel {
     }
 
     pub fn set_search(&mut self, data: SearchToolData, cx: &mut Context<Self>) {
+        let context = (data.ws_id.clone(), data.mode, data.query.clone());
+        if self.search_context.as_ref() != Some(&context) {
+            self.search_collapsed_files.clear();
+            self.search_context = Some(context);
+        }
         self.search = Some(data);
         cx.notify();
     }
@@ -390,6 +403,8 @@ impl ToolPanel {
         self.search = None;
         self.git = None;
         self.git_selected_file = None;
+        self.search_collapsed_files.clear();
+        self.search_context = None;
         if let Some(list) = &self.git_commits {
             list.update(cx, |list, cx| {
                 list.delegate_mut().set_commits(Vec::new());
@@ -804,7 +819,7 @@ impl ToolPanel {
             .flex_1()
             .min_h_0()
             .gap_1()
-            .overflow_y_scroll();
+            .overflow_y_scrollbar();
 
         match mode {
             SearchMode::Names => {
@@ -854,6 +869,7 @@ impl ToolPanel {
                     let name = file.name().to_string();
                     let folder = file.folder().to_string();
                     let count = file.hits.len();
+                    let collapsed = self.search_collapsed_files.contains(&file.path);
                     results = results.child(
                         v_flex()
                             .id(("v1-search-file", file_ix))
@@ -861,21 +877,75 @@ impl ToolPanel {
                             .pt_2()
                             .gap_0p5()
                             .child(
-                                Label::new(if folder.is_empty() {
-                                    name.clone()
-                                } else {
-                                    format!("{folder}/{name}")
-                                })
-                                .text_xs()
-                                .font_semibold(),
-                            )
-                            .child(
-                                Label::new(tr_args(
-                                    "{count} 个匹配",
-                                    &[("count", count.to_string())],
-                                ))
-                                .text_xs()
-                                .text_color(muted),
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "v1-search-file-toggle-{file_ix}"
+                                                    )))
+                                                    .w(px(14.0))
+                                                    .h(px(16.0))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .child(
+                                                        Icon::new(if collapsed {
+                                                            gpui_kit::assets::IconName::ChevronRight
+                                                        } else {
+                                                            gpui_kit::assets::IconName::ChevronDown
+                                                        })
+                                                        .xsmall(),
+                                                    )
+                                                    .on_click(cx.listener({
+                                                        let path = file.path.clone();
+                                                        move |this, _, _, cx| {
+                                                            if !this
+                                                                .search_collapsed_files
+                                                                .remove(&path)
+                                                            {
+                                                                this.search_collapsed_files
+                                                                    .insert(path.clone());
+                                                            }
+                                                            cx.stop_propagation();
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                            )
+                                            .child(
+                                                Label::new(if folder.is_empty() {
+                                                    name.clone()
+                                                } else {
+                                                    format!("{folder}/{name}")
+                                                })
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis(),
+                                            ),
+                                    )
+                                    .children((!collapsed).then(|| {
+                                        Label::new(tr_args(
+                                            "{count} 个匹配",
+                                            &[("count", count.to_string())],
+                                        ))
+                                        .pl(px(16.0))
+                                        .text_xs()
+                                        .text_color(muted)
+                                    })),
                             )
                             .on_click({
                                 // The rows below still need `weak` and
@@ -942,7 +1012,9 @@ impl ToolPanel {
                                 .into_any_element()
                         })
                         .collect();
-                    results = results.child(v_flex().gap_0p5().children(rows));
+                    if !collapsed {
+                        results = results.child(v_flex().gap_0p5().children(rows));
+                    }
                 }
             }
         }
