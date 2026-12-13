@@ -15610,7 +15610,7 @@ fn settings_view(
             SettingPage::new("Agent")
                 .icon(IconName::Bot)
                 .group(
-                    SettingGroup::new().title(tr("状态")).items([
+                    SettingGroup::new().items([
                         SettingItem::new(
                             tr("状态动效"),
                             SettingField::switch(
