@@ -32,7 +32,7 @@ use gpui_kit::component::{
     command::{Command, CommandGroup, CommandItem, CommandState},
     dialog::DialogFooter,
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
-    group_box::{GroupBox, GroupBoxVariants as _},
+    group_box::{GroupBox, GroupBoxVariant, GroupBoxVariants as _},
     h_flex,
     input::{
         Input, InputEvent, InputGroup, InputGroupAddon, InputGroupAddonAlignment, InputGroupButton,
@@ -52,7 +52,6 @@ use gpui_kit::component::{
     sidebar::{
         Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarItem, SidebarMenuItem,
     },
-    switch::Switch,
     tab::{Tab, TabBar},
     tooltip::Tooltip,
     tree::{TreeEvent, TreeItem, TreeState},
@@ -14830,7 +14829,7 @@ impl DeckApp {
                 command
                     .bordered(true)
                     .max_h(px(420.0))
-                    .placeholder(tr("输入命令…"))
+                    .placeholder(tr("搜索命令，或输入文件路径…"))
                     .on_confirm(move |path, window, cx| {
                         if path_offset == 1 && path.section == 0 && path.row == 0 {
                             if let Some(path) = palette_path.clone() {
@@ -15359,6 +15358,24 @@ fn shortcut_item(
     .keywords(["快捷键", "shortcut", action])
 }
 
+fn reset_shortcuts_action(app: WeakEntity<DeckApp>) -> SettingItem {
+    SettingItem::render(move |_, _, _| {
+        let reset_app = app.clone();
+        h_flex().w_full().justify_end().child(
+            Button::new("v1-reset-shortcuts")
+                .ghost()
+                .small()
+                .icon(IconName::RotateCcw)
+                .label(tr("恢复默认"))
+                .on_click(move |_, _, cx| {
+                    prefs::reset_shortcuts(cx);
+                    let _ = reset_app.update(cx, |_, cx| cx.notify());
+                }),
+        )
+    })
+    .keywords(["快捷键", "恢复默认", "reset"])
+}
+
 fn terminal_selection_options() -> Vec<(SharedString, SharedString)> {
     vec![
         (
@@ -15873,18 +15890,12 @@ fn settings_view(
         .page(
             SettingPage::new(tr("快捷键"))
                 .icon(IconName::Command)
-                .title_suffix(move |_, _| {
-                    let app = reset_shortcuts_app.clone();
-                    Button::new("v1-reset-shortcuts")
-                        .outline()
-                        .small()
-                        .label(tr("恢复默认"))
-                        .on_click(move |_, _, cx| {
-                            prefs::reset_shortcuts(cx);
-                            let _ = app.update(cx, |_, cx| cx.notify());
-                        })
-                })
                 .description(tr("点击组合键后重新录制；退格清除，Esc 取消"))
+                .group(
+                    SettingGroup::new()
+                        .variant(GroupBoxVariant::Normal)
+                        .items([reset_shortcuts_action(reset_shortcuts_app.clone())]),
+                )
                 .group(SettingGroup::new().title(tr("全局")).items([
                     shortcut_item(app.clone(), "palette", tr("命令面板"), recording.as_deref()),
                     shortcut_item(app.clone(), "settings", tr("设置"), recording.as_deref()),
@@ -16078,12 +16089,25 @@ fn settings_view(
                 .icon(IconName::RefreshCw)
                 .description(tr("从 GitHub 或 Gitee 检索最新发行版"))
                 .resettable(false)
-                .group(SettingGroup::new().items([software_update_item(
-                    update_check,
-                    update_download,
-                    update_channel_select,
-                    update_app,
-                )])),
+                .group(SettingGroup::new().items([
+                    SettingItem::new(
+                        tr("自动检查更新"),
+                        SettingField::switch(
+                            |cx| cx.global::<Prefs>().auto_check_updates,
+                            |value, cx| {
+                                prefs::update(cx, |prefs| {
+                                    prefs.auto_check_updates = value;
+                                });
+                            },
+                        ),
+                    ),
+                    software_update_item(
+                        update_check,
+                        update_download,
+                        update_channel_select,
+                        update_app,
+                    ),
+                ])),
         )
         .page(
             SettingPage::new(tr("关于"))
@@ -16121,7 +16145,6 @@ fn software_update_item(
             .on_click(move |_, window, cx| {
                 let _ = check_app.update(cx, |this, cx| this.check_updates(window, true, cx));
             });
-        let auto_check_updates = cx.global::<Prefs>().auto_check_updates;
         let update_channel_control = div()
             .w(control_width)
             .flex_shrink_0()
@@ -16173,28 +16196,6 @@ fn software_update_item(
                                 .text_color(cx.theme().muted_foreground),
                         )
                         .child(update_channel_control),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_4()
-                        .child(
-                            Label::new(tr("自动检查更新"))
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            Switch::new("v1-auto-check-updates")
-                                .accessibility_label(tr("自动检查更新"))
-                                .checked(auto_check_updates)
-                                .on_click(|checked: &bool, _, cx| {
-                                    prefs::update(cx, |prefs| {
-                                        prefs.auto_check_updates = *checked;
-                                    });
-                                }),
-                        ),
                 ),
         );
 

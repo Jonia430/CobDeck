@@ -1,19 +1,28 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="256" height="256" role="img" aria-label="CobDeck">
   <!--
-    Simplified CobDeck mark for 16-24 px icon entries.
-    Same pink-to-coral-to-white gradient as the large icon, with the pane
-    divider and status bar removed so the mark stays readable when small.
+    Small-icon source for consumers that request icon-small.svg.
+    Keep the geometry and visual treatment identical to icon.svg so every
+    CobDeck icon entry shares the same rounded frame and mark.
   -->
   <defs>
-    <linearGradient id="edge" gradientUnits="userSpaceOnUse" x1="0" y1="3" x2="0" y2="97">
+    <linearGradient id="edge" gradientUnits="userSpaceOnUse" x1="0" y1="5" x2="0" y2="95">
       <stop offset="0" stop-color="#F040B0"/>
       <stop offset="0.55" stop-color="#FF8E8E"/>
       <stop offset="1" stop-color="#FFFFFF"/>
     </linearGradient>
   </defs>
 
-  <rect x="3" y="3" width="94" height="94" rx="22" fill="#0D1117" stroke="url(#edge)" stroke-width="10"/>
+  <rect x="5" y="5" width="90" height="90" rx="20" fill="#0D1117" stroke="url(#edge)" stroke-width="6"/>
 
-  <polyline points="28,35 46,50 28,65" fill="none" stroke="#FFFFFF" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
-  <line x1="55" y1="65" x2="71" y2="65" stroke="#FFFFFF" stroke-width="12" stroke-linecap="round"/>
+  <!-- Pane divider and status bar: one translucent layer -->
+  <g opacity="0.6">
+    <line x1="73.5" y1="10" x2="73.5" y2="80" stroke="url(#edge)" stroke-width="5" stroke-linecap="round"/>
+    <line x1="10" y1="80" x2="90" y2="80" stroke="url(#edge)" stroke-width="5" stroke-linecap="round"/>
+  </g>
+
+  <!-- Prompt ">" -->
+  <polyline points="30,35 46,50 30,65" fill="none" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Cursor -->
+  <line x1="52" y1="63" x2="66" y2="63" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round"/>
 </svg>
