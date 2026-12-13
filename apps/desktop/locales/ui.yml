@@ -463,6 +463,21 @@ _version: 2
 "命令面板":
   en: "Command palette"
   zh-CN: "命令面板"
+"命令面板中的文件路径目前仅支持本地窗口":
+  en: "File paths in the command palette currently work only in local windows"
+  zh-CN: "命令面板中的文件路径目前仅支持本地窗口"
+"建议":
+  en: "Suggestions"
+  zh-CN: "建议"
+"打开文件：{path}":
+  en: "Open file: {path}"
+  zh-CN: "打开文件：{path}"
+"无法打开文件 {path}：{error}":
+  en: "Could not open file {path}: {error}"
+  zh-CN: "无法打开文件 {path}：{error}"
+"界面":
+  en: "Interface"
+  zh-CN: "界面"
 "命令面板（Ctrl+Shift+P）":
   en: "Command palette (Ctrl+Shift+P)"
   zh-CN: "命令面板（Ctrl+Shift+P）"
@@ -1024,6 +1039,39 @@ _version: 2
 "新建终端默认显示时间":
   en: "Show timestamps by default in new terminals"
   zh-CN: "新建终端默认显示时间"
+"终端字体、字号、行时间与标题栏按钮":
+  en: "Terminal font, size, timestamps and title-bar buttons"
+  zh-CN: "终端字体、字号、行时间与标题栏按钮"
+"终端标题栏按钮":
+  en: "Terminal title-bar buttons"
+  zh-CN: "终端标题栏按钮"
+"选择常驻按钮；放大固定在最左侧，其他按钮可拖动排序":
+  en: "Choose persistent buttons; Zoom stays leftmost and the others can be reordered"
+  zh-CN: "选择常驻按钮；放大固定在最左侧，其他按钮可拖动排序"
+"固定在标题栏最左侧":
+  en: "Pinned to the far left of the title bar"
+  zh-CN: "固定在标题栏最左侧"
+"勾选后常驻；拖动右侧手柄调整顺序":
+  en: "Show persistently when checked; drag the handle to reorder"
+  zh-CN: "勾选后常驻；拖动右侧手柄调整顺序"
+"放大":
+  en: "Zoom"
+  zh-CN: "放大"
+"更多":
+  en: "More"
+  zh-CN: "更多"
+"切换行时间":
+  en: "Toggle line timestamps"
+  zh-CN: "切换行时间"
+"切换窗格缩放":
+  en: "Toggle pane zoom"
+  zh-CN: "切换窗格缩放"
+"打开工作区":
+  en: "Open workspace"
+  zh-CN: "打开工作区"
+"只影响之后新建的终端；可在标题栏菜单单独切换":
+  en: "Only affects terminals opened later; toggle each terminal from its title-bar menu"
+  zh-CN: "只影响之后新建的终端；可在标题栏菜单单独切换"
 "只影响之后新建的终端；可在标题栏右键菜单单独切换":
   en: "Only affects terminals opened later; toggle each terminal from its title-bar context menu"
   zh-CN: "只影响之后新建的终端；可在标题栏右键菜单单独切换"

@@ -84,6 +84,7 @@ use crate::prefs::{self, Prefs};
 use crate::remote::{RemoteWindow, SshFormAuth, SshFormData, expand_remote_tilde};
 use crate::search_model::{ContentFileRow, SearchMode, group_search_hits, hit_count};
 use crate::terminal_pane::{PaneEvent, TerminalPane};
+use crate::terminal_title_buttons::TerminalTitleButtonEditor;
 use crate::tool_panel::{
     FilesGitData, FilesGitFile, FilesToolData, GitToolCommit, GitToolData, GitToolFile,
     SearchToolData, ToolPanel,
@@ -3802,6 +3803,7 @@ pub struct DeckApp {
     update_download_generation: u64,
     /// Shortcut currently waiting for the next chord in Settings.
     recording_shortcut: Option<String>,
+    terminal_title_button_editor: Entity<TerminalTitleButtonEditor>,
     _shortcut_interceptor: Option<Subscription>,
     /// The shell overlay currently shown. Dialogs use gpui-kit's dialog layer;
     /// the command palette is rendered inline so its native `Command` keeps
@@ -5080,6 +5082,7 @@ impl DeckApp {
                 cx,
             )
         });
+        let terminal_title_button_editor = cx.new(|cx| TerminalTitleButtonEditor::new(cx));
         let update_channel_sub = cx.subscribe(
             &update_channel_select,
             |this, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
@@ -5181,6 +5184,7 @@ impl DeckApp {
             update_download: UpdateDownload::Idle,
             update_download_generation: 0,
             recording_shortcut: None,
+            terminal_title_button_editor,
             _shortcut_interceptor: None,
             shell_overlay: None,
             add_ws_open: false,
@@ -13984,15 +13988,6 @@ impl DeckApp {
         self.begin_rename_pane(pane_id, title, window, cx);
     }
 
-    pub(crate) fn dock_pane_toggle_zoom(
-        &mut self,
-        tab_id: &str,
-        pane_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.toggle_pane_zoom(tab_id, pane_id, cx);
-    }
-
     pub(crate) fn dock_pane_close(
         &mut self,
         pane_id: &str,
@@ -14000,6 +13995,15 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         self.close_pane(pane_id, window, cx);
+    }
+
+    pub(crate) fn dock_pane_open_workspace(
+        &mut self,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_workspace_at_pane(pane_id, window, cx);
     }
 
     pub(crate) fn dock_pane_insert_dropped_path(
@@ -14408,6 +14412,7 @@ impl DeckApp {
                 self.update_check.clone(),
                 self.update_channel_select.clone(),
                 self.update_download.clone(),
+                self.terminal_title_button_editor.clone(),
             ))
     }
 
@@ -15218,6 +15223,7 @@ fn settings_view(
     update_check: UpdateCheck,
     update_channel_select: Entity<UpdateChannelSelect>,
     update_download: UpdateDownload,
+    terminal_title_button_editor: Entity<TerminalTitleButtonEditor>,
 ) -> Settings {
     let zh = !crate::i18n::is_english();
     let mut agent_views = agent_views;
@@ -15415,6 +15421,15 @@ fn settings_view(
                             ),
                         )
                         .description(tr("编辑器与 diff 的等宽字号")),
+                    ]),
+                ),
+        )
+        .page(
+            SettingPage::new(tr("终端"))
+                .icon(IconName::SquareTerminal)
+                .description(tr("终端字体、字号、行时间与标题栏按钮"))
+                .group(
+                    SettingGroup::new().items([
                         SettingItem::new(
                             tr("终端字体"),
                             SettingField::dropdown(
@@ -15465,7 +15480,10 @@ fn settings_view(
                                 },
                             ),
                         )
-                        .description(tr("只影响之后新建的终端；可在标题栏右键菜单单独切换")),
+                        .description(tr("只影响之后新建的终端；可在标题栏菜单单独切换")),
+                        SettingItem::render(move |_, _, _| {
+                            terminal_title_button_editor.clone().into_any_element()
+                        }),
                     ]),
                 ),
         )

@@ -6,19 +6,23 @@
 //! drop-indicator and zoom behavior come from the component library.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use cob_layout::{PaneNode, SplitDirection};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
-    BasePanel, DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, DragPanel, NodeId,
-    PaneRef, Panel, PanelControl, PanelEvent, PanelId, PanelStyle, TitleStyle, panel_handle,
+    BasePanel, DockArea, DockAreaRenderer, DockEvent, DockLayout, DockPlacement, DragPanel,
+    DropIndicator, NodeId, PaneRef, Panel, PanelControl, PanelEvent, PanelHandle, PanelId,
+    TabGroup, TabGroupContext, TabGroupRenderer, TitleStyle, panel_handle,
 };
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, label::Label, v_flex};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, label::Label, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, MouseButton,
-    MouseDownEvent, SharedString, Subscription, WeakEntity, Window, div, px, size,
+    AnyElement, AnyView, App, Context, Div, Empty, Entity, EventEmitter, FocusHandle, Focusable,
+    IntoElement, MouseButton, MouseDownEvent, SharedString, Stateful, Subscription, WeakEntity,
+    Window, div, px, size,
 };
 
 use crate::app::DeckApp;
@@ -26,6 +30,7 @@ use crate::diff_pane::DiffPane;
 use crate::editor::EditorPane;
 use crate::file_ops::FileDrag;
 use crate::i18n::tr;
+use crate::prefs::{Prefs, TerminalTitleButton};
 use crate::terminal_pane::TerminalPane;
 
 #[derive(Clone)]
@@ -93,6 +98,8 @@ struct DockPanePanel {
     content: PaneDockContent,
     focus_handle: FocusHandle,
     source: Option<NodeId>,
+    group: Option<WeakEntity<TabGroup>>,
+    zoomed: bool,
     _observed: Option<Subscription>,
 }
 
@@ -103,6 +110,7 @@ struct PaneDockDragGhost {
 #[derive(Clone)]
 struct PaneMenuActions {
     owner: WeakEntity<DeckApp>,
+    group: Option<WeakEntity<TabGroup>>,
     tab_id: String,
     pane_id: String,
     title: SharedString,
@@ -113,6 +121,7 @@ impl PaneMenuActions {
     fn new(panel: &DockPanePanel, cx: &App) -> Self {
         Self {
             owner: panel.owner.clone(),
+            group: panel.group.clone(),
             tab_id: panel.tab_id.clone(),
             pane_id: panel.pane_id.clone(),
             title: panel.display_title(cx),
@@ -127,7 +136,7 @@ impl PaneMenuActions {
         &self,
         menu: PopupMenu,
         include_zoom: bool,
-        _: &mut Window,
+        _window: &mut Window,
         _: &mut App,
     ) -> PopupMenu {
         let menu = menu
@@ -202,6 +211,19 @@ impl PaneMenuActions {
                             });
                         }
                     }),
+            )
+            .item(
+                PopupMenuItem::new(tr("打开工作区"))
+                    .icon(IconName::FolderOpen)
+                    .on_click({
+                        let owner = self.owner.clone();
+                        let pane_id = self.pane_id.clone();
+                        move |_, window, cx| {
+                            let _ = owner.update(cx, |app, cx| {
+                                app.dock_pane_open_workspace(&pane_id, window, cx);
+                            });
+                        }
+                    }),
             );
 
         let menu = if include_zoom {
@@ -209,13 +231,13 @@ impl PaneMenuActions {
                 PopupMenuItem::new(tr("切换窗格缩放"))
                     .icon(IconName::Maximize2)
                     .on_click({
-                        let owner = self.owner.clone();
-                        let tab_id = self.tab_id.clone();
-                        let pane_id = self.pane_id.clone();
-                        move |_, _, cx| {
-                            let _ = owner.update(cx, |app, cx| {
-                                app.dock_pane_toggle_zoom(&tab_id, &pane_id, cx);
-                            });
+                        let group = self.group.clone();
+                        move |_, window, cx| {
+                            if let Some(group) = group.as_ref() {
+                                let _ = group.update(cx, |group, cx| {
+                                    group.toggle_zoom(window, cx);
+                                });
+                            }
                         }
                     }),
             )
@@ -258,6 +280,191 @@ impl Render for PaneDockDragGhost {
     }
 }
 
+struct CobDeckDockRenderer;
+
+impl DockAreaRenderer for CobDeckDockRenderer {
+    fn frame(&self, _: &mut Window, _: &mut App) -> Stateful<Div> {
+        div()
+            .id("cobdeck-pane-dock")
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_hidden()
+    }
+
+    fn tab_group_renderer(&self) -> Rc<dyn TabGroupRenderer> {
+        Rc::new(CobDeckTabGroupRenderer)
+    }
+}
+
+struct CobDeckTabGroupRenderer;
+
+impl TabGroupRenderer for CobDeckTabGroupRenderer {
+    fn frame(&self, _: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
+        div()
+            .id("cobdeck-pane-group")
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .overflow_hidden()
+    }
+
+    fn content_frame(&self, _: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
+        div()
+            .id("cobdeck-pane-group-content")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+    }
+
+    fn render_tab_bar(
+        &self,
+        group: &TabGroupContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let visible = group
+            .panels()
+            .iter()
+            .enumerate()
+            .filter(|(_, panel)| panel.visible(cx))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let Some(active_index) = visible
+            .iter()
+            .copied()
+            .find(|index| *index == group.active_ix())
+            .or_else(|| visible.first().copied())
+        else {
+            return Empty.into_any_element();
+        };
+        let active_handle = PanelHandle::of(&group.panels()[active_index]).cloned();
+        let buttons = active_handle
+            .as_ref()
+            .and_then(|handle| handle.toolbar_buttons(window, cx))
+            .unwrap_or_default();
+        let menu_handle = active_handle.clone();
+        let menu_button = Button::new("cobdeck-pane-menu")
+            .icon(IconName::Ellipsis)
+            .tooltip(tr("更多"))
+            .ghost()
+            .xsmall()
+            .tab_stop(false)
+            .dropdown_menu(move |menu, window, cx| {
+                if let Some(handle) = menu_handle.as_ref() {
+                    handle.dropdown_menu(menu, window, cx)
+                } else {
+                    menu
+                }
+            });
+
+        let mut title_row = h_flex()
+            .h_full()
+            .min_w_0()
+            .flex_1()
+            .gap_1()
+            .overflow_hidden();
+        for index in visible {
+            let panel = &group.panels()[index];
+            let Some(handle) = PanelHandle::of(panel) else {
+                continue;
+            };
+            let selected = index == active_index;
+            let title = handle.title(window, cx);
+            let tab = div()
+                .id(("cobdeck-pane-tab", index))
+                .relative()
+                .h_full()
+                .min_w(px(96.0))
+                .max_w(px(260.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .when(selected, |this| this.bg(cx.theme().popover))
+                .when(!selected, |this| {
+                    this.text_color(cx.theme().muted_foreground)
+                })
+                .child(title)
+                .on_click({
+                    let group = group.clone();
+                    move |_, window, cx| {
+                        group.select_tab(index, window, cx);
+                    }
+                })
+                .when(group.is_droppable(), |this| {
+                    this.drag_over::<DragPanel>(|this, _, _, cx| {
+                        this.bg(cx.theme().tokens.secondary_hover)
+                    })
+                    .on_drop({
+                        let group = group.clone();
+                        move |drag: &DragPanel, window, cx| {
+                            group.drop_panel(drag.clone(), Some(index), true, window, cx);
+                        }
+                    })
+                });
+            title_row = title_row.child(tab);
+        }
+
+        h_flex()
+            .id("cobdeck-pane-title-bar")
+            .h(px(30.0))
+            .flex_shrink_0()
+            .items_center()
+            .bg(cx.theme().tab_bar)
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(title_row)
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .children(
+                        buttons
+                            .into_iter()
+                            .map(|button| button.ghost().xsmall().tab_stop(false)),
+                    )
+                    .child(menu_button),
+            )
+            .into_any_element()
+    }
+
+    fn render_active_panel(
+        &self,
+        panel: AnyView,
+        _: &TabGroupContext,
+        _: &mut Window,
+        _: &mut App,
+    ) -> AnyElement {
+        div().size_full().child(panel).into_any_element()
+    }
+
+    fn render_drop_indicator(
+        &self,
+        indicator: DropIndicator,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let bounds = indicator.to();
+        Some(
+            div()
+                .absolute()
+                .left(bounds.origin().x)
+                .top(bounds.origin().y)
+                .w(bounds.size().width)
+                .h(bounds.size().height)
+                .rounded(cx.theme().radius_lg)
+                .border_1()
+                .border_color(cx.theme().primary)
+                .bg(cx.theme().primary.opacity(0.16))
+                .into_any_element(),
+        )
+    }
+}
+
 impl DockPanePanel {
     fn new(
         owner: WeakEntity<DeckApp>,
@@ -280,6 +487,8 @@ impl DockPanePanel {
             content: seed.content,
             focus_handle,
             source: None,
+            group: None,
+            zoomed: false,
             _observed: observed,
         }
     }
@@ -323,6 +532,15 @@ impl BasePanel for DockPanePanel {
                 app.dock_pane_activated(&tab_id, &pane_id, window, cx);
             });
         });
+    }
+
+    fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.zoomed = zoomed;
+        cx.notify();
+    }
+
+    fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, _: &mut Context<Self>) {
+        self.group = Some(group);
     }
 }
 
@@ -387,17 +605,180 @@ impl Panel for DockPanePanel {
             .then(|| Label::new("●").text_xs().text_color(cx.theme().warning))
     }
 
+    fn toolbar_buttons(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<Vec<Button>> {
+        let configured = cx.global::<Prefs>().terminal_title_buttons.clone();
+        let owner = self.owner.clone();
+        let tab_id = self.tab_id.clone();
+        let pane_id = self.pane_id.clone();
+        let is_terminal = self.content.terminal().is_some();
+        let mut buttons = Vec::new();
+
+        for button in configured {
+            match button {
+                TerminalTitleButton::Zoom => {
+                    let group = self.group.clone();
+                    buttons.push(
+                        Button::new(SharedString::from(format!(
+                            "terminal-title-zoom-{}",
+                            self.pane_id
+                        )))
+                        .icon(if self.zoomed {
+                            IconName::Minimize2
+                        } else {
+                            IconName::Maximize2
+                        })
+                        .tooltip(if self.zoomed {
+                            tr("还原窗格")
+                        } else {
+                            tr("最大化窗格")
+                        })
+                        .ghost()
+                        .xsmall()
+                        .tab_stop(false)
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(group) = group.as_ref() {
+                                let _ = group.update(cx, |group, cx| {
+                                    group.toggle_zoom(window, cx);
+                                });
+                            }
+                        }),
+                    );
+                }
+                TerminalTitleButton::LineTimestamps if is_terminal => {
+                    let owner = owner.clone();
+                    let pane_id = pane_id.clone();
+                    buttons.push(
+                        Button::new(SharedString::from(format!(
+                            "terminal-title-timestamps-{pane_id}"
+                        )))
+                        .icon(IconName::Clock)
+                        .tooltip(tr("切换行时间"))
+                        .ghost()
+                        .xsmall()
+                        .tab_stop(false)
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = owner.update(cx, |app, cx| {
+                                app.dock_pane_toggle_timestamps(&pane_id, cx);
+                            });
+                        }),
+                    );
+                }
+                TerminalTitleButton::SplitRight => {
+                    let owner = owner.clone();
+                    let tab_id = tab_id.clone();
+                    let pane_id = pane_id.clone();
+                    buttons.push(
+                        Button::new(SharedString::from(format!(
+                            "terminal-title-split-right-{pane_id}"
+                        )))
+                        .icon(IconName::Columns2)
+                        .tooltip(tr("向右分屏"))
+                        .ghost()
+                        .xsmall()
+                        .tab_stop(false)
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = owner.update(cx, |app, cx| {
+                                app.dock_pane_split(
+                                    &tab_id,
+                                    &pane_id,
+                                    SplitDirection::Row,
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                    );
+                }
+                TerminalTitleButton::SplitDown => {
+                    let owner = owner.clone();
+                    let tab_id = tab_id.clone();
+                    let pane_id = pane_id.clone();
+                    buttons.push(
+                        Button::new(SharedString::from(format!(
+                            "terminal-title-split-down-{pane_id}"
+                        )))
+                        .icon(IconName::Rows2)
+                        .tooltip(tr("向下分屏"))
+                        .ghost()
+                        .xsmall()
+                        .tab_stop(false)
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = owner.update(cx, |app, cx| {
+                                app.dock_pane_split(
+                                    &tab_id,
+                                    &pane_id,
+                                    SplitDirection::Column,
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                    );
+                }
+                TerminalTitleButton::OpenWorkspace if is_terminal => {
+                    let owner = owner.clone();
+                    let pane_id = pane_id.clone();
+                    buttons.push(
+                        Button::new(SharedString::from(format!(
+                            "terminal-title-workspace-{pane_id}"
+                        )))
+                        .icon(IconName::FolderOpen)
+                        .tooltip(tr("打开工作区"))
+                        .ghost()
+                        .xsmall()
+                        .tab_stop(false)
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = owner.update(cx, |app, cx| {
+                                app.dock_pane_open_workspace(&pane_id, window, cx);
+                            });
+                        }),
+                    );
+                }
+                TerminalTitleButton::Close => {
+                    let owner = owner.clone();
+                    let pane_id = pane_id.clone();
+                    buttons.push(
+                        Button::new(SharedString::from(format!(
+                            "terminal-title-close-{pane_id}"
+                        )))
+                        .icon(IconName::Close)
+                        .tooltip(tr("关闭窗格"))
+                        .ghost()
+                        .xsmall()
+                        .tab_stop(false)
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = owner.update(cx, |app, cx| {
+                                app.dock_pane_close(&pane_id, window, cx);
+                            });
+                        }),
+                    );
+                }
+                TerminalTitleButton::LineTimestamps | TerminalTitleButton::OpenWorkspace => {}
+            }
+        }
+
+        Some(buttons)
+    }
+
     fn dropdown_menu(
         &mut self,
         menu: PopupMenu,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PopupMenu {
-        PaneMenuActions::new(self, cx).populate(menu, false, window, cx)
+        PaneMenuActions::new(self, cx).populate(menu, true, window, cx)
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
-        Some(PanelControl::Both)
+        None
     }
 
     fn inner_padding(&self, _: &App) -> bool {
@@ -466,9 +847,9 @@ impl PaneDockLab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (area, skin) = DockSkin::dock_area(key, Some(1), window, cx);
-        skin.set_panel_style(PanelStyle::Auto, cx);
-        skin.set_toggle_button_visible(false, cx);
+        let area = cx.new(|cx| {
+            DockArea::new(key, Some(1), window, cx).with_renderer(Rc::new(CobDeckDockRenderer))
+        });
         let panels = snapshot
             .seeds
             .into_iter()

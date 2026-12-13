@@ -281,6 +281,48 @@ pub enum DiffViewMode {
     Split,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalTitleButton {
+    Zoom,
+    LineTimestamps,
+    SplitRight,
+    SplitDown,
+    OpenWorkspace,
+    Close,
+}
+
+pub const ALL_TERMINAL_TITLE_BUTTONS: [TerminalTitleButton; 6] = [
+    TerminalTitleButton::Zoom,
+    TerminalTitleButton::LineTimestamps,
+    TerminalTitleButton::SplitRight,
+    TerminalTitleButton::SplitDown,
+    TerminalTitleButton::OpenWorkspace,
+    TerminalTitleButton::Close,
+];
+
+fn default_terminal_title_buttons() -> Vec<TerminalTitleButton> {
+    ALL_TERMINAL_TITLE_BUTTONS.to_vec()
+}
+
+pub(crate) fn normalize_terminal_title_buttons(
+    buttons: impl IntoIterator<Item = TerminalTitleButton>,
+) -> Vec<TerminalTitleButton> {
+    let mut seen = std::collections::HashSet::new();
+    let mut normalized = buttons
+        .into_iter()
+        .filter(|button| seen.insert(*button))
+        .collect::<Vec<_>>();
+    if let Some(index) = normalized
+        .iter()
+        .position(|button| *button == TerminalTitleButton::Zoom)
+    {
+        let zoom = normalized.remove(index);
+        normalized.insert(0, zoom);
+    }
+    normalized
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedPrefs {
     /// One-time migration marker for changed product defaults. Zero means the
@@ -329,6 +371,8 @@ struct PersistedPrefs {
     /// Initial wall-clock gutter setting for newly opened terminals.
     #[serde(default, alias = "terminal_line_timestamps")]
     default_terminal_line_timestamps: bool,
+    #[serde(default = "default_terminal_title_buttons")]
+    terminal_title_buttons: Vec<TerminalTitleButton>,
     #[serde(default)]
     shortcuts: BTreeMap<String, String>,
     /// Whether a working agent's status dot pulses.
@@ -434,6 +478,7 @@ impl Default for PersistedPrefs {
             terminal_right_click: TerminalRightClickAction::CopyOrPaste,
             terminal_middle_click: TerminalMiddleClickAction::None,
             default_terminal_line_timestamps: false,
+            terminal_title_buttons: default_terminal_title_buttons(),
             shortcuts: default_shortcuts(),
             status_motion: true,
             agent_notifications: true,
@@ -479,6 +524,8 @@ pub struct Prefs {
     /// Initial line-timestamp setting for newly opened terminals. Existing
     /// terminals keep their own setting.
     pub default_terminal_line_timestamps: bool,
+    /// Buttons kept visible in the terminal title bar, in display order.
+    pub terminal_title_buttons: Vec<TerminalTitleButton>,
     /// Configurable terminal chords keyed by the 0.1 action names.
     pub shortcuts: BTreeMap<String, String>,
     /// Whether a working agent's status dot pulses.
@@ -523,6 +570,7 @@ impl Default for Prefs {
             terminal_right_click: TerminalRightClickAction::CopyOrPaste,
             terminal_middle_click: TerminalMiddleClickAction::None,
             default_terminal_line_timestamps: false,
+            terminal_title_buttons: default_terminal_title_buttons(),
             shortcuts: default_shortcuts(),
             status_motion: true,
             agent_notifications: true,
@@ -864,6 +912,7 @@ fn load() -> Prefs {
         terminal_right_click: persisted.terminal_right_click,
         terminal_middle_click: persisted.terminal_middle_click,
         default_terminal_line_timestamps: persisted.default_terminal_line_timestamps,
+        terminal_title_buttons: normalize_terminal_title_buttons(persisted.terminal_title_buttons),
         shortcuts,
         status_motion: persisted.status_motion,
         agent_notifications: persisted.agent_notifications,
@@ -914,6 +963,7 @@ fn save(prefs: &Prefs) {
         terminal_right_click: prefs.terminal_right_click,
         terminal_middle_click: prefs.terminal_middle_click,
         default_terminal_line_timestamps: prefs.default_terminal_line_timestamps,
+        terminal_title_buttons: prefs.terminal_title_buttons.clone(),
         shortcuts: prefs.shortcuts.clone(),
         status_motion: prefs.status_motion,
         agent_notifications: prefs.agent_notifications,
@@ -1630,6 +1680,28 @@ mod tests {
         assert_eq!(
             matching_terminal_shortcut(&shortcuts, &rebound),
             Some("terminal_copy")
+        );
+    }
+
+    #[test]
+    fn terminal_title_buttons_default_to_every_action_with_zoom_pinned_first() {
+        assert_eq!(default_terminal_title_buttons(), ALL_TERMINAL_TITLE_BUTTONS);
+        assert_eq!(
+            normalize_terminal_title_buttons([
+                TerminalTitleButton::Close,
+                TerminalTitleButton::Zoom,
+                TerminalTitleButton::SplitRight,
+                TerminalTitleButton::Close,
+            ]),
+            vec![
+                TerminalTitleButton::Zoom,
+                TerminalTitleButton::Close,
+                TerminalTitleButton::SplitRight,
+            ]
+        );
+        assert!(
+            normalize_terminal_title_buttons(Vec::new()).is_empty(),
+            "an empty selection must remain valid"
         );
     }
 }

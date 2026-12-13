@@ -31,6 +31,7 @@ mod remote;
 mod runtime;
 mod search_model;
 mod terminal_pane;
+mod terminal_title_buttons;
 mod theme;
 mod tool_panel;
 mod ui;
