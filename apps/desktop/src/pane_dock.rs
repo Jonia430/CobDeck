@@ -403,7 +403,7 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
 
         h_flex()
             .id("cobdeck-pane-title-bar")
-            .h(px(30.0))
+            .h(px(27.0))
             .flex_shrink_0()
             .items_center()
             .bg(cx.theme().tab_bar)
@@ -414,6 +414,10 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
                     "cobdeck-pane-tabs-{}",
                     group.node().as_u64()
                 )))
+                .underline()
+                .h_full()
+                .flex_1()
+                .min_w_0()
                 .selected_index(active_visible_index)
                 .children(tabs)
                 .last_empty_space(div().flex_1())
