@@ -254,6 +254,12 @@ pub fn default_shortcuts() -> BTreeMap<String, String> {
     shortcuts
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutGroup {
+    Global,
+    Terminal,
+}
+
 /// The workbench size a fresh install opens at. A saved size from a previous
 /// run replaces it, like the 0.x shell.
 pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1440.0, 900.0);
@@ -651,10 +657,24 @@ pub fn set_shortcut(cx: &mut App, action: impl Into<String>, chord: impl Into<St
     });
 }
 
-pub fn reset_shortcuts(cx: &mut App) {
+pub fn reset_shortcut_group(cx: &mut App, group: ShortcutGroup) {
     update(cx, |prefs| {
-        prefs.shortcuts = default_shortcuts();
+        reset_shortcut_group_in(&mut prefs.shortcuts, group);
     });
+}
+
+fn reset_shortcut_group_in(shortcuts: &mut BTreeMap<String, String>, group: ShortcutGroup) {
+    let defaults = match group {
+        ShortcutGroup::Global => {
+            let mut defaults = default_app_shortcuts();
+            defaults.extend(default_pane_shortcuts());
+            defaults
+        }
+        ShortcutGroup::Terminal => default_terminal_shortcuts(),
+    };
+    for (action, chord) in defaults {
+        shortcuts.insert(action, chord);
+    }
 }
 
 pub fn matching_app_shortcut<'a>(
@@ -993,6 +1013,33 @@ pub fn apply_theme(prefs: &Prefs, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_reset_groups_leave_the_other_group_customized() {
+        let mut shortcuts = default_shortcuts();
+        shortcuts.insert("palette".to_string(), "Ctrl+Alt+P".to_string());
+        shortcuts.insert("terminal_copy".to_string(), "Ctrl+Alt+C".to_string());
+
+        reset_shortcut_group_in(&mut shortcuts, ShortcutGroup::Global);
+        assert_eq!(
+            shortcuts.get("palette").map(String::as_str),
+            Some("Ctrl+Shift+P")
+        );
+        assert_eq!(
+            shortcuts.get("terminal_copy").map(String::as_str),
+            Some("Ctrl+Alt+C")
+        );
+
+        reset_shortcut_group_in(&mut shortcuts, ShortcutGroup::Terminal);
+        assert_eq!(
+            shortcuts.get("terminal_copy").map(String::as_str),
+            Some("Ctrl+Shift+C")
+        );
+        assert_eq!(
+            shortcuts.get("palette").map(String::as_str),
+            Some("Ctrl+Shift+P")
+        );
+    }
 
     #[test]
     fn portable_state_lives_in_a_dot_cobdeck_beside_the_executable() {

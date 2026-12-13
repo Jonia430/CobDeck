@@ -32,7 +32,7 @@ use gpui_kit::component::{
     command::{Command, CommandGroup, CommandItem, CommandState},
     dialog::DialogFooter,
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
-    group_box::{GroupBox, GroupBoxVariant, GroupBoxVariants as _},
+    group_box::{GroupBox, GroupBoxVariants as _},
     h_flex,
     input::{
         Input, InputEvent, InputGroup, InputGroupAddon, InputGroupAddonAlignment, InputGroupButton,
@@ -15359,44 +15359,57 @@ fn shortcut_item(
     .keywords(["快捷键", "shortcut", action])
 }
 
-fn reset_shortcuts_action(app: WeakEntity<DeckApp>) -> SettingItem {
-    SettingItem::render(move |_, _, cx| {
+fn shortcut_section_header(
+    app: WeakEntity<DeckApp>,
+    title: impl Into<SharedString>,
+    id: &'static str,
+    tooltip: &'static str,
+    group: prefs::ShortcutGroup,
+) -> SettingItem {
+    let title = title.into();
+    SettingItem::render(move |_, _, _| {
         let reset_app = app.clone();
         h_flex()
             .w_full()
             .items_center()
             .justify_between()
-            .gap_4()
+            .child(Label::new(title.clone()).text_sm())
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(tr("点击组合键后重新录制；退格清除，Esc 取消")),
-            )
-            .child(
-                Button::new("v1-reset-shortcuts")
+                Button::new(id)
                     .ghost()
                     .small()
-                    .flex_shrink_0()
                     .icon(IconName::RotateCcw)
-                    .label(tr("恢复默认"))
+                    .tooltip(tr(tooltip))
                     .on_click(move |_, window, cx| {
-                        confirm_reset_shortcuts(reset_app.clone(), window, cx);
+                        confirm_reset_shortcuts(reset_app.clone(), group, window, cx);
                     }),
             )
     })
-    .keywords(["快捷键", "恢复默认", "reset"])
+    .keywords(["快捷键", tooltip, "reset"])
 }
 
-fn confirm_reset_shortcuts(app: WeakEntity<DeckApp>, window: &mut Window, cx: &mut App) {
+fn confirm_reset_shortcuts(
+    app: WeakEntity<DeckApp>,
+    group: prefs::ShortcutGroup,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (title, body) = match group {
+        prefs::ShortcutGroup::Global => (
+            "恢复默认全局快捷键？",
+            "全局与窗格的自定义快捷键将恢复为默认设置，此操作无法撤销。",
+        ),
+        prefs::ShortcutGroup::Terminal => (
+            "恢复默认终端快捷键？",
+            "终端编辑的自定义快捷键将恢复为默认设置，此操作无法撤销。",
+        ),
+    };
     window.open_dialog(cx, move |dialog, _window, _cx| {
         let app = app.clone();
         dialog
-            .title(tr("恢复全部默认快捷键"))
+            .title(tr(title))
             .w(px(460.0))
-            .child(Label::new(tr("所有自定义快捷键将恢复为默认设置，此操作无法撤销。")).text_sm())
+            .child(Label::new(tr(body)).text_sm())
             .footer(
                 DialogFooter::new()
                     .child(
@@ -15412,7 +15425,7 @@ fn confirm_reset_shortcuts(app: WeakEntity<DeckApp>, window: &mut Window, cx: &m
                                 window.close_dialog(cx);
                                 let app = app.clone();
                                 window.defer(cx, move |_window, cx| {
-                                    prefs::reset_shortcuts(cx);
+                                    prefs::reset_shortcut_group(cx, group);
                                     let _ = app.update(cx, |_, cx| cx.notify());
                                 });
                             }),
@@ -15935,12 +15948,15 @@ fn settings_view(
         .page(
             SettingPage::new(tr("快捷键"))
                 .icon(IconName::Command)
-                .group(
-                    SettingGroup::new()
-                        .variant(GroupBoxVariant::Normal)
-                        .items([reset_shortcuts_action(reset_shortcuts_app.clone())]),
-                )
-                .group(SettingGroup::new().title(tr("全局")).items([
+                .description(tr("点击组合键后重新录制；退格清除，Esc 取消"))
+                .group(SettingGroup::new().items([
+                    shortcut_section_header(
+                        reset_shortcuts_app.clone(),
+                        tr("全局"),
+                        "v1-reset-global-shortcuts",
+                        "恢复全局快捷键",
+                        prefs::ShortcutGroup::Global,
+                    ),
                     shortcut_item(app.clone(), "palette", tr("命令面板"), recording.as_deref()),
                     shortcut_item(app.clone(), "settings", tr("设置"), recording.as_deref()),
                     shortcut_item(
@@ -15998,7 +16014,14 @@ fn settings_view(
                         recording.as_deref(),
                     ),
                 ]))
-                .group(SettingGroup::new().title(tr("终端")).items([
+                .group(SettingGroup::new().items([
+                    shortcut_section_header(
+                        reset_shortcuts_app,
+                        tr("终端"),
+                        "v1-reset-terminal-shortcuts",
+                        "恢复终端快捷键",
+                        prefs::ShortcutGroup::Terminal,
+                    ),
                     shortcut_item(
                         app.clone(),
                         "terminal_copy",
