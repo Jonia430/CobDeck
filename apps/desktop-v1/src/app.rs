@@ -52,6 +52,7 @@ use gpui_kit::component::{
     sidebar::{
         Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarItem, SidebarMenuItem,
     },
+    switch::Switch,
     tab::{Tab, TabBar},
     tooltip::Tooltip,
     tree::{TreeEvent, TreeItem, TreeState},
@@ -16090,17 +16091,7 @@ fn settings_view(
                 .description(tr("从 GitHub 或 Gitee 检索最新发行版"))
                 .resettable(false)
                 .group(SettingGroup::new().items([
-                    SettingItem::new(
-                        tr("自动检查更新"),
-                        SettingField::switch(
-                            |cx| cx.global::<Prefs>().auto_check_updates,
-                            |value, cx| {
-                                prefs::update(cx, |prefs| {
-                                    prefs.auto_check_updates = value;
-                                });
-                            },
-                        ),
-                    ),
+                    auto_check_updates_card(),
                     software_update_item(
                         update_check,
                         update_download,
@@ -16116,6 +16107,32 @@ fn settings_view(
                 .resettable(false)
                 .group(SettingGroup::new().items([about_item()])),
         )
+}
+
+fn auto_check_updates_card() -> SettingItem {
+    SettingItem::render(move |_, _, cx| {
+        GroupBox::new()
+            .id("v1-auto-check-updates-card")
+            .outline()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(Label::new(tr("自动检查更新")).text_sm())
+                    .child(
+                        Switch::new("v1-auto-check-updates")
+                            .accessibility_label(tr("自动检查更新"))
+                            .checked(cx.global::<Prefs>().auto_check_updates)
+                            .on_click(|checked: &bool, _, cx| {
+                                prefs::update(cx, |prefs| {
+                                    prefs.auto_check_updates = *checked;
+                                });
+                            }),
+                    ),
+            )
+    })
 }
 
 fn software_update_item(
