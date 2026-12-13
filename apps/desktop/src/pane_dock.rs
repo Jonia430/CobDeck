@@ -9,17 +9,16 @@ use std::collections::HashMap;
 
 use cob_layout::{PaneNode, SplitDirection};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::dock::{
     BasePanel, DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, DragPanel, NodeId,
     PaneRef, Panel, PanelControl, PanelEvent, PanelId, PanelStyle, TitleStyle, panel_handle,
 };
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, label::Label, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, SharedString,
-    Subscription, WeakEntity, Window, div, px, size,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, MouseButton,
+    MouseDownEvent, SharedString, Subscription, WeakEntity, Window, div, px, size,
 };
 
 use crate::app::DeckApp;
@@ -99,6 +98,145 @@ struct DockPanePanel {
 
 struct PaneDockDragGhost {
     title: SharedString,
+}
+
+#[derive(Clone)]
+struct PaneMenuActions {
+    owner: WeakEntity<DeckApp>,
+    tab_id: String,
+    pane_id: String,
+    title: SharedString,
+    show_line_timestamps: bool,
+}
+
+impl PaneMenuActions {
+    fn new(panel: &DockPanePanel, cx: &App) -> Self {
+        Self {
+            owner: panel.owner.clone(),
+            tab_id: panel.tab_id.clone(),
+            pane_id: panel.pane_id.clone(),
+            title: panel.display_title(cx),
+            show_line_timestamps: panel
+                .content
+                .terminal()
+                .is_some_and(|terminal| terminal.read(cx).line_timestamps()),
+        }
+    }
+
+    fn populate(
+        &self,
+        menu: PopupMenu,
+        include_zoom: bool,
+        _: &mut Window,
+        _: &mut App,
+    ) -> PopupMenu {
+        let menu = menu
+            .item(
+                PopupMenuItem::new(tr("重命名"))
+                    .icon(IconName::Pencil)
+                    .on_click({
+                        let owner = self.owner.clone();
+                        let tab_id = self.tab_id.clone();
+                        let pane_id = self.pane_id.clone();
+                        let title = self.title.clone();
+                        move |_, window, cx| {
+                            let _ = owner.update(cx, |app, cx| {
+                                app.dock_pane_rename(&tab_id, &pane_id, &title, window, cx);
+                            });
+                        }
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(tr("显示行时间"))
+                    .icon(IconName::Clock)
+                    .checked(self.show_line_timestamps)
+                    .on_click({
+                        let owner = self.owner.clone();
+                        let pane_id = self.pane_id.clone();
+                        move |_, _, cx| {
+                            let _ = owner.update(cx, |app, cx| {
+                                app.dock_pane_toggle_timestamps(&pane_id, cx);
+                            });
+                        }
+                    }),
+            )
+            .item(PopupMenuItem::separator())
+            .item(
+                PopupMenuItem::new(tr("向右分屏"))
+                    .icon(IconName::Columns2)
+                    .on_click({
+                        let owner = self.owner.clone();
+                        let tab_id = self.tab_id.clone();
+                        let pane_id = self.pane_id.clone();
+                        move |_, window, cx| {
+                            let _ = owner.update(cx, |app, cx| {
+                                app.dock_pane_split(
+                                    &tab_id,
+                                    &pane_id,
+                                    SplitDirection::Row,
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(tr("向下分屏"))
+                    .icon(IconName::Rows2)
+                    .on_click({
+                        let owner = self.owner.clone();
+                        let tab_id = self.tab_id.clone();
+                        let pane_id = self.pane_id.clone();
+                        move |_, window, cx| {
+                            let _ = owner.update(cx, |app, cx| {
+                                app.dock_pane_split(
+                                    &tab_id,
+                                    &pane_id,
+                                    SplitDirection::Column,
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    }),
+            );
+
+        let menu = if include_zoom {
+            menu.item(
+                PopupMenuItem::new(tr("切换窗格缩放"))
+                    .icon(IconName::Maximize2)
+                    .on_click({
+                        let owner = self.owner.clone();
+                        let tab_id = self.tab_id.clone();
+                        let pane_id = self.pane_id.clone();
+                        move |_, _, cx| {
+                            let _ = owner.update(cx, |app, cx| {
+                                app.dock_pane_toggle_zoom(&tab_id, &pane_id, cx);
+                            });
+                        }
+                    }),
+            )
+        } else {
+            menu
+        };
+
+        menu.item(PopupMenuItem::separator()).item(
+            PopupMenuItem::new(tr("关闭窗格"))
+                .icon(IconName::Close)
+                .on_click({
+                    let owner = self.owner.clone();
+                    let pane_id = self.pane_id.clone();
+                    move |_, window, cx| {
+                        let _ = owner.update(cx, |app, cx| {
+                            app.dock_pane_close(&pane_id, window, cx);
+                        });
+                    }
+                }),
+        )
+    }
 }
 
 impl Render for PaneDockDragGhost {
@@ -195,31 +333,12 @@ impl Panel for DockPanePanel {
 
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self.display_title(cx);
-        let owner = self.owner.clone();
-        let rename_owner = owner.clone();
-        let split_owner = owner.clone();
-        let zoom_owner = owner.clone();
-        let timestamps_owner = owner.clone();
-        let close_owner = owner;
-        let tab_id = self.tab_id.clone();
-        let rename_tab = tab_id.clone();
-        let split_tab = tab_id.clone();
-        let zoom_tab = tab_id.clone();
-        let pane_id = self.pane_id.clone();
-        let timestamps_pane = pane_id.clone();
-        let rename_pane = pane_id.clone();
-        let split_pane = pane_id.clone();
-        let zoom_pane = pane_id.clone();
-        let close_pane = pane_id;
-        let rename_title = title.clone();
+        let menu_actions = PaneMenuActions::new(self, cx);
+        let click_actions = menu_actions.clone();
         let drag_title = title.clone();
         let drag = self
             .source
             .map(|source| DragPanel::new(PanelId::from(cx.entity().entity_id()), source));
-        let show_line_timestamps = self
-            .content
-            .terminal()
-            .is_some_and(|terminal| terminal.read(cx).line_timestamps());
         div()
             .w_full()
             .id(SharedString::from(format!(
@@ -237,110 +356,24 @@ impl Panel for DockPanePanel {
                     })
                 })
             })
-            .context_menu(move |menu, _window, _cx| {
-                menu.item(
-                    PopupMenuItem::new(tr("重命名"))
-                        .icon(IconName::Pencil)
-                        .on_click({
-                            let owner = rename_owner.clone();
-                            let tab_id = rename_tab.clone();
-                            let pane_id = rename_pane.clone();
-                            let title = rename_title.clone();
-                            move |_, window, cx| {
-                                let _ = owner.update(cx, |app, cx| {
-                                    app.dock_pane_rename(&tab_id, &pane_id, &title, window, cx);
-                                });
-                            }
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(tr("显示行时间"))
-                        .icon(IconName::Clock)
-                        .checked(show_line_timestamps)
-                        .on_click({
-                            let owner = timestamps_owner.clone();
-                            let pane_id = timestamps_pane.clone();
-                            move |_, _, cx| {
-                                let _ = owner.update(cx, |app, cx| {
-                                    app.dock_pane_toggle_timestamps(&pane_id, cx);
-                                });
-                            }
-                        }),
-                )
-                .item(PopupMenuItem::separator())
-                .item(
-                    PopupMenuItem::new(tr("向右分屏"))
-                        .icon(IconName::Columns2)
-                        .on_click({
-                            let owner = split_owner.clone();
-                            let tab_id = split_tab.clone();
-                            let pane_id = split_pane.clone();
-                            move |_, window, cx| {
-                                let _ = owner.update(cx, |app, cx| {
-                                    app.dock_pane_split(
-                                        &tab_id,
-                                        &pane_id,
-                                        SplitDirection::Row,
-                                        false,
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(tr("向下分屏"))
-                        .icon(IconName::Rows2)
-                        .on_click({
-                            let owner = split_owner.clone();
-                            let tab_id = split_tab.clone();
-                            let pane_id = split_pane.clone();
-                            move |_, window, cx| {
-                                let _ = owner.update(cx, |app, cx| {
-                                    app.dock_pane_split(
-                                        &tab_id,
-                                        &pane_id,
-                                        SplitDirection::Column,
-                                        false,
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new(tr("切换窗格缩放"))
-                        .icon(IconName::Maximize2)
-                        .on_click({
-                            let owner = zoom_owner.clone();
-                            let tab_id = zoom_tab.clone();
-                            let pane_id = zoom_pane.clone();
-                            move |_, _, cx| {
-                                let _ = owner.update(cx, |app, cx| {
-                                    app.dock_pane_toggle_zoom(&tab_id, &pane_id, cx);
-                                });
-                            }
-                        }),
-                )
-                .item(PopupMenuItem::separator())
-                .item(
-                    PopupMenuItem::new(tr("关闭窗格"))
-                        .icon(IconName::Close)
-                        .on_click({
-                            let owner = close_owner.clone();
-                            let pane_id = close_pane.clone();
-                            move |_, window, cx| {
-                                let _ = owner.update(cx, |app, cx| {
-                                    app.dock_pane_close(&pane_id, window, cx);
-                                });
-                            }
-                        }),
-                )
-            })
+            .on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, window, cx| {
+                    if event.click_count < 2 {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let owner = click_actions.owner.clone();
+                    let tab_id = click_actions.tab_id.clone();
+                    let pane_id = click_actions.pane_id.clone();
+                    let title = click_actions.title.clone();
+                    let _ = owner.update(cx, |app, cx| {
+                        app.dock_pane_rename(&tab_id, &pane_id, &title, window, cx);
+                    });
+                },
+            )
+            .context_menu(move |menu, window, cx| menu_actions.populate(menu, true, window, cx))
     }
-
     fn title_style(&self, cx: &App) -> Option<TitleStyle> {
         Some(TitleStyle {
             background: cx.theme().tab_bar,
@@ -354,97 +387,17 @@ impl Panel for DockPanePanel {
             .then(|| Label::new("●").text_xs().text_color(cx.theme().warning))
     }
 
-    fn toolbar_buttons(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> Option<Vec<Button>> {
-        let owner = self.owner.clone();
-        let tab_id = self.tab_id.clone();
-        let pane_id = self.pane_id.clone();
-        let mut buttons = Vec::new();
-
-        let owner_right = owner.clone();
-        let tab_right = tab_id.clone();
-        let pane_right = pane_id.clone();
-        buttons.push(
-            Button::new(SharedString::from(format!(
-                "dock-pane-split-right-{pane_id}"
-            )))
-            .icon(IconName::Columns2)
-            .tooltip(tr("向右分屏"))
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                let _ = owner_right.update(cx, |app, cx| {
-                    app.dock_pane_split(
-                        &tab_right,
-                        &pane_right,
-                        SplitDirection::Row,
-                        false,
-                        window,
-                        cx,
-                    );
-                });
-            }),
-        );
-
-        let owner_down = owner.clone();
-        let tab_down = tab_id.clone();
-        let pane_down = pane_id.clone();
-        buttons.push(
-            Button::new(SharedString::from(format!(
-                "dock-pane-split-down-{pane_id}"
-            )))
-            .icon(IconName::Rows2)
-            .tooltip(tr("向下分屏"))
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                let _ = owner_down.update(cx, |app, cx| {
-                    app.dock_pane_split(
-                        &tab_down,
-                        &pane_down,
-                        SplitDirection::Column,
-                        false,
-                        window,
-                        cx,
-                    );
-                });
-            }),
-        );
-
-        if self.content.terminal().is_some() {
-            let owner_workspace = owner.clone();
-            let pane_workspace = pane_id.clone();
-            buttons.push(
-                Button::new(SharedString::from(format!(
-                    "dock-pane-open-workspace-{pane_id}"
-                )))
-                .icon(IconName::FolderOpen)
-                .tooltip(tr("打开或切换到该目录的工作区"))
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    let _ = owner_workspace.update(cx, |app, cx| {
-                        app.dock_pane_open_workspace(&pane_workspace, window, cx);
-                    });
-                }),
-            );
-        }
-
-        let owner_close = owner;
-        let pane_close = pane_id;
-        buttons.push(
-            Button::new(SharedString::from(format!("dock-pane-close-{pane_close}")))
-                .icon(IconName::Close)
-                .tooltip(tr("关闭窗格"))
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    let _ = owner_close.update(cx, |app, cx| {
-                        app.dock_pane_close(&pane_close, window, cx);
-                    });
-                }),
-        );
-
-        Some(buttons)
+    fn dropdown_menu(
+        &mut self,
+        menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PopupMenu {
+        PaneMenuActions::new(self, cx).populate(menu, false, window, cx)
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
-        Some(PanelControl::Toolbar)
+        Some(PanelControl::Both)
     }
 
     fn inner_padding(&self, _: &App) -> bool {

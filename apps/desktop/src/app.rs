@@ -13993,15 +13993,6 @@ impl DeckApp {
         self.toggle_pane_zoom(tab_id, pane_id, cx);
     }
 
-    pub(crate) fn dock_pane_open_workspace(
-        &mut self,
-        pane_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_workspace_at_pane(pane_id, window, cx);
-    }
-
     pub(crate) fn dock_pane_close(
         &mut self,
         pane_id: &str,
