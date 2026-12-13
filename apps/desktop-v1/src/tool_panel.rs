@@ -442,10 +442,7 @@ impl ToolPanel {
                     gpui_kit::assets::IconName::FileText
                 };
                 let muted = cx.theme().muted_foreground;
-                let icon_color = cx
-                    .global::<Prefs>()
-                    .theme_package()
-                    .icon_color(cx.theme());
+                let icon_color = cx.global::<Prefs>().theme_package().icon_color(cx.theme());
                 let color = if ignored {
                     muted
                 } else if is_dir {

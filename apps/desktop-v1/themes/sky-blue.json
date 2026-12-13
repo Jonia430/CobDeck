@@ -129,10 +129,10 @@
       "#ffffff"
     ],
     "foreground": "#234154",
-    "background": "#eaf4ff",
+    "background": "#f7fbff",
     "cursor": "#007fff",
     "dim_foreground": "#5f7f96",
-    "dim_background": "#eaf4ff",
-    "selection": "#98cbff"
+    "dim_background": "#f7fbff",
+    "selection": "#a1d0ff"
   }
 }
