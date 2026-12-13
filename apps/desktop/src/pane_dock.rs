@@ -353,6 +353,13 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
             return Empty.into_any_element();
         }
         let active_handle = PanelHandle::of(&group.panels()[active_index]).cloned();
+        let active_entity = active_handle.as_ref().and_then(|handle| {
+            handle
+                .panel()
+                .as_any()
+                .downcast_ref::<Entity<DockPanePanel>>()
+                .cloned()
+        });
         let buttons = active_handle
             .as_ref()
             .and_then(|handle| handle.toolbar_buttons(window, cx))
@@ -376,6 +383,7 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
             .iter()
             .position(|index| *index == active_index)
             .unwrap_or(0);
+        let single_visible = visible.len() == 1;
         let tabs = visible
             .into_iter()
             .filter_map(|index| {
@@ -384,6 +392,7 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
                 let title = handle.title(window, cx);
                 let mut tab = Tab::new()
                     .selected(index == active_index)
+                    .when(single_visible, |tab| tab.flex_1())
                     .child(title)
                     .on_click({
                         let group = group.clone();
@@ -406,6 +415,37 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
                 Some(tab)
             })
             .collect::<Vec<_>>();
+        let blank_menu = active_handle.clone();
+        let blank_rename = active_entity;
+        let blank_space = div()
+            .flex_1()
+            .on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, window, cx| {
+                    if event.click_count < 2 {
+                        return;
+                    }
+                    let Some(panel) = blank_rename.as_ref() else {
+                        return;
+                    };
+                    panel.update(cx, |panel, cx| {
+                        let owner = panel.owner.clone();
+                        let tab_id = panel.tab_id.clone();
+                        let pane_id = panel.pane_id.clone();
+                        let title = panel.display_title(cx);
+                        let _ = owner.update(cx, |app, cx| {
+                            app.dock_pane_rename(&tab_id, &pane_id, &title, window, cx);
+                        });
+                    });
+                },
+            )
+            .context_menu(move |menu, window, cx| {
+                if let Some(handle) = blank_menu.as_ref() {
+                    handle.dropdown_menu(menu, window, cx)
+                } else {
+                    menu
+                }
+            });
 
         h_flex()
             .id("cobdeck-pane-title-bar")
@@ -426,7 +466,7 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
                 .min_w_0()
                 .selected_index(active_visible_index)
                 .children(tabs)
-                .last_empty_space(div().flex_1())
+                .last_empty_space(blank_space)
                 .suffix(
                     h_flex()
                         .flex_shrink_0()
@@ -569,7 +609,7 @@ impl Panel for DockPanePanel {
             .map(|source| DragPanel::new(PanelId::from(cx.entity().entity_id()), source));
         div()
             .w_full()
-            .pl(px(4.0))
+            .pl(px(5.0))
             .id(SharedString::from(format!(
                 "dock-pane-title-{}",
                 self.pane_id
