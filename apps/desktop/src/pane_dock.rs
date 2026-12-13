@@ -13,15 +13,15 @@ use cob_layout::{PaneNode, SplitDirection};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::dock::{
-    BasePanel, DockArea, DockLayout, DockSkin, Panel, PanelControl, PanelEvent, PanelStyle,
-    TitleStyle, panel_handle,
+    BasePanel, DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, DragPanel, NodeId,
+    PaneRef, Panel, PanelControl, PanelEvent, PanelId, PanelStyle, TitleStyle, panel_handle,
 };
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, label::Label, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, SharedString,
-    Subscription, WeakEntity, Window, div, px,
+    Subscription, WeakEntity, Window, div, px, size,
 };
 
 use crate::app::DeckApp;
@@ -101,7 +101,31 @@ struct DockPanePanel {
     fallback_title: SharedString,
     content: PaneDockContent,
     focus_handle: FocusHandle,
+    source: Option<NodeId>,
     _observed: Option<Subscription>,
+}
+
+struct PaneDockDragGhost {
+    title: SharedString,
+}
+
+impl Render for PaneDockDragGhost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("pane-dock-drag-ghost")
+            .w(px(220.0))
+            .h(px(30.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .rounded(cx.theme().radius_lg)
+            .border_1()
+            .border_color(cx.theme().primary)
+            .bg(cx.theme().tab_bar)
+            .text_xs()
+            .child(self.title.clone())
+    }
 }
 
 impl DockPanePanel {
@@ -125,6 +149,7 @@ impl DockPanePanel {
             fallback_title: seed.fallback_title,
             content: seed.content,
             focus_handle,
+            source: None,
             _observed: observed,
         }
     }
@@ -195,13 +220,31 @@ impl Panel for DockPanePanel {
         let zoom_pane = pane_id.clone();
         let close_pane = pane_id;
         let rename_title = title.clone();
+        let drag_title = title.clone();
+        let drag = self
+            .source
+            .map(|source| DragPanel::new(PanelId::from(cx.entity().entity_id()), source));
         let show_line_timestamps = self
             .content
             .terminal()
             .is_some_and(|terminal| terminal.read(cx).line_timestamps());
         div()
             .w_full()
+            .id(SharedString::from(format!(
+                "dock-pane-title-{}",
+                self.pane_id
+            )))
             .child(Label::new(title).text_xs())
+            .when_some(drag, move |this, drag| {
+                this.on_drag(drag, move |drag, offset, _, cx| {
+                    cx.stop_propagation();
+                    drag.set_drag_offset(offset);
+                    drag.set_preview_size(size(px(220.0), px(30.0)));
+                    cx.new(|_| PaneDockDragGhost {
+                        title: drag_title.clone(),
+                    })
+                })
+            })
             .context_menu(move |menu, _window, _cx| {
                 menu.item(
                     PopupMenuItem::new(tr("重命名"))
@@ -455,6 +498,7 @@ pub(crate) struct PaneDockLab {
     source_root: Option<PaneNode>,
     source_active: Option<String>,
     signatures: HashMap<String, (SharedString, bool)>,
+    _dock_sub: Subscription,
 }
 
 impl PaneDockLab {
@@ -482,7 +526,12 @@ impl PaneDockLab {
         let layout = build_layout(snapshot.root.as_ref(), &panels, cx);
         area.update(cx, |area, cx| area.set_center(layout, window, cx));
         let signatures = panel_signatures(&panels, cx);
-        Self {
+        let dock_sub = cx.subscribe_in(&area, window, |this, _, event: &DockEvent, _, cx| {
+            if matches!(event, DockEvent::LayoutChanged) {
+                this.refresh_panel_sources(cx);
+            }
+        });
+        let mut view = Self {
             owner,
             tab_id,
             area,
@@ -490,7 +539,10 @@ impl PaneDockLab {
             source_root: snapshot.root,
             source_active: snapshot.active,
             signatures,
-        }
+            _dock_sub: dock_sub,
+        };
+        view.refresh_panel_sources(cx);
+        view
     }
 
     pub(crate) fn sync(
@@ -520,6 +572,7 @@ impl PaneDockLab {
             let layout = build_layout(snapshot.root.as_ref(), &self.panels, cx);
             self.area
                 .update(cx, |area, cx| area.set_center(layout, window, cx));
+            self.refresh_panel_sources(cx);
             self.source_root = snapshot.root;
             self.source_active = snapshot.active;
             self.signatures = panel_signatures(&self.panels, cx);
@@ -543,6 +596,35 @@ impl PaneDockLab {
         if signatures != self.signatures {
             self.signatures = signatures;
             self.area.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn refresh_panel_sources(&mut self, cx: &mut Context<Self>) {
+        let sources = {
+            let Some(tree) = self.area.read(cx).layout(DockPlacement::Center) else {
+                return;
+            };
+            let mut sources = HashMap::new();
+            tree.root().walk(&mut |node| {
+                let PaneRef::Tabs { panels, .. } = node.kind() else {
+                    return;
+                };
+                for panel in panels {
+                    sources.insert(*panel, node.id());
+                }
+            });
+            sources
+        };
+        for panel in self.panels.values() {
+            let Some(source) = sources.get(&PanelId::from(panel.entity_id())) else {
+                continue;
+            };
+            panel.update(cx, |panel, cx| {
+                if panel.source != Some(*source) {
+                    panel.source = Some(*source);
+                    cx.notify();
+                }
+            });
         }
     }
 }
