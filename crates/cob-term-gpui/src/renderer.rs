@@ -477,14 +477,11 @@ impl Element for TerminalElement {
             }
 
             if let Some(timestamp) = cache.timestamps[row].as_ref() {
-                let right_padding = px(6.0);
-                let available = (self.timestamp_width - right_padding).max(px(0.0));
-                let x = origin.x + (available - timestamp.line.width).max(px(0.0));
                 let _ = timestamp.line.paint(
-                    point(x, y),
+                    point(origin.x, y),
                     line_h,
                     TextAlign::Left,
-                    Some(available),
+                    Some(self.timestamp_width),
                     window,
                     cx,
                 );

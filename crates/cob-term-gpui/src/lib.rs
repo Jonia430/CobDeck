@@ -42,8 +42,8 @@ const SEARCH_MATCH_LIMIT: usize = 2000;
 const SEARCH_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 /// Resting scrollbar width. Hover and drag restore the theme's hit-band width.
 const SCROLLBAR_LINE_WIDTH: f32 = 2.0;
-/// Width reserved for `HH:MM:SS.fff`, plus visual separation from the grid.
-const TIMESTAMP_GUTTER_CELLS: f32 = 13.0;
+/// Number of characters in `HH:MM:SS.fff`.
+const TIMESTAMP_CHARS: f32 = 12.0;
 /// Timestamps are secondary information and stay subordinate to output.
 const TIMESTAMP_FONT_SCALE: f32 = 0.78;
 
@@ -927,7 +927,7 @@ impl TerminalView {
 
     fn timestamp_width(&self, cell_width: Pixels) -> Pixels {
         if self.timestamps_visible {
-            cell_width * TIMESTAMP_GUTTER_CELLS
+            cell_width * TIMESTAMP_FONT_SCALE * TIMESTAMP_CHARS + px(2.0)
         } else {
             px(0.0)
         }
