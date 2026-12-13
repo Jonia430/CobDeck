@@ -15360,21 +15360,65 @@ fn shortcut_item(
 }
 
 fn reset_shortcuts_action(app: WeakEntity<DeckApp>) -> SettingItem {
-    SettingItem::render(move |_, _, _| {
+    SettingItem::render(move |_, _, cx| {
         let reset_app = app.clone();
-        h_flex().w_full().justify_end().child(
-            Button::new("v1-reset-shortcuts")
-                .ghost()
-                .small()
-                .icon(IconName::RotateCcw)
-                .label(tr("恢复默认"))
-                .on_click(move |_, _, cx| {
-                    prefs::reset_shortcuts(cx);
-                    let _ = reset_app.update(cx, |_, cx| cx.notify());
-                }),
-        )
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr("点击组合键后重新录制；退格清除，Esc 取消")),
+            )
+            .child(
+                Button::new("v1-reset-shortcuts")
+                    .ghost()
+                    .small()
+                    .flex_shrink_0()
+                    .icon(IconName::RotateCcw)
+                    .label(tr("恢复默认"))
+                    .on_click(move |_, window, cx| {
+                        confirm_reset_shortcuts(reset_app.clone(), window, cx);
+                    }),
+            )
     })
     .keywords(["快捷键", "恢复默认", "reset"])
+}
+
+fn confirm_reset_shortcuts(app: WeakEntity<DeckApp>, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _window, _cx| {
+        let app = app.clone();
+        dialog
+            .title(tr("恢复全部默认快捷键"))
+            .w(px(460.0))
+            .child(Label::new(tr("所有自定义快捷键将恢复为默认设置，此操作无法撤销。")).text_sm())
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("v1-reset-shortcuts-cancel")
+                            .label(tr("取消"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("v1-reset-shortcuts-confirm")
+                            .danger()
+                            .label(tr("恢复默认"))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let app = app.clone();
+                                window.defer(cx, move |_window, cx| {
+                                    prefs::reset_shortcuts(cx);
+                                    let _ = app.update(cx, |_, cx| cx.notify());
+                                });
+                            }),
+                    ),
+            )
+    });
 }
 
 fn terminal_selection_options() -> Vec<(SharedString, SharedString)> {
@@ -15891,7 +15935,6 @@ fn settings_view(
         .page(
             SettingPage::new(tr("快捷键"))
                 .icon(IconName::Command)
-                .description(tr("点击组合键后重新录制；退格清除，Esc 取消"))
                 .group(
                     SettingGroup::new()
                         .variant(GroupBoxVariant::Normal)
