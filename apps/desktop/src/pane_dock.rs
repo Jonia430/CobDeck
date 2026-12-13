@@ -1,11 +1,9 @@
 //! Experimental Dock-backed pane area.
 //!
-//! Enabled with `COBDECK_PANE_DOCK=1`. The existing cob-layout tree remains the
-//! structural source and the top-level tab bar still selects a tree. Inside
-//! the active tree, this view projects panes into a gpui-kit `DockArea` so the
-//! native panel drag, split, drop-indicator and zoom behavior can be evaluated
-//! against real terminal/editor entities before the persisted layout model is
-//! migrated.
+//! The existing cob-layout tree remains the structural source and the
+//! top-level tab bar still selects a tree. Inside the active tree, this view
+//! projects panes into a gpui-kit `DockArea` so panel drag, split,
+//! drop-indicator and zoom behavior come from the component library.
 
 use std::collections::HashMap;
 
@@ -27,15 +25,9 @@ use gpui_kit::{
 use crate::app::DeckApp;
 use crate::diff_pane::DiffPane;
 use crate::editor::EditorPane;
+use crate::file_ops::FileDrag;
 use crate::i18n::tr;
 use crate::terminal_pane::TerminalPane;
-
-/// Whether the experimental pane dock should replace the active tab's pane
-/// area. The legacy implementation stays available with the variable unset or
-/// set to `0`.
-pub(crate) fn enabled() -> bool {
-    std::env::var_os("COBDECK_PANE_DOCK").is_some_and(|value| value != "0")
-}
 
 #[derive(Clone)]
 pub(crate) enum PaneDockContent {
@@ -470,7 +462,18 @@ impl Render for DockPanePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match &self.content {
             PaneDockContent::Terminal(pane) => {
-                div().size_full().child(pane.clone()).into_any_element()
+                let owner = self.owner.clone();
+                let tab_id = self.tab_id.clone();
+                let pane_id = self.pane_id.clone();
+                div()
+                    .size_full()
+                    .on_drop(move |drag: &FileDrag, window, cx| {
+                        let _ = owner.update(cx, |app, cx| {
+                            app.dock_pane_insert_dropped_path(&tab_id, &pane_id, drag, window, cx);
+                        });
+                    })
+                    .child(pane.clone())
+                    .into_any_element()
             }
             PaneDockContent::Editor(pane) => {
                 div().size_full().child(pane.clone()).into_any_element()

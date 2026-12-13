@@ -80,7 +80,6 @@ use crate::layout_store::{
 };
 use crate::palette::terminal_palette;
 use crate::pane_dock::{PaneDockContent, PaneDockLab, PaneDockSeed, PaneDockSnapshot};
-use crate::pane_frame::{PaneDrag, PaneFrame};
 use crate::prefs::{self, Prefs};
 use crate::remote::{RemoteWindow, SshFormAuth, SshFormData, expand_remote_tilde};
 use crate::search_model::{ContentFileRow, SearchMode, group_search_hits, hit_count};
@@ -348,26 +347,6 @@ fn command_text(cmd: Cmd, prefs: &prefs::Prefs) -> (String, String) {
         Cmd::ConnectSsh => (tr("连接 SSH…"), String::new()),
         Cmd::Refresh => (tr("刷新文件树与 Git 状态"), shortcut),
     }
-}
-
-fn shortcut_tooltip(
-    label: impl Into<SharedString>,
-    action: &str,
-    prefs: &prefs::Prefs,
-) -> SharedString {
-    let label = label.into();
-    let Some(shortcut) = prefs
-        .shortcuts
-        .get(action)
-        .filter(|chord| !chord.is_empty())
-    else {
-        return label;
-    };
-    tr_args(
-        "{label}（{shortcut}）",
-        &[("label", label.to_string()), ("shortcut", shortcut.clone())],
-    )
-    .into()
 }
 
 fn app_shortcut_command(action: &str) -> Option<Cmd> {
@@ -1137,12 +1116,6 @@ mod sidebar_session_tests {
             SIDEBAR_HOST_INDENT + SIDEBAR_GROUP_INDENT
         );
     }
-}
-
-#[derive(Clone)]
-struct SplitDrag {
-    tab_id: String,
-    split_id: String,
 }
 
 /// Dragging the right dock's leading edge. Width comes from the row bounds,
@@ -3782,7 +3755,6 @@ pub struct DeckApp {
     /// Runtime-only type filter for the session section. It is independent of
     /// the workspace scope above, so the host-wide view can include terminals.
     sessions_show_terminals: bool,
-    split_drag_active: bool,
     sidebar_collapsed: bool,
     sidebar_drop_target: Option<SidebarDropTarget>,
     sidebar_width: f32,
@@ -5183,7 +5155,6 @@ impl DeckApp {
             session_marks: HashMap::new(),
             sessions_show_all: false,
             sessions_show_terminals: false,
-            split_drag_active: false,
             sidebar_collapsed: false,
             sidebar_drop_target: None,
             sidebar_width: layouts.sidebar.width,
@@ -7661,47 +7632,6 @@ impl DeckApp {
         let tab_id = tab.id.clone();
         let pane_id = leaves[next].clone();
         self.activate_pane(&tab_id, &pane_id, window, cx);
-    }
-
-    fn swap_panes(
-        &mut self,
-        tab_id: &str,
-        source: &str,
-        target: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(space) = self.current_space_mut() else {
-            return;
-        };
-        if source == target || !space.layout.swap_panes(tab_id, source, target) {
-            return;
-        }
-        space.layout.set_active_pane(tab_id, source);
-        self.focus_active_tab(window, cx);
-        self.persist_layouts(cx);
-        cx.notify();
-    }
-
-    fn begin_split_drag(&mut self, cx: &App) {
-        self.split_drag_active = true;
-        for space in self.spaces.values() {
-            for pane in space.panes.values().filter_map(PaneItem::terminal) {
-                pane.read(cx).hold_pty(true);
-            }
-        }
-    }
-
-    fn end_split_drag(&mut self, cx: &App) {
-        if !self.split_drag_active {
-            return;
-        }
-        self.split_drag_active = false;
-        for space in self.spaces.values() {
-            for pane in space.panes.values().filter_map(PaneItem::terminal) {
-                pane.read(cx).hold_pty(false);
-            }
-        }
     }
 
     /// Close the tab that shows `editor`, identified by entity rather than
@@ -13931,7 +13861,7 @@ impl DeckApp {
         let Some(space) = self.current_space() else {
             return div().flex_1().into_any_element();
         };
-        let Some(tab) = space.layout.active() else {
+        if space.layout.active().is_none() {
             return Empty::new()
                 .size_full()
                 .header(
@@ -13942,17 +13872,8 @@ impl DeckApp {
                         ),
                 )
                 .into_any_element();
-        };
-        if crate::pane_dock::enabled() {
-            return self.pane_dock_area(window, cx);
         }
-        if let Some(pane_id) = tab.zoomed_pane() {
-            self.render_pane(tab.id.as_str(), pane_id, cx)
-        } else if let Some(root) = &tab.root {
-            self.render_pane_node(tab.id.as_str(), root, cx)
-        } else {
-            div().flex_1().into_any_element()
-        }
+        self.pane_dock_area(window, cx)
     }
 
     fn pane_dock_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -14090,488 +14011,15 @@ impl DeckApp {
         self.close_pane(pane_id, window, cx);
     }
 
-    fn render_pane_node(
-        &self,
-        tab_id: &str,
-        node: &PaneNode,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        match node {
-            PaneNode::Leaf { pane_id } => self.render_pane(tab_id, pane_id, cx),
-            PaneNode::Split {
-                split_id,
-                direction,
-                ratio,
-                first,
-                second,
-            } => {
-                let first = self.render_pane_node(tab_id, first, cx);
-                let second = self.render_pane_node(tab_id, second, cx);
-                let drag = SplitDrag {
-                    tab_id: tab_id.to_string(),
-                    split_id: split_id.clone(),
-                };
-                let owner = cx.entity().downgrade();
-                let hold_owner = owner.clone();
-                let listen_tab = tab_id.to_string();
-                let listen_split = split_id.clone();
-                let listen_direction = *direction;
-                let handle = div()
-                    .id(SharedString::from(format!("v1-split-handle-{split_id}")))
-                    .occlude()
-                    .cursor(match direction {
-                        SplitDirection::Row => gpui_kit::CursorStyle::ResizeLeftRight,
-                        SplitDirection::Column => gpui_kit::CursorStyle::ResizeUpDown,
-                    })
-                    .on_drag(drag, move |_drag, _, _, cx| {
-                        let _ = hold_owner.update(cx, |this, cx| this.begin_split_drag(cx));
-                        cx.new(|_| ResizeDragGhost)
-                    })
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.end_split_drag(cx);
-                            this.persist_layouts(cx);
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.end_split_drag(cx);
-                            this.persist_layouts(cx);
-                            cx.notify();
-                        }),
-                    );
-
-                let container = match direction {
-                    SplitDirection::Row => div()
-                        .relative()
-                        .flex()
-                        .flex_row()
-                        .size_full()
-                        .child(
-                            div()
-                                .w(relative(*ratio))
-                                .h_full()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(first),
-                        )
-                        .child(div().w(px(1.0)).h_full().bg(cx.theme().border))
-                        .child(
-                            div()
-                                .flex_1()
-                                .h_full()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(second),
-                        )
-                        .child(
-                            handle
-                                .absolute()
-                                .top_0()
-                                .left(relative(*ratio))
-                                .w(px(7.0))
-                                .h_full(),
-                        ),
-                    SplitDirection::Column => div()
-                        .relative()
-                        .flex()
-                        .flex_col()
-                        .size_full()
-                        .child(
-                            div()
-                                .h(relative(*ratio))
-                                .w_full()
-                                .min_h_0()
-                                .overflow_hidden()
-                                .child(first),
-                        )
-                        .child(div().h(px(1.0)).w_full().bg(cx.theme().border))
-                        .child(
-                            div()
-                                .flex_1()
-                                .w_full()
-                                .min_h_0()
-                                .overflow_hidden()
-                                .child(second),
-                        )
-                        .child(
-                            handle
-                                .absolute()
-                                .top(relative(*ratio))
-                                .left_0()
-                                .w_full()
-                                .h(px(7.0)),
-                        ),
-                };
-                let entity = cx.entity();
-                container
-                    .on_drag_move::<SplitDrag>(move |event, _window, cx| {
-                        let drag = event.drag(cx).clone();
-                        if drag.tab_id != listen_tab || drag.split_id != listen_split {
-                            return;
-                        }
-                        let next = match listen_direction {
-                            SplitDirection::Row => {
-                                (event.event.position.x - event.bounds.origin.x)
-                                    / event.bounds.size.width
-                            }
-                            SplitDirection::Column => {
-                                (event.event.position.y - event.bounds.origin.y)
-                                    / event.bounds.size.height
-                            }
-                        }
-                        .clamp(cob_layout::MIN_RATIO, cob_layout::MAX_RATIO);
-                        entity.update(cx, |this, cx| {
-                            let Some(space) = this.current_space_mut() else {
-                                return;
-                            };
-                            if space.layout.split_ratio(&drag.tab_id, &drag.split_id) != Some(next)
-                            {
-                                space.layout.set_ratio(&drag.tab_id, &drag.split_id, next);
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .into_any_element()
-            }
-        }
-    }
-
-    fn render_pane(&self, tab_id: &str, pane_id: &str, cx: &mut Context<Self>) -> AnyElement {
-        let Some(space) = self.current_space() else {
-            return div().into_any_element();
-        };
-        let Some(pane) = space.panes.get(pane_id) else {
-            if space.pending_remote_panes.contains_key(pane_id) {
-                return v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Label::new(tr("正在恢复远程文件…"))
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground),
-                    )
-                    .into_any_element();
-            }
-            return div().into_any_element();
-        };
-        let Some(tab) = space.layout.tab(tab_id) else {
-            return div().into_any_element();
-        };
-        let active = tab.active_pane.as_deref() == Some(pane_id);
-        let zoomed = tab.zoomed_pane() == Some(pane_id);
-        let can_zoom = tab.can_zoom();
-        let title = pane.title(cx);
-        let show_line_timestamps = match &pane.kind {
-            PaneKind::Terminal(terminal) => terminal.read(cx).line_timestamps(),
-            PaneKind::Editor(_) | PaneKind::Diff(_) => false,
-        };
-        let content = match &pane.kind {
-            PaneKind::Terminal(terminal) => terminal.clone().into_any_element(),
-            PaneKind::Editor(editor) => editor.clone().into_any_element(),
-            PaneKind::Diff(diff) => diff.clone().into_any_element(),
-        };
-        let is_terminal = matches!(&pane.kind, PaneKind::Terminal(_));
-
-        // A terminal pane is one surface: `PaneFrame` draws the title bar and
-        // the terminal body together. The editor still carries its own
-        // in-content header, so it keeps the plain wrapper for now.
-        if is_terminal {
-            let drag = PaneDrag {
-                tab_id: tab_id.to_string(),
-                pane_id: pane_id.to_string(),
-                label: title.clone(),
-            };
-            let activate_tab = tab_id.to_string();
-            let activate_pane = pane_id.to_string();
-            let rename_pane = pane_id.to_string();
-            let rename_title = title.clone();
-            let drop_tab = tab_id.to_string();
-            let drop_target = pane_id.to_string();
-            let file_drop_tab = tab_id.to_string();
-            let file_drop_pane = pane_id.to_string();
-            let actions = self.pane_actions(tab_id, pane_id, zoomed, can_zoom, cx);
-            return PaneFrame::new(pane_id.to_string(), content)
-                .title(title.clone())
-                .active(active)
-                .draggable(drag)
-                .on_activate(
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        this.activate_pane(&activate_tab, &activate_pane, window, cx);
-                        if event.click_count >= 2 {
-                            this.begin_rename_pane(&rename_pane, &rename_title, window, cx);
-                        }
-                    }),
-                )
-                .on_title_context_menu({
-                    let menu_app = cx.entity().downgrade();
-                    let menu_rename = menu_app.clone();
-                    let menu_split_right = menu_app.clone();
-                    let menu_split_down = menu_app.clone();
-                    let menu_zoom = menu_app.clone();
-                    let menu_timestamps = menu_app.clone();
-                    let menu_close = menu_app;
-                    let menu_tab = tab_id.to_string();
-                    let menu_pane = pane_id.to_string();
-                    let menu_title = title.to_string();
-                    move |menu, _window, _cx| {
-                        let rename_app = menu_rename.clone();
-                        let rename_pane = menu_pane.clone();
-                        let rename_title = menu_title.clone();
-                        let split_right_app = menu_split_right.clone();
-                        let split_right_tab = menu_tab.clone();
-                        let split_right_pane = menu_pane.clone();
-                        let split_down_app = menu_split_down.clone();
-                        let split_down_tab = menu_tab.clone();
-                        let split_down_pane = menu_pane.clone();
-                        let zoom_app = menu_zoom.clone();
-                        let zoom_tab = menu_tab.clone();
-                        let zoom_pane = menu_pane.clone();
-                        let timestamps_app = menu_timestamps.clone();
-                        let timestamps_pane = menu_pane.clone();
-                        let close_app = menu_close.clone();
-                        let close_pane = menu_pane.clone();
-                        menu.item(
-                            PopupMenuItem::new(tr("重命名"))
-                                .icon(IconName::Pencil)
-                                .on_click(move |_, window, cx| {
-                                    let _ = rename_app.update(cx, |this, cx| {
-                                        this.begin_rename_pane(
-                                            &rename_pane,
-                                            &rename_title,
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new(tr("显示行时间"))
-                                .icon(IconName::Clock)
-                                .checked(show_line_timestamps)
-                                .on_click(move |_, _, cx| {
-                                    let _ = timestamps_app.update(cx, |this, cx| {
-                                        this.toggle_terminal_line_timestamps(&timestamps_pane, cx);
-                                    });
-                                }),
-                        )
-                        .item(PopupMenuItem::separator())
-                        .item(
-                            PopupMenuItem::new(tr("向右分屏"))
-                                .icon(IconName::Columns2)
-                                .on_click(move |_, window, cx| {
-                                    let _ = split_right_app.update(cx, |this, cx| {
-                                        this.split_pane(
-                                            &split_right_tab,
-                                            &split_right_pane,
-                                            SplitDirection::Row,
-                                            false,
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new(tr("向下分屏"))
-                                .icon(IconName::Rows2)
-                                .on_click(move |_, window, cx| {
-                                    let _ = split_down_app.update(cx, |this, cx| {
-                                        this.split_pane(
-                                            &split_down_tab,
-                                            &split_down_pane,
-                                            SplitDirection::Column,
-                                            false,
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new(if zoomed {
-                                tr("还原窗格")
-                            } else {
-                                tr("最大化窗格")
-                            })
-                            .icon(if zoomed {
-                                IconName::Minimize2
-                            } else {
-                                IconName::Maximize2
-                            })
-                            .disabled(!can_zoom)
-                            .on_click(move |_, _window, cx| {
-                                let _ = zoom_app.update(cx, |this, cx| {
-                                    this.toggle_pane_zoom(&zoom_tab, &zoom_pane, cx);
-                                });
-                            }),
-                        )
-                        .item(PopupMenuItem::separator())
-                        .item(
-                            PopupMenuItem::new(tr("关闭窗格"))
-                                .icon(IconName::Close)
-                                .on_click(move |_, window, cx| {
-                                    let _ = close_app.update(cx, |this, cx| {
-                                        this.close_pane(&close_pane, window, cx);
-                                    });
-                                }),
-                        )
-                    }
-                })
-                .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
-                    if drag.tab_id == drop_tab {
-                        this.swap_panes(&drop_tab, &drag.pane_id, &drop_target, window, cx);
-                    }
-                }))
-                .on_file_drop(cx.listener(move |this, drag: &FileDrag, window, cx| {
-                    this.insert_dropped_paths(&file_drop_tab, &file_drop_pane, drag, window, cx);
-                }))
-                .actions(actions)
-                .into_any_element();
-        }
-
-        let drop_tab = tab_id.to_string();
-        let drop_target = pane_id.to_string();
-        div()
-            .id(SharedString::from(format!("v1-pane-{pane_id}")))
-            .flex()
-            .flex_col()
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
-                if drag.tab_id == drop_tab {
-                    this.swap_panes(&drop_tab, &drag.pane_id, &drop_target, window, cx);
-                }
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(content),
-            )
-            .into_any_element()
-    }
-
-    fn pane_actions(
-        &self,
+    pub(crate) fn dock_pane_insert_dropped_path(
+        &mut self,
         tab_id: &str,
         pane_id: &str,
-        zoomed: bool,
-        can_zoom: bool,
+        drag: &FileDrag,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let split_tab = tab_id.to_string();
-        let split_pane = pane_id.to_string();
-        let close_pane = pane_id.to_string();
-        let zoom_tab = tab_id.to_string();
-        let zoom_pane = pane_id.to_string();
-        let workspace_pane = pane_id.to_string();
-        h_flex()
-            .gap_1()
-            .items_center()
-            .child(
-                Button::new(SharedString::from(format!("v1-pane-zoom-{pane_id}")))
-                    .ghost()
-                    .xsmall()
-                    .icon(if zoomed {
-                        IconName::Minimize2
-                    } else {
-                        IconName::Maximize2
-                    })
-                    .tooltip(shortcut_tooltip(
-                        if zoomed {
-                            tr("还原窗格")
-                        } else {
-                            tr("最大化窗格")
-                        },
-                        "toggle_pane_zoom",
-                        cx.global::<Prefs>(),
-                    ))
-                    .disabled(!can_zoom)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_pane_zoom(&zoom_tab, &zoom_pane, cx);
-                    })),
-            )
-            .child(
-                Button::new(SharedString::from(format!("v1-pane-right-{pane_id}")))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Columns2)
-                    .tooltip(shortcut_tooltip(
-                        tr("向右分屏"),
-                        "split_right",
-                        cx.global::<Prefs>(),
-                    ))
-                    .on_click(cx.listener({
-                        let tab = split_tab.clone();
-                        let pane = split_pane.clone();
-                        move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.split_pane(&tab, &pane, SplitDirection::Row, false, window, cx);
-                        }
-                    })),
-            )
-            .child(
-                Button::new(SharedString::from(format!("v1-pane-down-{pane_id}")))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Rows2)
-                    .tooltip(shortcut_tooltip(
-                        tr("向下分屏"),
-                        "split_down",
-                        cx.global::<Prefs>(),
-                    ))
-                    .on_click(cx.listener({
-                        let tab = split_tab;
-                        let pane = split_pane;
-                        move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.split_pane(&tab, &pane, SplitDirection::Column, false, window, cx);
-                        }
-                    })),
-            )
-            .child(
-                Button::new(SharedString::from(format!(
-                    "v1-pane-open-workspace-{pane_id}"
-                )))
-                .ghost()
-                .xsmall()
-                .icon(IconName::FolderOpen)
-                .tooltip(shortcut_tooltip(
-                    tr("打开或切换到该目录的工作区"),
-                    "open_pane_workspace",
-                    cx.global::<Prefs>(),
-                ))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.open_workspace_at_pane(&workspace_pane, window, cx);
-                })),
-            )
-            .child(
-                Button::new(SharedString::from(format!("v1-pane-close-{pane_id}")))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .tooltip(shortcut_tooltip(
-                        tr("关闭窗格"),
-                        "close_pane",
-                        cx.global::<Prefs>(),
-                    ))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.close_pane(&close_pane, window, cx);
-                    })),
-            )
-            .into_any_element()
+    ) {
+        self.insert_dropped_paths(tab_id, pane_id, drag, window, cx);
     }
 
     fn toggle_terminal_line_timestamps(&mut self, pane_id: &str, cx: &mut Context<Self>) {

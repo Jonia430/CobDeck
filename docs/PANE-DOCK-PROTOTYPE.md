@@ -2,19 +2,13 @@
 
 分支：`feat/dock-pane`
 
-## 运行
-
-```powershell
-$env:COBDECK_PANE_DOCK = "1"
-.\scripts\dev.ps1
-```
-
-不设置该变量或设为 `0` 时继续使用原有 Pane 渲染路径。
+Dock Pane 区默认启用，不再依赖环境变量。
 
 ## 当前范围
 
 - 顶层工作区 Tab 条暂时保留，仍由 shell 管理。
 - 活动 Tab 的 `cob-layout` Pane 树会投影成一个 gpui-kit `DockArea`。
+- Pane 标题拖动、拖动预览、分屏落点和缩放由 Dock 负责。
 - 每个终端、编辑器和 Diff 实体都作为 Dock Panel 直接复用，不复制终端状态。
 - Dock 左侧或右侧的关闭动作被禁用；关闭仍必须走 shell 的脏缓冲区和运行中进程确认。
 - `cob-layout` 仍是结构来源。外部新建、关闭或分屏改变树时，Dock 会重建对应布局。

@@ -25,7 +25,6 @@ mod legacy_migration;
 mod markdown;
 mod palette;
 mod pane_dock;
-mod pane_frame;
 mod platform;
 mod prefs;
 mod remote;

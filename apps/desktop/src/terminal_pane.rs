@@ -645,12 +645,6 @@ impl TerminalPane {
         }
     }
 
-    pub fn hold_pty(&self, held: bool) {
-        if let Some(session) = &self.session {
-            session.hold_pty(held);
-        }
-    }
-
     pub fn grab_focus(&self, window: &mut Window, cx: &mut App) {
         let focus = self
             .view

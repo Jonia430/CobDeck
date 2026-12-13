@@ -46,8 +46,8 @@ pub(crate) struct FileUndo {
     pub label: String,
 }
 
-/// The drag payload for a FILES row. Deliberately a different type from
-/// `PaneDrag`, so a pane drag can never move files and vice versa.
+/// The drag payload for a FILES row. Deliberately distinct from Dock's
+/// `DragPanel`, so a pane drag can never move files and vice versa.
 #[derive(Clone)]
 pub(crate) struct FileDrag {
     /// The workspace the row belongs to; a drop into another workspace must be
