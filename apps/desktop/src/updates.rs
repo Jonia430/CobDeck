@@ -183,14 +183,25 @@ pub async fn check(source: UpdateSource) -> UpdateCheck {
             }
         };
         if !response.status().is_success() {
-            rate_limited |= response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || (response.status() == reqwest::StatusCode::FORBIDDEN
-                    && response
-                        .headers()
-                        .get("x-ratelimit-remaining")
-                        .and_then(|value| value.to_str().ok())
-                        .is_some_and(|value| value.trim() == "0"));
-            log::debug!("update check: {source} returned HTTP {}", response.status());
+            let status = response.status();
+            let limited_by_header = status == reqwest::StatusCode::FORBIDDEN
+                && response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.trim() == "0");
+            let limited_by_body = status == reqwest::StatusCode::FORBIDDEN
+                && !limited_by_header
+                && match response.bytes().await {
+                    Ok(bytes) if bytes.len() <= MAX_RESPONSE_BYTES => {
+                        body_is_rate_limit_exceeded(&bytes)
+                    }
+                    _ => false,
+                };
+            rate_limited |= status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || limited_by_header
+                || limited_by_body;
+            log::debug!("update check: {source} returned HTTP {status}");
             continue;
         }
         let bytes = match response.bytes().await {
@@ -290,6 +301,12 @@ fn parse_release(source: UpdateSource, body: &[u8]) -> Result<Option<ReleaseInfo
         url,
         asset,
     }))
+}
+
+fn body_is_rate_limit_exceeded(body: &[u8]) -> bool {
+    String::from_utf8_lossy(body)
+        .to_ascii_lowercase()
+        .contains("rate limit exceeded")
 }
 
 fn parse_asset(asset: &Value) -> Option<ReleaseAsset> {
@@ -522,6 +539,14 @@ mod tests {
     #[test]
     fn empty_release_list_is_not_a_parse_failure() {
         assert_eq!(parse_release(UpdateSource::Github, br#"[]"#), Ok(None));
+    }
+
+    #[test]
+    fn gitee_rate_limit_response_body_is_detected() {
+        assert!(body_is_rate_limit_exceeded(
+            b"403 Forbidden (Rate Limit Exceeded)"
+        ));
+        assert!(!body_is_rate_limit_exceeded(b"403 Forbidden"));
     }
 
     #[test]
