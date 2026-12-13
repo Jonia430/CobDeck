@@ -5,16 +5,17 @@
 //! projects panes into a gpui-kit `DockArea` so panel drag, split,
 //! drop-indicator and zoom behavior come from the component library.
 
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use cob_layout::{PaneNode, SplitDirection};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Placement;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
-    BasePanel, DockArea, DockAreaRenderer, DockEvent, DockLayout, DockPlacement, DragPanel,
-    DropIndicator, NodeId, PaneRef, Panel, PanelControl, PanelEvent, PanelHandle, PanelId,
-    TabGroup, TabGroupContext, TabGroupRenderer, TitleStyle, panel_handle,
+    AnyDrag, BasePanel, DockArea, DockAreaRenderer, DockEvent, DockLayout, DockPlacement,
+    DropIndicator, DropPlaceholderBounds, InsertTarget, NodeId, PaneRef, Panel, PanelControl,
+    PanelEvent, PanelHandle, PanelId, TabGroup, TabGroupContext, TabGroupRenderer, TitleStyle,
+    panel_handle,
 };
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{
@@ -25,9 +26,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyView, App, Context, Div, Empty, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, MouseButton, MouseDownEvent, SharedString, Stateful, Subscription, WeakEntity,
-    Window, div, px, size,
+    AnyElement, AnyView, App, Context, Div, DragMoveEvent, Empty, Entity, EventEmitter,
+    FocusHandle, Focusable, IntoElement, MouseButton, MouseDownEvent, SharedString, Stateful,
+    Subscription, WeakEntity, Window, div, px,
 };
 
 use crate::app::DeckApp;
@@ -110,6 +111,12 @@ struct DockPanePanel {
 
 struct PaneDockDragGhost {
     title: SharedString,
+}
+
+#[derive(Clone)]
+struct PaneDockDrag {
+    panel: PanelId,
+    preferred_placement: Rc<Cell<Option<Placement>>>,
 }
 
 #[derive(Clone)]
@@ -298,11 +305,15 @@ impl DockAreaRenderer for CobDeckDockRenderer {
     }
 
     fn tab_group_renderer(&self) -> Rc<dyn TabGroupRenderer> {
-        Rc::new(CobDeckTabGroupRenderer)
+        Rc::new(CobDeckTabGroupRenderer {
+            preferred_placement: Rc::new(Cell::new(None)),
+        })
     }
 }
 
-struct CobDeckTabGroupRenderer;
+struct CobDeckTabGroupRenderer {
+    preferred_placement: Rc<Cell<Option<Placement>>>,
+}
 
 impl TabGroupRenderer for CobDeckTabGroupRenderer {
     fn frame(&self, _: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
@@ -316,6 +327,7 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
     }
 
     fn content_frame(&self, _: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
+        let preferred_placement = self.preferred_placement.clone();
         div()
             .id("cobdeck-pane-group-content")
             .relative()
@@ -323,6 +335,18 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
+            .on_drag_move(move |event: &DragMoveEvent<AnyDrag>, _, cx| {
+                if !event.bounds.contains(&event.event.position) {
+                    preferred_placement.set(None);
+                    return;
+                }
+                let Some(drag) = event.drag(cx).value().downcast_ref::<PaneDockDrag>() else {
+                    return;
+                };
+                let placement = preferred_split_placement(event.bounds, event.event.position);
+                drag.preferred_placement.set(Some(placement));
+                preferred_placement.set(Some(placement));
+            })
     }
 
     fn render_tab_bar(
@@ -390,7 +414,7 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
                 let panel = &group.panels()[index];
                 let handle = PanelHandle::of(panel)?;
                 let title = handle.title(window, cx);
-                let mut tab = Tab::new()
+                let tab = Tab::new()
                     .selected(index == active_index)
                     .when(single_visible, |tab| tab.flex_1())
                     .child(title)
@@ -400,18 +424,6 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
                             group.select_tab(index, window, cx);
                         }
                     });
-                if group.is_droppable() {
-                    tab = tab
-                        .drag_over::<DragPanel>(|this, _, _, cx| {
-                            this.bg(cx.theme().tokens.secondary_hover)
-                        })
-                        .on_drop({
-                            let group = group.clone();
-                            move |drag: &DragPanel, window, cx| {
-                                group.drop_panel(drag.clone(), Some(index), true, window, cx);
-                            }
-                        });
-                }
                 Some(tab)
             })
             .collect::<Vec<_>>();
@@ -498,7 +510,13 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
         _: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let bounds = indicator.to();
+        let bounds = match indicator.placement() {
+            Some(_) => indicator.to(),
+            None => DropPlaceholderBounds::for_placement(
+                indicator.bounds(),
+                Some(self.preferred_placement.get().unwrap_or(Placement::Right)),
+            ),
+        };
         Some(
             div()
                 .absolute()
@@ -604,9 +622,12 @@ impl Panel for DockPanePanel {
         let menu_actions = PaneMenuActions::new(self, cx);
         let click_actions = menu_actions.clone();
         let drag_title = title.clone();
-        let drag = self
-            .source
-            .map(|source| DragPanel::new(PanelId::from(cx.entity().entity_id()), source));
+        let drag = self.source.map(|_| {
+            AnyDrag::new(PaneDockDrag {
+                panel: PanelId::from(cx.entity().entity_id()),
+                preferred_placement: Rc::new(Cell::new(None)),
+            })
+        });
         div()
             .w_full()
             .pl(px(5.0))
@@ -616,10 +637,8 @@ impl Panel for DockPanePanel {
             )))
             .child(Label::new(title).text_xs())
             .when_some(drag, move |this, drag| {
-                this.on_drag(drag, move |drag, offset, _, cx| {
+                this.on_drag(drag, move |_, _, _, cx| {
                     cx.stop_propagation();
-                    drag.set_drag_offset(offset);
-                    drag.set_preview_size(size(px(220.0), px(30.0)));
                     cx.new(|_| PaneDockDragGhost {
                         title: drag_title.clone(),
                     })
@@ -918,11 +937,42 @@ impl PaneDockLab {
         let layout = build_layout(snapshot.root.as_ref(), &panels, cx);
         area.update(cx, |area, cx| area.set_center(layout, window, cx));
         let signatures = panel_signatures(&panels, cx);
-        let dock_sub = cx.subscribe_in(&area, window, |this, _, event: &DockEvent, _, cx| {
-            if matches!(event, DockEvent::LayoutChanged) {
-                this.refresh_panel_sources(cx);
-            }
-        });
+        let dock_sub =
+            cx.subscribe_in(
+                &area,
+                window,
+                |this, _, event: &DockEvent, window, cx| match event {
+                    DockEvent::LayoutChanged => this.refresh_panel_sources(cx),
+                    DockEvent::DragDrop { item, target } => {
+                        let Some(drag) = item.value().downcast_ref::<PaneDockDrag>() else {
+                            return;
+                        };
+                        let Some(placement) = target
+                            .placement()
+                            .or_else(|| drag.preferred_placement.get())
+                        else {
+                            return;
+                        };
+                        let panel = drag.panel;
+                        let target_node = target.node();
+                        let area = this.area.clone();
+                        window.defer(cx, move |window, cx| {
+                            area.update(cx, |area, cx| {
+                                area.move_panel(
+                                    panel,
+                                    InsertTarget::Split {
+                                        node: target_node,
+                                        placement,
+                                        size: None,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    }
+                },
+            );
         let mut view = Self {
             owner,
             tab_id,
@@ -1024,6 +1074,28 @@ impl PaneDockLab {
 impl Render for PaneDockLab {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().size_full().child(self.area.clone())
+    }
+}
+
+fn preferred_split_placement(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    position: gpui_kit::Point<gpui_kit::Pixels>,
+) -> Placement {
+    let half_width = bounds.size.width * 0.5;
+    let half_height = bounds.size.height * 0.5;
+    let dx = (position.x - (bounds.left() + half_width)).abs();
+    let dy = (position.y - (bounds.top() + half_height)).abs();
+
+    if dx >= dy {
+        if position.x < bounds.left() + half_width {
+            Placement::Left
+        } else {
+            Placement::Right
+        }
+    } else if position.y < bounds.top() + half_height {
+        Placement::Top
+    } else {
+        Placement::Bottom
     }
 }
 
