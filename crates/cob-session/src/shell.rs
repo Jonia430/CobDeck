@@ -174,7 +174,7 @@ pub fn with_readline(mut spec: ShellSpec) -> ShellSpec {
 /// Both draw their command line with the legacy console API, which is the one
 /// case where a Windows console host can report the console's default
 /// background as an explicit ANSI black; see
-/// `cob_term::TerminalOptions::black_background_is_default`.
+/// `cob_term_core::TerminalOptions::black_background_is_default`.
 pub fn is_powershell(program: &Path) -> bool {
     program
         .file_stem()

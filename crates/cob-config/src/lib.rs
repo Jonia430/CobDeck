@@ -34,10 +34,10 @@ pub enum EditorMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TerminalSelectionAction {
-    /// Copy the selection and clear the highlight, matching native terminals.
-    #[default]
+    /// Copy the selection and clear the highlight.
     CopyAndClear,
     /// Copy the selection but keep it available for a later right-click action.
+    #[default]
     CopyAndKeep,
     /// Leave the selection highlighted and wait for an explicit copy action.
     KeepOnly,
@@ -47,10 +47,10 @@ pub enum TerminalSelectionAction {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TerminalRightClickAction {
-    /// Paste the clipboard, matching CobDeck's historical behavior.
-    #[default]
+    /// Paste the clipboard.
     Paste,
     /// Copy a non-empty selection, or paste when nothing useful is selected.
+    #[default]
     CopyOrPaste,
     /// Open the same context menu as a right-click on the pane title.
     ShowMenu,
@@ -110,10 +110,9 @@ fn normalize_font_choice(choice: FontChoice) -> FontChoice {
     }
 }
 
-/// Theme file ids. The palette itself lives in `cob-theme` as display data
-/// with no rendering dependency; this re-export keeps the durable identifier
-/// available to the settings layer.
-pub use cob_theme::ThemeId;
+/// Theme file ids are shared with the theme catalogue without making settings
+/// depend on the catalogue's palette and loading implementation.
+pub use cob_brand::ThemeId;
 
 impl Language {
     pub fn label(self) -> &'static str {
@@ -458,11 +457,11 @@ pub struct AppSettings {
     pub ui_font_size: f32,
     /// Per-machine base corner radius, in logical pixels. The default is
     /// [`DEFAULT_CORNER_RADIUS`], so a fresh install already uses one value.
-    /// Every rounded surface follows it (the theme's large radius keeps its
-    /// proportion), so one control unifies buttons, fields, rows, cards and
-    /// dialogs. The field stays optional only so a `null` written by an older
-    /// build loads as the default instead of breaking the settings file;
-    /// [`AppSettings::normalize`] turns `None` into the default.
+    /// Every rounded surface follows it directly, so one control unifies
+    /// buttons, fields, rows, cards and dialogs. The field stays optional only
+    /// so a `null` written by an older build loads as the default instead of
+    /// breaking the settings file; [`AppSettings::normalize`] turns `None` into
+    /// the default.
     #[serde(default = "default_corner_radius")]
     pub corner_radius: Option<f32>,
     /// Terminal, editor and diff family. `Auto` keeps the theme's optional
@@ -1112,7 +1111,7 @@ mod tests {
         assert_eq!(settings.theme, ThemeId::default());
         assert_eq!(
             settings.theme.as_str(),
-            cob_theme::DEFAULT_THEME,
+            cob_brand::DEFAULT_THEME,
             "a fresh install starts on Dusk"
         );
         assert_eq!(settings.font_size, 14.0);
@@ -1145,11 +1144,11 @@ mod tests {
         );
         assert_eq!(
             settings.terminal_selection,
-            TerminalSelectionAction::CopyAndClear
+            TerminalSelectionAction::CopyAndKeep
         );
         assert_eq!(
             settings.terminal_right_click,
-            TerminalRightClickAction::Paste
+            TerminalRightClickAction::CopyOrPaste
         );
         assert_eq!(
             settings.terminal_middle_click,
@@ -1371,11 +1370,11 @@ mod tests {
         );
         assert_eq!(
             settings.terminal_selection,
-            TerminalSelectionAction::CopyAndClear
+            TerminalSelectionAction::CopyAndKeep
         );
         assert_eq!(
             settings.terminal_right_click,
-            TerminalRightClickAction::Paste
+            TerminalRightClickAction::CopyOrPaste
         );
         assert_eq!(
             settings.terminal_middle_click,

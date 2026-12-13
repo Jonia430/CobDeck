@@ -20,7 +20,7 @@
 | 层 | 现在 |
 | --- | --- |
 | UI | gpui-fast 0.1.19（Zed GPUI fork） |
-| 终端内核 | libghostty-vt（默认）/ alacritty_terminal 0.26（回退） |
+| 终端内核 | libghostty-vt 1.0.1 |
 | PTY / SSH | portable-pty 0.9 / russh 0.64 |
 | 异步 | Tokio |
 
@@ -43,9 +43,16 @@ C:\msys64\usr\bin\pacman.exe -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-b
 .\scripts\build.ps1 -Run      # 或 scripts\dev.ps1
 ```
 
-发布：`.\scripts\build.ps1 -Release`（单文件 exe）、`-Release -Package`（便携目录/ZIP）、`.\scripts\installer.ps1 -Build`（Inno Setup 安装包）。Linux/macOS 直接 `cargo run -p cobdeck`；完整依赖见 [docs/BUILD.md](docs/BUILD.md)。
+发布 0.2.0（gpui-kit 壳）：`.\scripts\build.ps1 -Release -Package`，产物在 `target\dist\CobDeck-win64-0.2.0.zip`；平台支持矩阵、Ghostty 原生库要求与完整依赖见 [docs/BUILD.md](docs/BUILD.md)。
 
 测试：`cargo test --workspace`（`scripts/test.ps1` 还会跑 crate 边界检查）。
+
+## 源码仓库
+
+- [GitHub 仓库](https://github.com/Jonia430/CobDeck)
+- [Gitee 仓库](https://gitee.com/jonia430/cob-deck)
+
+设置页的“检查更新”可以从 GitHub 或 Gitee 检索最新版本，并可在两种更新源之间切换。
 
 ## 使用
 
@@ -57,7 +64,7 @@ C:\msys64\usr\bin\pacman.exe -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-b
 
 ## 路线图
 
-见 [docs/VSCODE-PARITY-TODO.md](docs/VSCODE-PARITY-TODO.md)；下一步包括编辑器选择、ProxyJump / 端口转发、持久会话（[docs/SESSION-SERVER.md](docs/SESSION-SERVER.md)）、Linux 包与自动更新。
+见 [docs/VSCODE-PARITY-TODO.md](docs/VSCODE-PARITY-TODO.md)；下一步包括编辑器选择、ProxyJump / 端口转发、持久会话（[docs/SESSION-SERVER.md](docs/SESSION-SERVER.md)）、Linux 包与自动更新。FILES 路径索引与超大仓库策略见 [docs/FILE-INDEX-PLAN.md](docs/FILE-INDEX-PLAN.md)。
 
 ## 文档
 

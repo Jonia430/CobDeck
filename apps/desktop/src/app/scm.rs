@@ -1654,7 +1654,7 @@ impl CobDeckApp {
                     .child(
                         div()
                             .flex()
-                            .h(px(30.0))
+                            .h(px(40.0))
                             .w_full()
                             .overflow_hidden()
                             .rounded(px(self.theme.metrics().radius_md))

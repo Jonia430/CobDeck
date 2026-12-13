@@ -3290,7 +3290,7 @@ mod tests {
             "a.txt",
             false,
             Some(b"one\ntwo\nthree\nfour\n".as_slice()),
-            Some(b"one\ntwo\nTHREE\nfour\n".as_slice()),
+            Some(b"one\nTHREE\nthree\nfour\n".as_slice()),
             false,
         );
         // Row 0 is context (`one`), row 1 changed (`two` / `THREE`), rows 2-3

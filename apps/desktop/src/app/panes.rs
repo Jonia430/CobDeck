@@ -60,6 +60,10 @@ impl CobDeckApp {
                         );
                     }
                 }
+                TerminalViewEvent::Zoom(_)
+                | TerminalViewEvent::Exited(_)
+                | TerminalViewEvent::Error
+                | TerminalViewEvent::RestartRequested => cx.notify(),
             },
         )
     }
@@ -459,10 +463,15 @@ impl CobDeckApp {
         // publish cadence before the pane produces its first flood.
         handle.set_frame_interval(crate::gpu::frame_interval());
         let pane_id = self.fresh_pane_id();
-        let view =
-            cx.new(|cx| TerminalView::new(handle.clone(), history.clone(), search_placeholder, cx));
+        let config = TerminalConfig {
+            history,
+            search_placeholder: search_placeholder.into(),
+            restart_on_enter: false,
+            shortcut: None,
+        };
+        let view = cx.new(|cx| TerminalView::new(handle.clone(), config, cx));
         let subscription = self.subscribe_terminal_events(&pane_id, &view, cx);
-        let style = self.terminal_style();
+        let style = self.terminal_style(cx);
         view.update(cx, |view, cx| {
             view.apply_style(style, cx);
         });

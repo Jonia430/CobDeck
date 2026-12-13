@@ -1,0 +1,613 @@
+//! One workspace file backend: the local `cob-fs` reader or the SFTP
+//! `cob-remote` reader.
+//!
+//! `LocalFs` is synchronous and `RemoteFs` runs on the Tokio runtime, so a
+//! caller receives an [`FsReply`]: a finished local result or a channel that
+//! delivers the remote one later. This keeps one copy of the file logic in the
+//! shell instead of a local and a remote branch at every call site.
+//!
+//! Remote reads/writes always run off the UI thread. A local read stays
+//! synchronous because opening a file is short, while a local save is only
+//! worth moving to a worker once the editor flow is ready for it.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use async_channel::Receiver;
+use cob_fs::{
+    DeleteOutcome, Entry, EntryKind, FileContent, FindHit, FsError, LineEnding, Listing, LocalFs,
+    TextEncoding, WriteResult,
+};
+use cob_remote::{RemoteEntry, RemoteFs, RemoteFsError, RemoteKind, RemoteListing, RemoteStat};
+use cob_search::SearchOptions;
+use cob_search::plan::{ParseCaps, SearchMode, SearchPlan, parse_grep_lines};
+use cob_ssh::SshControl;
+
+use crate::runtime;
+use crate::search_model::{ContentFileRow, group_remote_hits};
+
+/// A result a synchronous backend can return immediately and an asynchronous
+/// one delivers through a channel.
+pub(crate) enum FsReply<T> {
+    Ready(Result<T, FsError>),
+    Pending(Receiver<Result<T, FsError>>),
+}
+
+impl<T> FsReply<T> {
+    /// Await either kind, so a caller is written once for both backends.
+    pub(crate) async fn resolve(self) -> Result<T, FsError> {
+        match self {
+            Self::Ready(result) => result,
+            Self::Pending(receiver) => receiver.recv().await.unwrap_or_else(|_| {
+                Err(FsError::Io(
+                    "the file operation ended without a result".to_string(),
+                ))
+            }),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum Backend {
+    Local(LocalFs),
+    Remote(RemoteFs),
+}
+
+impl Backend {
+    pub(crate) fn local(root: &Path) -> Result<Self, FsError> {
+        LocalFs::new(root).map(Self::Local)
+    }
+
+    /// Open one explicit local file that is outside the active workspace.
+    ///
+    /// The backend is rooted at the file's parent, so the editor keeps the
+    /// usual containment checks for reloads and saves while the command
+    /// palette can still address a file anywhere the user points it at.
+    pub(crate) fn external_local_file(path: &Path) -> Result<(Self, String, FileContent), FsError> {
+        let canonical = std::fs::canonicalize(path)
+            .map_err(|_| FsError::NotFound(path.display().to_string()))?;
+        if !canonical.is_file() {
+            return Err(FsError::BadPath(path.display().to_string()));
+        }
+        let parent = canonical
+            .parent()
+            .ok_or_else(|| FsError::BadPath(canonical.display().to_string()))?
+            .to_path_buf();
+        let backend_path = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| FsError::BadPath(canonical.display().to_string()))?
+            .to_string();
+        let backend = Self::local(&parent)?;
+        let content = match backend.read_file(&backend_path) {
+            FsReply::Ready(result) => result?,
+            FsReply::Pending(_) => {
+                return Err(FsError::Unsupported(
+                    "local file read returned asynchronously".to_string(),
+                ));
+            }
+        };
+        let mut content = content;
+        content.path = canonical.to_string_lossy().into_owned();
+        content.abs_path = canonical;
+        content.root = Some(parent);
+        Ok((backend, backend_path, content))
+    }
+
+    /// Resolve a remote workspace root over SFTP. Fails when the root is not
+    /// an absolute directory on the server.
+    pub(crate) async fn connect_remote(control: SshControl, root: String) -> anyhow::Result<Self> {
+        RemoteFs::connect(control, root).await.map(Self::Remote)
+    }
+
+    pub(crate) fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
+
+    /// The remote filesystem when this backend drives one. Callers that need
+    /// containment must branch on [`Self::is_remote`] first: a remote root is
+    /// not a local path.
+    pub(crate) fn remote(&self) -> Option<&RemoteFs> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote(fs) => Some(fs),
+        }
+    }
+
+    pub(crate) fn list(&self, path: &str, show_hidden: bool) -> FsReply<Listing> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.list(path, show_hidden)),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move {
+                    fs.list(&path, show_hidden)
+                        .await
+                        .map(|listing| listing_from_remote(fs.root(), listing))
+                        .map_err(map_remote_error)
+                })
+            }
+        }
+    }
+
+    pub(crate) fn read_file(&self, path: &str) -> FsReply<FileContent> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.read_file(path)),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move {
+                    fs.read_file(&path)
+                        .await
+                        .map(|file| content_from_remote(fs.root(), file))
+                        .map_err(map_remote_error)
+                })
+            }
+        }
+    }
+
+    /// Raw bytes for a remote image preview. Local images already have a
+    /// readable absolute path and do not use this path.
+    pub(crate) fn read_remote_image(&self, path: &str) -> FsReply<Vec<u8>> {
+        match self {
+            Self::Local(_) => FsReply::Ready(Err(FsError::Unsupported(
+                "local images are read from their absolute path".to_string(),
+            ))),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move {
+                    fs.read_file(&path)
+                        .await
+                        .map(|file| file.bytes)
+                        .map_err(map_remote_error)
+                })
+            }
+        }
+    }
+
+    pub(crate) fn write_file_encoded(
+        &self,
+        path: &str,
+        text: &str,
+        encoding: TextEncoding,
+        eol: LineEnding,
+        expected_etag: Option<&str>,
+        force: bool,
+    ) -> FsReply<WriteResult> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.write_file_encoded(
+                path,
+                text,
+                encoding,
+                eol,
+                expected_etag,
+                force,
+            )),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                let text = text.to_string();
+                let expected = expected_etag.map(str::to_string);
+                pending(async move {
+                    fs.write_file_encoded(&path, &text, encoding, eol, expected.as_deref(), force)
+                        .await
+                        .map(|etag| WriteResult {
+                            etag,
+                            // SFTP does not return a modified time; the editor
+                            // keeps the size it sent and refreshes on reload.
+                            mtime: 0,
+                            size: text.len() as u64,
+                            line_count: text.lines().count().max(1),
+                        })
+                        .map_err(map_remote_error)
+                })
+            }
+        }
+    }
+
+    pub(crate) fn stat(&self, path: &str) -> FsReply<Entry> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.stat(path)),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move {
+                    fs.stat(&path)
+                        .await
+                        .map(|stat| entry_from_remote_stat(fs.root(), stat))
+                        .map_err(map_remote_error)
+                })
+            }
+        }
+    }
+
+    /// File-name matches for the SEARCH panel. The remote backend compiles the
+    /// same `find` pipeline the command palette uses.
+    pub(crate) fn find_names(
+        &self,
+        query: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> FsReply<Vec<FindHit>> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.find_with_timeout(query, limit, timeout)),
+            Self::Remote(fs) => {
+                let remote = fs.clone();
+                let query = query.to_string();
+                let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                pending(async move {
+                    let options = SearchOptions {
+                        limit: 0,
+                        timeout_ms,
+                        ..SearchOptions::default()
+                    };
+                    let plan = SearchPlan::new(options, SearchMode::Matches { limit });
+                    let command =
+                        plan.remote_command(remote.root(), &query, cob_session::posix_quote);
+                    let output = remote
+                        .control()
+                        .exec(&command, timeout, 1024 * 1024)
+                        .await
+                        .map_err(|error| FsError::Io(format!("{error:#}")))?;
+                    let parsed = plan
+                        .parse_remote(&output.stdout_text(), &query, ParseCaps::default())
+                        .ok_or_else(|| {
+                            let stderr = output.stderr_text();
+                            FsError::Io(if stderr.trim().is_empty() {
+                                "remote search failed".to_string()
+                            } else {
+                                stderr.trim().to_string()
+                            })
+                        })?;
+                    Ok(parsed
+                        .files
+                        .into_iter()
+                        .map(|hit| FindHit {
+                            path: hit.path,
+                            name: hit.name,
+                            kind: EntryKind::File,
+                            score: 0,
+                        })
+                        .collect())
+                })
+            }
+        }
+    }
+
+    /// Whether the local system trash can take this workspace's entries.
+    pub(crate) fn can_recycle(&self) -> bool {
+        match self {
+            Self::Local(fs) => fs.can_recycle(),
+            Self::Remote(_) => false,
+        }
+    }
+
+    pub(crate) fn create_file(&self, path: &str) -> FsReply<()> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.create_file(path).map(|_| ())),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move { fs.create_file(&path).await.map_err(map_remote_error) })
+            }
+        }
+    }
+
+    pub(crate) fn create_dir(&self, path: &str) -> FsReply<()> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.create_dir(path).map(|_| ())),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move { fs.create_dir(&path).await.map_err(map_remote_error) })
+            }
+        }
+    }
+
+    pub(crate) fn rename(&self, from: &str, to: &str) -> FsReply<()> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.rename(from, to)),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let from = from.to_string();
+                let to = to.to_string();
+                pending(async move { fs.rename(&from, &to).await.map_err(map_remote_error) })
+            }
+        }
+    }
+
+    pub(crate) fn copy(&self, from: &str, to: &str) -> FsReply<()> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.copy(from, to)),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let from = from.to_string();
+                let to = to.to_string();
+                pending(async move { fs.copy(&from, &to).await.map_err(map_remote_error) })
+            }
+        }
+    }
+
+    /// Delete one entry, preferring the system trash on a local backend.
+    /// SFTP has no trash, so a remote delete is always permanent and the UI
+    /// must have asked first.
+    pub(crate) fn delete(
+        &self,
+        path: &str,
+        recursive: bool,
+        trash: bool,
+    ) -> FsReply<DeleteOutcome> {
+        match self {
+            Self::Local(fs) => {
+                let path = path.to_string();
+                if trash {
+                    if fs.can_recycle() {
+                        FsReply::Ready(fs.delete_to_trash(&path))
+                    } else {
+                        // Never turn a requested recycle into a silent
+                        // permanent delete; the caller asks again.
+                        FsReply::Ready(Err(FsError::Unsupported(
+                            "the system trash is not writable".to_string(),
+                        )))
+                    }
+                } else {
+                    FsReply::Ready(
+                        fs.delete(&path, recursive)
+                            .map(|()| DeleteOutcome::Permanent),
+                    )
+                }
+            }
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move {
+                    fs.delete(&path, recursive)
+                        .await
+                        .map(|()| DeleteOutcome::Permanent)
+                        .map_err(map_remote_error)
+                })
+            }
+        }
+    }
+
+    /// Restore the most recently trashed copy of `path`. Only a local backend
+    /// has a trash to restore from.
+    pub(crate) fn restore_trash(&self, path: &str) -> FsReply<()> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.restore_from_trash(path)),
+            Self::Remote(_) => FsReply::Ready(Err(FsError::Unsupported(
+                "a remote delete cannot be undone".to_string(),
+            ))),
+        }
+    }
+
+    /// Content search for a remote workspace. The local walker runs on a
+    /// background executor in the shell instead, because it is CPU-bound and
+    /// `cob-search` owns that loop.
+    pub(crate) fn search_content(
+        &self,
+        query: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> FsReply<Vec<ContentFileRow>> {
+        match self {
+            Self::Local(_) => FsReply::Ready(Err(FsError::Unsupported(
+                "local content search runs on the background executor".to_string(),
+            ))),
+            Self::Remote(fs) => {
+                let remote = fs.clone();
+                let query = query.to_string();
+                let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                pending(async move {
+                    let options = SearchOptions {
+                        limit,
+                        timeout_ms,
+                        ..SearchOptions::default()
+                    };
+                    let plan = SearchPlan::new(options, SearchMode::Content { limit });
+                    let command =
+                        plan.remote_command(remote.root(), &query, cob_session::posix_quote);
+                    let output = remote
+                        .control()
+                        .exec(&command, timeout, 4 * 1024 * 1024)
+                        .await
+                        .map_err(|error| FsError::Io(format!("{error:#}")))?;
+                    // grep exits 1 for "no matches", which is a valid empty
+                    // result; anything else is a real failure.
+                    if output.rejected || output.timed_out {
+                        return Err(FsError::Io("remote content search was interrupted".into()));
+                    }
+                    if !matches!(output.exit_status, Some(0) | Some(1)) {
+                        let stderr = output.stderr_text();
+                        return Err(FsError::Io(if stderr.trim().is_empty() {
+                            "remote content search failed".to_string()
+                        } else {
+                            stderr.trim().to_string()
+                        }));
+                    }
+                    let hits = parse_grep_lines(&output.stdout_text(), limit);
+                    Ok(group_remote_hits(&hits))
+                })
+            }
+        }
+    }
+}
+
+/// Run one remote future on the SSH runtime and return its channel.
+fn pending<T, F>(work: F) -> FsReply<T>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, FsError>> + Send + 'static,
+{
+    let (tx, rx) = async_channel::bounded(1);
+    runtime::runtime().spawn(async move {
+        let result = work.await;
+        let _ = tx.send(result).await;
+    });
+    FsReply::Pending(rx)
+}
+
+fn map_remote_error(error: RemoteFsError) -> FsError {
+    match error {
+        RemoteFsError::BadPath(path) => FsError::BadPath(path),
+        RemoteFsError::NotFound(path) => FsError::NotFound(path),
+        RemoteFsError::IsDirectory(path) => FsError::IsDirectory(path),
+        RemoteFsError::TooLarge(path) => FsError::TooLarge(path),
+        RemoteFsError::Exists(path) => FsError::Exists(path),
+        RemoteFsError::Conflict {
+            current_etag,
+            mtime,
+            size,
+        } => FsError::Conflict {
+            current_etag,
+            mtime,
+            size,
+        },
+        RemoteFsError::Cancelled => FsError::Io("transfer cancelled".to_string()),
+        RemoteFsError::Sftp(message) => FsError::Io(message),
+    }
+}
+
+fn entry_kind(kind: RemoteKind) -> EntryKind {
+    match kind {
+        RemoteKind::File => EntryKind::File,
+        RemoteKind::Dir => EntryKind::Dir,
+        RemoteKind::Symlink => EntryKind::Symlink,
+        RemoteKind::Other => EntryKind::Other,
+    }
+}
+
+/// Absolute POSIX path for a workspace-relative remote entry. Only display
+/// and the image cache name use it, so it keeps the server's slash form.
+pub(crate) fn remote_abs_path(root: &str, relative: &str) -> String {
+    if relative.is_empty() {
+        root.to_string()
+    } else if root.ends_with('/') {
+        format!("{root}{relative}")
+    } else {
+        format!("{root}/{relative}")
+    }
+}
+
+fn listing_from_remote(root: &str, listing: RemoteListing) -> Listing {
+    Listing {
+        path: listing.path,
+        abs_path: PathBuf::from(remote_abs_path(root, "")),
+        entries: listing
+            .entries
+            .into_iter()
+            .map(|entry| entry_from_remote_entry(root, entry))
+            .collect(),
+        truncated: listing.truncated,
+    }
+}
+
+fn entry_from_remote_entry(root: &str, entry: RemoteEntry) -> Entry {
+    Entry {
+        name: entry.name,
+        abs_path: PathBuf::from(remote_abs_path(root, &entry.path)),
+        path: entry.path,
+        kind: entry_kind(entry.kind),
+        size: entry.size,
+        mtime: entry.mtime,
+        has_children: entry.has_children,
+    }
+}
+
+fn entry_from_remote_stat(root: &str, stat: RemoteStat) -> Entry {
+    let name = stat
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&stat.path)
+        .to_string();
+    Entry {
+        name,
+        abs_path: PathBuf::from(remote_abs_path(root, &stat.path)),
+        path: stat.path,
+        kind: entry_kind(stat.kind),
+        size: stat.size,
+        mtime: stat.mtime,
+        has_children: false,
+    }
+}
+
+/// `cob-fs` content from an SFTP read. The path stays workspace-relative and
+/// `root` is `None` because remote content has no local canonical root: image
+/// and Markdown containment must not treat a server path as a local file.
+pub(crate) fn content_from_remote(root: &str, file: cob_remote::RemoteFile) -> FileContent {
+    let language = cob_fs::language_for(
+        Path::new(&file.path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or(""),
+    )
+    .to_string();
+    FileContent {
+        abs_path: PathBuf::from(remote_abs_path(root, &file.path)),
+        root: None,
+        path: file.path,
+        line_count: file.text.lines().count().max(1),
+        text: file.text,
+        etag: file.etag,
+        mtime: file.mtime,
+        size: file.size,
+        language,
+        binary: file.binary,
+        image: file.image,
+        truncated: file.truncated,
+        encoding: file.encoding,
+        eol: file.eol,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "cobdeck-v1-backend-{name}-{}-{nanos}",
+            std::process::id(),
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn an_external_file_keeps_save_and_reload_inside_its_parent() {
+        let root = temp_dir("external-file");
+        let file = root.join("outside.txt");
+        std::fs::write(&file, "before\n").unwrap();
+
+        let (backend, backend_path, content) = Backend::external_local_file(&file).unwrap();
+        assert_eq!(backend_path, "outside.txt");
+        assert_eq!(content.text, "before\n");
+        assert_eq!(
+            content.path,
+            std::fs::canonicalize(&file).unwrap().display().to_string()
+        );
+
+        let result = match backend.write_file_encoded(
+            &backend_path,
+            "after\n",
+            content.encoding,
+            content.eol,
+            Some(&content.etag),
+            false,
+        ) {
+            FsReply::Ready(result) => result,
+            FsReply::Pending(_) => panic!("a local write must complete synchronously"),
+        };
+        assert!(result.is_ok());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+}

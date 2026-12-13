@@ -9,6 +9,10 @@
 //! Code that needs a lowercase or concatenated form should build it from
 //! [`SLUG`] at runtime instead of spelling the name out again.
 
+mod theme_id;
+
+pub use theme_id::{DEFAULT_THEME, ThemeId};
+
 /// Human-facing product name, used in window titles and UI copy.
 pub const NAME: &str = "CobDeck";
 

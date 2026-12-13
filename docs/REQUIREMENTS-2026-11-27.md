@@ -34,7 +34,7 @@
 | GL-1 | 毛玻璃 | Win10 虚拟机中 FILES 悬浮态卡顿 | 中-大 | P2 | 已测量（master 未复现，待复测） |
 | ED-3 | 编辑器 | 缩进参考竖线 | 中 | P2 | 已完成 |
 | ED-4 | 编辑器 | 按文件格式语法高亮 | 大 | P2 | 已完成 |
-| VT-1 | 终端内核 | 是否删除 alacritty 回退内核、只保留 libghostty-vt | 大 | P2 | 待讨论 |
+| VT-1 | 终端内核 | 删除 alacritty 回退内核、只保留 libghostty-vt | 大 | P2 | 已完成（2026-12-11） |
 | KIT-1 | UI 组件 | Markdown 预览改用 gpui-kit `TextView` | 中 | P2 | 已完成 |
 | KIT-2 | UI 组件 | 语法着色升级（tree-sitter / gpui-kit highlighter，可选） | 中-大 | P3 | 待确认 |
 | KIT-3 | UI 组件 | 编辑器整体迁移 `EditorState` 评估 | 大 | P3 | 待确认 |
@@ -52,7 +52,7 @@
 - **批次 2（编辑器光标几何）✅ 2026-11-28 已完成**：ED-2 + ED-6（同一套坐标），随后 ED-5（见文末「批次 2 实施记录」）。
 - **批次 3（交互与外观）✅ 2026-11-28 完成**：GL-2（真实窗口验证通过）、SH-1、SC-2（本地真实窗口验证通过，SSH 与冲突场景待复核）；PN-1 经用户决定整个去掉。
 - **批次 4（需要设计决策或环境实测）✅ 2026-11-28**：ED-3、ED-4 完成并在真实窗口验证；GL-1 在 master/本 VM 实测未复现（详见「批次 4 实施记录」），待用户在 0.1.16+ 构建复测。
-- **批次 5（待讨论，产品/构建策略）**：VT-1（是否删除 alacritty 回退内核）。
+- **批次 5（已完成，2026-12-11）**：VT-1 删除 alacritty 回退内核。
 - **批次 6（后续 UI 组件复用，2026-11-28 追加）**：KIT-1（Markdown 预览）✅ 2026-11-29 完成 → KIT-2（语法着色升级，ED-4 扫描器之后的可选项，待确认）→ KIT-3（编辑器迁移立项评估，待确认）；KIT-4 在 0.x 现状下明确不做；KIT-5（1.0 UI 层全面改用 gpui-kit）2026-12-01 记入待办，待立项。顺序按「收益 ÷ 改动风险」排，KIT-1 是唯一低风险项。
 - **批次 7（工作区分组与会话视图，2026-11-28 追加）✅ 2026-11-28**：GRP-1（存储形状 B：显式 `sidebar_order` + 组内成员表）→ GRP-2/GRP-4 → GRP-3 → SES-1，见文末「批次 7 实施记录」。
 
@@ -208,15 +208,15 @@
 
 ### GL-2 非毛玻璃下终端选中态不可见
 
-- **现状**：终端单元格颜色在 `cob-term` 内解析，选中背景使用主题 `selection_bg`（`cob-theme/src/lib.rs:107`），是 `mix(panel, accent, 0.30)`。毛玻璃关闭后窗口背景为透明/纯色，选中色与背景对比不足，用户以为无法选中。
-- **改动**：在非毛玻璃（`theme.glass() == None` 或 `window_blur` 关闭）时提高选中对比：要么 `selection_bg` 随材质切换（主题快照层面），要么终端渲染对选中区做不透明度补偿。注意 CLAUDE.md 要求：终端单元格颜色由 `cob-term` 解析，`TerminalView::apply_style` / `Command::SetPalette` 是唯一入口，不能在 UI 里重绘。
+- **现状**：终端单元格颜色在 `cob-term-core` 内解析，选中背景使用主题 `selection_bg`（`cob-theme/src/lib.rs:107`），是 `mix(panel, accent, 0.30)`。毛玻璃关闭后窗口背景为透明/纯色，选中色与背景对比不足，用户以为无法选中。
+- **改动**：在非毛玻璃（`theme.glass() == None` 或 `window_blur` 关闭）时提高选中对比：要么 `selection_bg` 随材质切换（主题快照层面），要么终端渲染对选中区做不透明度补偿。注意 CLAUDE.md 要求：终端单元格颜色由 `cob-term-core` 解析，`TerminalView::apply_style` / `Command::SetPalette` 是唯一入口，不能在 UI 里重绘。
 - **验收**：关闭毛玻璃（含关闭模糊）后，终端拖选内容清晰可辨；浅色与深色主题各验证一次；毛玻璃开启时不回退。
 - **纠偏（2026-11-28）**：终端选中色此前**没有**使用主题：`palette_bg`（`ui/terminal.rs`）写死 `0x364F6B`，且拆成三个两位十六进制数绕过了 `no_colour_literals_outside_theme` 的扫描。`theme.selection_bg` 只被编辑器和 diff 使用。
 - **状态**：已完成（2026-11-28），真实窗口验证通过。改动：
   1. `cob-theme::UiPalette::selection_fill(frosted)`：毛玻璃表面用主题值；不透明表面把 `selection_bg` 往 `accent` 再混 35%，作为「无半透明层托底」时的对比补偿。终端与编辑器共用同一个派生函数。
   2. 终端：`TerminalStyle` 新增 `selection_bg`，由 `terminal_style()` 按 `pane_surface().is_some() && window_blur` 计算；`TerminalElement` 用它替换硬编码色，`StyleChange` 增加 paint-only 的 `selection` 标记。`window_blur` 开关现在会调用 `apply_terminal_style`，否则切换模糊后颜色不刷新。
   3. 编辑器/diff：`ThemeSnapshot` 增加按窗口记录的 `selection_opaque`（无毛玻璃编辑面，或关闭模糊时为真），`theme.selection()` 返回对应的填充色；`selection_highlight`、删除行尾标记与 diff 的新行标记全部改走它。
-  4. 仍然遵守架构约束：选中高亮是 UI overlay，不是单元格颜色；`Command::SetPalette` 未被新增用途，`cob-term` 不感知 selection。
+  4. 仍然遵守架构约束：选中高亮是 UI overlay，不是单元格颜色；`Command::SetPalette` 未被新增用途，`cob-term-core` 不感知 selection。
   5. 顺带修了一个启动时序缺陷：第一次 `apply_terminal_style` 早于平台背景材质生效，`backdrop_active` 尚为 false，导致 `pane_surface()` 与选中色一直按「不透明」计算且不再重推。`sync_window_material` 现在返回材质结果是否变化，`render` 用 `cx.defer` 在帧末重推一次终端样式（不在 render 中直接更新子视图）。
   - 单测：`cargo test -p cobdeck --bins` 341 通过；`cargo test -p cob-theme` 28 通过（新增 `a_solid_surface_strengthens_the_selection_towards_the_accent` 与 `selection_fill_stays_visible_on_the_terminal_background`）；`cargo fmt --all -- --check` 干净；clippy 维持 604 条既有基线。
   - 真实窗口（隔离 `COBDECK_STATE_DIR` 的 debug 实例，150% DPI，`target/verify-gl2/`；`terminal_selection = keep-only` 以便截图保留选区）：
@@ -321,21 +321,11 @@
 
 ## 十、终端内核（待讨论）
 
-### VT-1 是否删除 alacritty 回退内核
+### VT-1 删除 alacritty 回退内核（已于 2026-12-11 完成）
 
-- **现状**：Windows GNU x64 默认链接 vendored libghostty-vt 1.0.1（`vt-ghostty` 是默认 feature），性能和内存是当初换核的理由，日常开发跑的也是它。alacritty 不是第二选择，而是**兜底**：
-  - `crates/cob-term/build.rs` 只对 `x86_64-pc-windows-gnu` 提供 vendored 库；MSVC、Linux、macOS 打开默认 feature 时链不上，打一条 warning 后回退 `alacritty_terminal`，构建不失败。开发者可用 `COBDECK_GHOSTTY_LIB_DIR` 指向自己（Zig）编出来的库改用 ghostty。
-  - `scripts/build.ps1 -Alacritty` / `scripts/test.ps1 -Alacritty` 是 Windows 上的显式回退开关。
-  - Settings → About 通过 `cob_term::GHOSTTY_BACKEND` 报告实际链接的内核（不能读 `cfg!(feature = "vt-ghostty")`）。
-  - 代码量：alacritty 实现 `crates/cob-term/src/terminal.rs` 约 1370 行（含它自己的 reflow/flood 回归测试）；ghostty 侧 `crates/cob-term/src/ghostty/` 约 2790 行。
-- **要讨论的**：是否把「只保留 ghostty」定为产品方向，删掉回退内核。
-- **若确认删除，范围**：
-  1. 删除 `crates/cob-term/src/terminal.rs`、`alacritty_terminal` 依赖与 vendored 副本；
-  2. 删除 `build.rs` 的回退分支、`vt-ghostty` feature 的 cfg 管道，`GHOSTTY_BACKEND` 的 3 处引用（About、`cob-session` 的 ConPTY resize 测试分支、`cob-term/src/lib.rs` 常量）一并收敛；
-  3. `scripts/*.ps1` 去掉 `-Alacritty`；CLAUDE.md、`docs/LIMITATIONS.md`、`docs/LIBGHOSTTY-VT*.md`、`docs/ARCHITECTURE.md` 同步；
-  4. 双内核的对照回归测试（reflow/flood）只剩一套。
-- **代价（关键决策点）**：删除后，没有 vendored 库的目标**构建直接失败**，而不是「能跑但慢」。Linux/macOS/MSVC 的开发者必须自备 libghostty-vt（提供一个 Zig 构建脚本或 CI 产物是前置条件）；如果还要求这些平台开箱即用，就需要先补上仓库内的构建/分发方案，VT-1 才能落地。
-- **验收（若实施）**：`cargo test --workspace` 在 Windows GNU 全绿；`-Alacritty` 开关、`alacritty_terminal` 依赖与相关文档引用清零；README/BUILD 明确各平台如何取得 libghostty-vt。
+- **实施结果（2026-12-11）**：旧实现、依赖、vendor 副本、Cargo feature、环境变量和脚本开关均已删除；`cob-term-core` 只链接 libghostty-vt。
+- **平台影响**：Windows GNU x64 使用仓库内静态库；Linux/macOS/MSVC 必须提供 `COBDECK_GHOSTTY_LIB_DIR` 或兼容构建，缺少原生库时构建直接失败。
+- **验证要求**：终端契约、PTY/SSH actor、渲染器和两个桌面壳共用同一内核构建链；文档与 About 只报告 libghostty-vt。
 
 ---
 
@@ -379,7 +369,7 @@
 - **与 KIT-4 的关系**：KIT-4 的「不实施」清单（diff / dock-layout / FILES·SCM·SEARCH 行 / 文本框 / 终端渲染）是 0.x 现状下的取舍，KIT-5 落地前需重新立项评估，不默认推翻；复核项与风险见 [GPUI-KIT.md](GPUI-KIT.md) §四 KIT-5。
 - **前置条件**：主题双轨映射（`ThemeSnapshot` / `Tone` ↔ gpui-kit Theme）、毛玻璃 `kit::fill`、IME 与光标几何、revision 缓存 / prepaint / 虚拟化等性能契约、键盘所有权与 `rem_scope::dialog`、动效 `FrameBudget`；另有 Apache-2.0 NOTICE 与 gpui-fast 版本联动。
 - **验收（立项后细化）**：功能与观感不回退；主题（含毛玻璃、浅色）一致；终端、编辑器、列表的帧预算不退化；`cargo test --workspace` 与 `check-layers` 全绿。
-- **状态**：待办（2026-12-01 记录）。迁移顺序、阶段划分与哪些自建组件保留，待立项确定。
+- **状态**：进行中。2026-12-02 已在 `feat/1.0-gpui-kit` 落地 P0（`apps/desktop-v1` 第一版真实工作区，见 [GPUI-KIT.md](GPUI-KIT.md) KIT-5-v1）；阶段、组件对照、待办与验收标准见 [1.0-REFACTOR.md](1.0-REFACTOR.md)。
 
 ## 十二、工作区分组与会话视图（2026-11-28 追加）
 
@@ -465,7 +455,7 @@
 3. **GL-1**：优化范围仅 Win10 虚拟机，还是所有软件渲染（WARP/`COBDECK_FORCE_SOFTWARE`）环境？——2026-11-28：先搁置；master 上尚未复现（见上），复现后按「所有软件渲染环境」统一处理，不做仅 Win10 的分支。
 4. ~~**ED-4**：语法高亮首批语言？~~ 已确认（2026-11-28）：Rust / JSON / TOML / Markdown / SQL，另有既有的 Python / Shell / C 家族。
 5. ~~**PN-1**：远程 pane 的路径是否必须实时跟随 `cd`？~~ 已决定整个需求不实施（2026-11-28）。
-6. **VT-1**：是否删除 alacritty 回退内核、只保留 libghostty-vt？取决于跨平台构建策略（见上）。
+6. **VT-1（已完成）**：删除 alacritty 回退内核，只保留 libghostty-vt。
 7. **KIT-2**：是否接受继续引入 Apache-2.0 的 GPUI Kit（KIT-1 于 2026-11-29 落地即接受了 `gpui-base` 及其依赖与版本联动；`gpui-component` / tree-sitter 仍未引入）？触发条件仍是扫描器上限成为实际问题。
 8. **KIT-3**：编辑器迁移是否按 [GPUI-KIT.md](GPUI-KIT.md) 的验收清单正式立项？
 9. ~~**GRP-1**：分组存储选 A（成员字段）还是 B（显式 `sidebar_order` 节点）？~~ 已决定（2026-11-28）：B，见 GRP-1 决策。

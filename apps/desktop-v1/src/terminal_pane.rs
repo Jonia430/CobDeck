@@ -1,0 +1,964 @@
+//! Transport and lifecycle adapter for the shared `cob-term-gpui` widget.
+//!
+//! PTY/SSH creation, remote reconnects, Agent polling and pane status remain
+//! application concerns. Keyboard, IME, selection, clipboard, search,
+//! scrollback and history suggestions are owned by `cob-term-gpui`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use cob_agent::{SessionStatus, resolve_registry};
+use cob_session::{ProcessActivity, SessionConfig, SessionHandle, spawn_local};
+use cob_ssh::{SshConfig, SshControl};
+use cob_term_gpui::{
+    TerminalCommand, TerminalConfig, TerminalMiddleClickAction, TerminalRightClickAction,
+    TerminalSelectionAction, TerminalShortcutResolver, TerminalStyle, TerminalView,
+    TerminalViewEvent,
+};
+use gpui_kit::Focusable as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    button::Button,
+    label::Label,
+    menu::{PopupMenu, PopupMenuItem},
+    v_flex,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Pixels, Point,
+    Render, SharedString, Subscription, Window, anchored, deferred, div, px,
+};
+
+use crate::command_history::CommandHistoryStore;
+use crate::i18n::{tr, tr_args};
+use crate::prefs::{self, Prefs};
+
+/// Signal to the shell: title/status changed, the pane was activated, a turn
+/// finished while hidden, or Ctrl+wheel requested a zoom step.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PaneEvent {
+    Changed,
+    Activated,
+    Finished { agent: SharedString },
+    Zoom(i32),
+}
+
+/// The snapshot the shell uses for status dots.
+#[derive(Clone, Debug)]
+pub struct PaneStatus {
+    pub status: SessionStatus,
+    pub agent_id: Option<SharedString>,
+    pub agent: Option<SharedString>,
+    pub finished_unread: bool,
+    pub exited: bool,
+    pub visible: bool,
+}
+
+impl EventEmitter<PaneEvent> for TerminalPane {}
+
+#[derive(Clone)]
+enum Transport {
+    Local {
+        cwd: PathBuf,
+    },
+    Remote {
+        config: SshConfig,
+        start_dir: Option<String>,
+    },
+}
+
+struct TerminalContextMenu {
+    menu: Entity<PopupMenu>,
+    position: Point<Pixels>,
+    _dismiss: Subscription,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RemoteReconnect {
+    armed_at: Option<std::time::Instant>,
+}
+
+impl RemoteReconnect {
+    fn enter(&mut self) -> bool {
+        if let Some(armed_at) = self.armed_at {
+            if armed_at.elapsed() < Duration::from_millis(30) {
+                return false;
+            }
+            self.armed_at = None;
+            true
+        } else {
+            self.armed_at = Some(std::time::Instant::now());
+            false
+        }
+    }
+
+    fn reset(&mut self) {
+        self.armed_at = None;
+    }
+
+    fn armed(self) -> bool {
+        self.armed_at.is_some()
+    }
+}
+
+pub struct TerminalPane {
+    session: Option<Arc<SessionHandle>>,
+    transport: Transport,
+    view: Option<Entity<TerminalView>>,
+    _view_subscription: Option<Subscription>,
+    focus: FocusHandle,
+    base_title: SharedString,
+    custom_title: Option<SharedString>,
+    font_size: Pixels,
+    palette: cob_term_core::Palette,
+    history: Arc<CommandHistoryStore>,
+    shortcut: TerminalShortcutResolver,
+    visible: bool,
+    exit: Option<Option<i32>>,
+    connecting: bool,
+    connect_error: Option<SharedString>,
+    finished_unread: bool,
+    remote_reconnect: RemoteReconnect,
+    pending_context_menu: Option<Point<Pixels>>,
+    context_menu: Option<TerminalContextMenu>,
+    _task: gpui_kit::Task<()>,
+}
+
+impl TerminalPane {
+    pub fn new(
+        cx: &mut Context<Self>,
+        cwd: PathBuf,
+        font_size: Pixels,
+        palette: cob_term_core::Palette,
+    ) -> Self {
+        let session = Self::start_session(&cwd, palette);
+        let history = CommandHistoryStore::load(prefs::local_history_path());
+        let base_title = SharedString::from(session.label().to_string());
+        Self::with_session(
+            Transport::Local { cwd },
+            session,
+            history,
+            base_title,
+            font_size,
+            palette,
+            cx,
+        )
+    }
+
+    pub fn new_remote(
+        cx: &mut Context<Self>,
+        config: SshConfig,
+        start_dir: Option<String>,
+        font_size: Pixels,
+        palette: cob_term_core::Palette,
+    ) -> Self {
+        let history = CommandHistoryStore::load(prefs::remote_history_path(
+            &config.user,
+            &config.host,
+            config.port,
+        ));
+        let transport = Transport::Remote {
+            config: config.clone(),
+            start_dir,
+        };
+        let base_title = SharedString::from(config.label());
+        let task = Self::start_remote(&transport, palette, cx);
+        Self {
+            session: None,
+            transport,
+            view: None,
+            _view_subscription: None,
+            focus: cx.focus_handle(),
+            base_title,
+            custom_title: None,
+            font_size,
+            palette,
+            history,
+            shortcut: shortcut_resolver(cx),
+            visible: false,
+            exit: None,
+            connecting: true,
+            connect_error: None,
+            finished_unread: false,
+            remote_reconnect: RemoteReconnect::default(),
+            pending_context_menu: None,
+            context_menu: None,
+            _task: task,
+        }
+    }
+
+    pub fn from_remote_session(
+        cx: &mut Context<Self>,
+        config: SshConfig,
+        start_dir: Option<String>,
+        session: cob_ssh::SshSession,
+        font_size: Pixels,
+        palette: cob_term_core::Palette,
+    ) -> Self {
+        let history = CommandHistoryStore::load(prefs::remote_history_path(
+            &config.user,
+            &config.host,
+            config.port,
+        ));
+        let control = session.control.clone();
+        let handle = Arc::new(session.terminal);
+        handle.set_palette(palette);
+        Self::spawn_remote_agent_watch(handle.clone(), control);
+        let base_title = SharedString::from(handle.label().to_string());
+        if let Some(dir) = start_dir.as_deref().filter(|dir| dir.starts_with('/')) {
+            handle.write_text(format!("cd -- {}\r", cob_session::posix_quote(dir)));
+        }
+        Self::with_session(
+            Transport::Remote { config, start_dir },
+            handle,
+            history,
+            base_title,
+            font_size,
+            palette,
+            cx,
+        )
+    }
+
+    fn with_session(
+        transport: Transport,
+        session: Arc<SessionHandle>,
+        history: Arc<CommandHistoryStore>,
+        base_title: SharedString,
+        font_size: Pixels,
+        palette: cob_term_core::Palette,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self {
+            session: Some(session),
+            transport,
+            view: None,
+            _view_subscription: None,
+            focus: cx.focus_handle(),
+            base_title,
+            custom_title: None,
+            font_size,
+            palette,
+            history,
+            shortcut: shortcut_resolver(cx),
+            visible: false,
+            exit: None,
+            connecting: false,
+            connect_error: None,
+            finished_unread: false,
+            remote_reconnect: RemoteReconnect::default(),
+            pending_context_menu: None,
+            context_menu: None,
+            _task: cx.spawn(async move |_, _| {}),
+        };
+        this.install_view(cx);
+        this
+    }
+
+    fn start_session(cwd: &std::path::Path, palette: cob_term_core::Palette) -> Arc<SessionHandle> {
+        let config = SessionConfig {
+            cwd: Some(cwd.to_path_buf()),
+            cols: 120,
+            rows: 32,
+            palette,
+            label: String::new(),
+            ..Default::default()
+        };
+        Arc::new(spawn_local(config).expect("failed to start a local shell for the 1.0 workspace"))
+    }
+
+    fn install_view(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        session.set_visible(self.visible);
+        let config = TerminalConfig {
+            history: self.history.clone(),
+            search_placeholder: tr("搜索终端内容").into(),
+            restart_on_enter: self.is_remote(),
+            shortcut: Some(self.shortcut.clone()),
+        };
+        let view = cx.new(|cx| TerminalView::new(session, config, cx));
+        let style = self.style(cx);
+        view.update(cx, |view, cx| {
+            view.apply_style(style, cx);
+        });
+        let subscription = cx.subscribe(&view, |this, _view, event: &TerminalViewEvent, cx| {
+            this.on_view_event(event, cx);
+        });
+        self.view = Some(view);
+        self._view_subscription = Some(subscription);
+    }
+
+    fn style(&self, cx: &App) -> TerminalStyle {
+        let prefs = cx.global::<Prefs>();
+        let font_family = prefs::terminal_font_family(prefs, cx.theme().mono_font_family.clone());
+        TerminalStyle::from_gpui_kit(
+            cx.theme(),
+            self.palette,
+            crate::palette::selection_fill(cx),
+            selection_action(prefs.terminal_selection),
+            right_click_action(prefs.terminal_right_click),
+            middle_click_action(prefs.terminal_middle_click),
+        )
+        .with_font_family(font_family)
+        .with_font_size(f32::from(self.font_size))
+        .with_padding(4.0)
+    }
+
+    fn on_view_event(&mut self, event: &TerminalViewEvent, cx: &mut Context<Self>) {
+        match event {
+            TerminalViewEvent::MetaChanged => {
+                self.sync_finished(cx);
+                cx.emit(PaneEvent::Changed);
+            }
+            TerminalViewEvent::Activated => cx.emit(PaneEvent::Activated),
+            TerminalViewEvent::Zoom(step) => cx.emit(PaneEvent::Zoom(*step)),
+            TerminalViewEvent::ShowContextMenu { x, y, .. } => {
+                self.pending_context_menu = Some(gpui_kit::point(px(*x), px(*y)));
+            }
+            TerminalViewEvent::Exited(code) => {
+                self.exit = Some(*code);
+                self.remote_reconnect.reset();
+                cx.emit(PaneEvent::Changed);
+            }
+            TerminalViewEvent::Error => cx.emit(PaneEvent::Changed),
+            TerminalViewEvent::RestartRequested => self.handle_remote_reconnect_enter(cx),
+        }
+        cx.notify();
+    }
+
+    fn sync_finished(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let meta = session.meta();
+        if meta.finished_unread
+            && !self.finished_unread
+            && let Some(agent) = &meta.agent
+        {
+            cx.emit(PaneEvent::Finished {
+                agent: SharedString::from(agent.name.clone()),
+            });
+        }
+        self.finished_unread = meta.finished_unread;
+    }
+
+    fn start_remote(
+        transport: &Transport,
+        palette: cob_term_core::Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Task<()> {
+        let Transport::Remote { config, .. } = transport else {
+            unreachable!("start_remote is only used by a remote pane");
+        };
+        let config = config.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let result = tokio::time::timeout(
+                crate::remote::SSH_CONNECT_TIMEOUT,
+                cob_ssh::connect_session(config),
+            )
+            .await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| this.finish_remote(result, palette, cx));
+        })
+    }
+
+    fn finish_remote(
+        &mut self,
+        result: Result<Result<cob_ssh::SshSession, anyhow::Error>, tokio::time::error::Elapsed>,
+        palette: cob_term_core::Palette,
+        cx: &mut Context<Self>,
+    ) {
+        self.connecting = false;
+        let session = match result {
+            Ok(Ok(session)) => session,
+            Ok(Err(error)) => {
+                self.connect_error =
+                    Some(tr_args("连接失败：{error}", &[("error", format!("{error:#}"))]).into());
+                cx.notify();
+                cx.emit(PaneEvent::Changed);
+                return;
+            }
+            Err(_) => {
+                self.connect_error = Some(tr("连接超时").into());
+                cx.notify();
+                cx.emit(PaneEvent::Changed);
+                return;
+            }
+        };
+        let control = session.control.clone();
+        let handle = Arc::new(session.terminal);
+        handle.set_palette(palette);
+        Self::spawn_remote_agent_watch(handle.clone(), control);
+        self.palette = palette;
+        self.session = Some(handle.clone());
+        self.base_title = SharedString::from(handle.label().to_string());
+        self.connect_error = None;
+        self.exit = None;
+        self.remote_reconnect.reset();
+        if let Transport::Remote {
+            start_dir: Some(dir),
+            ..
+        } = &self.transport
+            && dir.starts_with('/')
+        {
+            handle.write_text(format!("cd -- {}\r", cob_session::posix_quote(dir)));
+        }
+        self.install_view(cx);
+        cx.notify();
+        cx.emit(PaneEvent::Changed);
+    }
+
+    fn spawn_remote_agent_watch(session: Arc<SessionHandle>, control: SshControl) {
+        let weak = Arc::downgrade(&session);
+        drop(session);
+        let registry = resolve_registry(&[], &[]);
+        crate::runtime::runtime().spawn(async move {
+            let mut announced = None;
+            let mut versions: HashMap<(String, u32), Option<String>> = HashMap::new();
+            loop {
+                if weak.strong_count() == 0 || !control.is_connected().await {
+                    break;
+                }
+                if let Some(observation) = control
+                    .probe_processes(&registry, Duration::from_secs(4), 512 * 1024)
+                    .await
+                {
+                    let Some(handle) = weak.upgrade() else {
+                        break;
+                    };
+                    if let Some(processes) = observation.running_processes {
+                        handle.observe_process_activity(ProcessActivity::observed(processes));
+                    }
+                    if let Some(mut found) = observation.agent {
+                        if announced.as_deref() != Some(found.agent.id.as_str()) {
+                            log::debug!(
+                                "ssh pane: agent {} attributed from remote process {} (pid {})",
+                                found.agent.id,
+                                found.name,
+                                found.pid
+                            );
+                        }
+                        announced = Some(found.agent.id.clone());
+                        let version_key = (found.agent.id.clone(), found.pid);
+                        if let Some(Some(version)) = versions.get(&version_key) {
+                            found.agent.version = Some(version.clone());
+                        }
+                        handle.set_agent_from_process(Some(found.agent.clone()));
+                        if let std::collections::hash_map::Entry::Vacant(entry) =
+                            versions.entry(version_key)
+                        {
+                            let version = control
+                                .probe_agent_version(
+                                    &found.agent.command,
+                                    Duration::from_secs(4),
+                                    64 * 1024,
+                                )
+                                .await;
+                            entry.insert(version.clone());
+                            if version.is_some()
+                                && let Some(handle) = weak.upgrade()
+                            {
+                                found.agent.version = version;
+                                handle.set_agent_from_process(Some(found.agent));
+                            }
+                        }
+                    } else {
+                        announced = None;
+                        handle.set_agent_from_process(None);
+                    }
+                    if let Some(shell_pid) = observation.shell_pid
+                        && let Some(cwd) = control
+                            .shell_cwd_for_pid(shell_pid, Duration::from_secs(4), 4096)
+                            .await
+                    {
+                        handle.report_cwd(PathBuf::from(cwd));
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
+
+    pub fn title(&self) -> SharedString {
+        resolved_title(self.custom_title.as_ref(), &self.base_title)
+    }
+
+    /// Set a user-facing pane title. The shell label remains the fallback for
+    /// panes that have never been renamed.
+    pub fn rename(&mut self, title: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let title = title.into();
+        if title.is_empty() {
+            return;
+        }
+        self.custom_title = Some(title);
+        cx.notify();
+        cx.emit(PaneEvent::Changed);
+    }
+
+    pub fn session_title(&self) -> Option<SharedString> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.meta().title.clone())
+            .map(SharedString::from)
+    }
+
+    pub fn kill(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.session.take() {
+            session.kill();
+        }
+        self.view = None;
+        self._view_subscription = None;
+        cx.notify();
+    }
+
+    pub fn status(&self) -> PaneStatus {
+        let Some(session) = &self.session else {
+            return PaneStatus {
+                status: SessionStatus::Starting,
+                agent_id: None,
+                agent: None,
+                finished_unread: false,
+                exited: self.exit.is_some(),
+                visible: self.visible,
+            };
+        };
+        let meta = session.meta();
+        PaneStatus {
+            status: meta.status,
+            agent_id: meta
+                .agent
+                .as_ref()
+                .map(|agent| SharedString::from(agent.id.clone())),
+            agent: meta
+                .agent
+                .as_ref()
+                .map(|agent| SharedString::from(agent.name.clone())),
+            finished_unread: meta.finished_unread,
+            exited: self.exit.is_some() || meta.status.is_terminal(),
+            visible: self.visible,
+        }
+    }
+
+    /// Whether closing this pane would terminate work the user started.
+    ///
+    /// Refresh a local process tree at the moment of the close so a script
+    /// started within the watcher's polling interval is not missed. SSH panes
+    /// use their latest asynchronous probe result; if that probe could not
+    /// observe the remote process table, an active Agent status is the
+    /// conservative fallback.
+    pub fn has_running_process(&self) -> bool {
+        let Some(session) = &self.session else {
+            return false;
+        };
+        let activity = session.refresh_process_activity();
+        let meta = session.meta();
+        process_means_running(
+            activity,
+            meta.status,
+            meta.agent.is_some(),
+            self.exit.is_some(),
+        )
+    }
+
+    pub fn set_visible(&mut self, visible: bool, _cx: &mut Context<Self>) {
+        if self.visible == visible {
+            return;
+        }
+        self.visible = visible;
+        if let Some(session) = &self.session {
+            session.set_visible(visible);
+        }
+    }
+
+    pub fn mark_seen(&self) {
+        if let Some(session) = &self.session {
+            session.mark_seen();
+        }
+    }
+
+    pub fn cwd_display(&self) -> String {
+        match &self.transport {
+            Transport::Local { cwd } => cwd.display().to_string(),
+            Transport::Remote { start_dir, .. } => start_dir.clone().unwrap_or_default(),
+        }
+    }
+
+    pub fn working_dir(&self) -> Option<PathBuf> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.current_dir())
+            .or_else(|| match &self.transport {
+                Transport::Local { cwd } => Some(cwd.clone()),
+                Transport::Remote { .. } => None,
+            })
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self.transport, Transport::Remote { .. })
+    }
+
+    pub fn write_text(&self, text: &str) {
+        if !text.is_empty()
+            && let Some(session) = &self.session
+        {
+            session.write_text(text.to_string());
+        }
+    }
+
+    pub fn hold_pty(&self, held: bool) {
+        if let Some(session) = &self.session {
+            session.hold_pty(held);
+        }
+    }
+
+    pub fn grab_focus(&self, window: &mut Window, cx: &mut App) {
+        let focus = self
+            .view
+            .as_ref()
+            .map(|view| view.read(cx).focus_handle.clone())
+            .unwrap_or_else(|| self.focus.clone());
+        window.focus(&focus, cx);
+    }
+
+    pub fn set_style(
+        &mut self,
+        font_size: Pixels,
+        palette: cob_term_core::Palette,
+        cx: &mut Context<Self>,
+    ) {
+        self.font_size = font_size;
+        self.palette = palette;
+        self.shortcut = shortcut_resolver(cx);
+        if let Some(view) = &self.view {
+            view.update(cx, |view, cx| view.set_shortcut(self.shortcut.clone(), cx));
+        }
+        let style = self.style(cx);
+        if let Some(view) = &self.view {
+            view.update(cx, |view, cx| {
+                view.apply_style(style, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn restart(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.session.take() {
+            session.kill();
+        }
+        self.view = None;
+        self._view_subscription = None;
+        self.context_menu = None;
+        self.pending_context_menu = None;
+        self.exit = None;
+        self.finished_unread = false;
+        self.remote_reconnect.reset();
+        self.connect_error = None;
+        match self.transport.clone() {
+            Transport::Local { cwd } => {
+                let session = Self::start_session(&cwd, self.palette);
+                self.base_title = SharedString::from(session.label().to_string());
+                self.session = Some(session);
+                self.connecting = false;
+                self.install_view(cx);
+            }
+            Transport::Remote { .. } => {
+                self.connecting = true;
+                self._task = Self::start_remote(&self.transport, self.palette, cx);
+            }
+        }
+        cx.notify();
+        cx.emit(PaneEvent::Changed);
+    }
+
+    fn handle_remote_reconnect_enter(&mut self, cx: &mut Context<Self>) {
+        if !self.is_remote() || self.exit.is_none() {
+            return;
+        }
+        if self.remote_reconnect.enter() {
+            self.restart(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn show_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.view.clone() else {
+            return;
+        };
+        let has_selection = view.read(cx).selection.is_some();
+        let copy_view = view.clone();
+        let paste_view = view.clone();
+        let search_view = view.clone();
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            menu.item(
+                PopupMenuItem::new(tr("复制"))
+                    .disabled(!has_selection)
+                    .on_click(move |_, _, cx| {
+                        copy_view.update(cx, |view, cx| view.copy_visible(cx));
+                    }),
+            )
+            .item(PopupMenuItem::new(tr("粘贴")).on_click(move |_, _, cx| {
+                paste_view.update(cx, |view, cx| view.paste_clipboard(cx));
+            }))
+            .item(
+                PopupMenuItem::new(tr("查找")).on_click(move |_, window, cx| {
+                    search_view.update(cx, |view, cx| view.show_search(window, cx));
+                }),
+            )
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        let dismiss = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+            this.context_menu = None;
+            let focus = this
+                .view
+                .as_ref()
+                .map(|view| view.read(cx).focus_handle.clone())
+                .unwrap_or_else(|| this.focus.clone());
+            window.focus(&focus, cx);
+            cx.notify();
+        });
+        self.context_menu = Some(TerminalContextMenu {
+            menu,
+            position,
+            _dismiss: dismiss,
+        });
+        cx.notify();
+    }
+}
+
+fn selection_action(action: cob_config::TerminalSelectionAction) -> TerminalSelectionAction {
+    match action {
+        cob_config::TerminalSelectionAction::CopyAndClear => TerminalSelectionAction::CopyAndClear,
+        cob_config::TerminalSelectionAction::CopyAndKeep => TerminalSelectionAction::CopyAndKeep,
+        cob_config::TerminalSelectionAction::KeepOnly => TerminalSelectionAction::KeepOnly,
+    }
+}
+
+fn shortcut_resolver(cx: &App) -> TerminalShortcutResolver {
+    let shortcuts = cx.global::<Prefs>().shortcuts.clone();
+    Arc::new(move |keystroke| {
+        prefs::matching_terminal_shortcut(&shortcuts, keystroke)
+            .and_then(TerminalCommand::from_shortcut)
+    })
+}
+
+fn resolved_title(custom: Option<&SharedString>, fallback: &SharedString) -> SharedString {
+    custom.cloned().unwrap_or_else(|| fallback.clone())
+}
+
+fn right_click_action(action: cob_config::TerminalRightClickAction) -> TerminalRightClickAction {
+    match action {
+        cob_config::TerminalRightClickAction::Paste => TerminalRightClickAction::Paste,
+        cob_config::TerminalRightClickAction::CopyOrPaste => TerminalRightClickAction::CopyOrPaste,
+        cob_config::TerminalRightClickAction::ShowMenu => TerminalRightClickAction::ShowMenu,
+        cob_config::TerminalRightClickAction::None => TerminalRightClickAction::None,
+    }
+}
+
+fn middle_click_action(action: cob_config::TerminalMiddleClickAction) -> TerminalMiddleClickAction {
+    match action {
+        cob_config::TerminalMiddleClickAction::None => TerminalMiddleClickAction::None,
+        cob_config::TerminalMiddleClickAction::Paste => TerminalMiddleClickAction::Paste,
+        cob_config::TerminalMiddleClickAction::CopyOrPaste => {
+            TerminalMiddleClickAction::CopyOrPaste
+        }
+    }
+}
+
+impl Render for TerminalPane {
+    #[allow(refining_impl_trait)]
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.session.is_none() {
+            let muted = cx.theme().muted_foreground;
+            let danger = cx.theme().danger;
+            let error = self.connect_error.clone();
+            let had_error = error.is_some();
+            let connecting = self.connecting;
+            let display_title = self.title();
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .track_focus(&self.focus)
+                .child(
+                    Label::new(if connecting {
+                        tr_args("正在连接 {label}…", &[("label", display_title.to_string())])
+                    } else {
+                        tr_args("{label} 未连接", &[("label", display_title.to_string())])
+                    })
+                    .text_sm(),
+                )
+                .children(error.map(|error| {
+                    Label::new(error)
+                        .text_xs()
+                        .text_color(danger)
+                        .max_w(px(460.0))
+                }))
+                .children((!connecting).then(|| {
+                    Button::new("v1-remote-retry")
+                        .xsmall()
+                        .label(tr("重新连接"))
+                        .on_click(cx.listener(|this, _, _, cx| this.restart(cx)))
+                }))
+                .children((connecting && !had_error).then(|| {
+                    Label::new(tr("SSH 连接在后台打开，完成后自动进入终端"))
+                        .text_xs()
+                        .text_color(muted)
+                }))
+                .into_any_element();
+        }
+
+        if let Some(position) = self.pending_context_menu.take() {
+            self.show_context_menu(position, window, cx);
+        }
+
+        let Some(view) = self.view.clone() else {
+            return div().size_full().into_any_element();
+        };
+        let context_menu = self.context_menu.as_ref().map(|menu| {
+            deferred(
+                anchored()
+                    .position(menu.position)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(menu.menu.clone()),
+            )
+            .with_priority(gpui_kit::base::POPUP_PRIORITY)
+        });
+
+        let remote_ended = self.is_remote() && self.exit.is_some();
+        let reconnect_armed = self.remote_reconnect.armed();
+        div()
+            .size_full()
+            .relative()
+            .child(view)
+            .children(context_menu)
+            .children(remote_ended.then(|| {
+                v_flex()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .p_2()
+                    .items_center()
+                    .bg(cx.theme().popover)
+                    .gap_2()
+                    .child(
+                        Label::new(if reconnect_armed {
+                            tr("再按一次 Enter 重新连接")
+                        } else {
+                            tr("按 Enter 确认重新连接")
+                        })
+                        .text_xs()
+                        .text_color(cx.theme().warning),
+                    )
+                    .child(
+                        Button::new("v1-remote-reconnect")
+                            .xsmall()
+                            .label(tr("重新连接"))
+                            .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
+                    )
+            }))
+            .into_any_element()
+    }
+}
+
+fn process_means_running(
+    activity: ProcessActivity,
+    status: SessionStatus,
+    has_agent: bool,
+    exited: bool,
+) -> bool {
+    if exited || status.is_terminal() {
+        return false;
+    }
+    if activity.observed {
+        return activity.is_running();
+    }
+    matches!(
+        status,
+        SessionStatus::Working
+            | SessionStatus::Thinking
+            | SessionStatus::Waiting
+            | SessionStatus::Blocked
+            | SessionStatus::Unknown
+    ) || (status == SessionStatus::Starting && has_agent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RemoteReconnect, process_means_running, resolved_title};
+    use cob_agent::SessionStatus;
+    use cob_session::ProcessActivity;
+    use gpui_kit::SharedString;
+
+    #[test]
+    fn remote_reconnect_needs_two_enters() {
+        let mut reconnect = RemoteReconnect::default();
+        assert!(!reconnect.enter());
+        assert!(reconnect.armed());
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        assert!(reconnect.enter());
+        assert!(!reconnect.armed());
+    }
+
+    #[test]
+    fn a_renamed_terminal_keeps_its_title_over_the_shell_label() {
+        let fallback = SharedString::from("PowerShell");
+        let custom = SharedString::from("build");
+        assert_eq!(resolved_title(Some(&custom), &fallback), custom);
+        assert_eq!(resolved_title(None, &fallback), fallback);
+    }
+
+    #[test]
+    fn running_descendants_protect_a_terminal_but_an_idle_shell_does_not() {
+        assert!(process_means_running(
+            ProcessActivity::observed(1),
+            SessionStatus::Idle,
+            false,
+            false
+        ));
+        assert!(!process_means_running(
+            ProcessActivity::observed(0),
+            SessionStatus::Working,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn an_unobserved_remote_falls_back_to_active_agent_status() {
+        assert!(process_means_running(
+            ProcessActivity::default(),
+            SessionStatus::Working,
+            true,
+            false
+        ));
+        assert!(!process_means_running(
+            ProcessActivity::default(),
+            SessionStatus::Idle,
+            true,
+            false
+        ));
+        assert!(!process_means_running(
+            ProcessActivity::observed(1),
+            SessionStatus::Exited,
+            true,
+            true
+        ));
+    }
+}

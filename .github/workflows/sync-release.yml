@@ -1,0 +1,139 @@
+name: Sync Gitee Release to GitHub
+
+"on":
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "要同步的 Gitee Release Tag（例如 v0.1.16-beta）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-release-${{ inputs.tag_name }}
+  cancel-in-progress: false
+
+env:
+  GITEE_OWNER: jonia430
+  GITEE_REPO: cob-deck
+
+jobs:
+  sync-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch Gitee release metadata
+        env:
+          TAG_NAME: ${{ inputs.tag_name }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # Keep the tag safe for use in a shell command and API path.
+          if [[ ! "$TAG_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "无效的 tag: $TAG_NAME" >&2
+            exit 1
+          fi
+
+          encoded_tag="$(jq -rn --arg tag "$TAG_NAME" '$tag | @uri')"
+          api_url="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}/releases/tags/${encoded_tag}"
+          if [[ -n "${GITEE_TOKEN:-}" ]]; then
+            api_url="${api_url}?access_token=${GITEE_TOKEN}"
+          fi
+
+          echo "读取 Gitee Release: ${GITEE_OWNER}/${GITEE_REPO}@${TAG_NAME}"
+          curl --fail --silent --show-error --location \
+            --retry 3 --retry-all-errors \
+            --connect-timeout 30 \
+            --output gitee-release.json \
+            "$api_url"
+
+          jq -e --arg tag "$TAG_NAME" \
+            '.tag_name == $tag and ((.assets // []) | type == "array")' \
+            gitee-release.json > /dev/null
+
+          jq -r '
+            .assets[]?
+            | select(.browser_download_url | contains("/releases/download/"))
+            | [.name, .browser_download_url]
+            | @tsv
+          ' gitee-release.json > assets.tsv
+
+          if [[ ! -s assets.tsv ]]; then
+            echo "Gitee Release 中没有软件附件，停止同步。" >&2
+            exit 1
+          fi
+
+          echo "将同步以下软件附件："
+          cut -f 1 assets.tsv
+
+      - name: Download software assets
+        run: |
+          set -euo pipefail
+          mkdir -p downloads
+
+          while IFS=$'\t' read -r asset_name asset_url; do
+            [[ -n "$asset_name" ]] || continue
+            if [[ "$asset_name" == "." || "$asset_name" == ".." || "$asset_name" == */* ]]; then
+              echo "不安全的附件名: $asset_name" >&2
+              exit 1
+            fi
+
+            echo "下载附件: $asset_name"
+            curl --fail --silent --show-error --location \
+              --retry 3 --retry-all-errors \
+              --connect-timeout 30 \
+              --output "downloads/${asset_name}" \
+              "$asset_url"
+
+            if [[ ! -s "downloads/${asset_name}" ]]; then
+              echo "附件为空或下载失败: $asset_name" >&2
+              exit 1
+            fi
+          done < assets.tsv
+
+          ls -lh downloads/
+
+      - name: Create GitHub release and upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+
+          release_name="$(jq -r '.name // empty' gitee-release.json)"
+          if [[ -z "$release_name" ]]; then
+            release_name="$TAG_NAME"
+          fi
+          jq -r '.body // ""' gitee-release.json > release-notes.md
+          is_prerelease="$(jq -r '.prerelease // false' gitee-release.json)"
+
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "GitHub Release $TAG_NAME 已存在，只同步附件。"
+          else
+            release_args=(
+              --repo "$GITHUB_REPOSITORY"
+              --title "$release_name"
+              --notes-file release-notes.md
+              --verify-tag
+            )
+            if [[ "$is_prerelease" == "true" ]]; then
+              release_args+=(--prerelease)
+            fi
+
+            echo "在 GitHub 创建 Release $TAG_NAME。"
+            gh release create "$TAG_NAME" "${release_args[@]}"
+          fi
+
+          mapfile -d '' assets < <(find downloads -maxdepth 1 -type f -print0)
+          if (( ${#assets[@]} == 0 )); then
+            echo "没有可上传的附件。" >&2
+            exit 1
+          fi
+
+          gh release upload "$TAG_NAME" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+          echo "GitHub Release 同步完成: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG_NAME"

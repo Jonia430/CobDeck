@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="256" height="256" role="img" aria-label="CobDeck">
+  <!--
+    CobDeck application icon.
+    Accent: vertical gradient from the reference pink (#F040B0) through coral
+    to white at the bottom. The border is inset so its round caps stay inside
+    the rounded frame; the pane divider stops at the status bar.
+    The divider and the status bar share a single group opacity so their
+    crossing stays the same tone as the two strokes instead of stacking two
+    60% alphas into a brighter patch.
+  -->
+  <defs>
+    <linearGradient id="edge" gradientUnits="userSpaceOnUse" x1="0" y1="5" x2="0" y2="95">
+      <stop offset="0" stop-color="#F040B0"/>
+      <stop offset="0.55" stop-color="#FF8E8E"/>
+      <stop offset="1" stop-color="#FFFFFF"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="5" y="5" width="90" height="90" rx="20" fill="#0D1117" stroke="url(#edge)" stroke-width="6"/>
+
+  <!-- Pane divider and status bar: one translucent layer -->
+  <g opacity="0.6">
+    <line x1="73.5" y1="10" x2="73.5" y2="80" stroke="url(#edge)" stroke-width="5" stroke-linecap="round"/>
+    <line x1="10" y1="80" x2="90" y2="80" stroke="url(#edge)" stroke-width="5" stroke-linecap="round"/>
+  </g>
+
+  <!-- Prompt ">" -->
+  <polyline points="30,35 46,50 30,65" fill="none" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Cursor -->
+  <line x1="52" y1="63" x2="66" y2="63" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round"/>
+</svg>

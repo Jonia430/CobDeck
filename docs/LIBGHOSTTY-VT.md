@@ -1,12 +1,11 @@
 # 终端内核升级：libghostty-vt 集成评估与迁移方案
 
-更新于 2026-11-21（评审修订版）。本文回答一个问题：**CobDeck 的 pane 是伪终端，能否把 VT 内核从 `alacritty_terminal` 换成 Ghostty 的 `libghostty-vt`，换来更顺、更好用的终端交互？**
+更新于 2026-12-11。本文记录 **CobDeck 把 VT 内核切换为 Ghostty `libghostty-vt` 的评估、迁移与落地结果**。
 
-- **结论**：可以换，架构上已经留好接缝（[ARCHITECTURE.md](ARCHITECTURE.md) 的“替换终端内核”、[README](../README.md) 路线图第 5 条）。但换之前必须先做 **Option 0 成本对照**：本仓库已 vendored `alacritty_terminal`，三个定点 patch（no-pull、CSI 16/18/19 t、Kitty 键盘）约 1–2 周即可覆盖今天最痛的三项；只有 Option 0 无法满足目标，或长期维护原生库可接受时，才进入迁移。
+- **结论**：迁移已完成。libghostty-vt 是唯一终端内核，旧的 VT 实现、依赖、fallback 开关和 vendor 副本均已删除。
 - **值不值得**：真正收益是 ConPTY no-pull、像素尺寸查询、Kitty 键盘、字素/同步输出正确性、搜索与滚动的增量能力；**不是帧率**。`libghostty-vt` 是无窗口、无 PTY、无渲染器的 VT 内核，换它不等于换 Ghostty 的 GPU 渲染。
 - **成本**：Option 0 约 1–2 周；Option 1 约 3–5 周（S0 2–3 天 + S1 1–2 周 + S2 1 周 + S3 1 周 + 缓冲），另加长期原生依赖、ABI 与双后端维护。
 - **前提**：S0 必须证明链接、取帧成本、resize 行为、键位映射与搜索可读性；本机 Windows GNU 是主路径，官方提供 `x86_64-windows-gnu` 预编译包。
-- **何时不做**：只缺一两个转义序列 → 选 Option 0；不接受原生库、Linux/macOS 的 Zig 依赖或双后端期 → 保持 alacritty + 定点 patch；痛点是绘制/输入延迟 → 先做帧预算与 GPUI/ConPTY 剖析，换内核没有直接帮助。
 
 ## 0. 术语与阶段
 
@@ -36,13 +35,13 @@ libghostty-vt 1.0.1（[文档](https://lib.ghostty.org/vt/index.html)、[安装]
 
 ## 2. 现有接缝与真实影响面
 
-`cob-term` 是全仓库唯一依赖 VT 内核的 crate（`crates/cob-term/Cargo.toml`：`alacritty_terminal 0.26` + `parking_lot`，另有 `vendor/alacritty_terminal` 的顶部折行补丁）。会话 actor 是唯一写者，UI 只消费不可变 `Frame`；`FrameSink` 用 `shows_same_picture` 去重，至多每 8 ms 发布一次（软件渲染 33 ms）。
+`cob-term-core` 是全仓库唯一依赖 VT 内核的 crate，链接 vendored libghostty-vt。会话 actor 是唯一写者，UI 只消费不可变 `Frame`；`FrameSink` 用 `shows_same_picture` 去重，至多每 8 ms 发布一次（软件渲染 33 ms）。
 
 ### 2.1 方法映射（S1 的退出条件以此表为准）
 
 原文的 `new, feed, resize, ...` 省略号掩盖了 actor 与 UI 实际调用的方法。下表是完整清单；“模拟”表示在新后端内实现等价行为并保留测试：
 
-| `cob-term` 方法 | 用途 | Ghostty 映射 | 迁移动作 |
+| `cob-term-core` 方法 | 用途 | Ghostty 映射 | 迁移动作 |
 | --- | --- | --- | --- |
 | `new(cols, rows, scrollback)` | 建终端 | `ghostty_terminal_new` + 选项 | 在 session 线程闭包内构造；设置 scrollback 行/字节上限、pull 策略 |
 | `feed(bytes)` | 唯一写入口 | `ghostty_terminal_vt_write` | 同步 effect 回调；禁止回调内重入/阻塞 |
@@ -78,7 +77,7 @@ libghostty-vt 1.0.1（[文档](https://lib.ghostty.org/vt/index.html)、[安装]
 
 ### 2.4 影响面
 
-`cob-term` 内部实现、`Modes`/`FrameCell` 公开类型、`encode_*` 适配、构建脚本；`cob-session` 需要改构造位置、9001 扫描、pull 选项、OSC 52 策略、同步输出期间的 agent 屏幕轮询；UI 侧 S2 才改输入编码。**“`cob-session` 不产生 diff”不再作为 S1 门槛**——它既做不到，也会掩盖必要的改动。
+`cob-term-core` 内部实现、`Modes`/`FrameCell` 公开类型、`encode_*` 适配、构建脚本；`cob-session` 需要改构造位置、9001 扫描、pull 选项、OSC 52 策略、同步输出期间的 agent 屏幕轮询；UI 侧 S2 才改输入编码。**“`cob-session` 不产生 diff”不再作为 S1 门槛**——它既做不到，也会掩盖必要的改动。
 
 ## 3. 收益与证据
 
@@ -146,23 +145,22 @@ S0 只回答“能不能链接、成本多少、行为差在哪”，范围必�
 
 | 阶段 | 时间 | 内容 | 退出条件 | 收益/止损 |
 | --- | --- | --- | --- | --- |
-| S1 内核替换 | 1–2 周 | `cob-term` 内新增 ghostty 后端；feed/effects、resize、frame、modes、scroll、search、dump/visible_lines；完整方法映射表；`FrameCell`/`Modes` 公开类型变更 | `cargo test -p cob-term` 全绿（resize 断言按新语义重写）；方法映射表逐项有实现/删除理由；单帧预算达标；struct 静态断言通过 | 拿到 #4–#8、#10 的基础；若取帧或搜索超预算，回退 Option 0 |
+| S1 内核替换 | 1–2 周 | `cob-term-core` 内新增 ghostty 后端；feed/effects、resize、frame、modes、scroll、search、dump/visible_lines；完整方法映射表；`FrameCell`/`Modes` 公开类型变更 | `cargo test -p cob-term-core` 全绿（resize 断言按新语义重写）；方法映射表逐项有实现/删除理由；单帧预算达标；struct 静态断言通过 | 拿到 #4–#8、#10 的基础；若取帧或搜索超预算，回退 Option 0 |
 | S2 输入迁移 | 1 周 | `Modes` 扩字段；key 编码换 Ghostty；9001 扫描器；win32 lone ESC；kitty/win32 优先级；鼠标/粘贴保持 | 键位/输入法回归矩阵（死键、AltGr、IME、Shift+Enter、中文引号）；无输入延迟回退 | 兑现 #2；若编码器质量不达标，S2 不合并，S1 回答 kitty 不支持 |
 | S3 打开收益 | 1 周 | ConPTY `pull=false`、CSI 16 t、kitty flags；删除 vendor 补丁前先移植 3 个测试；更新 LIMITATIONS/RESIZE/CLAUDE.md | 真实窗口 smoke（`scripts/smoke.ps1`）+ PowerShell/cmd/Claude Code/vim/helix/SSH+tmux；`cargo test --workspace` 绿 | 兑现 #1、#3、#5–#9；若 no-pull 的空白行 UX 不可接受，撤回该项或只对 ConPTY 局部启用 |
 | S4 可选 | 独立排期 | 亚行平滑滚动、Kitty graphics、selection 迁移、搜索增量、字素 UI | 各自单独验收，不与 S1–S3 捆在一起 | 每项单独 kill |
 
-### 6.3 双后端与默认值
+### 6.3 单一内核
 
-- 编译期 feature `vt-ghostty` 现在是 `apps/desktop` 的**默认 feature**（2026-11-22 切换）。`build.rs` 只在目标能链接库时发出 `cfg(vt_ghostty_backend)`：Windows GNU 用 vendored 静态库，其他目标若没有 `COBDECK_GHOSTTY_LIB_DIR` 则打警告并回退 alacritty；`--no-default-features` / `-Alacritty` 可显式切回。两套后端都保留，`scripts/test.ps1 -Alacritty` 跑旧后端。
-- 测试分两类：后端无关（`Frame` 契约、去重、搜索 UI 语义）与后端相关（reflow、pull、顶部锚定、输入编码）；后者必须两套都跑或有明确排除理由。
-- S3 收口后删除 alacritty 后端与 vendor 目录；若 Linux/macOS 仍无 Zig/系统包，旧后端保留在 `cfg(not(windows))`，不得直接删除。
-- 删除条件：`cargo test --workspace` 在 Windows GNU、Linux、macOS 三目标绿；smoke 矩阵通过；文档与构建脚本同步。
+- 2026-12-11 起 libghostty-vt 是 `cob-term-core` 的唯一内核；裸 `cargo build/test/run` 与脚本一致。Windows GNU 使用 vendored 静态库；其他目标必须用 `COBDECK_GHOSTTY_LIB_DIR` 指向兼容库，否则构建失败。
+- 没有后端 feature、环境变量或脚本开关。旧实现、依赖和 vendor 副本均已删除。
+- 测试覆盖 `Frame` 契约、去重、reflow、pull、顶部折行、输入编码、搜索和协议身份；新增平台前先补齐对应 Ghostty 构建/分发。
 
 ## 7. 集成设计
 
 ### 7.1 代码结构与 FFI
 
-放在 `crates/cob-term/src/ghostty/`（`sys.rs`、`terminal.rs`、`render.rs`、`input.rs`），保持 `cob-term` 不依赖 GPUI/PTY/SSH。
+放在 `crates/cob-term-core/src/ghostty/`（`sys.rs`、`terminal.rs`、`render.rs`、`input.rs`），保持 `cob-term-core` 不依赖 GPUI/PTY/SSH。
 
 - 手写最小 FFI 绑定，**符号清单从 1.0.1 头文件导出**（不是“约 40 个”）；为每个定长 struct/union 写 `size_of`/`offset_of` 静态断言。
 - 不用 `bindgen`，避免构建期依赖；社区 Rust 封装只作 spike 参考。
@@ -221,7 +219,7 @@ ghostty_render_state_update(state, terminal)
 - `Frame.shows_same_picture`、`FrameSink` 去重、8 ms 发布不变；任何新增可见字段必须加进比较。
 - 字素：若保留 §3 #4，`FrameCell.zero: [char; 2]` 扩为可变字素存储（如 `Arc<str>`），同时改 UI 文本绘制、选区和 `shows_same_picture`；否则在收益表中删除该条。
 - 宽字符：从 Ghostty cell 宽度推导 `wide/spacer`；光标落在 spacer 上时映射到左侧 base cell。
-- 颜色：只保留一个权威。建议把主题 palette 推入终端后，**只从推送的 palette 解析标签**，不再让 `cob-term::Palette` 做第二套上色；`SetPalette` 必须原子更新两边（若保留两套，则必须镜像并加一致性测试）。
+- 颜色：只保留一个权威。建议把主题 palette 推入终端后，**只从推送的 palette 解析标签**，不再让 `cob-term-core::Palette` 做第二套上色；`SetPalette` 必须原子更新两边（若保留两套，则必须镜像并加一致性测试）。
 - OSC 8：用 `ghostty_grid_ref_hyperlink_uri` 重建 `Frame.hyperlinks`，保持现有 binary search 结构。
 - `Modes`：S1 只加 `kitty_keyboard`；S2 补齐 encoder 需要的 keypad、backarrow、modifyOtherKeys、numlock。`DATA_MODE` 的鼠标优先级/SGR/focus/alt-screen 用表驱动测试：`?1/?2004/?1000/?1002/?1003/?1006/?1049/?25/?1004`。
 - 滚动条：固定换算 `history_size = total_rows - rows`，`display_offset` = live 之上的行数；用 10k 行 fixture 对比新旧滚动条拇指；把 `DATA_SCROLLBAR` 首次读取的 O(pages) 计入 8 ms 预算。
@@ -263,10 +261,10 @@ ghostty_render_state_update(state, terminal)
 ### 7.8 构建与分发
 
 - vendor：`vendor/libghostty-vt/1.0.1/x86_64-windows-gnu/{include,lib}` + `LICENSE` + `SHA256SUMS` + 来源说明；升级重新下载、校验、跑全量测试。发布包附 MIT 版权声明（About 页/第三方许可）。
-- `crates/cob-term/build.rs`：`target_env = gnu` 时输出 `cargo:rustc-link-search`、`-l static=ghostty-vt-static`、`-l ntdll`；MSVC 目标改用 DLL 并随 exe 分发，或明确不支持。
-- 原生库使 `cargo test -p cob-term` 不再是纯 crate：S1 就要更新 BUILD.md、`scripts/test.ps1`、贡献者说明；MSVC 路径为每个测试二进制复制 DLL，Windows GNU 路径走静态链接。
+- `crates/cob-term-core/build.rs`：`target_env = gnu` 时输出 `cargo:rustc-link-search`、`-l static=ghostty-vt-static`、`-l ntdll`；MSVC 目标改用 DLL 并随 exe 分发，或明确不支持。
+- 原生库使 `cargo test -p cob-term-core` 不再是纯 crate：S1 就要更新 BUILD.md、`scripts/test.ps1`、贡献者说明；MSVC 路径为每个测试二进制复制 DLL，Windows GNU 路径走静态链接。
 - S0/S1 必须用生产链接方式验证：`rust-lld` + `scripts/verify-portable.ps1`，不能只测 gcc 探针。
-- Linux/macOS：Linux 需 Zig 0.17 或发行版包；macOS 用官方 XCFramework（S0 复核切片）。无 Zig 环境继续用 alacritty 后端（feature）。
+- Linux/macOS：Linux 需 Zig 0.17 或发行版包；macOS 用官方 XCFramework（S0 复核切片）。没有兼容库时构建失败，不回退到其他内核。
 - 启动日志打印 `ghostty_version()`/`build_info`；1.x 次版本升级要拒绝不匹配的 DLL/静态库，避免定长结构体尺寸漂移。
 
 ## 8. 风险与未知登记表
@@ -324,7 +322,7 @@ ghostty_render_state_update(state, terminal)
 - [第一个终端 / RenderState](https://lib.ghostty.org/vt/first-terminal.html)、[渲染指南](https://lib.ghostty.org/vt/guide-rendering.html)、[Effects](https://lib.ghostty.org/vt/guide-effects.html)、[输入](https://lib.ghostty.org/vt/guide-input.html)、[颜色](https://lib.ghostty.org/vt/guide-colors.html)
 - [Terminal API](https://lib.ghostty.org/vt/group__terminal.html)、[Modes](https://lib.ghostty.org/vt/group__modes.html)、[Search](https://lib.ghostty.org/vt/group__search.html)、[Style](https://lib.ghostty.org/vt/group__style.html)
 - 外部先例：[Paneflow：在 Windows 上用 libghostty-vt 替换 Alacritty](https://paneflow.dev/blog/libghostty-windows)（ConPTY + GPUI + 静态链接；非本仓库证据）
-- 仓库内：[RESIZE.md](RESIZE.md)、[LIMITATIONS.md](LIMITATIONS.md)、[ARCHITECTURE.md](ARCHITECTURE.md)、[VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P8、`vendor/alacritty_terminal/PATCHES.md`
+- 仓库内：[RESIZE.md](RESIZE.md)、[LIMITATIONS.md](LIMITATIONS.md)、[ARCHITECTURE.md](ARCHITECTURE.md)、[VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P8
 
 ## 11. 修订记录
 
@@ -363,25 +361,24 @@ ghostty_render_state_update(state, terminal)
 ### 12.2 分支实现
 
 - `vendor/libghostty-vt/`：1.0.1 头文件、静态库、导入库、LICENSE、`SHA256SUMS`、来源说明。
-- `crates/cob-term`：`build.rs` 链接静态库；`src/ghostty/{sys,terminal,keys,tests}.rs`；feature `vt-ghostty`（`apps/desktop` 默认开启，其他目标回退 alacritty）。后端实现 `Terminal` 的全部既有方法（帧、滚动、搜索、dump、可见行、模式、palette、同步输出），`Modes` 新增 `kitty_keyboard: u8`，`Palette` 改为 `Copy`。**reflow/flood 两个回归测试（每个 token 恰好出现一次）已移植到 Ghostty 后端并通过**。
+- `crates/cob-term-core`：`build.rs` 链接静态库；`src/ghostty/{sys,terminal,keys,tests}.rs`；没有 backend feature。实现 `Terminal` 的全部方法（帧、滚动、搜索、dump、可见行、模式、palette、同步输出），`Modes` 新增 `kitty_keyboard: u8`，`Palette` 改为 `Copy`。**reflow/flood 两个回归测试（每个 token 恰好出现一次）通过**。
 - **S2 输入（第一批）**：程序用 `CSI > flags u` 打开 Kitty 键盘协议后，`Modes.kitty_keyboard` 非零，`encode_key` 交给 `ghostty/keys.rs`（库的 key encoder，`ALT_ESC_PREFIX = true`、Windows 上 macOS option-as-alt 关闭、backarrow 关闭）。flags 为 0 时仍走原 xterm 编码，字节逐字节不变；DECSET 9001 的记录编码优先于 Kitty，两种协议不会混发。这项改动解决了 Ctrl+I/Tab、Shift+Enter/Enter、Esc/序列前缀无法区分的问题。
 - **S1 遗留（第一批）**：`FrameCell.zero` 由 `[char;2]` 改为 `Box<[char]>`（空切片不分配），DEC 2027 默认开启——ZWJ 家庭 emoji 一个 cell 装下整簇；搜索 `SearchMatch` 增加 `end_line`，跨软折行命中在 UI 里完整高亮；非 ASCII 查询按 lower/upper/title 变体合并（库只折叠 ASCII）；Kitty graphics 与 DA 身份用测试钉住（图形应答 `OK` 但暂不渲染；DA1 `?62;22`）。
-- `crates/cob-session`：`Terminal` 改在 actor 线程闭包内构造（Ghostty 句柄 `!Send`，文档 §2.2 的要求）；Windows 本地会话传 `resize_pull_scrollback = false`。feature 直通 `vt-ghostty`。
+- `crates/cob-session`：`Terminal` 改在 actor 线程闭包内构造（Ghostty 句柄 `!Send`，文档 §2.2 的要求）；Windows 本地会话传 `resize_pull_scrollback = false`。
 - `apps/desktop`：feature 直通；不启用时行为与 `master` 完全一致。
 
 验收（本机）：
 
 ```powershell
-cargo test -p cob-term --features vt-ghostty     # 51 passed（后端契约 + Kitty 编码 + 字素/搜索/身份）
-cargo test -p cob-term                            # 48 passed（alacritty 不变）
-cargo test -p cob-session --features vt-ghostty   # 56 passed（与默认后端相同）
-cargo test -p cobdeck --features vt-ghostty       # 290 passed
-cargo check -p cobdeck --all-targets --features vt-ghostty  # 成功
+cargo test -p cob-term-core                            # 内核契约 + Kitty 编码 + 字素/搜索/身份
+cargo test -p cob-session                         # PTY/SSH actor
+cargo test -p cobdeck                             # 0.x shell
+cargo check -p cobdeck --all-targets
 ```
 
-`conpty_resize_updates_dimensions_and_keeps_the_prompt` 曾是两个后端差异之一，现按后端分支断言：alacritty 仍要求 prompt 开头留在视口；Ghostty 要求开头在 scrollback、上滚可见、拉宽后完整（见 §12.4 与 `RESIZE.md`）。`powershell_history_moves_when_the_default_is_unwritable` 与本机权限环境有关（`master` 上也出现过失败），与后端无关；并行跑测试时偶尔因 WindowsApps 别名报 os error 1920，单独重跑即过。
+`conpty_resize_updates_dimensions_and_keeps_the_prompt` 要求折行后的 prompt 开头仍在 scrollback 中、上滚可见、拉宽后完整（见 §12.4 与 `RESIZE.md`）。`powershell_history_moves_when_the_default_is_unwritable` 与本机权限环境有关；并行跑测试时偶尔因 WindowsApps 别名报 os error 1920，单独重跑即过。
 
-真实窗口冒烟：带 feature 的 debug exe 在隔离 `COBDECK_STATE_DIR` 下启动，PowerShell 7 提示符、ANSI 颜色、中文错误文本均正确；窗口 1200×700→1600×900 缩放后 prompt 仍在底部、无重复行；`cobdeck.log` 无新增错误（`RefCell already borrowed` 在 alacritty 构建同样出现）。
+真实窗口冒烟：debug exe 在隔离 `COBDECK_STATE_DIR` 下启动，PowerShell 7 提示符、ANSI 颜色、中文错误文本均正确；窗口 1200×700→1600×900 缩放后 prompt 仍在底部、无重复行；`cobdeck.log` 无新增错误。
 
 ### 12.3 未做（按原计划）
 
@@ -408,7 +405,7 @@ cargo check -p cobdeck --all-targets --features vt-ghostty  # 成功
 
 - 2026-11-21：S0 实测完成；分支 `feat/libghostty-vt` 落地 feature 后端、actor 线程内构造、Windows ConPTY no-pull 接线与 24 个后端契约测试。数字与差距见 §12。
 - 2026-11-21：S2 输入第一批——Kitty 键盘协议交给库的 key encoder，xterm/9001 路径保持不变；新增 6 个测试（Ctrl+I/Tab、Shift+Enter、Esc、非拉丁字符、9001 优先、flags 经终端到帧）。
-- 2026-11-21：S1 遗留第一批——可变字素 + DEC 2027 默认开启、跨软折行搜索（`end_line`）与非 ASCII 大小写变体、Kitty graphics 与 DA 身份钉死；`cob-term` 51 / `cob-session` 56 / `cobdeck` 290 通过。
+- 2026-11-21：S1 遗留第一批——可变字素 + DEC 2027 默认开启、跨软折行搜索（`end_line`）与非 ASCII 大小写变体、Kitty graphics 与 DA 身份钉死；`cob-term-core` 51 / `cob-session` 56 / `cobdeck` 290 通过。
 
 ### 12.5 SSH 与多宿主评估（2026-11-21）
 
@@ -417,7 +414,7 @@ VT 内核与传输无关：SSH pane 走 `spawn_stream`，与本地 pane 是同�
 | 关注点 | 结论 | 依据 |
 | --- | --- | --- |
 | pull 策略 | Windows 本地 ConPTY = `false`；SSH 与 Unix 本地 = `true` | `actor.rs` 按 `SessionKind` 选择，符合文档 §7.2 的平台/传输矩阵 |
-| SSH 流会话 | 启动、resize、同步输出、hold 全部通过 | `cob-session` 的 `spawn_stream` 测试在 `vt-ghostty` 下 55 个通过 |
+| SSH 流会话 | 启动、resize、同步输出、hold 全部通过 | `cob-session` 的 `spawn_stream` 测试通过 |
 | 多宿主窗口 | 无影响 | 每个 pane 的 `Terminal` 只活在它的 actor 线程；窗口切换/“移到新窗口”移动的是 `SessionHandle`，从不移动 `Terminal` |
 | 并发 | 每个 pane 一个独立 handle，可跨线程并发 | 8 线程 ×10 轮 create/feed/frame/search/free 压测通过 |
 | 内存 | 同 fixture 下每 pane 约为 alacritty 的 1/3（见 §12.1） | 80×24/200×60 × 10k 行，1 与 16 pane 实测 |

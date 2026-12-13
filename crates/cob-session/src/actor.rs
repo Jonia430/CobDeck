@@ -12,7 +12,9 @@ use crossbeam_channel::{Receiver as CbReceiver, Sender as CbSender, select};
 use parking_lot::Mutex;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use cob_term::{Frame, Palette, SearchMatch, Terminal, TerminalOutput, encode_paste, encode_text};
+use cob_term_core::{
+    Frame, Modes, Palette, SearchMatch, Terminal, TerminalOutput, encode_paste, encode_text,
+};
 
 use cob_agent::{
     AgentRef, AgentSource, MetaChange, ProcessMatch, Screen, SessionMeta, StatusTracker,
@@ -21,6 +23,8 @@ use cob_agent::{
 
 use crate::SessionConfig;
 use crate::process::ProcessActivity;
+#[cfg(windows)]
+use crate::process_tree::ProcessTree;
 use crate::shell;
 
 pub type SessionId = u64;
@@ -273,7 +277,24 @@ impl SessionHandle {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
-        let _ = self.cmd.send(Command::Resize { cols, rows });
+        let _ = self.cmd.send(Command::Resize {
+            cols,
+            rows,
+            immediate: false,
+        });
+    }
+
+    /// Apply the first real layout immediately instead of waiting for the PTY
+    /// settle window. Startup sessions begin with a placeholder size; a shell
+    /// that formats its first command before the settled resize arrives leaves
+    /// width-dependent output (PowerShell tables, for example) at the wrong
+    /// width. Later resizes keep the ordinary coalescing path.
+    pub fn resize_initial(&self, cols: u16, rows: u16) {
+        let _ = self.cmd.send(Command::Resize {
+            cols,
+            rows,
+            immediate: true,
+        });
     }
 
     /// Hold PTY size syncs (a splitter drag is active). Releasing the hold
@@ -319,7 +340,7 @@ impl SessionHandle {
         let _ = self.cmd.send(Command::Kill);
     }
 
-    /// Recolour every cell the terminal draws. `cob-term` resolves colours
+    /// Recolour every cell the terminal draws. `cob-term-core` resolves colours
     /// while building a frame, so the actor must be told when the theme
     /// changes; the UI never repaints cells itself.
     pub fn set_palette(&self, palette: Palette) {
@@ -433,6 +454,10 @@ enum Command {
     Resize {
         cols: u16,
         rows: u16,
+        /// The first real layout after session startup is forwarded to the
+        /// program without the settle delay. Interactive resizes stay
+        /// coalesced and wait for a stable size.
+        immediate: bool,
     },
     /// The grid keeps resizing freely; only the PTY size sync is paused
     /// (splitter drag). Releasing the hold flushes a pending settled size.
@@ -555,6 +580,9 @@ impl StreamPeer {
 
 trait Backend: Send {
     fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()>;
+    fn paste(&mut self, text: &str, modes: Modes) -> anyhow::Result<()> {
+        self.write(&encode_paste(text, modes))
+    }
     fn resize(&mut self, cols: u16, rows: u16) -> anyhow::Result<()>;
     fn close(&mut self);
 }
@@ -563,6 +591,10 @@ struct LocalBackend {
     writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+    #[cfg(windows)]
+    shell_pid: Option<u32>,
+    #[cfg(windows)]
+    process_tree: Option<ProcessTree>,
 }
 
 impl Backend for LocalBackend {
@@ -570,6 +602,32 @@ impl Backend for LocalBackend {
         self.writer.write_all(bytes)?;
         self.writer.flush()?;
         Ok(())
+    }
+
+    fn paste(&mut self, text: &str, modes: Modes) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        if modes.win32_input
+            && text.len() >= crate::console_input::MIN_DIRECT_PASTE_BYTES
+            && let Some(pid) = self.shell_pid
+        {
+            match crate::console_input::try_paste(pid, text) {
+                Ok(true) => {
+                    log::debug!(
+                        "direct console paste for session {pid}: {} bytes enqueued in one burst",
+                        text.len()
+                    );
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    log::debug!(
+                        "direct console paste unavailable for session {pid}: {error}; \
+                         falling back to the PTY"
+                    );
+                }
+            }
+        }
+        self.write(&encode_paste(text, modes))
     }
 
     fn resize(&mut self, cols: u16, rows: u16) -> anyhow::Result<()> {
@@ -584,6 +642,20 @@ impl Backend for LocalBackend {
     }
 
     fn close(&mut self) {
+        #[cfg(windows)]
+        if let Some(process_tree) = &self.process_tree {
+            match process_tree.terminate() {
+                Ok(()) => return,
+                Err(error) => log::warn!(
+                    "failed to terminate the terminal process job: {error}; falling back to the \
+                     process tree"
+                ),
+            }
+        }
+        #[cfg(windows)]
+        if let Some(shell_pid) = self.shell_pid {
+            crate::process::terminate_tree(shell_pid);
+        }
         let _ = self.killer.kill();
     }
 }
@@ -657,6 +729,15 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
     let shell_pid = child.process_id();
     drop(pair.slave);
 
+    #[cfg(windows)]
+    let process_tree = shell_pid.and_then(|pid| match ProcessTree::attach(pid) {
+        Ok(process_tree) => Some(process_tree),
+        Err(error) => {
+            log::warn!("local session {pid} is not owned by a process job: {error:#}");
+            None
+        }
+    });
+
     let reader = pair
         .master
         .try_clone_reader()
@@ -684,6 +765,10 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
         writer,
         master,
         killer,
+        #[cfg(windows)]
+        shell_pid,
+        #[cfg(windows)]
+        process_tree,
     });
     let handle = spawn_actor(
         ActorConfig {
@@ -770,7 +855,7 @@ struct ActorConfig {
     /// The pane's shell draws its command line through the Windows console's
     /// legacy attributes, so an explicit ANSI black background from it means the
     /// console default. See
-    /// [`cob_term::TerminalOptions::black_background_is_default`].
+    /// [`cob_term_core::TerminalOptions::black_background_is_default`].
     black_background_is_default: bool,
 }
 
@@ -814,7 +899,7 @@ fn spawn_actor(
             // Windows ConPTY must not pull scrollback when the viewport grows:
             // the host repaints into the taller grid instead, and pulling
             // replays history. Unix PTYs and SSH keep the pull.
-            let options = cob_term::TerminalOptions {
+            let options = cob_term_core::TerminalOptions {
                 resize_pull_scrollback: !(cfg!(windows) && kind == SessionKind::Local),
                 black_background_is_default,
             };
@@ -844,6 +929,7 @@ fn spawn_actor(
                 last_meta: Instant::now() - Duration::from_secs(1),
                 last_screen: Instant::now() - Duration::from_secs(1),
                 last_screen_generation: 0,
+                cached_terminal_palette: None,
                 pending_exit: None,
                 output_closed: false,
                 pending_resize: None,
@@ -1049,6 +1135,11 @@ struct Actor {
     /// Terminal generation the last screen observation was built from. The
     /// detector only reads the viewport when the screen actually changed.
     last_screen_generation: u64,
+    /// Palette Codex cached when its TUI started. Codex 0.175 does not support
+    /// live scheme notifications, so frames from that process keep emitting
+    /// its startup foreground/background mixes. Sessions opt into this cache
+    /// only for Codex and only while mode 2031 is absent.
+    cached_terminal_palette: Option<Palette>,
     /// Exit reported by the waiter while the reader may still be delivering
     /// the tail of the output. Finishing immediately drops those bytes, so the
     /// code is held until `Feed::Eof` (or a short timeout).
@@ -1256,11 +1347,17 @@ impl Actor {
                 }
                 let change = self.tracker.input(self.now_ms());
                 self.sync_meta(change, false);
-                let bytes = encode_paste(&text, self.terminal.modes());
-                self.write_pty(&bytes);
+                let modes = self.terminal.modes();
+                if let Err(error) = self.backend.paste(&text, modes) {
+                    self.emit_error(format!("write failed: {error}"));
+                }
                 true
             }
-            Command::Resize { cols, rows } => {
+            Command::Resize {
+                cols,
+                rows,
+                immediate,
+            } => {
                 // Coalesce: rapid resizes overwrite each other and the newest
                 // one is applied on the next tick after draining output that
                 // arrived before it. One reflow per tick instead of one per
@@ -1275,7 +1372,14 @@ impl Actor {
                 if self.pty_hold {
                     self.pty_hold_since = Instant::now();
                 }
-                self.pending_resize = Some((cols, rows));
+                if immediate && !self.resize_hold && !self.pty_hold {
+                    if let Some(code) = self.apply_resize(cols, rows, feed_rx) {
+                        return self.finish(code, false);
+                    }
+                    self.flush_pty_sync();
+                } else {
+                    self.pending_resize = Some((cols, rows));
+                }
                 true
             }
             Command::HoldPty(held) => {
@@ -1386,7 +1490,16 @@ impl Actor {
                 true
             }
             Command::SetPalette(palette) => {
+                if let Some(code) = self.drain_before_command(feed_rx, 64 * 1024) {
+                    return self.finish(code, false);
+                }
+                // Capture the palette Codex saw before replacing it. A newer
+                // Codex that opts into DEC 2031 does not need this fallback.
+                self.sync_cached_terminal_palette();
                 self.terminal.set_palette(palette);
+                if let Some(report) = self.terminal.color_scheme_report() {
+                    self.write_pty(&report);
+                }
                 // Colours are baked into the frame, so the next frame has to be
                 // rebuilt even though no bytes arrived.
                 self.publish_now();
@@ -1713,12 +1826,33 @@ impl Actor {
     }
 
     fn publish_now(&mut self) {
-        let frame = Arc::new(self.terminal.frame());
+        self.sync_cached_terminal_palette();
+        let mut frame = self.terminal.frame();
+        if let Some(source) = self.cached_terminal_palette {
+            frame.remap_cached_terminal_palette(&source, self.terminal.palette());
+        }
+        let frame = Arc::new(frame);
         if self.frames.publish(frame) {
             log::trace!("publishing frame for session {}", self.id);
         }
         self.dirty = false;
         self.last_publish = Instant::now();
+    }
+
+    /// Remember the palette only for a Codex process that still caches it.
+    /// Programs using mode 2031 redraw from the new palette themselves.
+    fn sync_cached_terminal_palette(&mut self) {
+        let cached_theme = self
+            .tracker
+            .agent()
+            .is_some_and(|agent| agent.id == "codex")
+            && self.terminal.color_scheme_report().is_none();
+        if cached_theme {
+            self.cached_terminal_palette
+                .get_or_insert(*self.terminal.palette());
+        } else {
+            self.cached_terminal_palette = None;
+        }
     }
 
     fn emit_error(&self, message: String) {
@@ -2204,7 +2338,7 @@ mod tests {
         peer.output(b"hi");
         assert!(wait_for_text(&handle, "hi", Duration::from_secs(2)));
 
-        let desired = cob_term::Rgb::new(1, 2, 3);
+        let desired = cob_term_core::Rgb::new(1, 2, 3);
         let mut palette = Palette::default();
         palette.foreground = desired;
         // Cells inherit the default foreground until a program sets one.
@@ -2222,6 +2356,89 @@ mod tests {
                 "the frame kept the old palette after set_palette"
             );
             thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    #[test]
+    fn a_theme_switch_remaps_codex_startup_colors() {
+        let (handle, peer) =
+            spawn_stream(20, 4, 100, "codex-palette".to_string()).expect("spawn stream");
+        handle.set_agent(Some(AgentRef::new(
+            "codex",
+            "OpenAI Codex",
+            "codex",
+            "#d6dbe2",
+        )));
+        assert!(wait_for_agent(
+            &handle,
+            Some("codex"),
+            Duration::from_secs(2)
+        ));
+
+        let source = Palette::default();
+        handle.set_palette(source);
+        // This is the shape of Codex's cached monochrome composer fill: true
+        // colour lifted slightly from the terminal background.
+        peer.output(b"\x1b[48;2;30;30;36mX\x1b[0m");
+        assert!(wait_for_text(&handle, "X", Duration::from_secs(2)));
+
+        let target = Palette {
+            background: cob_term_core::Rgb::new(246, 241, 232),
+            foreground: cob_term_core::Rgb::new(56, 58, 66),
+            ..Palette::default()
+        };
+        handle.set_palette(target);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(frame) = handle.frames.peek()
+                && let Some(cell) = frame.cell(0, 0)
+                && cell.ch == 'X'
+                && cell.bg.r > 220
+            {
+                assert!(!cell.bg_default);
+                assert_eq!(cell.fg, target.foreground);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Codex's cached dark fill did not follow the light theme"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    #[test]
+    fn a_theme_switch_reports_the_new_scheme_to_an_opted_in_program() {
+        let (handle, mut peer) =
+            spawn_stream(20, 4, 100, "scheme".to_string()).expect("spawn stream");
+        // The trailing text makes the mode change observable through the same
+        // newest-frame contract the renderer uses.
+        peer.output(b"\x1b[?2031hSCHEME-READY");
+        assert!(wait_for_text(
+            &handle,
+            "SCHEME-READY",
+            Duration::from_secs(2)
+        ));
+
+        handle.set_palette(Palette {
+            background: cob_term_core::Rgb::new(255, 255, 255),
+            ..Palette::default()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match peer.commands.try_recv() {
+                Ok(StreamCommand::Write(bytes)) => {
+                    assert_eq!(bytes, b"\x1b[?997;2n");
+                    break;
+                }
+                Ok(other) => panic!("unexpected stream command: {other:?}"),
+                Err(_) => assert!(
+                    Instant::now() < deadline,
+                    "theme switch did not report the light scheme"
+                ),
+            }
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -2374,6 +2591,22 @@ mod tests {
         assert!(
             peer.commands.try_recv().is_err(),
             "more than one pty resize was sent"
+        );
+    }
+
+    #[test]
+    fn the_initial_layout_reaches_the_pty_without_waiting_for_settle() {
+        let (handle, mut peer) =
+            spawn_stream(120, 32, 1000, "initial-size".to_string()).expect("spawn");
+
+        handle.resize_initial(73, 19);
+        // If resize_initial fell back to the ordinary settle path, this hold
+        // would overtake the delayed sync and the resize would time out.
+        handle.hold_pty(true);
+
+        assert_eq!(
+            recv_resize(&mut peer, "initial pty resize never arrived"),
+            (73, 19)
         );
     }
 
@@ -2798,19 +3031,11 @@ mod tests {
         // prompt wraps. Whether the extra rows scroll its start into scrollback
         // depends on how much content the shell had on screen -- a clean prompt
         // sitting at the top merely re-wraps in place -- so the outcome differs
-        // between machines and shells. The alacritty backend repairs a scrolled
-        // start by moving the viewport boundary (`reveal_wrapped_top_line`);
-        // libghostty-vt 1.0.1 exposes no grid surgery and cannot. What both
-        // backends must guarantee is that the start is not lost: it is either
-        // still the first visible line, or it is in scrollback and scrolling up
-        // shows it.
-        if !cob_term::GHOSTTY_BACKEND {
-            assert!(
-                first_visible_content(&frame).is_some_and(|line| line.starts_with("PS ")),
-                "prompt start disappeared after the ConPTY repaint:\n{}",
-                frame.visible_text()
-            );
-        } else if !first_visible_content(&frame).is_some_and(|line| line.starts_with("PS ")) {
+        // between machines and shells. libghostty-vt 1.0.1 exposes no grid
+        // surgery, so it must guarantee that the start is not lost: it is
+        // either still the first visible line, or it is in scrollback and
+        // scrolling up shows it.
+        if !first_visible_content(&frame).is_some_and(|line| line.starts_with("PS ")) {
             assert!(
                 frame.history_size > 0,
                 "the wrapped prompt start is neither visible nor in scrollback:\n{}",
@@ -2840,7 +3065,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn powershell_moves_by_word_with_ctrl_arrows() {
-        use cob_term::{Key, Modifiers, encode_key};
+        use cob_term_core::{Key, Modifiers, encode_key};
 
         let handle = spawn_local(SessionConfig {
             cols: 100,
@@ -3014,6 +3239,44 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         handle.kill();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn killing_a_local_session_terminates_its_descendants() {
+        let handle = spawn_local(SessionConfig {
+            program: Some("cmd.exe".to_string()),
+            args: vec!["/c".to_string(), "ping -n 30 127.0.0.1 >nul".to_string()],
+            ..SessionConfig::default()
+        })
+        .expect("spawn");
+        let shell_pid = handle.shell_pid().expect("local shell pid");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let descendants = loop {
+            let descendants = crate::process::descendants_for_test(shell_pid);
+            if !descendants.is_empty() {
+                break descendants;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the session never started a descendant process"
+            );
+            thread::sleep(Duration::from_millis(25));
+        };
+
+        handle.kill();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while descendants
+            .iter()
+            .any(|pid| crate::process::process_exists_for_test(*pid))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "killing the shell left descendants alive: {descendants:?}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
     }
 
     #[cfg(windows)]

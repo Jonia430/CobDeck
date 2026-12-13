@@ -3,19 +3,20 @@
 //! This crate is the display layer's data model: it knows colours and how to
 //! derive the full palette from a handful of core values, but nothing about
 //! rendering (no `gpui`) and nothing about sessions or terminals beyond the
-//! plain `cob_term::Palette`. Kernel crates must never depend on it; colours
+//! plain `cob_term_core::Palette`. Kernel crates must never depend on it; colours
 //! reach them only as a `Palette` value.
 //!
 //! Every theme is a TOML file in the theme directory; [`ThemeId`] is the file
 //! stem. A fresh directory is seeded with the embedded example files.
 
-use cob_term::{Palette as TerminalPalette, Rgb};
+use cob_term_core::{Palette as TerminalPalette, Rgb};
 
 mod doc;
+pub use cob_brand::{DEFAULT_THEME, ThemeId};
 pub use doc::{
-    DEFAULT_THEME, LoadedThemes, MOTION_MAX_MS, Material, MotionEasing, MotionSpec, SCHEMA,
-    SyntaxColors, SyntaxToken, ThemeData, ThemeError, ThemeId, ThemeWarning, UiMetrics,
-    ensure_examples, example_theme, example_themes, load_dir, restore_examples,
+    LoadedThemes, MOTION_MAX_MS, Material, MotionEasing, MotionSpec, SCHEMA, SyntaxColors,
+    SyntaxToken, ThemeData, ThemeError, ThemeWarning, UiMetrics, ensure_examples, example_theme,
+    example_themes, load_dir, restore_examples,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -40,6 +40,7 @@ if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
 function Find-MinGW {
     $candidates = @(
         $env:MINGW_PREFIX,
+        $(if ($env:MSYS2_LOCATION) { Join-Path $env:MSYS2_LOCATION 'mingw64' }),
         'C:\msys64\mingw64',
         (Join-Path $env:USERPROFILE '.local\msys2\mingw64')
     ) | Where-Object { $_ }
@@ -48,6 +49,10 @@ function Find-MinGW {
         if (Test-Path (Join-Path $candidate 'bin\gcc.exe')) {
             return (Resolve-Path $candidate).Path
         }
+    }
+    $gcc = Get-Command gcc.exe -ErrorAction SilentlyContinue
+    if ($gcc) {
+        return (Split-Path -Parent (Split-Path -Parent $gcc.Source))
     }
     return $null
 }

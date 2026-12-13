@@ -95,7 +95,9 @@ use crate::theme;
 use crate::ui::kit;
 use crate::ui::rem_scope::dialog as dialog_scope;
 use crate::ui::scrollbar::ScrollbarBase;
-use crate::ui::terminal_view::{TerminalCommand, TerminalStyle, TerminalView, TerminalViewEvent};
+use crate::ui::terminal_view::{
+    TerminalCommand, TerminalConfig, TerminalStyle, TerminalView, TerminalViewEvent,
+};
 use crate::ui::text_field::TextField;
 use crate::ui::tooltip::TextTooltip;
 
@@ -5305,7 +5307,7 @@ mod tests {
     /// unstaging ids have to differ for the same path.
     #[test]
     fn git_row_ids_are_unique_per_section_and_action() {
-        let path = "crates/cob-term/src/grid.rs";
+        let path = "crates/cob-term-core/src/grid.rs";
         let changes = GitRowIds::new(ScmSectionKind::Changes, path);
         let staged = GitRowIds::new(ScmSectionKind::Staged, path);
         let merge = GitRowIds::new(ScmSectionKind::Merge, path);
@@ -5333,19 +5335,19 @@ mod tests {
         );
         assert_eq!(
             changes.row.as_ref(),
-            "git-workingTree-crates/cob-term/src/grid.rs"
+            "git-workingTree-crates/cob-term-core/src/grid.rs"
         );
         assert_eq!(
             changes.primary.as_ref(),
-            "git-stage-workingTree-crates/cob-term/src/grid.rs"
+            "git-stage-workingTree-crates/cob-term-core/src/grid.rs"
         );
         assert_eq!(
             staged.primary.as_ref(),
-            "git-unstage-crates/cob-term/src/grid.rs"
+            "git-unstage-crates/cob-term-core/src/grid.rs"
         );
         assert_eq!(
             changes.badge.as_ref(),
-            "git-status-workingTree-crates/cob-term/src/grid.rs"
+            "git-status-workingTree-crates/cob-term-core/src/grid.rs"
         );
         assert!(changes.ours.is_none() && staged.ours.is_none());
         let mut seen = std::collections::HashSet::new();

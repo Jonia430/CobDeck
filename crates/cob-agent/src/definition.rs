@@ -634,9 +634,9 @@ fn catalog_entry(
         .with_color(color)
 }
 
-/// Built-in catalog, aligned with the agents Herdr recognizes
-/// (`herdr.dev/docs/agents`). Users can disable entries or override
-/// display/args/env; the bundled demo binary is deliberately not listed.
+/// Built-in catalog for the agents CobDeck actively supports. Users can still
+/// disable entries or override display/args/env, or add a custom definition;
+/// the bundled demo binary is deliberately not listed.
 pub fn builtin_catalog() -> Vec<AgentDefinition> {
     vec![
         catalog_entry(
@@ -704,26 +704,6 @@ pub fn builtin_catalog() -> Vec<AgentDefinition> {
         )
         .with_packages(&["@earendil-works/pi-coding-agent", "pi-coding-agent"]),
         catalog_entry(
-            "omp",
-            "OMP",
-            "OMP",
-            "omp",
-            &["omp"],
-            "oh-my-pi terminal agent",
-            "oh-my-pi 终端 Agent",
-            "#f59e0b",
-        ),
-        catalog_entry(
-            "droid",
-            "Droid",
-            "Droid",
-            "droid",
-            &["droid"],
-            "Factory Droid command-line agent",
-            "Factory Droid 命令行 Agent",
-            "#4ade80",
-        ),
-        catalog_entry(
             "devin",
             "Devin CLI",
             "Devin CLI",
@@ -784,16 +764,6 @@ pub fn builtin_catalog() -> Vec<AgentDefinition> {
             "#7aa2f7",
         ),
         catalog_entry(
-            "letta",
-            "Letta Code",
-            "Letta Code",
-            "letta",
-            &["letta", "letta-code"],
-            "Letta command-line agent",
-            "Letta 命令行 Agent",
-            "#94a3b8",
-        ),
-        catalog_entry(
             "mastracode",
             "MastraCode",
             "MastraCode",
@@ -844,16 +814,6 @@ pub fn builtin_catalog() -> Vec<AgentDefinition> {
             "#fb923c",
         ),
         catalog_entry(
-            "maki",
-            "Maki",
-            "Maki",
-            "maki",
-            &["maki"],
-            "Maki terminal agent",
-            "Maki 终端 Agent",
-            "#facc15",
-        ),
-        catalog_entry(
             "gemini",
             "Gemini CLI",
             "Gemini CLI",
@@ -884,16 +844,6 @@ pub fn builtin_catalog() -> Vec<AgentDefinition> {
             "#c8f56a",
         ),
         catalog_entry(
-            "crush",
-            "Crush",
-            "Crush",
-            "crush",
-            &["crush"],
-            "Charm's terminal agent",
-            "Charm 的终端 Agent",
-            "#f0b866",
-        ),
-        catalog_entry(
             "muse",
             "Muse Code",
             "Muse Code",
@@ -902,16 +852,6 @@ pub fn builtin_catalog() -> Vec<AgentDefinition> {
             "Muse command-line agent",
             "Muse 命令行 Agent",
             "#e879f9",
-        ),
-        catalog_entry(
-            "prime-agent",
-            "Prime Agent",
-            "Prime Agent",
-            "prime-agent",
-            &["prime-agent"],
-            "Prime Intellect's coding agent",
-            "Prime Intellect 的编程 Agent",
-            "#fda4af",
         ),
     ]
 }
@@ -1233,7 +1173,7 @@ mod tests {
 
     #[test]
     fn catalog_has_expected_agents() {
-        assert_eq!(builtin_catalog().len(), 27);
+        assert_eq!(builtin_catalog().len(), 21);
         let argv = resolve_argv(
             &AgentDefinition::new("claude", "Claude", "claude")
                 .with_aliases(&["claude"])
@@ -1242,10 +1182,10 @@ mod tests {
         assert_eq!(argv, vec!["claude"]);
     }
 
-    /// Keep the catalog aligned with `herdr.dev/docs/agents`; the bundled demo
-    /// is a development fixture, not an agent users pick from.
+    /// Keep the built-in catalog to the agents CobDeck actively supports; the
+    /// bundled demo is a development fixture, not an agent users pick from.
     #[test]
-    fn catalog_matches_herdr_supported_agents() {
+    fn catalog_contains_supported_agents() {
         let catalog = builtin_catalog();
         let ids: Vec<&str> = catalog.iter().map(|agent| agent.id.as_str()).collect();
         for id in [
@@ -1255,27 +1195,21 @@ mod tests {
             "cursor",
             "opencode",
             "pi",
-            "omp",
-            "droid",
             "devin",
             "kimi",
             "kilo",
             "hermes",
             "qoder",
             "qwen",
-            "letta",
             "mastracode",
             "grok",
             "antigravity",
             "amp",
             "kiro",
-            "maki",
             "gemini",
             "cline",
             "command-code",
-            "crush",
             "muse",
-            "prime-agent",
         ] {
             assert!(ids.contains(&id), "catalog is missing {id}");
         }

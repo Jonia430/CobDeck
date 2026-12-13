@@ -2,7 +2,12 @@
 resolver = "3"
 members = [
     "apps/desktop",
+    # The 1.0 UI demo built from gpui-kit components (see docs/GPUI-KIT.md KIT-5).
+    "apps/kit-demo",
+    # The first real 1.0 shell: local terminal workspace on gpui-kit.
+    "apps/desktop-v1",
     "crates/cob-brand",
+    "crates/cob-term-gpui",
     "crates/cob-agent",
     "crates/cob-config",
     "crates/cob-fs",
@@ -20,17 +25,16 @@ members = [
     "crates/cob-session",
     "crates/cob-ssh",
     "crates/cob-connections",
-    "crates/cob-term",
+    "crates/cob-term-core",
     "crates/cob-theme",
     "crates/cob-workspace",
 ]
 
 [workspace.package]
-version = "0.1.16"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.90"
-authors = ["CobDeck contributors"]
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -46,25 +50,31 @@ async-channel = "2.5"
 parking_lot = "0.12"
 log = "0.4"
 env_logger = "0.11"
-alacritty_terminal = "0.26"
 portable-pty = "0.9"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "fs"] }
 russh = { version = "0.64", default-features = false, features = ["ring", "rsa", "flate2"] }
 dirs = "6.0"
+# Matches the version gpui-kit already links, so `set_locale` switches the
+# component copy and the 1.0 shell's catalog through one store.
+rust-i18n = "4.2"
 gpui-base = { version = "0.11", default-features = false, features = ["gpui-fast"] }
 notify = "8"
 trash = "5"
 ignore = "0.4"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Console",
     "Win32_System_Threading",
     "Wdk_System_Threading",
 ] }
 
 cob-brand = { path = "crates/cob-brand" }
-cob-term = { path = "crates/cob-term" }
+cob-term-core = { path = "crates/cob-term-core" }
+cob-term-gpui = { path = "crates/cob-term-gpui" }
 cob-theme = { path = "crates/cob-theme" }
 cob-session = { path = "crates/cob-session" }
 cob-ssh = { path = "crates/cob-ssh" }
@@ -84,14 +94,6 @@ cob-search = { path = "crates/cob-search" }
 cob-remote = { path = "crates/cob-remote" }
 cob-secret = { path = "crates/cob-secret" }
 cob-connections = { path = "crates/cob-connections" }
-
-[patch.crates-io]
-# CobDeck keeps the wrapped cursor line visible while narrowing a pane. The
-# upstream 0.26 reflow anchors the line end to the old screen row, pushing the
-# prompt prefix into scrollback. Keep the fork limited to that resize policy so
-# it can be removed once upstream exposes the same behavior. The delta and the
-# reapply/verify steps live in vendor/alacritty_terminal/PATCHES.md.
-alacritty_terminal = { path = "vendor/alacritty_terminal" }
 
 [profile.dev]
 opt-level = 1

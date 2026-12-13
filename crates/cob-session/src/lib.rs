@@ -1,13 +1,16 @@
 //! Session orchestration.
 //!
-//! Each session owns exactly one thread that feeds a [`cob_term::Terminal`].
+//! Each session owns exactly one thread that feeds a [`cob_term_core::Terminal`].
 //! PTY/SSH output, keyboard input and window resizes all go through that
 //! thread's queue. The UI receives immutable frames and never parses bytes,
 //! which is what keeps fast output and live resizes coherent.
 
 mod actor;
+#[cfg(windows)]
+mod console_input;
 mod osc;
 mod process;
+mod process_tree;
 mod shell;
 
 use std::path::PathBuf;
@@ -41,7 +44,7 @@ pub struct SessionConfig {
     pub label: String,
     /// Colours every cell is resolved with. The UI pushes theme changes later
     /// with [`SessionHandle::set_palette`].
-    pub palette: cob_term::Palette,
+    pub palette: cob_term_core::Palette,
     /// Agent definitions already resolved from the user's settings (built-in,
     /// custom and disabled). `None` keeps the built-in defaults; the process
     /// watcher must see the same list as the UI or a custom agent is never
@@ -65,7 +68,7 @@ impl Default for SessionConfig {
             rows: 30,
             scrollback: 10_000,
             label: String::new(),
-            palette: cob_term::Palette::default(),
+            palette: cob_term_core::Palette::default(),
             agents: None,
             process_poll: PROCESS_POLL,
         }

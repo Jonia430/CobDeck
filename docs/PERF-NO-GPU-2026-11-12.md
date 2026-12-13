@@ -241,7 +241,7 @@ scene: quads=59  quad_area=3.20x  glyph_area=0.02x
 - [ ] **供应链/许可审计**：gpui-fast 是 Apache-2.0 的单维护者 fork（Longbridge，跟随 Zed 主线），发版前补一次依赖来源与许可检查。
 - [x] ~~关掉上游"输入后 1 秒内每 vsync 重提交"~~：不 patch 上游 GPUI；由 gpui-fast 的分支验证承担（它的 `on_request_frame` 已去掉该分支，只保留 `high_rate_input`/动画/显式呈现）。
 
-原生与 UI 层的边界（换 GPUI 只影响 `apps/desktop`，`cob-term`/`cob-session` 等不动）见 [`ARCHITECTURE.md`](ARCHITECTURE.md)；Web-first 原型与它被放弃的原因见 [`legacy-web.md`](legacy-web.md) 与 [`RESIZE.md`](RESIZE.md)。
+原生与 UI 层的边界（换 GPUI 只影响 `apps/desktop`，`cob-term-core`/`cob-session` 等不动）见 [`ARCHITECTURE.md`](ARCHITECTURE.md)；Web-first 原型与它被放弃的原因见 [`legacy-web.md`](legacy-web.md) 与 [`RESIZE.md`](RESIZE.md)。
 
 ---
 

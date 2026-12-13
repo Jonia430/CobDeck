@@ -12,10 +12,10 @@ use crate::ui::kit::fill;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ButtonSize {
-    /// Dialog footer buttons: `px_3 py_2`, card radius, small text.
+    /// Dialog footer buttons: `px_3 py_2`, medium radius token, small text.
     #[default]
     Dialog,
-    /// Toolbar and settings buttons: `px_2 py_1`, small radius, xs text.
+    /// Toolbar and settings buttons: `px_2 py_1`, small radius token, xs text.
     Compact,
 }
 

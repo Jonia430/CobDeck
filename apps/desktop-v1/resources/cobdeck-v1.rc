@@ -1,0 +1,4 @@
+// The product icon is carried from the 0.x shell so 1.0 can merge on its own.
+// Resource id 1 is required: GPUI's Windows backend loads the process icon
+// from that id.
+1 ICON "assets/icon.ico"

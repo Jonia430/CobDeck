@@ -323,7 +323,7 @@ def draw_dock_under(b, ox, oy):
     b.rect(x, y, DOCK_W, WIN_H - TITLE_H, PANEL)
     b.text(x + 12, y + 20, "FILES", 10.5, MUTED, 600)
     b.text(x + DOCK_W - 14, y + 20, "⌕", 12, MUTED, 400, "middle")
-    rows = ["apps", "  src", "  tests", "crates", "  cob-git", "  cob-term", "docs", "scripts"]
+    rows = ["apps", "  src", "  tests", "crates", "  cob-git", "  cob-term-core", "docs", "scripts"]
     for i, r in enumerate(rows):
         b.text(x + 12 + (8 if r.startswith("  ") else 0), y + 44 + i * 22, r, 10.5, T2)
 

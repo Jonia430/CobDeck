@@ -26,6 +26,7 @@
 #define AppName "CobDeck"
 #define AppPublisher "CobDeck contributors"
 #define AppExeName "cobdeck.exe"
+#define AppSourceExeName "cobdeck-v1.exe"
 #define RepoRoot ".."
 
 [Setup]
@@ -56,7 +57,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 
 ; The product icon: setup.exe and the Programs-and-Features entry.
-SetupIconFile={#RepoRoot}\apps\desktop\assets\icon.ico
+SetupIconFile={#RepoRoot}\apps\desktop-v1\assets\icon.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName}
 
@@ -91,13 +92,13 @@ chinesesimplified.DeleteConfig=是否同时删除 CobDeck 的设置、工作区�
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "{#RepoRoot}\target\release\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RepoRoot}\target\release\{#AppSourceExeName}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
 ; Vendored ConPTY host (Microsoft, MIT): portable-pty prefers it over the
 ; inbox host, which drops cursor moves made while a program hides the cursor.
 Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\x64\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\x64\OpenConsole.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
-Source: "{#RepoRoot}\apps\desktop\resources\fonts\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "CaskaydiaMono.txt"; Flags: ignoreversion
+Source: "{#RepoRoot}\apps\desktop-v1\resources\fonts\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "CaskaydiaMono.txt"; Flags: ignoreversion
 Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "conpty.txt"; Flags: ignoreversion
 ; The default build links libghostty-vt (MIT) statically, so its license ships
 ; with the binary.
@@ -117,7 +118,7 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(
 
 [Code]
 const
-  AppDataDir = 'cobdeck';
+  AppDataDir = 'cobdeck-v1';
 
 function SystemDllPresent(const FileName: String): Boolean;
 begin

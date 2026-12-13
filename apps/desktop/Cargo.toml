@@ -17,16 +17,10 @@ path = "src/main.rs"
 name = "cobdeck-demo"
 path = "src/bin/cobdeck-demo.rs"
 
-[features]
-# The libghostty-vt kernel is the default. Targets without a vendored library
-# (MSVC, Linux, macOS) fall back to alacritty_terminal at build time with a
-# warning; build with `--no-default-features` to force alacritty everywhere.
-default = ["vt-ghostty"]
-vt-ghostty = ["cob-session/vt-ghostty"]
-
 [dependencies]
 cob-brand.workspace = true
-cob-term.workspace = true
+cob-term-core.workspace = true
+cob-term-gpui.workspace = true
 cob-theme.workspace = true
 cob-session.workspace = true
 cob-ssh.workspace = true
@@ -57,6 +51,10 @@ notify.workspace = true
 uuid.workspace = true
 gpui = { package = "gpui-fast", version = "=0.1.19", default-features = false, features = ["windows-manifest"] }
 gpui-base.workspace = true
+gpui-kit = { version = "0.11", default-features = false, features = [
+    "gpui-fast",
+    "component",
+] }
 
 [target.'cfg(windows)'.dependencies]
 # CF_HDROP for copying files to Explorer and other applications.

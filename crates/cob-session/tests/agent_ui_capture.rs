@@ -29,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cob_agent::{Screen, detect};
 use cob_session::{SessionConfig, SessionHandle, spawn_local};
-use cob_term::Frame;
+use cob_term_core::Frame;
 
 const ENABLE_ENV: &str = "COBDECK_AGENT_UI_CAPTURE";
 const SCENARIO_ENV: &str = "COBDECK_AGENT_UI_SCENARIO";

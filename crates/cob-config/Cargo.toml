@@ -7,7 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-cob-theme.workspace = true
+cob-brand.workspace = true
 cob-persist.workspace = true
 serde.workspace = true
 serde_json.workspace = true

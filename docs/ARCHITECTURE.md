@@ -22,11 +22,11 @@ crates/cob-session  (actor, threads)
    ├── portable-pty ── 本地 shell
    └── StreamPeer ◄──── cob-ssh (russh + tokio)
    ▼
-crates/cob-term  (pure)
-   alacritty_terminal VT + grid + reflow
+crates/cob-term-core  (pure)
+   libghostty-vt VT + grid + reflow
 ```
 
-- `cob-term` 不依赖 GPUI、不依赖 PTY/SSH，可单测。
+- `cob-term-core` 不依赖 GPUI、不依赖 PTY/SSH，可单测。
 - `cob-session` 不依赖 GPUI，只暴露 `SessionHandle` / `FrameSink` / `StreamPeer`。
 - `cob-ssh` 不依赖窗口，只把 SSH 通道桥成 `StreamPeer`。
 - `cob-theme` 只放显示数据：内置调色板、TOML 主题文档、派生与校验；不依赖 GPUI，内核四 crate 也不依赖它（`scripts/check-layers.ps1` 断言）。
@@ -61,7 +61,7 @@ SSH task   ─►│                              │                       │
 - 会话结束发布最后一帧并发送 `SessionEvent::Exited`；`finish` 是幂等的，正常退出后再走到循环尾部也不会重复发布或被记成 killed。
 - 会话元数据（标题、任务、状态）只存一份：`SessionHandle.meta` 互斥量里的 `SessionMeta`。`SessionEvent::Meta` 只是“已变化”通知，不携带快照；UI 收到后重新读 `SessionHandle::meta()`，不会落后于事件队列。
 - 会话标题同样只有 `SessionMeta::title` 一个来源，由 `cob-agent::StatusTracker` 解析 OSC 0/2；`Frame` 与 `Terminal` 都不再保存标题副本。
-- 主题切换通过 `SessionHandle::set_palette`（即 `Command::SetPalette`）进入 actor：颜色在 `cob-term` 构建 Frame 时解析并写进 cell，UI 只画 Frame，不会自己改单元格颜色。显示层把一次主题变更打包成 `TerminalStyle`（palette + font_family + font_size + padding + scrollbar_width），由 `TerminalView::apply_style` 一次性应用：它负责推 palette 给 actor 并在度量变化时让下一帧重测网格；`apply_style` 是唯一调用 `set_palette` 的地方。主题是纯显示数据：内核只认 `Palette`，不得依赖 `cob-theme`；扩展方案与边界见 [THEMING.md](THEMING.md)。渲染层每个窗口持有 `CobDeckApp.theme: Arc<ThemeSnapshot>`（调色板 + 度量 + 语法色的不可变快照，带 `revision`），`apply_theme` 是唯一替换入口；组件函数接收 `&ThemeSnapshot`，因此一帧不会混用两套主题。需要跨帧保存的装饰（FILES 行徽标、Git 状态、会话状态点）只存语义 `Tone` 或 `(tone, inherited)`，绘制时才解析成颜色，所以换主题只重绘、不重建行模型；Markdown 代码块与 diff 文本的 `[syntax]` token 同样在绘制时从快照取色。
+- 主题切换通过 `SessionHandle::set_palette`（即 `Command::SetPalette`）进入 actor：颜色在 `cob-term-core` 构建 Frame 时解析并写进 cell，UI 只画 Frame，不会自己改单元格颜色。显示层把一次主题变更打包成 `TerminalStyle`（palette + font_family + font_size + padding + scrollbar_width），由 `TerminalView::apply_style` 一次性应用：它负责推 palette 给 actor 并在度量变化时让下一帧重测网格；`apply_style` 是唯一调用 `set_palette` 的地方。主题是纯显示数据：内核只认 `Palette`，不得依赖 `cob-theme`；扩展方案与边界见 [THEMING.md](THEMING.md)。渲染层每个窗口持有 `CobDeckApp.theme: Arc<ThemeSnapshot>`（调色板 + 度量 + 语法色的不可变快照，带 `revision`），`apply_theme` 是唯一替换入口；组件函数接收 `&ThemeSnapshot`，因此一帧不会混用两套主题。需要跨帧保存的装饰（FILES 行徽标、Git 状态、会话状态点）只存语义 `Tone` 或 `(tone, inherited)`，绘制时才解析成颜色，所以换主题只重绘、不重建行模型；Markdown 代码块与 diff 文本的 `[syntax]` token 同样在绘制时从快照取色。
 - 交互组件只有一份实现，集中在 `apps/desktop/src/ui/kit/`：`row`（列表行的缩进/高度/选中/hover）、`button`（所有对话框、工具栏、dock rail、设置页按钮与开关）、`overlay`（遮罩、居中、Esc 键语义）、`tabs`（窗口/编辑器/设置页标签与关闭按钮）、`surface`（对话框卡片、浮动菜单）。feature 模块只传语义（状态、`Tone`、标签、回调），不写 hover/cursor/选中样式；`interaction_styling_lives_in_kit` 会扫描 `app/` 并拒绝回归。列表键盘语义由 `kit::RowKey`/`classify_key`/`RowNav` 定义一次，FILES、GIT、SEARCH 与 SSH 选择列表都调用同一个状态机（Enter/Space 激活、方向键/Home/End 移动、Menu 打开右键菜单），列表焦点由 `files_focus`/`git_focus`/`search_focus`/`ssh_picker_focus` 持有。
 - 动效与材质只在显示层：`ui/motion.rs` 把主题的 `[motion]`（`MotionSpec`）映射为 GPUI 的入场/退场动画（`fade_in`/`rise_in`/抽屉滑入滑出），并汇总三条关闭条件——系统 `SPI_GETCLIENTAREAANIMATION`/`COBDECK_REDUCE_MOTION`、软件渲染器和 `FrameBudget` 的 P95 闸门（构造 P95 > 8 ms 时进程内粘滞关闭）。状态灯脉冲（`StatusMotion`）例外：它不随软件渲染关闭（无 GPU 的 Windows 虚拟机上的 Working 灯仍闪烁，只是采样步进 80 ms → 150 ms），只受“减少动画”与实测帧预算闸门约束；`ui/material.rs` 用 `BoxShadow` 表达两级 elevation（阴影色由 `ThemeSnapshot::shadow` 从主题背景推导）、输入框聚焦光圈、抽屉左投影，以及浮动表面的渐变 + 顶部高光。终端、编辑器/diff 正文与所有列表不参与动效，抽屉只动外层容器。主题目录的自动重载只在打开设置页时做一次目录指纹比较（`theme::reload_if_changed`），`COBDECK_THEME_DIR` 可覆盖目录。
 
@@ -75,8 +75,6 @@ UI 每帧:  Resize{cols,rows} → 命令队列（只保留最新 pending）
 actor tick:
   1. 先消化已经到达的旧尺寸输出（最多 512 KiB）
   2. 未 HoldResize 时应用最新 pending：terminal.resize(cols, rows) → 网格 reflow
-     （本地与 SSH 共用 vendored alacritty 的顶部折行锚定，见
-      vendor/alacritty_terminal/PATCHES.md）
   3. terminal.resize 改变了尺寸 → pending_sync = true
   4. 尺寸稳定 150ms 且未 HoldPty → backend.resize(clamp(cols,20), rows)
      成功后 note_pty_resize()；程序 repaint 安静后 settle_post_resize_repaint()
@@ -218,7 +216,7 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 
 ## 测试策略
 
-- **纯核心测试**：`cob-term` 不启动 PTY，直接用编号文本 + 连续 resize 断言每个 token 恰好出现一次。
+- **纯核心测试**：`cob-term-core` 不启动 PTY，直接用编号文本 + 连续 resize 断言每个 token 恰好出现一次。
 - **本地 PTY 测试**：`cob-session` 启动真实 ConPTY 进程，验证输出到达 Frame。
 - **SSH 端到端**：`cob-ssh/tests/ssh_e2e.rs` 在进程内起 `russh` server，真实走 TCP、host key、公钥认证、PTY、shell、数据回显，最终在 Frame 里看到 `ECHO:hello`。
 - **UI 冒烟**：Windows 上实际启动窗口并截图（见 `docs/overview.png` / `docs/ssh.png`）。
@@ -226,10 +224,10 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 ## 后续扩展点
 
 - **split pane**：布局树放在 `apps/desktop`，每个 pane 仍是一个独立 `TerminalView` + `SessionHandle`；终端层不需要改。
-- **选择/搜索**：在 `cob-term` 里基于 `alacritty_terminal` 的 selection API 生成选区，Frame 增加 selection 字段。
+- **选择/搜索**：在 `cob-term-core` 里基于 libghostty-vt 的 selection/search API 生成结果，Frame 增加 selection 字段。
 - **Agent 状态**：actor 每 100ms 从同一个 `Terminal` 读取可见屏幕（`visible_lines`），连同 OSC 7501/133 一起交给 `cob-agent::StatusTracker`。运行中客户端版本来自本地或 SSH 的 `--version` 探测；同一 Agent 可有多份 TOML，按精确版本、semver 范围、通用清单依次选择。没有适用 manifest 时进入 `Unknown`，不会套用不匹配版本或伪装成 Idle。用户 override 每秒递归检查并在约 1 秒内热重载，规则变化会强制重新评估当前屏幕。判定顺序是集成上报 → 可见审批 UI → 适用屏幕清单 → 通用启发式；状态只作为 `SessionEvent` 发布，不复制网格、不影响 VT。
 - **文件树/编辑器/Git**：直接走本地文件系统或 SFTP，不需要 PTY 通道。
-- **替换终端内核**：`cob-term` 的公开 API 是 `feed/resize/frame`，可以在不改 UI 的情况下换成 Ghostty 的 `libghostty-vt`（评估与计划见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)）。
+- **替换终端内核**：`cob-term-core` 的公开 API 是 `feed/resize/frame`，可以在不改 UI 的情况下换成 Ghostty 的 `libghostty-vt`（评估与计划见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)）。
 - **持久 session / 远程 session server**：把 PTY、权威 VT 和 agent 生命周期移入
   session authority，client 通过 snapshot + sequence delta attach/detach。方案边界、
   协议草案与迁移阶段见 [SESSION-SERVER.md](SESSION-SERVER.md)。

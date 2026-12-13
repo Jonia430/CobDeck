@@ -1,0 +1,886 @@
+//! A read-only Git diff tab rendered by gpui-kit's `Diff`.
+//!
+//! 1.0 uses the kit component directly and keeps no diff actions of its own:
+//! `cob-git::FileDiff` produces the unified patch, `DiffFile::parse` turns it
+//! into the kit's document model, and the component owns the whole
+//! presentation — native file header, syntax highlighting, line selection and
+//! copy, unchanged-context expansion, file collapse and keyboard scrolling.
+//!
+//! Hunk stage / unstage / discard and the discard undo from 0.x are
+//! deliberately not reproduced here (see `docs/1.0-REFACTOR.md`, P5). If the
+//! native component is not enough, those actions can be added back later.
+
+use std::{ops::Range, time::Duration};
+
+use cob_git::{FileDiff, GitRepo};
+use cob_gitcmd::{PathPlatform, show_file};
+use cob_remote::{RemoteFs, RemoteFsError};
+use cob_ssh::SshControl;
+use gpui_kit::component::diff::{
+    Diff, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
+};
+use gpui_kit::component::{
+    ActiveTheme as _, Selectable as _, Sizable as _,
+    button::{Button, ButtonGroup, ButtonVariants as _},
+    empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    label::Label,
+    v_flex,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, Context, Entity, Focusable as _, IntoElement, Render, SharedString, Subscription,
+    Window, div, px,
+};
+
+use crate::backend::Backend;
+use crate::i18n::{tr, tr_args};
+use crate::prefs::{self, DiffViewMode, Prefs};
+use crate::runtime;
+
+const REMOTE_DIFF_LIMIT: usize = 2 * 1024 * 1024;
+
+fn kit_diff_mode(mode: DiffViewMode) -> DiffMode {
+    match mode {
+        DiffViewMode::Unified => DiffMode::Unified,
+        DiffViewMode::Split => DiffMode::Split,
+    }
+}
+
+fn preference_diff_mode(mode: DiffMode) -> DiffViewMode {
+    match mode {
+        DiffMode::Split => DiffViewMode::Split,
+        _ => DiffViewMode::Unified,
+    }
+}
+
+gpui_kit::actions!(diff_find, [OpenFind]);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiffMatch {
+    position: DiffLinePosition,
+    /// Context lines are present on both sides of a split diff, but still form
+    /// one navigable match.
+    counterpart: Option<DiffLinePosition>,
+    span: Range<usize>,
+}
+
+pub struct DiffPane {
+    backend: Backend,
+    path: String,
+    orig_path: Option<String>,
+    /// Whether the tab shows HEAD → index (staged) or index → working tree.
+    staged: bool,
+    title: SharedString,
+    state: Option<Entity<DiffState>>,
+    /// The file has no textual change (the shown side is unchanged, or the
+    /// change is only a mode bit).
+    empty: bool,
+    error: Option<SharedString>,
+    /// Guards an older asynchronous remote read from replacing a newer load.
+    load_generation: u64,
+    /// The exact patch is retained so find can locate lines without relying on
+    /// KIT's private document internals.
+    patch_text: String,
+    mode: DiffMode,
+    find: Entity<InputState>,
+    find_open: bool,
+    find_matches: Vec<DiffMatch>,
+    find_index: usize,
+    _find_sub: Subscription,
+}
+
+impl DiffPane {
+    pub fn new(
+        backend: Backend,
+        path: String,
+        orig_path: Option<String>,
+        staged: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let title = path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&path)
+            .to_string()
+            .into();
+        let find = cx.new(|cx| InputState::new(window, cx).placeholder(tr("在 diff 中查找…")));
+        let find_sub = cx.subscribe_in(
+            &find,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => this.refresh_find(cx),
+                InputEvent::PressEnter { shift, .. } => this.move_find(*shift, cx),
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
+        let mut this = Self {
+            backend,
+            path,
+            orig_path,
+            staged,
+            title,
+            state: None,
+            empty: false,
+            error: None,
+            load_generation: 0,
+            patch_text: String::new(),
+            mode: kit_diff_mode(cx.global::<Prefs>().diff_mode),
+            find,
+            find_open: false,
+            find_matches: Vec::new(),
+            find_index: 0,
+            _find_sub: find_sub,
+        };
+        this.load(cx);
+        this
+    }
+
+    pub fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn staged(&self) -> bool {
+        self.staged
+    }
+
+    pub fn orig_path(&self) -> Option<&str> {
+        self.orig_path.as_deref()
+    }
+
+    fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        if let Some(state) = &self.state {
+            state.update(cx, |state, cx| state.set_mode(mode, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn sync_preference_mode(&mut self, mode: DiffViewMode, cx: &mut Context<Self>) {
+        self.set_mode(kit_diff_mode(mode), cx);
+    }
+
+    fn move_change(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        state.update(cx, |state, cx| {
+            if forward {
+                state.next_change(cx);
+            } else {
+                state.previous_change(cx);
+            }
+        });
+    }
+
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = true;
+        let handle = self.find.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = false;
+        self.find_matches.clear();
+        self.find_index = 0;
+        self.find
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if let Some(state) = &self.state {
+            let handle = state.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_open {
+            self.close_find(window, cx);
+        } else {
+            self.open_find(window, cx);
+        }
+    }
+
+    fn refresh_find(&mut self, cx: &mut Context<Self>) {
+        let query = self.find.read(cx).value().to_string();
+        self.find_matches.clear();
+        self.find_index = 0;
+        if !query.is_empty()
+            && let Some(state) = &self.state
+        {
+            let state = state.read(cx);
+            self.find_matches = diff_find_matches(&self.patch_text, state.files(), &query);
+        }
+        self.reveal_active_match(cx);
+        cx.notify();
+    }
+
+    fn move_find(&mut self, backward: bool, cx: &mut Context<Self>) {
+        let count = self.find_matches.len();
+        let Some(next) = next_match_index(self.find_index, count, backward) else {
+            return;
+        };
+        self.find_index = next;
+        self.reveal_active_match(cx);
+        cx.notify();
+    }
+
+    fn reveal_active_match(&self, cx: &mut Context<Self>) {
+        let Some(position) = self
+            .find_matches
+            .get(self.find_index)
+            .map(|matched| matched.position.clone())
+        else {
+            return;
+        };
+        if let Some(state) = &self.state {
+            state.update(cx, |state, cx| state.scroll_to_line(position, cx));
+        }
+    }
+
+    /// Give the kit viewer keyboard focus so its native scroll, selection and
+    /// copy keys work as soon as the diff tab becomes active. Returns false
+    /// while there is no viewer (loading or an error) so the shell can keep
+    /// the window's root focus instead.
+    pub(crate) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(state) = &self.state else {
+            return false;
+        };
+        let handle = state.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        true
+    }
+
+    /// Reload the patch from disk. Cheap enough to run on the UI thread for
+    /// the local backend: it is one `git diff` plus parsing.
+    pub(crate) fn load(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        self.empty = false;
+        self.state = None;
+        self.patch_text.clear();
+        self.find_matches.clear();
+        self.find_index = 0;
+        self.load_generation = self.load_generation.wrapping_add(1);
+
+        match &self.backend {
+            Backend::Local(fs) => {
+                let repo = match GitRepo::new(fs.root()) {
+                    Ok(repo) => repo,
+                    Err(error) => {
+                        self.error = Some(
+                            tr_args(
+                                "无法打开 Git 仓库：{error}",
+                                &[("error", error.to_string())],
+                            )
+                            .into(),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                };
+                match repo.file_diff(&self.path, self.orig_path.as_deref(), self.staged) {
+                    Ok(diff) => self.apply_diff(Some(diff), cx),
+                    Err(error) => {
+                        self.error = Some(
+                            tr_args("无法读取改动：{error}", &[("error", error.to_string())])
+                                .into(),
+                        );
+                        cx.notify();
+                    }
+                }
+            }
+            Backend::Remote(_) => self.load_remote(cx),
+        }
+    }
+
+    fn load_remote(&mut self, cx: &mut Context<Self>) {
+        let generation = self.load_generation;
+        let backend = self.backend.clone();
+        let path = self.path.clone();
+        let orig_path = self.orig_path.clone();
+        let staged = self.staged;
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = load_remote_diff(backend, path, orig_path, staged).await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.load_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(diff) => this.apply_diff(diff, cx),
+                    Err(error) => {
+                        this.error = Some(error.into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply_diff(&mut self, diff: Option<FileDiff>, cx: &mut Context<Self>) {
+        let Some(diff) = diff else {
+            self.empty = true;
+            cx.notify();
+            return;
+        };
+        if diff.binary {
+            self.error = Some(tr("二进制文件，无法显示文本 diff").into());
+            cx.notify();
+            return;
+        }
+        if diff.truncated {
+            self.error = Some(tr("文件过大，已跳过 diff 显示").into());
+            cx.notify();
+            return;
+        }
+        let Some(patch) = cob_git::unified_patch(&diff) else {
+            self.empty = true;
+            cx.notify();
+            return;
+        };
+        let language = self
+            .path
+            .rsplit_once('.')
+            .map(|(_, extension)| extension.to_string())
+            .unwrap_or_default();
+        let files = match DiffFile::parse(&patch) {
+            Ok(files) => files,
+            Err(error) => {
+                self.error =
+                    Some(tr_args("无法解析 diff：{error}", &[("error", error.to_string())]).into());
+                cx.notify();
+                return;
+            }
+        };
+        let files: Vec<DiffFile> = files
+            .into_iter()
+            .map(|file| file.with_language(language.clone()))
+            .collect();
+        self.patch_text = patch;
+        self.state = Some(cx.new(|cx| DiffState::new(files, cx).with_mode(self.mode)));
+        self.refresh_find(cx);
+        cx.notify();
+    }
+
+    fn mode_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mode = self.mode;
+        let find_open = self.find_open;
+        h_flex()
+            .id("v1-diff-toolbar")
+            .h(px(34.0))
+            .flex_shrink_0()
+            .px_3()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                ButtonGroup::new("v1-diff-mode")
+                    .outline()
+                    .compact()
+                    .child(
+                        Button::new("v1-diff-unified")
+                            .label(tr("Unified"))
+                            .selected(mode == DiffMode::Unified)
+                            .toggled(mode == DiffMode::Unified),
+                    )
+                    .child(
+                        Button::new("v1-diff-split")
+                            .label(tr("Split"))
+                            .selected(mode == DiffMode::Split)
+                            .toggled(mode == DiffMode::Split),
+                    )
+                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _window, cx| {
+                        let mode = if clicks.contains(&1) {
+                            DiffMode::Split
+                        } else if clicks.contains(&0) {
+                            DiffMode::Unified
+                        } else {
+                            return;
+                        };
+                        this.set_mode(mode, cx);
+                        prefs::update(cx, |prefs| {
+                            prefs.diff_mode = preference_diff_mode(mode);
+                        });
+                    })),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("v1-diff-previous-change")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::assets::IconName::ChevronUp)
+                    .tooltip(tr("上一个更改"))
+                    .on_click(cx.listener(|this, _, _, cx| this.move_change(false, cx))),
+            )
+            .child(
+                Button::new("v1-diff-next-change")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::assets::IconName::ChevronDown)
+                    .tooltip(tr("下一个更改"))
+                    .on_click(cx.listener(|this, _, _, cx| this.move_change(true, cx))),
+            )
+            .child(
+                Button::new("v1-diff-find-toggle")
+                    .ghost()
+                    .xsmall()
+                    .selected(find_open)
+                    .toggled(find_open)
+                    .icon(gpui_kit::assets::IconName::Search)
+                    .tooltip(tr("在 diff 中查找"))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_find(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn find_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.find_matches.len();
+        let status = if count == 0 {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", self.find_index + 1, count)
+        };
+        h_flex()
+            .id("v1-diff-find-bar")
+            .h(px(36.0))
+            .flex_shrink_0()
+            .px_3()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.find).small()),
+            )
+            .child(
+                Label::new(status)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                Button::new("v1-diff-find-previous")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::assets::IconName::ChevronUp)
+                    .tooltip(tr("上一个匹配"))
+                    .on_click(cx.listener(|this, _, _, cx| this.move_find(true, cx))),
+            )
+            .child(
+                Button::new("v1-diff-find-next")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::assets::IconName::ChevronDown)
+                    .tooltip(tr("下一个匹配"))
+                    .on_click(cx.listener(|this, _, _, cx| this.move_find(false, cx))),
+            )
+            .child(
+                Button::new("v1-diff-find-close")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::assets::IconName::Close)
+                    .tooltip(tr("关闭查找"))
+                    .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn find_highlights(&self, cx: &Context<Self>) -> Vec<DiffSpanHighlight> {
+        let active_background = cx.theme().primary;
+        let inactive_background = cx.theme().warning.opacity(0.35);
+        self.find_matches
+            .iter()
+            .enumerate()
+            .flat_map(|(ix, matched)| {
+                [Some(&matched.position), matched.counterpart.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .map(move |position| {
+                        let highlight =
+                            DiffSpanHighlight::new(position.clone(), matched.span.clone());
+                        if ix == self.find_index {
+                            highlight
+                                .with_background(active_background)
+                                .with_foreground(cx.theme().primary_foreground)
+                        } else {
+                            highlight.with_background(inactive_background)
+                        }
+                    })
+            })
+            .collect()
+    }
+}
+
+async fn load_remote_diff(
+    backend: Backend,
+    path: String,
+    orig_path: Option<String>,
+    staged: bool,
+) -> Result<Option<FileDiff>, String> {
+    let remote = backend
+        .remote()
+        .cloned()
+        .ok_or_else(|| tr("远程 diff 缺少 SFTP 后端").to_string())?;
+    let old_path = orig_path.as_deref().unwrap_or(&path);
+    let (old, old_truncated) = remote_show(
+        remote.control(),
+        remote.root(),
+        staged.then_some("HEAD"),
+        old_path,
+    )
+    .await?;
+    let (new, new_truncated) = if staged {
+        remote_show(remote.control(), remote.root(), None, &path).await?
+    } else {
+        read_remote_working(&remote, &path).await?
+    };
+    Ok(Some(FileDiff::build(
+        &path,
+        orig_path.as_deref().unwrap_or(&path),
+        staged,
+        old.as_deref(),
+        new.as_deref(),
+        old_truncated || new_truncated,
+    )))
+}
+
+async fn remote_show(
+    control: &SshControl,
+    root: &str,
+    revision: Option<&str>,
+    path: &str,
+) -> Result<(Option<Vec<u8>>, bool), String> {
+    let command = show_file(root, revision, path, PathPlatform::Posix)
+        .map_err(|error| error.to_string())?
+        .shell(cob_session::posix_quote);
+    let output = control
+        .exec(&command, Duration::from_secs(15), REMOTE_DIFF_LIMIT)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    if output.timed_out || output.rejected {
+        return Err(tr("读取远程 Git blob 超时或被拒绝").to_string());
+    }
+    let stderr = output.stderr_text();
+    if stderr.is_empty() {
+        let truncated = output.truncated || output.stdout.len() >= REMOTE_DIFF_LIMIT;
+        Ok((Some(output.stdout), truncated))
+    } else if remote_show_missing(&stderr) {
+        Ok((None, output.truncated))
+    } else {
+        Err(stderr)
+    }
+}
+
+async fn read_remote_working(
+    remote: &RemoteFs,
+    path: &str,
+) -> Result<(Option<Vec<u8>>, bool), String> {
+    match remote.read_file(path).await {
+        Ok(file) => {
+            let truncated = file.truncated || file.bytes.len() >= REMOTE_DIFF_LIMIT;
+            Ok((Some(file.bytes), truncated))
+        }
+        Err(RemoteFsError::NotFound(_)) => Ok((None, false)),
+        Err(RemoteFsError::TooLarge(_)) => Ok((None, true)),
+        Err(error) => Err(format!("{error:?}")),
+    }
+}
+
+fn remote_show_missing(stderr: &str) -> bool {
+    stderr.contains("does not exist")
+        || stderr.contains("exists on disk, but not in")
+        || stderr.contains("unknown revision")
+        || stderr.contains("not in the working tree")
+}
+
+fn diff_find_matches(patch: &str, files: &[DiffFile], query: &str) -> Vec<DiffMatch> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matches = Vec::new();
+    let mut file_ix = 0;
+    let mut has_file = false;
+    let mut in_hunk = false;
+    let mut old_line = 0;
+    let mut new_line = 0;
+
+    for raw in patch.lines() {
+        if raw.starts_with("diff --git ") {
+            if has_file {
+                file_ix += 1;
+            } else {
+                has_file = true;
+            }
+            in_hunk = false;
+            continue;
+        }
+        if let Some((old_start, new_start)) = parse_hunk_header(raw) {
+            old_line = old_start;
+            new_line = new_start;
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk || raw.starts_with('\\') {
+            continue;
+        }
+        let Some(file) = files.get(file_ix) else {
+            continue;
+        };
+
+        let (side, line, counterpart, text) = if let Some(text) = raw.strip_prefix('+') {
+            let line = new_line;
+            new_line += 1;
+            (DiffSide::Modified, line, None, text)
+        } else if let Some(text) = raw.strip_prefix('-') {
+            let line = old_line;
+            old_line += 1;
+            (DiffSide::Original, line, None, text)
+        } else if let Some(text) = raw.strip_prefix(' ') {
+            let original_line = old_line;
+            let modified_line = new_line;
+            old_line += 1;
+            new_line += 1;
+            (
+                DiffSide::Modified,
+                modified_line,
+                Some(DiffLinePosition::new(
+                    file.path().clone(),
+                    DiffSide::Original,
+                    original_line,
+                )),
+                text,
+            )
+        } else {
+            continue;
+        };
+
+        let position = DiffLinePosition::new(file.path().clone(), side, line);
+        matches.extend(find_spans(text, query).into_iter().map(|span| DiffMatch {
+            position: position.clone(),
+            counterpart: counterpart.clone(),
+            span,
+        }));
+    }
+    matches
+}
+
+fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (old_spec, rest) = rest.split_once(" +")?;
+    let (new_spec, _) = rest.split_once(' ')?;
+    let old_start = old_spec.split(',').next()?.parse().ok()?;
+    let new_start = new_spec.split(',').next()?.parse().ok()?;
+    Some((old_start, new_start))
+}
+
+fn find_spans(text: &str, query: &str) -> Vec<Range<usize>> {
+    let query_chars: Vec<char> = query.chars().collect();
+    if query_chars.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    if chars.len() < query_chars.len() {
+        return Vec::new();
+    }
+
+    let mut spans = Vec::new();
+    for start in 0..=chars.len() - query_chars.len() {
+        let matched = query_chars
+            .iter()
+            .zip(&chars[start..start + query_chars.len()])
+            .all(|(expected, (_, actual))| {
+                *expected == *actual
+                    || (expected.is_ascii()
+                        && actual.is_ascii()
+                        && expected.eq_ignore_ascii_case(actual))
+            });
+        if !matched {
+            continue;
+        }
+        let end = chars
+            .get(start + query_chars.len())
+            .map_or(text.len(), |(offset, _)| *offset);
+        spans.push(chars[start].0..end);
+    }
+    spans
+}
+
+fn next_match_index(current: usize, count: usize, backward: bool) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let current = current.min(count - 1);
+    Some(if backward {
+        (current + count - 1) % count
+    } else {
+        (current + 1) % count
+    })
+}
+
+impl Render for DiffPane {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bg = cx.theme().background;
+        let fg = cx.theme().foreground;
+        let danger = cx.theme().danger;
+        let warning = cx.theme().warning;
+
+        let mut body = v_flex()
+            .size_full()
+            .bg(bg)
+            .text_color(fg)
+            .on_action(cx.listener(|this, _: &OpenFind, window, cx| {
+                this.open_find(window, cx);
+            }));
+
+        body = body.child(self.mode_toolbar(cx));
+        if self.find_open {
+            body = body.child(self.find_bar(cx));
+        }
+
+        if let Some(error) = self.error.clone() {
+            body = body.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .text_color(danger)
+                    .child(error),
+            );
+        }
+
+        let highlights = self.find_highlights(cx);
+        let content: AnyElement = if let Some(state) = &self.state {
+            // The kit component renders its own file header (name, status,
+            // +/− statistics, collapse) and owns selection, copy and
+            // scrolling. The application toolbar owns mode and navigation.
+            Diff::new(state)
+                .soft_wrap(false)
+                .span_highlights(highlights)
+                .size_full()
+                .into_any_element()
+        } else if self.empty {
+            Empty::new()
+                .size_full()
+                .header(
+                    EmptyHeader::new()
+                        .title(EmptyTitle::new().child(tr("这个文件没有可显示的改动")))
+                        .description(
+                            EmptyDescription::new().child(tr("工作区与暂存区的这一侧内容一致")),
+                        ),
+                )
+                .into_any_element()
+        } else if self.error.is_none() {
+            v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(
+                    Label::new(tr("正在读取 diff…"))
+                        .text_sm()
+                        .text_color(warning),
+                )
+                .into_any_element()
+        } else {
+            div().flex_1().into_any_element()
+        };
+
+        body.child(div().flex_1().min_h_0().child(content))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preference_mode_maps_to_each_kit_diff_layout() {
+        assert_eq!(kit_diff_mode(DiffViewMode::Unified), DiffMode::Unified);
+        assert_eq!(kit_diff_mode(DiffViewMode::Split), DiffMode::Split);
+        assert_eq!(
+            preference_diff_mode(DiffMode::Unified),
+            DiffViewMode::Unified
+        );
+        assert_eq!(preference_diff_mode(DiffMode::Split), DiffViewMode::Split);
+    }
+
+    #[test]
+    fn diff_find_matches_both_sides_case_insensitively() {
+        let patch = concat!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "--- a/src/lib.rs\n",
+            "+++ b/src/lib.rs\n",
+            "@@ -1,2 +1,3 @@\n",
+            " keep\n",
+            "-oldValue\n",
+            "+NewValue\n",
+            "+NewValueAgain\n",
+        );
+        let files = DiffFile::parse(patch).unwrap();
+
+        let added = diff_find_matches(patch, &files, "newvalue");
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0].position.side(), DiffSide::Modified);
+        assert_eq!(added[0].position.line(), 2);
+        assert_eq!(added[0].span, 0..8);
+
+        let removed = diff_find_matches(patch, &files, "OLDVALUE");
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].position.side(), DiffSide::Original);
+        assert_eq!(removed[0].position.line(), 2);
+
+        let context = diff_find_matches(patch, &files, "keep");
+        assert_eq!(context.len(), 1);
+        assert_eq!(context[0].position.side(), DiffSide::Modified);
+        assert_eq!(context[0].position.line(), 1);
+        assert_eq!(
+            context[0].counterpart.as_ref().map(DiffLinePosition::side),
+            Some(DiffSide::Original)
+        );
+
+        assert!(diff_find_matches(patch, &files, "").is_empty());
+        assert!(diff_find_matches(patch, &files, "missing").is_empty());
+    }
+
+    #[test]
+    fn find_navigation_wraps_in_both_directions() {
+        assert_eq!(next_match_index(0, 0, false), None);
+        assert_eq!(next_match_index(0, 3, false), Some(1));
+        assert_eq!(next_match_index(2, 3, false), Some(0));
+        assert_eq!(next_match_index(0, 3, true), Some(2));
+        assert_eq!(next_match_index(1, 3, true), Some(0));
+    }
+
+    #[test]
+    fn git_show_missing_paths_are_treated_as_absent_sides() {
+        for stderr in [
+            "fatal: path 'new.rs' does not exist in 'HEAD'",
+            "fatal: path 'old.rs' exists on disk, but not in 'HEAD'",
+            "fatal: ambiguous argument 'HEAD:missing.rs': unknown revision",
+            "fatal: path 'deleted.rs' is not in the working tree",
+        ] {
+            assert!(remote_show_missing(stderr), "{stderr}");
+        }
+        assert!(!remote_show_missing("fatal: unable to read repository"));
+    }
+}

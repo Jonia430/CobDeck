@@ -16,3 +16,10 @@ registry and are reproduced by the packaging step.
 
 Two GPUI engines are linked (see `docs/GPUI-KIT.md` §二). No source from these
 projects is copied into this repository.
+
+### LobeHub Icons
+
+The agent brand SVGs under `apps/desktop-v1/assets/agent-icons/` are from
+**@lobehub/icons-static-svg** 1.107.0, the static distribution of
+**@lobehub/icons** 6.21.0, Copyright (c) 2023 LobeHub. They are distributed
+under the MIT License; the upstream license text is included beside the SVGs.

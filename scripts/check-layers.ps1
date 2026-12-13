@@ -1,6 +1,6 @@
 # Assert that the kernel crates never depend on the display layer.
 #
-# cob-term / cob-session / cob-ssh / cob-git must stay display-agnostic: colours
+# cob-term-core / cob-session / cob-ssh / cob-git must stay display-agnostic: colours
 # reach them only as the plain `Palette` data type, never through `gpui` or the
 # theme model. If one of those crates grows such a dependency, UI concerns have
 # leaked back into the kernel, so this check fails the run.
@@ -21,7 +21,7 @@ if ((Test-Path (Join-Path $cargoBin 'cargo.exe')) -and ($env:PATH -notlike "*$ca
 # Each entry: the package whose closure is inspected, and the names that must
 # not appear anywhere in it.
 $checks = @(
-    @{ Package = 'cob-term'; Forbidden = @('gpui', 'cob-theme') },
+    @{ Package = 'cob-term-core'; Forbidden = @('gpui', 'cob-theme') },
     @{ Package = 'cob-session'; Forbidden = @('gpui', 'cob-theme') },
     @{ Package = 'cob-ssh'; Forbidden = @('gpui', 'cob-theme') },
     @{ Package = 'cob-git'; Forbidden = @('gpui', 'cob-theme') },

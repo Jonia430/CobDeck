@@ -6,7 +6,7 @@
 
 | 能力 | 状态 | 原生落点 |
 | --- | --- | --- |
-| 本地 shell / PTY / resize / scrollback | ✅ | `crates/cob-term`, `cob-session` |
+| 本地 shell / PTY / resize / scrollback | ✅ | `crates/cob-term-core`, `cob-session` |
 | SSH（密码/私钥、known_hosts、PTY/shell/resize） | ✅ | `crates/cob-ssh` |
 | 多 tab、新建/关闭/切换 | ✅ | `crates/cob-layout`, `apps/desktop` |
 | 递归 split、拖拽 ratio、双击 50%、窗格关闭 | ✅ | `cob-layout`, `app.rs` |

@@ -1,0 +1,95 @@
+[package]
+name = "cobdeck-v1"
+description = "CobDeck 1.0: the native agent workspace rebuilt on gpui-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+default-run = "cobdeck-v1"
+
+[[bin]]
+name = "cobdeck-v1"
+path = "src/main.rs"
+
+[dependencies]
+# The 1.0 shell takes one UI dependency: gpui-kit re-exports GPUI, the base
+# behaviours, the styled components and the icon/assets catalog.
+gpui-kit = { version = "0.11", default-features = false, features = [
+    "gpui-fast",
+    "component",
+    "assets",
+    # Core language grammars only. Unsupported languages stay plain text until
+    # the optional grammar package path is implemented.
+    "tree-sitter",
+    "tree-sitter-bash",
+    "tree-sitter-css",
+    "tree-sitter-html",
+    "tree-sitter-javascript",
+    "tree-sitter-markdown",
+    "tree-sitter-python",
+    "tree-sitter-rust",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+] }
+cob-brand.workspace = true
+cob-term-core.workspace = true
+cob-term-gpui.workspace = true
+cob-session.workspace = true
+cob-agent.workspace = true
+cob-ssh.workspace = true
+cob-config.workspace = true
+cob-history.workspace = true
+cob-secret.workspace = true
+cob-connections.workspace = true
+cob-remote.workspace = true
+cob-search.workspace = true
+cob-gitcmd.workspace = true
+cob-layout.workspace = true
+cob-workspace.workspace = true
+cob-persist.workspace = true
+cob-fs.workspace = true
+cob-git.workspace = true
+dirs.workspace = true
+anyhow.workspace = true
+# Runtime UI locale; the same crate gpui-kit uses for component copy, so
+# `set_locale` switches both in one call.
+rust-i18n.workspace = true
+async-channel.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+semver.workspace = true
+# GPUI already links this maintained reqwest fork. Reuse the same package so
+# the update lookup adds no second HTTP/TLS stack to the portable executable.
+reqwest = { package = "gpui-pre-reqwest", version = "0.12.15", default-features = false, features = [
+    "rustls-tls-native-roots",
+    "rustls-tls-webpki-roots",
+] }
+bca-tree-sitter-tcl = "=2.6.0"
+tree-sitter = "=0.26.13"
+tree-sitter-containerfile = "=0.9.2"
+log.workspace = true
+env_logger.workspace = true
+notify.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# SPI_GETCLIENTAREAANIMATION: the operating system's reduced-motion switch,
+# which gates the only ambient motion in the 1.0 shell (the status dot).
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Ole",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+gpui-kit = { version = "0.11", default-features = false, features = [
+    "test-support",
+] }
+
+[build-dependencies]
+cob-brand.workspace = true
+embed-resource = "3.0"

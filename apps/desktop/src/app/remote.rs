@@ -1037,10 +1037,15 @@ impl CobDeckApp {
         self.import_remote_history(&control);
         let search_placeholder = self.tr("search…", "搜索…");
         let history = self.command_history.clone();
-        let view =
-            cx.new(|cx| TerminalView::new(handle.clone(), history.clone(), search_placeholder, cx));
+        let config = TerminalConfig {
+            history,
+            search_placeholder: search_placeholder.into(),
+            restart_on_enter: false,
+            shortcut: None,
+        };
+        let view = cx.new(|cx| TerminalView::new(handle.clone(), config, cx));
         let subscription = self.subscribe_terminal_events(&pane_id, &view, cx);
-        let style = self.terminal_style();
+        let style = self.terminal_style(cx);
         view.update(cx, |view, cx| {
             view.apply_style(style, cx);
         });

@@ -2,6 +2,21 @@
 
 本文是 [README](../README.md) 中构建与验证部分的完整版本。
 
+## 终端内核支持矩阵
+
+libghostty-vt 是唯一终端内核。
+
+| 目标 | 发布支持 | 开发构建 | libghostty-vt 来源 |
+| --- | --- | --- | --- |
+| Windows 10/11 x64 GNU | 正式支持 | 正式支持，CI 验证 | 仓库内 `vendor/libghostty-vt/1.0.1/x86_64-windows-gnu` |
+| Windows x64 MSVC | 暂不支持 | 实验性，需自备兼容库 | `COBDECK_GHOSTTY_LIB_DIR` |
+| Linux x86_64 | 暂不发布 | 条件支持，需自备兼容库和 GPUI 图形依赖 | `COBDECK_GHOSTTY_LIB_DIR` |
+| macOS | 暂不发布 | 条件支持，需自备兼容库 | `COBDECK_GHOSTTY_LIB_DIR` |
+
+缺少所需原生库时，构建会直接失败并打印目标三元组与配置方法，没有回退内核。
+`.github/workflows/terminal-kernel.yml` 在 Windows GNU 上验证 vendored Ghostty 库、
+终端核心、Frame 渲染器和 session/PTY；库缺失时 CI 会失败。
+
 ## Windows（推荐：Rust GNU，无需 Visual Studio）
 
 需要：
@@ -28,9 +43,11 @@
    - 把 MinGW 加入 `PATH`，设置 `CC` / `DLLTOOL`；
    - 把 `TEMP` 指到 `target\tmp`（cc-rs 在部分 Windows 账户下会拒绝写用户 Temp）；
    - 把 `libktmw32.a` 复制进 Rust GNU sysroot（GPUI 依赖的 `windows` crate 需要它）；
-   - 调用 `cargo build -p cobdeck`。
+   - 调用 `cargo build -p cobdeck-v1 --bin cobdeck-v1`；Ghostty 由 Cargo 默认 feature 启用，不再依赖脚本额外传 feature。
 
-   运行日志写在状态目录里：仓库构建是 `target\debug\.cobdeck\cobdeck.log`；程序目录不可写时（例如装在 `Program Files`）退回 `%LOCALAPPDATA%\cobdeck\cobdeck.log`。
+   脚本开发运行默认把 0.2.0 状态写到 `target\debug\.cobdeck`，日志是
+   `target\debug\.cobdeck\cobdeck-v1.log`；可用 `COBDECK_V1_STATE_DIR` 或
+   `COBDECK_STATE_DIR` 覆盖。
 
    **改代码后快速看效果**：用 `dev.ps1`，它复用同一套环境，直接 `cargo run`（只重编改动过的 crate，不会整包重来）：
    ```powershell
@@ -47,7 +64,7 @@
    $env:CC = "gcc"
    $env:DLLTOOL = "dlltool"
    $env:TEMP = "$PWD\target\tmp"; $env:TMP = $env:TEMP
-   cargo run -p cobdeck
+   cargo run -p cobdeck-v1
    ```
 
 ## 可选：给 exe 签名
@@ -55,7 +72,7 @@
 ```powershell
 .\scripts\sign.ps1 -SelfSigned              # 开发用自签名证书（CN=CobDeck Dev）
 .\scripts\sign.ps1 -Pfx .\certs\cobdeck.pfx # CA 签发的证书，会提示输入密码
-.\scripts\build.ps1 -Release -Sign          # 构建后自动签 target\release\cobdeck.exe
+.\scripts\build.ps1 -Release -Sign          # 构建后自动签 target\release\cobdeck-v1.exe
 ```
 
 签名只证明“谁构建的、文件没被改过”，**不等于**能跳过 SmartScreen：SmartScreen 的信誉是另一套机制，只认受公开信任的 CA 签发、且已有下载信誉的证书（EV 证书建立信誉最快）。所以自签名证书照样会弹“Windows 已保护你的电脑”。开发机上要消掉这个提示，只能关闭 Windows 安全中心 → 应用和浏览器控制 → 基于声誉的保护里的“检查应用和文件”，或者从终端启动 exe（不经过 Explorer 的 SmartScreen 检查）。证书文件（`*.pfx`、`*.cer`、`certs/`）已在 `.gitignore` 里，私钥不要提交。
@@ -70,19 +87,22 @@ Unblock-File .\\CobDeck.exe          # 或在资源管理器里：属性 → 解
 
 ## MSVC 工具链
 
-安装 Visual Studio Build Tools 的 “Desktop development with C++” 后：
+MSVC 目前不是发布目标。仓库内的 libghostty-vt 静态库面向 Windows GNU x64，
+不能直接用于 MSVC；只有在 `COBDECK_GHOSTTY_LIB_DIR` 提供兼容构建产物时才能尝试：
 
 ```powershell
+$env:COBDECK_GHOSTTY_LIB_DIR = "C:\path\to\libghostty-vt\lib"
 rustup default stable-x86_64-pc-windows-msvc
-cargo run -p cobdeck
+cargo run -p cobdeck-v1
 ```
-
-MSVC 路径不需要 `dlltool`、`libktmw32` 补丁和 MinGW 环境；`scripts/build.ps1` 检测到 MSVC 时会跳过这些步骤。
 
 ## Linux / macOS
 
+仓库没有为这两个平台分发 libghostty-vt。先构建兼容静态库并指定目录：
+
 ```bash
-cargo run -p cobdeck
+export COBDECK_GHOSTTY_LIB_DIR=/path/to/libghostty-vt/lib
+cargo run -p cobdeck-v1
 ```
 
 - Linux 需要 X11/Wayland 开发库与显卡驱动（GPUI 的 Linux 后端）；
@@ -96,7 +116,7 @@ cargo run -p cobdeck
 
 ```bash
 # 终端核心：基本输出、reflow、快速输出 + 连续 resize 不重复
-cargo test -p cob-term
+cargo test -p cob-term-core
 
 # SSH：进程内 ruSSH server，真实走 TCP / host key / 公钥认证 / PTY / shell / 字节回显
 cargo test -p cob-ssh --test ssh_e2e
@@ -113,10 +133,8 @@ cargo test --workspace
 - `reflow_keeps_content_exactly_once`：300 行编号内容，连续 80→31→120→72 列 resize，每个编号恰好出现一次；
 - `interleaved_resize_during_flood_never_duplicates`：8 个不同宽度，每轮 80 行输出后立即 resize，640 个编号全部恰好一次。
 
-`Cargo.toml` 通过 `[patch.crates-io]` 使用 `vendor/alacritty_terminal`（0.26.0
-的窄补丁，见该目录的 `PATCHES.md`）。它不是 workspace 成员，因此它的行为由
-`cob-term` 的 resize/reveal 测试覆盖；升级 `alacritty_terminal` 时必须重新应用
-补丁并按 `PATCHES.md` 的验证命令跑一遍。
+终端核心直接链接 vendored libghostty-vt，不使用 Cargo 依赖补丁。升级原生库后
+应重新运行 `cob-term-core` 的 reflow、resize 和协议契约测试。
 
 ### 真实窗口冒烟与帧预算
 
@@ -151,7 +169,7 @@ cargo test --workspace
 
 ```powershell
 .\scripts\build.ps1 -Release
-# 产物：target\release\cobdeck.exe
+# 产物：target\release\cobdeck-v1.exe
 # 同时复制：target\release\conpty.dll、target\release\OpenConsole.exe
 ```
 
@@ -171,27 +189,25 @@ cargo test --workspace
 
 `conpty.dll` / `OpenConsole.exe` 是微软官方的 ConPTY 主机（`Microsoft.Windows.Console.ConPTY` 1.25.261109001，MIT，微软签名；见 `vendor/conpty/`）。`portable-pty` 会优先加载 exe 同目录的 `conpty.dll`。必须带这两个文件的原因：**系统内置的 ConPTY 不转发“程序隐藏光标之后的光标移动”**，而 Claude Code / Codex 这类 agent TUI 会先隐藏真实光标、再把它移到输入框插入点——用系统 ConPTY 时终端永远收不到那个位置，输入法合成文本和候选框就停在上一帧末尾（输入框最后的位置）。实测字节流：系统 ConPTY 在 `ESC[?25l` 之后不再输出 `CUP`，OpenConsole 版本会输出。`scripts/build.ps1` / `dev.ps1` 会把这两个文件复制到构建产物旁边；不使用这些脚本的裸 `cargo run` 仍会回落到系统 ConPTY（输入法锚点问题依旧存在）。
 
-实验内核（libghostty-vt）：
+终端内核：
 
 ```powershell
-.\scripts\build.ps1                       # 默认内核（libghostty-vt）
-.\scripts\build.ps1 -Alacritty            # 旧的 alacritty_terminal 内核
-.\scripts\build.ps1 -Release -Package     # 打包默认内核 + MIT 声明
-.\scripts\run.ps1                         # 构建并启动（默认内核）
-.\scripts\dev.ps1                         # 增量构建并启动（默认内核）
-.\scripts\test.ps1                        # 整个 workspace 用默认内核跑测试
-.\scripts\test.ps1 -Alacritty             # 整个 workspace 用旧后端跑测试
-.\scripts\test.ps1 -Package cob-term -Ghostty  # 显式给单包开 feature
+.\scripts\build.ps1                       # 构建（libghostty-vt）
+.\scripts\build.ps1 -Release -Package     # 打包 + MIT 声明
+.\scripts\run.ps1                         # 构建并启动
+.\scripts\dev.ps1                         # 增量构建并启动
+.\scripts\test.ps1                        # 整个 workspace 跑测试
+.\scripts\test.ps1 -Package cob-term-core      # 单包测试
 ```
 
-`vendor/libghostty-vt/1.0.1/x86_64-windows-gnu/` 是官方预编译的 Windows GNU 静态库（MIT，`SHA256SUMS` 锁定）。**libghostty-vt 现在是默认内核**（`apps/desktop` 的 `default` feature）；打包默认复制 `LICENSES\libghostty-vt.txt` 并在 `PORTABLE.txt` 里注明。`-Alacritty`（或 `--no-default-features`）切回 alacritty_terminal。其他目标（MSVC、Linux、macOS）没有 vendored 库时，`build.rs` 会打一条构建警告并自动回退 alacritty；要让它们也用 Ghostty，用 Zig 构建库并设置 `COBDECK_GHOSTTY_LIB_DIR`。背景与已知差距见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)、[LIBGHOSTTY-VT-TODO.md](LIBGHOSTTY-VT-TODO.md)。
+`vendor/libghostty-vt/1.0.1/x86_64-windows-gnu/` 是官方预编译的 Windows GNU 静态库（MIT，`SHA256SUMS` 锁定）。裸 `cargo build/test/run` 与脚本始终使用这一内核；发布脚本复制 `LICENSES\libghostty-vt.txt` 并在 `PORTABLE.txt` 中注明。其他目标缺少库时构建失败；通过 Zig 构建库并设置 `COBDECK_GHOSTTY_LIB_DIR` 后继续。背景与已知差距见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)、[LIBGHOSTTY-VT-TODO.md](LIBGHOSTTY-VT-TODO.md)。
 
 `-Package` 会调用 `scripts/verify-portable.ps1` 检查导入表：只允许 Windows 10/11 自带的系统 DLL，出现 `libgcc_s_seh-1.dll`、`libstdc++-6.dll`、`libwinpthread-1.dll`、`VCRUNTIME140.dll` 等非系统依赖时直接失败；同时检查 exe 中没有泄漏 `src/platform/windows/shaders.hlsl` 构建路径。`conpty.dll` 是运行时按名字加载的（不在导入表里），由发布脚本单独复制。目标机器只需要 Windows 10/11 x64 和可用的 Direct3D 11 显卡驱动，不需要安装 VC++ 运行库、.NET、WebView2、MinGW 运行时或本项目的构建输出。可选工具只有 `git.exe`（GIT 面板）和 PowerShell/CMD（本地 shell）。
 
 安装包：
 
 ```powershell
-.\scripts\installer.ps1                  # 用 target\release\cobdeck.exe 打包
+.\scripts\installer.ps1                  # 用 target\release\cobdeck-v1.exe 打包
 .\scripts\installer.ps1 -Build -Sign     # 先 release 构建并签名
 # 产物：target\dist\CobDeck-Setup-<version>-x64.exe
 ```
@@ -204,4 +220,4 @@ cargo test --workspace
 
 脚本会校验 SemVer，更新工作区版本并刷新 `Cargo.lock`。所有 crate 用 `version.workspace = true` 自动继承，「设置 → 关于」的 `cob_brand::VERSION` 来自编译期的 `CARGO_PKG_VERSION`，`Cargo.lock` 不要手改。`scripts/installer.ps1` 读取同一个值并通过 `/DAppVersion` 传给 Inno Setup；`installer/cobdeck.iss` 不保存任何版本字面量，直接用 ISCC 编译会报错并提示通过该脚本打包。`scripts/build.ps1 -Package` 也用同一个值命名 `target\dist\CobDeck-win64-<版本号>`。
 
-> 当前 release 的 `CobDeck.exe` 约 **30 MB**（含内嵌字体、图标和 shader 字节码；2026-11-09 起不再内置约 11 MB 的 Starship，体积相应减少）；首次启动的内存占用没有重新基准测试。exe 默认未签名，SmartScreen 可能对下载副本提示；正式分发前用 `-Sign` 或受信任证书签名。
+> 当前 0.2.0 release 的 `CobDeck.exe` 约 **46 MB**（含内嵌字体、语法高亮数据、图标和 shader 字节码）；首次启动的内存占用没有重新基准测试。exe 默认未签名，SmartScreen 可能对下载副本提示；正式分发前用 `-Sign` 或受信任证书签名。
