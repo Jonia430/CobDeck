@@ -2759,7 +2759,7 @@ mod app_shortcut_tests {
         let (new_tab_label, new_tab_hint) = command_text(Cmd::NewTab, &prefs);
         assert!(!new_tab_label.is_empty());
         assert_eq!(new_tab_hint, "Ctrl+Shift+T");
-        assert_eq!(command_text(Cmd::SplitRight, &prefs).1, "Ctrl+Alt+Shift+→");
+        assert_eq!(command_text(Cmd::SplitRight, &prefs).1, "Ctrl+Shift+→");
     }
 
     #[test]
@@ -16013,20 +16013,8 @@ fn settings_view(
                     ),
                     shortcut_item(
                         app.clone(),
-                        "split_left",
-                        tr("向左分屏"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
                         "split_right",
                         tr("向右分屏"),
-                        recording.as_deref(),
-                    ),
-                    shortcut_item(
-                        app.clone(),
-                        "split_up",
-                        tr("向上分屏"),
                         recording.as_deref(),
                     ),
                     shortcut_item(

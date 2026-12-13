@@ -164,9 +164,7 @@ pub const TERMINAL_SHORTCUT_ACTIONS: &[&str] = &[
 /// Pane and terminal-window actions. They are dispatched by the shell, but
 /// share the terminal focus scope for settings and conflict detection.
 pub const PANE_SHORTCUT_ACTIONS: &[&str] = &[
-    "split_left",
     "split_right",
-    "split_up",
     "split_down",
     "close_pane",
     "toggle_pane_zoom",
@@ -215,10 +213,8 @@ pub fn default_app_shortcuts() -> BTreeMap<String, String> {
 
 pub fn default_pane_shortcuts() -> BTreeMap<String, String> {
     [
-        ("split_left", "Ctrl+Alt+Shift+←"),
-        ("split_right", "Ctrl+Alt+Shift+→"),
-        ("split_up", "Ctrl+Alt+Shift+↑"),
-        ("split_down", "Ctrl+Alt+Shift+↓"),
+        ("split_right", "Ctrl+Shift+→"),
+        ("split_down", "Ctrl+Shift+↓"),
         ("close_pane", "Ctrl+Alt+Shift+W"),
         ("toggle_pane_zoom", "Ctrl+Shift+M"),
         ("open_pane_workspace", "Ctrl+Shift+O"),
@@ -268,7 +264,7 @@ pub const MIN_WINDOW_SIZE: (f32, f32) = (980.0, 620.0);
 /// Margin kept free around a restored window on the current display.
 const WINDOW_MARGIN: f32 = 24.0;
 
-const PREFERENCES_DEFAULTS_VERSION: u32 = 1;
+const PREFERENCES_DEFAULTS_VERSION: u32 = 2;
 
 /// The persisted layout shared by every Git diff tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,6 +320,9 @@ struct PersistedPrefs {
     terminal_right_click: TerminalRightClickAction,
     #[serde(default)]
     terminal_middle_click: TerminalMiddleClickAction,
+    /// Show a wall-clock gutter beside terminal output.
+    #[serde(default)]
+    terminal_line_timestamps: bool,
     #[serde(default)]
     shortcuts: BTreeMap<String, String>,
     /// Whether a working agent's status dot pulses.
@@ -428,6 +427,7 @@ impl Default for PersistedPrefs {
             terminal_selection: None,
             terminal_right_click: TerminalRightClickAction::CopyOrPaste,
             terminal_middle_click: TerminalMiddleClickAction::None,
+            terminal_line_timestamps: false,
             shortcuts: default_shortcuts(),
             status_motion: true,
             agent_notifications: true,
@@ -470,6 +470,8 @@ pub struct Prefs {
     pub terminal_selection: TerminalSelectionAction,
     pub terminal_right_click: TerminalRightClickAction,
     pub terminal_middle_click: TerminalMiddleClickAction,
+    /// Show a non-copyable wall-clock gutter beside terminal output.
+    pub terminal_line_timestamps: bool,
     /// Configurable terminal chords keyed by the 0.1 action names.
     pub shortcuts: BTreeMap<String, String>,
     /// Whether a working agent's status dot pulses.
@@ -513,6 +515,7 @@ impl Default for Prefs {
             terminal_selection: TerminalSelectionAction::CopyAndKeep,
             terminal_right_click: TerminalRightClickAction::CopyOrPaste,
             terminal_middle_click: TerminalMiddleClickAction::None,
+            terminal_line_timestamps: false,
             shortcuts: default_shortcuts(),
             status_motion: true,
             agent_notifications: true,
@@ -771,6 +774,20 @@ fn migrate_persisted_defaults(persisted: &mut PersistedPrefs) {
         return;
     }
 
+    for (action, old_default, new_default) in [
+        ("split_right", "Ctrl+Alt+Shift+→", "Ctrl+Shift+→"),
+        ("split_down", "Ctrl+Alt+Shift+↓", "Ctrl+Shift+↓"),
+    ] {
+        if persisted
+            .shortcuts
+            .get(action)
+            .is_some_and(|chord| normalize_shortcut_chord(chord).eq_ignore_ascii_case(old_default))
+        {
+            persisted
+                .shortcuts
+                .insert(action.to_string(), new_default.to_string());
+        }
+    }
     if persisted.shortcuts.get("settings").map(String::as_str) == Some("Ctrl+Shift+O") {
         persisted
             .shortcuts
@@ -824,6 +841,7 @@ fn load() -> Prefs {
         terminal_selection,
         terminal_right_click: persisted.terminal_right_click,
         terminal_middle_click: persisted.terminal_middle_click,
+        terminal_line_timestamps: persisted.terminal_line_timestamps,
         shortcuts,
         status_motion: persisted.status_motion,
         agent_notifications: persisted.agent_notifications,
@@ -873,6 +891,7 @@ fn save(prefs: &Prefs) {
         terminal_selection: Some(prefs.terminal_selection),
         terminal_right_click: prefs.terminal_right_click,
         terminal_middle_click: prefs.terminal_middle_click,
+        terminal_line_timestamps: prefs.terminal_line_timestamps,
         shortcuts: prefs.shortcuts.clone(),
         status_motion: prefs.status_motion,
         agent_notifications: prefs.agent_notifications,
@@ -1219,6 +1238,7 @@ mod tests {
             TerminalRightClickAction::CopyOrPaste
         );
         assert_eq!(prefs.terminal_middle_click, TerminalMiddleClickAction::None);
+        assert!(!prefs.terminal_line_timestamps);
         assert_eq!(
             prefs
                 .shortcuts
@@ -1232,6 +1252,61 @@ mod tests {
                 .get("terminal_delete_to_start")
                 .map(String::as_str),
             Some("Ctrl+U")
+        );
+    }
+
+    #[test]
+    fn directional_split_shortcuts_use_shift_only_for_right_and_down() {
+        let shortcuts = default_shortcuts();
+        assert!(!shortcuts.contains_key("split_left"));
+        assert!(!shortcuts.contains_key("split_up"));
+        assert_eq!(
+            shortcuts.get("split_right").map(String::as_str),
+            Some("Ctrl+Shift+→")
+        );
+        assert_eq!(
+            shortcuts.get("split_down").map(String::as_str),
+            Some("Ctrl+Shift+↓")
+        );
+        assert_eq!(
+            matching_app_shortcut(&shortcuts, &keystroke(true, true, "right")),
+            Some("split_right")
+        );
+        assert_eq!(
+            matching_app_shortcut(&shortcuts, &keystroke(true, true, "down")),
+            Some("split_down")
+        );
+    }
+
+    #[test]
+    fn split_default_migration_updates_old_keys_and_drops_left_and_up() {
+        let mut persisted = PersistedPrefs {
+            defaults_version: 1,
+            ..Default::default()
+        };
+        for (action, chord) in [
+            ("split_left", "Ctrl+Alt+Shift+←"),
+            ("split_right", "Ctrl+Alt+Shift+→"),
+            ("split_up", "Ctrl+Alt+Shift+↑"),
+            ("split_down", "Ctrl+Alt+Shift+↓"),
+        ] {
+            persisted
+                .shortcuts
+                .insert(action.to_string(), chord.to_string());
+        }
+
+        migrate_persisted_defaults(&mut persisted);
+        normalize_shortcuts(&mut persisted.shortcuts);
+
+        assert!(!persisted.shortcuts.contains_key("split_left"));
+        assert!(!persisted.shortcuts.contains_key("split_up"));
+        assert_eq!(
+            persisted.shortcuts.get("split_right").map(String::as_str),
+            Some("Ctrl+Shift+→")
+        );
+        assert_eq!(
+            persisted.shortcuts.get("split_down").map(String::as_str),
+            Some("Ctrl+Shift+↓")
         );
     }
 
@@ -1348,7 +1423,7 @@ mod tests {
         );
         assert!(shortcut_conflict(&shortcuts, "terminal_paste"));
 
-        shortcuts.insert("terminal_copy".to_string(), "Ctrl+Alt+Shift+→".to_string());
+        shortcuts.insert("terminal_copy".to_string(), "Ctrl+Shift+→".to_string());
         assert!(shortcut_conflict(&shortcuts, "split_right"));
     }
 
