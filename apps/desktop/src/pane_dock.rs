@@ -424,6 +424,7 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
                 .suffix(
                     h_flex()
                         .flex_shrink_0()
+                        .ml(px(2.0))
                         .gap_1()
                         .children(
                             buttons
