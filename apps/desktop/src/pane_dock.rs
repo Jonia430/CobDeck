@@ -17,7 +17,12 @@ use gpui_kit::component::dock::{
     TabGroup, TabGroupContext, TabGroupRenderer, TitleStyle, panel_handle,
 };
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, label::Label, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Selectable as _, Sizable as _, h_flex,
+    label::Label,
+    tab::{Tab, TabBar},
+    v_flex,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyView, App, Context, Div, Empty, Entity, EventEmitter, FocusHandle, Focusable,
@@ -361,56 +366,40 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
                 }
             });
 
-        let mut title_row = h_flex()
-            .h_full()
-            .min_w_0()
-            .flex_1()
-            .gap_1()
-            .overflow_hidden();
-        let multiple_tabs = visible.len() > 1;
-        for index in visible {
-            let panel = &group.panels()[index];
-            let Some(handle) = PanelHandle::of(panel) else {
-                continue;
-            };
-            let selected = index == active_index;
-            let title = handle.title(window, cx);
-            let tab = div()
-                .id(("cobdeck-pane-tab", index))
-                .relative()
-                .h_full()
-                .px_3()
-                .flex()
-                .items_center()
-                .overflow_hidden()
-                .when(!multiple_tabs, |this| this.flex_1())
-                .when(multiple_tabs, |this| this.min_w(px(96.0)).max_w(px(260.0)))
-                .when(multiple_tabs && selected, |this| {
-                    this.bg(cx.theme().popover)
-                })
-                .when(multiple_tabs && !selected, |this| {
-                    this.text_color(cx.theme().muted_foreground)
-                })
-                .child(title)
-                .on_click({
-                    let group = group.clone();
-                    move |_, window, cx| {
-                        group.select_tab(index, window, cx);
-                    }
-                })
-                .when(group.is_droppable(), |this| {
-                    this.drag_over::<DragPanel>(|this, _, _, cx| {
-                        this.bg(cx.theme().tokens.secondary_hover)
-                    })
-                    .on_drop({
+        let active_visible_index = visible
+            .iter()
+            .position(|index| *index == active_index)
+            .unwrap_or(0);
+        let tabs = visible
+            .into_iter()
+            .filter_map(|index| {
+                let panel = &group.panels()[index];
+                let handle = PanelHandle::of(panel)?;
+                let title = handle.title(window, cx);
+                let mut tab = Tab::new()
+                    .selected(index == active_index)
+                    .child(title)
+                    .on_click({
                         let group = group.clone();
-                        move |drag: &DragPanel, window, cx| {
-                            group.drop_panel(drag.clone(), Some(index), true, window, cx);
+                        move |_, window, cx| {
+                            group.select_tab(index, window, cx);
                         }
-                    })
-                });
-            title_row = title_row.child(tab);
-        }
+                    });
+                if group.is_droppable() {
+                    tab = tab
+                        .drag_over::<DragPanel>(|this, _, _, cx| {
+                            this.bg(cx.theme().tokens.secondary_hover)
+                        })
+                        .on_drop({
+                            let group = group.clone();
+                            move |drag: &DragPanel, window, cx| {
+                                group.drop_panel(drag.clone(), Some(index), true, window, cx);
+                            }
+                        });
+                }
+                Some(tab)
+            })
+            .collect::<Vec<_>>();
 
         h_flex()
             .id("cobdeck-pane-title-bar")
@@ -420,17 +409,25 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
             .bg(cx.theme().tab_bar)
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(title_row)
             .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .children(
-                        buttons
-                            .into_iter()
-                            .map(|button| button.ghost().xsmall().tab_stop(false)),
-                    )
-                    .child(menu_button),
+                TabBar::new(SharedString::from(format!(
+                    "cobdeck-pane-tabs-{}",
+                    group.node().as_u64()
+                )))
+                .selected_index(active_visible_index)
+                .children(tabs)
+                .last_empty_space(div().flex_1())
+                .suffix(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .children(
+                            buttons
+                                .into_iter()
+                                .map(|button| button.ghost().xsmall().tab_stop(false)),
+                        )
+                        .child(menu_button),
+                ),
             )
             .into_any_element()
     }
