@@ -346,6 +346,12 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
         else {
             return Empty.into_any_element();
         };
+        if visible.len() == 1
+            && PanelHandle::of(&group.panels()[active_index])
+                .is_some_and(|handle| !handle.title_bar(cx))
+        {
+            return Empty.into_any_element();
+        }
         let active_handle = PanelHandle::of(&group.panels()[active_index]).cloned();
         let buttons = active_handle
             .as_ref()
@@ -563,6 +569,7 @@ impl Panel for DockPanePanel {
             .map(|source| DragPanel::new(PanelId::from(cx.entity().entity_id()), source));
         div()
             .w_full()
+            .pl(px(4.0))
             .id(SharedString::from(format!(
                 "dock-pane-title-{}",
                 self.pane_id
@@ -601,6 +608,10 @@ impl Panel for DockPanePanel {
             background: cx.theme().tab_bar,
             foreground: cx.theme().foreground,
         })
+    }
+
+    fn title_bar(&self, _: &App) -> bool {
+        self.content.terminal().is_some()
     }
 
     fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
