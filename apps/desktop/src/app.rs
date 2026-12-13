@@ -13965,6 +13965,29 @@ impl DeckApp {
         self.split_pane(tab_id, pane_id, direction, new_first, window, cx);
     }
 
+    pub(crate) fn dock_pane_layout_changed(
+        &mut self,
+        tab_id: &str,
+        root: PaneNode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        let Some(tab) = space.layout.tab_mut(tab_id) else {
+            return;
+        };
+        if tab.root.as_ref() == Some(&root) {
+            return;
+        }
+        tab.root = Some(root);
+        tab.ensure_active_pane();
+        tab.clear_zoom();
+        self.sync_pane_visibility(cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
     pub(crate) fn dock_pane_toggle_timestamps(&mut self, pane_id: &str, cx: &mut Context<Self>) {
         self.toggle_terminal_line_timestamps(pane_id, cx);
     }

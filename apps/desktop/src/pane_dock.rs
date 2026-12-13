@@ -3,7 +3,9 @@
 //! The existing cob-layout tree remains the structural source and the
 //! top-level tab bar still selects a tree. Inside the active tree, this view
 //! projects panes into a gpui-kit `DockArea` so panel drag, split,
-//! drop-indicator and zoom behavior come from the component library.
+//! drop-indicator and zoom behavior come from the component library. Native
+//! Dock edits are projected back into `cob-layout` so later commands split the
+//! pane at its live position rather than in the pre-drag tree.
 
 use std::{cell::Cell, collections::HashMap, rc::Rc};
 
@@ -909,6 +911,7 @@ pub(crate) struct PaneDockLab {
     source_root: Option<PaneNode>,
     source_active: Option<String>,
     signatures: HashMap<String, (SharedString, bool)>,
+    syncing_root: bool,
     _dock_sub: Subscription,
 }
 
@@ -942,7 +945,11 @@ impl PaneDockLab {
                 &area,
                 window,
                 |this, _, event: &DockEvent, window, cx| match event {
-                    DockEvent::LayoutChanged => this.refresh_panel_sources(cx),
+                    DockEvent::LayoutChanged => {
+                        if !this.syncing_root {
+                            this.refresh_dock_state(window, cx);
+                        }
+                    }
                     DockEvent::DragDrop { item, target } => {
                         let Some(drag) = item.value().downcast_ref::<PaneDockDrag>() else {
                             return;
@@ -981,9 +988,10 @@ impl PaneDockLab {
             source_root: snapshot.root,
             source_active: snapshot.active,
             signatures,
+            syncing_root: false,
             _dock_sub: dock_sub,
         };
-        view.refresh_panel_sources(cx);
+        view.refresh_dock_state(window, cx);
         view
     }
 
@@ -993,14 +1001,22 @@ impl PaneDockLab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let live: std::collections::HashSet<&str> = snapshot
-            .seeds
+        let PaneDockSnapshot {
+            root,
+            active,
+            seeds,
+        } = snapshot;
+        let live: std::collections::HashSet<&str> =
+            seeds.iter().map(|seed| seed.pane_id.as_str()).collect();
+        let removed_panels = self
+            .panels
             .iter()
-            .map(|seed| seed.pane_id.as_str())
-            .collect();
+            .filter(|(pane_id, _)| !live.contains(pane_id.as_str()))
+            .map(|(pane_id, panel)| (pane_id.clone(), panel.clone()))
+            .collect::<HashMap<_, _>>();
         self.panels
             .retain(|pane_id, _| live.contains(pane_id.as_str()));
-        for seed in snapshot.seeds {
+        for seed in seeds {
             if self.panels.contains_key(&seed.pane_id) {
                 continue;
             }
@@ -1010,34 +1026,106 @@ impl PaneDockLab {
             self.panels.insert(pane_id, panel);
         }
 
-        if snapshot.root != self.source_root {
-            let layout = build_layout(snapshot.root.as_ref(), &self.panels, cx);
-            self.area
-                .update(cx, |area, cx| area.set_center(layout, window, cx));
+        if root != self.source_root {
+            let applied_incrementally =
+                self.apply_incremental_layout_change(root.as_ref(), &removed_panels, window, cx);
+            if !applied_incrementally {
+                let layout = build_layout(root.as_ref(), &self.panels, cx);
+                self.syncing_root = true;
+                self.area
+                    .update(cx, |area, cx| area.set_center(layout, window, cx));
+                self.syncing_root = false;
+            }
             self.refresh_panel_sources(cx);
-            self.source_root = snapshot.root;
-            self.source_active = snapshot.active;
+            self.source_root = root;
+            self.source_active = active;
             self.signatures = panel_signatures(&self.panels, cx);
             return;
         }
 
-        if snapshot.active != self.source_active
-            && let Some(panel) = snapshot
-                .active
-                .as_ref()
-                .and_then(|pane_id| self.panels.get(pane_id))
+        if active != self.source_active
+            && let Some(panel) = active.as_ref().and_then(|pane_id| self.panels.get(pane_id))
         {
             let panel_id = gpui_kit::component::dock::PanelId::from(panel.entity_id());
             self.area.update(cx, |area, cx| {
                 area.select_panel(panel_id, window, cx);
             });
-            self.source_active = snapshot.active;
+            self.source_active = active;
         }
 
         let signatures = panel_signatures(&self.panels, cx);
         if signatures != self.signatures {
             self.signatures = signatures;
             self.area.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn apply_incremental_layout_change(
+        &mut self,
+        target: Option<&PaneNode>,
+        removed_panels: &HashMap<String, Entity<DockPanePanel>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(source), Some(target)) = (self.source_root.as_ref(), target) else {
+            return false;
+        };
+        match pane_layout_delta(source, target) {
+            PaneLayoutDelta::Split {
+                existing_pane,
+                added_pane,
+                placement,
+            } => {
+                let Some(existing_panel) = self.panels.get(&existing_pane) else {
+                    return false;
+                };
+                let Some(target_node) = existing_panel.read(cx).source else {
+                    return false;
+                };
+                let Some(added_panel) = self.panels.get(&added_pane).cloned() else {
+                    return false;
+                };
+                let added_id = PanelId::from(added_panel.entity_id());
+                let added_handle = panel_handle(added_panel);
+                self.syncing_root = true;
+                self.area.update(cx, |area, cx| {
+                    if area.is_zoomed() {
+                        area.set_zoomed_out(window, cx);
+                    }
+                    // There is no public API to register a detached panel.
+                    // Add it to the first group, then immediately move it to
+                    // the requested slot. Both edits settle before the next
+                    // frame, and untouched groups keep their NodeIds and sizes.
+                    area.add_panel_view(added_handle, DockPlacement::Center, None, window, cx);
+                    area.move_panel(
+                        added_id,
+                        InsertTarget::Split {
+                            node: target_node,
+                            placement,
+                            size: None,
+                        },
+                        window,
+                        cx,
+                    );
+                });
+                self.syncing_root = false;
+                true
+            }
+            PaneLayoutDelta::Close { removed_pane } => {
+                let Some(removed_panel) = removed_panels.get(&removed_pane).cloned() else {
+                    return false;
+                };
+                self.syncing_root = true;
+                self.area.update(cx, |area, cx| {
+                    if area.is_zoomed() {
+                        area.set_zoomed_out(window, cx);
+                    }
+                    area.remove_panel(removed_panel, window, cx);
+                });
+                self.syncing_root = false;
+                true
+            }
+            PaneLayoutDelta::Unsupported => false,
         }
     }
 
@@ -1057,6 +1145,49 @@ impl PaneDockLab {
             });
             sources
         };
+        self.apply_panel_sources(&sources, cx);
+    }
+
+    fn refresh_dock_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((root, sources)) = ({
+            let Some(tree) = self.area.read(cx).layout(DockPlacement::Center) else {
+                return;
+            };
+            let pane_ids = self
+                .panels
+                .iter()
+                .map(|(pane_id, panel)| (PanelId::from(panel.entity_id()), pane_id.to_owned()))
+                .collect::<HashMap<_, _>>();
+            let Some(root) = pane_tree_from_dock(tree.root(), &pane_ids) else {
+                return;
+            };
+            let mut sources = HashMap::new();
+            tree.root().walk(&mut |node| {
+                let PaneRef::Tabs { panels, .. } = node.kind() else {
+                    return;
+                };
+                for panel in panels {
+                    sources.insert(*panel, node.id());
+                }
+            });
+            Some((root, sources))
+        }) else {
+            return;
+        };
+        self.apply_panel_sources(&sources, cx);
+        if !same_pane_structure(self.source_root.as_ref(), Some(&root)) {
+            self.source_root = Some(root.clone());
+            let owner = self.owner.clone();
+            let tab_id = self.tab_id.clone();
+            window.defer(cx, move |_, cx| {
+                let _ = owner.update(cx, |app, cx| {
+                    app.dock_pane_layout_changed(&tab_id, root, cx);
+                });
+            });
+        }
+    }
+
+    fn apply_panel_sources(&mut self, sources: &HashMap<PanelId, NodeId>, cx: &mut Context<Self>) {
         for panel in self.panels.values() {
             let Some(source) = sources.get(&PanelId::from(panel.entity_id())) else {
                 continue;
@@ -1097,6 +1228,290 @@ fn preferred_split_placement(
     } else {
         Placement::Bottom
     }
+}
+
+fn pane_tree_from_dock(
+    node: &gpui_kit::component::dock::PaneNode,
+    pane_ids: &HashMap<PanelId, String>,
+) -> Option<PaneNode> {
+    match node.kind() {
+        PaneRef::Tabs { panels, .. } => {
+            let [panel] = panels else {
+                // Dock tabs merge panes and lose their separate split positions.
+                // CobDeck rejects those drops, so a multi-panel group means the
+                // runtime tree cannot be represented by cob-layout.
+                return None;
+            };
+            Some(PaneNode::leaf(pane_ids.get(panel)?.clone()))
+        }
+        // A DockArea center always uses RootKind::Split, so a lone tab group is
+        // wrapped in one extra single-child split. That wrapper is an internal
+        // serialization detail, not a user-visible split.
+        PaneRef::Split { children, .. } if children.len() == 1 => {
+            pane_tree_from_dock(&children[0], pane_ids)
+        }
+        PaneRef::Split {
+            axis,
+            children,
+            sizes,
+        } => {
+            let direction = match axis {
+                gpui_kit::Axis::Horizontal => SplitDirection::Row,
+                gpui_kit::Axis::Vertical => SplitDirection::Column,
+            };
+            dock_children_to_pane_node(node.id().as_u64(), direction, children, sizes, 0, pane_ids)
+        }
+    }
+}
+
+enum PaneLayoutDelta {
+    Split {
+        existing_pane: String,
+        added_pane: String,
+        placement: Placement,
+    },
+    Close {
+        removed_pane: String,
+    },
+    Unsupported,
+}
+
+fn pane_layout_delta(source: &PaneNode, target: &PaneNode) -> PaneLayoutDelta {
+    let source_panes = source
+        .leaves()
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    let target_panes = target
+        .leaves()
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+
+    if target_panes.len() == source_panes.len() + 1 {
+        let added = target_panes
+            .difference(&source_panes)
+            .copied()
+            .collect::<Vec<_>>();
+        let [added_pane] = added.as_slice() else {
+            return PaneLayoutDelta::Unsupported;
+        };
+        let Some(collapsed) = collapse_leaf(target, added_pane) else {
+            return PaneLayoutDelta::Unsupported;
+        };
+        if !same_pane_structure(Some(&collapsed.tree), Some(source)) {
+            return PaneLayoutDelta::Unsupported;
+        }
+        let Some(existing_pane) = collapsed.sibling_pane else {
+            return PaneLayoutDelta::Unsupported;
+        };
+        let placement = match (collapsed.parent_direction, collapsed.removed_first) {
+            (SplitDirection::Row, true) => Placement::Left,
+            (SplitDirection::Row, false) => Placement::Right,
+            (SplitDirection::Column, true) => Placement::Top,
+            (SplitDirection::Column, false) => Placement::Bottom,
+        };
+        return PaneLayoutDelta::Split {
+            existing_pane,
+            added_pane: (*added_pane).to_string(),
+            placement,
+        };
+    }
+
+    if source_panes.len() == target_panes.len() + 1 {
+        let removed = source_panes
+            .difference(&target_panes)
+            .copied()
+            .collect::<Vec<_>>();
+        let [removed_pane] = removed.as_slice() else {
+            return PaneLayoutDelta::Unsupported;
+        };
+        let Some(collapsed) = collapse_leaf(source, removed_pane) else {
+            return PaneLayoutDelta::Unsupported;
+        };
+        if same_pane_structure(Some(&collapsed.tree), Some(target)) {
+            return PaneLayoutDelta::Close {
+                removed_pane: (*removed_pane).to_string(),
+            };
+        }
+    }
+
+    PaneLayoutDelta::Unsupported
+}
+
+struct CollapsedLeaf {
+    tree: PaneNode,
+    sibling_pane: Option<String>,
+    parent_direction: SplitDirection,
+    removed_first: bool,
+}
+
+fn collapse_leaf(node: &PaneNode, pane_id: &str) -> Option<CollapsedLeaf> {
+    let PaneNode::Split {
+        split_id,
+        direction,
+        ratio,
+        first,
+        second,
+    } = node
+    else {
+        return None;
+    };
+    if matches!(first.as_ref(), PaneNode::Leaf { pane_id: id } if id == pane_id) {
+        return Some(CollapsedLeaf {
+            tree: second.as_ref().clone(),
+            sibling_pane: leaf_pane_id(second),
+            parent_direction: *direction,
+            removed_first: true,
+        });
+    }
+    if matches!(second.as_ref(), PaneNode::Leaf { pane_id: id } if id == pane_id) {
+        return Some(CollapsedLeaf {
+            tree: first.as_ref().clone(),
+            sibling_pane: leaf_pane_id(first),
+            parent_direction: *direction,
+            removed_first: false,
+        });
+    }
+
+    if first.contains(pane_id) {
+        let collapsed = collapse_leaf(first, pane_id)?;
+        return Some(CollapsedLeaf {
+            tree: PaneNode::Split {
+                split_id: split_id.clone(),
+                direction: *direction,
+                ratio: *ratio,
+                first: Box::new(collapsed.tree),
+                second: Box::new(second.as_ref().clone()),
+            },
+            sibling_pane: collapsed.sibling_pane,
+            parent_direction: collapsed.parent_direction,
+            removed_first: collapsed.removed_first,
+        });
+    } else if second.contains(pane_id) {
+        let collapsed = collapse_leaf(second, pane_id)?;
+        return Some(CollapsedLeaf {
+            tree: PaneNode::Split {
+                split_id: split_id.clone(),
+                direction: *direction,
+                ratio: *ratio,
+                first: Box::new(first.as_ref().clone()),
+                second: Box::new(collapsed.tree),
+            },
+            sibling_pane: collapsed.sibling_pane,
+            parent_direction: collapsed.parent_direction,
+            removed_first: collapsed.removed_first,
+        });
+    }
+    None
+}
+
+fn leaf_pane_id(node: &PaneNode) -> Option<String> {
+    let PaneNode::Leaf { pane_id } = node else {
+        return None;
+    };
+    Some(pane_id.clone())
+}
+
+fn same_pane_structure(left: Option<&PaneNode>, right: Option<&PaneNode>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(PaneNode::Leaf { pane_id: left }), Some(PaneNode::Leaf { pane_id: right })) => {
+            left == right
+        }
+        (
+            Some(PaneNode::Split {
+                direction: left_direction,
+                first: left_first,
+                second: left_second,
+                ..
+            }),
+            Some(PaneNode::Split {
+                direction: right_direction,
+                first: right_first,
+                second: right_second,
+                ..
+            }),
+        ) => {
+            if left_direction != right_direction {
+                return false;
+            }
+            let mut left_children = Vec::new();
+            let mut right_children = Vec::new();
+            collect_children_on_axis(Some(left_first), *left_direction, &mut left_children);
+            collect_children_on_axis(Some(left_second), *left_direction, &mut left_children);
+            collect_children_on_axis(Some(right_first), *right_direction, &mut right_children);
+            collect_children_on_axis(Some(right_second), *right_direction, &mut right_children);
+            left_children.len() == right_children.len()
+                && left_children
+                    .into_iter()
+                    .zip(right_children)
+                    .all(|(left, right)| same_pane_structure(Some(left), Some(right)))
+        }
+        _ => false,
+    }
+}
+
+fn collect_children_on_axis<'a>(
+    node: Option<&'a PaneNode>,
+    direction: SplitDirection,
+    children: &mut Vec<&'a PaneNode>,
+) {
+    match node {
+        Some(PaneNode::Split {
+            direction: child_direction,
+            first,
+            second,
+            ..
+        }) if *child_direction == direction => {
+            collect_children_on_axis(Some(first), direction, children);
+            collect_children_on_axis(Some(second), direction, children);
+        }
+        Some(node) => children.push(node),
+        None => {}
+    }
+}
+
+fn dock_children_to_pane_node(
+    dock_node_id: u64,
+    direction: SplitDirection,
+    children: &[gpui_kit::component::dock::PaneNode],
+    sizes: &[Option<gpui_kit::Pixels>],
+    offset: usize,
+    pane_ids: &HashMap<PanelId, String>,
+) -> Option<PaneNode> {
+    if children.len() < 2 {
+        return None;
+    }
+    let first = pane_tree_from_dock(&children[0], pane_ids)?;
+    let second = if children.len() == 2 {
+        pane_tree_from_dock(&children[1], pane_ids)?
+    } else {
+        dock_children_to_pane_node(
+            dock_node_id,
+            direction,
+            &children[1..],
+            &sizes[1..],
+            offset + 1,
+            pane_ids,
+        )?
+    };
+    let weight = |index: usize| {
+        sizes
+            .get(index)
+            .copied()
+            .flatten()
+            .map(|size| size.as_f32())
+            .filter(|size| *size > 0.0)
+            .unwrap_or(1.0)
+    };
+    let total = (0..children.len()).map(weight).sum::<f32>();
+    let ratio = (weight(0) / total).clamp(cob_layout::MIN_RATIO, cob_layout::MAX_RATIO);
+    Some(PaneNode::Split {
+        split_id: format!("dock-{dock_node_id}-{offset}"),
+        direction,
+        ratio,
+        first: Box::new(first),
+        second: Box::new(second),
+    })
 }
 
 fn panel_signatures(
@@ -1159,5 +1574,104 @@ fn build_node_layout(
                     .child(second, Some(second_size)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn leaf(pane_id: &str) -> PaneNode {
+        PaneNode::leaf(pane_id)
+    }
+
+    fn split(
+        split_id: &str,
+        direction: SplitDirection,
+        ratio: f32,
+        first: PaneNode,
+        second: PaneNode,
+    ) -> PaneNode {
+        PaneNode::Split {
+            split_id: split_id.to_string(),
+            direction,
+            ratio,
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+
+    #[test]
+    fn dock_internal_ids_do_not_count_as_layout_changes() {
+        let app_root = split("s1", SplitDirection::Row, 0.5, leaf("p1"), leaf("p2"));
+        let dock_root = split(
+            "dock-9-0",
+            SplitDirection::Row,
+            0.37,
+            leaf("p1"),
+            leaf("p2"),
+        );
+        assert!(same_pane_structure(Some(&app_root), Some(&dock_root)));
+    }
+
+    #[test]
+    fn same_axis_nesting_is_structurally_equivalent() {
+        let left_nested = split(
+            "s1",
+            SplitDirection::Row,
+            0.5,
+            split("s2", SplitDirection::Row, 0.5, leaf("p1"), leaf("p2")),
+            leaf("p3"),
+        );
+        let right_nested = split(
+            "dock-1-0",
+            SplitDirection::Row,
+            0.5,
+            leaf("p1"),
+            split("dock-1-1", SplitDirection::Row, 0.5, leaf("p2"), leaf("p3")),
+        );
+        assert!(same_pane_structure(Some(&left_nested), Some(&right_nested)));
+    }
+
+    #[test]
+    fn direction_order_and_pane_changes_are_structural() {
+        let row = split("s1", SplitDirection::Row, 0.5, leaf("p1"), leaf("p2"));
+        let column = split("s1", SplitDirection::Column, 0.5, leaf("p1"), leaf("p2"));
+        let reordered = split("s1", SplitDirection::Row, 0.5, leaf("p2"), leaf("p1"));
+        assert!(!same_pane_structure(Some(&row), Some(&column)));
+        assert!(!same_pane_structure(Some(&row), Some(&reordered)));
+    }
+
+    #[test]
+    fn a_single_new_leaf_is_an_incremental_split() {
+        let source = split("s1", SplitDirection::Row, 0.5, leaf("p1"), leaf("p2"));
+        let target = split(
+            "s1",
+            SplitDirection::Row,
+            0.5,
+            leaf("p1"),
+            split("s2", SplitDirection::Column, 0.5, leaf("p2"), leaf("p3")),
+        );
+        let PaneLayoutDelta::Split {
+            existing_pane,
+            added_pane,
+            placement,
+        } = pane_layout_delta(&source, &target)
+        else {
+            panic!("expected an incremental split");
+        };
+        assert_eq!(existing_pane, "p2");
+        assert_eq!(added_pane, "p3");
+        assert_eq!(placement, Placement::Bottom);
+    }
+
+    #[test]
+    fn removing_one_leaf_is_an_incremental_close() {
+        let source = split("s1", SplitDirection::Column, 0.5, leaf("p1"), leaf("p2"));
+        let PaneLayoutDelta::Close { removed_pane } = pane_layout_delta(&source, &leaf("p2"))
+        else {
+            panic!("expected an incremental close");
+        };
+        assert_eq!(removed_pane, "p1");
     }
 }
