@@ -20,7 +20,7 @@ use cob_git::{CommitOptions, GitCommit, GitRepo, GitStatus, parse_log, parse_sta
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use cob_search::SearchOptions;
 use cob_secret::SecretString;
-use cob_ssh::{SshAuth, SshConfig, SshSession};
+use cob_ssh::{SshAuth, SshConfig, SshControl, SshSession};
 use cob_workspace::{SidebarNode, WorkspaceSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -3708,6 +3708,9 @@ pub struct DeckApp {
     active_host: Option<HostIdentity>,
     /// Every host that is not the active one, keyed by `HostIdentity::id`.
     hosts: HashMap<String, HostSlot>,
+    /// Saved-credential reconnects currently opening. This keeps a rapid
+    /// second click from starting another handshake for the same host.
+    host_reconnecting: HashSet<String>,
     /// Paint order of all hosts, the active one included.
     host_order: Vec<String>,
     /// True for the life of a remote window, even while the active host is
@@ -3933,6 +3936,9 @@ impl DeckApp {
     }
 
     fn host_connection(&self, host_id: &str) -> Option<HostConnection> {
+        if self.host_reconnecting.contains(host_id) {
+            return Some(HostConnection::Connecting);
+        }
         if self.active_host_id().as_deref() == Some(host_id) {
             return Some(if self.remote.is_some() {
                 HostConnection::Connected
@@ -4028,6 +4034,9 @@ impl DeckApp {
     /// Open a host row: switch when it has a live connection, otherwise ask
     /// for the password again and reconnect into this window.
     fn open_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_reconnecting.contains(host_id) {
+            return;
+        }
         if self.host_is_connected(host_id) {
             self.switch_host(host_id, window, cx);
             return;
@@ -4076,16 +4085,28 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let host_id = identity.id();
+        if !self.host_reconnecting.insert(host_id.clone()) {
+            return;
+        }
         let generation = self.host_generation;
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
             let _ = tx.send(crate::remote::connect(config).await).await;
         });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
+            let result = match rx.recv().await {
+                Ok(result) => result,
+                Err(_) => {
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        this.host_reconnecting.remove(&host_id);
+                        cx.notify();
+                    });
+                    return;
+                }
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                this.host_reconnecting.remove(&host_id);
                 if this.host_generation != generation
                     || this.host_identity(&identity.id()).is_none()
                 {
@@ -4131,6 +4152,9 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.host_is_connected(host_id) {
+            return;
+        }
         if self.active_host_id().as_deref() != Some(host_id) {
             self.switch_host(host_id, window, cx);
         }
@@ -4139,13 +4163,6 @@ impl DeckApp {
         }
         if self.remote.is_some() {
             self.activate_workspace(workspace_id, window, cx);
-        } else if self.workspaces.activate(workspace_id) {
-            // Offline: highlight the row; its panes return after a reconnect.
-            self.stop_files_watcher();
-            self.active_ws = workspace_id.to_string();
-            self.save_workspaces();
-            self.reconcile_marks(cx);
-            cx.notify();
         }
     }
 
@@ -4653,17 +4670,18 @@ impl DeckApp {
                     .hosts
                     .get(host_id)
                     .is_some_and(|slot| slot.ever_connected);
+            let workspaces_enabled = connection.is_connected();
             // The active host keeps its full grouped rows and menus; a
             // background host lists its workspaces for navigation only, and
             // a never-connected host shows no children.
             let children = if is_active && (ever_connected || connection.is_connected()) {
-                self.workspace_rows(true, cx)
+                self.workspace_rows(true, workspaces_enabled, cx)
             } else if ever_connected || connection.is_connected() {
                 let hidden = self
                     .hosts
                     .get(host_id)
                     .map(|slot| &slot.state.hidden_workspaces);
-                self.background_workspace_rows(host_id, workspaces, hidden, cx)
+                self.background_workspace_rows(host_id, workspaces, hidden, workspaces_enabled, cx)
             } else {
                 Vec::new()
             };
@@ -5135,6 +5153,7 @@ impl DeckApp {
             remote,
             active_host,
             hosts: HashMap::new(),
+            host_reconnecting: HashSet::new(),
             host_order,
             remote_window,
             active_host_error: None,
@@ -5378,10 +5397,6 @@ impl DeckApp {
         });
     }
 
-    fn remote_config(&self) -> Option<&SshConfig> {
-        self.remote.as_ref().map(|remote| &remote.config)
-    }
-
     fn config_for_saved_login(host: &str, port: u16, saved: SavedLogin) -> SshConfig {
         SshConfig {
             host: host.to_string(),
@@ -5448,6 +5463,12 @@ impl DeckApp {
     }
 
     fn activate_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // An offline remote workspace has no pane runtime. Only the host row
+        // may reconnect it; a workspace click or shortcut must not turn into a
+        // second connection path.
+        if self.is_remote() && self.remote.is_none() {
+            return;
+        }
         if !self.workspaces.activate(id) {
             return;
         }
@@ -5699,7 +5720,7 @@ impl DeckApp {
                             if this.host_generation != host_generation {
                                 return;
                             }
-                            let config = this.remote_config().cloned();
+                            let remote = this.remote.clone();
                             let Some(space) = this.spaces.get_mut(&ws_id) else {
                                 return;
                             };
@@ -5741,12 +5762,15 @@ impl DeckApp {
                                         )),
                                         cx,
                                     );
-                                    if let Some(config) = config {
+                                    if let Some((config, control)) =
+                                        remote.map(|remote| (remote.config, remote.control))
+                                    {
                                         let start = space.remote_root.clone();
                                         Self::install_remote_terminal(
                                             space,
                                             pane_id_for_task,
                                             config,
+                                            control,
                                             start,
                                             None,
                                             window,
@@ -6545,12 +6569,15 @@ impl DeckApp {
         let Some(space) = self.current_space_mut() else {
             return;
         };
-        if let Some(config) = remote.map(|remote| (remote.config, remote.home)) {
-            let start = space.remote_root.clone().filter(|root| root != &config.1);
+        if let Some((config, control, home)) =
+            remote.map(|remote| (remote.config, remote.control, remote.home))
+        {
+            let start = space.remote_root.clone().filter(|root| root != &home);
             Self::install_remote_terminal(
                 space,
                 pane_id.clone(),
-                config.0,
+                config,
+                control,
                 start,
                 pending,
                 window,
@@ -6668,17 +6695,28 @@ impl DeckApp {
     ) -> Entity<TerminalPane> {
         let palette = terminal_palette(cx);
         let font_size = px(prefs::terminal_size(cx));
-        let pane = cx.new(|cx| TerminalPane::new(cx, cwd, font_size, palette, line_timestamps));
+        let pane_for_terminal = pane_id.clone();
+        let pane = cx.new(|cx| {
+            TerminalPane::new(
+                cx,
+                pane_for_terminal,
+                cwd,
+                font_size,
+                palette,
+                line_timestamps,
+            )
+        });
         Self::add_terminal_item(space, pane_id, pane.clone(), window, cx);
         pane
     }
 
-    /// A remote pane. `session` is the window's first connection on startup;
-    /// every later tab opens its own.
+    /// A remote pane. `session` is the window's first shell on startup; later
+    /// panes open another shell channel on the same authenticated transport.
     fn install_remote_terminal(
         space: &mut Space,
         pane_id: String,
         config: SshConfig,
+        control: SshControl,
         start_dir: Option<String>,
         session: Option<SshSession>,
         window: &mut Window,
@@ -6689,6 +6727,7 @@ impl DeckApp {
             space,
             pane_id,
             config,
+            control,
             start_dir,
             session,
             line_timestamps,
@@ -6702,6 +6741,7 @@ impl DeckApp {
         space: &mut Space,
         pane_id: String,
         config: SshConfig,
+        control: SshControl,
         start_dir: Option<String>,
         session: Option<SshSession>,
         line_timestamps: bool,
@@ -6710,9 +6750,11 @@ impl DeckApp {
     ) -> Entity<TerminalPane> {
         let palette = terminal_palette(cx);
         let font_size = px(prefs::terminal_size(cx));
+        let pane_for_terminal = pane_id.clone();
         let pane = cx.new(|cx| match session {
             Some(session) => TerminalPane::from_remote_session(
                 cx,
+                pane_for_terminal,
                 config,
                 start_dir,
                 session,
@@ -6720,9 +6762,16 @@ impl DeckApp {
                 palette,
                 line_timestamps,
             ),
-            None => {
-                TerminalPane::new_remote(cx, config, start_dir, font_size, palette, line_timestamps)
-            }
+            None => TerminalPane::new_remote(
+                cx,
+                pane_for_terminal,
+                config,
+                control,
+                start_dir,
+                font_size,
+                palette,
+                line_timestamps,
+            ),
         });
         Self::add_terminal_item(space, pane_id, pane.clone(), window, cx);
         pane
@@ -6873,7 +6922,10 @@ impl DeckApp {
             .iter()
             .flat_map(|tab| tab.leaves().into_iter().map(str::to_string))
             .collect();
-        let remote_config = self.remote_config().cloned();
+        let remote = self
+            .remote
+            .as_ref()
+            .map(|remote| (remote.config.clone(), remote.control.clone()));
         for pane_id in leaf_ids {
             let record = stored
                 .panes
@@ -6884,7 +6936,7 @@ impl DeckApp {
                 space,
                 &pane_id,
                 record,
-                remote_config.clone(),
+                remote.clone(),
                 &mut self.pending_session,
                 window,
                 cx,
@@ -6927,13 +6979,14 @@ impl DeckApp {
         }) {
             space.layout = Layout::new();
             let pane_id = self.fresh_id('p');
-            if let Some(config) = self.remote_config().cloned() {
+            if let Some((config, control)) = remote {
                 let start = space.remote_root.clone();
                 let session = self.pending_session.take();
                 Self::install_remote_terminal(
                     space,
                     pane_id.clone(),
                     config,
+                    control,
                     start,
                     session,
                     window,
@@ -7511,6 +7564,7 @@ impl DeckApp {
                 space,
                 pane.clone(),
                 remote.config,
+                remote.control,
                 start,
                 None,
                 window,
@@ -12093,13 +12147,13 @@ fn master_record_restore(
     space: &mut Space,
     pane_id: &str,
     record: PaneRecord,
-    remote_config: Option<SshConfig>,
+    remote: Option<(SshConfig, SshControl)>,
     pending: &mut Option<SshSession>,
     window: &mut Window,
     cx: &mut Context<DeckApp>,
 ) {
     let show_line_timestamps = record.show_line_timestamps;
-    if let Some(config) = remote_config {
+    if let Some((config, control)) = remote {
         match record.kind {
             PersistedPaneKind::Editor if record.path.is_some() => {
                 space.pending_remote_panes.insert(
@@ -12134,6 +12188,7 @@ fn master_record_restore(
             space,
             pane_id.to_string(),
             config,
+            control,
             start,
             session,
             show_line_timestamps,
@@ -12821,7 +12876,12 @@ impl DeckApp {
     /// The grouped workspace rows of the active host. The model normalizes the
     /// top level to ungrouped workspaces followed by groups; group members are
     /// flattened below their group so every row can be its own drop target.
-    fn workspace_rows(&self, nested_under_host: bool, cx: &mut Context<Self>) -> Vec<SidebarRow> {
+    fn workspace_rows(
+        &self,
+        nested_under_host: bool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<SidebarRow> {
         let host = self.active_host_id();
         let mut rows = Vec::new();
         for node in self.workspaces.sidebar_nodes().to_vec() {
@@ -12837,6 +12897,7 @@ impl DeckApp {
                             false,
                             nested_under_host,
                             host.clone(),
+                            enabled,
                             cx,
                         ));
                     }
@@ -12860,6 +12921,7 @@ impl DeckApp {
                                     true,
                                     nested_under_host,
                                     host.clone(),
+                                    enabled,
                                     cx,
                                 )
                             })
@@ -12993,6 +13055,7 @@ impl DeckApp {
         host_id: &str,
         workspaces: &WorkspaceSet,
         hidden: Option<&HashSet<String>>,
+        enabled: bool,
         cx: &mut Context<Self>,
     ) -> Vec<SidebarRow> {
         let host = Some(host_id.to_string());
@@ -13011,11 +13074,17 @@ impl DeckApp {
                     let drag_label = workspace.name.clone();
                     let click_id = ws_id.clone();
                     let click_host = host_id.to_string();
-                    let item = SidebarMenuItem::new(workspace.name.clone())
-                        .pl(px(sidebar_tree_indent(true, false)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_workspace_on_host(&click_host, &click_id, window, cx);
-                        }));
+                    let mut item = SidebarMenuItem::new(workspace.name.clone())
+                        .pl(px(sidebar_tree_indent(true, false)));
+                    if !enabled {
+                        item = item.disable(true);
+                    }
+                    let item = item.on_click(cx.listener(move |this, _, window, cx| {
+                        if !enabled {
+                            return;
+                        }
+                        this.open_workspace_on_host(&click_host, &click_id, window, cx);
+                    }));
                     let target = SidebarRowTarget::Workspace {
                         host: host.clone(),
                         id: ws_id.clone(),
@@ -13095,11 +13164,17 @@ impl DeckApp {
                             let drag_label = workspace.name.clone();
                             let click_id = ws_id.clone();
                             let click_host = host_id.to_string();
-                            let item = SidebarMenuItem::new(workspace.name.clone())
-                                .pl(px(sidebar_tree_indent(true, true)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_workspace_on_host(&click_host, &click_id, window, cx);
-                                }));
+                            let mut item = SidebarMenuItem::new(workspace.name.clone())
+                                .pl(px(sidebar_tree_indent(true, true)));
+                            if !enabled {
+                                item = item.disable(true);
+                            }
+                            let item = item.on_click(cx.listener(move |this, _, window, cx| {
+                                if !enabled {
+                                    return;
+                                }
+                                this.open_workspace_on_host(&click_host, &click_id, window, cx);
+                            }));
                             let target = SidebarRowTarget::Workspace {
                                 host: host.clone(),
                                 id: ws_id.clone(),
@@ -13287,7 +13362,7 @@ impl DeckApp {
         let rows: Vec<SidebarRow> = if self.host_order.len() > 1 {
             self.host_sidebar_rows(cx)
         } else {
-            self.workspace_rows(false, cx)
+            self.workspace_rows(false, !self.is_remote() || self.remote.is_some(), cx)
         };
 
         let menu_weak = cx.entity().downgrade();
@@ -13361,6 +13436,7 @@ impl DeckApp {
         in_group: bool,
         nested_under_host: bool,
         host: Option<String>,
+        enabled: bool,
         cx: &mut Context<Self>,
     ) -> SidebarRow {
         let active = id == self.active_ws;
@@ -13377,10 +13453,16 @@ impl DeckApp {
             .active(active)
             .when(in_group || nested_under_host, |item| {
                 item.pl(px(sidebar_tree_indent(nested_under_host, in_group)))
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.activate_workspace(&activate_id, window, cx);
-            }));
+            });
+        if !enabled {
+            item = item.disable(true);
+        }
+        item = item.on_click(cx.listener(move |this, _, window, cx| {
+            if !enabled {
+                return;
+            }
+            this.activate_workspace(&activate_id, window, cx);
+        }));
         item = style_workspace_sidebar_item(item, self.sidebar_collapsed);
         if let Some(indicator) = indicator {
             let fallback = indicator_color(cx, indicator.tone);

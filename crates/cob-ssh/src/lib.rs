@@ -375,6 +375,56 @@ impl SshControl {
         Ok((channel, permit))
     }
 
+    /// Open another interactive shell on this authenticated transport. SSH
+    /// permits several session channels per connection, so workspaces with
+    /// multiple panes do not need a separate TCP/PAM authentication each.
+    pub async fn open_shell(&self, config: &SshConfig) -> anyhow::Result<SshSession> {
+        self.open_shell_with_remote_ip(config, None).await
+    }
+
+    async fn open_shell_with_remote_ip(
+        &self,
+        config: &SshConfig,
+        remote_ip: Option<String>,
+    ) -> anyhow::Result<SshSession> {
+        let (channel, channel_permit) = self.open_session().await?;
+        tokio::time::timeout(
+            CHANNEL_SETUP_TIMEOUT,
+            channel.request_pty(
+                true,
+                "xterm-256color",
+                config.cols.max(2) as u32,
+                config.rows.max(1) as u32,
+                0,
+                0,
+                &[],
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("server did not answer the PTY request"))?
+        .context("server rejected the PTY request")?;
+        tokio::time::timeout(CHANNEL_SETUP_TIMEOUT, channel.request_shell(true))
+            .await
+            .map_err(|_| anyhow::anyhow!("server did not answer the shell request"))?
+            .context("server rejected the shell request")?;
+        let (terminal, peer) =
+            spawn_stream(config.cols, config.rows, config.scrollback, config.label())?;
+        let task_control = self.clone();
+        let channel_label = config.label();
+        tokio::spawn(async move {
+            // The permit lives with this shell channel, so the connection's
+            // channel budget remains reserved until the shell ends.
+            let _channel_permit = channel_permit;
+            run_channel(task_control, channel, peer, channel_label).await;
+        });
+        Ok(SshSession {
+            terminal,
+            control: self.clone(),
+            remote_ip,
+            warning: None,
+        })
+    }
+
     /// Execute a one-shot remote command. Output is capped and the channel is
     /// closed on timeout so a hung command cannot block the connection.
     pub async fn exec(
@@ -785,46 +835,14 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
         })??;
 
     let control = SshControl::new(config.clone(), session);
-    let (channel, channel_permit) = control.open_session().await?;
-    tokio::time::timeout(
-        CHANNEL_SETUP_TIMEOUT,
-        channel.request_pty(
-            true,
-            "xterm-256color",
-            config.cols.max(2) as u32,
-            config.rows.max(1) as u32,
-            0,
-            0,
-            &[],
-        ),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("server did not answer the PTY request"))?
-    .context("server rejected the PTY request")?;
-    tokio::time::timeout(CHANNEL_SETUP_TIMEOUT, channel.request_shell(true))
-        .await
-        .map_err(|_| anyhow::anyhow!("server did not answer the shell request"))?
-        .context("server rejected the shell request")?;
     // The shell starts exactly where sshd starts it (the login directory).
     // Nothing is written to the PTY before the user types: no `cd`, no
     // startup command, no output parsing.
-    let label = config.label();
-    let (handle, peer) = spawn_stream(config.cols, config.rows, config.scrollback, label)?;
-
-    let task_control = control.clone();
-    tokio::spawn(async move {
-        // The permit lives with the shell channel, so the connection's channel
-        // budget stays reserved until this login shell ends.
-        let _channel_permit = channel_permit;
-        run_channel(task_control, channel, peer).await;
-    });
-
-    Ok(SshSession {
-        terminal: handle,
-        control,
-        remote_ip,
-        warning: warning.lock().await.clone(),
-    })
+    let mut shell = control
+        .open_shell_with_remote_ip(&config, remote_ip)
+        .await?;
+    shell.warning = warning.lock().await.clone();
+    Ok(shell)
 }
 
 /// Best-effort peer address for the UI. The transport still connects with the
@@ -930,10 +948,12 @@ async fn run_channel(
     _control: SshControl,
     mut channel: Channel<russh::client::Msg>,
     mut peer: cob_session::StreamPeer,
+    label: String,
 ) {
     // A separate feed handle lets the pump await a full queue without blocking
     // a runtime worker; `commands` stays owned by this task.
     let feed = peer.feed_handle();
+    let mut received_output = false;
     loop {
         tokio::select! {
             command = peer.commands.recv() => {
@@ -964,9 +984,21 @@ async fn run_channel(
             }
             message = channel.wait() => {
                 match message {
-                    Some(ChannelMsg::Data { data }) => feed.send(cob_session::Feed::Bytes(data.to_vec())).await,
+                    Some(ChannelMsg::Data { data }) => {
+                        if !received_output {
+                            received_output = true;
+                            log::info!(
+                                "SSH shell {label}: first output arrived ({} bytes)",
+                                data.len()
+                            );
+                        }
+                        feed.send(cob_session::Feed::Bytes(data.to_vec())).await
+                    }
                     Some(ChannelMsg::ExtendedData { data, .. }) => feed.send(cob_session::Feed::Bytes(data.to_vec())).await,
                     Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        log::info!(
+                            "SSH shell {label}: exit status {exit_status}"
+                        );
                         feed.send(cob_session::Feed::Exit(Some(exit_status as i32))).await;
                         // The actor holds the exit until EOF so any data
                         // already queued behind it is parsed into the final
@@ -974,7 +1006,16 @@ async fn run_channel(
                         feed.send(cob_session::Feed::Eof).await;
                         break;
                     }
-                    Some(ChannelMsg::ExitSignal { .. }) | Some(ChannelMsg::Close) | None => {
+                    Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                        log::warn!(
+                            "SSH shell {label}: exit signal {signal_name:?}"
+                        );
+                        feed.send(cob_session::Feed::Exit(None)).await;
+                        feed.send(cob_session::Feed::Eof).await;
+                        break;
+                    }
+                    Some(ChannelMsg::Close) | None => {
+                        log::warn!("SSH shell {label}: channel closed");
                         feed.send(cob_session::Feed::Exit(None)).await;
                         feed.send(cob_session::Feed::Eof).await;
                         break;

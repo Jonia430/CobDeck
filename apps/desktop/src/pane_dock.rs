@@ -50,6 +50,16 @@ pub(crate) enum PaneDockContent {
 }
 
 impl PaneDockContent {
+    fn same_entity(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Terminal(left), Self::Terminal(right)) => left == right,
+            (Self::Editor(left), Self::Editor(right)) => left == right,
+            (Self::Diff(left), Self::Diff(right)) => left == right,
+            (Self::Missing(left), Self::Missing(right)) => left == right,
+            _ => false,
+        }
+    }
+
     fn title(&self, _fallback: &SharedString, cx: &App) -> SharedString {
         match self {
             Self::Terminal(pane) => pane.read(cx).title(),
@@ -563,8 +573,29 @@ impl DockPanePanel {
         }
     }
 
+    fn update_seed(&mut self, seed: PaneDockSeed, cx: &mut Context<Self>) {
+        if self.content.same_entity(&seed.content) {
+            return;
+        }
+        self.fallback_title = seed.fallback_title;
+        self.content = seed.content;
+        self._observed = self.content.observe(cx);
+        cx.notify();
+    }
+
     fn display_title(&self, cx: &App) -> SharedString {
         self.content.title(&self.fallback_title, cx)
+    }
+}
+
+impl PaneDockContent {
+    fn observe(&self, cx: &mut Context<DockPanePanel>) -> Option<Subscription> {
+        match self {
+            Self::Terminal(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
+            Self::Editor(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
+            Self::Diff(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
+            Self::Missing(_) => None,
+        }
     }
 }
 
@@ -1017,7 +1048,8 @@ impl PaneDockLab {
         self.panels
             .retain(|pane_id, _| live.contains(pane_id.as_str()));
         for seed in seeds {
-            if self.panels.contains_key(&seed.pane_id) {
+            if let Some(panel) = self.panels.get(&seed.pane_id).cloned() {
+                panel.update(cx, |panel, cx| panel.update_seed(seed, cx));
                 continue;
             }
             let pane_id = seed.pane_id.clone();

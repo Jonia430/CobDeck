@@ -5,12 +5,15 @@
 //! runtime, and probing the login directory and shell that name the remote
 //! window and decide where its first tab starts.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::i18n::tr;
 use cob_secret::SecretString;
 use cob_ssh::{SshAuth, SshConfig, SshControl, SshSession};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// How long the form waits for a TCP/SSH handshake before reporting a
 /// timeout. Authentication and channel setup are bounded inside `cob-ssh`.
@@ -20,6 +23,31 @@ pub(crate) const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_COLS: u16 = 120;
 pub(crate) const DEFAULT_ROWS: u16 = 32;
 pub(crate) const SCROLLBACK: usize = 10_000;
+/// Reconnecting a saved layout can request several panes at once. Some sshd
+/// and PAM configurations reject concurrent password authentications for the
+/// same account, so queue handshakes per account. Established sessions do not
+/// retain the slot.
+const MAX_CONCURRENT_SSH_HANDSHAKES_PER_HOST: usize = 1;
+
+static SSH_HANDSHAKE_GATES: OnceLock<Mutex<HashMap<String, Arc<Semaphore>>>> = OnceLock::new();
+
+/// Bound concurrent SSH handshakes for one account. The permit covers TCP,
+/// key exchange and authentication only; established sessions do not hold it.
+pub(crate) async fn acquire_ssh_handshake_slot(config: &SshConfig) -> OwnedSemaphorePermit {
+    let gate = {
+        let gates = SSH_HANDSHAKE_GATES.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut gates = gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gates
+            .entry(config.label())
+            .or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_SSH_HANDSHAKES_PER_HOST)))
+            .clone()
+    };
+    gate.acquire_owned()
+        .await
+        .expect("the SSH handshake gate is never closed")
+}
 
 /// The values typed into the SSH form.
 #[derive(Clone, Debug)]
@@ -103,13 +131,16 @@ fn expand_home(path: &std::path::Path) -> PathBuf {
 
 /// Connect, then read the login directory before opening the window.
 pub(crate) async fn connect(config: SshConfig) -> Result<RemoteStart, String> {
-    let session = tokio::time::timeout(
-        SSH_CONNECT_TIMEOUT,
-        cob_ssh::connect_session(config.clone()),
-    )
-    .await
-    .map_err(|_| tr("SSH 连接超时").to_string())?
-    .map_err(|error| format!("{error:#}"))?;
+    let session = {
+        let _slot = acquire_ssh_handshake_slot(&config).await;
+        tokio::time::timeout(
+            SSH_CONNECT_TIMEOUT,
+            cob_ssh::connect_session(config.clone()),
+        )
+        .await
+        .map_err(|_| tr("SSH 连接超时").to_string())?
+        .map_err(|error| format!("{error:#}"))?
+    };
     let control = session.control.clone();
     let pwd = tokio::time::timeout(
         Duration::from_secs(6),
@@ -131,9 +162,10 @@ pub(crate) async fn connect(config: SshConfig) -> Result<RemoteStart, String> {
     })
 }
 
-/// A remote window's identity and transport. Every terminal tab opens its own
-/// SSH connection, but the window keeps one control connection for SFTP,
-/// Git, search and its workspace state.
+/// A remote window's identity and transport. Workspaces, file operations and
+/// terminal panes share one authenticated SSH connection; each pane owns only
+/// its shell channel. This avoids repeated password authentication when a
+/// saved multi-workspace layout is restored.
 #[derive(Clone)]
 pub(crate) struct RemoteWindow {
     pub(crate) user: String,
@@ -273,5 +305,36 @@ mod tests {
             config.auth,
             SshAuth::Password(ref password) if password.as_str() == "secret"
         ));
+    }
+
+    #[tokio::test]
+    async fn host_handshakes_wait_for_the_previous_authentication() {
+        let data = form(SshFormAuth::Password {
+            password: "secret".to_string(),
+        });
+        let config = config_from_form(&data, PathBuf::from("known_hosts"));
+
+        let first = acquire_ssh_handshake_slot(&config).await;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let waiting = {
+            let config = config.clone();
+            tokio::spawn(async move {
+                let _ = started_tx.send(());
+                acquire_ssh_handshake_slot(&config).await
+            })
+        };
+        started_rx.await.expect("the queued handshake should start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !waiting.is_finished(),
+            "a second handshake must wait for the previous authentication"
+        );
+
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("the queued handshake should acquire the released slot")
+            .expect("the handshake gate task should not panic");
+        drop(second);
     }
 }

@@ -66,6 +66,7 @@ enum Transport {
     Remote {
         config: SshConfig,
         start_dir: Option<String>,
+        control: SshControl,
     },
 }
 
@@ -104,6 +105,7 @@ impl RemoteReconnect {
 }
 
 pub struct TerminalPane {
+    pane_id: String,
     session: Option<Arc<SessionHandle>>,
     transport: Transport,
     view: Option<Entity<TerminalView>>,
@@ -122,6 +124,11 @@ pub struct TerminalPane {
     connect_error: Option<SharedString>,
     finished_unread: bool,
     remote_reconnect: RemoteReconnect,
+    /// Invalidates a late connection result after a newer retry or a kill.
+    remote_connect_generation: u64,
+    /// Dropping or signalling this closes the old Tokio handshake instead of
+    /// leaving it alive after the UI entity has moved on.
+    remote_connect_cancel: Option<async_channel::Sender<()>>,
     pending_context_menu: Option<Point<Pixels>>,
     context_menu: Option<TerminalContextMenu>,
     _task: gpui_kit::Task<()>,
@@ -130,6 +137,7 @@ pub struct TerminalPane {
 impl TerminalPane {
     pub fn new(
         cx: &mut Context<Self>,
+        pane_id: String,
         cwd: PathBuf,
         font_size: Pixels,
         palette: cob_term_core::Palette,
@@ -139,6 +147,7 @@ impl TerminalPane {
         let history = CommandHistoryStore::load(prefs::local_history_path());
         let base_title = SharedString::from(session.label().to_string());
         Self::with_session(
+            pane_id,
             Transport::Local { cwd },
             session,
             history,
@@ -152,7 +161,9 @@ impl TerminalPane {
 
     pub fn new_remote(
         cx: &mut Context<Self>,
+        pane_id: String,
         config: SshConfig,
+        control: SshControl,
         start_dir: Option<String>,
         font_size: Pixels,
         palette: cob_term_core::Palette,
@@ -166,10 +177,12 @@ impl TerminalPane {
         let transport = Transport::Remote {
             config: config.clone(),
             start_dir,
+            control,
         };
         let base_title = SharedString::from(config.label());
-        let task = Self::start_remote(&transport, palette, cx);
+        let (task, cancel) = Self::start_remote(&pane_id, &transport, palette, 1, cx);
         Self {
+            pane_id,
             session: None,
             transport,
             view: None,
@@ -188,6 +201,8 @@ impl TerminalPane {
             connect_error: None,
             finished_unread: false,
             remote_reconnect: RemoteReconnect::default(),
+            remote_connect_generation: 1,
+            remote_connect_cancel: Some(cancel),
             pending_context_menu: None,
             context_menu: None,
             _task: task,
@@ -196,6 +211,7 @@ impl TerminalPane {
 
     pub fn from_remote_session(
         cx: &mut Context<Self>,
+        pane_id: String,
         config: SshConfig,
         start_dir: Option<String>,
         session: cob_ssh::SshSession,
@@ -211,13 +227,18 @@ impl TerminalPane {
         let control = session.control.clone();
         let handle = Arc::new(session.terminal);
         handle.set_palette(palette);
-        Self::spawn_remote_agent_watch(handle.clone(), control);
+        Self::spawn_remote_agent_watch(handle.clone(), control.clone());
         let base_title = SharedString::from(handle.label().to_string());
         if let Some(dir) = start_dir.as_deref().filter(|dir| dir.starts_with('/')) {
             handle.write_text(format!("cd -- {}\r", cob_session::posix_quote(dir)));
         }
         Self::with_session(
-            Transport::Remote { config, start_dir },
+            pane_id,
+            Transport::Remote {
+                config,
+                start_dir,
+                control,
+            },
             handle,
             history,
             base_title,
@@ -229,6 +250,7 @@ impl TerminalPane {
     }
 
     fn with_session(
+        pane_id: String,
         transport: Transport,
         session: Arc<SessionHandle>,
         history: Arc<CommandHistoryStore>,
@@ -239,6 +261,7 @@ impl TerminalPane {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = Self {
+            pane_id,
             session: Some(session),
             transport,
             view: None,
@@ -257,6 +280,8 @@ impl TerminalPane {
             connect_error: None,
             finished_unread: false,
             remote_reconnect: RemoteReconnect::default(),
+            remote_connect_generation: 0,
+            remote_connect_cancel: None,
             pending_context_menu: None,
             context_menu: None,
             _task: cx.spawn(async move |_, _| {}),
@@ -293,9 +318,17 @@ impl TerminalPane {
         view.update(cx, |view, cx| {
             view.apply_style(style, cx);
         });
-        let subscription = cx.subscribe(&view, |this, _view, event: &TerminalViewEvent, cx| {
-            this.on_view_event(event, cx);
-        });
+        let source = view.clone();
+        let subscription =
+            cx.subscribe(&view, move |this, _view, event: &TerminalViewEvent, cx| {
+                // A restart replaces the view before the old session actor has
+                // necessarily delivered its final Exited event. Only the view
+                // currently installed on this pane may change pane state.
+                if this.view.as_ref() != Some(&source) {
+                    return;
+                }
+                this.on_view_event(event, cx);
+            });
         self.view = Some(view);
         self._view_subscription = Some(subscription);
     }
@@ -329,11 +362,23 @@ impl TerminalPane {
                 self.pending_context_menu = Some(gpui_kit::point(px(*x), px(*y)));
             }
             TerminalViewEvent::Exited(code) => {
+                let label = match &self.transport {
+                    Transport::Remote { config, .. } => config.label(),
+                    Transport::Local { .. } => self.title().to_string(),
+                };
+                log::warn!("1.0 SSH pane {label}: terminal view exited ({code:?})");
                 self.exit = Some(*code);
                 self.remote_reconnect.reset();
                 cx.emit(PaneEvent::Changed);
             }
-            TerminalViewEvent::Error => cx.emit(PaneEvent::Changed),
+            TerminalViewEvent::Error => {
+                let label = match &self.transport {
+                    Transport::Remote { config, .. } => config.label(),
+                    Transport::Local { .. } => self.title().to_string(),
+                };
+                log::warn!("1.0 SSH pane {label}: terminal view reported an error");
+                cx.emit(PaneEvent::Changed);
+            }
             TerminalViewEvent::RestartRequested => self.handle_remote_reconnect_enter(cx),
         }
         cx.notify();
@@ -356,48 +401,92 @@ impl TerminalPane {
     }
 
     fn start_remote(
+        pane_id: &str,
         transport: &Transport,
         palette: cob_term_core::Palette,
+        generation: u64,
         cx: &mut Context<Self>,
-    ) -> gpui_kit::Task<()> {
-        let Transport::Remote { config, .. } = transport else {
+    ) -> (gpui_kit::Task<()>, async_channel::Sender<()>) {
+        let Transport::Remote {
+            config, control, ..
+        } = transport
+        else {
             unreachable!("start_remote is only used by a remote pane");
         };
         let config = config.clone();
+        let control = control.clone();
+        let label = config.label();
+        log::info!("1.0 SSH pane {pane_id} {label}: opening shell (generation {generation})");
+        let log_pane_id = pane_id.to_string();
         let (tx, rx) = async_channel::bounded(1);
+        let (cancel_tx, cancel_rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
-            let result = tokio::time::timeout(
-                crate::remote::SSH_CONNECT_TIMEOUT,
-                cob_ssh::connect_session(config),
-            )
-            .await;
+            let result = tokio::select! {
+                _ = cancel_rx.recv() => {
+                    log::info!("1.0 SSH pane {log_pane_id} {label}: shell open cancelled");
+                    return;
+                }
+                result = tokio::time::timeout(
+                    crate::remote::SSH_CONNECT_TIMEOUT,
+                    control.open_shell(&config),
+                ) => result,
+            };
             let _ = tx.send(result).await;
         });
-        cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let Ok(result) = rx.recv().await else {
                 return;
             };
-            let _ = this.update(cx, |this, cx| this.finish_remote(result, palette, cx));
-        })
+            let _ = this.update(cx, |this, cx| {
+                this.finish_remote(result, palette, generation, cx)
+            });
+        });
+        (task, cancel_tx)
     }
 
     fn finish_remote(
         &mut self,
         result: Result<Result<cob_ssh::SshSession, anyhow::Error>, tokio::time::error::Elapsed>,
         palette: cob_term_core::Palette,
+        generation: u64,
         cx: &mut Context<Self>,
     ) {
+        let label = match &self.transport {
+            Transport::Remote { config, .. } => config.label(),
+            Transport::Local { .. } => self.title().to_string(),
+        };
+        log::info!(
+            "1.0 SSH pane {} {label}: shell result arrived (generation {generation})",
+            self.pane_id
+        );
+        if self.remote_connect_generation != generation {
+            log::info!(
+                "1.0 SSH pane {} {label}: discarded stale shell result (current generation {})",
+                self.pane_id,
+                self.remote_connect_generation
+            );
+            if let Ok(Ok(session)) = result {
+                session.terminal.kill();
+            }
+            return;
+        }
+        self.remote_connect_cancel = None;
         self.connecting = false;
         let session = match result {
             Ok(Ok(session)) => session,
             Ok(Err(error)) => {
-                self.connect_error =
-                    Some(tr_args("连接失败：{error}", &[("error", format!("{error:#}"))]).into());
+                let error = format!("{error:#}");
+                log::warn!(
+                    "1.0 SSH pane {} {label}: reconnect failed: {error}",
+                    self.pane_id
+                );
+                self.connect_error = Some(tr_args("连接失败：{error}", &[("error", error)]).into());
                 cx.notify();
                 cx.emit(PaneEvent::Changed);
                 return;
             }
             Err(_) => {
+                log::warn!("1.0 SSH pane {} {label}: reconnect timed out", self.pane_id);
                 self.connect_error = Some(tr("连接超时").into());
                 cx.notify();
                 cx.emit(PaneEvent::Changed);
@@ -422,6 +511,7 @@ impl TerminalPane {
         {
             handle.write_text(format!("cd -- {}\r", cob_session::posix_quote(dir)));
         }
+        log::info!("1.0 SSH pane {} {label}: shell connected", self.pane_id);
         self.install_view(cx);
         cx.notify();
         cx.emit(PaneEvent::Changed);
@@ -543,11 +633,18 @@ impl TerminalPane {
     }
 
     pub fn kill(&mut self, cx: &mut Context<Self>) {
+        log::info!("1.0 SSH pane {}: kill", self.pane_id);
+        self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
+        if let Some(cancel) = self.remote_connect_cancel.take() {
+            let _ = cancel.try_send(());
+        }
         if let Some(session) = self.session.take() {
             session.kill();
         }
         self.view = None;
         self._view_subscription = None;
+        self.connecting = false;
+        self.connect_error = None;
         cx.notify();
     }
 
@@ -600,13 +697,35 @@ impl TerminalPane {
         )
     }
 
-    pub fn set_visible(&mut self, visible: bool, _cx: &mut Context<Self>) {
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible == visible {
             return;
         }
+        log::info!("1.0 SSH pane {}: visible={visible}", self.pane_id);
         self.visible = visible;
         if let Some(session) = &self.session {
             session.set_visible(visible);
+        }
+        if visible && let Some(view) = self.view.clone() {
+            let pane_id = self.pane_id.clone();
+            // Visibility is delivered to the actor through its command queue.
+            // Pull again after it has had a chance to publish the current
+            // screen, covering a wake that was consumed before this view
+            // became active.
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                view.update(cx, |view, cx| {
+                    let before = frame_summary(view.frame.as_deref());
+                    let pulled = view.pull_latest_frame(cx);
+                    let after = frame_summary(view.frame.as_deref());
+                    log::info!(
+                        "1.0 SSH pane {pane_id}: frame refresh pulled={pulled} before={before} after={after}"
+                    );
+                });
+            })
+            .detach();
         }
     }
 
@@ -676,6 +795,9 @@ impl TerminalPane {
     }
 
     fn restart(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.remote_connect_cancel.take() {
+            let _ = cancel.try_send(());
+        }
         if let Some(session) = self.session.take() {
             session.kill();
         }
@@ -696,8 +818,17 @@ impl TerminalPane {
                 self.install_view(cx);
             }
             Transport::Remote { .. } => {
+                self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
                 self.connecting = true;
-                self._task = Self::start_remote(&self.transport, self.palette, cx);
+                let (task, cancel) = Self::start_remote(
+                    &self.pane_id,
+                    &self.transport,
+                    self.palette,
+                    self.remote_connect_generation,
+                    cx,
+                );
+                self._task = task;
+                self.remote_connect_cancel = Some(cancel);
             }
         }
         cx.notify();
@@ -763,6 +894,21 @@ impl TerminalPane {
         });
         cx.notify();
     }
+}
+
+fn frame_summary(frame: Option<&cob_term_core::Frame>) -> String {
+    let Some(frame) = frame else {
+        return "none".to_string();
+    };
+    let first = frame
+        .visible_text()
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default()
+        .chars()
+        .take(40)
+        .collect::<String>();
+    format!("{}x{} first={first:?}", frame.cols, frame.rows)
 }
 
 fn selection_action(action: cob_config::TerminalSelectionAction) -> TerminalSelectionAction {

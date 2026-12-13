@@ -213,7 +213,7 @@ async fn control_exec_shares_the_connection() {
     let key_path: PathBuf = dir.path().join("id_ed25519");
     std::fs::write(&key_path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
 
-    let session = connect_session(SshConfig {
+    let config = SshConfig {
         host: "127.0.0.1".to_string(),
         port,
         user: "tester".to_string(),
@@ -228,9 +228,23 @@ async fn control_exec_shares_the_connection() {
         known_hosts_path: Some(dir.path().join("known_hosts")),
         known_hosts_fallback_path: None,
         inactivity_timeout: None,
-    })
-    .await
-    .expect("ssh connect");
+    };
+    let session = connect_session(config.clone()).await.expect("ssh connect");
+
+    let (first, second, third) = tokio::join!(
+        session.control.open_shell(&config),
+        session.control.open_shell(&config),
+        session.control.open_shell(&config),
+    );
+    let first = first.expect("the first additional shell");
+    let second = second.expect("the second additional shell");
+    let third = third.expect("the third additional shell");
+    for shell in [&first, &second, &third] {
+        assert!(shell.control.is_connected().await);
+    }
+    first.terminal.kill();
+    second.terminal.kill();
+    third.terminal.kill();
 
     let output = session
         .control

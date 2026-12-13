@@ -700,6 +700,7 @@ impl TerminalView {
         let meta_key = Some(MetaKey::of(&session.meta()));
 
         let frames = session.frames().clone();
+        let initial_frame = frames.peek();
         let wake = session.wake().clone();
         cx.spawn(async move |this, cx| {
             while wake.recv().await.is_ok() {
@@ -709,24 +710,7 @@ impl TerminalView {
                 let Some(frame) = frames.take() else {
                     continue;
                 };
-                let result = this.update(cx, |this, cx| {
-                    this.note_focus_mode(frame.modes.focus_events);
-                    this.frame = Some(frame);
-                    this.last_frame_at = std::time::Instant::now();
-                    this.refresh_timestamp_visibility();
-                    // Output shifts scrollback line numbers; refresh an
-                    // open search so its matches and count stay honest.
-                    this.refresh_search_if_stale();
-                    // The suggestion is anchored to the live prompt; a
-                    // program that took over the screen, a scrollback view or
-                    // the shell's own inline prediction owns the line now.
-                    if this.suggestion.is_some()
-                        && (!this.shell_input_allowed() || this.shell_draws_prediction())
-                    {
-                        this.suggestion = None;
-                    }
-                    cx.notify();
-                });
+                let result = this.update(cx, |this, cx| this.accept_frame(frame, cx));
                 if result.is_err() {
                     break;
                 }
@@ -810,7 +794,7 @@ impl TerminalView {
 
         Self {
             session,
-            frame: None,
+            frame: initial_frame,
             focus_handle,
             style: TerminalStyle::process_default(),
             timestamps_visible: false,
@@ -853,6 +837,36 @@ impl TerminalView {
             restart_on_enter: config.restart_on_enter,
             shortcut: config.shortcut,
         }
+    }
+
+    fn accept_frame(&mut self, frame: Arc<Frame>, cx: &mut Context<Self>) {
+        self.note_focus_mode(frame.modes.focus_events);
+        self.frame = Some(frame);
+        self.last_frame_at = std::time::Instant::now();
+        self.refresh_timestamp_visibility();
+        // Output shifts scrollback line numbers; refresh an open search so its
+        // matches and count stay honest.
+        self.refresh_search_if_stale();
+        // The suggestion is anchored to the live prompt; a program that took
+        // over the screen, a scrollback view or the shell's own inline
+        // prediction owns the line now.
+        if self.suggestion.is_some()
+            && (!self.shell_input_allowed() || self.shell_draws_prediction())
+        {
+            self.suggestion = None;
+        }
+        cx.notify();
+    }
+
+    /// Recover the current picture without waiting for the one-shot wake.
+    /// A view can be created after the actor's first frame, and a hidden pane
+    /// may have published while no frame loop was attached.
+    pub fn pull_latest_frame(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(frame) = self.session.frames().take() else {
+            return false;
+        };
+        self.accept_frame(frame, cx);
+        true
     }
 
     /// Report pane/window focus changes to the program as DECSET 1004 focus
