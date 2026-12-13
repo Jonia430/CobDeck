@@ -2053,7 +2053,7 @@ mod tests {
         );
 
         // The cursor moving to a new line freezes the previous line's time.
-        frame.cells[1].ch = 'B';
+        frame.cells[frame.cols as usize].ch = 'B';
         frame.cursor.row = 1;
         assert_eq!(
             timestamps.stamp_frame(&frame, completed)[0],
@@ -2064,7 +2064,7 @@ mod tests {
 
         // Clear-screen writes blank the row, so reused content starts fresh.
         frame.cells[0].ch = ' ';
-        frame.cells[1].ch = ' ';
+        frame.cells[frame.cols as usize].ch = ' ';
         assert_eq!(timestamps.stamp_frame(&frame, later)[0], None);
         frame.cells[0].ch = 'C';
         frame.cursor.row = 0;
