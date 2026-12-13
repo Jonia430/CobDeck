@@ -368,7 +368,7 @@ mod tests {
     #[test]
     fn a_corrupt_file_falls_back_to_an_empty_store() {
         let path = std::env::temp_dir().join(format!(
-            "cobdeck-v1-layouts-{}-{}.json",
+            "cobdeck-layouts-{}-{}.json",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -385,7 +385,7 @@ mod tests {
 
     fn temp_layouts_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
-            "cobdeck-v1-layouts-{name}-{}-{}.json",
+            "cobdeck-layouts-{name}-{}-{}.json",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

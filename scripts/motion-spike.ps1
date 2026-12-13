@@ -48,7 +48,7 @@ function Invoke-Ui([string]$action, [hashtable]$extra = @{}) {
 }
 
 $env:COBDECK_FRAME_BUDGET = '1'
-$env:RUST_LOG = 'debug'
+$env:RUST_LOG = 'cobdeck=debug'
 $env:COBDECK_STATE_DIR = $state
 
 Write-Host "motion spike: exe=$Exe cycles=$Cycles state=$state"

@@ -59,7 +59,7 @@ mod tests {
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "cobdeck-v1-last-session-{}-{name}",
+            "cobdeck-last-session-{}-{name}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -109,10 +109,8 @@ mod tests {
     /// host and restores with an empty registry.
     #[test]
     fn a_file_without_hosts_restores_its_single_host() {
-        let dir = std::env::temp_dir().join(format!(
-            "cobdeck-v1-last-session-{}-hosts",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("cobdeck-last-session-{}-hosts", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("last-session.json");
         std::fs::write(

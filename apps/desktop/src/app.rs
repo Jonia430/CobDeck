@@ -1,1880 +1,798 @@
-//! The application shell: workspaces sidebar, tabs, recursive split panes and
-//! the SSH connection form.
+//! The CobDeck 1.0 shell: workspaces, tabs, terminal panes, the FILES /
+//! SEARCH / GIT dock, settings and the command palette.
+//!
+//! All chrome is gpui-kit (`Sidebar`, `TabBar`, `Tree`, `Input`, `Settings`,
+//! `Button`); all data is real and comes from the `cob-*` crates.
 
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::ops::Range;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use cob_agent::{
-    AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, RegistryAgent, SessionStatus,
-    ShellKind, discover_local, resolve_registry, searchable_bins, tokenize_args,
-    validate_definition,
+    AgentHealth, AgentView, DiscoveryOptions, discover_local, resolve_registry, searchable_bins,
 };
-use cob_config::{
-    AppSettings, AutoSaveMode, EditorMode, ExplorerSortOrder, FontChoice, Language,
-    PostCommitCommand, SmartCommitChanges, TerminalMiddleClickAction, TerminalRightClickAction,
-    TerminalSelectionAction, ThemeId, UntrackedChanges,
-};
-use cob_connections::SavedSession;
-use cob_explorer::{
-    BadgeRule, ExplorerEntry, ExplorerKind, ExplorerNode, ExplorerState, FileUndo, NestingConfig,
-    SortOrder, UndoStack,
-};
-use cob_fs::{
-    DeleteOutcome, Entry, EntryKind, FileContent, FsError, LineEnding, Listing, LocalFs,
-    TextEncoding, WriteResult,
-};
-use cob_git::{
-    CommitOptions, ConflictSide, DiffRow, DiffRowKind, FileDiff, GitBranch, GitCommit, GitDiff,
-    GitFile, GitOperation, GitRepo, GitStash, GitStatus, parse_branches, parse_log, parse_status,
-};
+use cob_fs::{Cancellation, DeleteOutcome, Entry, EntryKind, FindHit, FsError};
+use cob_git::{CommitOptions, GitCommit, GitRepo, GitStatus, parse_log, parse_status};
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
-use cob_remote::{RemoteDirEntry, RemoteFs, RemoteFsError};
-use cob_scm::{
-    ScmOptions, ScmSectionKind, ScmSnapshot, ScmViewState, SmartCommitPlan, UntrackedMode,
-    ValidationSeverity, validate_commit_message,
-};
 use cob_search::SearchOptions;
-use cob_session::{ProcessActivity, SessionConfig, SessionHandle, SessionKind, spawn_local};
-use cob_ssh::{SshAuth, SshConfig, SshControl, SshSession};
+use cob_secret::SecretString;
+use cob_ssh::{SshAuth, SshConfig, SshSession};
 use cob_workspace::{SidebarNode, WorkspaceSet};
-use gpui::prelude::*;
-use gpui::{
-    AnyElement, Bounds, ClickEvent, ClipboardItem, Context, Corners, CursorStyle,
-    ElementInputHandler, Entity, EntityInputHandler, HighlightStyle, Hsla, ImgResourceLoader,
-    KeyDownEvent, ListHorizontalSizingBehavior, MouseButton, MouseClickEvent, MouseDownEvent,
-    NavigationDirection, Pixels, Point, Render, Resource, Rgba, ScrollDelta, ScrollHandle,
-    ScrollStrategy, SharedString, Size, StyledText, UTF16Selection, UniformListScrollHandle,
-    Window, WindowControlArea, canvas, div, img, px, relative, rgb, uniform_list,
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Collapsible, Disableable as _, Icon, IndexPath, Selectable as _,
+    Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
+    animation::{EffectTransition, ease_in_out_cubic},
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    command::{Command, CommandGroup, CommandItem, CommandState},
+    dialog::DialogFooter,
+    empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
+    group_box::{GroupBox, GroupBoxVariant, GroupBoxVariants as _},
+    h_flex,
+    input::{
+        Input, InputEvent, InputGroup, InputGroupAddon, InputGroupAddonAlignment, InputGroupButton,
+        InputGroupInput, InputState,
+    },
+    kbd::Kbd,
+    label::Label,
+    link::Link,
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
+    notification::Notification,
+    progress::Progress,
+    resizable::{resizable_panel, v_resizable},
+    scroll::ScrollableElement as _,
+    searchable_list::SearchableVec,
+    select::{Select, SelectEvent, SelectState},
+    setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
+    sidebar::{
+        Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarItem, SidebarMenuItem,
+    },
+    switch::Switch,
+    tab::{Tab, TabBar},
+    tooltip::Tooltip,
+    tree::{TreeEvent, TreeItem, TreeState},
+    v_flex,
 };
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
+use notify::{RecursiveMode, Watcher};
 
-mod columns;
-mod connections;
-mod context_menu;
-mod dock;
-mod editor;
-mod editor_drawer;
-mod editor_model;
-mod files;
-mod hosts;
-mod ids;
-mod image_info;
-mod image_model;
-mod keys;
-mod modals;
-mod nav;
-mod palette;
-mod pane_icons;
-mod panes;
-mod remote;
-mod scm;
-mod search;
-mod settings;
-mod shell;
-mod ssh;
-mod workspaces;
-
-use self::columns::{ColumnViews, FilesUiState};
-use self::connections::Connections;
-use self::editor::EditorLineIndex;
-use self::editor_model::*;
-use self::image_model::*;
-use self::nav::*;
-
-use crate::command_history::CommandHistoryStore;
-use crate::fonts::TERMINAL_FONT_FAMILY;
-use crate::markdown;
-use crate::runtime;
-use crate::storage;
-use crate::theme;
-use crate::ui::kit;
-use crate::ui::rem_scope::dialog as dialog_scope;
-use crate::ui::scrollbar::ScrollbarBase;
-use crate::ui::terminal_view::{
-    TerminalCommand, TerminalConfig, TerminalStyle, TerminalView, TerminalViewEvent,
+use crate::backend::Backend;
+use crate::connections::{SavedLogin, SavedLoginAuth};
+use crate::diff_pane::{DiffPane, OpenFind};
+use crate::editor::{EditorEvent, EditorPane, SaveOutcome};
+use crate::file_ops::{
+    FileClipboard, FileDrag, FileUndo, FileUndoKind, base_name, copy_name, dropped_path_line,
+    is_within, join_rel, parent_of, shell_kind_for, validate_component, validate_rel_path,
 };
-use crate::ui::text_field::TextField;
-use crate::ui::tooltip::TextTooltip;
+use crate::frame_budget::{FrameBudget, collects_stats, should_degrade, traces_frames};
+use crate::i18n::{tr, tr_args};
+use crate::last_session::{self, HostRef, LastSession};
+use crate::layout_store::{
+    LayoutStore, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, PaneKind as PersistedPaneKind, PaneRecord,
+    WorkspaceLayout,
+};
+use crate::palette::terminal_palette;
+use crate::pane_frame::{PaneDrag, PaneFrame};
+use crate::prefs::{self, Prefs};
+use crate::remote::{RemoteWindow, SshFormAuth, SshFormData, expand_remote_tilde};
+use crate::search_model::{ContentFileRow, SearchMode, group_search_hits, hit_count};
+use crate::terminal_pane::{PaneEvent, TerminalPane};
+use crate::tool_panel::{
+    FilesGitData, FilesGitFile, FilesToolData, GitToolCommit, GitToolData, GitToolFile,
+    SearchToolData, ToolPanel,
+};
+use crate::ui::agent_icon::{
+    agent_icon as agent_identity_icon, session_icon as session_identity_icon,
+};
+use crate::ui::motion::{StatusMotion, reduced_motion, software_renderer};
+use crate::ui::password_toggle::PasswordToggle;
+use crate::ui::status::{self, Flags, Indicator, StatusTone};
+use crate::ui::status_mark::{StatusMarkSpec, StatusMarkView};
+use crate::updates::{self, UpdateCheck, UpdateDownload};
+use crate::window_close::window_close_message;
 
-/// Every SSH entry point (login form, startup restore, new tab/split) asks for
-/// the same initial terminal size and uses the same connect deadline, so the
-/// three flows cannot drift apart.
-pub(super) const SSH_TERMINAL_COLS: u16 = 110;
-pub(super) const SSH_TERMINAL_ROWS: u16 = 32;
-pub(super) const SSH_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-
-const TITLEBAR_HEIGHT: f32 = 30.0;
-const TITLEBAR_NAV_BUTTON: f32 = 30.0;
-const TITLEBAR_NAV_GAP: f32 = 4.0;
-/// A caption button's width, matching ELYTerminal's 46 px and Windows' own
-/// caption metrics; the three sit flush with no gap.
-const TITLEBAR_CAPTION_WIDTH: f32 = 46.0;
-/// A caption glyph's box and stroke: the lucide set ELYTerminal draws, whose
-/// 2 px stroke on a 24-unit box scales with the icon.
-const TITLEBAR_CAPTION_ICON: f32 = 14.0;
-const TITLEBAR_CAPTION_STROKE: f32 = 1.2;
-
-/// The mark shown before the app name. A 128 px PNG is downscaled into the
-/// titlebar's 16 px slot. It deliberately uses a bitmap: GPUI 0.2.2's embedded
-/// SVG path in `ImageSource::Image` skips the RGBA->BGRA conversion and would
-/// render the lime accent as teal.
-static TITLEBAR_LOGO: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
-    Arc::new(gpui::Image::from_bytes(
-        gpui::ImageFormat::Png,
+/// The product mark keeps its embedded colors; GPUI's monochrome SVG path
+/// would turn its opaque background into a solid text-colored block.
+static APP_LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
         include_bytes!("../assets/icon-titlebar.png").to_vec(),
     ))
 });
 
-const DOCK_RAIL_WIDTH: f32 = 46.0;
-/// Height of the window's top chrome: the terminal tab bar, the sidebar's
-/// WORKSPACE header, the editor's file tabs and the dock's path row. All four
-/// share this height so their bottom rules form one continuous line across
-/// the window.
-const TOP_BAR_HEIGHT: f32 = 34.0;
-/// Header of the sidebar's session section. It is one line of small text, not
-/// a kit row, so it is shorter than the workspace header.
-const SIDEBAR_SESSION_HEADER: f32 = 28.0;
-/// Grab area of the vertical splitter between the workspace and session
-/// sections. The visible seam is 1 px; the rest is a transparent hit area.
-const SIDEBAR_SECTION_SPLITTER: f32 = kit::splitter::HIT;
-/// Bottom control that switches between the full sidebar and its status rail.
-const SIDEBAR_TOGGLE_HEIGHT: f32 = 32.0;
-/// The workspace list never shrinks below three rows while the session list
-/// always keeps this much room, whatever the saved height says.
-const MIN_WORKSPACE_LIST: f32 = 96.0;
-const MIN_SESSION_PANEL: f32 = 120.0;
+// ---------------------------------------------------------------------------
+// Actions and shortcuts
+// ---------------------------------------------------------------------------
 
-/// Visible width of every splitter (sidebar, editor, dock). The drag handle is
-/// a wider transparent overlay so a 1px line stays easy to grab.
-const SPLITTER_WIDTH: f32 = kit::splitter::LINE;
-/// Transparent hit area of a sidebar/editor/dock splitter. It extends toward
-/// the panel being resized, which is painted before the handle. Matches
-/// elyterminal's resize handle so every seam is equally easy to catch.
-const SPLITTER_GRAB_WIDTH: f32 = kit::splitter::HIT;
-// Width the shell keeps when the editor or dock splitter is dragged. It is a
-// floor, not a preferred size: users can trade shell width for editor/diff
-// space down to this point.
-const MIN_TERMINAL_WIDTH: f32 = 160.0;
-// Painted geometry of the plain-text editor. The editor layout is intentionally
-// simple (one fixed-height row per line), so these constants are also what maps
-// a mouse position back to a line/column.
-const EDITOR_LINE_HEIGHT: f32 = 18.0;
-const EDITOR_PADDING: f32 = 8.0;
-const EDITOR_GUTTER: f32 = 44.0;
-const EDITOR_CHAR_WIDTH: f32 = 7.2;
+gpui_kit::actions!(
+    deck,
+    [
+        TogglePalette,
+        ToggleSettings,
+        NewTab,
+        CloseTab,
+        CopySelectedFile,
+        CutSelectedFile,
+        PasteSelectedFile,
+        UndoSelectedFile,
+        DeleteSelectedFile,
+        ToggleDock,
+        ToggleSidebar,
+        RefreshGit,
+        SaveFile,
+        ToggleMarkdownPreview,
+        SplitPaneLeft,
+        SplitPaneRight,
+        SplitPaneUp,
+        SplitPaneDown,
+        ClosePane,
+        FocusPreviousPane,
+        FocusNextPane,
+        ZoomTerminalIn,
+        ZoomTerminalOut,
+        ZoomTerminalReset
+    ]
+);
 
-// Row heights of the virtualised dock lists. A painted row and the empty
-// placeholder a `uniform_list` uses for an out-of-range index must share one
-// value, or the list measures item 0 at one height and paints the rest at
-// another. Both lists now take their height from the kit, which owns row
-// density (docs/THEMING.md §5.4); the editor/diff rows use
-// `EDITOR_LINE_HEIGHT`.
-const LIST_ROW_HEIGHT: f32 = kit::ROW_HEIGHT;
-
-struct PaneRuntime {
-    session: Arc<SessionHandle>,
-    view: Entity<TerminalView>,
-    /// The root shell's subscription to this view. It is held rather than
-    /// detached because "move host to a new window" hands the pane to another
-    /// `CobDeckApp`: the old root must drop its subscription before the new
-    /// root subscribes, or the moved pane would notify a dead window.
-    subscription: Option<gpui::Subscription>,
-    title: String,
-    kind: SessionKind,
-    cwd: Option<PathBuf>,
-    program: Option<String>,
-    args: Vec<String>,
-    ssh_control: Option<SshControl>,
-    /// Peer address resolved when this SSH pane connected, used by recents.
-    ssh_ip: Option<String>,
-    remote_fs: Option<RemoteFs>,
-    remote_root: Option<String>,
-    /// Whether this pane is on screen; the session stops building frames while
-    /// it is false. New panes start hidden so the first visibility sync always
-    /// sends the real state instead of assuming one.
-    visible: bool,
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-c", CopySelectedFile, Some("Tree")),
+        KeyBinding::new("ctrl-x", CutSelectedFile, Some("Tree")),
+        KeyBinding::new("ctrl-v", PasteSelectedFile, Some("Tree")),
+        KeyBinding::new("ctrl-z", UndoSelectedFile, Some("Tree")),
+        KeyBinding::new("delete", DeleteSelectedFile, Some("Tree")),
+        KeyBinding::new("ctrl-f", OpenFind, Some("Diff")),
+    ]);
+    cob_term_gpui::bind_terminal_keys(cx);
 }
 
-struct SpaceRuntime {
-    layout: Layout,
-    panes: HashMap<String, PaneRuntime>,
-    /// Open editor tabs are per workspace. They are kept in memory while the
-    /// user switches between spaces and mirrored to `workspace-state.json`.
-    editors: Vec<OpenFile>,
-    active_editor: usize,
-    /// Alt+Left/Right history. A jump recorded in one workspace must not try
-    /// to reopen that file under another workspace's root.
-    nav: NavigationHistory,
-}
-
-impl SpaceRuntime {
-    /// Move the active workspace's runtime out of the shell. Every field that
-    /// belongs to a workspace must be taken and installed together; a partial
-    /// swap is what let one workspace show another's panes or editors.
-    fn take_active(app: &mut CobDeckApp) -> Self {
-        let mut space = Self {
-            layout: std::mem::take(&mut app.layout),
-            panes: std::mem::take(&mut app.panes),
-            editors: std::mem::take(&mut app.editors),
-            active_editor: std::mem::take(&mut app.active_editor),
-            nav: std::mem::take(&mut app.nav),
-        };
-        // A workspace that leaves the screen must stop building frames;
-        // `sync_pane_visibility` shows its panes again when it returns.
-        space.hide_panes();
-        space
-    }
-
-    fn hide_panes(&mut self) {
-        for pane in self.panes.values_mut() {
-            pane.visible = false;
-            pane.session.set_visible(false);
-        }
-    }
-
-    fn install(self, app: &mut CobDeckApp) {
-        app.layout = self.layout;
-        app.panes = self.panes;
-        app.editors = self.editors;
-        app.active_editor = self.active_editor;
-        app.nav = self.nav;
-    }
-}
-
-/// The surface that currently owns the keyboard, in the same priority order
-/// as the key handler.
-///
-/// This is the only list of dialogs, menus and popups. Both the FILES key
-/// handling and the global shortcut dispatch are gated on
-/// [`CobDeckApp::keyboard_owner`]; adding a surface here automatically keeps
-/// keys from reaching the layout underneath it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum KeyboardOwner {
-    Layout,
-    AppCloseConfirm,
-    TerminalCloseConfirm,
-    NewTabInput,
-    SshDeleteConfirm,
-    SshPicker,
-    SshForm,
-    WorkspaceInput,
-    InlineFileEdit,
-    FileDialog,
-    WorkspaceCloseConfirm,
-    HostActionConfirm,
-    DiscardConfirm,
-    SettingsResetConfirm,
-    MoveConflictConfirm,
-    ContextMenu,
-    Palette,
-    Rename,
-    AgentExplain,
-    Settings,
-    CustomAgentForm,
-    StartupRemote,
-    SettingsDropdown,
-    BranchInput,
-    ShortcutRecording,
-}
-
-impl KeyboardOwner {
-    /// Whether a dialog, menu or popup owns the keyboard. `Layout` is the only
-    /// value that leaves global shortcuts and FILES keys active.
-    pub(super) fn is_modal(self) -> bool {
-        self != Self::Layout
-    }
-
-    /// Whether this surface paints a full-window scrim and therefore hides the
-    /// shell behind it.
-    ///
-    /// Only scrim-backed dialogs qualify. Context menus, the settings/branch
-    /// dropdowns and the inline rename field float over live content and must
-    /// keep it visible. The match is exhaustive on purpose: a new surface has
-    /// to choose a side instead of defaulting into the wrong one.
-    pub(super) fn covers_window(self) -> bool {
-        use KeyboardOwner::*;
-        match self {
-            Layout | ContextMenu | SettingsDropdown | BranchInput | InlineFileEdit => false,
-            AppCloseConfirm
-            | TerminalCloseConfirm
-            | NewTabInput
-            | SshDeleteConfirm
-            | SshPicker
-            | SshForm
-            | WorkspaceInput
-            | FileDialog
-            | WorkspaceCloseConfirm
-            | HostActionConfirm
-            | DiscardConfirm
-            | SettingsResetConfirm
-            | MoveConflictConfirm
-            | Palette
-            | Rename
-            | AgentExplain
-            | Settings
-            | CustomAgentForm
-            | StartupRemote
-            | ShortcutRecording => true,
-        }
-    }
-}
-
-/// The surfaces that can own the keyboard, in the order `capture_key` checks
-/// them.
-///
-/// Keeping the decision in a plain value makes the priority table testable:
-/// `CobDeckApp::keyboard_owner` only packs live state into these flags, and
-/// [`Self::owner`] is the one place that decides which surface wins when two
-/// are open at once. This must stay in sync with the early returns in
-/// `app/keys.rs`.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct ModalSurfaces {
-    pub startup_remote: bool,
-    pub app_close: bool,
-    pub terminal_close: bool,
-    pub palette: bool,
-    pub settings_reset: bool,
-    pub shortcut_recording: bool,
-    pub agent_explain: bool,
-    pub discard: bool,
-    pub move_conflict: bool,
-    pub workspace_close: bool,
-    pub host_action: bool,
-    pub new_tab_input: bool,
-    pub ssh_delete: bool,
-    pub ssh_picker: bool,
-    pub ssh_form: bool,
-    pub workspace_input: bool,
-    pub inline_file_edit: bool,
-    pub file_dialog: bool,
-    pub context_menu: bool,
-    pub custom_agent_form: bool,
-    pub rename: bool,
-    pub settings_dropdown: bool,
-    pub settings: bool,
-    pub branch_input: bool,
-}
-
-impl ModalSurfaces {
-    /// The surface that owns Escape and Enter right now.
-    ///
-    /// The palette is checked very early because it is a top-level overlay and
-    /// must keep Escape even when a dialog left stale state behind; the
-    /// startup remote restore and the app-close confirmation sit above even
-    /// that because they swallow every key until they are answered.
-    pub(super) fn owner(self) -> KeyboardOwner {
-        use KeyboardOwner::*;
-        if self.startup_remote {
-            StartupRemote
-        } else if self.app_close {
-            AppCloseConfirm
-        } else if self.terminal_close {
-            TerminalCloseConfirm
-        } else if self.palette {
-            Palette
-        } else if self.settings_reset {
-            SettingsResetConfirm
-        } else if self.shortcut_recording {
-            ShortcutRecording
-        } else if self.agent_explain {
-            AgentExplain
-        } else if self.discard {
-            DiscardConfirm
-        } else if self.move_conflict {
-            MoveConflictConfirm
-        } else if self.workspace_close {
-            WorkspaceCloseConfirm
-        } else if self.host_action {
-            HostActionConfirm
-        } else if self.new_tab_input {
-            NewTabInput
-        } else if self.ssh_delete {
-            SshDeleteConfirm
-        } else if self.ssh_picker {
-            SshPicker
-        } else if self.ssh_form {
-            SshForm
-        } else if self.workspace_input {
-            WorkspaceInput
-        } else if self.inline_file_edit {
-            InlineFileEdit
-        } else if self.file_dialog {
-            FileDialog
-        } else if self.context_menu {
-            ContextMenu
-        } else if self.custom_agent_form {
-            CustomAgentForm
-        } else if self.rename {
-            Rename
-        } else if self.settings_dropdown {
-            SettingsDropdown
-        } else if self.settings {
-            Settings
-        } else if self.branch_input {
-            BranchInput
-        } else {
-            Layout
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-struct WorkspaceEditorState {
-    #[serde(default)]
-    open: Vec<StoredEditor>,
-    #[serde(default)]
-    active: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-struct StoredEditor {
-    path: String,
-    #[serde(default)]
-    remote: bool,
-    #[serde(default)]
-    cursor: usize,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-struct WorkspaceStateStore {
-    #[serde(default)]
-    version: u32,
-    #[serde(default)]
-    workspaces: HashMap<String, WorkspaceEditorState>,
-}
-
-/// A dirty buffer written to `backups/` on exit.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct BackupEntry {
-    path: String,
-    text: String,
-    original: String,
-    #[serde(default)]
-    etag: String,
-    #[serde(default)]
-    mtime: u64,
-    #[serde(default)]
-    size: u64,
-    #[serde(default)]
-    cursor: usize,
-    #[serde(default)]
-    encoding: TextEncoding,
-    #[serde(default)]
-    eol: LineEnding,
-}
-
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-struct BackupFile {
-    #[serde(default)]
-    entries: Vec<BackupEntry>,
-}
-
-#[derive(Clone)]
-struct RemoteGit {
-    control: SshControl,
-    root: String,
-}
-
-/// The dock's file tree. A window is either local or remote, so one tree
-/// serves both backends; `FilesService` decides where its entries come from.
-#[derive(Default)]
-struct TreeState {
-    explorer: ExplorerState,
-    error: Option<String>,
-    loading: bool,
-    generation: u64,
-    /// Backend root the current tree was loaded from. It drops a tree that
-    /// belongs to a previous workspace and is part of the FILES row-model
-    /// cache key: two freshly reset trees report the same explorer revision,
-    /// so without this a switch could paint the previous workspace's rows.
-    root: Option<String>,
-    /// Directories whose listing hit the 2,000-entry cap. Their tail is not
-    /// in the tree, and the panel says so instead of silently truncating.
-    truncated_dirs: std::collections::HashSet<String>,
-}
-
-impl TreeState {
-    /// The single selected path; multi-selection is handled by the explorer
-    /// model, but rename/delete dialogs still require exactly one target.
-    fn selected_path(&self) -> Option<&str> {
-        self.explorer.single_selection()
-    }
-
-    /// Empty the tree for a new backend root.
-    ///
-    /// `generation` keeps counting up across workspaces: a listing dispatched
-    /// for the previous root carries its old generation and must be dropped
-    /// when it arrives (a fresh counter restarted at zero let it match), and a
-    /// new explorer starts its revision at zero again, so `root` is what tells
-    /// the FILES row-model cache that these rows belong to another workspace.
-    fn reset(&mut self, root: Option<String>) {
-        let generation = self.generation.wrapping_add(1);
-        *self = Self {
-            root,
-            generation,
-            ..Self::default()
-        };
-    }
-}
-
-fn explorer_node(entry: Entry) -> ExplorerNode {
-    let kind = match entry.kind {
-        EntryKind::File => ExplorerKind::File,
-        EntryKind::Dir => ExplorerKind::Dir,
-        EntryKind::Symlink => ExplorerKind::Symlink,
-        EntryKind::Other => ExplorerKind::Other,
-    };
-    let mut item = ExplorerEntry::new(entry.path, entry.name, kind);
-    item.mtime = entry.mtime;
-    item.has_children = entry.has_children;
-    ExplorerNode::new(item)
-}
-
-#[derive(Clone, Debug)]
-enum FileSearchHit {
-    File {
-        path: String,
-        name: String,
-    },
-    Content {
-        path: String,
-        line: usize,
-        preview: String,
-        start: usize,
-        end: usize,
-        context_before: Vec<String>,
-        context_after: Vec<String>,
-    },
-}
-
-impl FileSearchHit {
-    fn path(&self) -> &str {
-        match self {
-            Self::File { path, .. } | Self::Content { path, .. } => path,
-        }
-    }
-
-    fn line(&self) -> Option<usize> {
-        match self {
-            Self::File { .. } => None,
-            Self::Content { line, .. } => Some(*line),
-        }
-    }
-}
-
-/// Grouped rows of the SEARCH panel.
-///
-/// Grouping and flattening are O(results) with per-hit string work, so they are
-/// rebuilt only when the hits or the collapsed set change; a repaint reuses the
-/// previous model.
-#[derive(Default)]
-struct SearchRowsCache {
-    revision: u64,
-    valid: bool,
-    content_hits: usize,
-    groups: Rc<Vec<search::SearchGroup>>,
-    rows: Rc<Vec<search::SearchListRow>>,
-    /// Per-result display strings, in the same order as `results`.
-    hits: Rc<Vec<search::SearchHitText>>,
-}
-
-/// Everything that decides whether the SEARCH panel must restart its walk.
-///
-/// Compared field by field against the live inputs (borrowed), so a frame with
-/// unchanged inputs allocates nothing; the owned copy is only written when the
-/// search actually restarts.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileSearchSignature {
-    query: String,
-    include: String,
-    exclude: String,
-    options: FileSearchOptionsKey,
-}
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileSearchOptionsKey {
-    case_sensitive: bool,
-    whole_word: bool,
-    regex: bool,
-    preserve_case: bool,
-    smart_case: bool,
-    multiline: bool,
-    context_lines: usize,
-    max_results: usize,
-}
-
-struct FileSearchState {
-    input: Entity<TextField>,
-    replace: Entity<TextField>,
-    include: Entity<TextField>,
-    exclude: Entity<TextField>,
-    replace_open: bool,
-    options_open: bool,
-    case_sensitive: bool,
-    whole_word: bool,
-    regex: bool,
-    preserve_case: bool,
-    smart_case: bool,
-    multiline: bool,
-    context_lines: usize,
-    max_results: usize,
-    /// Last started query.
-    query: String,
-    /// Inputs plus option toggles the running search was started for. `None`
-    /// forces the next sync to restart.
-    signature: Option<FileSearchSignature>,
-    /// Cancel flag of the walk that signature started. A new query flips it so
-    /// the old traversal stops between entries instead of running to its
-    /// timeout.
-    cancel: Option<cob_fs::Cancellation>,
-    /// Root/transport the current results belong to, so switching workspace or
-    /// SSH pane cannot show stale hits from another tree.
-    context: String,
-    results: Vec<FileSearchHit>,
-    /// Bumped whenever `results` or `collapsed_files` change, so the render
-    /// path can reuse the grouped row model instead of rebuilding it.
-    view_revision: u64,
-    index: usize,
-    busy: bool,
-    error: Option<String>,
-    notice: Option<String>,
-    truncated: bool,
-    timed_out: bool,
-    generation: u64,
-    /// Files whose match list is folded in the grouped SEARCH view.
-    collapsed_files: HashSet<String>,
-    /// A Replace All batch that can be rolled back from the notice row.
-    replace_undo: Option<ReplaceUndoBatch>,
-}
-
-#[derive(Clone, Debug)]
-struct ReplaceUndoBatch {
-    remote: bool,
-    /// Previous on-disk content for every file the batch touched.
-    entries: Vec<ReplaceUndoEntry>,
-}
-
-#[derive(Clone, Debug)]
-struct ReplaceUndoEntry {
-    path: String,
-    text: String,
-    encoding: TextEncoding,
-    eol: LineEnding,
-}
-
-/// A discard waiting for the confirmation dialog: discarding work-tree changes
-/// is irreversible, so the ↺ buttons only open the dialog.
-#[derive(Clone)]
-struct PendingDiscard {
-    /// Files the confirmation will discard. A file row passes one path; a
-    /// folder row passes every changed file under it.
-    paths: Vec<String>,
-    /// What the dialog names: the file path, or the folder prefix.
-    label: String,
-    /// `true` when the entries came from the staged list: unstage them as well.
-    staged: bool,
-}
-
-/// A tab or pane close waiting for the user to acknowledge that terminal
-/// processes will be terminated.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PendingTerminalClose {
-    target: TerminalCloseTarget,
-    title: String,
-    running_panes: usize,
-    running_processes: usize,
-    agent_names: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum TerminalCloseTarget {
-    Tab(String),
-    Tabs {
-        tab_ids: Vec<String>,
-        /// The right-clicked tab is brought back into focus after a scope
-        /// close; `None` for Close all.
-        activate_after: Option<String>,
-    },
-    Pane(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TabCloseScope {
-    This,
-    Others,
-    Right,
-    Left,
-    All,
-}
-
-/// The state of the editor's find/replace bar.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FindOption {
-    Case,
-    Word,
-    Regex,
-    PreserveCase,
-}
-
-struct FindState {
-    open: bool,
-    /// The replace row is visible under the find row.
-    replace_open: bool,
-    query: Entity<TextField>,
-    replacement: Entity<TextField>,
-    case_sensitive: bool,
-    whole_word: bool,
-    regex: bool,
-    preserve_case: bool,
-    /// Byte ranges of the current matches in the active buffer.
-    matches: Vec<Range<usize>>,
-    /// Why the pattern could not be compiled, shown in place of a match count.
-    error: Option<String>,
-    /// Which match is highlighted and targeted by replace.
-    index: Option<usize>,
-    /// How many occurrences the last Replace All changed, shown until the
-    /// query or document changes again.
-    replaced: Option<usize>,
-    /// What `matches` was computed for; a mismatch means it must be rescanned.
-    signature: Option<FindSignature>,
-    /// Diff-side matches, in visible row order, when the active tab is a
-    /// side-by-side diff. `matches` stays empty for a diff so the editor's
-    /// per-line highlighter never reads a range from another target.
-    diff_matches: Vec<DiffFindMatch>,
-    /// Per-line ranges for painting a diff side, keyed by `(side, line)`.
-    diff_lines: HashMap<(DiffSide, usize), Vec<Range<usize>>>,
-    diff_signature: Option<DiffFindSignature>,
-}
-
-#[derive(Clone, PartialEq)]
-struct FindSignature {
-    path: String,
-    version: u64,
-    len: usize,
-    query: String,
-    case_sensitive: bool,
-    whole_word: bool,
-    regex: bool,
-    preserve_case: bool,
-}
-
-/// The byte range an IME composition currently owns, tagged with the buffer
-/// state it was written into.
-///
-/// One composition arrives as several updates, each replacing the previous
-/// range, and Windows ends it with a message gpui-fast does not forward to
-/// `InputHandler::unmark_text`. The mark can therefore outlive the text it
-/// describes: a tab switch, a reload from disk or an edit between two updates
-/// would leave the range pointing into unrelated characters. Every read checks
-/// `tab` and `version` and drops a mark that no longer matches, instead of
-/// writing the composition over whatever now sits at those offsets.
-#[derive(Debug)]
-struct EditorImeMark {
-    /// `OpenFile::id` of the tab the range belongs to.
-    tab: u64,
-    /// `OpenFile::version` after the update that produced the range.
-    version: u64,
-    range: Range<usize>,
-}
-
-impl EditorImeMark {
-    fn new(file: &OpenFile, range: Range<usize>) -> Self {
-        Self {
-            tab: file.id,
-            version: file.version,
-            range,
-        }
-    }
-
-    /// The marked range, if `file` is still the buffer state it was recorded
-    /// against.
-    fn range_in(&self, file: &OpenFile) -> Option<Range<usize>> {
-        (self.tab == file.id && self.version == file.version).then(|| self.range.clone())
-    }
-}
-
-#[derive(Clone, Debug)]
-struct FileClipboard {
-    paths: Vec<String>,
-    cut: bool,
-    remote: bool,
-}
-
-struct FileDialog {
-    /// One entry for a row-menu/shortcut delete, several when the FILES
-    /// selection has more than one row.
-    paths: Vec<String>,
-    remote: bool,
-    busy: bool,
-    /// Local delete: the host can reach the system trash. The modal promises a
-    /// restore only in that case, because a sandboxed host permanently deletes.
-    recyclable: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum InlineFileAction {
-    NewFile,
-    NewDir,
-    Rename { path: String },
-}
-
-/// Inline create/rename box rendered inside the FILES tree, replacing the
-/// modal path input. Delete keeps the confirmation dialog.
-struct InlineFileEdit {
-    /// Distinguishes a reopened editor from an older async operation.
-    generation: u64,
-    action: InlineFileAction,
-    input: Entity<TextField>,
-    remote: bool,
-    parent: String,
-    /// Row after which a new-file box is inserted. `None` puts it at the top.
-    anchor: Option<String>,
-    error: Option<String>,
-    busy: bool,
-    /// Set after a focus-loss auto-commit so an invalid name is not retried
-    /// on every frame; cleared when the field is focused again.
-    auto_commit_attempted: bool,
-}
-
-struct CustomAgentForm {
-    id: Entity<TextField>,
-    name: Entity<TextField>,
-    bin: Entity<TextField>,
-    args: Entity<TextField>,
-    error: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DockTab {
+pub(crate) enum ToolKind {
     Files,
     Search,
     Git,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SettingsTab {
-    Appearance,
-    Terminal,
-    Editor,
-    Remote,
-    Agents,
-    Shortcuts,
-    About,
-}
+impl ToolKind {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Files => "FILES",
+            Self::Search => "SEARCH",
+            Self::Git => "GIT",
+        }
+    }
 
-/// The settings-page select whose menu is open. Only one can be open at a
-/// time, so a second toggle cannot leave two floating menus on screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SettingsDropdown {
-    Language,
-    Theme,
-    CodeFont,
-    UiFont,
-    AutoSave,
-    SshIdleTimeout,
-    TerminalSelection,
-    TerminalRightClick,
-    TerminalMiddleClick,
-}
+    pub(crate) fn icon(self) -> IconName {
+        match self {
+            Self::Files => IconName::Folder,
+            Self::Search => IconName::Search,
+            Self::Git => IconName::GitBranch,
+        }
+    }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SettingsToggle {
-    WindowMaterial,
-    WindowBlur,
-    ClearAcrylic,
-    FrostedPanes,
-    FrostedEditor,
-    MultiHostWindow,
-    EditorDrawer,
-    NavigationArrows,
-}
+    pub(crate) fn panel_name(self) -> &'static str {
+        match self {
+            Self::Files => "cobdeck-files",
+            Self::Search => "cobdeck-search",
+            Self::Git => "cobdeck-git",
+        }
+    }
 
-/// Restore-default actions that ask for confirmation first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SettingsReset {
-    Shortcuts,
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Files => 0,
+            Self::Search => 1,
+            Self::Git => 2,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GitRemote {
-    Fetch,
-    Pull,
-    Push,
-}
-
-#[derive(Clone, Debug)]
-struct ConflictState {
-    current_etag: String,
-    mtime: u64,
-    size: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-struct StoredPane {
-    title: String,
-    local: bool,
-    cwd: Option<PathBuf>,
-    program: Option<String>,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    ssh: Option<StoredSsh>,
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-struct StoredSsh {
-    host: String,
-    port: u16,
-    user: String,
-    key_path: PathBuf,
-    accept_unknown_host_key: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-struct StoredSpace {
-    layout: Layout,
-    panes: HashMap<String, StoredPane>,
-}
-
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-struct LayoutStore {
-    #[serde(default)]
-    version: u32,
-    #[serde(default)]
-    spaces: HashMap<String, StoredSpace>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PaletteCommand {
-    NewLocalWindow,
-    NewWorkspace,
-    NewShell,
+enum Cmd {
+    NewTab,
+    CloseTab,
+    NextTab,
+    PrevTab,
+    SplitLeft,
     SplitRight,
+    SplitUp,
     SplitDown,
-    ToggleFiles,
-    Git,
+    ClosePane,
+    TogglePaneZoom,
+    OpenPaneWorkspace,
+    FocusPreviousPane,
+    FocusNextPane,
+    ToggleDock,
+    ToggleSidebar,
+    Settings,
+    AddWorkspace,
+    NewLocalWindow,
     ConnectSsh,
-    RefreshAgents,
-    ExplainAgent,
+    Refresh,
+}
+
+const COMMANDS: &[Cmd] = &[
+    Cmd::NewTab,
+    Cmd::CloseTab,
+    Cmd::NextTab,
+    Cmd::PrevTab,
+    Cmd::SplitRight,
+    Cmd::SplitDown,
+    Cmd::ClosePane,
+    Cmd::TogglePaneZoom,
+    Cmd::OpenPaneWorkspace,
+    Cmd::FocusPreviousPane,
+    Cmd::FocusNextPane,
+    Cmd::ToggleDock,
+    Cmd::ToggleSidebar,
+    Cmd::Settings,
+    Cmd::AddWorkspace,
+    Cmd::NewLocalWindow,
+    Cmd::ConnectSsh,
+    Cmd::Refresh,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteGroup {
+    Terminal,
+    Workspace,
+    View,
+    Connections,
     Settings,
 }
 
-#[derive(Clone, Debug)]
-enum PaletteItem {
-    Command {
-        command: PaletteCommand,
-        label: String,
-        detail: String,
-    },
-    File {
-        path: String,
-        line: Option<usize>,
-    },
-    Content {
-        path: String,
-        line: usize,
-        column: usize,
-        preview: String,
-    },
-}
+const PALETTE_GROUPS: &[PaletteGroup] = &[
+    PaletteGroup::Terminal,
+    PaletteGroup::Workspace,
+    PaletteGroup::View,
+    PaletteGroup::Connections,
+    PaletteGroup::Settings,
+];
 
-impl PaletteItem {
-    fn label(&self) -> String {
+impl PaletteGroup {
+    fn label(self) -> String {
         match self {
-            Self::Command { label, .. } => label.clone(),
-            Self::File { path, .. } => path.clone(),
-            Self::Content {
-                path, line, column, ..
-            } => format!("{path}:{line}:{column}"),
+            Self::Terminal => tr("终端"),
+            Self::Workspace => tr("工作区"),
+            Self::View => tr("界面"),
+            Self::Connections => tr("连接"),
+            Self::Settings => tr("设置"),
         }
     }
 
-    fn detail(&self) -> String {
+    fn commands(self) -> &'static [Cmd] {
         match self {
-            Self::Command { detail, .. } => detail.clone(),
-            Self::File { .. } => "file".to_string(),
-            Self::Content { preview, .. } => preview.clone(),
+            Self::Terminal => &[
+                Cmd::NewTab,
+                Cmd::CloseTab,
+                Cmd::NextTab,
+                Cmd::PrevTab,
+                Cmd::SplitRight,
+                Cmd::SplitDown,
+                Cmd::ClosePane,
+                Cmd::TogglePaneZoom,
+                Cmd::FocusPreviousPane,
+                Cmd::FocusNextPane,
+            ],
+            Self::Workspace => &[
+                Cmd::AddWorkspace,
+                Cmd::OpenPaneWorkspace,
+                Cmd::NewLocalWindow,
+            ],
+            Self::View => &[Cmd::ToggleDock, Cmd::ToggleSidebar, Cmd::Refresh],
+            Self::Connections => &[Cmd::ConnectSsh],
+            Self::Settings => &[Cmd::Settings],
         }
     }
 }
 
-struct SshForm {
-    host: Entity<TextField>,
-    port: Entity<TextField>,
-    user: Entity<TextField>,
-    password: Entity<TextField>,
-    key_path: Entity<TextField>,
-    one_key_label: Entity<TextField>,
-    use_key: bool,
-    use_one_key: bool,
-    selected_one_key: Option<String>,
-    one_key_picker_open: bool,
-    save_as_one_key: bool,
-    trust_new: bool,
-    error: Option<String>,
-    busy: bool,
-    /// Bumped when the form is cancelled. A connection that finishes after
-    /// that no longer opens a window.
-    generation: u64,
+fn command_shortcut_action(cmd: Cmd) -> Option<&'static str> {
+    Some(match cmd {
+        Cmd::NewTab => "new_tab",
+        Cmd::CloseTab => "close_tab",
+        Cmd::NextTab => "next_tab",
+        Cmd::PrevTab => "prev_tab",
+        Cmd::SplitLeft => "split_left",
+        Cmd::SplitRight => "split_right",
+        Cmd::SplitUp => "split_up",
+        Cmd::SplitDown => "split_down",
+        Cmd::ClosePane => "close_pane",
+        Cmd::TogglePaneZoom => "toggle_pane_zoom",
+        Cmd::OpenPaneWorkspace => "open_pane_workspace",
+        Cmd::FocusPreviousPane => "focus_prev_pane",
+        Cmd::FocusNextPane => "focus_next_pane",
+        Cmd::ToggleDock => "toggle_dock",
+        Cmd::ToggleSidebar => "toggle_sidebar",
+        Cmd::Settings => "settings",
+        Cmd::Refresh => "refresh",
+        Cmd::AddWorkspace | Cmd::NewLocalWindow | Cmd::ConnectSsh => return None,
+    })
 }
 
-/// One SSH host bound to one window. A remote window never contains local
-/// panes and a local window never contains SSH panes: connecting pops a new
-/// window, like VS Code's remote windows. The auth material stays in memory
-/// (`SshConfig` redacts it in `Debug`) so every tab can open its own SSH
-/// connection and keep per-pane agent probing exact.
-pub(super) struct RemoteWindow {
-    pub(super) host: String,
-    pub(super) port: u16,
-    pub(super) user: String,
-    /// Directory the login shell reported (`pwd`). Used as the first
-    /// workspace root and as the `~` base in the remote folder picker.
-    pub(super) home: String,
-    /// Login shell basename (`bash`, `fish`, `zsh`, …), shown in pane headers
-    /// instead of repeating the host name.
-    pub(super) shell: String,
-    /// The first connection's control channel. Kept for folder lookups and
-    /// validation while a newly switched workspace is still opening its first
-    /// tab.
-    pub(super) control: SshControl,
-    pub(super) config: SshConfig,
-}
-
-impl RemoteWindow {
-    pub(super) fn identity(&self) -> HostIdentity {
-        HostIdentity::new(&self.user, &self.host, self.port)
-    }
-}
-
-/// Stable identity of one SSH host inside a (possibly multi-host) window.
-///
-/// The registry key always includes the port: `me@10.0.0.1:22` and
-/// `me@10.0.0.1:2222` are different machines. Two hosts with the same address
-/// and different users are different hosts too, because credentials and the
-/// login shell differ.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct HostIdentity {
-    pub(super) user: String,
-    pub(super) host: String,
-    pub(super) port: u16,
-}
-
-impl HostIdentity {
-    pub(super) fn new(user: impl Into<String>, host: impl Into<String>, port: u16) -> Self {
-        Self {
-            user: user.into(),
-            host: host.into(),
-            port,
-        }
-    }
-
-    pub(super) fn id(&self) -> String {
-        format!("{}@{}:{}", self.user, self.host, self.port)
-    }
-
-    /// `user@host:port`, used in tooltips and confirmations.
-    pub(super) fn label(&self) -> String {
-        format!("{}@{}", self.user, self.host)
-    }
-
-    /// The address the host row paints: `10.0.0.24`, or `10.0.0.24:2222`
-    /// when the port is not the default.
-    pub(super) fn address(&self) -> String {
-        if self.port == 22 {
-            self.host.clone()
-        } else {
-            format!("{}:{}", self.host, self.port)
-        }
-    }
-
-    pub(super) fn ref_json(&self) -> HostRef {
-        HostRef {
-            user: self.user.clone(),
-            host: self.host.clone(),
-            port: self.port,
-        }
-    }
-}
-
-/// One host in `last-session.json`. Serialized without the registry key so a
-/// reader can rebuild the identity from its parts.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct HostRef {
-    pub user: String,
-    pub host: String,
-    pub port: u16,
-}
-
-impl HostRef {
-    pub(super) fn identity(&self) -> HostIdentity {
-        HostIdentity::new(&self.user, &self.host, self.port)
-    }
-}
-
-/// Connection lifecycle of one host in a remote window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HostConnection {
-    Connected,
-    Disconnected,
-    Connecting,
-    Failed,
-}
-
-impl HostConnection {
-    pub(super) fn is_connected(self) -> bool {
-        matches!(self, Self::Connected)
-    }
-}
-
-/// Everything a window remembers for one host that is not the active host.
-///
-/// The active host's copies live in the flat `CobDeckApp` fields, exactly as
-/// they did in a single-host window. Switching hosts takes this whole struct
-/// out and installs the next host's, so every existing code path keeps reading
-/// `self.workspaces`, `self.spaces`, `self.state_path`, … unchanged.
-struct HostState {
-    /// Connection material. `None` while the host is disconnected: the control
-    /// channel is dropped, but the workspaces and layouts stay in memory.
-    remote: Option<RemoteWindow>,
-    state_path: PathBuf,
-    workspaces: WorkspaceSet,
-    workspaces_baseline: WorkspaceSet,
-    stored_layouts: LayoutStore,
-    layouts_flushed: LayoutStore,
-    spaces: HashMap<String, SpaceRuntime>,
-    workspace_states: WorkspaceStateStore,
-    workspace_states_saved: WorkspaceStateStore,
-    workspace_state_path: PathBuf,
-    command_history: Arc<CommandHistoryStore>,
-    remote_history_imported: bool,
-    remote_agents: Vec<AgentView>,
-    remote_agents_root: Option<String>,
-    remote_agents_signature: u64,
-}
-
-/// A host in the window's registry while another host is active.
-pub(crate) struct HostSlot {
-    identity: HostIdentity,
-    connection: HostConnection,
-    /// Last connection failure, shown in the row's tooltip until a retry.
-    error: Option<String>,
-    /// Whether this window ever had live panes for the host. A never-connected
-    /// row shows only `offline · N workspaces`; a host that disconnected after
-    /// being used keeps its greyed-out workspace rows.
-    ever_connected: bool,
-    state: HostState,
-}
-
-/// What the sidebar asked to happen once a host finishes connecting.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum HostRequest {
-    /// Only reconnect/activate; the connection opens the host's workspace.
-    Activate,
-    /// Open the remote folder picker on the connected host. A group id means
-    /// the new workspace joins that group once it exists.
-    NewWorkspace { group: Option<String> },
-    /// Activate this workspace after the connection lands.
-    OpenWorkspace(String),
-}
-
-/// A per-workspace action whose target host is not necessarily the active one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PendingWorkspaceClose {
-    /// `None` for a local window; the active host's id otherwise.
-    host: Option<String>,
-    id: String,
-}
-
-/// A host menu action that must be confirmed first.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PendingHostAction {
-    Disconnect(String),
-    CloseAll(String),
-    PopOut(String),
-}
-
-/// One host row of the workspace tree, with its workspaces aggregated.
-struct HostSummary {
-    identity: HostIdentity,
-    connection: HostConnection,
-    active: bool,
-    collapsed: bool,
-    ever_connected: bool,
-    attention: usize,
-    /// Aggregate colour: Danger > Warn > Muted, exactly like a workspace row.
-    tone: theme::Tone,
-    /// Flat member list in paint order, for the totals and the collapsed rail.
-    workspaces: Vec<WorkspaceSummary>,
-    /// The grouped tree the sidebar paints.
-    nodes: Vec<WorkspaceNode>,
-}
-
-/// One top-level row of the workspace list: a workspace or a group.
-#[derive(Clone, Debug)]
-enum WorkspaceNode {
-    Workspace(WorkspaceSummary),
-    Group(WorkspaceGroupSummary),
-}
-
-/// A group row with its members aggregated. A group has no agent of its own,
-/// so its dot is the worst member tone (Danger > Success > Warn > Muted).
-#[derive(Clone, Debug)]
-struct WorkspaceGroupSummary {
-    id: String,
-    name: String,
-    collapsed: bool,
-    attention: usize,
-    tone: theme::Tone,
-    members: Vec<WorkspaceSummary>,
-}
-
-/// State of the remote folder picker shown by the add-workspace dialog.
-#[derive(Default)]
-struct RemotePickerState {
-    /// Last text field value that was listed, to avoid a request per frame.
-    query: String,
-    generation: u64,
-    loading: bool,
-    validating: bool,
-    dirs: Vec<RemoteDirEntry>,
-    error: Option<String>,
-}
-
-/// The mode of the last active window, written to `last-session.json` and
-/// replayed on the next launch. Remote restore reconnects with the saved
-/// session credentials and opens the host's last active workspace.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum LastSession {
-    Local,
-    Remote {
-        user: String,
-        host: String,
-        port: u16,
-        /// Every host this window had, including the active one. Written by
-        /// multi-host windows only; a v1 file omits it and restores the single
-        /// host in `user`/`host`/`port`.
-        #[serde(default)]
-        hosts: Vec<HostRef>,
-    },
-}
-
-/// A remote window that is being restored at startup. While this is present
-/// the window shows a full-screen "restoring" overlay instead of local tabs.
-#[derive(Clone)]
-struct StartupRemote {
-    user: String,
-    host: String,
-    port: u16,
-    /// The other hosts the saved window had. They are registered as
-    /// disconnected rows and connect only when the user picks them.
-    hosts: Vec<HostIdentity>,
-}
-
-#[derive(Clone, Debug)]
-enum RenameTarget {
-    Tab(String),
-    Pane(String),
-    /// `host` is `None` in a local window and `Some` for a host workspace.
-    WorkspaceTag {
-        host: Option<String>,
-        id: String,
-    },
-    /// Rename a group row. `host` has the same `None`-means-local meaning.
-    GroupName {
-        host: Option<String>,
-        id: String,
-    },
-}
-
-struct RenameState {
-    target: RenameTarget,
-    input: Entity<TextField>,
-}
-
-#[derive(Clone, Debug)]
-enum ContextMenuTarget {
-    Tab(String),
-    /// Right click on a workspace row. `host` is `None` in a local window and
-    /// `Some` when the row belongs to a host in a multi-host window.
-    Workspace {
-        host: Option<String>,
-        id: String,
-    },
-    /// Right click on a session row. `workspace_id` identifies the row's
-    /// workspace, which is not necessarily the active one while the SESSIONS
-    /// section shows every workspace.
-    Session {
-        workspace_id: String,
-        tab_id: String,
-        pane_id: String,
-    },
-    /// Right click on the blank part of the SESSIONS list: switch between
-    /// showing the active workspace's sessions and the whole host's.
-    SessionArea,
-    /// Right click on a group row. `host` is `None` in a local window.
-    Group {
-        host: Option<String>,
-        id: String,
-    },
-    /// Right click on the empty part of the workspace list (or its header
-    /// `+`): new window, workspace and SSH entries.
-    WorkspaceArea,
-    /// Right click on a host row.
-    Host(String),
-    /// The `?` button in the session header explains the status dot colours.
-    AgentStatusLegend,
-    /// Right click on an editor tab. The path identifies the tab because its
-    /// index shifts when other tabs close.
-    EditorTab(String),
-    /// The open-editors list at the right end of the editor tab row.
-    EditorTabList,
-    Pane {
-        tab_id: String,
-        pane_id: String,
-    },
-    /// Right click on the workspace path above the FILES tree.
-    FilesHeader,
-    Files {
-        remote: bool,
-        /// The row that was right-clicked, if any. Used as the paste target.
-        target: Option<String>,
-    },
-    GitCommit,
-    /// The `⋯` dropdown in the GIT panel header: fetch, pull, push, stash.
-    GitActions,
-    GitResource {
-        section: ScmSectionKind,
-        path: String,
-    },
-}
-
-struct ContextMenuState {
-    x: f32,
-    y: f32,
-    target: ContextMenuTarget,
-    /// Keyboard-highlighted row. `None` until an arrow key is pressed, so the
-    /// mouse-only path paints exactly as before.
-    selected: Option<usize>,
-}
-
-/// One row of the context menu, captured while the menu is built so the
-/// keyboard handler can run the same action a mouse click would.
-struct ContextMenuAction {
-    enabled: bool,
-    run: Rc<dyn Fn(&mut CobDeckApp, &mut Window, &mut Context<CobDeckApp>)>,
-}
-
-/// A move that would overwrite existing entries. Copy conflicts auto-rename;
-/// moves ask first, matching VS Code's drag-and-drop behavior.
-#[derive(Clone, Debug)]
-struct PendingMoveConflict {
-    clipboard: FileClipboard,
-    target_dir: String,
-    clear_cut: bool,
-    /// The conflict came from an SFTP listing; overwrite deletes the remote
-    /// target permanently instead of moving it to a recycle bin.
-    remote: bool,
-}
-
-/// One navigable row of the workspace tree. The order must match what the
-/// sidebar paints, because `kit::RowNav` indexes this list.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum SidebarRow {
-    Host(String),
-    /// A group row, collapsed or expanded. Its members are separate rows
-    /// directly after it while it is expanded.
-    Group {
-        /// `None` in a local window.
-        host: Option<String>,
-        id: String,
-    },
-    Workspace {
-        /// `None` in a local window.
-        host: Option<String>,
-        id: String,
-    },
-}
-
-struct SidebarSession {
-    workspace_id: String,
-    tab_id: String,
-    pane_id: String,
-    title: String,
-    /// 1-based position of the session's tab in the workspace. Split panes of
-    /// one tab share it; the sidebar uses it to distinguish their rows.
-    tab_index: usize,
-    status: SessionStatus,
-    /// The agent finished while this pane was not on screen. Green is reserved
-    /// for this unread result; ordinary idle sessions use a neutral dot.
-    finished_unread: bool,
-    active: bool,
-    /// Agent name and brand colour, shown as a badge when `title` is the
-    /// session topic rather than the agent name itself. The colour comes from
-    /// the `cob-agent` catalogue, not the theme, so it is deliberately carried
-    /// as RGB instead of a `Tone`.
-    agent_tag: Option<(String, u32)>,
-}
-
-/// What the workspace list needs from one workspace, aggregated over its
-/// sessions. Both sidebar forms paint one dot by priority (Danger > Success >
-/// Warn > Muted); the expanded row also shows the attention count, or the
-/// session total when nothing needs attention. The session section never
-/// affects another workspace's row.
-#[derive(Clone, Debug)]
-struct WorkspaceSummary {
-    id: String,
-    /// Waiting + blocked + error sessions. Only these raise a capsule.
-    attention: usize,
-    total: usize,
-    /// Aggregate colour: Danger (needs input/blocked) > Success (finished,
-    /// results ready) > Warn (working or thinking) > Muted. Selection is a
-    /// row background, never this colour.
-    tone: theme::Tone,
-}
-
-/// Per-status counters used to aggregate a workspace row. Kept separate from
-/// `SessionStatus` so the precedence rule has one testable home.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct StatusTally {
-    total: usize,
-    waiting: usize,
-    blocked: usize,
-    working: usize,
-    finished: usize,
-}
-
-impl StatusTally {
-    fn add(&mut self, status: SessionStatus) {
-        self.total += 1;
-        match status {
-            SessionStatus::Waiting => self.waiting += 1,
-            // An error needs the same attention as a blocked agent and is the
-            // most severe thing a workspace row can show.
-            SessionStatus::Blocked | SessionStatus::Error => self.blocked += 1,
-            SessionStatus::Working | SessionStatus::Thinking => self.working += 1,
-            SessionStatus::Starting
-            | SessionStatus::Unknown
-            | SessionStatus::Idle
-            | SessionStatus::Exited => {}
-        }
-    }
-
-    /// Count an agent pane whose last turn ended and whose result the UI has
-    /// not acknowledged yet. Orthogonal to `add`: the pane is also counted in
-    /// its current (Idle) status bucket, which contributes no other number.
-    fn add_finished(&mut self) {
-        self.finished += 1;
-    }
-
-    fn attention(self) -> usize {
-        self.waiting + self.blocked
-    }
-
-    fn tone(self) -> theme::Tone {
-        // A finished-unread result outranks a working pane: the result is
-        // waiting to be read, while working needs nothing from the user yet.
-        if self.blocked > 0 || self.waiting > 0 {
-            theme::Tone::Danger
-        } else if self.finished > 0 {
-            theme::Tone::Success
-        } else if self.working > 0 {
-            theme::Tone::Warn
-        } else {
-            theme::Tone::Muted
-        }
-    }
-}
-
-/// A decoration painted before the file name: a one-letter badge with its
-/// semantic tone and an optional hover tooltip (full Git status, path, rename
-/// source). The tone is resolved to a colour at paint time, so a badge in a
-/// cached row model survives a theme switch.
-#[derive(Clone)]
-struct FileBadge {
-    label: String,
-    tone: theme::Tone,
-    /// A directory badge that aggregates its descendants; painted dimmed so it
-    /// reads as inherited rather than tracked for the directory itself.
-    inherited: bool,
-    tooltip: Option<String>,
-}
-
-/// Inputs of [`CobDeckApp::build_file_rows`] that are not part of
-/// `ExplorerState`. Two edits with the same placement produce the same rows,
-/// so the text field entity itself is deliberately not part of the key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct InlineRowsKey {
-    remote: bool,
-    parent: String,
-    anchor: Option<String>,
-    /// 0 = new file, 1 = new directory, 2 = rename.
-    action: u8,
-    rename_path: String,
-}
-
-/// Everything the flattened FILES row model is built from. Any new input read
-/// by `build_file_rows` must be added here, or the dock keeps painting a stale
-/// model.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileRowsKey {
-    remote: bool,
-    root: String,
-    explorer_revision: u64,
-    git_status_revision: u64,
-    language: Language,
-    inline: Option<InlineRowsKey>,
-}
-
-#[derive(Clone)]
-enum FileListRow {
-    InlineNew {
-        parent: String,
-        directory: bool,
-        ignored: bool,
-    },
-    Tree {
-        /// Shared, so the four closures that need the path (click, context
-        /// menu, nested disclosure, drop target) bump a refcount instead of
-        /// copying the path — and copying it again is what a repaint used to
-        /// do for every visible row.
-        path: SharedString,
-        name: String,
-        depth: usize,
-        kind: ExplorerKind,
-        expanded: bool,
-        has_error: bool,
-        has_nested: bool,
-        badge: Option<FileBadge>,
-        ignored: bool,
-        editing: bool,
-        ordered: Rc<Vec<String>>,
-    },
-}
-
-/// The selection snapshot every FILES row painted in one frame shares.
-///
-/// Selection used to be baked into the row model, so a click or an arrow key
-/// rebuilt the whole flatten. Rows now resolve `selected` and build their drag
-/// payload from this snapshot, which is rebuilt only when the selection, the
-/// root or the backend actually changes.
-#[derive(Clone)]
-struct FilesSelection {
-    remote: bool,
-    revision: u64,
-    root: Rc<String>,
-    paths: Rc<Vec<String>>,
-    label: Option<String>,
-}
-
-enum GitTreeRow<'a> {
-    Dir {
-        depth: usize,
-        name: String,
-        key: String,
-        path_prefix: String,
-        count: usize,
-        collapsed: bool,
-    },
-    File {
-        depth: usize,
-        name: String,
-        file: &'a GitFile,
-    },
-}
-
-/// One row of the virtualized SCM list. Keeping the rows owned (paths instead
-/// of `&GitFile`) lets the list render only the visible slice; the old code
-/// built an element for every changed path on every frame, which made resizing
-/// the editor janky in a repository with thousands of changes.
-enum GitPanelRow {
-    Section {
-        kind: ScmSectionKind,
-        count: usize,
-        empty: bool,
-        open: bool,
-    },
-    Empty,
-    Folder {
-        section: ScmSectionKind,
-        depth: usize,
-        name: String,
-        key: String,
-        path_prefix: String,
-        count: usize,
-        collapsed: bool,
-        ordered: Rc<Vec<String>>,
-    },
-    File {
-        section: ScmSectionKind,
-        depth: usize,
-        name: String,
-        /// The file itself, so painting a row never rescans the whole status
-        /// list (that was O(rows × files) every frame).
-        file: Rc<GitFile>,
-        /// Status marker resolved with the row model, including its tooltip.
-        badge: FileBadge,
-        /// Path and element ids of the row and its inline actions, formatted
-        /// with the row model instead of on every repaint.
-        ids: GitRowIds,
-        /// Every path of the row's section, shared with all its rows; only
-        /// shift-click range selection needs it.
-        ordered: Rc<Vec<String>>,
-        /// Drag payload, built with the row model so a selection of N paths
-        /// is collected once per section instead of once per painted row.
-        drag: Rc<FileDrag>,
-    },
-}
-
-/// Path and element ids of one GIT row, built with the row model.
-///
-/// The row and each of its inline actions are separate interactive elements, so
-/// each needs its own id. Formatting them from the path on every repaint both
-/// allocated and re-hashed a long path six times per visible row per frame; the
-/// model now holds them and a repaint only bumps refcounts.
-struct GitRowIds {
-    /// Shared with every listener of the row instead of one `String` clone per
-    /// closure.
-    path: SharedString,
-    row: SharedString,
-    /// The file's status marker; separate from the row id so its tooltip can
-    /// target the marker without duplicating the row's element id.
-    badge: SharedString,
-    /// `stage` for an unstaged row, `unstage` for a staged one.
-    primary: SharedString,
-    discard: SharedString,
-    /// Resolve buttons, painted only on a merge-conflict row.
-    ours: Option<SharedString>,
-    theirs: Option<SharedString>,
-}
-
-impl GitRowIds {
-    fn new(kind: ScmSectionKind, path: &str) -> Self {
-        let section = kind.id();
-        let merge = kind == ScmSectionKind::Merge;
-        let (primary, discard) = if kind == ScmSectionKind::Staged {
-            (
-                format!("git-unstage-{path}"),
-                format!("git-discard-staged-{path}"),
-            )
-        } else {
-            (
-                format!("git-stage-{section}-{path}"),
-                format!("git-discard-{section}-{path}"),
-            )
-        };
-        Self {
-            path: SharedString::new(path),
-            row: SharedString::new(format!("git-{section}-{path}")),
-            badge: SharedString::new(format!("git-status-{section}-{path}")),
-            primary: SharedString::new(primary),
-            discard: SharedString::new(discard),
-            ours: merge.then(|| SharedString::new(format!("git-ours-{path}"))),
-            theirs: merge.then(|| SharedString::new(format!("git-theirs-{path}"))),
-        }
-    }
-}
-
-fn git_tree_rows<'a>(
-    files: &[&'a GitFile],
-    section: &str,
-    collapsed: &HashSet<String>,
-) -> Vec<GitTreeRow<'a>> {
-    let mut rows = Vec::new();
-    collect_git_tree_rows(files, "", 0, section, collapsed, &mut rows);
-    rows
-}
-
-fn collect_git_tree_rows<'a>(
-    files: &[&'a GitFile],
-    prefix: &str,
-    depth: usize,
-    section: &str,
-    collapsed: &HashSet<String>,
-    rows: &mut Vec<GitTreeRow<'a>>,
-) {
-    let mut dirs: BTreeMap<&str, Vec<&'a GitFile>> = BTreeMap::new();
-    let mut direct: Vec<&'a GitFile> = Vec::new();
-    for file in files {
-        // A collapsed untracked directory arrives as `node_modules/`. Treat
-        // the trailing slash as noise so the row still has a visible name.
-        let display_path = file.path.trim_end_matches('/');
-        let rest = display_path.strip_prefix(prefix).unwrap_or(display_path);
-        if let Some((head, tail)) = rest.split_once('/') {
-            if !head.is_empty() && !tail.is_empty() {
-                dirs.entry(head).or_default().push(*file);
-                continue;
-            }
-        }
-        direct.push(*file);
-    }
-    for (name, group) in dirs {
-        let key = format!("{section}:{prefix}{name}");
-        let is_collapsed = collapsed.contains(&key);
-        rows.push(GitTreeRow::Dir {
-            depth,
-            name: name.to_string(),
-            key,
-            path_prefix: format!("{prefix}{name}/"),
-            count: group.len(),
-            collapsed: is_collapsed,
-        });
-        if !is_collapsed {
-            let child_prefix = format!("{prefix}{name}/");
-            collect_git_tree_rows(&group, &child_prefix, depth + 1, section, collapsed, rows);
-        }
-    }
-    direct.sort_by(|a, b| a.path.cmp(&b.path));
-    for file in direct {
-        let display_path = file.path.trim_end_matches('/');
-        let name = display_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(display_path)
-            .to_string();
-        rows.push(GitTreeRow::File { depth, name, file });
-    }
-}
-
-/// Paths in one section below a tree directory. This uses the section's
-/// already-shared path list, so a folder action does not need another copy of
-/// every descendant path in the row model.
-fn git_paths_under_directory(paths: &[String], prefix: &str) -> Vec<String> {
-    paths
-        .iter()
-        .filter(|path| path.starts_with(prefix))
+fn command_text(cmd: Cmd, prefs: &prefs::Prefs) -> (String, String) {
+    let shortcut = command_shortcut_action(cmd)
+        .and_then(|action| prefs.shortcuts.get(action))
         .cloned()
-        .collect()
+        .unwrap_or_default();
+    match cmd {
+        Cmd::NewTab => (tr("新建终端标签页"), shortcut),
+        Cmd::CloseTab => (tr("关闭当前标签页"), shortcut),
+        Cmd::NextTab => (tr("下一个标签页"), shortcut),
+        Cmd::PrevTab => (tr("上一个标签页"), shortcut),
+        Cmd::SplitLeft => (tr("向左分屏"), shortcut),
+        Cmd::SplitRight => (tr("向右分屏"), shortcut),
+        Cmd::SplitUp => (tr("向上分屏"), shortcut),
+        Cmd::SplitDown => (tr("向下分屏"), shortcut),
+        Cmd::ClosePane => (tr("关闭当前窗格"), shortcut),
+        Cmd::TogglePaneZoom => (tr("最大化 / 还原窗格"), shortcut),
+        Cmd::OpenPaneWorkspace => (tr("打开或切换到该目录的工作区"), shortcut),
+        Cmd::FocusPreviousPane => (tr("聚焦上一个窗格"), shortcut),
+        Cmd::FocusNextPane => (tr("聚焦下一个窗格"), shortcut),
+        Cmd::ToggleDock => (tr("显示 / 隐藏右侧面板"), shortcut),
+        Cmd::ToggleSidebar => (tr("折叠 / 展开工作区侧栏"), shortcut),
+        Cmd::Settings => (tr("打开设置"), shortcut),
+        Cmd::AddWorkspace => (tr("添加工作区…"), String::new()),
+        Cmd::NewLocalWindow => (tr("打开本地窗口"), String::new()),
+        Cmd::ConnectSsh => (tr("连接 SSH…"), String::new()),
+        Cmd::Refresh => (tr("刷新文件树与 Git 状态"), shortcut),
+    }
 }
 
-#[derive(Clone, Debug)]
-struct SplitDrag {
-    tab_id: String,
-    split_id: String,
+fn shortcut_tooltip(
+    label: impl Into<SharedString>,
+    action: &str,
+    prefs: &prefs::Prefs,
+) -> SharedString {
+    let label = label.into();
+    let Some(shortcut) = prefs
+        .shortcuts
+        .get(action)
+        .filter(|chord| !chord.is_empty())
+    else {
+        return label;
+    };
+    tr_args(
+        "{label}（{shortcut}）",
+        &[("label", label.to_string()), ("shortcut", shortcut.clone())],
+    )
+    .into()
 }
 
-/// Payload of a pane-header drag.
-///
-/// Swapping is limited to panes of one tab, so the payload names the tab it
-/// came from as well as the pane; the label is only there for the ghost. The
-/// type also keeps this drag apart from a `FileDrag` from FILES/GIT, so neither
-/// drop handler can see the other's payload.
-#[derive(Clone, Debug)]
-struct PaneDrag {
-    tab_id: String,
-    pane_id: String,
-    label: SharedString,
+fn app_shortcut_command(action: &str) -> Option<Cmd> {
+    Some(match action {
+        "new_tab" => Cmd::NewTab,
+        "close_tab" => Cmd::CloseTab,
+        "next_tab" => Cmd::NextTab,
+        "prev_tab" => Cmd::PrevTab,
+        "split_left" => Cmd::SplitLeft,
+        "split_right" => Cmd::SplitRight,
+        "split_up" => Cmd::SplitUp,
+        "split_down" => Cmd::SplitDown,
+        "close_pane" => Cmd::ClosePane,
+        "toggle_pane_zoom" => Cmd::TogglePaneZoom,
+        "open_pane_workspace" => Cmd::OpenPaneWorkspace,
+        "focus_prev_pane" => Cmd::FocusPreviousPane,
+        "focus_next_pane" | "focus_pane" => Cmd::FocusNextPane,
+        "toggle_dock" => Cmd::ToggleDock,
+        "toggle_sidebar" => Cmd::ToggleSidebar,
+        "refresh" => Cmd::Refresh,
+        _ => return None,
+    })
 }
 
-/// Payload for reordering the terminal tab strip. The stable id survives
-/// concurrent closes while the drag is in flight; the label only paints the
-/// translucent tab under the pointer.
-#[derive(Clone, Debug)]
+/// Strip quotes that Explorer and shells add when they copy a path.
+fn palette_path_text(query: &str) -> Option<&str> {
+    let text = query.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'"' | b'\'') && bytes[bytes.len() - 1] == bytes[0] {
+        let inner = &text[1..text.len() - 1];
+        return (!inner.trim().is_empty()).then_some(inner);
+    }
+    Some(text)
+}
+
+/// Resolve a command-palette query that names a real file. Relative paths are
+/// resolved from the active workspace, while absolute paths may point anywhere
+/// on the local machine.
+fn palette_file_path(query: &str, workspace_root: Option<&Path>) -> Option<PathBuf> {
+    let text = palette_path_text(query)?;
+    let requested = PathBuf::from(text);
+    let candidate = if requested.is_absolute() {
+        requested
+    } else {
+        workspace_root?.join(requested)
+    };
+    let canonical = std::fs::canonicalize(candidate).ok()?;
+    canonical.is_file().then_some(canonical)
+}
+
+fn workspace_file_path(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    (!relative.is_empty()).then_some(relative)
+}
+
+fn shortcut_can_record(keystroke: &gpui_kit::Keystroke) -> bool {
+    if keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform {
+        return true;
+    }
+    let key = keystroke.key.to_ascii_lowercase();
+    key.strip_prefix('f')
+        .and_then(|number| number.parse::<u8>().ok())
+        .is_some_and(|number| (1..=24).contains(&number))
+}
+
+fn focused_editor_input(window: &Window) -> bool {
+    window.context_stack().iter().any(|context| {
+        context
+            .get("mode")
+            .is_some_and(|mode| mode.as_ref() == "editor")
+    })
+}
+
+fn focused_markdown_editor(window: &Window) -> bool {
+    window
+        .context_stack()
+        .iter()
+        .any(|context| context.contains("MarkdownEditor"))
+}
+
+fn command_icon(cmd: Cmd) -> IconName {
+    match cmd {
+        Cmd::NewTab => IconName::SquareTerminal,
+        Cmd::CloseTab => IconName::Close,
+        Cmd::NextTab | Cmd::PrevTab => IconName::SquareTerminal,
+        Cmd::SplitLeft | Cmd::SplitRight | Cmd::SplitUp | Cmd::SplitDown => IconName::PanelLeft,
+        Cmd::ClosePane => IconName::Close,
+        Cmd::TogglePaneZoom => IconName::Maximize2,
+        Cmd::OpenPaneWorkspace => IconName::FolderOpen,
+        Cmd::FocusPreviousPane => IconName::SquareTerminal,
+        Cmd::FocusNextPane => IconName::SquareTerminal,
+        Cmd::ToggleDock => IconName::PanelRight,
+        Cmd::ToggleSidebar => IconName::PanelLeft,
+        Cmd::Settings => IconName::Settings,
+        Cmd::AddWorkspace => IconName::Folder,
+        Cmd::NewLocalWindow => IconName::SquareTerminal,
+        Cmd::ConnectSsh => IconName::Globe,
+        Cmd::Refresh => IconName::RefreshCw,
+    }
+}
+
+fn palette_shortcut_keystroke(shortcut: &str) -> Option<gpui_kit::Keystroke> {
+    let mut modifiers = gpui_kit::Modifiers::default();
+    let mut key = None;
+    for part in shortcut.split('+') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => modifiers.control = true,
+            "alt" | "option" => modifiers.alt = true,
+            "shift" => modifiers.shift = true,
+            "cmd" | "command" | "meta" | "win" => modifiers.platform = true,
+            "←" | "left" | "arrowleft" => key = Some("left".to_string()),
+            "→" | "right" | "arrowright" => key = Some("right".to_string()),
+            "↑" | "up" | "arrowup" => key = Some("up".to_string()),
+            "↓" | "down" | "arrowdown" => key = Some("down".to_string()),
+            "" => {}
+            other => key = Some(other.to_string()),
+        }
+    }
+    Some(gpui_kit::Keystroke {
+        modifiers,
+        key: key?,
+        key_char: None,
+    })
+}
+
+fn palette_command_item(command: Cmd, prefs: &prefs::Prefs) -> CommandItem {
+    let (label, shortcut) = command_text(command, prefs);
+    let display_label = label.clone();
+    let display_shortcut = shortcut.clone();
+    let icon = command_icon(command);
+    CommandItem::new()
+        .label(label)
+        .keywords([shortcut])
+        .child(move |_, _| {
+            let kbd = palette_shortcut_keystroke(&display_shortcut).map(Kbd::new);
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(Icon::new(icon).size_4())
+                .child(div().flex_1().min_w_0().child(display_label.clone()))
+                .children(kbd)
+        })
+}
+
+enum PaneKind {
+    Terminal(Entity<TerminalPane>),
+    Editor(Entity<EditorPane>),
+    Diff(Entity<DiffPane>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneKindTag {
+    Terminal,
+    Editor,
+    Diff,
+}
+
+struct PaneItem {
+    kind: PaneKind,
+    _sub: Option<Subscription>,
+}
+
+impl PaneItem {
+    fn title(&self, cx: &App) -> SharedString {
+        match &self.kind {
+            PaneKind::Terminal(pane) => pane.read(cx).title(),
+            PaneKind::Editor(editor) => editor.read(cx).title(),
+            PaneKind::Diff(diff) => diff.read(cx).title(),
+        }
+    }
+
+    fn icon(&self) -> IconName {
+        match self.kind {
+            PaneKind::Terminal(_) => IconName::SquareTerminal,
+            PaneKind::Editor(_) => IconName::FileText,
+            PaneKind::Diff(_) => IconName::GitBranch,
+        }
+    }
+
+    fn kind_tag(&self) -> PaneKindTag {
+        match self.kind {
+            PaneKind::Terminal(_) => PaneKindTag::Terminal,
+            PaneKind::Editor(_) => PaneKindTag::Editor,
+            PaneKind::Diff(_) => PaneKindTag::Diff,
+        }
+    }
+
+    fn terminal(&self) -> Option<&Entity<TerminalPane>> {
+        match &self.kind {
+            PaneKind::Terminal(pane) => Some(pane),
+            PaneKind::Editor(_) | PaneKind::Diff(_) => None,
+        }
+    }
+
+    fn editor(&self) -> Option<&Entity<EditorPane>> {
+        match &self.kind {
+            PaneKind::Editor(editor) => Some(editor),
+            PaneKind::Terminal(_) | PaneKind::Diff(_) => None,
+        }
+    }
+
+    fn diff(&self) -> Option<&Entity<DiffPane>> {
+        match &self.kind {
+            PaneKind::Diff(diff) => Some(diff),
+            PaneKind::Terminal(_) | PaneKind::Editor(_) => None,
+        }
+    }
+
+    fn is_file(&self) -> bool {
+        matches!(self.kind, PaneKind::Editor(_) | PaneKind::Diff(_))
+    }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.editor()
+            .is_some_and(|editor| editor.read(cx).is_dirty())
+    }
+
+    fn close_risk(&self, cx: &App) -> CloseRisk {
+        CloseRisk {
+            dirty_files: usize::from(self.is_dirty(cx)),
+            running_terminals: usize::from(
+                self.terminal()
+                    .is_some_and(|terminal| terminal.read(cx).has_running_process()),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CloseRisk {
+    dirty_files: usize,
+    running_terminals: usize,
+}
+
+impl CloseRisk {
+    fn requires_confirmation(self) -> bool {
+        self.dirty_files > 0 || self.running_terminals > 0
+    }
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            dirty_files: self.dirty_files + other.dirty_files,
+            running_terminals: self.running_terminals + other.running_terminals,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CloseTarget {
+    Pane(String),
+    Tabs(Vec<String>),
+}
+
+fn close_running_message(target: &CloseTarget, risk: CloseRisk) -> String {
+    match target {
+        CloseTarget::Pane(_) => {
+            tr("当前终端窗格中仍有程序正在运行。关闭窗格会终止该程序及其子进程。")
+        }
+        CloseTarget::Tabs(_) if risk.dirty_files > 0 => tr_args(
+            "有 {files} 个文件未保存，{terminals} 个终端仍在运行。关闭标签页会丢弃修改并终止正在运行的程序。",
+            &[
+                ("files", risk.dirty_files.to_string()),
+                ("terminals", risk.running_terminals.to_string()),
+            ],
+        ),
+        CloseTarget::Tabs(_) => tr_args(
+            "有 {terminals} 个终端窗格仍在运行程序。关闭标签页会终止这些程序及其子进程。",
+            &[("terminals", risk.running_terminals.to_string())],
+        ),
+    }
+}
+
+#[cfg(test)]
+mod close_guard_tests {
+    use super::CloseRisk;
+
+    #[test]
+    fn close_confirmation_covers_unsaved_files_and_running_terminals() {
+        assert!(!CloseRisk::default().requires_confirmation());
+        assert!(
+            CloseRisk {
+                dirty_files: 1,
+                running_terminals: 0,
+            }
+            .requires_confirmation()
+        );
+        assert!(
+            CloseRisk {
+                dirty_files: 0,
+                running_terminals: 1,
+            }
+            .requires_confirmation()
+        );
+    }
+}
+
+/// What the terminal header's quick-open-workspace button does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WorkspaceAction {
+    /// The folder is already the active workspace.
+    Noop,
+    /// An existing workspace has this root.
+    Switch(String),
+    /// No workspace has this root yet.
+    Create,
+}
+
+/// Keep quick-open idempotent: never duplicate a workspace and do not churn
+/// the active workspace when the pane is already sitting at its root.
+fn workspace_action(existing: Option<String>, active_id: Option<&str>) -> WorkspaceAction {
+    match existing {
+        Some(id) if Some(id.as_str()) == active_id => WorkspaceAction::Noop,
+        Some(id) => WorkspaceAction::Switch(id),
+        None => WorkspaceAction::Create,
+    }
+}
+
+#[derive(Clone)]
 struct TabDrag {
     tab_id: String,
-    label: SharedString,
+    source_index: usize,
+    title: SharedString,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TabDropTarget {
-    tab_id: String,
-    after_target: bool,
-}
-
+/// A tab is a compact title chip while a pane is a whole terminal surface.
+/// Keep their drag previews separate so the preview communicates what is moving.
 struct TabDragGhost {
-    label: SharedString,
-    theme: Arc<theme::ThemeSnapshot>,
+    title: SharedString,
 }
 
 impl Render for TabDragGhost {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .px_3()
-            .h(px(TOP_BAR_HEIGHT))
-            .flex()
-            .items_center()
-            .rounded(px(self.theme.metrics().radius_sm))
-            .border_1()
-            .border_color(rgba(self.theme.accent_border))
-            .bg(rgba(self.theme.panel_alt))
+            .id("v1-tab-drag-ghost")
+            .max_w(px(240.0))
+            .truncate()
             .opacity(0.82)
-            .text_sm()
-            .text_color(rgba(self.theme.text))
-            .child(self.label.clone())
+            .child(
+                Tab::new()
+                    .selected(true)
+                    .label(self.title.clone())
+                    .h(px(30.0)),
+            )
     }
 }
 
-/// A host, workspace or session row dragged inside the sidebar. One payload
-/// type lets every row clear the same insertion preview, while the variants
-/// keep drops strictly within their own list.
-#[derive(Clone, Debug)]
-enum SidebarDragItem {
-    Host {
-        id: String,
-        label: SharedString,
-    },
-    /// A group row being reordered among the other groups.
-    Group {
-        host: Option<String>,
-        id: String,
-        label: SharedString,
-    },
+/// A workspace or group row dragged inside the workspace sidebar. The host is
+/// `None` in a local window and `Some(host)` in a remote window. Rows may only
+/// be reordered inside their own host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SidebarRowDrag {
     Workspace {
         host: Option<String>,
         id: String,
-        label: SharedString,
+        label: String,
+    },
+    Group {
+        host: Option<String>,
+        id: String,
+        label: String,
     },
     Session {
         workspace_id: String,
         pane_id: String,
-        label: SharedString,
+        label: String,
     },
 }
 
-impl SidebarDragItem {
-    fn label(&self) -> &SharedString {
+impl SidebarRowDrag {
+    fn label(&self) -> &str {
         match self {
-            Self::Host { label, .. }
+            Self::Workspace { label, .. }
             | Self::Group { label, .. }
-            | Self::Workspace { label, .. }
             | Self::Session { label, .. } => label,
         }
     }
 }
 
-/// When a release arrives before the insertion preview can update, dropping on
-/// a later item inserts after it and dropping on an earlier item inserts
-/// before it. Sessions use this vertically; terminal tabs use it horizontally.
-fn drag_prefers_after(source: Option<usize>, target: Option<usize>) -> bool {
-    source
-        .zip(target)
-        .is_some_and(|(source, target)| source < target)
+/// A compact copy of the dragged workspace/group that follows the pointer.
+/// The insertion edge stays on the target row; this preview answers "what is
+/// moving" while the line answers "where will it land".
+struct SidebarDragGhost {
+    label: String,
+}
+
+impl Render for SidebarDragGhost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("v1-sidebar-drag-ghost")
+            .w(px(190.0))
+            .h(px(30.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().sidebar)
+            .shadow_md()
+            .opacity(0.86)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .child(Label::new(self.label.clone())),
+            )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SidebarDropTarget {
-    Host {
-        id: String,
-        after_target: bool,
-    },
     Workspace {
         host: Option<String>,
         id: String,
         after_target: bool,
     },
-    /// A group row as a drop target for a workspace: the workspace joins the
-    /// group.
-    Group {
-        host: Option<String>,
-        id: String,
-    },
-    /// A group row as a drop target for another group: insert the dragged
-    /// group before or after this row.
+    /// A workspace dropped on this row joins the group.
+    Group { host: Option<String>, id: String },
+    /// A group dropped on this row is inserted before or after it.
     GroupOrder {
         host: Option<String>,
         id: String,
@@ -1887,190 +805,186 @@ enum SidebarDropTarget {
     },
 }
 
-/// A compact stand-in that follows the pointer while a sidebar row is moved.
-struct SidebarDragGhost {
-    label: SharedString,
-    theme: Arc<theme::ThemeSnapshot>,
+/// The stable part of a sidebar row's drop target. The actual before/after
+/// edge is resolved by the live preview or the drag direction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SidebarRowTarget {
+    Workspace {
+        host: Option<String>,
+        id: String,
+    },
+    Group {
+        host: Option<String>,
+        id: String,
+    },
+    Session {
+        workspace_id: String,
+        pane_id: String,
+    },
 }
 
-impl Render for SidebarDragGhost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .w(px(210.0))
-            .h(px(26.0))
-            .px_2()
-            .flex()
-            .items_center()
-            .rounded(px(self.theme.metrics().radius_sm))
-            .border_1()
-            .border_color(rgba(self.theme.accent_border))
-            .bg(rgba(self.theme.panel_alt))
-            .opacity(0.76)
-            .text_xs()
-            .text_color(rgba(self.theme.text))
-            .child(
-                div()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .truncate()
-                    .child(self.label.clone()),
-            )
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SidebarRowPreview {
+    highlight: bool,
+    insertion_after: Option<bool>,
+}
+
+#[derive(Clone)]
+struct SidebarStatusLamp {
+    indicator: Indicator,
+    mark: Option<(Entity<StatusMarkView>, StatusMarkSpec, bool)>,
+}
+
+#[derive(Clone)]
+struct SidebarRow {
+    item: SidebarMenuItem,
+    status_lamp: Option<SidebarStatusLamp>,
+    drag: Option<SidebarRowDrag>,
+    target: Option<SidebarRowTarget>,
+    preview: SidebarRowPreview,
+}
+
+impl SidebarRow {
+    fn plain(item: SidebarMenuItem) -> Self {
+        Self {
+            item,
+            status_lamp: None,
+            drag: None,
+            target: None,
+            preview: SidebarRowPreview::default(),
+        }
+    }
+
+    fn draggable(
+        item: SidebarMenuItem,
+        drag: SidebarRowDrag,
+        target: SidebarRowTarget,
+        preview: SidebarRowPreview,
+    ) -> Self {
+        Self {
+            item,
+            status_lamp: None,
+            drag: Some(drag),
+            target: Some(target),
+            preview,
+        }
+    }
+
+    fn with_status_lamp(mut self, lamp: Option<SidebarStatusLamp>) -> Self {
+        self.status_lamp = lamp;
+        self
     }
 }
 
-/// Translucent stand-in that follows the cursor while a pane is dragged. The
-/// original pane stays where it is: only the release swaps the two panes.
-struct PaneDragGhost {
-    label: SharedString,
-    hint: SharedString,
-    theme: Arc<theme::ThemeSnapshot>,
-}
-
-impl Render for PaneDragGhost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .w(px(260.0))
-            .h(px(150.0))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .rounded(px(self.theme.metrics().radius_md))
-            .border_1()
-            .border_color(rgba(self.theme.accent_border))
-            .bg(rgba(self.theme.panel))
-            .opacity(0.75)
-            .child(
-                // Same shape as the real pane header, so the ghost reads as
-                // "this pane" rather than as a generic drag chip.
-                div()
-                    .h(px(27.0))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .bg(rgba(self.theme.tab_active_bg))
-                    .border_b_1()
-                    .border_color(rgba(self.theme.border))
-                    .text_xs()
-                    .text_color(rgba(self.theme.text))
-                    .child(self.label.clone()),
-            )
-            .child(
-                div()
-                    .flex_grow_1()
-                    .flex_shrink_1()
-                    .flex_basis(px(0.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .child(self.hint.clone()),
-            )
+fn sidebar_row_preview(
+    current: Option<&SidebarDropTarget>,
+    target: &SidebarRowTarget,
+) -> SidebarRowPreview {
+    match (current, target) {
+        (
+            Some(SidebarDropTarget::Workspace {
+                host,
+                id,
+                after_target,
+            }),
+            SidebarRowTarget::Workspace {
+                host: row_host,
+                id: row_id,
+            },
+        ) if host == row_host && id == row_id => SidebarRowPreview {
+            highlight: true,
+            insertion_after: Some(*after_target),
+        },
+        (
+            Some(SidebarDropTarget::Group { host, id }),
+            SidebarRowTarget::Group {
+                host: row_host,
+                id: row_id,
+            },
+        ) if host == row_host && id == row_id => SidebarRowPreview {
+            highlight: true,
+            insertion_after: None,
+        },
+        (
+            Some(SidebarDropTarget::GroupOrder {
+                host,
+                id,
+                after_target,
+            }),
+            SidebarRowTarget::Group {
+                host: row_host,
+                id: row_id,
+            },
+        ) if host == row_host && id == row_id => SidebarRowPreview {
+            highlight: false,
+            insertion_after: Some(*after_target),
+        },
+        (
+            Some(SidebarDropTarget::Session {
+                workspace_id,
+                pane_id,
+                after_target,
+            }),
+            SidebarRowTarget::Session {
+                workspace_id: row_workspace,
+                pane_id: row_pane,
+            },
+        ) if workspace_id == row_workspace && pane_id == row_pane => SidebarRowPreview {
+            highlight: true,
+            insertion_after: Some(*after_target),
+        },
+        _ => SidebarRowPreview::default(),
     }
 }
 
-#[derive(Clone, Debug)]
-struct SidebarResizeDrag;
-
-/// Vertical splitter between the sidebar's workspace and session sections.
-#[derive(Clone, Debug)]
-struct SidebarSectionDrag;
-
-#[derive(Clone, Debug)]
-struct EditorResizeDrag;
-
-#[derive(Clone, Debug)]
-struct DockResizeDrag;
-
-/// GPUI requires a renderable view as the drag image. Resize splitters use a
-/// zero-sized one: the native resize cursor already identifies the drag, and a
-/// pointer-following image would keep moving after the ratio reaches its clamp.
-struct DragGhost;
-
-/// Drag payload for a file row.
-///
-/// Rows are rebuilt every frame, and a drop clones the payload again, so the
-/// root and the selected-path list are shared rather than copied: a selection
-/// of N paths stays one allocation no matter how many selected rows carry it.
-#[derive(Clone, Debug)]
-struct FileDrag {
-    remote: bool,
-    /// Absolute root the paths are relative to (workspace root or Git repo
-    /// root), so a drop can build a path even outside the pane's workspace.
-    root: Rc<String>,
-    paths: Rc<Vec<String>>,
-    label: String,
+/// When a release arrives before the pointer has painted an insertion edge,
+/// moving down inserts after the target and moving up inserts before it.
+fn sidebar_drag_prefers_after(source: Option<usize>, target: Option<usize>) -> bool {
+    source
+        .zip(target)
+        .is_some_and(|(source, target)| source < target)
 }
 
-/// Translucent stand-in that follows the cursor while a FILES/GIT row is
-/// dragged, like the shell's own drag image.
-struct FileDragGhost {
-    label: String,
-    theme: Arc<theme::ThemeSnapshot>,
-}
-
-impl Render for FileDragGhost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .max_w(px(300.0))
-            .px_2()
-            .py_1()
-            .flex()
-            .items_center()
-            .gap_1()
-            .rounded(px(self.theme.metrics().radius_sm))
-            .bg(rgba(self.theme.panel))
-            .border_1()
-            .border_color(rgba(self.theme.accent_border))
-            .opacity(0.82)
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_sm()
-                    .text_color(rgba(self.theme.accent))
-                    .child("▤"),
-            )
-            .child(
-                div()
-                    .min_w(px(0.0))
-                    .overflow_hidden()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgba(self.theme.text))
-                    .child(self.label.clone()),
-            )
+/// Move an id immediately before or after a target id. Workspace rows and
+/// session rows use the same insertion semantics.
+fn move_id_order(ids: &mut Vec<String>, id: &str, target_id: &str, after_target: bool) -> bool {
+    let Some(source_index) = ids.iter().position(|candidate| candidate == id) else {
+        return false;
+    };
+    let Some(target_index) = ids.iter().position(|candidate| candidate == target_id) else {
+        return false;
+    };
+    if source_index == target_index {
+        return false;
     }
-}
-
-impl Render for DragGhost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().w(px(0.0)).h(px(0.0))
+    let mut insertion_index = target_index + usize::from(after_target);
+    if source_index < insertion_index {
+        insertion_index -= 1;
     }
+    let unchanged = insertion_index == source_index;
+    let moved = ids.remove(source_index);
+    ids.insert(insertion_index.min(ids.len()), moved);
+    !unchanged
 }
 
-/// Horizontal counterpart retained so section drags still carry their own
-/// payload without painting a pointer-following image.
-struct HorizontalDragGhost;
+/// Dragging rightwards lands after the target; dragging leftwards lands before
+/// it. This makes moving either direction to the adjacent tab possible.
+fn tab_drop_after_target(source_index: usize, target_index: usize) -> bool {
+    source_index < target_index
+}
 
-impl Render for HorizontalDragGhost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().w(px(0.0)).h(px(0.0))
+fn relative_tab_index(current: usize, len: usize, forward: bool) -> usize {
+    if forward {
+        (current + 1) % len
+    } else {
+        (current + len - 1) % len
     }
-}
-
-/// The sidebar works as an agent monitor: ordinary terminal panes are hidden
-/// unless the workspace opts in. Stored panes (a workspace that is not open in
-/// this window) have no live agent state, so they only appear when terminals
-/// are shown.
-fn sidebar_session_visible(show_terminals: bool, has_agent: bool) -> bool {
-    show_terminals || has_agent
 }
 
 /// Default tab titles are the lowest free positive number ("1", "2", ...),
-/// matching Herdr's numbered tabs. User-renamed titles simply occupy their
-/// number.
+/// matching the 0.x app. User-renamed titles occupy their name.
 fn next_numbered_title<'a>(titles: impl Iterator<Item = &'a str>) -> String {
-    let used: std::collections::HashSet<&str> = titles.collect();
+    let used: HashSet<&str> = titles.collect();
     let mut number = 1usize;
     loop {
         let candidate = number.to_string();
@@ -2081,30 +995,7 @@ fn next_numbered_title<'a>(titles: impl Iterator<Item = &'a str>) -> String {
     }
 }
 
-/// Agents prefix their terminal title with a status glyph ("✳ topic",
-/// "◐ topic", "⠋ topic"). The title is the conversation topic; the glyph is
-/// not part of it.
-fn strip_session_status_glyph(title: &str) -> &str {
-    let mut rest = title.trim();
-    while let Some(first) = rest.chars().next() {
-        if is_session_status_glyph(first) {
-            rest = &rest[first.len_utf8()..];
-        } else {
-            break;
-        }
-    }
-    rest.trim()
-}
-
-fn is_session_status_glyph(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{2800}'..='\u{28FF}' | '\u{25D0}'..='\u{25D3}' | '✳' | '✻' | '✽' | '✶' | '✢' | '·' | '*'
-    )
-}
-
-/// A shell/terminal default title; an agent pane must not show it as a topic.
-fn is_shell_window_title(title: &str) -> bool {
+fn is_shell_session_title(title: &str) -> bool {
     matches!(
         title.to_ascii_lowercase().as_str(),
         "windows powershell"
@@ -2128,3617 +1019,1107 @@ fn is_shell_window_title(title: &str) -> bool {
     )
 }
 
-/// Sidebar label for an agent pane: the conversation topic the agent publishes
-/// as its terminal title, else the agent name. The pane's own title stays the
-/// shell name forever, so it must never win here.
-fn sidebar_agent_label(agent_name: &str, session_title: Option<&str>, pane_title: &str) -> String {
+fn strip_session_status_glyph(title: &str) -> &str {
+    let mut rest = title.trim();
+    while let Some(first) = rest.chars().next() {
+        if matches!(
+            first,
+            '\u{2800}'..='\u{28FF}'
+                | '\u{25D0}'..='\u{25D3}'
+                | '✓'
+                | '✔'
+                | '✗'
+                | '✘'
+                | '●'
+                | '○'
+                | '·'
+                | '*'
+        ) {
+            rest = &rest[first.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    rest.trim()
+}
+
+fn sidebar_session_label(
+    agent: Option<&str>,
+    session_title: Option<&str>,
+    fallback: &str,
+) -> String {
     let topic = session_title
         .map(strip_session_status_glyph)
         .unwrap_or_default();
-    if topic.is_empty()
-        || topic.eq_ignore_ascii_case(agent_name)
-        || topic.eq_ignore_ascii_case(pane_title)
-        || is_shell_window_title(topic)
-    {
-        agent_name.to_string()
-    } else {
-        topic.to_string()
+    let topic_is_useful = !topic.is_empty()
+        && !is_shell_session_title(topic)
+        && !topic.eq_ignore_ascii_case(fallback)
+        && agent.is_none_or(|agent| !topic.eq_ignore_ascii_case(agent));
+    match agent {
+        Some(agent) if !topic_is_useful => agent.to_string(),
+        _ if topic_is_useful => topic.to_string(),
+        _ => fallback.to_string(),
     }
 }
 
-fn collect_sidebar_sessions(
-    theme: &theme::ThemeSnapshot,
-    workspace_id: &str,
-    layout: &Layout,
-    panes: Option<&HashMap<String, PaneRuntime>>,
-    stored: Option<&StoredSpace>,
-    session_order: &[String],
-    active_workspace: bool,
-    show_terminals: bool,
-) -> Vec<SidebarSession> {
-    let mut sessions = Vec::new();
-    for (tab_position, tab) in layout.tabs.iter().enumerate() {
-        for pane_id in tab.leaves() {
-            let (title, status, finished_unread, has_agent, agent_tag) =
-                if let Some(pane) = panes.and_then(|panes| panes.get(pane_id)) {
-                    let meta = pane.session.meta();
-                    let agent = meta.agent.as_ref();
-                    let title = match agent {
-                        Some(agent) => {
-                            sidebar_agent_label(&agent.name, meta.title.as_deref(), &pane.title)
-                        }
-                        None => pane.title.clone(),
-                    };
-                    let agent_tag = agent.and_then(|agent| {
-                        (title != agent.name).then(|| {
-                            (
-                                agent.name.clone(),
-                                parse_hex_color(&agent.color).unwrap_or(theme.muted),
-                            )
-                        })
-                    });
-                    (
-                        title,
-                        meta.status,
-                        meta.finished_unread,
-                        agent.is_some(),
-                        agent_tag,
-                    )
-                } else if let Some(pane) = stored.and_then(|space| space.panes.get(pane_id)) {
-                    (pane.title.clone(), SessionStatus::Idle, false, false, None)
-                } else {
-                    continue;
-                };
-            if !sidebar_session_visible(show_terminals, has_agent) {
-                continue;
-            }
-            sessions.push(SidebarSession {
-                workspace_id: workspace_id.to_string(),
-                tab_id: tab.id.clone(),
-                pane_id: pane_id.to_string(),
-                title,
-                tab_index: tab_position + 1,
-                status,
-                finished_unread,
-                active: active_workspace
-                    && layout.active_tab.as_deref() == Some(tab.id.as_str())
-                    && tab.active_pane.as_deref() == Some(pane_id),
-                agent_tag,
-            });
-        }
-    }
-    sort_sidebar_sessions(&mut sessions, session_order);
-    sessions
+/// Plain terminals stay out of the agent-focused session list unless the
+/// session view or their workspace opts in. This is the same default as 0.1.
+fn sidebar_session_visible(show_terminals: bool, has_agent: bool) -> bool {
+    show_terminals || has_agent
 }
 
-fn sort_sidebar_sessions(sessions: &mut [SidebarSession], session_order: &[String]) {
-    if session_order.is_empty() {
-        return;
-    }
-    sessions.sort_by_key(|session| {
-        session_order
-            .iter()
-            .position(|pane_id| pane_id == &session.pane_id)
-            .unwrap_or(usize::MAX)
-    });
+fn sidebar_shows_terminals(session_show_terminals: bool, workspace_show_terminals: bool) -> bool {
+    session_show_terminals || workspace_show_terminals
 }
 
-pub struct CobDeckApp {
-    /// Long-lived entities for the left, centre and right columns. Their
-    /// local interaction invalidates the owning view instead of this root.
-    columns: ColumnViews,
-    /// The window's IME end-of-composition hook is installed. Windows-only in
-    /// effect; the field lets `render` skip the subclass check every frame.
-    ime_hook_installed: bool,
-    /// The window restored at startup: only it owns the saved startup size in
-    /// `settings.window_width/height`. Windows opened later use the default
-    /// size and must not overwrite that record.
-    primary_window: bool,
-    layout: Layout,
-    panes: HashMap<String, PaneRuntime>,
-    /// Layout leaves whose session is still opening (an SSH split reserves its
-    /// half of the split immediately and fills it when the connection lands).
-    pending_panes: HashSet<String>,
-    /// Aborting handles for those connections, keyed by the reserved pane id.
-    /// Closing the half-open pane drops the handshake future instead of
-    /// waiting out the connection timeout on a loaded server.
-    pending_connections: HashMap<String, remote::PendingConnection>,
-    /// Pane currently under a dragged pane header. It is the drop target: the
-    /// release swaps the two panes and the pane paints the "release to swap"
-    /// hint while this names it. `None` means "no valid target".
-    pane_drag_target: Option<String>,
-    /// Terminal tab under a dragged tab and whether the insertion line is on
-    /// its right half.
-    tab_drag_target: Option<TabDropTarget>,
-    /// Row under a dragged host, workspace or session and whether the
-    /// horizontal insertion line sits below it.
-    sidebar_drop_target: Option<SidebarDropTarget>,
-    ssh: SshForm,
-    show_ssh: bool,
-    /// VS Code-style remote quick pick: saved hosts plus "Connect to Host…".
-    show_ssh_picker: bool,
-    /// A saved SSH profile waiting for the delete confirmation dialog.
-    pending_ssh_delete: Option<SavedSession>,
-    /// Id of the saved profile being edited in the SSH form. A successful
-    /// connection updates that profile in place (and moves it if the host,
-    /// user or port changed) instead of creating a duplicate.
-    editing_saved_ssh: Option<String>,
-    /// `Some` when the window's *active* host has a live control channel. All
-    /// panes in the window are remote and the workspace roots are POSIX paths.
-    remote: Option<RemoteWindow>,
-    /// Identity of the active host. Unlike `remote` this survives a
-    /// disconnect, so a remote window whose host is offline still behaves as a
-    /// remote window (no local shells, remote file/cwd rules) until it is
-    /// closed.
-    active_host: Option<HostIdentity>,
-    /// Whether this window was opened as a remote (SSH) window. Derived from
-    /// the constructor, not from the live connection: a remote window with
-    /// every host offline must not fall back to local-shell behaviour.
-    remote_window: bool,
-    /// Lifecycle of the active host. `remote.is_some()` means `Connected`;
-    /// the other states (disconnected, connecting, failed) keep their entry.
-    active_connection: HostConnection,
-    active_connection_error: Option<String>,
-    /// Other hosts of this remote window, keyed by [`HostIdentity::id`]. The
-    /// active host is never in this map; its state lives in the flat fields.
-    hosts: HashMap<String, HostSlot>,
-    /// Display order of every host in the window, active included. Stable for
-    /// the window's lifetime so a switch does not reshuffle the sidebar.
-    host_order: Vec<String>,
-    /// Hosts folded in the sidebar. Session-only, like a file tree.
-    collapsed_hosts: HashSet<String>,
-    /// A host action waiting for the shared confirmation dialog.
-    pending_host_action: Option<PendingHostAction>,
-    /// What to do once a host finishes connecting from a sidebar action.
-    pending_host_request: Option<(String, HostRequest)>,
-    /// Root state directory (settings, recents, `history/`). Remote workspace
-    /// state lives under a per-host subtree; this field lets a host be loaded
-    /// lazily when it joins the window.
-    global_state_path: PathBuf,
-    /// Startup-only: the local window is a loading screen while this remote
-    /// host is reconnected and its last workspace restored.
-    startup_remote: Option<StartupRemote>,
-    startup_generation: u64,
-    /// The reconnect starts on the first frame, when the window is fully
-    /// attached (opening windows from inside `build_root_view` is too early).
-    startup_started: bool,
-    /// The connection that opened this remote window. Its shell becomes the
-    /// first tab of the first remote folder the user opens, so connecting does
-    /// not create a workspace or a second SSH connection.
-    pending_remote_session: Option<SshSession>,
-    remote_picker: RemotePickerState,
-    /// Bumped whenever a remote folder is chosen, so a late automatic
-    /// home-directory adoption cannot create a second workspace.
-    remote_home_generation: u64,
-    /// Bumped when the active host's connections are torn down or replaced.
-    /// `remote_home_generation` cannot serve: choosing a folder bumps it too,
-    /// which would drop a legitimate backend resolution.
-    remote_backend_generation: u64,
-    /// Pane whose `RemoteFs` is being resolved, so repeated frames do not
-    /// open the same SFTP channel twice.
-    remote_fs_pending: Option<String>,
-    /// Bounded retry state for the first SFTP connection to a pane. A flaky
-    /// network or a server that is still starting the subsystem must not leave
-    /// FILES/GIT unavailable until the user switches panes.
-    remote_fs_retries: u32,
-    remote_fs_retry_pane: Option<String>,
-    remote_fs_retry_generation: u64,
-    /// The SFTP error currently shown in the sidebar banner, so a later
-    /// successful (retried) connection can clear only its own message instead
-    /// of an unrelated error.
-    remote_fs_error: Option<String>,
-    rename: Option<RenameState>,
-    context_menu: Option<ContextMenuState>,
-    focus_pending: Option<String>,
-    error: Option<String>,
-    prefix_active: bool,
-    prefix_chord: Option<String>,
-    prefix_since: Instant,
-    sidebar_open: bool,
-    /// The SESSIONS section lists every workspace of the active host instead
-    /// of only the active workspace. Runtime-only: every launch starts with
-    /// the current workspace, matching the rest of the sidebar.
+#[cfg(test)]
+mod sidebar_session_tests {
+    use super::{
+        SIDEBAR_GROUP_INDENT, SIDEBAR_HOST_INDENT, sidebar_session_label, sidebar_session_visible,
+        sidebar_shows_terminals, sidebar_tree_indent,
+    };
+
+    #[test]
+    fn agent_topic_replaces_the_shell_name() {
+        assert_eq!(
+            sidebar_session_label(Some("Codex"), Some("● Fix sidebar"), "pwsh.exe"),
+            "Fix sidebar"
+        );
+    }
+
+    #[test]
+    fn agent_name_is_used_when_the_topic_is_just_the_shell() {
+        assert_eq!(
+            sidebar_session_label(Some("Codex"), Some("pwsh.exe"), "pwsh.exe"),
+            "Codex"
+        );
+    }
+
+    #[test]
+    fn a_plain_shell_keeps_its_own_title() {
+        assert_eq!(
+            sidebar_session_label(None, Some("PowerShell"), "pwsh.exe"),
+            "pwsh.exe"
+        );
+    }
+
+    #[test]
+    fn claude_code_identity_mark_is_kept_in_the_session_name() {
+        assert_eq!(
+            sidebar_session_label(Some("Claude Code"), Some("✳ Claude Code"), "pwsh.exe"),
+            "✳ Claude Code"
+        );
+    }
+
+    #[test]
+    fn plain_terminals_follow_the_workspace_opt_in() {
+        assert!(!sidebar_session_visible(false, false));
+        assert!(sidebar_session_visible(false, true));
+        assert!(sidebar_session_visible(true, false));
+    }
+
+    #[test]
+    fn terminal_visibility_is_independent_of_the_session_scope() {
+        assert!(!sidebar_shows_terminals(false, false));
+        assert!(sidebar_shows_terminals(true, false));
+        assert!(sidebar_shows_terminals(false, true));
+        assert!(sidebar_shows_terminals(true, true));
+    }
+
+    #[test]
+    fn host_and_group_rows_form_distinct_indent_levels() {
+        assert_eq!(sidebar_tree_indent(false, false), 0.0);
+        assert_eq!(sidebar_tree_indent(false, true), SIDEBAR_GROUP_INDENT);
+        assert_eq!(sidebar_tree_indent(true, false), SIDEBAR_HOST_INDENT);
+        assert_eq!(
+            sidebar_tree_indent(true, true),
+            SIDEBAR_HOST_INDENT + SIDEBAR_GROUP_INDENT
+        );
+    }
+}
+
+#[derive(Clone)]
+struct SplitDrag {
+    tab_id: String,
+    split_id: String,
+}
+
+/// Dragging the right dock's leading edge. Width comes from the row bounds,
+/// like every other splitter in the shell.
+#[derive(Clone)]
+struct DockDrag;
+
+#[derive(Clone)]
+struct SidebarDrag;
+
+struct ResizeDragGhost;
+
+impl Render for ResizeDragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().w(px(0.0)).h(px(0.0))
+    }
+}
+
+#[derive(Clone)]
+struct SidebarSections {
+    workspace_rows: Vec<SidebarRow>,
+    session_rows: Vec<SessionSidebarItem>,
+    workspace_ratio: f32,
+    collapsed: bool,
     sessions_show_all: bool,
-    /// A group waiting for the workspace modal to create its next member.
-    /// `(host, group id)`; `None` for a local window. Cleared on cancel and
-    /// consumed by the creation paths.
-    pending_workspace_group: Option<(Option<String>, String)>,
-    agents: Vec<AgentView>,
-    agents_scanning: bool,
-    remote_agents: Vec<AgentView>,
-    remote_agents_scanning: bool,
-    remote_agents_root: Option<String>,
-    /// Fingerprint of the agent registry the last remote scan used. A newly
-    /// enabled or edited agent changes it, so the cached list is re-probed
-    /// without waiting for a manual Refresh.
-    remote_agents_signature: u64,
-    workspaces: WorkspaceSet,
-    /// Workspace list as this window last loaded or wrote it. `persist_state`
-    /// diffs against it so a second window's changes are not overwritten.
-    workspaces_baseline: WorkspaceSet,
-    /// Last string handed to the operating system. A remote window puts its
-    /// host in the caption; the platform call only runs when this changes.
-    os_title: Option<String>,
-    /// Recent workspaces and saved SSH sessions.
-    connections: Connections,
-    spaces: HashMap<String, SpaceRuntime>,
-    state_path: PathBuf,
-    /// Shell command history shared by every pane in every window.
-    command_history: Arc<CommandHistoryStore>,
-    /// The remote window imported its host's shell history once; later tabs
-    /// and splits reuse the shared store.
-    remote_history_imported: bool,
-    /// App-owned known_hosts used when `~/.ssh/known_hosts` is not writable
-    /// (antivirus, a managed profile, a locked file). Keeping it beside the
-    /// other state files means trust survives even though the standard file
-    /// cannot be appended to.
-    known_hosts_fallback: PathBuf,
-    workspace_input: Option<Entity<TextField>>,
-    workspace_error: Option<String>,
-    pending_workspace_close: Option<PendingWorkspaceClose>,
-    /// A tab/pane close waiting because one of its terminals still has work.
-    pending_terminal_close: Option<PendingTerminalClose>,
-    /// A discard click waiting for confirmation in the modal.
-    pending_discard: Option<PendingDiscard>,
-    pending_move_conflict: Option<PendingMoveConflict>,
-    fs: Option<LocalFs>,
-    files_watcher: Option<RecommendedWatcher>,
-    /// Focus target and keyboard cursor of the sidebar's workspace tree.
-    workspace_focus: gpui::FocusHandle,
-    workspace_nav: kit::RowNav,
-    /// Focus target of the GIT / SEARCH / SSH-picker lists, so the shared
-    /// `kit::Row` key semantics can drive selection without per-row focus.
-    git_focus: gpui::FocusHandle,
-    search_focus: gpui::FocusHandle,
-    ssh_picker_focus: gpui::FocusHandle,
-    /// Keyboard cursor of the SSH picker; `None` until the first arrow key.
-    ssh_picker_index: Option<usize>,
-    tree: TreeState,
-    file_clipboard: Option<FileClipboard>,
-    file_undo: UndoStack,
-    file_search: FileSearchState,
-    file_dialog: Option<FileDialog>,
-    custom_agent_form: Option<CustomAgentForm>,
-    file_error: Option<String>,
-    focus_editor_pending: bool,
-    /// How many frames the pending editor focus has been retried. A focus
-    /// request can fail when the editor is not mounted yet; retrying forever
-    /// turns a lost request into a permanent idle wake-up.
-    focus_editor_attempts: u8,
-    show_dock: bool,
-    dock_tab: DockTab,
-    editors: Vec<OpenFile>,
-    active_editor: usize,
-    nav: NavigationHistory,
-    editor_focus: gpui::FocusHandle,
-    /// Horizontal scroll of the editor tab strip. Tabs past the right edge are
-    /// hidden until the wheel or the overflow list brings them into view.
-    editor_tabs_scroll: ScrollHandle,
-    /// Scroll state of the context menu panel, for long menus such as the
-    /// open-editors list.
-    context_menu_scroll: ScrollHandle,
-    /// Actions collected by the last context-menu paint, in visual order.
-    context_menu_actions: std::cell::RefCell<Vec<ContextMenuAction>>,
-    /// Scroll state of the virtualized side-by-side diff row list.
-    diff_scroll: UniformListScrollHandle,
-    /// The last hunk revert, so a diff tab can undo it. `load_diff` replaces
-    /// the whole `DiffView`, so this record lives on the app instead.
-    diff_revert_undo: Option<DiffRevertUndo>,
-    /// Scroll state of the virtualized plain-text editor line list.
-    editor_lines_scroll: UniformListScrollHandle,
-    /// Overview-scrollbar thumb grab. Shared by the plain editor and diff
-    /// lists because only the active tab can receive a drag.
-    editor_scrollbar_drag: Option<EditorScrollbarDrag>,
-    /// Shared hover/drag visibility state for the active editor list.
-    editor_scrollbar_vertical: ScrollbarBase,
-    editor_scrollbar_horizontal: ScrollbarBase,
-    /// Last vertical/horizontal offsets observed for the active editor list.
-    /// A change reveals only the axis that moved, then a timer hides it again
-    /// unless the pointer is still hovering the scrollbar or dragging it.
-    editor_scrollbar_observed: Option<(EditorScrollbarTarget, f32, f32)>,
-    editor_scrollbar_vertical_generation: u64,
-    editor_scrollbar_horizontal_generation: u64,
-    /// Source and per-theme code highlighter for the Markdown preview. The
-    /// parsed document itself is cached inside the `TextView` element state.
-    markdown_cache: markdown::PreviewCache,
-    find: FindState,
-    /// The byte range the active IME composition owns, tagged with the buffer
-    /// state it was written into; see [`EditorImeMark`].
-    editor_ime_marked: Option<EditorImeMark>,
-    editor_fullscreen: bool,
-    /// The drawer is a runtime surface. Its open state is intentionally not
-    /// persisted, so startup restores tabs without covering the terminal.
-    editor_drawer_open: bool,
-    /// Keeps the drawer mounted for its exit transition.
-    editor_drawer_closing: bool,
-    /// Invalidates a closing timer when the drawer reopens or the workspace
-    /// changes before that timer fires.
-    editor_drawer_close_generation: u64,
-    /// Mouse position and image pan when the current image pan drag started.
-    image_drag_origin: Option<(Point<Pixels>, Point<Pixels>)>,
-    image_animation: Rc<RefCell<ImageAnimation>>,
-    autosave_generation: u64,
-    git: Option<GitRepo>,
-    git_status: Option<GitStatus>,
-    /// Local Git processes share one serialized worker. Status reads and
-    /// mutations must not race each other or block the UI event loop.
-    local_git_worker: scm::LocalGitWorker,
-    /// Identity of the repository context that owns queued local work.
-    git_context_key: String,
-    /// Bumped when the active repository context changes; stale worker
-    /// completions still release their queue slot but do not update this UI.
-    git_context_generation: u64,
-    /// Number of user-requested local Git mutations awaiting a UI result.
-    git_operation_pending: usize,
-    /// Virtualized SCM list scroll position.
-    /// Cached flattened SCM rows. Dragging the editor splitter re-renders the
-    /// dock every frame; rebuilding a tree for thousands of paths on each
-    /// frame is what made resizing feel sluggish.
-    git_rows_revision: u64,
-    git_rows_cache: RefCell<(u64, Rc<Vec<GitPanelRow>>)>,
-    /// Bounds of the GIT list as of the last prepaint. Hover is derived from
-    /// the pointer and the list's scroll offset, so the per-row action buttons
-    /// are built only for the row under the pointer instead of for every
-    /// painted row. A cell rather than a field mutation: the bounds are
-    /// captured during prepaint, where re-entering the entity is unsafe.
-    git_list_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
-    /// Cached grouped SEARCH rows, keyed by `FileSearchState::view_revision`.
-    search_rows_cache: RefCell<SearchRowsCache>,
-    /// Cached FILES rows. A 100k-file tree flattened to rows costs about
-    /// 10 ms per rebuild, and the dock re-renders on every notify; the key
-    /// covers every input `build_file_rows` reads.
-    file_rows_cache: RefCell<Option<(FileRowsKey, Rc<Vec<FileListRow>>)>>,
-    /// Selection + drag root shared by the painted FILES rows; see
-    /// [`FilesSelection`].
-    /// Element ids for chrome painted every frame (workspaces, tabs, panes and
-    /// their header buttons). GPUI ids are `SharedString`s, so formatting one
-    /// per frame allocates on every paint; the string is built on first use and
-    /// the `SharedString` (an `Arc`) is cloned afterwards. Keys are model ids,
-    /// so the cache stays bounded by the window's workspace/tab/pane count.
-    element_ids: RefCell<
-        std::collections::HashMap<&'static str, std::collections::HashMap<String, SharedString>>,
-    >,
-    /// Bumped whenever `git_status` is replaced, so the FILES row cache and
-    /// the Git badges cannot go stale behind a repository refresh.
-    git_status_revision: u64,
-    /// Flattened rows of the diff being painted; see [`DiffRowsCache`].
-    diff_rows_cache: DiffRowsCache,
-    quick_diff_marks: HashMap<String, Vec<QuickDiffMark>>,
-    /// Index copy of the active file, compared against the buffer in process.
-    quick_diff_baseline: Option<QuickDiffBaseline>,
-    /// `(path, buffer version, git status revision)` the marks were computed
-    /// for. An equal key means there is nothing to recompute.
-    quick_diff_key: Option<(String, u64, u64)>,
-    /// Ticket for the worker that fetches the baseline.
-    quick_diff_generation: u64,
-    /// Ticket for the debounced gutter refresh after an edit.
-    quick_diff_schedule: u64,
-    /// Ticket for the debounced SEARCH walk.
-    search_debounce: u64,
-    git_error: Option<String>,
-    git_message: Entity<TextField>,
-    git_branches: Vec<String>,
-    git_branch_details: Vec<GitBranch>,
-    git_log: Vec<GitCommit>,
-    git_stashes: Vec<GitStash>,
-    git_stashes_open: bool,
-    show_branches: bool,
-    git_amend: bool,
-    branch_input: Option<Entity<TextField>>,
-    branch_error: Option<String>,
-    scm: ScmViewState,
-    git_refresh_generation: u64,
-    git_async_generation: u64,
-    git_graph_open: bool,
-    git_tree_view: bool,
-    git_tree_collapsed: HashSet<String>,
-    remote_git: Option<RemoteGit>,
-    remote_git_generation: u64,
-    palette_open: bool,
-    palette_input: Entity<TextField>,
-    palette_query: String,
-    palette_results: Vec<PaletteItem>,
-    palette_index: usize,
-    palette_error: Option<String>,
-    palette_generation: u64,
-    palette_busy: bool,
-    /// Debounce token for the palette's content search (`?term`): typing must
-    /// start at most one walk after a short pause.
-    palette_debounce: u64,
-    /// Cancel flag of the palette walk that is currently running.
-    palette_cancel: Option<cob_fs::Cancellation>,
-    /// Read-only "Explain agent state" overlay for the active pane.
-    agent_explain_open: bool,
-    stored_layouts: LayoutStore,
-    /// The layout store as this window last wrote it. Debounced writes diff
-    /// against this to merge only the entries this window changed.
-    layouts_flushed: LayoutStore,
-    /// Bumped for every scheduled layout write; a stale timer does nothing.
-    layouts_write_generation: u64,
-    workspace_states: WorkspaceStateStore,
-    /// Editor state as this window last flushed, for delta writes.
-    workspace_states_saved: WorkspaceStateStore,
-    workspace_state_path: PathBuf,
-    settings: AppSettings,
-    /// Settings as this window last loaded or saved them; a save merges
-    /// changes other windows made in the meantime.
-    settings_baseline: AppSettings,
-    /// The applied theme. Every colour this window paints is read from here;
-    /// `apply_theme` is the only place that replaces it.
-    theme: Arc<theme::ThemeSnapshot>,
-    /// What the platform was last told about the window backdrop: whether the
-    /// material is on, whether the legacy clear-acrylic path was requested, and
-    /// whether the backdrop blurs. `render` compares it with the wanted triple
-    /// so the DWM/NSWindow call only runs when the state actually changes.
-    window_material_applied: (bool, bool, bool),
-    /// Whether the platform actually made the window translucent. The
-    /// backdrop is chosen per OS (DWM system backdrop on Windows 11 22H2+, the
-    /// legacy accent policy on Windows 10, vibrancy on macOS), so chrome must
-    /// paint opaque planes when the platform says no.
-    backdrop_active: bool,
-    /// Which titlebar caption button the pointer is over (`titlebar-min`,
-    /// `titlebar-max`, `titlebar-close`). Kept here because the glyph is a
-    /// painted path: a hover style cannot recolour it, so the button repaints
-    /// on enter/leave instead.
-    titlebar_hover: Option<&'static str>,
-    /// The resolved code font shared by terminal, editor, diff and Markdown.
-    /// `Auto` follows the theme, and any unavailable family falls back to the
-    /// bundled Nerd Font.
-    terminal_font: SharedString,
-    /// Set when code settings asked for a family that is not installed; the
-    /// settings page shows it so the fallback is not silent.
-    code_font_missing: Option<SharedString>,
-    /// Resolved interface font used by the root element.
-    ui_font: SharedString,
-    /// A missing UI family is reported beside its picker.
-    ui_font_missing: Option<SharedString>,
-    /// Installed families cached for the Settings pickers. Rescanning
-    /// DirectWrite on every frame would make an open menu needlessly expensive.
-    font_catalog: Vec<SharedString>,
-    /// Search text shared by the code and interface font pickers.
-    font_search: Entity<TextField>,
-    font_search_query: String,
-    settings_path: PathBuf,
-    show_settings: bool,
-    settings_tab: SettingsTab,
-    /// Which settings select (theme, auto save, idle timeout) has its menu
-    /// open. `None` means every menu is closed.
-    settings_dropdown: Option<SettingsDropdown>,
-    /// A restore-defaults click waiting for confirmation.
-    pending_settings_reset: Option<SettingsReset>,
-    /// The window's close button was pressed and the app is waiting for the
-    /// quit confirmation.
-    pending_app_close: bool,
-    /// The theme diagnostics banner is expanded to show per-file errors.
-    theme_details_open: bool,
-    new_tab_input: Option<Entity<TextField>>,
-    recording_shortcut: Option<String>,
-    /// Focus target of the Settings dialog card. The dialog has no text field
-    /// on most tabs, and the software renderer stops building the shell while
-    /// a covering modal is open, so the previously focused pane leaves the
-    /// render tree. Without a focusable node inside the dialog GPUI cannot
-    /// resolve a key path and every key (Esc, the settings chord, shortcut
-    /// recording) is dropped; the card holding focus keeps keys flowing.
-    settings_focus: gpui::FocusHandle,
-    last_window_size: Option<(f32, f32)>,
-    last_window_save: Instant,
-    /// When the window size was last sampled. `remember_window_size` runs in
-    /// the render prologue; asking the platform for `IsZoomed` and the window
-    /// rect on every frame is pure syscall tax when the size changes at most a
-    /// few times a second.
-    last_window_size_check: Instant,
-    /// Last observed activation state, for `on_window_change` auto save.
-    last_window_active: bool,
-    /// Rolling window of root-render construction times (debug builds, or a
-    /// release build with `COBDECK_FRAME_BUDGET=1`).
-    frame_budget: FrameBudget,
-    /// Motion was turned off automatically because construction exceeded the
-    /// frame gate for a whole window (see `record_frame_time`). It stops both
-    /// the enter transitions and the status pulse, which is why it starts
-    /// `false` even on a software renderer. Sticky for the process: a
-    /// threshold that was missed once should not be re-tested by re-enabling
-    /// animation every 300 frames.
-    motion_degraded: bool,
-    /// Cached line index of the last buffer painted, keyed by path. The index
-    /// carries the `(tab, revision)` it was built for, so a repaint compares two
-    /// integers instead of re-scanning the buffer to decide whether to reuse it.
-    editor_lines_cache: RefCell<Option<(String, Rc<EditorLineIndex>)>>,
-    /// Whether this window is active. The remote-editor poll slows to a
-    /// 10-second idle cadence in the background; activation checks the active
-    /// tab immediately.
-    remote_editor_window_active: bool,
-    /// Keeps the window-activation observer for the remote-editor poll alive.
-    remote_editor_activation: Option<gpui::Subscription>,
-    /// Actual advance and row height of the selected code font at the
-    /// editor's 12px text size. Click mapping, virtual-row geometry and diff
-    /// hit testing all use these instead of assuming the bundled font's width.
-    editor_char_width: f32,
-    editor_line_height: f32,
-    editor_metrics_key: Option<(SharedString, u32)>,
-    /// Monotonic ticket for a user-requested editor open. An async load that
-    /// completes after a newer request must not steal the active tab or
-    /// revive a tab the user closed.
-    editor_open_seq: u64,
+    sessions_show_terminals: bool,
+    app: WeakEntity<DeckApp>,
 }
 
-/// Rolling window of root-render construction times. Layout and paint happen
-/// inside GPUI after `Render::render` returns and are not visible here.
-///
-/// `samples` is also the input to the motion gate: a P95 above
-/// `ui::motion::FRAME_BUDGET_MS` turns transitions off for the rest of the
-/// process.
-#[derive(Default)]
-struct FrameBudget {
-    frames: u32,
-    total: Duration,
-    max: Duration,
-    samples: VecDeque<Duration>,
-    /// Timestamp of the previous root render. The gap between consecutive
-    /// renders is the only in-app view of the full frame: element construction
-    /// is ~0.1 ms, while layout, paint and a software present happen inside
-    /// GPUI after `render` returns.
-    last_render: Option<Instant>,
-    /// Recent active-frame gaps. A gap above `MAX_ACTIVE_FRAME_GAP` means the
-    /// window was idle, not that a frame took that long.
-    intervals: VecDeque<Duration>,
-    /// UI-thread CPU clock at the previous render start. The difference to the
-    /// next sample is the CPU cost of the whole previous frame (construction,
-    /// layout, paint). A large wall interval with a small CPU delta means the
-    /// thread was waiting or preempted, not rasterizing.
-    last_cpu: Option<Duration>,
-    cpu_total: Duration,
-    cpu_max: Duration,
-    cpu_samples: VecDeque<Duration>,
+#[derive(Clone)]
+struct SessionSidebarItem {
+    item: SidebarMenuItem,
+    status_lamp: Option<SidebarStatusLamp>,
+    workspace_id: Option<String>,
+    pane_id: Option<String>,
+    collapsed: bool,
+    drag: Option<SidebarRowDrag>,
+    target: Option<SidebarRowTarget>,
+    preview: SidebarRowPreview,
+    drag_app: Option<WeakEntity<DeckApp>>,
 }
 
-/// How many frames one summary covers, and how many samples the gate keeps.
-const FRAME_BUDGET_WINDOW: usize = 300;
-
-/// Gaps above this are idle time, not a frame cost.
-const MAX_ACTIVE_FRAME_GAP: Duration = Duration::from_secs(1);
-
-/// Debug builds always collect frame counters; a release build needs
-/// `COBDECK_FRAME_BUDGET=1`. The counters feed the motion budget gate and the
-/// optional per-frame trace, so a normal release run pays nothing.
-fn frame_stats_enabled() -> bool {
-    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
-        cfg!(debug_assertions) || std::env::var_os(cob_brand::FRAME_BUDGET_ENV).is_some()
-    });
-    *ENABLED
-}
-
-/// One `frame trace:` line per frame, for burst analysis; see
-/// [`CobDeckApp::record_frame_time`]. Off unless explicitly asked for, and
-/// resolved once so a normal frame pays nothing.
-fn trace_frames_enabled() -> bool {
-    static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os(cob_brand::FRAME_TRACE_ENV).is_some());
-    *ENABLED
-}
-
-/// Nearest-rank P95 of a sample window.
-fn frame_p95(samples: &VecDeque<Duration>) -> Duration {
-    if samples.is_empty() {
-        return Duration::ZERO;
-    }
-    let mut sorted: Vec<Duration> = samples.iter().copied().collect();
-    sorted.sort_unstable();
-    let rank = (sorted.len() * 95).div_ceil(100).saturating_sub(1);
-    sorted[rank.min(sorted.len() - 1)]
-}
-
-impl CobDeckApp {
-    fn files_ui_state(&self, _cx: &gpui::App) -> FilesUiState {
-        self.columns.files_ui.clone()
-    }
-
-    /// Interface scale relative to [`cob_config::DEFAULT_UI_FONT_SIZE`]. Every
-    /// relative UI size is rem-based, so setting the window's rem base to
-    /// `16 * ui_scale()` makes `text_sm` (0.875 rem) equal `ui_font_size` and
-    /// scales the chrome, lists, editor and diff together. The terminal keeps
-    /// its own `font_size`, which is pushed through `TerminalStyle`.
-    pub(super) fn ui_scale(&self) -> f32 {
-        (self.settings.ui_font_size / cob_config::DEFAULT_UI_FONT_SIZE).clamp(
-            cob_config::MIN_UI_FONT_SIZE / cob_config::DEFAULT_UI_FONT_SIZE,
-            cob_config::MAX_UI_FONT_SIZE / cob_config::DEFAULT_UI_FONT_SIZE,
-        )
-    }
-
-    /// A fixed UI size written for the default rem base, scaled with the
-    /// interface font. Used where a `Pixels` value is needed (hit testing,
-    /// virtual-list geometry) rather than a cascading text style.
-    pub(super) fn ui_px(&self, base: f32) -> Pixels {
-        px(base * self.ui_scale())
-    }
-
-    /// Open the root of a window. `primary` marks the window restored at
-    /// startup: only it owns the saved startup size; windows created later
-    /// open at the default size and must not overwrite that record.
-    pub fn new(window: &mut Window, cx: &mut Context<Self>, primary: bool) -> Self {
-        Self::build(window, cx, None, None, None, Vec::new(), None, primary)
-    }
-
-    /// Startup root view: the window is local until the saved SSH host is
-    /// reconnected, then it is replaced by the remote window. `hosts` carries
-    /// the rest of the saved window's hosts, which come back as disconnected
-    /// rows instead of extra reconnects.
-    pub(crate) fn new_restoring_remote(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        user: String,
-        host: String,
-        port: u16,
-        hosts: Vec<HostRef>,
+impl SessionSidebarItem {
+    fn new(
+        item: SidebarMenuItem,
+        workspace_id: String,
+        pane_id: String,
+        indicator: Indicator,
+        mark: Option<(Entity<StatusMarkView>, StatusMarkSpec, bool)>,
     ) -> Self {
-        let hosts = hosts.into_iter().map(|host| host.identity()).collect();
-        Self::build(
-            window,
-            cx,
-            None,
-            None,
-            Some(StartupRemote {
-                user,
-                host,
-                port,
-                hosts,
-            }),
-            Vec::new(),
-            None,
-            true,
-        )
-    }
-
-    /// Root view of a remote window. The connection is already authenticated;
-    /// `install_pending_remote_session` puts its shell into the first tab of
-    /// the host's last workspace, or into `~` when the host has none yet.
-    /// `hosts` registers the window's other saved hosts as disconnected rows.
-    pub(super) fn new_remote(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        remote: RemoteWindow,
-        session: SshSession,
-        hosts: Vec<HostIdentity>,
-    ) -> Self {
-        Self::build(
-            window,
-            cx,
-            Some(remote),
-            Some(session),
-            None,
-            hosts,
-            None,
-            false,
-        )
-    }
-
-    /// Root view of a window that takes over a whole host from another
-    /// window ("move host to a new window"). Every `SpaceRuntime` in the slot
-    /// is live: the sessions, views and editor buffers move, not reconnects.
-    pub(super) fn new_handover(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        slot: HostSlot,
-    ) -> Self {
-        Self::build(window, cx, None, None, None, Vec::new(), Some(slot), false)
-    }
-
-    /// Aggregate every workspace's sessions for the sidebar's workspace rows.
-    ///
-    /// The active workspace and the spaces stashed in this window hold live
-    /// `SessionHandle`s, so their statuses are current. A workspace that only
-    /// exists in `layouts.json` is reported with `known: false`: its stored
-    /// pane count is all we can say, and the row must not invent a status.
-    fn workspace_summaries(&self) -> Vec<WorkspaceSummary> {
-        hosts::summaries_for(
-            &self.workspaces,
-            self.workspaces.active_id(),
-            Some((&self.layout, &self.panes)),
-            &self.spaces,
-            &self.stored_layouts,
-        )
-    }
-
-    /// Session rows for the active workspace, in the user's saved sidebar
-    /// order. Unknown pane ids keep their layout order after listed rows.
-    fn active_workspace_sessions(&self) -> Vec<SidebarSession> {
-        let Some(workspace) = self.workspaces.active() else {
-            return Vec::new();
-        };
-        collect_sidebar_sessions(
-            &self.theme,
-            &workspace.id,
-            &self.layout,
-            Some(&self.panes),
-            None,
-            workspace.session_order(),
-            true,
-            workspace.show_terminals,
-        )
-    }
-
-    /// Session rows for the SESSIONS section. With `all`, the stashed
-    /// workspaces of the active host follow the active workspace's rows in
-    /// sidebar order, and **only Agent sessions** are listed: the list is an
-    /// agent monitor, so plain terminal panes stay out even in workspaces that
-    /// have "show terminals" turned on. Their panes are live but off screen,
-    /// and a row is navigation-only (left click switches workspace).
-    /// Background hosts keep no live panes and are not included.
-    fn sidebar_sessions(&self, all: bool) -> Vec<SidebarSession> {
-        if !all {
-            return self.active_workspace_sessions();
+        Self {
+            item,
+            status_lamp: Some(SidebarStatusLamp { indicator, mark }),
+            workspace_id: Some(workspace_id),
+            pane_id: Some(pane_id),
+            collapsed: false,
+            drag: None,
+            target: None,
+            preview: SidebarRowPreview::default(),
+            drag_app: None,
         }
-        let Some(active) = self.workspaces.active() else {
-            return Vec::new();
-        };
-        // `show_terminals = false` for every workspace: plain panes never enter
-        // the whole-host view, whatever each workspace's toggle says.
-        let mut sessions = collect_sidebar_sessions(
-            &self.theme,
-            &active.id,
-            &self.layout,
-            Some(&self.panes),
-            None,
-            active.session_order(),
-            true,
-            false,
-        );
-        let active_id = active.id.clone();
-        for workspace in self.workspaces.workspaces() {
-            if workspace.id == active_id {
-                continue;
-            }
-            let Some(space) = self.spaces.get(&workspace.id) else {
-                continue;
-            };
-            let mut more = collect_sidebar_sessions(
-                &self.theme,
-                &workspace.id,
-                &space.layout,
-                Some(&space.panes),
-                None,
-                workspace.session_order(),
-                false,
-                false,
-            );
-            sessions.append(&mut more);
-        }
-        sessions
     }
 
-    /// `· user@host[:port]` for the active host of a remote window, `None`
-    /// locally. Host identity is the window's, not a pane's; a multi-host
-    /// window shows the host it is currently displaying.
-    pub(super) fn window_host_label(&self) -> Option<String> {
-        self.remote
-            .as_ref()
-            .map(|remote| format!("· {}", remote.config.label()))
-            .or_else(|| {
-                self.active_host
-                    .as_ref()
-                    .map(|host| format!("· {}@{}:{}", host.user, host.host, host.port))
+    fn placeholder(item: SidebarMenuItem) -> Self {
+        Self {
+            item,
+            status_lamp: None,
+            workspace_id: None,
+            pane_id: None,
+            collapsed: false,
+            drag: None,
+            target: None,
+            preview: SidebarRowPreview::default(),
+            drag_app: None,
+        }
+    }
+
+    fn draggable(
+        mut self,
+        drag: SidebarRowDrag,
+        target: SidebarRowTarget,
+        preview: SidebarRowPreview,
+        app: WeakEntity<DeckApp>,
+    ) -> Self {
+        self.drag = Some(drag);
+        self.target = Some(target);
+        self.preview = preview;
+        self.drag_app = Some(app);
+        self
+    }
+}
+
+impl Collapsible for SessionSidebarItem {
+    fn is_collapsed(&self) -> bool {
+        self.collapsed
+    }
+
+    fn collapsed(mut self, collapsed: bool) -> Self {
+        self.collapsed = collapsed;
+        self
+    }
+}
+
+impl SidebarItem for SessionSidebarItem {
+    fn render(
+        self,
+        id: impl Into<ElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement {
+        let id = id.into();
+        let Self {
+            item,
+            status_lamp,
+            workspace_id: _,
+            pane_id: _,
+            collapsed,
+            drag,
+            target,
+            preview,
+            drag_app,
+        } = self;
+        let row = render_sidebar_item(item, id.clone(), collapsed, status_lamp, window, cx);
+        let mut container = div()
+            .id(format!("{id}-drag"))
+            .relative()
+            .w_full()
+            .when(preview.highlight, |this| {
+                this.bg(cx.theme().tokens.sidebar_accent.opacity(0.35))
             })
-    }
-
-    fn build(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        remote: Option<RemoteWindow>,
-        session: Option<SshSession>,
-        startup_remote: Option<StartupRemote>,
-        startup_hosts: Vec<HostIdentity>,
-        handover: Option<HostSlot>,
-        primary: bool,
-    ) -> Self {
-        // Settings, recents and saved sessions stay global. Only workspace and
-        // layout state is scoped to the remote connection.
-        let global_state_path = app_state_path();
-        let active_identity = remote
-            .as_ref()
-            .map(RemoteWindow::identity)
-            .or_else(|| handover.as_ref().map(|slot| slot.identity.clone()));
-        let state_path = match (&remote, &handover) {
-            (Some(remote), _) => storage::remote_state_path(
-                &global_state_path,
-                &remote.config.user,
-                &remote.config.host,
-                remote.config.port,
-            ),
-            (None, Some(slot)) => slot.state.state_path.clone(),
-            (None, None) => global_state_path.clone(),
-        };
-        let fallback_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let is_remote_window = active_identity.is_some();
-        let workspaces = if let Some(slot) = &handover {
-            slot.state.workspaces.clone()
-        } else {
-            match &remote {
-                // A remote window starts with no open folder: the folder picker
-                // fills it, seeded by the last workspace for this host or `pwd`.
-                Some(_) => WorkspaceSet::load_remote(&state_path).unwrap_or_default(),
-                None => WorkspaceSet::load_or_default(&state_path, fallback_root),
-            }
-        };
-        let connections = Connections::load(&global_state_path);
-        let stored_layouts = handover
-            .as_ref()
-            .map(|slot| slot.state.stored_layouts.clone())
-            .unwrap_or_else(|| load_layout_store(&state_path));
-        let workspace_state_path = handover
-            .as_ref()
-            .map(|slot| slot.state.workspace_state_path.clone())
-            .unwrap_or_else(|| storage::workspace_state(&state_path));
-        let workspace_states = handover
-            .as_ref()
-            .map(|slot| slot.state.workspace_states.clone())
-            .unwrap_or_else(|| load_workspace_states(&workspace_state_path));
-        let settings_path = cob_config::settings_path(&global_state_path);
-        let known_hosts_fallback = storage::known_hosts(&global_state_path);
-        // Shell history is scoped to what it belongs to: one list for this
-        // machine and one per SSH host. Both live in the app's own state
-        // directory (`history/`), never in the shell's own configuration.
-        storage::migrate_command_history(&global_state_path);
-        let history_path = match &active_identity {
-            Some(identity) => storage::history_file(
-                &global_state_path,
-                &identity.user,
-                &identity.host,
-                identity.port,
-            ),
-            None => storage::local_history_file(&global_state_path),
-        };
-        let command_history = match &handover {
-            Some(slot) => Arc::clone(&slot.state.command_history),
-            None => CommandHistoryStore::load(history_path),
-        };
-        if !is_remote_window {
-            // Suggestions are useful from the first prompt: seed them with the
-            // commands the user already typed in PowerShell, not just this
-            // session's.
-            crate::command_history::seed_local_history(&command_history, &global_state_path);
-        }
-        let settings = AppSettings::load_or_default(&settings_path);
-        // Automation and screenshot runs can point the app at a scratch theme
-        // directory; otherwise user themes live beside `settings.json`.
-        let theme_dir = std::env::var_os(cob_brand::THEME_DIR_ENV)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| storage::themes_dir(&global_state_path));
-        theme::set_radius_override(settings.corner_radius);
-        theme::configure(&theme_dir, &settings.theme);
-        // Resolve code and UI fonts before the first pane is created, so the
-        // startup window already uses the saved choices.
-        let theme_snapshot = theme::snapshot();
-        let font_catalog = crate::fonts::available_families(cx);
-        let (terminal_font, code_font_missing) =
-            crate::fonts::resolve_code_font(&settings.code_font, &theme_snapshot, cx);
-        let (ui_font, ui_font_missing) = crate::fonts::resolve_ui_font(&settings.ui_font, cx);
-        let font_search =
-            cx.new(|cx| TextField::new("", "Search installed fonts", false, cx).compact());
-
-        // The reveal eye's tooltip is localised, but the field is created
-        // before the app exists; `sync_ssh_secret_tooltip` fills it in below
-        // and the language buttons refresh it.
-        let ssh = SshForm {
-            host: cx.new(|cx| TextField::new("", "IP", false, cx)),
-            port: cx.new(|cx| TextField::new("22", "22", false, cx)),
-            user: cx.new(|cx| TextField::new(default_user(), "user", false, cx)),
-            password: cx.new(|cx| {
-                TextField::new("", "password or key passphrase", true, cx)
-                    .secret()
-                    .ascii_only()
-            }),
-            key_path: cx.new(|cx| TextField::new("", "~/.ssh/id_ed25519", false, cx)),
-            one_key_label: cx.new(|cx| TextField::new("", "", false, cx)),
-            use_key: false,
-            use_one_key: false,
-            selected_one_key: None,
-            one_key_picker_open: false,
-            save_as_one_key: false,
-            trust_new: true,
-            error: None,
-            busy: false,
-            generation: 0,
-        };
-        let workspace_focus = cx.focus_handle();
-        let git_focus = cx.focus_handle();
-        let search_focus = cx.focus_handle();
-        let ssh_picker_focus = cx.focus_handle();
-        let settings_focus = cx.focus_handle();
-        let editor_focus = cx.focus_handle();
-        let diff_scroll = UniformListScrollHandle::new();
-        let editor_lines_scroll = UniformListScrollHandle::new();
-        let git_message = cx.new(|cx| TextField::new("", "commit message", false, cx).multiline());
-        git_message.update(cx, |field, cx| {
-            field.set_wrap_width((settings.dock_width - 16.0).max(120.0), cx);
-        });
-        let palette_input = cx.new(|cx| TextField::new("", "search files · ?content", false, cx));
-        let file_search_placeholder = match settings.language {
-            Language::En => "Search",
-            Language::Zh => "搜索",
-        };
-        let file_search_input = cx.new(|cx| TextField::new("", file_search_placeholder, false, cx));
-        let file_search_replace = cx.new(|cx| TextField::new("", "replace with", false, cx));
-        let search_include = cx.new(|cx| {
-            TextField::new(
-                settings.search.include.join(", "),
-                "files to include",
-                false,
-                cx,
-            )
-        });
-        let search_exclude = cx.new(|cx| {
-            TextField::new(
-                settings.search.exclude.join(", "),
-                "files to exclude",
-                false,
-                cx,
-            )
-        });
-        let find_query = cx.new(|cx| TextField::new("", "find", false, cx).select_all_on_type());
-        let find_replacement = cx.new(|cx| TextField::new("", "replace with", false, cx));
-        let (window_width, window_height) = logical_window_size(window);
-        let scale = window.scale_factor();
-        log::info!(
-            "window: {window_width:.0}x{window_height:.0} logical @ {scale:.2}x ({}x{} device)",
-            (window_width * scale).round() as i32,
-            (window_height * scale).round() as i32,
-        );
-        crate::gpu::observe_window(window);
-        if crate::gpu::is_software() {
-            log::warn!(
-                "renderer: software rendering ({}); terminal frames are capped at 30 fps, enter transitions are off and the status pulse samples every 150 ms",
-                crate::gpu::name().unwrap_or_else(|| "WARP".to_string())
-            );
-        } else {
-            log::info!(
-                "renderer: hardware rendering ({})",
-                crate::gpu::name().unwrap_or_else(|| "unknown adapter".to_string())
-            );
-        }
-        let active_connection = if remote.is_some() {
-            HostConnection::Connected
-        } else {
-            HostConnection::Disconnected
-        };
-        let mut host_order = Vec::new();
-        for identity in &startup_hosts {
-            let id = identity.id();
-            if !host_order.contains(&id) {
-                host_order.push(id);
-            }
-        }
-        if let Some(identity) = &active_identity {
-            let id = identity.id();
-            if !host_order.contains(&id) {
-                host_order.insert(0, id);
-            }
-        }
-        let columns = ColumnViews::new(cx);
-        let mut app = Self {
-            columns,
-            ime_hook_installed: false,
-            primary_window: primary,
-            layout: Layout::new(),
-            panes: HashMap::new(),
-            pending_panes: HashSet::new(),
-            pending_connections: HashMap::new(),
-            pane_drag_target: None,
-            tab_drag_target: None,
-            sidebar_drop_target: None,
-            ssh,
-            show_ssh: false,
-            show_ssh_picker: false,
-            pending_ssh_delete: None,
-            editing_saved_ssh: None,
-            remote,
-            active_host: active_identity.clone(),
-            remote_window: active_identity.is_some(),
-            active_connection,
-            active_connection_error: None,
-            hosts: HashMap::new(),
-            host_order,
-            collapsed_hosts: HashSet::new(),
-            pending_host_action: None,
-            pending_host_request: None,
-            global_state_path: global_state_path.clone(),
-            startup_remote,
-            startup_generation: 0,
-            startup_started: false,
-            pending_remote_session: session,
-            remote_picker: RemotePickerState::default(),
-            remote_home_generation: 0,
-            remote_backend_generation: 0,
-            remote_fs_pending: None,
-            remote_fs_retries: 0,
-            remote_fs_retry_pane: None,
-            remote_fs_retry_generation: 0,
-            remote_fs_error: None,
-            rename: None,
-            context_menu: None,
-            context_menu_actions: std::cell::RefCell::new(Vec::new()),
-            focus_pending: None,
-            error: None,
-            prefix_active: false,
-            prefix_chord: None,
-            prefix_since: Instant::now(),
-            sidebar_open: true,
-            sessions_show_all: false,
-            pending_workspace_group: None,
-            agents: Vec::new(),
-            agents_scanning: false,
-            remote_agents: Vec::new(),
-            remote_agents_scanning: false,
-            remote_agents_root: None,
-            remote_agents_signature: 0,
-            workspaces_baseline: workspaces.clone(),
-            workspaces,
-            os_title: None,
-            connections,
-            spaces: HashMap::new(),
-            state_path,
-            command_history,
-            remote_history_imported: false,
-            known_hosts_fallback,
-            workspace_input: None,
-            workspace_error: None,
-            pending_workspace_close: None,
-            pending_terminal_close: None,
-            pending_discard: None,
-            pending_move_conflict: None,
-            fs: None,
-            files_watcher: None,
-            workspace_focus,
-            workspace_nav: kit::RowNav::new(),
-            git_focus,
-            search_focus,
-            ssh_picker_focus,
-            ssh_picker_index: None,
-            tree: TreeState::default(),
-            file_clipboard: None,
-            file_undo: UndoStack::default(),
-            file_search: FileSearchState {
-                input: file_search_input,
-                replace: file_search_replace,
-                include: search_include,
-                exclude: search_exclude,
-                replace_open: false,
-                options_open: false,
-                case_sensitive: settings.search.case_sensitive,
-                whole_word: settings.search.whole_word,
-                regex: settings.search.regex,
-                preserve_case: settings.search.preserve_case,
-                smart_case: settings.search.smart_case,
-                multiline: settings.search.multiline,
-                context_lines: settings.search.context_lines,
-                max_results: settings.search.max_results,
-                query: String::new(),
-                signature: None,
-                cancel: None,
-                context: String::new(),
-                results: Vec::new(),
-                view_revision: 0,
-                index: 0,
-                busy: false,
-                error: None,
-                notice: None,
-                truncated: false,
-                timed_out: false,
-                generation: 0,
-                collapsed_files: HashSet::new(),
-                replace_undo: None,
-            },
-            file_dialog: None,
-            custom_agent_form: None,
-            file_error: None,
-            focus_editor_pending: false,
-            focus_editor_attempts: 0,
-            show_dock: true,
-            dock_tab: DockTab::Files,
-            editors: Vec::new(),
-            active_editor: 0,
-            nav: NavigationHistory::default(),
-            editor_focus,
-            editor_tabs_scroll: ScrollHandle::new(),
-            context_menu_scroll: ScrollHandle::new(),
-            diff_scroll,
-            diff_revert_undo: None,
-            editor_lines_scroll,
-            editor_scrollbar_drag: None,
-            editor_scrollbar_vertical: ScrollbarBase::default(),
-            editor_scrollbar_horizontal: ScrollbarBase::default(),
-            editor_scrollbar_observed: None,
-            editor_scrollbar_vertical_generation: 0,
-            editor_scrollbar_horizontal_generation: 0,
-            markdown_cache: markdown::PreviewCache::default(),
-            editor_lines_cache: RefCell::new(None),
-            remote_editor_window_active: false,
-            remote_editor_activation: None,
-            editor_char_width: EDITOR_CHAR_WIDTH,
-            editor_line_height: EDITOR_LINE_HEIGHT,
-            editor_metrics_key: None,
-            editor_open_seq: 0,
-            frame_budget: FrameBudget::default(),
-            // Starting un-degraded is what keeps a software renderer's status
-            // pulse alive: `enter_animation` excludes WARP on its own, while
-            // only a measured P95 above the gate stops the pulse. A machine
-            // that cannot afford motion still degrades within 300 frames.
-            motion_degraded: false,
-            find: FindState {
-                open: false,
-                replace_open: false,
-                query: find_query,
-                replacement: find_replacement,
-                case_sensitive: false,
-                whole_word: false,
-                regex: settings.editor.find_regex,
-                preserve_case: settings.editor.find_preserve_case,
-                matches: Vec::new(),
-                error: None,
-                index: None,
-                replaced: None,
-                signature: None,
-                diff_matches: Vec::new(),
-                diff_lines: HashMap::new(),
-                diff_signature: None,
-            },
-            editor_ime_marked: None,
-            editor_fullscreen: false,
-            editor_drawer_open: false,
-            editor_drawer_closing: false,
-            editor_drawer_close_generation: 0,
-            image_drag_origin: None,
-            image_animation: Rc::new(RefCell::new(ImageAnimation::default())),
-            autosave_generation: 0,
-            git: None,
-            git_status: None,
-            local_git_worker: scm::LocalGitWorker::new(),
-            git_context_key: String::new(),
-            git_context_generation: 0,
-            git_operation_pending: 0,
-            git_rows_revision: 1,
-            git_rows_cache: RefCell::new((0, Rc::new(Vec::new()))),
-            git_list_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
-            search_rows_cache: RefCell::new(SearchRowsCache::default()),
-            file_rows_cache: RefCell::new(None),
-            element_ids: RefCell::new(std::collections::HashMap::new()),
-            git_status_revision: 0,
-            diff_rows_cache: RefCell::new(None),
-            quick_diff_marks: HashMap::new(),
-            quick_diff_baseline: None,
-            quick_diff_key: None,
-            quick_diff_generation: 0,
-            quick_diff_schedule: 0,
-            search_debounce: 0,
-            git_error: None,
-            git_message,
-            git_branches: Vec::new(),
-            git_branch_details: Vec::new(),
-            git_log: Vec::new(),
-            git_stashes: Vec::new(),
-            git_stashes_open: false,
-            show_branches: false,
-            git_amend: false,
-            branch_input: None,
-            branch_error: None,
-            scm: ScmViewState::default(),
-            git_refresh_generation: 0,
-            git_async_generation: 0,
-            git_graph_open: true,
-            git_tree_view: true,
-            git_tree_collapsed: HashSet::new(),
-            remote_git: None,
-            remote_git_generation: 0,
-            palette_open: false,
-            palette_input,
-            palette_query: String::new(),
-            palette_results: Vec::new(),
-            palette_index: 0,
-            palette_error: None,
-            palette_generation: 0,
-            palette_busy: false,
-            palette_debounce: 0,
-            palette_cancel: None,
-            agent_explain_open: false,
-            layouts_flushed: stored_layouts.clone(),
-            layouts_write_generation: 0,
-            stored_layouts,
-            workspace_states_saved: workspace_states.clone(),
-            workspace_states,
-            workspace_state_path,
-            settings_baseline: settings.clone(),
-            settings,
-            theme: theme_snapshot,
-            window_material_applied: (false, false, false),
-            backdrop_active: false,
-            titlebar_hover: None,
-            terminal_font,
-            code_font_missing,
-            ui_font,
-            ui_font_missing,
-            font_catalog,
-            font_search,
-            font_search_query: String::new(),
-            settings_path,
-            show_settings: false,
-            settings_tab: SettingsTab::Appearance,
-            settings_dropdown: None,
-            settings_focus,
-            pending_settings_reset: None,
-            pending_app_close: false,
-            theme_details_open: false,
-            new_tab_input: None,
-            recording_shortcut: None,
-            last_window_size: None,
-            last_window_save: Instant::now() - Duration::from_secs(1),
-            last_window_size_check: Instant::now() - Duration::from_secs(1),
-            last_window_active: true,
-        };
-        // Startup installs the snapshot directly (no `install_theme`), so the
-        // component library's globals need the same push here.
-        markdown::install_base_theme(&app.theme, cx);
-        let font_search = app.font_search.clone();
-        cx.observe(&font_search, |this, field, cx| {
-            let query = field.read(cx).value().to_string();
-            if query != this.font_search_query {
-                this.font_search_query = query;
-                cx.notify();
-            }
-        })
-        .detach();
-        if let Some(warning) = app.connections.take_warnings().into_iter().next() {
-            app.error = Some(match warning.backup {
-                Some(backup) => format!("{} ({})", warning.message, backup.display()),
-                None => warning.message,
+            .child(row)
+            .when_some(preview.insertion_after, |this, after_target| {
+                this.child(sidebar_insertion_line(after_target, cx))
             });
-        }
-        if let Some(slot) = handover {
-            app.install_handover(slot, window, cx);
-        } else if app.is_remote() {
-            // Other saved hosts come back as disconnected rows; only the
-            // active host reconnects at startup.
-            app.register_startup_hosts(startup_hosts);
-            // A host key that could not be persisted is reported even while
-            // the folder picker is open; the session itself is usable. Keep a
-            // connection-store warning when the host itself has none.
-            app.error = app
-                .pending_remote_session
-                .as_ref()
-                .and_then(|session| session.warning.clone())
-                .or(app.error.take());
-            app.apply_font_size(cx);
-            app.record_last_session();
-            // Reuse this host's existing workspace; a host that has never
-            // been opened lands in `~`. The folder picker is a fallback only.
-            app.open_remote_start_workspace(window, cx);
-        } else if app.startup_remote.is_some() {
-            // The local window is only a loading screen. Keep local layouts,
-            // editors and recents untouched until the remote attempt either
-            // succeeds (this window is removed) or fails (local content is
-            // initialized by `finish_remote_restore_failure`). The attempt
-            // starts on the first render, not inside `build_root_view`.
-            app.apply_font_size(cx);
-        } else {
-            app.initialize_local_session(window, cx);
-        }
-        app.sync_ssh_secret_tooltip(cx);
-        // The window's close button asks before dropping every session. A
-        // second close while the dialog is open means "yes".
-        let view = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
-            view.update(cx, |this, cx| {
-                // The startup window is a loading screen that replaces itself;
-                // do not put a confirmation in front of it.
-                if this.startup_remote.is_some() || this.pending_app_close {
-                    return true;
-                }
-                this.pending_app_close = true;
-                cx.notify();
-                false
+        let (Some(drag), Some(row_target), Some(app)) = (drag, target, drag_app) else {
+            return container.into_any_element();
+        };
+
+        let drag_app = app.clone();
+        let move_app = app.clone();
+        let drop_app = app;
+        let drop_target = row_target.clone();
+        container = container
+            .cursor(gpui_kit::CursorStyle::OpenHand)
+            .on_drag(drag, move |drag, _offset, _window, cx| {
+                let _ = drag_app.update(cx, |this, cx| {
+                    this.set_sidebar_drop_target(None, cx);
+                });
+                let label = drag.label().to_string();
+                cx.new(move |_| SidebarDragGhost { label })
             })
-            .unwrap_or(true)
-        });
-        // Create the first rows' status-mark entities here, outside any
-        // `Render`: a child created during its parent's render would make the
-        // parent rebuild on every pulse.
-        app.columns.reconcile_marks(&app, cx);
-        // SFTP has no watcher; this window polls its open remote tabs so an
-        // agent or another program editing the file refreshes the editor.
-        app.start_remote_editor_watch(window, cx);
-        app
+            .on_drag_move::<SidebarRowDrag>(move |event, _window, cx| {
+                let over_target = event.bounds.contains(&event.event.position);
+                let target = if over_target {
+                    match (event.drag(cx), &row_target) {
+                        (
+                            SidebarRowDrag::Session {
+                                workspace_id,
+                                pane_id,
+                                ..
+                            },
+                            SidebarRowTarget::Session {
+                                workspace_id: row_workspace,
+                                pane_id: row_pane,
+                            },
+                        ) if workspace_id == row_workspace && pane_id != row_pane => {
+                            Some(SidebarDropTarget::Session {
+                                workspace_id: row_workspace.clone(),
+                                pane_id: row_pane.clone(),
+                                after_target: event.event.position.y >= event.bounds.center().y,
+                            })
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let _ = move_app.update(cx, |this, cx| {
+                    if target.is_some() || over_target {
+                        this.set_sidebar_drop_target(target, cx);
+                    }
+                });
+            })
+            .on_drop(move |drag: &SidebarRowDrag, window, cx| {
+                let drag = drag.clone();
+                let target = drop_target.clone();
+                let app = drop_app.clone();
+                window.defer(cx, move |_window, cx| {
+                    let _ = app.update(cx, |this, cx| {
+                        this.drop_sidebar_row(&drag, &target, cx);
+                    });
+                });
+            });
+
+        container.into_any_element()
+    }
+}
+
+impl Collapsible for SidebarSections {
+    fn is_collapsed(&self) -> bool {
+        self.collapsed
     }
 
-    fn tr(&self, en: &'static str, zh: &'static str) -> &'static str {
-        match self.settings.language {
-            Language::En => en,
-            Language::Zh => zh,
-        }
+    fn collapsed(mut self, collapsed: bool) -> Self {
+        self.collapsed = collapsed;
+        self
     }
+}
 
-    /// A stable element id for chrome that is painted every frame.
-    ///
-    /// The first call for `(kind, key)` formats `"kind-key"` once; later frames
-    /// clone the `SharedString` (an `Arc`) instead of allocating. Callers pass
-    /// model ids (`Tab::id`, pane id, workspace id), so the cache cannot grow
-    /// with the workspace contents.
-    fn element_id(&self, kind: &'static str, key: &str) -> SharedString {
-        let mut ids = self.element_ids.borrow_mut();
-        let group = ids.entry(kind).or_default();
-        if let Some(id) = group.get(key) {
-            return id.clone();
-        }
-        let id = SharedString::from(format!("{kind}-{key}"));
-        group.insert(key.to_string(), id.clone());
-        id
-    }
-
-    fn tr_status(&self, status: SessionStatus) -> &'static str {
-        let (en, zh) = match status {
-            SessionStatus::Starting => ("starting", "启动中"),
-            SessionStatus::Unknown => ("unknown", "未适配"),
-            SessionStatus::Working => ("working", "工作中"),
-            SessionStatus::Thinking => ("thinking", "思考中"),
-            SessionStatus::Waiting => ("waiting", "等待输入"),
-            SessionStatus::Blocked => ("blocked", "被阻塞"),
-            SessionStatus::Idle => ("idle", "空闲"),
-            SessionStatus::Exited => ("exited", "已退出"),
-            SessionStatus::Error => ("error", "错误"),
-        };
-        self.tr(en, zh)
-    }
-
-    fn tr_command(&self, command: PaletteCommand) -> &'static str {
-        let (en, zh) = palette_command_labels(command);
-        self.tr(en, zh)
-    }
-
-    /// Record how long building the root element tree took, the wall gap since
-    /// the previous render, and how much CPU the UI thread burned in between.
-    /// Construction is only one part: GPUI runs layout, paint and the swap-chain
-    /// present after `Render::render` returns. Comparing the wall interval with
-    /// the UI CPU time separates a CPU-bound redraw (software rasterization,
-    /// shaping) from waiting/preemption (vsync, the compositor, too few cores).
-    /// Enable `RUST_LOG=debug` or a release build with `COBDECK_FRAME_BUDGET=1`.
-    ///
-    /// Once per window the P95 is compared with the motion budget. If it is
-    /// too high and transitions are in use, motion is turned off for the rest
-    /// of the process; this returns `true` so the caller can repaint.
-    ///
-    /// `COBDECK_FRAME_TRACE=1` additionally logs one line per frame with the
-    /// gap since the previous frame and the UI-thread CPU that frame used.
-    /// The rolling summary above is the right tool for a steady workload, but
-    /// it cannot tell "one expensive frame" from "several frames painted per
-    /// input event", because it only knows the average. A slow pause that
-    /// contains six frames is a very different bug from a pause that contains
-    /// one, and only the per-frame trace separates them.
-    fn record_frame_time(
-        &mut self,
-        started: Instant,
-        cpu_started: Option<Duration>,
-        elapsed: Duration,
-    ) -> bool {
-        let enabled = frame_stats_enabled();
-        let budget = &mut self.frame_budget;
-        budget.frames += 1;
-        budget.total += elapsed;
-        budget.max = budget.max.max(elapsed);
-        if trace_frames_enabled() {
-            let interval = budget.last_render.map(|last| started.duration_since(last));
-            let cpu = match (budget.last_cpu, cpu_started) {
-                (Some(previous), Some(current)) => Some(current.saturating_sub(previous)),
-                _ => None,
-            };
-            log::debug!("frame trace: interval {interval:?} ui-cpu {cpu:?} build {elapsed:?}");
-        }
-        if budget.samples.len() == FRAME_BUDGET_WINDOW {
-            budget.samples.pop_front();
-        }
-        budget.samples.push_back(elapsed);
-        // The wall-clock gap since the previous render is the closest in-app
-        // measure of the full frame (construction + layout + paint + present).
-        if enabled && let Some(previous) = budget.last_render {
-            let gap = started.saturating_duration_since(previous);
-            if gap <= MAX_ACTIVE_FRAME_GAP {
-                if budget.intervals.len() == FRAME_BUDGET_WINDOW {
-                    budget.intervals.pop_front();
-                }
-                budget.intervals.push_back(gap);
-            }
-        }
-        budget.last_render = Some(started);
-        // How much CPU the UI thread actually burned during that frame. A big
-        // wall gap with a small CPU delta is waiting/preemption, not paint.
-        if enabled && let (Some(previous), Some(current)) = (budget.last_cpu, cpu_started) {
-            let used = current.saturating_sub(previous);
-            budget.cpu_total += used;
-            budget.cpu_max = budget.cpu_max.max(used);
-            if budget.cpu_samples.len() == FRAME_BUDGET_WINDOW {
-                budget.cpu_samples.pop_front();
-            }
-            budget.cpu_samples.push_back(used);
-        }
-        budget.last_cpu = cpu_started;
-        if budget.frames < FRAME_BUDGET_WINDOW as u32 {
-            return false;
-        }
-
-        let average = budget.total.as_secs_f64() * 1000.0 / budget.frames as f64;
-        let max = budget.max.as_secs_f64() * 1000.0;
-        let p95 = frame_p95(&budget.samples);
-        let interval_avg = if budget.intervals.is_empty() {
-            Duration::ZERO
+impl SidebarItem for SidebarSections {
+    fn render(
+        self,
+        id: impl Into<gpui_kit::ElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement {
+        let collapsed = self.collapsed;
+        let show_all = self.sessions_show_all;
+        let show_terminals = self.sessions_show_terminals;
+        let split_app = self.app.clone();
+        let session_weak = self.app.clone();
+        let new_session_weak = self.app.clone();
+        let collapsed_session_weak = self.app.clone();
+        let row_app = self.app.clone();
+        let blank_drop_app = self.app.clone();
+        let workspace_menu = v_flex()
+            .id("v1-sidebar-workspaces")
+            .w_full()
+            .gap_2()
+            .children(
+                self.workspace_rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, row)| {
+                        render_sidebar_row(
+                            row,
+                            SharedString::from(format!("v1-sidebar-workspaces-{index}")),
+                            row_app.clone(),
+                            collapsed,
+                            window,
+                            cx,
+                        )
+                    }),
+            )
+            .into_any_element();
+        let session_group = SidebarGroup::<SessionSidebarItem>::new(tr("会话"))
+            .collapsed(collapsed)
+            .suffix(move |_, _| {
+                let weak = new_session_weak.clone();
+                Button::new("v1-add-session")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Plus)
+                    .tooltip(tr("新建终端"))
+                    .on_click(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.new_tab(window, cx);
+                        });
+                    })
+            })
+            .children(self.session_rows)
+            .render("v1-sidebar-sessions", window, cx)
+            .into_any_element();
+        // The kit `Sidebar` renders its content through an intrinsic-height
+        // list item. Give the split an explicit height for the space below
+        // the title bar, sidebar header and content padding; otherwise the
+        // divider can only travel to the initial content height.
+        let available_section_height = (window.viewport_size().height.as_f32()
+            - TITLEBAR_HEIGHT
+            - TAB_STRIP_HEIGHT
+            - SIDEBAR_SECTION_PADDING)
+            .max(1.0);
+        let icon_rail_overhead = if collapsed {
+            SIDEBAR_ICON_RAIL_PADDING * 2.0
         } else {
-            budget.intervals.iter().sum::<Duration>() / budget.intervals.len() as u32
+            0.0
         };
-        let interval_p95 = frame_p95(&budget.intervals);
-        let cpu_avg = if budget.cpu_samples.is_empty() {
-            Duration::ZERO
-        } else {
-            budget.cpu_total / budget.cpu_samples.len() as u32
-        };
-        let cpu_p95 = frame_p95(&budget.cpu_samples);
-        if enabled {
-            log::debug!(
-                "frame budget: render avg {average:.2} ms, P95 {:.2} ms, max {max:.2} ms over {frames} frames; frame interval avg {:.2} ms, P95 {:.2} ms ({intervals} samples); ui cpu avg {:.2} ms, P95 {:.2} ms ({cpu} samples)",
-                p95.as_secs_f64() * 1000.0,
-                interval_avg.as_secs_f64() * 1000.0,
-                interval_p95.as_secs_f64() * 1000.0,
-                cpu_avg.as_secs_f64() * 1000.0,
-                cpu_p95.as_secs_f64() * 1000.0,
-                frames = budget.frames,
-                intervals = budget.intervals.len(),
-                cpu = budget.cpu_samples.len(),
-            );
-        }
-        budget.frames = 0;
-        budget.total = Duration::ZERO;
-        budget.max = Duration::ZERO;
-        budget.intervals.clear();
-        budget.cpu_total = Duration::ZERO;
-        budget.cpu_max = Duration::ZERO;
-        budget.cpu_samples.clear();
-
-        // The gate only matters when there is motion to remove: a theme that
-        // already disables it, or a user who asked for reduced motion, has
-        // nothing to degrade.
-        if self.motion_degraded
-            || !self.theme.motion().enabled
-            || crate::ui::motion::reduced_motion()
-            || p95.as_secs_f64() * 1000.0 <= crate::ui::motion::FRAME_BUDGET_MS
-        {
-            return false;
-        }
-        self.motion_degraded = true;
-        log::warn!(
-            "frame budget: render P95 {:.2} ms exceeds {:.0} ms, motion disabled",
-            p95.as_secs_f64() * 1000.0,
-            crate::ui::motion::FRAME_BUDGET_MS,
+        let section_height = (available_section_height - icon_rail_overhead).max(1.0);
+        // The rail's extra container padding must not change the split ratio:
+        // both states use the full height as the workspace/session reference.
+        let min_height = available_section_height * prefs::MIN_SIDEBAR_WORKSPACES_RATIO;
+        let max_height = available_section_height * prefs::MAX_SIDEBAR_WORKSPACES_RATIO;
+        let workspace_ratio = self.workspace_ratio.clamp(
+            prefs::MIN_SIDEBAR_WORKSPACES_RATIO,
+            prefs::MAX_SIDEBAR_WORKSPACES_RATIO,
         );
-        true
-    }
+        let workspace_height =
+            (available_section_height * workspace_ratio).clamp(min_height, max_height);
 
-    /// The theme's enter animation, or `None` when the theme, the operating
-    /// system, the renderer or the frame gate turned motion off.
-    pub(super) fn enter_animation(&self) -> Option<gpui::Animation> {
-        if !crate::ui::motion::transitions_allowed(
-            crate::ui::motion::reduced_motion(),
-            crate::gpu::is_software(),
-            self.motion_degraded,
-        ) {
-            return None;
-        }
-        crate::ui::motion::animation(self.theme.motion())
-    }
-
-    /// Whether status marks may pulse. Unlike an enter transition, the pulse is
-    /// the only signal that an agent is busy, so a software rasterizer keeps it
-    /// (a Windows VM on WARP blinks the working dot); see
-    /// `ui::motion::status_motion_allowed` for the two gates that still apply,
-    /// plus the theme's own motion switch.
-    pub(super) fn status_pulse_allowed(&self) -> bool {
-        crate::ui::motion::motion_enabled(self.theme.motion())
-            && crate::ui::motion::status_motion_allowed(
-                crate::ui::motion::reduced_motion(),
-                self.motion_degraded,
+        div()
+            .id("v1-sidebar-sections")
+            .w_full()
+            .h(px(section_height))
+            // The icon rail adds vertical padding around the list. The kit's
+            // header/content gap is already absorbed by the shorter collapsed
+            // header band, so cancel only the leading list padding here. Use a
+            // layout margin rather than a relative visual offset: the latter
+            // can be clipped by the virtualized list.
+            .when(collapsed, |sections| {
+                sections.mt(px(-SIDEBAR_ICON_RAIL_PADDING))
+            })
+            .child(
+                v_resizable(id)
+                    .on_resize(move |state, _window, cx| {
+                        let Some(height) = state.read(cx).sizes().first().copied() else {
+                            return;
+                        };
+                        let ratio = (f32::from(height) / available_section_height).clamp(
+                            prefs::MIN_SIDEBAR_WORKSPACES_RATIO,
+                            prefs::MAX_SIDEBAR_WORKSPACES_RATIO,
+                        );
+                        if (ratio - cx.global::<Prefs>().sidebar_workspaces_ratio).abs() < 0.005 {
+                            return;
+                        }
+                        let _ = split_app.update(cx, |_this, cx| {
+                            prefs::update(cx, |prefs| {
+                                prefs.sidebar_workspaces_ratio = ratio;
+                            });
+                        });
+                    })
+                    .child(
+                        resizable_panel()
+                            .size(px(workspace_height))
+                            .size_range(px(min_height)..px(max_height))
+                            .child(
+                                div()
+                                    .id("v1-sidebar-workspace-scroll")
+                                    .size_full()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .on_drop(move |drag: &SidebarRowDrag, window, cx| {
+                                        let SidebarRowDrag::Workspace { host, id, .. } = drag
+                                        else {
+                                            return;
+                                        };
+                                        let host = host.clone();
+                                        let id = id.clone();
+                                        let app = blank_drop_app.clone();
+                                        window.defer(cx, move |_window, cx| {
+                                            let _ = app.update(cx, |this, cx| {
+                                                this.set_sidebar_drop_target(None, cx);
+                                                this.move_workspace_to_top_level_on_host(
+                                                    host.as_deref(),
+                                                    &id,
+                                                    cx,
+                                                );
+                                            });
+                                        });
+                                    })
+                                    .child(workspace_menu),
+                            ),
+                    )
+                    .child(
+                        resizable_panel().child(
+                            div()
+                                .id("v1-sidebar-session-scroll")
+                                .size_full()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .context_menu(move |menu, _window, _cx| {
+                                    let terminal_weak = session_weak.clone();
+                                    let scope_weak = session_weak.clone();
+                                    menu.item(
+                                        menu_action(
+                                            tr("显示终端"),
+                                            true,
+                                            move |_window, cx| {
+                                                let _ = terminal_weak.update(cx, |this, cx| {
+                                                    this.sessions_show_terminals = !show_terminals;
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )
+                                        .checked(show_terminals),
+                                    )
+                                    .item(PopupMenuItem::separator())
+                                    .item(
+                                        menu_action(
+                                            tr("显示主机全部会话"),
+                                            true,
+                                            move |_window, cx| {
+                                                let _ = scope_weak.update(cx, |this, cx| {
+                                                    this.sessions_show_all = !show_all;
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )
+                                        .checked(show_all),
+                                    )
+                                })
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .when(collapsed, |panel| {
+                                            let weak = collapsed_session_weak.clone();
+                                            panel.child(
+                                                h_flex()
+                                                    .id("v1-sidebar-collapsed-session-add")
+                                                    .w_full()
+                                                    // Match `SidebarGroup`'s 32px
+                                                    // header so the first session
+                                                    // starts at the expanded Y.
+                                                    .h(px(SIDEBAR_GROUP_HEADER_HEIGHT))
+                                                    .flex_shrink_0()
+                                                    .justify_center()
+                                                    .child(
+                                                        Button::new("v1-add-session-collapsed")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(IconName::Plus)
+                                                            .tooltip(tr("新建终端"))
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ =
+                                                                    weak.update(cx, |this, cx| {
+                                                                        this.new_tab(window, cx);
+                                                                    });
+                                                            }),
+                                                    ),
+                                            )
+                                        })
+                                        .child(session_group),
+                                ),
+                        ),
+                    ),
             )
     }
+}
 
-    /// The chrome alpha in effect: the user's per-machine opacity override,
-    /// else the theme's `[material].window_alpha`. `None` when the theme does
-    /// not request a material.
-    pub(super) fn material_alpha(&self) -> Option<u8> {
-        match self.settings.window_opacity {
-            Some(_) => self.theme.window_alpha_with(self.settings.window_opacity),
-            None => self.theme.window_alpha(),
+fn workspace_sidebar_header(
+    collapsed: bool,
+    app: WeakEntity<DeckApp>,
+    muted: Hsla,
+) -> impl IntoElement {
+    let header_inset = if collapsed {
+        SIDEBAR_HEADER_INSET_COLLAPSED
+    } else {
+        SIDEBAR_HEADER_INSET
+    };
+    // The collapsed kit inserts an 8px gap below the header. Shorten the
+    // layout band by that amount so the list starts on the same Y as expanded.
+    let header_band_height = if collapsed {
+        TAB_STRIP_HEIGHT - SIDEBAR_ICON_RAIL_GAP
+    } else {
+        TAB_STRIP_HEIGHT
+    };
+    // `w_full` because the slot is a flex row: without it the wrapper shrinks
+    // to the label and the header's `justify_between` has no edge to reach.
+    // The kit gives the header slot different top padding when it collapses.
+    // Cancel that padding here, then place the same fixed-height row at the
+    // same visual Y in both states. Do not put vertical margins on the row:
+    // those made the `+` drift even though the content below was offset to
+    // match.
+    div()
+        .w_full()
+        .h(px(header_band_height))
+        .flex()
+        .items_center()
+        .mt(rems(-header_inset))
+        .child(
+            SidebarHeader::new()
+                .w_full()
+                .h(px(TAB_HOVER_HEIGHT))
+                .px_2()
+                .py_0()
+                .relative()
+                .top(px(if collapsed { TAB_STRIP_INSET } else { 0.0 }))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .when(collapsed, |header| header.justify_center())
+                        .when(!collapsed, |header| {
+                            header
+                                .justify_between()
+                                .child(Label::new(tr("工作区")).text_xs().text_color(muted))
+                        })
+                        .child(
+                            Button::new("v1-add-workspace")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .tooltip(tr("新建工作区 / 分组，或连接 SSH"))
+                                .dropdown_menu(move |menu, _window, _cx| {
+                                    workspace_area_menu(menu, app.clone())
+                                }),
+                        ),
+                ),
+        )
+}
+
+fn style_workspace_sidebar_item(mut item: SidebarMenuItem, collapsed: bool) -> SidebarMenuItem {
+    if collapsed {
+        // The kit's text branch fixes its row at h_7. Give the icon branch the
+        // same fixed height so switching labels for icons cannot move the row.
+        item = item
+            .icon(Icon::new(IconName::SquareTerminal).xsmall())
+            .h(px(TAB_HOVER_HEIGHT));
+    }
+    item
+}
+
+fn render_sidebar_item(
+    item: SidebarMenuItem,
+    id: ElementId,
+    collapsed: bool,
+    status_lamp: Option<SidebarStatusLamp>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let item = item
+        .collapsed(collapsed)
+        .when(collapsed, |item| item.h(px(TAB_HOVER_HEIGHT)))
+        .render(id, window, cx)
+        .into_any_element();
+    let Some(lamp) = status_lamp.filter(|_| collapsed) else {
+        return item;
+    };
+    let lamp = sidebar_status_lamp(lamp, cx);
+
+    div()
+        .relative()
+        .w_full()
+        .child(item)
+        // The kit hides suffixes in icon-collapse mode. Paint the same lamp
+        // over the centered icon so workspace and session rows stay aligned.
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div().relative().size(px(12.0)).child(
+                        div()
+                            .absolute()
+                            .right(px(-2.0))
+                            .bottom(px(-1.0))
+                            .debug_selector(|| "sidebar-status-lamp".into())
+                            .child(lamp),
+                    ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn sidebar_status_lamp(lamp: SidebarStatusLamp, cx: &mut App) -> AnyElement {
+    if let Some((mark, spec, animate)) = lamp.mark {
+        mark.update(cx, |view, cx| view.set(spec, animate, cx));
+        return div().flex_shrink_0().child(mark).into_any_element();
+    }
+    div()
+        .size(px(STATUS_MARK_DIAMETER))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(indicator_color(cx, lamp.indicator.tone))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod sidebar_lamp_tests {
+    use super::{
+        Icon, IconName, Indicator, SidebarMenuItem, SidebarStatusLamp, StatusMotion, StatusTone,
+        render_sidebar_item,
+    };
+    use gpui_kit::component::Sizable as _;
+    use gpui_kit::{
+        Context, IntoElement, ParentElement as _, Render, Styled as _, TestAppContext, Window, div,
+        px,
+    };
+
+    struct LampHarness {
+        collapsed: bool,
+    }
+
+    impl Render for LampHarness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let lamp = SidebarStatusLamp {
+                indicator: Indicator {
+                    tone: StatusTone::Warning,
+                    motion: StatusMotion::Steady,
+                },
+                mark: None,
+            };
+            div().w(px(40.0)).child(render_sidebar_item(
+                SidebarMenuItem::new("Workspace")
+                    .icon(Icon::new(IconName::SquareTerminal).xsmall()),
+                "workspace-lamp".into(),
+                self.collapsed,
+                Some(lamp),
+                window,
+                cx,
+            ))
         }
     }
 
-    /// Whether the theme's translucent window is in effect. The setting is the
-    /// user's per-machine override; a theme without `[material]` stays solid
-    /// regardless, and a platform without a backdrop effect (Linux today)
-    /// never reports active.
-    ///
-    /// A software rasterizer keeps the material: DWM or the window server
-    /// composites it, not GPUI, so a WARP machine shows the same acrylic. That
-    /// costs a full-window blur/composite on every frame there, which is what
-    /// the switch is for — turning it off is the user's choice, not a policy
-    /// this function enforces.
-    pub(super) fn glass_active(&self) -> bool {
-        self.settings.window_material
-            && self.material_alpha().is_some_and(|alpha| alpha < 255)
-            && self.backdrop_active
+    #[gpui_kit::test]
+    fn a_collapsed_row_keeps_its_status_lamp_over_the_icon(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_, cx) = cx.add_window_view(|_, _| LampHarness { collapsed: true });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(
+            cx.debug_bounds("sidebar-status-lamp").is_some(),
+            "icon-collapse mode must draw the row's status lamp"
+        );
+    }
+}
+
+fn sidebar_insertion_line(after_target: bool, cx: &App) -> AnyElement {
+    div()
+        .absolute()
+        .left(px(6.0))
+        .right(px(6.0))
+        .h(px(8.0))
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .size(px(5.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(cx.theme().primary),
+        )
+        .child(
+            div()
+                .h(px(2.0))
+                .flex_1()
+                .rounded_full()
+                .bg(cx.theme().primary),
+        )
+        .child(
+            div()
+                .size(px(5.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(cx.theme().primary),
+        )
+        .when(after_target, |line| line.bottom(px(-4.0)))
+        .when(!after_target, |line| line.top(px(-4.0)))
+        .into_any_element()
+}
+
+fn render_sidebar_row(
+    row: SidebarRow,
+    id: SharedString,
+    app: WeakEntity<DeckApp>,
+    collapsed: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let preview = row.preview;
+    let row_target = row.target.clone();
+    let item = render_sidebar_item(
+        row.item,
+        id.clone().into(),
+        collapsed,
+        row.status_lamp,
+        window,
+        cx,
+    );
+    let mut container = div()
+        .id(SharedString::from(format!("{id}-drag")))
+        .relative()
+        .w_full()
+        .cursor(gpui_kit::CursorStyle::OpenHand)
+        .when(preview.highlight, |this| {
+            this.bg(cx.theme().tokens.sidebar_accent.opacity(0.35))
+        })
+        .child(item)
+        .when_some(preview.insertion_after, |this, after_target| {
+            this.child(sidebar_insertion_line(after_target, cx))
+        });
+    let (Some(drag), Some(row_target)) = (row.drag, row_target) else {
+        return container.into_any_element();
+    };
+
+    let drag_app = app.clone();
+    let move_app = app.clone();
+    let drop_app = app.clone();
+    let drop_target = row_target.clone();
+    container = container
+        .on_drag(drag, move |drag, _offset, _window, cx| {
+            let _ = drag_app.update(cx, |this, cx| {
+                this.set_sidebar_drop_target(None, cx);
+            });
+            let label = drag.label().to_string();
+            cx.new(move |_| SidebarDragGhost { label })
+        })
+        .on_drag_move::<SidebarRowDrag>(move |event, _window, cx| {
+            let over_target = event.bounds.contains(&event.event.position);
+            let target = if !over_target {
+                None
+            } else {
+                match (event.drag(cx), &row_target) {
+                    (
+                        SidebarRowDrag::Workspace { host, id, .. },
+                        SidebarRowTarget::Workspace {
+                            host: row_host,
+                            id: row_id,
+                        },
+                    ) if host == row_host && id != row_id => Some(SidebarDropTarget::Workspace {
+                        host: row_host.clone(),
+                        id: row_id.clone(),
+                        after_target: event.event.position.y >= event.bounds.center().y,
+                    }),
+                    (
+                        SidebarRowDrag::Workspace { host, .. },
+                        SidebarRowTarget::Group {
+                            host: row_host,
+                            id: row_id,
+                        },
+                    ) if host == row_host => Some(SidebarDropTarget::Group {
+                        host: row_host.clone(),
+                        id: row_id.clone(),
+                    }),
+                    (
+                        SidebarRowDrag::Group { host, id, .. },
+                        SidebarRowTarget::Group {
+                            host: row_host,
+                            id: row_id,
+                        },
+                    ) if host == row_host && id != row_id => Some(SidebarDropTarget::GroupOrder {
+                        host: row_host.clone(),
+                        id: row_id.clone(),
+                        after_target: event.event.position.y >= event.bounds.center().y,
+                    }),
+                    _ => None,
+                }
+            };
+            let _ = move_app.update(cx, |this, cx| {
+                if target.is_some() || over_target {
+                    this.set_sidebar_drop_target(target, cx);
+                }
+            });
+        })
+        .on_drop(move |drag: &SidebarRowDrag, window, cx| {
+            let drag = drag.clone();
+            let target = drop_target.clone();
+            let app = drop_app.clone();
+            window.defer(cx, move |_window, cx| {
+                let _ = app.update(cx, |this, cx| {
+                    this.drop_sidebar_row(&drag, &target, cx);
+                });
+            });
+        });
+
+    container.into_any_element()
+}
+
+const MIN_TOOL_WIDTH: f32 = 220.0;
+const SIDEBAR_RESIZE_HANDLE_WIDTH: f32 = 5.0;
+/// Extra left inset for workspaces and groups nested under a host row.
+const SIDEBAR_HOST_INDENT: f32 = 16.0;
+/// Extra left inset for workspaces nested under a group row.
+const SIDEBAR_GROUP_INDENT: f32 = 24.0;
+const TOOL_RESIZE_HANDLE_WIDTH: f32 = 5.0;
+const TOOL_DOCK_TRANSITION_DURATION: Duration = Duration::from_millis(200);
+
+fn sidebar_tree_indent(nested_under_host: bool, in_group: bool) -> f32 {
+    let host_indent = if nested_under_host {
+        SIDEBAR_HOST_INDENT
+    } else {
+        0.0
+    };
+    let group_indent = if in_group { SIDEBAR_GROUP_INDENT } else { 0.0 };
+    host_indent + group_indent
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ToolDockAnimationState {
+    from_width: f32,
+    target_width: f32,
+    render_child: bool,
+    hide_scheduled: bool,
+    hide_request: u64,
+    last_visible: bool,
+}
+
+impl ToolDockAnimationState {
+    fn new(target_width: f32, visible: bool) -> Self {
+        Self {
+            from_width: target_width,
+            target_width,
+            render_child: visible,
+            hide_scheduled: false,
+            hide_request: 0,
+            last_visible: visible,
+        }
     }
 
-    /// The material alpha this window's paints treat as active, or `None` for
-    /// the solid window. Kit state fills read it through `theme.glass()`.
-    fn glass_alpha(&self) -> Option<u8> {
-        if self.glass_active() {
-            self.material_alpha()
+    fn needs_update(&self, target_width: f32, visible: bool) -> bool {
+        if self.last_visible != visible {
+            return true;
+        }
+        let child_state_changed = if visible {
+            !self.render_child || self.hide_scheduled
+        } else {
+            self.render_child && !self.hide_scheduled
+        };
+        self.target_width != target_width || child_state_changed
+    }
+
+    fn update_target(&mut self, target_width: f32, visible: bool) -> Option<u64> {
+        if self.last_visible != visible {
+            self.from_width = self.target_width;
+            self.target_width = target_width;
+            self.last_visible = visible;
+        } else {
+            // A resize while open is a direct width change, not a dock
+            // open/close transition.
+            self.from_width = target_width;
+            self.target_width = target_width;
+        }
+
+        if visible {
+            self.render_child = true;
+            if self.hide_scheduled {
+                self.hide_request = self.hide_request.wrapping_add(1);
+            }
+            self.hide_scheduled = false;
+            None
+        } else if self.render_child && !self.hide_scheduled {
+            self.hide_scheduled = true;
+            self.hide_request = self.hide_request.wrapping_add(1);
+            Some(self.hide_request)
         } else {
             None
         }
     }
 
-    /// Keep this window's theme snapshot in step with the material that is
-    /// actually active. Every other field of the snapshot is shared, so this
-    /// only replaces the `Arc` when the glass state changed.
-    fn sync_theme_glass(&mut self) {
-        let selection_opaque = self.editor_surface().is_none() || !self.settings.window_blur;
-        self.theme = self
-            .theme
-            .with_material(self.glass_alpha(), selection_opaque);
-    }
-
-    /// Chrome background: the theme colour, made translucent while the window
-    /// material is active. Terminal and editor content follow independently
-    /// through [`Self::pane_surface`] and [`Self::editor_surface`].
-    pub(super) fn chrome_bg(&self, colour: u32) -> Rgba {
-        match self.material_alpha() {
-            Some(alpha) if self.glass_active() => self.theme.translucent(colour, alpha),
-            _ => rgba(colour),
-        }
-    }
-
-    /// Whether terminal panes follow the frosted window. Separate from
-    /// `glass_active`: the user may want frosted chrome while the content stays
-    /// solid.
-    pub(super) fn pane_glass_active(&self) -> bool {
-        self.settings.frosted_panes && self.glass_active()
-    }
-
-    /// The pane tint and its opacity, or `None` for the opaque content plane.
-    /// The tint is `editor_bg`, the palette's existing content-plane colour,
-    /// so a frosted pane reads as the same family as the chrome without
-    /// becoming as light as the sidebar.
-    pub(super) fn pane_surface(&self) -> Option<(u32, u8)> {
-        if !self.pane_glass_active() {
-            return None;
-        }
-        Some((self.theme.editor_bg, self.material_alpha()?))
-    }
-
-    /// Whether the file editor follows the frosted window independently of
-    /// the terminal panes.
-    pub(super) fn editor_glass_active(&self) -> bool {
-        self.settings.frosted_editor && self.glass_active()
-    }
-
-    /// The editor tint and its opacity, or `None` for the opaque editor plane.
-    pub(super) fn editor_surface(&self) -> Option<(u32, u8)> {
-        if !self.editor_glass_active() {
-            return None;
-        }
-        Some((self.theme.editor_bg, self.material_alpha()?))
-    }
-
-    /// The pane header is part of the same glass sheet as the pane body. While
-    /// frosted it adds only a small state wash over the pane well; painting the
-    /// full state colour at the pane alpha would stack a second translucent
-    /// layer and make the header nearly opaque.
-    pub(super) fn pane_header_bg(&self, active: bool, drag: bool) -> Rgba {
-        if self.pane_surface().is_none() {
-            return rgba(if drag {
-                self.theme.accent_bg
-            } else if active {
-                self.theme.tab_active_bg
-            } else {
-                self.theme.tab_inactive_bg
-            });
-        }
-        if drag {
-            self.theme.translucent(self.theme.accent_bg, 44)
-        } else if active {
-            self.theme.translucent(self.theme.tab_active_bg, 28)
-        } else {
-            self.theme.translucent(self.theme.tab_active_bg, 0)
-        }
-    }
-
-    /// The terminal pane surface, or `opaque` when frosted panes are off.
-    pub(super) fn pane_surface_bg(&self, opaque: u32) -> Rgba {
-        match self.pane_surface() {
-            Some((tint, alpha)) => self.theme.translucent(tint, alpha),
-            None => rgba(opaque),
-        }
-    }
-
-    /// The editor surface, or `opaque` when the frosted editor is off.
-    pub(super) fn editor_surface_bg(&self, opaque: u32) -> Rgba {
-        match self.editor_surface() {
-            Some((tint, alpha)) => self.theme.translucent(tint, alpha),
-            None => rgba(opaque),
-        }
-    }
-
-    /// The pane well behind every terminal pane. It matches the translucent
-    /// pane surface so the p_2 gutter cannot show a darker seam around it.
-    pub(super) fn pane_well_bg(&self) -> Rgba {
-        self.pane_surface_bg(self.theme.bg)
-    }
-
-    /// A 1px rule on the bottom edge of a chrome bar. The titlebar and the four
-    /// top bars (terminal tabs, WORKSPACE header, editor tabs, dock path row)
-    /// paint the same rule so it forms one continuous line across the window.
-    ///
-    /// It is a child, not `border_b_1`: with a border GPUI insets the bar's own
-    /// background by one logical pixel, and at fractional scaling (150%: 1.5
-    /// device pixels) the row next to the rule is left uncovered. The window is
-    /// composited over the desktop, so that row is a transparent 1px crack
-    /// between the bar and the plane below it — the "pane does not sit flush
-    /// under the tab strip" gap. Painting the rule as a child keeps the bar's
-    /// background covering its full height and the rule covering its own row.
-    pub(super) fn chrome_rule(&self, colour: u32) -> AnyElement {
-        div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .h(px(1.0))
-            .bg(rgba(colour))
-            .into_any_element()
-    }
-
-    /// The same 1px rule, on the **top** edge of the plane under a chrome bar.
-    ///
-    /// The plane below a bar is pulled up one logical pixel so that its own
-    /// background owns the fractional row the bar leaves uncovered (see the
-    /// pane well in `render`). It paints after the bar, so it covers the bar's
-    /// rule; it repaints that rule here, at the same place, on top of its own
-    /// background.
-    pub(super) fn chrome_rule_top(&self, colour: u32) -> AnyElement {
-        div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .top_0()
-            .h(px(1.0))
-            .bg(rgba(colour))
-            .into_any_element()
-    }
-
-    /// The base colour of a 1px splitter seam (sidebar, editor, dock). The
-    /// root paints no background (see `PERF-NO-GPU-2026-11-12.md`), so a
-    /// seam has to fill its own layout column. It uses the content-plane
-    /// colour, not a chrome or border colour: in the solid theme it is the
-    /// opaque window background, and with frosted panes it is the same
-    /// translucent sheet as the panes, so the seam never reads as a cut
-    /// through the content. The visible `border` line is painted on top of
-    /// this base by `ui::kit::splitter`; the base exists because GPUI can
-    /// leave a one-device-pixel crack after a 1px flex item at fractional
-    /// scaling, and the window is composited over the desktop while the
-    /// material is on. Each seam paints this colour wider than its own 1px
-    /// column (see `render_dock` and `sidebar_gutter`).
-    pub(super) fn splitter_bg(&self) -> Rgba {
-        self.pane_well_bg()
-    }
-
-    /// Push the backdrop state to the platform only when it changed: `render`
-    /// runs every frame and the DWM/NSWindow call is not free.
-    ///
-    /// `wanted` is what the theme and the user asked for; the platform picks
-    /// how to deliver it (see [`crate::backdrop`]). `backdrop_active` records
-    /// what it actually did, and that is what chrome painting reads.
-    /// Push the window material and report whether the result changed. The
-    /// terminal style (frosted surface, selection fill) depends on the *actual*
-    /// backdrop result, which is only known after the platform call here, so
-    /// the caller must re-push styles when this returns true.
-    fn sync_window_material(&mut self, window: &Window) -> bool {
-        // At 100% the planes are opaque, so the platform backdrop would be
-        // invisible work (and on Windows keeps the acrylic path off the fast
-        // flip model). Matching ELY: full opacity means no blur. A platform
-        // without a backdrop (`material_support`, also what Settings reads to
-        // disable the switch) never gets here with `on` set, but the renderer
-        // does not matter: the material is composited by DWM, so WARP shows it.
-        let on = self.settings.window_material
-            && self.material_alpha().is_some_and(|alpha| alpha < 255)
-            && crate::backdrop::material_support();
-        // `clear` picks the legacy acrylic look and is meaningless without
-        // blur, so it is suppressed while blur is off; the stored choice is
-        // kept and shown disabled, and resumes when blur comes back.
-        let blur = on && self.settings.window_blur && crate::backdrop::material_support();
-        let wanted = (on, blur && self.settings.clear_acrylic, blur);
-        if self.window_material_applied != wanted {
-            self.backdrop_active = crate::backdrop::apply(window, wanted.0, wanted.1, wanted.2);
-            self.window_material_applied = wanted;
-        }
-        // After the platform call, so chrome painting and kit state fills both
-        // follow what the window actually got rather than what was requested.
-        let glass_before = self.theme.glass();
-        self.sync_theme_glass();
-        glass_before != self.theme.glass()
-    }
-}
-
-fn editor_utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
-}
-
-fn editor_floor_char_boundary(text: &str, mut offset: usize) -> usize {
-    offset = offset.min(text.len());
-    while offset > 0 && !text.is_char_boundary(offset) {
-        offset -= 1;
-    }
-    offset
-}
-
-fn editor_utf16_to_byte(text: &str, offset: usize) -> usize {
-    let mut utf16 = 0;
-    for (byte, ch) in text.char_indices() {
-        if utf16 >= offset {
-            return byte;
-        }
-        utf16 += ch.len_utf16();
-        if utf16 > offset {
-            return byte;
-        }
-    }
-    text.len()
-}
-
-fn editor_byte_to_utf16(text: &str, offset: usize) -> usize {
-    editor_utf16_len(&text[..editor_floor_char_boundary(text, offset)])
-}
-
-impl Drop for CobDeckApp {
-    fn drop(&mut self) {
-        // A startup loading window never initialized local sessions; writing
-        // its empty editor list would erase the real local workspace state.
-        if self.startup_remote.is_some() {
-            return;
-        }
-        // A save requested in the final frames runs on a worker so the UI never
-        // waits for `fsync`; wait for the last one so it still reaches the disk.
-        crate::fs_service::wait_for_pending_writes(Duration::from_secs(3));
-        // Hot exit: keep dirty buffers in `backups/` for the next launch.
-        if self.settings.editor.hot_exit {
-            self.write_hot_exit_backups();
-            self.write_stashed_host_backups();
-        }
-        // Background hosts have no debounce timer; land their snapshots now.
-        self.flush_stashed_hosts();
-        // Delta write: another local window may have flushed its own
-        // workspaces to the shared file in the meantime.
-        self.capture_active_editor_state();
-        self.flush_workspace_states();
-        // A debounced layout write may still be pending; the process is going
-        // away, so land it now.
-        self.flush_layouts();
-    }
-}
-
-impl EntityInputHandler for CobDeckApp {
-    fn text_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        adjusted_range: &mut Option<Range<usize>>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<String> {
-        let file = self.active_file()?;
-        let start = editor_utf16_to_byte(&file.text, range_utf16.start);
-        let end = editor_utf16_to_byte(&file.text, range_utf16.end).max(start);
-        *adjusted_range = Some(range_utf16);
-        Some(file.text[start..end].to_string())
-    }
-
-    fn selected_text_range(
-        &mut self,
-        _ignore_disabled_input: bool,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<UTF16Selection> {
-        let file = self.active_file()?;
-        let range = file
-            .selection_range()
-            .map(|selection| {
-                editor_byte_to_utf16(&file.text, selection.start)
-                    ..editor_byte_to_utf16(&file.text, selection.end)
-            })
-            .unwrap_or_else(|| {
-                let caret = editor_byte_to_utf16(&file.text, file.cursor);
-                caret..caret
-            });
-        Some(UTF16Selection {
-            range,
-            // The caret sits at the start when the anchor is after it.
-            reversed: file
-                .selection_anchor
-                .is_some_and(|anchor| anchor > file.cursor),
-        })
-    }
-
-    fn marked_text_range(
-        &self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Range<usize>> {
-        let file = self.active_file()?;
-        self.editor_ime_marked
-            .as_ref()
-            .and_then(|mark| mark.range_in(file))
-            .map(|range| {
-                editor_byte_to_utf16(&file.text, range.start)
-                    ..editor_byte_to_utf16(&file.text, range.end)
-            })
-    }
-
-    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.editor_ime_marked = None;
-        cx.notify();
-    }
-
-    fn replace_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        text: &str,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (range, marked) = self.editor_ime_target(range_utf16);
-        if self
-            .editor_replace_ime_range(range, text, marked.is_none())
-            .is_some()
+    fn finish_hide(&mut self, request: u64) -> bool {
+        if self.render_child
+            && self.hide_scheduled
+            && self.hide_request == request
+            && self.target_width == 0.0
         {
-            self.reveal_editor_cursor();
-            self.schedule_after_edit(cx);
-        }
-        cx.notify();
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        new_text: &str,
-        _new_selected_range: Option<Range<usize>>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (range, marked) = self.editor_ime_target(range_utf16);
-        // Only the first update of a composition records history; the rest are
-        // intermediate spellings of the same input.
-        let record_history = marked.is_none();
-        if let Some(replaced) = self.editor_replace_ime_range(range, new_text, record_history) {
-            self.editor_ime_marked = self
-                .active_file()
-                .map(|file| EditorImeMark::new(file, replaced));
-        }
-        self.reveal_editor_cursor();
-        cx.notify();
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        _range_utf16: Range<usize>,
-        element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        Some(element_bounds)
-    }
-
-    fn character_index_for_point(
-        &mut self,
-        _point: Point<Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        let file = self.active_file()?;
-        Some(editor_byte_to_utf16(&file.text, file.cursor))
-    }
-}
-
-impl Render for CobDeckApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.columns.record_shell_render();
-        // gpui-fast does not forward WM_IME_ENDCOMPOSITION on Windows. The
-        // hook is installed once per window; text fields compare its
-        // generation with the one they recorded when their composition began.
-        if !self.ime_hook_installed {
-            crate::platform::install_ime_end_hook(window);
-            self.ime_hook_installed = true;
-        }
-        // The interface font size is a window-wide rem scale: every relative
-        // text size in the app follows it, while the terminal keeps its own
-        // style font. Set it before anything is measured this frame.
-        window.set_rem_size(px(cob_config::UI_REM_BASE * self.ui_scale()));
-        let frame_started = Instant::now();
-        let cpu_started = frame_stats_enabled()
-            .then(crate::perf::thread_cpu_time)
-            .flatten();
-        self.remember_window_size(window);
-        // A window belongs to one host, so the caption is window identity:
-        // remote windows name the host, local windows stay the bare brand.
-        // The platform call runs only when the text changes.
-        let os_title = match &self.remote {
-            Some(remote) => format!("{} — {}", cob_brand::NAME, remote.config.label()),
-            None => match &self.active_host {
-                Some(host) => format!(
-                    "{} — {}@{}:{}",
-                    cob_brand::NAME,
-                    host.user,
-                    host.host,
-                    host.port
-                ),
-                None => cob_brand::NAME.to_string(),
-            },
-        };
-        if self.os_title.as_deref() != Some(os_title.as_str()) {
-            window.set_window_title(&os_title);
-            self.os_title = Some(os_title);
-        }
-        if self.sync_window_material(window) {
-            // The terminal style depends on whether the backdrop actually took
-            // effect, which is only known after the platform call above. Push
-            // it after this frame instead of mutating child views mid-render.
-            let app = cx.entity().downgrade();
-            cx.defer(move |cx| {
-                if let Some(app) = app.upgrade() {
-                    let _ = app.update(cx, |this, cx| this.apply_terminal_style(cx));
-                }
-            });
-        }
-        self.handle_window_autosave(window, cx);
-        self.refresh_editor_metrics(window);
-        self.sync_editor_scrollbar_activity(cx);
-        if self.startup_remote.is_some() && !self.startup_started {
-            self.startup_started = true;
-            self.start_remote_restore(window, cx);
-        }
-        self.sync_palette(cx);
-        self.sync_file_search(cx);
-        self.sync_find(cx);
-        self.sync_remote_workspace_picker(cx);
-        self.sync_inline_file_edit(window, cx);
-        self.sync_pane_visibility();
-        let (root_width, root_height) = logical_window_size(window);
-        if let Some(pane_id) = self.focus_pending.take() {
-            if let Some(pane) = self.panes.get(&pane_id) {
-                let focus = pane.view.read(cx).focus_handle().clone();
-                window.focus(&focus, cx);
-            }
-        }
-        if self.focus_editor_pending {
-            if self.editor_focus.is_focused(window) {
-                self.focus_editor_pending = false;
-                self.focus_editor_attempts = 0;
-            } else if self.focus_editor_attempts < 3 {
-                // The editor panel may not be mounted on the frame that asked
-                // for focus; retry a couple of frames, then stop instead of
-                // waking the window forever.
-                self.focus_editor_attempts += 1;
-                let focus = self.editor_focus.clone();
-                window.on_next_frame(move |window, cx| window.focus(&focus, cx));
-            } else {
-                self.focus_editor_pending = false;
-                self.focus_editor_attempts = 0;
-            }
-        }
-
-        // A software renderer pays per rasterized pixel, so a scrim-backed
-        // dialog that hides the shell should also stop building it. Chrome
-        // (titlebar, tab bar, dock rail) stays: it is cheap, and keeping it
-        // means closing the dialog does not make the window jump.
-        let covering_modal = crate::gpu::is_software() && self.keyboard_owner().covers_window();
-
-        // Each column is a cached child view. A local hover only marks its
-        // owning entity dirty; the shell marks all three when shared state
-        // changes so their retained copies are rebuilt with fresh data.
-        let sidebar = (!covering_modal).then(|| self.columns.workspace.clone());
-        let sidebar_gutter =
-            (!covering_modal && self.sidebar_open).then(|| self.sidebar_gutter(cx));
-        let editor_panel = (!covering_modal
-            && self.settings.editor_mode == EditorMode::Classic
-            && !self.editors.is_empty()
-            && !self.editor_fullscreen)
-            .then(|| self.render_editor_panel(window, cx).into_any_element());
-        let editor_drawer = (!covering_modal
-            && self.settings.editor_mode == EditorMode::Drawer
-            && !self.editors.is_empty()
-            && !self.editor_fullscreen)
-            .then(|| self.render_editor_drawer(window, cx));
-        let editor_overlay =
-            (!covering_modal && self.editor_fullscreen && !self.editors.is_empty())
-                .then(|| self.render_editor_fullscreen(window, cx));
-        let dock = (!covering_modal).then(|| self.columns.dock.clone());
-        let ssh_modal = self.show_ssh.then(|| self.ssh_modal(cx).into_any_element());
-        let ssh_picker_modal = self.show_ssh_picker.then(|| self.ssh_picker_modal(cx));
-        let ssh_delete_modal = self
-            .pending_ssh_delete
-            .as_ref()
-            .map(|_| self.ssh_delete_modal(cx));
-        let rename_modal = self.rename.is_some().then(|| self.rename_modal(cx));
-        let workspace_modal = self
-            .workspace_input
-            .is_some()
-            .then(|| self.workspace_modal(cx));
-        let new_tab_modal = self.new_tab_input.is_some().then(|| self.new_tab_modal(cx));
-        let close_workspace_modal = self
-            .pending_workspace_close
-            .is_some()
-            .then(|| self.close_workspace_modal(cx));
-        let host_action_modal = self
-            .pending_host_action
-            .is_some()
-            .then(|| self.host_action_modal(cx));
-        let terminal_close_modal = self
-            .pending_terminal_close
-            .is_some()
-            .then(|| self.terminal_close_modal(cx));
-        let discard_modal = self
-            .pending_discard
-            .is_some()
-            .then(|| self.discard_modal(cx));
-        let move_conflict_modal = self
-            .pending_move_conflict
-            .is_some()
-            .then(|| self.move_conflict_modal(cx));
-        let palette_modal = self.palette_open.then(|| self.palette_modal(cx));
-        let file_dialog_modal = self
-            .file_dialog
-            .is_some()
-            .then(|| self.file_dialog_modal(cx));
-        let custom_agent_modal = self
-            .custom_agent_form
-            .is_some()
-            .then(|| self.custom_agent_modal(cx));
-        let settings_modal = self.show_settings.then(|| self.settings_modal(window, cx));
-        let reset_settings_modal = self
-            .pending_settings_reset
-            .is_some()
-            .then(|| self.settings_reset_modal(cx));
-        let explain_modal = self
-            .agent_explain_open
-            .then(|| self.explain_agent_modal(cx));
-        let context_menu = self
-            .context_menu
-            .as_ref()
-            .map(|_| self.render_context_menu(window, cx));
-        let startup_overlay = self
-            .startup_remote
-            .as_ref()
-            .map(|_| self.startup_remote_overlay(cx));
-        let app_close_modal = self.pending_app_close.then(|| self.app_close_modal(cx));
-
-        // The root itself paints nothing. Every top-level region (titlebar,
-        // sidebar, content well, editor, dock) fills its own area
-        // opaquely, and the well owns the base colour the pane gutters show, so
-        // a full-window fill underneath all of them would be pure overdraw: on a
-        // software rasterizer one blended full-window layer is ~23 ms of the
-        // frame (measured on a 2400x1300 WARP window, see
-        // docs/PERF-NO-GPU-2026-11-12.md). While the window material is active
-        // the regions paint translucent planes instead, which is why the root
-        // must stay transparent in that mode too.
-        let root_background = self.theme.translucent(self.theme.bg, 0);
-        let root = div()
-            .id("cobdeck-root")
-            .relative()
-            .flex()
-            .flex_col()
-            .w(px(root_width))
-            .h(px(root_height))
-            .bg(root_background)
-            .text_color(rgba(self.theme.text))
-            .font(gpui::font(self.ui_font.clone()))
-            .capture_key_down(cx.listener(Self::capture_key))
-            // The editor resizer drag is tracked on the root: the pointer can
-            // move past the splitter (in either direction), so a handler on
-            // the editor panel alone stops receiving events mid-drag. This
-            // also keeps the divider draggable while a diff tab is active.
-            .on_drag_move::<EditorResizeDrag>(cx.listener(
-                |this, event: &gpui::DragMoveEvent<EditorResizeDrag>, window, cx| {
-                    let viewport_width = logical_window_size(window).0;
-                    let dock = DOCK_RAIL_WIDTH
-                        + if this.show_dock {
-                            this.dock_panel_width(viewport_width) + SPLITTER_WIDTH
-                        } else {
-                            0.0
-                        };
-                    let right = viewport_width - dock;
-                    let width = (right - f32::from(event.event.position.x))
-                        .clamp(320.0, this.editor_width_max(viewport_width));
-                    // A clamped drag keeps sending moves after the divider has
-                    // stopped moving. Repainting for those is the most
-                    // expensive possible no-op on a software rasterizer (one
-                    // full-window pass), so only notify when the width moved.
-                    if width != this.settings.editor_width {
-                        this.settings.editor_width = width;
-                        cx.notify();
-                    }
-                },
-            ))
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Back),
-                cx.listener(|this, _event, _window, cx| this.navigate_back(cx)),
-            )
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Forward),
-                cx.listener(|this, _event, _window, cx| this.navigate_forward(cx)),
-            )
-            .child(self.titlebar(window, cx))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .w(px(root_width))
-                    .flex()
-                    .flex_row()
-                    .overflow_hidden()
-                    .when_some(sidebar, |this, sidebar| {
-                        this.child(sidebar).children(sidebar_gutter)
-                    })
-                    .child(self.columns.terminal.clone())
-                    .children(editor_panel)
-                    .children(dock),
-            )
-            .children(editor_drawer)
-            .children(editor_overlay)
-            // Dialogs and popups keep the reference interface size: their
-            // cards have fixed pixel geometry, and the Settings dialog must
-            // not reflow while the user is changing that very size. Only the
-            // shell (sidebar, tabs, dock, editor, terminal) scales.
-            .children(ssh_modal.map(dialog_scope))
-            .children(ssh_picker_modal.map(dialog_scope))
-            .children(ssh_delete_modal.map(dialog_scope))
-            .children(rename_modal.map(dialog_scope))
-            .children(workspace_modal.map(dialog_scope))
-            .children(new_tab_modal.map(dialog_scope))
-            .children(close_workspace_modal.map(dialog_scope))
-            .children(host_action_modal.map(dialog_scope))
-            .children(terminal_close_modal.map(dialog_scope))
-            .children(discard_modal.map(dialog_scope))
-            .children(move_conflict_modal.map(dialog_scope))
-            .children(file_dialog_modal.map(dialog_scope))
-            .children(settings_modal.map(dialog_scope))
-            .children(reset_settings_modal.map(dialog_scope))
-            .children(explain_modal.map(dialog_scope))
-            .children(custom_agent_modal.map(dialog_scope))
-            .children(palette_modal.map(dialog_scope))
-            .children(context_menu.map(dialog_scope))
-            .children(startup_overlay.map(dialog_scope))
-            .children(app_close_modal.map(dialog_scope));
-        if self.record_frame_time(frame_started, cpu_started, frame_started.elapsed()) {
-            // Motion was degraded; repaint once so the frame without
-            // transitions is what the user sees next.
-            cx.notify();
-        }
-        root
-    }
-}
-
-fn logical_window_size(window: &Window) -> (f32, f32) {
-    let size = window.viewport_size();
-    (f32::from(size.width), f32::from(size.height))
-}
-
-/// Byte ranges of the differing middle of two modified lines. Keeping the
-/// real characters (including spaces and tabs) is what lets the caller paint a
-/// stronger background instead of substituting marker glyphs.
-fn changed_char_ranges(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
-    let old_chars: Vec<(usize, char)> = old.char_indices().collect();
-    let new_chars: Vec<(usize, char)> = new.char_indices().collect();
-    let mut prefix = 0usize;
-    while prefix < old_chars.len()
-        && prefix < new_chars.len()
-        && old_chars[prefix].1 == new_chars[prefix].1
-    {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while suffix < old_chars.len().saturating_sub(prefix)
-        && suffix < new_chars.len().saturating_sub(prefix)
-        && old_chars[old_chars.len() - 1 - suffix].1 == new_chars[new_chars.len() - 1 - suffix].1
-    {
-        suffix += 1;
-    }
-    let old_start = old_chars
-        .get(prefix)
-        .map(|(offset, _)| *offset)
-        .unwrap_or(old.len());
-    let old_end = if suffix == 0 {
-        old.len()
-    } else {
-        old_chars[old_chars.len() - suffix].0
-    };
-    let new_start = new_chars
-        .get(prefix)
-        .map(|(offset, _)| *offset)
-        .unwrap_or(new.len());
-    let new_end = if suffix == 0 {
-        new.len()
-    } else {
-        new_chars[new_chars.len() - suffix].0
-    };
-    (old_start..old_end, new_start..new_end)
-}
-
-fn rgba(hex: u32) -> Rgba {
-    rgb(hex)
-}
-
-/// The semantic colour of a session row. Idle is green only while it carries
-/// an unread finished result; after the result has been seen, idle returns to
-/// the neutral tone. Resolved by the caller, so the row model holds no colour.
-fn session_status_tone(status: SessionStatus, finished_unread: bool) -> theme::Tone {
-    match status {
-        SessionStatus::Starting | SessionStatus::Unknown => theme::Tone::Muted,
-        SessionStatus::Working => theme::Tone::Warn,
-        SessionStatus::Thinking => theme::Tone::Warn,
-        SessionStatus::Waiting => theme::Tone::Danger,
-        SessionStatus::Blocked => theme::Tone::Danger,
-        SessionStatus::Idle if finished_unread => theme::Tone::Success,
-        SessionStatus::Idle => theme::Tone::Muted,
-        SessionStatus::Exited => theme::Tone::Muted,
-        SessionStatus::Error => theme::Tone::Danger,
-    }
-}
-
-fn status_blinks(status: SessionStatus) -> bool {
-    matches!(status, SessionStatus::Working)
-}
-
-/// A tab aggregates several panes. Red attention outranks yellow working, so
-/// a mixed tab is red and must stay steady; only an otherwise actual Work
-/// (not Thinking) tab pulses.
-fn tab_indicator_blinks(attention: bool, blinking: bool) -> bool {
-    blinking && !attention
-}
-
-/// True when the side of a file that a generated Git view represents no
-/// longer has any changes in the current status.
-fn git_side_is_stale(status: &GitStatus, path: &str, staged: bool) -> bool {
-    match status.files.iter().find(|file| file.path == path) {
-        None => true,
-        Some(file) => {
-            if staged {
-                !file.staged
-            } else {
-                !file.unstaged
-            }
-        }
-    }
-}
-
-/// Pick the most important status among files below a directory. VS Code
-/// colors a folder by its contents without printing a per-file letter; a
-/// single aggregate letter is the closest compact equivalent here.
-fn git_directory_badge<'a>(files: &'a [GitFile], path: &str) -> Option<&'a GitFile> {
-    let prefix = format!("{path}/");
-    files
-        .iter()
-        .filter(|file| file.path.starts_with(&prefix))
-        .min_by_key(|file| git_label_rank(&file.label))
-}
-
-fn git_label_rank(label: &str) -> u8 {
-    match label {
-        "!" => 0,
-        "D" => 1,
-        "M" => 2,
-        "T" => 3,
-        "R" => 4,
-        "C" => 5,
-        "A" => 6,
-        "U" => 7,
-        "I" => 8,
-        _ => 9,
-    }
-}
-
-/// The semantic colour of a one-letter Git status. Pure, so it can live in a
-/// cached row model; the paint resolves it with `theme.tone(..)`.
-fn git_tone(label: &str) -> theme::Tone {
-    match label {
-        "!" | "D" => theme::Tone::Danger,
-        "M" | "T" => theme::Tone::Warn,
-        "R" | "C" => theme::Tone::Info,
-        "A" => theme::Tone::Accent,
-        "U" => theme::Tone::Success,
-        _ => theme::Tone::Muted,
-    }
-}
-
-fn snapshot_space(layout: &Layout, panes: &HashMap<String, PaneRuntime>) -> StoredSpace {
-    let panes = panes
-        .iter()
-        .map(|(id, pane)| {
-            (
-                id.clone(),
-                StoredPane {
-                    title: pane.title.clone(),
-                    local: pane.kind == SessionKind::Local,
-                    // A remote pane has no local process cwd; the SSH agent
-                    // probe reports the interactive shell's directory. Store
-                    // it so a restored pane starts where the user left it.
-                    cwd: if pane.ssh_control.is_some() {
-                        pane.session.current_dir()
-                    } else {
-                        pane.cwd.clone()
-                    },
-                    program: pane.program.clone(),
-                    args: pane.args.clone(),
-                    ssh: pane.ssh_control.as_ref().and_then(|control| {
-                        let config = control.config();
-                        let SshAuth::Key { path, .. } = &config.auth else {
-                            return None;
-                        };
-                        Some(StoredSsh {
-                            host: config.host.clone(),
-                            port: config.port,
-                            user: config.user.clone(),
-                            key_path: path.clone(),
-                            accept_unknown_host_key: config.accept_unknown_host_key,
-                        })
-                    }),
-                },
-            )
-        })
-        .collect();
-    StoredSpace {
-        layout: layout.clone(),
-        panes,
-    }
-}
-
-fn load_layout_store(state_path: &Path) -> LayoutStore {
-    let path = storage::layouts(state_path);
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return LayoutStore::default();
-    };
-    serde_json::from_str(&text).unwrap_or_default()
-}
-
-/// Write through the shared atomic helper: a per-write temp name (two windows
-/// must not collide) and a rename straight over the target (a crash must not
-/// leave the store missing). See `cob-persist`.
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    cob_persist::write_atomic(path, text.as_bytes()).map_err(|error| error.to_string())
-}
-
-fn save_layout_store(state_path: &Path, store: &LayoutStore) -> Result<(), String> {
-    let mut store = store.clone();
-    store.version = 1;
-    let text = serde_json::to_string_pretty(&store).map_err(|error| error.to_string())?;
-    write_atomic(&storage::layouts(state_path), &text)
-}
-
-fn load_workspace_states(path: &Path) -> WorkspaceStateStore {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return WorkspaceStateStore::default();
-    };
-    serde_json::from_str(&text).unwrap_or_default()
-}
-
-fn save_workspace_states(path: &Path, store: &WorkspaceStateStore) -> Result<(), String> {
-    let mut store = store.clone();
-    store.version = 1;
-    let text = serde_json::to_string_pretty(&store).map_err(|error| error.to_string())?;
-    write_atomic(path, &text)
-}
-
-pub(crate) fn default_state_path() -> PathBuf {
-    app_state_path()
-}
-
-/// Last window mode, read by the launch path before any window exists.
-pub(crate) fn load_last_session(state_path: &Path) -> Option<LastSession> {
-    let path = storage::last_session(state_path);
-    let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
-}
-
-fn save_last_session(state_path: &Path, session: &LastSession) {
-    let path = storage::last_session(state_path);
-    let Ok(text) = serde_json::to_string_pretty(session) else {
-        return;
-    };
-    if let Err(error) = write_atomic(&path, &text) {
-        log::warn!("could not save the last session: {error}");
-    }
-}
-
-fn app_state_path() -> PathBuf {
-    storage::state_path()
-}
-
-fn display_path(path: &Path) -> String {
-    let text = path.display().to_string();
-    // `\\?\UNC\server\share` is the extended-length spelling of a UNC path;
-    // dropping only the `\\?\` leaves a meaningless relative-looking
-    // `UNC\server\share`. Restore the `\\server\share` form instead.
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{rest}");
-    }
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
-        return rest.to_string();
-    }
-    text
-}
-
-/// Quote one argument for a remote POSIX shell. Kept as a short local name;
-/// the rule itself lives in `cob-session` so the shell integration scripts and
-/// every `git -C`/grep command built here cannot drift apart.
-fn shq(value: &str) -> String {
-    cob_session::posix_quote(value)
-}
-
-/// Whether `git show <rev>:<path>` failed only because the path does not exist
-/// on that side of the diff (a newly added or deleted file).
-fn remote_show_missing(stderr: &str) -> bool {
-    stderr.contains("does not exist")
-        || stderr.contains("exists on disk, but not in")
-        || stderr.contains("unknown revision")
-        || stderr.contains("not in the working tree")
-}
-
-fn format_shortcut(keystroke: &gpui::Keystroke) -> String {
-    let mut parts = Vec::new();
-    if keystroke.modifiers.control || keystroke.modifiers.platform {
-        parts.push("Ctrl".to_string());
-    }
-    if keystroke.modifiers.alt {
-        parts.push("Alt".to_string());
-    }
-    if keystroke.modifiers.shift {
-        parts.push("Shift".to_string());
-    }
-    // A space character would make the chord look like a prefix chord
-    // ("Ctrl+B c"), which the dispatcher skips, so Ctrl+Space could never
-    // fire. Use the key name instead.
-    let key = if keystroke.key.eq_ignore_ascii_case("space") {
-        "SPACE"
-    } else {
-        keystroke
-            .key_char
-            .as_deref()
-            .filter(|text| text.chars().count() == 1)
-            .unwrap_or(keystroke.key.as_str())
-    };
-    parts.push(key.to_uppercase());
-    parts.join("+")
-}
-
-/// Chords a readline-style shell interprets as line editing. Ctrl+Space sets
-/// the mark; Ctrl+A..Z cover beginning/end of line, kill/yank and history.
-fn is_readline_control_key(key: &str) -> bool {
-    key == "space" || (key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic())
-}
-
-/// `Ctrl+V` in Settings represents Cmd+V on macOS for the default paste
-/// action. The physical Control chord remains quoted-insert in the shell.
-fn terminal_shortcut_applies(action: &str, keystroke: &gpui::Keystroke) -> bool {
-    if action != "terminal_paste" || !cfg!(target_os = "macos") {
-        return true;
-    }
-    !(keystroke.modifiers.control
-        && !keystroke.modifiers.platform
-        && !keystroke.modifiers.shift
-        && !keystroke.modifiers.alt)
-}
-
-/// Where a fresh local shell starts: the active workspace, then the directory
-/// the pane was created with, then home. Kept separate from
-/// [`CobDeckApp::shell_cwd`] so the precedence can be tested without a window.
-fn preferred_shell_cwd(
-    workspace_root: Option<PathBuf>,
-    pane_cwd: Option<PathBuf>,
-    home_dir: Option<PathBuf>,
-) -> Option<PathBuf> {
-    workspace_root.or(pane_cwd).or(home_dir)
-}
-
-fn chord_matches(chord: &str, keystroke: &gpui::Keystroke) -> bool {
-    let mut ctrl = false;
-    let mut shift = false;
-    let mut alt = false;
-    let mut key = "";
-    for part in chord.split('+') {
-        match part.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" | "cmd" | "command" | "meta" => ctrl = true,
-            "shift" => shift = true,
-            "alt" | "option" => alt = true,
-            _ => key = part,
-        }
-    }
-    if ctrl != (keystroke.modifiers.control || keystroke.modifiers.platform)
-        || shift != keystroke.modifiers.shift
-        || alt != keystroke.modifiers.alt
-    {
-        return false;
-    }
-    let key = key.to_ascii_lowercase();
-    let typed = keystroke.key.to_ascii_lowercase();
-    let character = keystroke
-        .key_char
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    key == typed || key == character
-}
-
-fn parent_path(path: &str) -> String {
-    path.rsplit_once('/')
-        .map(|(parent, _)| parent.to_string())
-        .unwrap_or_default()
-}
-
-/// New path for an open editor after renaming `from` to `to`. Renaming a
-/// directory also moves the paths of every file open below it.
-
-fn renamed_path(path: &str, from: &str, to: &str) -> Option<String> {
-    if path == from {
-        return Some(to.to_string());
-    }
-    path.strip_prefix(from)
-        .filter(|rest| rest.starts_with('/'))
-        .map(|rest| format!("{to}{rest}"))
-}
-
-/// Whether `path` is `parent` itself or one of its descendants.
-fn path_is_under(path: &str, parent: &str) -> bool {
-    path == parent
-        || path
-            .strip_prefix(parent)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
-/// Delete targets from a multi-row FILES selection. Deleting a selected
-/// folder already removes everything under it, so a selected descendant is
-/// dropped instead of being deleted a second time and failing.
-fn top_level_delete_targets(paths: &[String]) -> Vec<String> {
-    let mut targets: Vec<String> = paths
-        .iter()
-        .filter(|path| {
-            !paths
-                .iter()
-                .any(|other| other != *path && path_is_under(path, other))
-        })
-        .cloned()
-        .collect();
-    targets.sort();
-    targets
-}
-
-/// Folder a new inline entry belongs to: inside the selected folder, or beside
-/// the selected file. An empty selection creates at the workspace root.
-fn inline_new_parent(selected: &str, selected_is_dir: bool) -> String {
-    if selected.is_empty() {
-        String::new()
-    } else if selected_is_dir {
-        selected.to_string()
-    } else {
-        parent_path(selected)
-    }
-}
-
-/// Indent a new inline row as a child of `parent`. Component count equals the
-/// row depth because explorer paths are workspace-relative and normalized.
-fn inline_parent_depth(parent: &str) -> usize {
-    parent.split('/').filter(|part| !part.is_empty()).count()
-}
-
-fn collect_watch_event(result: notify::Result<notify::Event>, paths: &mut Vec<PathBuf>) {
-    if let Ok(event) = result
-        && !matches!(event.kind, notify::EventKind::Access(_))
-    {
-        paths.extend(event.paths);
-    }
-}
-
-/// Directories whose watcher events never reach the UI or the open editors.
-///
-/// Checked by the watcher thread on `Path` components, before an ignored entry
-/// pays for the lossy string conversion a build storm would repeat thousands
-/// of times. A root-level `.git` still raises the GIT refresh flag there.
-const WATCH_IGNORED_DIRS: &[&str] = &[
-    ".git",
-    ".hg",
-    ".svn",
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    ".next",
-    ".venv",
-    "venv",
-    "__pycache__",
-];
-
-/// Replace `range` in the editor buffer with `text`.
-///
-/// `record_history` controls whether an undo snapshot is pushed. IME
-/// composition updates pass `false`: Windows reports every intermediate
-/// pinyin string through `replace_and_mark_text_in_range`, and the snapshot
-/// taken when the composition started already restores the whole word. Making
-/// each update a step of its own is what turned Ctrl+Z into "letters first,
-/// then character by character".
-fn replace_editor_text(
-    file: &mut OpenFile,
-    range: Range<usize>,
-    text: &str,
-    record_history: bool,
-) -> Range<usize> {
-    let start = editor_floor_char_boundary(&file.text, range.start);
-    let end = editor_floor_char_boundary(&file.text, range.end).max(start);
-    if record_history {
-        push_undo(file);
-    }
-    file.text.replace_range(start..end, text);
-    file.cursor = start + text.len();
-    file.selection_anchor = None;
-    file.error = None;
-    file.touch();
-    file.tab_preview = false;
-    // A composition that commits nothing (cancelled candidate, empty result)
-    // must not leave its start snapshot behind: Ctrl+Z would appear to do
-    // nothing until the stale entry was consumed.
-    if !record_history
-        && file
-            .undo
-            .last()
-            .is_some_and(|(snapshot, _)| snapshot == &file.text)
-    {
-        file.undo.pop();
-    }
-    start..file.cursor
-}
-
-fn push_undo(file: &mut OpenFile) {
-    let snapshot = (file.text.clone(), file.cursor);
-    if file.undo.last() != Some(&snapshot) {
-        file.undo.push(snapshot);
-        if file.undo.len() > 100 {
-            file.undo.remove(0);
-        }
-    }
-    file.redo.clear();
-}
-
-fn undo_edit(file: &mut OpenFile) {
-    let Some((text, cursor)) = file.undo.pop() else {
-        return;
-    };
-    file.redo.push((file.text.clone(), file.cursor));
-    file.text = text;
-    file.cursor = editor_floor_char_boundary(&file.text, cursor);
-    file.selection_anchor = None;
-    file.error = None;
-    file.touch();
-}
-
-fn redo_edit(file: &mut OpenFile) {
-    let Some((text, cursor)) = file.redo.pop() else {
-        return;
-    };
-    file.undo.push((file.text.clone(), file.cursor));
-    file.text = text;
-    file.cursor = editor_floor_char_boundary(&file.text, cursor);
-    file.selection_anchor = None;
-    file.error = None;
-    file.touch();
-}
-
-/// Convert a zero-based line and character column into a byte offset, clamping
-/// both to what the buffer actually contains.
-fn line_column_offset(text: &str, line: usize, column: usize) -> usize {
-    let mut offset = 0;
-    for (index, segment) in text.split('\n').enumerate() {
-        if index == line {
-            let within: usize = segment.chars().take(column).map(char::len_utf8).sum();
-            return offset + within;
-        }
-        offset += segment.len() + 1;
-    }
-    text.len()
-}
-
-/// Zero-based line under `y` in editor-body coordinates (scroll offset already
-/// applied). The virtual list's padding is above the first row, so it is
-/// removed before dividing by the painted row height.
-fn editor_line_at_y(y: f32, line_height: f32, padding: f32) -> usize {
-    if line_height <= 0.0 {
-        return 0;
-    }
-    ((y - padding).max(0.0) / line_height).floor() as usize
-}
-
-/// Cells one character occupies in the editor's cell grid. East Asian wide and
-/// fullwidth characters take two cells (the code font advances them twice a
-/// Latin glyph) and everything else one, so the caret lands where the glyphs
-/// were actually painted. A literal tab is one cell: the editor does not
-/// expand tabs, it shapes them as a single advance like any other character.
-fn editor_char_cells(ch: char) -> usize {
-    match ch as u32 {
-        // East Asian Wide / Fullwidth, as a terminal cell grid counts them:
-        // Hangul Jamo and syllables, CJK radicals, symbols and punctuation,
-        // ideographs, Yi, fullwidth forms and the emoji planes.
-        0x1100..=0x115F
-        | 0x2E80..=0x303E
-        | 0x3041..=0x33FF
-        | 0x3400..=0x4DBF
-        | 0x4E00..=0x9FFF
-        | 0xA000..=0xA4CF
-        | 0xA960..=0xA97F
-        | 0xAC00..=0xD7A3
-        | 0xF900..=0xFAFF
-        | 0xFE10..=0xFE19
-        | 0xFE30..=0xFE6F
-        | 0xFF00..=0xFF60
-        | 0xFFE0..=0xFFE6
-        | 0x1F300..=0x1F64F
-        | 0x1F900..=0x1F9FF
-        | 0x20000..=0x2FFFD
-        | 0x30000..=0x3FFFD => 2,
-        _ => 1,
-    }
-}
-
-/// Grid cells covered by `text`. The caret overlay is placed with this and the
-/// click mapping counts the same cells, so the two cannot drift apart.
-fn editor_cell_width(text: &str) -> usize {
-    text.chars().map(editor_char_cells).sum()
-}
-
-/// Character column of the caret nearest to `text_x`, where `text_x` is the
-/// horizontal offset inside the text area (padding and gutter already
-/// removed). Each character owns the cells it paints and a click picks the
-/// boundary nearer to it, so clicking either half of a glyph puts the caret on
-/// that side. Past the end of the line the caret goes after the last character.
-fn editor_column_at_x(line: &str, text_x: f32, char_width: f32) -> usize {
-    if char_width <= 0.0 || text_x <= 0.0 {
-        return 0;
-    }
-    let mut cell = 0.0_f32;
-    for (column, ch) in line.chars().enumerate() {
-        let width = editor_char_cells(ch) as f32 * char_width;
-        if text_x < cell + width * 0.5 {
-            return column;
-        }
-        cell += width;
-    }
-    line.chars().count()
-}
-
-/// The virtual list paints with its measured, pixel-snapped row height. The
-/// editor's configured line height can differ by a small fraction of a pixel
-/// at non-integral Windows scale factors; treating that difference as a row
-/// height accumulates into several lines after scrolling. Recover the height
-/// uniform_list actually used from its content extent.
-fn measured_editor_line_height(
-    configured: f32,
-    content_height: f32,
-    line_count: usize,
-    padding: f32,
-) -> f32 {
-    if line_count == 0 {
-        return configured;
-    }
-    let measured = (content_height - padding * 2.0) / line_count as f32;
-    if measured.is_finite() && measured >= configured * 0.5 && measured <= configured * 2.0 {
-        measured
-    } else {
-        configured
-    }
-}
-
-fn move_cursor_line(file: &mut OpenFile, down: bool) {
-    let (line, column) = file.cursor_line_column();
-    let lines: Vec<&str> = file.text.split('\n').collect();
-    let target = if down {
-        line + 1
-    } else {
-        line.saturating_sub(1)
-    };
-    if target >= lines.len() {
-        return;
-    }
-    let offset: usize = lines.iter().take(target).map(|line| line.len() + 1).sum();
-    let column = column.min(lines[target].chars().count());
-    let within: usize = lines[target].chars().take(column).map(char::len_utf8).sum();
-    file.cursor = offset + within;
-}
-
-/// One source for a command's two labels. The palette paints the localized
-/// label (through `tr_command`) and filters on both languages, so the lists
-/// cannot drift apart.
-fn palette_command_labels(command: PaletteCommand) -> (&'static str, &'static str) {
-    match command {
-        PaletteCommand::NewLocalWindow => ("New local window", "新建本地窗口"),
-        PaletteCommand::NewWorkspace => ("New workspace", "新建工作区"),
-        PaletteCommand::NewShell => ("New shell", "新建终端"),
-        PaletteCommand::SplitRight => ("Split right", "向右分屏"),
-        PaletteCommand::SplitDown => ("Split down", "向下分屏"),
-        PaletteCommand::ToggleFiles => ("Toggle files", "显示/隐藏文件栏"),
-        PaletteCommand::Git => ("Git", "Git 面板"),
-        PaletteCommand::ConnectSsh => ("Connect SSH", "连接 SSH"),
-        PaletteCommand::RefreshAgents => ("Refresh agents", "刷新 Agent"),
-        PaletteCommand::ExplainAgent => ("Explain agent state", "解释 Agent 状态"),
-        PaletteCommand::Settings => ("Settings", "设置"),
-    }
-}
-
-fn palette_commands(query: &str) -> Vec<PaletteItem> {
-    let query = query.to_ascii_lowercase();
-    let commands = [
-        (
-            PaletteCommand::NewLocalWindow,
-            "open a separate local window",
-        ),
-        (PaletteCommand::NewWorkspace, "open a folder as a workspace"),
-        (PaletteCommand::NewShell, "open a local shell tab"),
-        (PaletteCommand::SplitRight, "split the active pane"),
-        (PaletteCommand::SplitDown, "split the active pane"),
-        (PaletteCommand::ToggleFiles, "show or hide the right dock"),
-        (PaletteCommand::Git, "open the git panel"),
-        (PaletteCommand::ConnectSsh, "open the SSH form"),
-        (PaletteCommand::RefreshAgents, "rescan PATH"),
-        (
-            PaletteCommand::ExplainAgent,
-            "why the active pane has its status",
-        ),
-        (PaletteCommand::Settings, "language, agents, shortcuts"),
-    ];
-    commands
-        .into_iter()
-        .filter(|(command, detail)| {
-            if query.is_empty() {
-                return true;
-            }
-            // The row paints the localized label, so a query in either
-            // language must find it; the detail is matched as painted.
-            let (en, zh) = palette_command_labels(*command);
-            en.to_ascii_lowercase().contains(&query)
-                || zh.contains(&query)
-                || detail.to_ascii_lowercase().contains(&query)
-        })
-        .map(|(command, detail)| {
-            let (en, _) = palette_command_labels(command);
-            PaletteItem::Command {
-                command,
-                label: en.to_string(),
-                detail: detail.to_string(),
-            }
-        })
-        .collect()
-}
-
-fn parse_hex_color(value: &str) -> Option<u32> {
-    let hex = value.strip_prefix('#')?;
-    // Byte slicing below is only safe for ASCII; a multi-byte colour value
-    // used to panic the settings UI.
-    if !hex.is_ascii() {
-        return None;
-    }
-    let expanded = match hex.len() {
-        3 => format!("{0}{0}{1}{1}{2}{2}", &hex[0..1], &hex[1..2], &hex[2..3]),
-        6 | 8 => hex[..6].to_string(),
-        _ => return None,
-    };
-    u32::from_str_radix(&expanded, 16).ok()
-}
-
-fn field_label_string(
-    theme: &theme::ThemeSnapshot,
-    text: impl Into<SharedString>,
-) -> impl IntoElement {
-    let text: SharedString = text.into();
-    div().text_xs().text_color(rgba(theme.faint)).child(text)
-}
-
-fn seg_button(
-    theme: &theme::ThemeSnapshot,
-    label: impl Into<SharedString>,
-    active: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    let label: SharedString = label.into();
-    kit::button(
-        div()
-            .id(label.clone())
-            .text_color(rgba(if active { theme.accent } else { theme.muted })),
-        theme,
-        if active {
-            kit::ButtonKind::Primary
+            self.render_child = false;
+            self.hide_scheduled = false;
+            true
         } else {
-            kit::ButtonKind::Secondary
-        },
-        kit::ButtonSize::Compact,
-    )
-    // The segmented auth switch sits directly above the form's inputs, so it
-    // takes the field radius rather than the compact button radius; otherwise
-    // the switch reads as a different control class from the fields around it.
-    .rounded(px(theme.metrics().radius_md))
-    .on_click(on_click)
-    .child(label)
-}
-
-fn stepper_button(
-    theme: &theme::ThemeSnapshot,
-    id: &'static str,
-    label: &'static str,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    kit::icon_button(
-        div()
-            .id(id)
-            .px_3()
-            .py_1()
-            .rounded(px(theme.metrics().radius_md))
-            .text_sm()
-            .text_color(rgba(theme.muted)),
-        theme,
-    )
-    .on_click(on_click)
-    .child(label)
-}
-
-/// Remote servers are entered as `root` unless the user picks a saved profile
-/// or edits the field. The local Windows account name is almost never valid on
-/// a Linux host and only causes failed connections.
-fn default_user() -> String {
-    "root".to_string()
-}
-
-fn default_key_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".ssh")
-        .join("id_ed25519")
-}
-
-fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
+            false
         }
     }
-    PathBuf::from(raw)
-}
-
-fn local_shell_kind() -> ShellKind {
-    if cfg!(windows) {
-        ShellKind::PowerShell
-    } else {
-        ShellKind::Posix
-    }
-}
-
-fn shell_kind_for(ssh: bool) -> ShellKind {
-    if ssh {
-        ShellKind::Posix
-    } else {
-        local_shell_kind()
-    }
-}
-
-/// Shell-ready text for paths dropped on a terminal: absolute, quoted, and
-/// separated so the user can keep typing after the last one.
-fn dropped_path_line(paths: &[String], root: &str, remote: bool, shell: ShellKind) -> String {
-    let mut line = String::new();
-    for path in paths {
-        let absolute = if remote {
-            if root.is_empty() {
-                path.clone()
-            } else {
-                format!(
-                    "{}/{}",
-                    root.trim_end_matches('/'),
-                    path.trim_start_matches('/')
-                )
-            }
-        } else {
-            Path::new(root).join(path).to_string_lossy().into_owned()
-        };
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        line.push_str(&cob_agent::quote_shell_token(&absolute, shell));
-    }
-    if !line.is_empty() {
-        line.push(' ');
-    }
-    line
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tool_dock_animation_tests {
+    use super::{
+        Layout, PaneKindTag, SidebarDropTarget, SidebarRowTarget, SplitDirection, TabLayout,
+        ToolDockAnimationState, WorkspaceAction, insertion_after_last, move_id_order,
+        next_numbered_title, reusable_preview_tab_id, sidebar_drag_prefers_after,
+        sidebar_row_preview, tab_drop_after_target, workspace_action,
+    };
 
-    /// Only scrim-backed dialogs may replace the shell with a placeholder.
-    /// Menus and the inline rename float over live content and must keep it.
     #[test]
-    fn only_scrim_backed_surfaces_cover_the_shell() {
-        for owner in [
-            KeyboardOwner::Layout,
-            KeyboardOwner::ContextMenu,
-            KeyboardOwner::SettingsDropdown,
-            KeyboardOwner::BranchInput,
-            KeyboardOwner::InlineFileEdit,
-        ] {
-            assert!(!owner.covers_window(), "{owner:?} floats over content");
-        }
-        for owner in [
-            KeyboardOwner::Settings,
-            KeyboardOwner::Palette,
-            KeyboardOwner::SshForm,
-            KeyboardOwner::WorkspaceInput,
-            KeyboardOwner::AppCloseConfirm,
-            KeyboardOwner::TerminalCloseConfirm,
-        ] {
-            assert!(
-                owner.covers_window(),
-                "{owner:?} paints a full-window scrim"
-            );
-        }
-    }
+    fn closing_keeps_the_dock_mounted_until_the_transition_finishes() {
+        let mut state = ToolDockAnimationState::new(320.0, true);
+        let hide_request = state.update_target(0.0, false).unwrap();
 
-    /// Recording a shortcut is a sub-state of the Settings dialog, not a
-    /// modal of its own. A recorder left alive after the dialog closed used to
-    /// keep `KeyboardOwner::ShortcutRecording`, which claims a full-window
-    /// scrim and therefore hid the whole shell on a software renderer: the
-    /// window painted empty and looked crashed. Guard both ends of the
-    /// invariant — the owner is gated on the dialog, and closing the dialog
-    /// drops the recorder.
-    #[test]
-    fn shortcut_recording_only_owns_the_keyboard_while_settings_is_open() {
-        let panes = include_str!("app/panes.rs");
-        assert!(
-            panes.contains("shortcut_recording: self.show_settings"),
-            "the recorder must not be a keyboard owner without its dialog"
-        );
-        let settings = include_str!("app/settings.rs");
-        let close = settings
-            .split_once("pub(super) fn close_settings")
-            .expect("close_settings is present")
-            .1
-            .split_once("\n    }\n")
-            .expect("close_settings has an end")
-            .0;
-        assert!(
-            close.contains("self.recording_shortcut = None;"),
-            "closing Settings must end shortcut recording"
-        );
-        // A covering dialog on a software renderer hides the focused pane, so
-        // the dialog must own a focusable node itself or GPUI cannot build a
-        // key path (Esc, the settings chord and shortcut recording all drop).
-        assert!(
-            settings.contains(".track_focus(&self.settings_focus)"),
-            "the settings card must be the dialog's focus node"
-        );
-        let open = settings
-            .split_once("pub(super) fn open_settings")
-            .expect("open_settings is present")
-            .1
-            .split_once("\n    }\n")
-            .expect("open_settings has an end")
-            .0;
-        assert!(
-            open.contains("window.focus(&self.settings_focus"),
-            "opening Settings must focus the card"
-        );
-        assert!(
-            close.contains("self.focus_active(window, cx);"),
-            "closing Settings must hand focus back to the shell"
-        );
-    }
-
-    /// The root render composes the three column entities; it must not also
-    /// walk the sidebar, tabs, panes or dock lists itself. Keeping this as a
-    /// source-level guard catches a future edit that restores the monolithic
-    /// render path without changing the view types.
-    #[test]
-    fn root_render_composes_column_entities_instead_of_panel_bodies() {
-        let source = include_str!("app.rs");
-        let render = source
-            .split_once("impl Render for CobDeckApp")
-            .expect("the root Render impl is present")
-            .1
-            .split_once("\nfn logical_window_size")
-            .expect("the root Render impl has an end")
-            .0;
-        for direct in [
-            ".render_files(",
-            ".render_search(",
-            ".render_git(",
-            ".sidebar(",
-            ".tab_bar(",
-            ".render_dock(",
-        ] {
-            assert!(
-                !render.contains(direct),
-                "root render still builds a column body through {direct}"
-            );
-        }
-        for entity in [
-            "self.columns.workspace.clone()",
-            "self.columns.terminal.clone()",
-            "self.columns.dock.clone()",
-        ] {
-            assert!(
-                render.contains(entity),
-                "root render does not compose {entity}"
-            );
-        }
-    }
-
-    /// The palette row is painted with the localized label, so a Chinese query
-    /// must find the commands just like an English one.
-    #[test]
-    fn new_workspace_command_is_searchable_in_both_languages() {
-        let finds = |query: &str| {
-            palette_commands(query).into_iter().any(|item| {
-                matches!(
-                    item,
-                    PaletteItem::Command {
-                        command: PaletteCommand::NewWorkspace,
-                        ..
-                    }
-                )
-            })
-        };
-        assert!(finds(""), "commands are listed before anything is typed");
-        assert!(finds("workspace"), "the English label matches");
-        assert!(finds("工作区"), "the Chinese label matches");
-        assert!(finds("新建工作区"));
-        assert!(!finds("ssh"), "an unrelated query filters it out");
-    }
-
-    /// Element ids must be unique per interactive element: two rows (or two
-    /// actions of one row) that share an id share their hover and pressed
-    /// state. The GIT row builds its ids from the section, so the staging and
-    /// unstaging ids have to differ for the same path.
-    #[test]
-    fn git_row_ids_are_unique_per_section_and_action() {
-        let path = "crates/cob-term-core/src/grid.rs";
-        let changes = GitRowIds::new(ScmSectionKind::Changes, path);
-        let staged = GitRowIds::new(ScmSectionKind::Staged, path);
-        let merge = GitRowIds::new(ScmSectionKind::Merge, path);
-
-        let mut ids = vec![
-            changes.path.as_ref(),
-            changes.row.as_ref(),
-            changes.badge.as_ref(),
-            changes.primary.as_ref(),
-            changes.discard.as_ref(),
-            staged.row.as_ref(),
-            staged.badge.as_ref(),
-            staged.primary.as_ref(),
-            staged.discard.as_ref(),
-            merge.row.as_ref(),
-            merge.badge.as_ref(),
-            merge.primary.as_ref(),
-        ];
-        ids.push(merge.ours.as_deref().expect("merge rows resolve conflicts"));
-        ids.push(
-            merge
-                .theirs
-                .as_deref()
-                .expect("merge rows resolve conflicts"),
-        );
-        assert_eq!(
-            changes.row.as_ref(),
-            "git-workingTree-crates/cob-term-core/src/grid.rs"
-        );
-        assert_eq!(
-            changes.primary.as_ref(),
-            "git-stage-workingTree-crates/cob-term-core/src/grid.rs"
-        );
-        assert_eq!(
-            staged.primary.as_ref(),
-            "git-unstage-crates/cob-term-core/src/grid.rs"
-        );
-        assert_eq!(
-            changes.badge.as_ref(),
-            "git-status-workingTree-crates/cob-term-core/src/grid.rs"
-        );
-        assert!(changes.ours.is_none() && staged.ours.is_none());
-        let mut seen = std::collections::HashSet::new();
-        for id in ids {
-            assert!(seen.insert(id), "{id} is used by two elements");
-        }
-    }
-
-    /// The motion gate uses the nearest-rank P95, not the average: one slow
-    /// frame in twenty must not decide, and the maximum must not either.
-    #[test]
-    fn the_frame_gate_uses_the_nearest_rank_p95() {
-        let mut samples = VecDeque::new();
-        for _ in 0..95 {
-            samples.push_back(Duration::from_millis(2));
-        }
-        for _ in 0..5 {
-            samples.push_back(Duration::from_millis(30));
-        }
-        assert_eq!(frame_p95(&samples), Duration::from_millis(2));
-
-        // A twentieth of slow frames is exactly the boundary the gate should
-        // see; fill the top 5% with the slow value.
-        let mut boundary = VecDeque::new();
-        for _ in 0..95 {
-            boundary.push_back(Duration::from_millis(2));
-        }
-        for _ in 0..5 {
-            boundary.push_back(Duration::from_millis(30));
-        }
-        boundary.pop_front();
-        boundary.push_back(Duration::from_millis(30));
-        assert!(frame_p95(&boundary) >= Duration::from_millis(30));
-    }
-
-    /// Interaction styling (hover, pointer cursor, selected backgrounds) must
-    /// live in `ui/kit/` (and the pre-existing `ui/text_field.rs` /
-    /// `ui/terminal*.rs`), never in a feature module. A feature that needs a
-    /// new hover or selection look extends the kit instead of hand-rolling it,
-    /// which is what keeps FILES/GIT/SEARCH/connections rows consistent.
-    ///
-    /// The needles are built at runtime so this scan does not flag its own
-    /// source text.
-    #[test]
-    fn interaction_styling_lives_in_kit() {
-        let needles = [
-            format!(".{}(", "hover"),
-            format!("cursor_{}", "pointer()"),
-            format!("{}::selected", "theme"),
-        ];
-
-        fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            for entry in std::fs::read_dir(dir).expect("read app source directory") {
-                let path = entry.expect("read directory entry").path();
-                if path.is_dir() {
-                    collect(&path, out);
-                } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-                    out.push(path);
-                }
-            }
-        }
-
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = vec![root.join("app.rs")];
-        collect(&root.join("app"), &mut files);
-
-        let mut offenders = Vec::new();
-        for path in &files {
-            let source = std::fs::read_to_string(path).expect("read app source file");
-            for (number, line) in source.lines().enumerate() {
-                if needles.iter().any(|needle| line.contains(needle)) {
-                    offenders.push(format!("{}:{}", path.display(), number + 1));
-                }
-            }
-        }
-
-        assert!(
-            offenders.is_empty(),
-            "interaction styling outside ui/kit: {offenders:?}"
-        );
-    }
-
-    /// A workspace switch replaces the tree. Every freshly reset tree reports
-    /// the same explorer revision, so the FILES row model can only tell two
-    /// workspaces apart by the backend root: without it, switching back to an
-    /// earlier workspace repainted that workspace's rows from the previous
-    /// workspace's cache (FILES kept showing `scripts` until a manual refresh
-    /// bumped the revision). The generation must also keep counting up, or a
-    /// listing dispatched for the previous workspace passes its staleness
-    /// check when it arrives.
-    #[test]
-    fn a_reset_tree_takes_the_new_root_and_never_reuses_a_generation() {
-        let mut tree = TreeState {
-            generation: 4,
-            ..TreeState::default()
-        };
-        tree.explorer.set_nodes(vec![explorer_node(Entry {
-            name: "scripts".to_string(),
-            path: "scripts".to_string(),
-            abs_path: PathBuf::from("C:/ws/scripts"),
-            kind: EntryKind::Dir,
-            size: None,
-            mtime: None,
-            has_children: true,
-        })]);
-        assert!(!tree.explorer.is_empty());
-
-        tree.reset(Some("C:/ws".to_string()));
-        assert!(
-            tree.explorer.is_empty(),
-            "the previous workspace's rows must not survive the switch"
-        );
-        assert_eq!(tree.root.as_deref(), Some("C:/ws"));
-        assert!(
-            tree.generation > 4,
-            "a listing from the previous workspace must not match the new tree"
-        );
-
-        let mut other = TreeState::default();
-        other.reset(Some("C:/ws/scripts".to_string()));
-        assert_eq!(
-            tree.explorer.revision(),
-            other.explorer.revision(),
-            "the explorer revision restarts with every workspace"
-        );
-        assert_ne!(tree.root, other.root, "only the root separates the trees");
-    }
-
-    /// The remote file backend is workspace-scoped. Only the accessor
-    /// (`app/panes.rs`) and the installer (`app/remote.rs`) may touch a pane's
-    /// `remote_fs`; a feature module that reads the field directly brings back
-    /// the bug where a split whose shell was still connecting blanked
-    /// FILES/SEARCH/GIT for the whole SSH handshake.
-    #[test]
-    fn pane_remote_fs_is_read_only_through_the_workspace_accessor() {
-        // The needle is built at runtime so this scan does not flag its own
-        // source text. `remote_fs_error` / `remote_fs_pending` are different
-        // fields, so the field name must end at a non-identifier character.
-        let needle = format!(".{}", "remote_fs");
-        let reads_pane_field = |line: &str| {
-            line.match_indices(&needle).any(|(index, _)| {
-                let rest = &line[index + needle.len()..];
-                !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
-            })
-        };
-        let allowed = ["app/panes.rs", "app/remote.rs"];
-
-        fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            for entry in std::fs::read_dir(dir).expect("read app source directory") {
-                let path = entry.expect("read directory entry").path();
-                if path.is_dir() {
-                    collect(&path, out);
-                } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-                    out.push(path);
-                }
-            }
-        }
-
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = vec![root.join("app.rs")];
-        collect(&root.join("app"), &mut files);
-
-        let mut offenders = Vec::new();
-        for path in &files {
-            let relative = path
-                .strip_prefix(&root)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if allowed.contains(&relative.as_str()) {
-                continue;
-            }
-            let source = std::fs::read_to_string(path).expect("read app source file");
-            for (number, line) in source.lines().enumerate() {
-                if reads_pane_field(line) {
-                    offenders.push(format!("{}:{}", path.display(), number + 1));
-                }
-            }
-        }
-
-        assert!(
-            offenders.is_empty(),
-            "a pane's remote_fs outside the workspace accessor: {offenders:?}"
-        );
+        assert!(state.render_child);
+        assert!(state.finish_hide(hide_request));
+        assert!(!state.render_child);
     }
 
     #[test]
-    fn extended_length_paths_display_without_the_prefix() {
-        assert_eq!(display_path(Path::new(r"\\?\C:\work\cob")), r"C:\work\cob");
-        // A UNC share keeps its double backslash; dropping only `\\?\` would
-        // turn it into a relative-looking `UNC\server\share`.
-        assert_eq!(
-            display_path(Path::new(r"\\?\UNC\server\share\file.txt")),
-            r"\\server\share\file.txt"
-        );
-        assert_eq!(
-            display_path(Path::new(r"\\server\share")),
-            r"\\server\share"
-        );
+    fn reopening_cancels_a_pending_hide() {
+        let mut state = ToolDockAnimationState::new(320.0, true);
+        let hide_request = state.update_target(0.0, false).unwrap();
+        state.update_target(320.0, true);
+
+        assert!(state.render_child);
+        assert!(!state.finish_hide(hide_request));
     }
 
     #[test]
-    fn last_session_roundtrips_and_bad_files_fall_back_to_local() {
-        let dir = std::env::temp_dir().join(format!("cobdeck-last-session-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let state_path = dir.join("state.json");
+    fn resizing_an_open_dock_does_not_start_an_open_close_transition() {
+        let mut state = ToolDockAnimationState::new(320.0, true);
+        state.update_target(420.0, true);
 
-        assert_eq!(load_last_session(&state_path), None);
-        save_last_session(&state_path, &LastSession::Local);
-        assert_eq!(load_last_session(&state_path), Some(LastSession::Local));
-
-        let remote = LastSession::Remote {
-            user: "root".into(),
-            host: "example.com".into(),
-            port: 2222,
-            hosts: vec![HostRef {
-                user: "root".into(),
-                host: "example.com".into(),
-                port: 2222,
-            }],
-        };
-        save_last_session(&state_path, &remote);
-        assert_eq!(load_last_session(&state_path), Some(remote));
-
-        // A v1 file has no `hosts` list; it still restores its single host.
-        std::fs::write(
-            state_path.with_file_name("last-session.json"),
-            br#"{"kind":"remote","user":"root","host":"example.com","port":22}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            load_last_session(&state_path),
-            Some(LastSession::Remote {
-                user: "root".into(),
-                host: "example.com".into(),
-                port: 22,
-                hosts: Vec::new(),
-            })
-        );
-
-        std::fs::write(state_path.with_file_name("last-session.json"), b"{not json").unwrap();
-        assert_eq!(load_last_session(&state_path), None);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(state.from_width, 420.0);
+        assert_eq!(state.target_width, 420.0);
     }
 
     #[test]
-    fn layouts_and_open_editors_roundtrip_through_the_state_files() {
-        let dir =
-            std::env::temp_dir().join(format!("cobdeck-state-roundtrip-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let state_path = dir.join("state.json");
+    fn tab_drag_drop_moves_in_the_drag_direction() {
+        assert!(tab_drop_after_target(0, 2));
+        assert!(!tab_drop_after_target(2, 0));
+        assert!(!tab_drop_after_target(1, 1));
 
         let mut layout = Layout::new();
-        let mut tab = TabLayout::new("t1", "shell", "p1");
-        tab.root = Some(PaneNode::Split {
-            split_id: "s1".to_string(),
-            direction: SplitDirection::Row,
-            ratio: 0.35,
-            first: Box::new(PaneNode::leaf("p1")),
-            second: Box::new(PaneNode::leaf("p2")),
-        });
-        tab.active_pane = Some("p2".to_string());
-        layout.add_tab(tab);
-        layout.add_tab(TabLayout::new("t2", "build", "p3"));
-        layout.active_tab = Some("t2".to_string());
+        layout.add_tab(TabLayout::new("t1", "one", "p1"));
+        layout.add_tab(TabLayout::new("t2", "two", "p2"));
+        layout.add_tab(TabLayout::new("t3", "three", "p3"));
 
-        let space = StoredSpace {
-            layout: layout.clone(),
-            panes: HashMap::from([
-                (
-                    "p1".to_string(),
-                    StoredPane {
-                        title: "shell".to_string(),
-                        local: true,
-                        cwd: Some(PathBuf::from("D:/work")),
-                        program: None,
-                        args: Vec::new(),
-                        ssh: None,
-                    },
-                ),
-                (
-                    "p3".to_string(),
-                    StoredPane {
-                        title: "dev@host".to_string(),
-                        local: false,
-                        cwd: None,
-                        program: Some("bash".to_string()),
-                        args: vec!["-l".to_string()],
-                        ssh: Some(StoredSsh {
-                            host: "host".to_string(),
-                            port: 2222,
-                            user: "dev".to_string(),
-                            key_path: PathBuf::from("C:/keys/id_ed25519"),
-                            accept_unknown_host_key: true,
-                        }),
-                    },
-                ),
-            ]),
-        };
-        let store = LayoutStore {
-            version: 0,
-            spaces: HashMap::from([("ws".to_string(), space.clone())]),
-        };
-        save_layout_store(&state_path, &store).unwrap();
-
-        let loaded = load_layout_store(&state_path);
-        assert_eq!(loaded.spaces.len(), 1);
-        assert_eq!(loaded.spaces["ws"], space);
-
-        // A hand-edited or truncated file falls back to an empty store rather
-        // than failing the launch.
-        std::fs::write(storage::layouts(&state_path), b"{not json").unwrap();
-        assert!(load_layout_store(&state_path).spaces.is_empty());
-
-        // Open editors and their cursors survive the same round trip.
-        let workspace_state = WorkspaceStateStore {
-            version: 0,
-            workspaces: HashMap::from([(
-                "ws".to_string(),
-                WorkspaceEditorState {
-                    open: vec![
-                        StoredEditor {
-                            path: "src/main.rs".to_string(),
-                            remote: false,
-                            cursor: 12,
-                        },
-                        StoredEditor {
-                            path: "/srv/app/README.md".to_string(),
-                            remote: true,
-                            cursor: 0,
-                        },
-                    ],
-                    active: 1,
-                },
-            )]),
-        };
-        let workspace_state_path = storage::workspace_state(&state_path);
-        save_workspace_states(&workspace_state_path, &workspace_state).unwrap();
-        let loaded = load_workspace_states(&workspace_state_path);
-        assert_eq!(loaded.workspaces["ws"], workspace_state.workspaces["ws"]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn ssh_form_starts_with_the_root_user() {
-        // Linux servers rarely have the local Windows account name; `root`
-        // is the common case and can still be edited per connection.
-        assert_eq!(default_user(), "root");
-    }
-
-    #[test]
-    fn sidebar_shows_agents_but_hides_plain_terminals_by_default() {
-        assert!(sidebar_session_visible(false, true));
-        assert!(!sidebar_session_visible(false, false));
-        assert!(sidebar_session_visible(true, false));
-        assert!(sidebar_session_visible(true, true));
-    }
-
-    #[test]
-    fn saved_session_order_comes_first_and_unknown_rows_keep_layout_order() {
-        let session = |pane_id: &str| SidebarSession {
-            workspace_id: "ws".into(),
-            tab_id: format!("tab-{pane_id}"),
-            pane_id: pane_id.into(),
-            title: pane_id.into(),
-            tab_index: 1,
-            status: SessionStatus::Idle,
-            finished_unread: false,
-            active: false,
-            agent_tag: None,
-        };
-        let mut sessions = vec![session("p4"), session("p2"), session("p1"), session("p3")];
-        sort_sidebar_sessions(&mut sessions, &["p3".into(), "p1".into()]);
+        assert!(layout.move_tab("t1", "t3", tab_drop_after_target(0, 2)));
         assert_eq!(
-            sessions
+            layout
+                .tabs
                 .iter()
-                .map(|session| session.pane_id.as_str())
+                .map(|tab| tab.id.as_str())
                 .collect::<Vec<_>>(),
-            ["p3", "p1", "p4", "p2"]
+            ["t2", "t3", "t1"]
+        );
+
+        assert!(layout.move_tab("t3", "t2", tab_drop_after_target(1, 0)));
+        assert_eq!(
+            layout
+                .tabs
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t3", "t2", "t1"]
         );
     }
 
     #[test]
-    fn area_drop_uses_drag_direction_when_the_preview_has_not_landed() {
-        assert!(drag_prefers_after(Some(0), Some(2)));
-        assert!(!drag_prefers_after(Some(2), Some(0)));
-        assert!(!drag_prefers_after(Some(1), Some(1)));
-        assert!(!drag_prefers_after(None, Some(0)));
+    fn sidebar_reordering_moves_down_after_and_up_before() {
+        assert!(sidebar_drag_prefers_after(Some(0), Some(2)));
+        assert!(!sidebar_drag_prefers_after(Some(2), Some(0)));
+    }
+
+    #[test]
+    fn session_order_moves_use_before_and_after_edges() {
+        let mut order = vec!["p1".into(), "p2".into(), "p3".into()];
+        assert!(move_id_order(&mut order, "p1", "p3", true));
+        assert_eq!(order, ["p2", "p3", "p1"]);
+        assert!(move_id_order(&mut order, "p1", "p2", false));
+        assert_eq!(order, ["p1", "p2", "p3"]);
+        assert!(!move_id_order(&mut order, "p1", "p2", false));
+        assert!(!move_id_order(&mut order, "missing", "p2", false));
+    }
+
+    #[test]
+    fn sidebar_preview_distinguishes_group_membership_from_group_order() {
+        let group = SidebarRowTarget::Group {
+            host: None,
+            id: "g1".into(),
+        };
+        let join = sidebar_row_preview(
+            Some(&SidebarDropTarget::Group {
+                host: None,
+                id: "g1".into(),
+            }),
+            &group,
+        );
+        assert!(join.highlight);
+        assert_eq!(join.insertion_after, None);
+
+        let reorder = sidebar_row_preview(
+            Some(&SidebarDropTarget::GroupOrder {
+                host: None,
+                id: "g1".into(),
+                after_target: true,
+            }),
+            &group,
+        );
+        assert!(!reorder.highlight);
+        assert_eq!(reorder.insertion_after, Some(true));
+    }
+
+    #[test]
+    fn session_preview_uses_the_same_insertion_line_as_workspaces() {
+        let target = SidebarRowTarget::Session {
+            workspace_id: "w1".into(),
+            pane_id: "p2".into(),
+        };
+        let preview = sidebar_row_preview(
+            Some(&SidebarDropTarget::Session {
+                workspace_id: "w1".into(),
+                pane_id: "p2".into(),
+                after_target: true,
+            }),
+            &target,
+        );
+        assert!(preview.highlight);
+        assert_eq!(preview.insertion_after, Some(true));
     }
 
     #[test]
@@ -5750,1045 +2131,14546 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_agent_label_prefers_the_session_topic() {
+    fn a_new_tab_lands_after_the_last_tab_of_its_kind() {
         assert_eq!(
-            sidebar_agent_label(
-                "Claude Code",
-                Some("✳ Counting to 200"),
-                "Windows PowerShell"
+            insertion_after_last(std::iter::empty(), &PaneKindTag::Terminal),
+            None
+        );
+        assert_eq!(
+            insertion_after_last(
+                [Some(PaneKindTag::Terminal), Some(PaneKindTag::Editor)],
+                &Some(PaneKindTag::Terminal),
             ),
-            "Counting to 200"
+            Some(1)
         );
         assert_eq!(
-            sidebar_agent_label("Claude Code", Some("◐ Fix the build"), "Windows PowerShell"),
-            "Fix the build"
-        );
-        assert_eq!(
-            sidebar_agent_label("Claude Code", Some("⠋ Claude Code"), "Windows PowerShell"),
-            "Claude Code"
-        );
-        assert_eq!(
-            sidebar_agent_label(
-                "Claude Code",
-                Some("Windows PowerShell"),
-                "Windows PowerShell"
+            insertion_after_last(
+                [
+                    Some(PaneKindTag::Editor),
+                    Some(PaneKindTag::Terminal),
+                    Some(PaneKindTag::Editor),
+                ],
+                &Some(PaneKindTag::Terminal),
             ),
-            "Claude Code"
+            Some(2)
         );
         assert_eq!(
-            sidebar_agent_label("Claude Code", None, "Windows PowerShell"),
-            "Claude Code"
-        );
-        assert_eq!(
-            sidebar_agent_label("Codex", Some("✳ Refactor auth"), "bash"),
-            "Refactor auth"
+            insertion_after_last(
+                [Some(PaneKindTag::Terminal), Some(PaneKindTag::Editor)],
+                &Some(PaneKindTag::Diff),
+            ),
+            None
         );
     }
 
     #[test]
-    fn session_topics_lose_the_status_glyph() {
-        assert_eq!(
-            strip_session_status_glyph("✳ Counting to 200"),
-            "Counting to 200"
-        );
-        assert_eq!(
-            strip_session_status_glyph("  ⠋  Claude Code "),
-            "Claude Code"
-        );
-        assert_eq!(strip_session_status_glyph("Plain topic"), "Plain topic");
-        assert_eq!(strip_session_status_glyph(""), "");
-    }
-
-    #[test]
-    fn dropped_remote_paths_are_absolute_and_quoted() {
-        let paths = vec!["src/main.rs".to_string()];
-        assert_eq!(
-            dropped_path_line(&paths, "/home/u/proj/", true, ShellKind::Posix),
-            "/home/u/proj/src/main.rs "
-        );
-
-        let paths = vec!["src/a b.rs".to_string(), "it's".to_string()];
-        assert_eq!(
-            dropped_path_line(&paths, "/home/u/proj", true, ShellKind::Posix),
-            "'/home/u/proj/src/a b.rs' '/home/u/proj/it'\\''s' "
-        );
+    fn preview_tab_reuse_requires_a_live_single_reusable_pane() {
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("terminal", "1", "p1"));
+        layout.add_tab(TabLayout::new("file", "main.rs", "p2"));
 
         assert_eq!(
-            dropped_path_line(&[], "/home/u/proj", true, ShellKind::Posix),
-            ""
+            reusable_preview_tab_id(Some("file"), &layout, |pane| pane == "p2"),
+            Some("file")
         );
-
-        // A drag without a resolved root still inserts its relative paths.
         assert_eq!(
-            dropped_path_line(&paths, "", true, ShellKind::Posix),
-            "'src/a b.rs' 'it'\\''s' "
+            reusable_preview_tab_id(Some("file"), &layout, |_| false),
+            None
+        );
+        assert_eq!(
+            reusable_preview_tab_id(Some("missing"), &layout, |_| true),
+            None
+        );
+        assert_eq!(
+            reusable_preview_tab_id(Some("terminal"), &layout, |_| false),
+            None
+        );
+        assert!(layout.split_pane("file", "p2", SplitDirection::Row, "split", "p3", 0.5));
+        assert_eq!(
+            reusable_preview_tab_id(Some("file"), &layout, |_| true),
+            None
         );
     }
 
     #[test]
-    fn dropped_local_paths_are_absolute_for_the_target_shell() {
-        let expected = {
-            let absolute = Path::new("root").join("a b.rs");
-            format!("'{}' ", absolute.display())
+    fn pane_quick_open_switches_or_creates_without_duplicates() {
+        assert_eq!(workspace_action(None, Some("w1")), WorkspaceAction::Create);
+        assert_eq!(
+            workspace_action(Some("w1".into()), Some("w1")),
+            WorkspaceAction::Noop
+        );
+        assert_eq!(
+            workspace_action(Some("w2".into()), Some("w1")),
+            WorkspaceAction::Switch("w2".into())
+        );
+    }
+}
+
+/// The center folder-tab strip's content height: the bar's 4px top padding plus
+/// a 32px folder tab. The workspace header and the right dock header share that
+/// band, so their bottom edge lands on the tab bar's border and their content
+/// centers on the same line as a tab's.
+const TITLEBAR_HEIGHT: f32 = 34.0;
+const TAB_STRIP_HEIGHT: f32 = 36.0;
+/// Top and bottom padding around the sidebar's virtualized content.
+const SIDEBAR_SECTION_PADDING: f32 = 24.0;
+/// A hovered folder tab paints 28px inside the strip, not the tab's full 32px:
+/// the bar's 4px top padding above it and the tab's own 4px bottom padding below
+/// it stay empty. The workspace header's hover fill uses the same box, so the
+/// two controls highlight the same way.
+const TAB_HOVER_HEIGHT: f32 = 28.0;
+const TAB_STRIP_INSET: f32 = (TAB_STRIP_HEIGHT - TAB_HOVER_HEIGHT) / 2.0;
+/// `Sidebar` insets its header slot above the list (`pt_3`, `pt_2` in the icon
+/// rail, in rem). The workspace header cancels that inset so it starts at the
+/// top of the tab strip's band instead of below it.
+const SIDEBAR_HEADER_INSET: f32 = 0.75;
+const SIDEBAR_HEADER_INSET_COLLAPSED: f32 = 0.5;
+/// Padding on each vertical edge of the virtualized list in the icon rail.
+const SIDEBAR_ICON_RAIL_PADDING: f32 = 8.0;
+/// The kit's `gap_2` between the sidebar header and content in icon mode.
+const SIDEBAR_ICON_RAIL_GAP: f32 = 8.0;
+/// Height of a `SidebarGroup` header in gpui-kit (`h_8`).
+const SIDEBAR_GROUP_HEADER_HEIGHT: f32 = 32.0;
+/// The dock header draws its own 1px bottom border, and a fixed height keeps the
+/// border inside the box (the tab bar's wrapper adds its border on top of the
+/// strip), so it is one pixel taller to end on the same line.
+const TOOL_HEADER_HEIGHT: f32 = TAB_STRIP_HEIGHT + 1.0;
+const GIT_LOG_LIMIT: usize = 15;
+/// Wait for a quiet filesystem window before invalidating the UI. A build or
+/// checkout that keeps writing therefore produces one refresh after it settles,
+/// rather than one refresh per event burst.
+const WATCH_QUIET_DURATION: Duration = Duration::from_millis(350);
+const MAX_WATCH_PATHS: usize = 4096;
+
+enum WatchMessage {
+    Event(notify::Result<notify::Event>),
+    Stop,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct WatchBatch {
+    /// Workspace-relative paths. Path names are never filtered: visibility is
+    /// decided by the loaded tree, not by a dependency/build directory list.
+    paths: Vec<String>,
+    /// Paths from structural events. Content writes only refresh Git.
+    tree_paths: Vec<String>,
+    /// The burst exceeded the path cap and must conservatively refresh every
+    /// loaded directory once, after the filesystem becomes quiet.
+    overflow: bool,
+}
+
+impl WatchBatch {
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+}
+
+fn collect_watch_event(
+    result: notify::Result<notify::Event>,
+    paths: &mut HashSet<PathBuf>,
+    tree_paths: &mut HashSet<PathBuf>,
+    overflow: &mut bool,
+) {
+    if let Ok(event) = result
+        && !matches!(event.kind, notify::EventKind::Access(_))
+    {
+        let structural = !matches!(
+            event.kind,
+            notify::EventKind::Modify(notify::event::ModifyKind::Data(_))
+        );
+        for path in event.paths {
+            if paths.len() < MAX_WATCH_PATHS {
+                paths.insert(path.clone());
+                if structural && tree_paths.len() < MAX_WATCH_PATHS {
+                    tree_paths.insert(path);
+                }
+            } else {
+                *overflow = true;
+            }
+        }
+    }
+}
+
+fn prepare_watch_batch(
+    root: &Path,
+    paths: HashSet<PathBuf>,
+    tree_paths: HashSet<PathBuf>,
+    overflow: bool,
+) -> WatchBatch {
+    fn relative_paths(root: &Path, paths: HashSet<PathBuf>) -> Vec<String> {
+        let mut relative = Vec::new();
+        for path in paths {
+            let Ok(path) = path.strip_prefix(root) else {
+                continue;
+            };
+            relative.push(path.to_string_lossy().replace('\\', "/"));
+        }
+        relative.sort_unstable();
+        relative.dedup();
+        relative
+    }
+    WatchBatch {
+        paths: relative_paths(root, paths),
+        tree_paths: relative_paths(root, tree_paths),
+        overflow,
+    }
+}
+
+/// Return the loaded directories whose visible children can have changed.
+/// This is an average O(1) lookup into the tree's current directory index. A
+/// file inside a collapsed directory does not invalidate its loaded ancestor:
+/// the ancestor's row is unchanged, and expanding it later reads fresh disk
+/// contents.
+fn loaded_dirs_for_watch(
+    loaded_dirs: &HashMap<String, Vec<Entry>>,
+    known_dirs: &HashSet<String>,
+    paths: &[String],
+) -> Vec<String> {
+    fn vcs_metadata(path: &str) -> bool {
+        path.split('/')
+            .any(|component| matches!(component, ".git" | ".hg" | ".svn" | ".jj"))
+    }
+
+    fn direct_child<'a>(ancestor: &str, path: &'a str) -> &'a str {
+        let rest = if ancestor.is_empty() {
+            path
+        } else {
+            path.strip_prefix(ancestor)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or(path)
         };
+        rest.split('/').next().unwrap_or(rest)
+    }
+
+    let mut affected = HashSet::new();
+    for path in paths {
+        if path.is_empty() || vcs_metadata(path) {
+            continue;
+        }
+        if loaded_dirs.contains_key(path) {
+            affected.insert(path.to_string());
+            let parent = parent_of(path);
+            if loaded_dirs.contains_key(parent) {
+                affected.insert(parent.to_string());
+            }
+            continue;
+        }
+        let mut ancestor = path.as_str();
+        while !loaded_dirs.contains_key(ancestor) {
+            if ancestor.is_empty() {
+                break;
+            }
+            ancestor = parent_of(ancestor);
+        }
+        if !loaded_dirs.contains_key(ancestor) {
+            continue;
+        }
+        // A direct child changes the visible row even when directory mtimes are
+        // too coarse to change. A deep path under an already-known collapsed
+        // child changes no visible row until that child is expanded.
+        let child = direct_child(ancestor, path);
+        let child_path = if ancestor.is_empty() {
+            child.to_string()
+        } else {
+            format!("{ancestor}/{child}")
+        };
+        if parent_of(path) == ancestor || !known_dirs.contains(&child_path) {
+            affected.insert(ancestor.to_string());
+        }
+    }
+    let mut affected: Vec<_> = affected.into_iter().collect();
+    affected.sort();
+    affected
+}
+
+fn watcher_event_is_current(
+    tool_visible: bool,
+    active_ws: &str,
+    watcher_ws: &str,
+    watcher_generation: u64,
+    current_generation: u64,
+) -> bool {
+    tool_visible && active_ws == watcher_ws && watcher_generation == current_generation
+}
+
+fn run_files_watcher_events(
+    event_rx: std::sync::mpsc::Receiver<WatchMessage>,
+    watch_root: PathBuf,
+    tx: async_channel::Sender<WatchBatch>,
+) {
+    loop {
+        let first = match event_rx.recv() {
+            Ok(WatchMessage::Event(event)) => event,
+            Ok(WatchMessage::Stop) | Err(_) => return,
+        };
+        let mut paths = HashSet::new();
+        let mut tree_paths = HashSet::new();
+        let mut overflow = false;
+        collect_watch_event(first, &mut paths, &mut tree_paths, &mut overflow);
+        loop {
+            match event_rx.recv_timeout(WATCH_QUIET_DURATION) {
+                Ok(WatchMessage::Event(event)) => {
+                    collect_watch_event(event, &mut paths, &mut tree_paths, &mut overflow);
+                }
+                Ok(WatchMessage::Stop) => return,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        let batch = prepare_watch_batch(&watch_root, paths, tree_paths, overflow);
+        if batch.is_empty() {
+            continue;
+        }
+        if tx.send_blocking(batch).is_err() {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::{
+        WatchBatch, WatchMessage, loaded_dirs_for_watch, prepare_watch_batch,
+        run_files_watcher_events, watcher_event_is_current,
+    };
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    #[test]
+    fn watcher_batches_do_not_filter_path_names() {
+        let root = Path::new("workspace");
+        let paths = HashSet::from([
+            PathBuf::from(root.join("tmp/a.txt")),
+            PathBuf::from(root.join("target/debug/app.exe")),
+            PathBuf::from(root.join("node_modules/pkg/a.js")),
+            PathBuf::from(root.join(".git/index")),
+        ]);
         assert_eq!(
-            dropped_path_line(
-                &["a b.rs".to_string()],
-                "root",
-                false,
-                ShellKind::PowerShell
-            ),
-            expected
+            prepare_watch_batch(root, paths.clone(), paths, false),
+            WatchBatch {
+                paths: vec![
+                    ".git/index".to_string(),
+                    "node_modules/pkg/a.js".to_string(),
+                    "target/debug/app.exe".to_string(),
+                    "tmp/a.txt".to_string(),
+                ],
+                tree_paths: vec![
+                    ".git/index".to_string(),
+                    "node_modules/pkg/a.js".to_string(),
+                    "target/debug/app.exe".to_string(),
+                    "tmp/a.txt".to_string(),
+                ],
+                overflow: false,
+            }
         );
     }
 
     #[test]
-    fn ssh_panes_use_posix_quoting() {
-        assert_eq!(shell_kind_for(true), ShellKind::Posix);
-        assert_eq!(shell_kind_for(false), local_shell_kind());
-    }
-
-    #[test]
-    fn line_column_offset_round_trips_multibyte_text() {
-        let text = "alpha\n中文字\n\ntail";
-        assert_eq!(line_column_offset(text, 0, 0), 0);
-        assert_eq!(line_column_offset(text, 0, 3), 3);
-        assert_eq!(line_column_offset(text, 1, 0), 6);
-        assert_eq!(line_column_offset(text, 1, 2), 6 + "中文".len());
-        assert_eq!(line_column_offset(text, 2, 0), 6 + "中文字".len() + 1);
-        assert_eq!(line_column_offset(text, 3, 2), text.len() - 2);
-        assert_eq!(line_column_offset(text, 99, 99), text.len());
-    }
-
-    /// The two halves of the editor hit test, in the order the view composes
-    /// them: row from the vertical offset, column from the cells the painted
-    /// line occupies.
-    fn editor_hit(x: f32, y: f32, line: &str, line_height: f32) -> (usize, usize) {
-        let text_x = (x - EDITOR_PADDING - EDITOR_GUTTER).max(0.0);
-        (
-            editor_line_at_y(y, line_height, EDITOR_PADDING),
-            editor_column_at_x(line, text_x, EDITOR_CHAR_WIDTH),
-        )
-    }
-
-    #[test]
-    fn editor_point_maps_to_the_clicked_character() {
-        // First character of the first line (padding + gutter).
+    fn content_only_events_refresh_git_without_invalidating_the_tree() {
+        let root = Path::new("workspace");
+        let paths = HashSet::from([PathBuf::from(root.join("src/main.rs"))]);
         assert_eq!(
-            editor_hit(
-                EDITOR_PADDING + EDITOR_GUTTER,
-                EDITOR_PADDING,
-                "hello",
-                EDITOR_LINE_HEIGHT,
-            ),
-            (0, 0)
-        );
-        // Third line, fourth column.
-        assert_eq!(
-            editor_hit(
-                EDITOR_PADDING + EDITOR_GUTTER + EDITOR_CHAR_WIDTH * 3.0,
-                EDITOR_PADDING + EDITOR_LINE_HEIGHT * 2.4,
-                "hello",
-                EDITOR_LINE_HEIGHT,
-            ),
-            (2, 3)
-        );
-        // Clicks in the gutter or above the text clamp to column zero.
-        assert_eq!(editor_hit(2.0, 1.0, "hello", EDITOR_LINE_HEIGHT), (0, 0));
-    }
-
-    #[test]
-    fn a_click_picks_the_nearer_edge_of_a_character() {
-        let line = "abcd";
-        // Left half of 'c' -> before it, right half -> after it.
-        assert_eq!(
-            editor_column_at_x(line, EDITOR_CHAR_WIDTH * 2.4, EDITOR_CHAR_WIDTH),
-            2
-        );
-        assert_eq!(
-            editor_column_at_x(line, EDITOR_CHAR_WIDTH * 2.6, EDITOR_CHAR_WIDTH),
-            3
-        );
-        // Past the end of the line the caret follows the last character.
-        assert_eq!(
-            editor_column_at_x(line, EDITOR_CHAR_WIDTH * 40.0, EDITOR_CHAR_WIDTH),
-            4
+            prepare_watch_batch(root, paths, HashSet::new(), false),
+            WatchBatch {
+                paths: vec!["src/main.rs".to_string()],
+                tree_paths: Vec::new(),
+                overflow: false,
+            }
         );
     }
 
     #[test]
-    fn wide_characters_take_two_cells_for_the_caret_and_the_click() {
-        let line = "中文ab";
-        assert_eq!(editor_cell_width(line), 6);
-        assert_eq!(editor_char_cells('a'), 1);
-        assert_eq!(editor_char_cells('中'), 2);
-        // The second ideograph starts two cells in; a click inside either half
-        // of it lands on one of its edges, never on 'a' behind it.
+    fn only_loaded_directories_are_invalidated() {
+        let loaded = HashMap::from([
+            (String::new(), Vec::new()),
+            ("tmp".to_string(), Vec::new()),
+            ("target".to_string(), Vec::new()),
+        ]);
+        let known = HashSet::from([
+            "tmp".to_string(),
+            "target".to_string(),
+            "target/deep".to_string(),
+        ]);
         assert_eq!(
-            editor_column_at_x(line, EDITOR_CHAR_WIDTH * 2.4, EDITOR_CHAR_WIDTH),
-            1
+            loaded_dirs_for_watch(&loaded, &known, &["tmp/new.txt".to_string()]),
+            vec!["tmp".to_string()]
         );
         assert_eq!(
-            editor_column_at_x(line, EDITOR_CHAR_WIDTH * 3.6, EDITOR_CHAR_WIDTH),
-            2
+            loaded_dirs_for_watch(&loaded, &known, &["target".to_string()]),
+            vec!["".to_string(), "target".to_string()]
         );
-        // Every cell offset maps back to the column that paints the caret.
-        for column in 0..=line.chars().count() {
-            let prefix: String = line.chars().take(column).collect();
-            let x = editor_cell_width(&prefix) as f32 * EDITOR_CHAR_WIDTH;
+        assert!(
+            loaded_dirs_for_watch(&loaded, &known, &["target/deep/a.o".to_string()]).is_empty(),
+            "an event inside a collapsed directory does not change a visible row"
+        );
+        assert!(
+            loaded_dirs_for_watch(&loaded, &known, &[".git/index".to_string()]).is_empty(),
+            "Git metadata is handled by the Git refresh, not the visible tree"
+        );
+        assert!(
+            loaded_dirs_for_watch(&loaded, &known, &["vendor/.git/index".to_string()]).is_empty(),
+            "nested VCS metadata is hidden at every level"
+        );
+    }
+
+    #[test]
+    fn a_deep_new_directory_invalidates_its_loaded_ancestor() {
+        let loaded = HashMap::from([(String::new(), Vec::new()), ("src".to_string(), Vec::new())]);
+        let known = HashSet::from(["src".to_string()]);
+
+        assert_eq!(
+            loaded_dirs_for_watch(&loaded, &known, &["src/new/deep/file.rs".to_string()]),
+            vec!["src".to_string()]
+        );
+    }
+
+    #[test]
+    fn watcher_events_are_scoped_to_the_active_workspace_generation() {
+        assert!(watcher_event_is_current(true, "w2", "w2", 7, 7));
+        assert!(!watcher_event_is_current(true, "w1", "w2", 7, 7));
+        assert!(!watcher_event_is_current(true, "w2", "w2", 6, 7));
+        assert!(!watcher_event_is_current(false, "w2", "w2", 7, 7));
+    }
+
+    #[test]
+    fn watcher_stop_signal_exits_the_event_thread() {
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let (batch_tx, _batch_rx) = async_channel::bounded(1);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            run_files_watcher_events(event_rx, PathBuf::from("workspace"), batch_tx);
+            let _ = done_tx.send(());
+        });
+
+        event_tx.send(WatchMessage::Stop).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the watcher thread must exit when its workspace is left");
+        thread.join().unwrap();
+    }
+}
+
+static LAYOUT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct GitFileRow {
+    path: String,
+    code: char,
+    /// The compact FILES marker (`M`, `A`, `U`, ...), matching 0.1.
+    label: char,
+    orig_path: Option<String>,
+    /// The row belongs to the staged section (`git diff --cached`) rather than
+    /// the working-tree section.
+    staged: bool,
+}
+
+struct GitInfo {
+    repo: bool,
+    branch: SharedString,
+    ahead: u32,
+    behind: u32,
+    commits: Vec<GitCommit>,
+    files: Vec<GitFileRow>,
+    /// Paths Git reports as ignored. Directories keep Git's trailing slash.
+    ignored: Vec<String>,
+    error: Option<SharedString>,
+}
+
+impl Default for GitInfo {
+    fn default() -> Self {
+        Self {
+            repo: false,
+            branch: "—".into(),
+            ahead: 0,
+            behind: 0,
+            commits: Vec::new(),
+            files: Vec::new(),
+            ignored: Vec::new(),
+            error: None,
+        }
+    }
+}
+
+fn load_git(root: &Path) -> GitInfo {
+    let repo = match GitRepo::new(root) {
+        Ok(repo) => repo,
+        Err(_) => return GitInfo::default(),
+    };
+    match repo.status() {
+        Ok(status) => {
+            let commits = repo.log(GIT_LOG_LIMIT).unwrap_or_default();
+            GitInfo::from_status(status, commits)
+        }
+        Err(error) => GitInfo {
+            repo: true,
+            error: Some(error.message().to_string().into()),
+            ..GitInfo::default()
+        },
+    }
+}
+
+impl GitInfo {
+    /// One mapping for the local `GitRepo` and the remote text status, so the
+    /// GIT panel is identical on both backends.
+    fn from_status(status: GitStatus, commits: Vec<GitCommit>) -> Self {
+        Self {
+            repo: true,
+            branch: if status.branch.is_empty() {
+                "HEAD".into()
+            } else {
+                status.branch.clone().into()
+            },
+            ahead: status.ahead,
+            behind: status.behind,
+            commits,
+            files: status
+                .files
+                .iter()
+                .flat_map(|file| {
+                    let conflict = file.kind == "conflict";
+                    // A file with changes on both sides appears in both
+                    // sections, exactly as the staged and working-tree diffs
+                    // are two separate views of it.
+                    let staged = file.staged.then(|| GitFileRow {
+                        path: file.path.clone(),
+                        code: if conflict { '!' } else { file.index },
+                        label: file.label.chars().next().unwrap_or('M'),
+                        orig_path: file.orig_path.clone(),
+                        staged: true,
+                    });
+                    let unstaged = file.unstaged.then(|| GitFileRow {
+                        path: file.path.clone(),
+                        code: if conflict { '!' } else { file.worktree },
+                        label: file.label.chars().next().unwrap_or('M'),
+                        orig_path: file.orig_path.clone(),
+                        staged: false,
+                    });
+                    staged.into_iter().chain(unstaged)
+                })
+                .collect(),
+            ignored: status.ignored,
+            error: None,
+        }
+    }
+}
+
+/// Destination for pasting next to the current FILES selection. Directories
+/// receive the paste inside themselves; a selected file's parent receives it.
+fn file_paste_dir(path: &str, is_dir: bool) -> String {
+    if path.is_empty() || is_dir {
+        path.to_string()
+    } else {
+        parent_of(path).to_string()
+    }
+}
+
+fn file_location_directory(root: &Path, path: &str, is_dir: bool) -> PathBuf {
+    root.join(file_paste_dir(path, is_dir))
+}
+
+#[cfg(test)]
+mod file_shortcut_tests {
+    use std::path::Path;
+
+    use super::{file_location_directory, file_paste_dir};
+
+    #[test]
+    fn paste_uses_a_directory_or_the_parent_of_a_file() {
+        assert_eq!(file_paste_dir("", true), "");
+        assert_eq!(file_paste_dir("src", true), "src");
+        assert_eq!(file_paste_dir("src/main.rs", false), "src");
+        assert_eq!(file_paste_dir("README.md", false), "");
+    }
+
+    #[test]
+    fn file_location_uses_the_workspace_root() {
+        let root = Path::new("workspace");
+        assert_eq!(
+            file_location_directory(root, "src/main.rs", false),
+            root.join("src")
+        );
+        assert_eq!(file_location_directory(root, "src", true), root.join("src"));
+    }
+}
+
+#[cfg(test)]
+mod app_shortcut_tests {
+    use super::{
+        COMMANDS, Cmd, PALETTE_GROUPS, app_shortcut_command, command_text,
+        palette_shortcut_keystroke, relative_tab_index, shortcut_can_record,
+    };
+    use crate::prefs::Prefs;
+
+    fn keystroke(control: bool, key: &str) -> gpui_kit::Keystroke {
+        gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control,
+                ..Default::default()
+            },
+            key: key.to_string(),
+            key_char: None,
+        }
+    }
+
+    #[test]
+    fn every_global_shortcut_maps_to_its_shell_action() {
+        assert_eq!(app_shortcut_command("new_tab"), Some(Cmd::NewTab));
+        assert_eq!(app_shortcut_command("next_tab"), Some(Cmd::NextTab));
+        assert_eq!(app_shortcut_command("prev_tab"), Some(Cmd::PrevTab));
+        assert_eq!(app_shortcut_command("split_left"), Some(Cmd::SplitLeft));
+        assert_eq!(
+            app_shortcut_command("toggle_pane_zoom"),
+            Some(Cmd::TogglePaneZoom)
+        );
+        assert_eq!(
+            app_shortcut_command("open_pane_workspace"),
+            Some(Cmd::OpenPaneWorkspace)
+        );
+        assert_eq!(app_shortcut_command("refresh"), Some(Cmd::Refresh));
+        assert_eq!(app_shortcut_command("save"), None);
+    }
+
+    #[test]
+    fn tab_switching_wraps_in_both_directions() {
+        assert_eq!(relative_tab_index(0, 3, true), 1);
+        assert_eq!(relative_tab_index(2, 3, true), 0);
+        assert_eq!(relative_tab_index(0, 3, false), 2);
+        assert_eq!(relative_tab_index(1, 3, false), 0);
+    }
+
+    #[test]
+    fn recording_accepts_modified_chords_and_function_keys() {
+        assert!(shortcut_can_record(&keystroke(true, "p")));
+        assert!(shortcut_can_record(&keystroke(false, "f8")));
+        assert!(
+            !shortcut_can_record(&keystroke(false, "a")),
+            "bare printable keys stay available to the focused surface"
+        );
+    }
+
+    #[test]
+    fn command_palette_omits_left_and_up_splits_and_shows_shortcuts() {
+        assert!(!COMMANDS.contains(&Cmd::SplitLeft));
+        assert!(!COMMANDS.contains(&Cmd::SplitUp));
+        assert!(COMMANDS.contains(&Cmd::SplitRight));
+        assert!(COMMANDS.contains(&Cmd::SplitDown));
+
+        let prefs = Prefs::default();
+        let (new_tab_label, new_tab_hint) = command_text(Cmd::NewTab, &prefs);
+        assert!(!new_tab_label.is_empty());
+        assert_eq!(new_tab_hint, "Ctrl+Shift+T");
+        assert_eq!(command_text(Cmd::SplitRight, &prefs).1, "Ctrl+Alt+Shift+→");
+    }
+
+    #[test]
+    fn command_palette_groups_cover_every_command_once() {
+        let grouped = PALETTE_GROUPS
+            .iter()
+            .flat_map(|group| group.commands().iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(grouped.len(), COMMANDS.len());
+        for command in COMMANDS {
             assert_eq!(
-                editor_column_at_x(line, x, EDITOR_CHAR_WIDTH),
-                column,
-                "column {column}"
+                grouped
+                    .iter()
+                    .filter(|grouped_command| *grouped_command == command)
+                    .count(),
+                1,
+                "{command:?} must appear in exactly one palette group"
             );
         }
     }
 
     #[test]
-    fn click_in_last_visible_line_does_not_overflow() {
-        let text = "one\ntwo\nthree";
-        let (line, column) = editor_hit(
-            EDITOR_PADDING + EDITOR_GUTTER + 500.0,
-            EDITOR_PADDING + EDITOR_LINE_HEIGHT * 500.0,
-            "three",
-            EDITOR_LINE_HEIGHT,
-        );
-        assert_eq!(line_column_offset(text, line, column), text.len());
+    fn palette_shortcut_strings_become_native_kbd_keystrokes() {
+        let split = palette_shortcut_keystroke("Ctrl+Alt+Shift+→").unwrap();
+        assert!(split.modifiers.control);
+        assert!(split.modifiers.alt);
+        assert!(split.modifiers.shift);
+        assert_eq!(split.key, "right");
+
+        let settings = palette_shortcut_keystroke("Ctrl+,").unwrap();
+        assert!(settings.modifiers.control);
+        assert_eq!(settings.key, ",");
+    }
+}
+
+#[cfg(test)]
+mod command_palette_path_tests {
+    use super::{palette_file_path, palette_path_text, workspace_file_path};
+    use std::path::PathBuf;
+
+    fn temp_root(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("cobdeck-palette-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
     }
 
     #[test]
-    fn measured_row_height_keeps_deep_editor_clicks_on_the_painted_line() {
-        // At 125% Windows scaling an 18px logical row can paint as 23 device
-        // pixels, or 18.4 logical pixels. A click on line 350 must not use the
-        // configured 18px height against the list's 18.4px scroll extent.
-        let configured = 18.0;
-        let painted = 18.4;
-        let clicked_index = 349;
-        let local_y = EDITOR_PADDING * 2.0 + clicked_index as f32 * painted;
-        let reported_content_height = 386.0 * painted + EDITOR_PADDING * 2.0;
-        let measured =
-            measured_editor_line_height(configured, reported_content_height, 386, EDITOR_PADDING);
-        let (line, _) = editor_hit(EDITOR_PADDING + EDITOR_GUTTER, local_y, "hello", measured);
-        assert_eq!(line, clicked_index);
-    }
-
-    #[test]
-    fn readline_control_keys_are_limited_to_letters_and_space() {
-        for key in ["a", "e", "k", "u", "w", "p", "n", "b", "r", "space"] {
-            assert!(is_readline_control_key(key), "{key}");
-        }
-        for key in ["enter", "tab", "escape", "up", "f1", ",", "1"] {
-            assert!(!is_readline_control_key(key), "{key}");
-        }
-    }
-
-    #[test]
-    fn shells_prefer_workspace_then_pane_then_home() {
-        let root = Some(PathBuf::from(r"D:\"));
-        let stale = Some(PathBuf::from(r"D:\workspace\cobdeck"));
-        let home = Some(PathBuf::from(r"C:\Users\20407"));
+    fn copied_quoted_paths_are_accepted() {
         assert_eq!(
-            preferred_shell_cwd(root.clone(), stale.clone(), home.clone()),
-            root
+            palette_path_text("  C:\\notes.txt  "),
+            Some("C:\\notes.txt")
         );
         assert_eq!(
-            preferred_shell_cwd(None, stale.clone(), home.clone()),
-            stale
+            palette_path_text("\"C:\\notes with spaces.txt\""),
+            Some("C:\\notes with spaces.txt")
         );
-        assert_eq!(preferred_shell_cwd(None, None, home.clone()), home);
-        assert_eq!(preferred_shell_cwd(None, None, None), None);
+        assert_eq!(
+            palette_path_text("'C:\\notes with spaces.txt'"),
+            Some("C:\\notes with spaces.txt")
+        );
+        assert_eq!(palette_path_text("   "), None);
     }
 
-    fn tree_file(path: &str) -> GitFile {
-        GitFile {
-            path: path.to_string(),
-            orig_path: None,
-            index: 'M',
-            worktree: ' ',
-            staged: true,
-            unstaged: false,
-            kind: "modified".to_string(),
-            label: "M".to_string(),
+    #[test]
+    fn workspace_and_external_files_resolve_to_canonical_paths() {
+        let root = temp_root("paths");
+        let workspace_file = root.join("inside.txt");
+        std::fs::write(&workspace_file, "inside").unwrap();
+        let canonical_workspace_file = std::fs::canonicalize(&workspace_file).unwrap();
+
+        assert_eq!(
+            palette_file_path("inside.txt", Some(&root)),
+            Some(canonical_workspace_file.clone())
+        );
+        assert_eq!(
+            palette_file_path(&format!("\"{}\"", workspace_file.display()), Some(&root)),
+            Some(canonical_workspace_file.clone())
+        );
+        assert_eq!(
+            workspace_file_path(
+                &std::fs::canonicalize(&root).unwrap(),
+                &canonical_workspace_file
+            ),
+            Some("inside.txt".to_string())
+        );
+
+        let outside_dir = temp_root("outside");
+        let outside_file = outside_dir.join("note.txt");
+        std::fs::write(&outside_file, "outside").unwrap();
+        assert_eq!(
+            palette_file_path(&outside_file.display().to_string(), Some(&root)),
+            Some(std::fs::canonicalize(&outside_file).unwrap())
+        );
+        assert_eq!(palette_file_path("missing.txt", Some(&root)), None);
+
+        std::fs::remove_file(workspace_file).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        std::fs::remove_file(outside_file).unwrap();
+        std::fs::remove_dir(outside_dir).unwrap();
+    }
+}
+
+struct FileTree {
+    tree: Entity<TreeState>,
+    children: HashMap<String, Vec<Entry>>,
+    dirs: HashSet<String>,
+    expanded: HashSet<String>,
+    root_label: SharedString,
+    _sub: Option<Subscription>,
+}
+
+impl FileTree {
+    fn build_items(&self) -> Vec<TreeItem> {
+        vec![self.build_dir("", &self.root_label)]
+    }
+
+    fn build_dir(&self, path: &str, label: &str) -> TreeItem {
+        let mut item = TreeItem::new(path.to_string(), label.to_string());
+        if let Some(entries) = self.children.get(path) {
+            let children: Vec<TreeItem> = entries
+                .iter()
+                .map(|entry| self.build_entry(entry))
+                .collect();
+            item = item
+                .expanded(path.is_empty() || self.expanded.contains(path))
+                .children(children);
+        }
+        item
+    }
+
+    fn build_entry(&self, entry: &Entry) -> TreeItem {
+        if entry.kind == EntryKind::Dir {
+            self.build_dir(&entry.path, &entry.name)
+        } else {
+            TreeItem::new(entry.path.clone(), entry.name.clone())
         }
     }
 
-    fn tree_labels(rows: &[GitTreeRow<'_>]) -> Vec<String> {
-        rows.iter()
-            .map(|row| match row {
-                GitTreeRow::Dir {
-                    depth,
-                    name,
-                    count,
-                    collapsed,
-                    ..
-                } => format!(
-                    "{}dir {name} ({count}){}",
-                    "  ".repeat(*depth),
-                    if *collapsed { " [x]" } else { "" }
-                ),
-                GitTreeRow::File { depth, name, .. } => {
-                    format!("{}file {name}", "  ".repeat(*depth))
+    fn rebuild(&mut self, cx: &mut App) {
+        let selected = self
+            .tree
+            .read(cx)
+            .selected_item()
+            .map(|item| item.id.clone());
+        let items = self.build_items();
+        self.tree.update(cx, |state, cx| {
+            state.set_items(items, cx);
+            if let Some(selected) = selected {
+                let index = state.index_of(&selected);
+                state.set_selected_index(index, cx);
+            }
+        });
+    }
+
+    fn insert_children(&mut self, path: &str, entries: Vec<Entry>) {
+        let old_dirs: Vec<String> = self
+            .children
+            .get(path)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.kind == EntryKind::Dir)
+            .map(|entry| entry.path.clone())
+            .collect();
+        for entry in &entries {
+            if entry.kind == EntryKind::Dir {
+                self.dirs.insert(entry.path.clone());
+            }
+        }
+        for old in old_dirs {
+            if !entries
+                .iter()
+                .any(|entry| entry.kind == EntryKind::Dir && entry.path == old)
+            {
+                self.dirs.remove(&old);
+                self.expanded.remove(&old);
+                self.clear_children(&old);
+            }
+        }
+        self.children.insert(path.to_string(), entries);
+    }
+
+    /// Drop the cache for one directory and everything below it, so the next
+    /// listing rebuilds it.
+    fn clear_children(&mut self, dir: &str) {
+        if dir.is_empty() {
+            self.children.clear();
+            return;
+        }
+        let prefix = format!("{dir}/");
+        self.children
+            .retain(|path, _| path != dir && !path.starts_with(&prefix));
+    }
+
+    /// Follow a directory rename: cached listings, directory markers and
+    /// expansion state move with the entry instead of pointing at a path that
+    /// no longer exists.
+    fn rename_prefix(&mut self, from: &str, to: &str) {
+        fn remap(path: &str, from: &str, to: &str) -> String {
+            if path == from {
+                return to.to_string();
+            }
+            match path
+                .strip_prefix(from)
+                .and_then(|rest| rest.strip_prefix('/'))
+            {
+                Some(rest) => format!("{to}/{rest}"),
+                None => path.to_string(),
+            }
+        }
+        let children = std::mem::take(&mut self.children);
+        self.children = children
+            .into_iter()
+            .map(|(path, entries)| (remap(&path, from, to), entries))
+            .collect();
+        let dirs = std::mem::take(&mut self.dirs);
+        self.dirs = dirs
+            .into_iter()
+            .map(|path| remap(&path, from, to))
+            .collect();
+        let expanded = std::mem::take(&mut self.expanded);
+        self.expanded = expanded
+            .into_iter()
+            .map(|path| remap(&path, from, to))
+            .collect();
+    }
+
+    fn forget_subtree(&mut self, path: &str) {
+        if path.is_empty() {
+            self.children.clear();
+            self.dirs.clear();
+            self.expanded.clear();
+            return;
+        }
+        self.children.retain(|key, _| !is_within(key, path));
+        let prefix = format!("{path}/");
+        self.dirs
+            .retain(|dir| dir != path && !dir.starts_with(&prefix));
+        self.expanded
+            .retain(|dir| dir != path && !dir.starts_with(&prefix));
+    }
+}
+
+/// The last SEARCH result for one workspace. Grouping happens when a result
+/// lands, so the panel never regroups hits while painting.
+#[derive(Clone, Default)]
+struct SearchState {
+    /// The mode the stored result belongs to; `None` before the first run.
+    mode: Option<SearchMode>,
+    query: String,
+    names: Vec<FindHit>,
+    content: Vec<ContentFileRow>,
+    truncated: bool,
+    timed_out: bool,
+    error: Option<SharedString>,
+}
+
+impl SearchState {
+    fn clear(&mut self) {
+        self.mode = None;
+        self.query.clear();
+        self.names.clear();
+        self.content.clear();
+        self.truncated = false;
+        self.timed_out = false;
+        self.error = None;
+    }
+}
+
+/// What one search run produced before it is applied to a workspace.
+enum SearchOutcome {
+    Names(Vec<FindHit>),
+    /// Grouped rows, truncated, timed out.
+    Content(Vec<ContentFileRow>, bool, bool),
+    Failed(String),
+}
+
+/// A content search returns at most this many lines; the same cap compiles
+/// into the local walk and the remote `grep | head`.
+const CONTENT_SEARCH_LIMIT: usize = 200;
+
+fn content_search_options() -> SearchOptions {
+    SearchOptions {
+        limit: CONTENT_SEARCH_LIMIT,
+        timeout_ms: 3000,
+        ..SearchOptions::default()
+    }
+}
+
+/// One context-menu row. The action runs on the next effect cycle through
+/// `window.defer`, so a menu click never drops an entity that is mid-update.
+fn menu_action<F>(label: impl Into<SharedString>, enabled: bool, action: F) -> PopupMenuItem
+where
+    F: Fn(&mut Window, &mut App) + Clone + 'static,
+{
+    PopupMenuItem::new(label)
+        .disabled(!enabled)
+        .on_click(move |_, window, cx| action(window, cx))
+}
+
+/// The workspace-area actions shared by the sidebar header `+` dropdown and
+/// the blank-area right-click menu: new workspace, new group and SSH.
+fn workspace_area_menu(menu: PopupMenu, weak: WeakEntity<DeckApp>) -> PopupMenu {
+    let new_workspace = weak.clone();
+    let new_group = weak.clone();
+    let local_window = weak.clone();
+    let ssh = weak;
+    menu.item(menu_action(
+        tr("新建工作区…"),
+        true,
+        move |window, cx| {
+            let weak = new_workspace.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |this, cx| this.open_add_workspace(window, cx));
+            });
+        },
+    ))
+    .item(menu_action(
+        tr("新建分组…"),
+        true,
+        move |window, cx| {
+            let weak = new_group.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |this, cx| this.begin_new_group(None, window, cx));
+            });
+        },
+    ))
+    .item(menu_action(
+        tr("打开本地窗口"),
+        true,
+        move |window, cx| {
+            let weak = local_window.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |this, cx| this.open_local_window(window, cx));
+            });
+        },
+    ))
+    .item(PopupMenuItem::separator())
+    .item(menu_action(tr("连接 SSH…"), true, move |window, cx| {
+        let weak = ssh.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| this.open_ssh_form(window, cx));
+        });
+    }))
+}
+
+fn search_status(space: &Space, mode: SearchMode) -> SharedString {
+    if space.search.query.is_empty() {
+        return tr("输入查询开始搜索").into();
+    }
+    if space.search.mode != Some(mode) {
+        return tr("切换模式后重新搜索").into();
+    }
+    match mode {
+        SearchMode::Names => SharedString::from(tr_args(
+            "{count} 个匹配（按文件名）",
+            &[("count", space.search.names.len().to_string())],
+        )),
+        SearchMode::Content => {
+            let mut text = tr_args(
+                "{files} 个文件 · {matches} 个匹配",
+                &[
+                    ("files", space.search.content.len().to_string()),
+                    ("matches", hit_count(&space.search.content).to_string()),
+                ],
+            );
+            if space.search.truncated {
+                text.push_str(&tr("（已截断）"));
+            }
+            if space.search.timed_out {
+                text.push_str(&tr("（超时）"));
+            }
+            text.into()
+        }
+    }
+}
+
+/// First free destination for a copy of `source` into `dir`: the original
+/// name when it is free, otherwise `name copy`, `name copy 2`, … A cut never
+/// uses this; it must fail instead of replacing a different file.
+async fn unique_copy_destination(
+    backend: &Backend,
+    dir: &str,
+    source: &str,
+) -> Result<String, FsError> {
+    let name = base_name(source);
+    for attempt in 0..50 {
+        let candidate = if attempt == 0 {
+            join_rel(dir, name)
+        } else {
+            join_rel(dir, &copy_name(name, attempt - 1))
+        };
+        match backend.stat(&candidate).resolve().await {
+            Ok(_) => continue,
+            Err(FsError::NotFound(_)) => return Ok(candidate),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(FsError::Exists(join_rel(dir, name)))
+}
+
+enum PendingRemotePane {
+    Editor {
+        path: String,
+    },
+    Diff {
+        path: String,
+        orig_path: Option<String>,
+        staged: bool,
+    },
+}
+
+struct Space {
+    /// Workspace root. A remote root is kept as a string in
+    /// [`Self::remote_root`]; this path is then display-only and must never be
+    /// handed to a local filesystem or Git call.
+    root: PathBuf,
+    remote_root: Option<String>,
+    /// `None` while a remote workspace's SFTP handle is still resolving.
+    backend: Option<Backend>,
+    /// An SFTP connect is in flight; a second activation must not open one.
+    backend_connecting: bool,
+    layout: Layout,
+    panes: HashMap<String, PaneItem>,
+    /// The single, replaceable file/diff tab for this workspace. Runtime-only:
+    /// a restored layout starts with regular tabs.
+    preview_tab_id: Option<String>,
+    /// Invalidates an earlier async file read when the user opens something
+    /// else before it finishes.
+    preview_open_generation: u64,
+    /// Editor and diff panes waiting for the workspace's SFTP backend before
+    /// their remote content can be read.
+    pending_remote_panes: HashMap<String, PendingRemotePane>,
+    files: FileTree,
+    git: GitInfo,
+    search: SearchState,
+    /// Inverse of the file mutations made in this workspace, newest last.
+    undo: Vec<FileUndo>,
+    /// A commit is in flight; the GIT panel disables its buttons.
+    git_committing: bool,
+    /// The last commit failure, kept until the next successful commit.
+    git_message_error: Option<SharedString>,
+}
+
+impl Space {
+    fn new_local(
+        window: &mut Window,
+        cx: &mut Context<DeckApp>,
+        id: String,
+        root: PathBuf,
+    ) -> Option<Self> {
+        let backend = Backend::local(&root).ok()?;
+        let root_label: SharedString = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("workspace")
+            .to_string()
+            .into();
+
+        let mut files = FileTree {
+            tree: cx.new(|cx| TreeState::new(cx)),
+            children: HashMap::new(),
+            dirs: HashSet::new(),
+            expanded: HashSet::new(),
+            root_label,
+            _sub: None,
+        };
+        let items = files.build_items();
+        files
+            .tree
+            .update(cx, |state, cx| state.set_items(items, cx));
+        let event_id = id.clone();
+        let sub = cx.subscribe_in(
+            &files.tree,
+            window,
+            move |this, _tree, event: &TreeEvent, window, cx| {
+                this.on_tree_event(&event_id, event, window, cx);
+            },
+        );
+        files._sub = Some(sub);
+
+        Some(Self {
+            root,
+            remote_root: None,
+            backend: Some(backend),
+            backend_connecting: false,
+            layout: Layout::new(),
+            panes: HashMap::new(),
+            preview_tab_id: None,
+            preview_open_generation: 0,
+            pending_remote_panes: HashMap::new(),
+            files,
+            git: GitInfo::default(),
+            search: SearchState::default(),
+            undo: Vec::new(),
+            git_committing: false,
+            git_message_error: None,
+        })
+    }
+
+    /// A remote workspace starts without a file backend; the window resolves
+    /// one SFTP handle and installs it, then loads the root listing.
+    fn new_remote(
+        window: &mut Window,
+        cx: &mut Context<DeckApp>,
+        id: String,
+        root: String,
+    ) -> Self {
+        let root_label: SharedString = root
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("workspace")
+            .to_string()
+            .into();
+        let mut files = FileTree {
+            tree: cx.new(|cx| TreeState::new(cx)),
+            children: HashMap::new(),
+            dirs: HashSet::new(),
+            expanded: HashSet::new(),
+            root_label,
+            _sub: None,
+        };
+        files.tree.update(cx, |state, cx| {
+            state.set_items(vec![TreeItem::new("", files.root_label.to_string())], cx)
+        });
+        let event_id = id.clone();
+        let sub = cx.subscribe_in(
+            &files.tree,
+            window,
+            move |this, _tree, event: &TreeEvent, window, cx| {
+                this.on_tree_event(&event_id, event, window, cx);
+            },
+        );
+        files._sub = Some(sub);
+        Self {
+            root: PathBuf::from(&root),
+            remote_root: Some(root),
+            backend: None,
+            backend_connecting: false,
+            layout: Layout::new(),
+            panes: HashMap::new(),
+            preview_tab_id: None,
+            preview_open_generation: 0,
+            pending_remote_panes: HashMap::new(),
+            files,
+            git: GitInfo::default(),
+            search: SearchState::default(),
+            undo: Vec::new(),
+            git_committing: false,
+            git_message_error: None,
+        }
+    }
+
+    fn is_remote(&self) -> bool {
+        self.remote_root.is_some()
+    }
+
+    fn root_display(&self) -> String {
+        self.remote_root
+            .clone()
+            .unwrap_or_else(|| self.root.display().to_string())
+    }
+
+    fn backend(&self) -> Option<&Backend> {
+        self.backend.as_ref()
+    }
+
+    fn active_tab(&self) -> Option<&TabLayout> {
+        self.layout.active()
+    }
+
+    fn active_pane_id(&self) -> Option<&str> {
+        self.active_tab()?.active_pane.as_deref()
+    }
+
+    fn active_pane(&self) -> Option<&PaneItem> {
+        self.active_pane_id().and_then(|id| self.panes.get(id))
+    }
+
+    fn pane_in_tab(&self, tab: &TabLayout) -> Option<&PaneItem> {
+        tab.active_pane.as_deref().and_then(|id| self.panes.get(id))
+    }
+
+    fn reusable_preview_tab_id(&self, cx: &App) -> Option<String> {
+        reusable_preview_tab_id(self.preview_tab_id.as_deref(), &self.layout, |pane_id| {
+            self.panes
+                .get(pane_id)
+                .is_some_and(|pane| pane.is_file() && !pane.is_dirty(cx))
+        })
+        .map(str::to_string)
+    }
+
+    /// Keep the preview tab in place, but replace its one file pane.
+    fn replace_preview_file_pane(&mut self, tab_id: &str, pane_id: &str, title: &str) -> bool {
+        let old_pane_id = {
+            let Some(tab) = self.layout.tab(tab_id) else {
+                return false;
+            };
+            let leaves = tab.leaves();
+            if leaves.len() != 1 {
+                return false;
+            }
+            leaves[0].to_string()
+        };
+        if old_pane_id == pane_id || !self.panes.contains_key(&old_pane_id) {
+            return false;
+        }
+        self.panes.remove(&old_pane_id);
+        let Some(tab) = self.layout.tab_mut(tab_id) else {
+            return false;
+        };
+        tab.title = title.to_string();
+        tab.root = Some(PaneNode::leaf(pane_id.to_string()));
+        tab.active_pane = Some(pane_id.to_string());
+        tab.zoomed_pane = None;
+        self.layout.activate_tab(tab_id)
+    }
+
+    /// New tabs join their own kind before later groups. For example,
+    /// `[terminal, editor]` plus another terminal becomes
+    /// `[terminal, terminal, editor]`.
+    fn insert_tab_after_same_kind(&mut self, tab: TabLayout, kind: PaneKindTag) -> bool {
+        let insertion_index = insertion_after_last(
+            self.layout
+                .tabs
+                .iter()
+                .map(|tab| self.pane_in_tab(tab).map(PaneItem::kind_tag)),
+            &Some(kind),
+        )
+        .unwrap_or(self.layout.tabs.len());
+        self.layout.insert_tab(tab, insertion_index)
+    }
+}
+
+fn reusable_preview_tab_id<'a>(
+    preview_tab_id: Option<&'a str>,
+    layout: &'a Layout,
+    is_reusable_pane: impl FnOnce(&str) -> bool,
+) -> Option<&'a str> {
+    let tab_id = preview_tab_id?;
+    let tab = layout.tab(tab_id)?;
+    let leaves = tab.leaves();
+    (leaves.len() == 1 && is_reusable_pane(leaves[0])).then_some(tab_id)
+}
+
+fn insertion_after_last<T: PartialEq>(
+    items: impl IntoIterator<Item = T>,
+    target: &T,
+) -> Option<usize> {
+    items
+        .into_iter()
+        .enumerate()
+        .fold(None, |last, (index, item)| {
+            if item == *target {
+                Some(index + 1)
+            } else {
+                last
+            }
+        })
+}
+
+/// A host menu action that must be confirmed before it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostAction {
+    Disconnect,
+    CloseAll,
+    PopOut,
+}
+
+/// What a text prompt will do with the typed value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PromptKind {
+    NewTab,
+    NewFile { ws: String, dir: String },
+    NewDir { ws: String, dir: String },
+    RenameFile { ws: String, from: String },
+    RenameTab { tab_id: String },
+    RenamePane { pane_id: String },
+    RenameWorkspace { id: String },
+    NewGroup { member: Option<String> },
+    RenameGroup { id: String },
+}
+
+/// One open text prompt (new name, destination, group name, …). The input is
+/// a gpui-kit `InputState`; the shell validates and runs the action.
+struct PromptState {
+    title: SharedString,
+    kind: PromptKind,
+    input: Entity<InputState>,
+    error: Option<SharedString>,
+}
+
+/// One SSH form. The fields are gpui-kit inputs; the window owns them while
+/// the overlay is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SshAuthChoice {
+    Password,
+    Key,
+    OneKey,
+}
+
+struct SshForm {
+    saved_sessions: Vec<cob_connections::SavedSession>,
+    host: Entity<InputState>,
+    port: Entity<InputState>,
+    user: Entity<InputState>,
+    password: Entity<InputState>,
+    password_toggle: Entity<PasswordToggle>,
+    auth: SshAuthChoice,
+    key_path: Entity<InputState>,
+    passphrase: Entity<InputState>,
+    passphrase_toggle: Entity<PasswordToggle>,
+    one_key_id: Option<String>,
+    save_as_one_key: bool,
+    one_key_label: Entity<InputState>,
+    trust_new: bool,
+    connecting: bool,
+    error: Option<SharedString>,
+}
+
+/// VS Code-style path suggestions for the add-workspace dialog. Unlike the
+/// workspace-scoped backend, this lists any absolute directory on the host
+/// through the window's control connection, so it can start at `~` and walk
+/// outside the active workspace.
+#[derive(Default)]
+struct RemotePicker {
+    /// The input text the current suggestions belong to.
+    query: String,
+    dirs: Vec<cob_remote::RemoteDirEntry>,
+    loading: bool,
+    error: Option<SharedString>,
+    /// Bumped per query; a late SFTP reply for an older query is dropped.
+    generation: u64,
+}
+
+/// A remote window being restored at startup. While this is present the
+/// window paints a full-screen restoring overlay instead of its local tabs;
+/// success replaces it with the real remote window, failure falls back to the
+/// local shell with the SSH form prefilled.
+#[derive(Clone)]
+struct StartupRemote {
+    user: String,
+    host: String,
+    port: u16,
+    /// The other hosts the saved window had. Restored as the window's rows
+    /// once multi-host reconnects them; a single-host file leaves this empty.
+    hosts: Vec<HostRef>,
+}
+
+/// One SSH host in a remote window. The id is `user@host:port`; it survives a
+/// disconnect, so an offline row keeps its identity and its saved workspaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HostIdentity {
+    user: String,
+    host: String,
+    port: u16,
+}
+
+impl HostIdentity {
+    fn new(user: impl Into<String>, host: impl Into<String>, port: u16) -> Self {
+        Self {
+            user: user.into(),
+            host: host.into(),
+            port,
+        }
+    }
+
+    fn from_remote(remote: &RemoteWindow) -> Self {
+        Self::new(remote.user.clone(), remote.host.clone(), remote.port)
+    }
+
+    fn from_ref(reference: &HostRef) -> Self {
+        Self::new(
+            reference.user.clone(),
+            reference.host.clone(),
+            reference.port,
+        )
+    }
+
+    fn id(&self) -> String {
+        format!("{}@{}:{}", self.user, self.host, self.port)
+    }
+
+    fn label(&self) -> String {
+        if self.port == 22 {
+            format!("{}@{}", self.user, self.host)
+        } else {
+            format!("{}@{}:{}", self.user, self.host, self.port)
+        }
+    }
+
+    fn host_ref(&self) -> HostRef {
+        HostRef {
+            user: self.user.clone(),
+            host: self.host.clone(),
+            port: self.port,
+        }
+    }
+}
+
+/// Connection lifecycle of one host in a remote window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostConnection {
+    Connected,
+    Disconnected,
+    Connecting,
+}
+
+impl HostConnection {
+    fn is_connected(self) -> bool {
+        matches!(self, Self::Connected)
+    }
+}
+
+/// Everything a window remembers for one host that is not the active host.
+/// The active host's copies live in the flat `DeckApp` fields, exactly as in a
+/// single-host window; switching takes this struct out and installs the next
+/// host's, so every existing code path keeps reading `self.workspaces`,
+/// `self.spaces`, `self.remote`, … unchanged.
+struct HostState {
+    /// `None` while the host is disconnected: its panes and control channel
+    /// are dropped, while workspaces and layouts stay in memory and on disk.
+    remote: Option<RemoteWindow>,
+    workspaces: WorkspaceSet,
+    active_ws: String,
+    spaces: HashMap<String, Space>,
+    layouts: LayoutStore,
+    workspaces_path: PathBuf,
+    layouts_path: PathBuf,
+    workspaces_baseline: WorkspaceSet,
+    hidden_workspaces: HashSet<String>,
+    removed_layouts: Vec<String>,
+    /// A connection that opened this host but has not filled its first pane.
+    pending_session: Option<SshSession>,
+}
+
+impl HostState {
+    /// Load a host that is not connected yet from its own state subtree.
+    fn load(identity: &HostIdentity) -> Self {
+        let workspaces_path =
+            prefs::remote_workspaces_path(&identity.user, &identity.host, identity.port);
+        let layouts_path =
+            prefs::remote_layouts_path(&identity.user, &identity.host, identity.port);
+        let mut workspaces = WorkspaceSet::load_remote(&workspaces_path).unwrap_or_default();
+        workspaces.validate_active();
+        let active_ws = workspaces.active_id().unwrap_or_default().to_string();
+        let layouts = LayoutStore::load(&layouts_path);
+        Self {
+            remote: None,
+            workspaces_baseline: workspaces.clone(),
+            workspaces,
+            active_ws,
+            spaces: HashMap::new(),
+            layouts,
+            workspaces_path,
+            layouts_path,
+            hidden_workspaces: HashSet::new(),
+            removed_layouts: Vec::new(),
+            pending_session: None,
+        }
+    }
+
+    /// Move the active host's state out of the shell. The active workspace's
+    /// live `Space` is already in `spaces`; nothing has to be stashed.
+    fn take_active(app: &mut DeckApp) -> Self {
+        Self {
+            remote: app.remote.take(),
+            workspaces: std::mem::take(&mut app.workspaces),
+            active_ws: std::mem::take(&mut app.active_ws),
+            spaces: std::mem::take(&mut app.spaces),
+            layouts: std::mem::take(&mut app.layouts),
+            workspaces_path: std::mem::take(&mut app.workspaces_path),
+            layouts_path: std::mem::take(&mut app.layouts_path),
+            workspaces_baseline: std::mem::take(&mut app.workspaces_baseline),
+            hidden_workspaces: std::mem::take(&mut app.hidden_workspaces),
+            removed_layouts: std::mem::take(&mut app.removed_layouts),
+            pending_session: app.pending_session.take(),
+        }
+    }
+
+    /// Put this host's state back into the flat fields. The caller activates
+    /// its workspace, which opens the SFTP backend and consumes any pending
+    /// session.
+    fn install(self, app: &mut DeckApp) {
+        app.remote = self.remote;
+        app.workspaces = self.workspaces;
+        app.active_ws = self.active_ws;
+        app.spaces = self.spaces;
+        app.layouts = self.layouts;
+        app.workspaces_path = self.workspaces_path;
+        app.layouts_path = self.layouts_path;
+        app.workspaces_baseline = self.workspaces_baseline;
+        app.hidden_workspaces = self.hidden_workspaces;
+        app.removed_layouts = self.removed_layouts;
+        app.pending_session = self.pending_session;
+    }
+
+    /// Drop every live pane and the control channel, keeping the saved
+    /// workspaces and layouts. Background work in flight is discarded by the
+    /// host generation check.
+    fn kill_sessions(&mut self) {
+        self.spaces.clear();
+        self.pending_session = None;
+        self.remote = None;
+    }
+}
+
+impl DeckApp {
+    /// Stop every local and remote pane owned by this window.
+    ///
+    /// Closing a native window must not depend on GPUI releasing the root view
+    /// and all child entities before Rust destructors can send the PTY kill.
+    /// The process can otherwise remain alive without a window and keep every
+    /// Codex/OpenConsole tree running.
+    fn kill_all_sessions(&mut self, cx: &mut Context<Self>) {
+        let terminals: Vec<Entity<TerminalPane>> = self
+            .spaces
+            .values()
+            .chain(
+                self.hosts
+                    .values()
+                    .flat_map(|slot| slot.state.spaces.values()),
+            )
+            .flat_map(|space| space.panes.values())
+            .filter_map(PaneItem::terminal)
+            .cloned()
+            .collect();
+        for terminal in terminals {
+            terminal.update(cx, |terminal, cx| terminal.kill(cx));
+        }
+
+        self.spaces.clear();
+        self.pending_session = None;
+        self.remote = None;
+        for slot in self.hosts.values_mut() {
+            slot.state.kill_sessions();
+        }
+    }
+}
+
+/// A host in the window's registry while another host is active.
+struct HostSlot {
+    identity: HostIdentity,
+    connection: HostConnection,
+    /// Last connection failure, shown in the row's tooltip until a retry.
+    error: Option<String>,
+    /// Whether this window ever had live panes for the host. A never-connected
+    /// row shows no workspace children.
+    ever_connected: bool,
+    state: HostState,
+}
+
+type UpdateChannelSelect = SelectState<SearchableVec<&'static str>>;
+
+pub struct DeckApp {
+    workspaces: WorkspaceSet,
+    active_ws: String,
+    spaces: HashMap<String, Space>,
+    layouts: LayoutStore,
+    /// Per-window state files: the local pair by default, the host's own
+    /// directory in a remote window.
+    workspaces_path: PathBuf,
+    layouts_path: PathBuf,
+    /// The active host's connection. `None` for a local window and while the
+    /// active remote host is disconnected.
+    remote: Option<RemoteWindow>,
+    /// The active host in a remote window. Set for the window's lifetime, also
+    /// while the host is offline; `None` in a local window.
+    active_host: Option<HostIdentity>,
+    /// Every host that is not the active one, keyed by `HostIdentity::id`.
+    hosts: HashMap<String, HostSlot>,
+    /// Paint order of all hosts, the active one included.
+    host_order: Vec<String>,
+    /// True for the life of a remote window, even while the active host is
+    /// disconnected. Never derive this from `remote.is_some()`.
+    remote_window: bool,
+    /// Last connection failure of the active host, for the host row's tooltip.
+    active_host_error: Option<String>,
+    /// Bumped on every host switch. An async result that would mutate the
+    /// flat per-host state compares it and drops itself.
+    host_generation: u64,
+    root_focus: FocusHandle,
+    /// Keystroke interceptors are process-wide. Each shell instance handles
+    /// only events from the window that owns it.
+    window_id: WindowId,
+    tool_panels: Vec<Entity<ToolPanel>>,
+    /// The right panel's visible tab. Runtime-only; the panel always opens on
+    /// FILES.
+    tool_tab: ToolKind,
+    tool_width: f32,
+    tool_visible: bool,
+    /// Recursive watcher for the active local workspace; present only while
+    /// the right dock is visible.
+    files_watcher: Option<notify::RecommendedWatcher>,
+    /// Workspace id owned by `files_watcher`; cleared with the watcher so an
+    /// event cannot cross a workspace or host switch.
+    files_watcher_workspace: Option<String>,
+    /// Wakes the watcher thread immediately when its workspace is left.
+    files_watcher_stop: Option<std::sync::mpsc::Sender<WatchMessage>>,
+    /// Invalidates queued watcher events after hiding or switching workspaces.
+    watcher_generation: u64,
+    /// Invalidates an older root/expanded-directory reload.
+    files_generation: u64,
+    /// One status-dot entity per workspace row and per tab, created outside
+    /// `Render` so a pulse repaints only the dot.
+    workspace_marks: HashMap<String, Entity<StatusMarkView>>,
+    tab_marks: HashMap<String, Entity<StatusMarkView>>,
+    session_marks: HashMap<String, Entity<StatusMarkView>>,
+    /// Runtime-only scope for the session section: active workspace or every
+    /// live workspace on this host. 0.1 also resets this to current-only on
+    /// launch.
+    sessions_show_all: bool,
+    /// Runtime-only type filter for the session section. It is independent of
+    /// the workspace scope above, so the host-wide view can include terminals.
+    sessions_show_terminals: bool,
+    split_drag_active: bool,
+    sidebar_collapsed: bool,
+    sidebar_drop_target: Option<SidebarDropTarget>,
+    sidebar_width: f32,
+    search: Entity<InputState>,
+    search_generation: u64,
+    search_mode: SearchMode,
+    /// Cooperative cancellation for the running local walk.
+    search_cancel: Option<Cancellation>,
+    /// Files copied or cut in the FILES panel.
+    file_clipboard: Option<FileClipboard>,
+    /// An open name/path prompt.
+    prompt: Option<PromptState>,
+    _prompt_sub: Option<Subscription>,
+    /// A workspace created from a group's "new workspace" entry joins it.
+    pending_workspace_group: Option<String>,
+    /// The GIT panel's commit-message input; Enter commits.
+    commit_message: Entity<InputState>,
+    /// The workspace set as this window last loaded or wrote, used by
+    /// `save_merging` so another window's edits survive.
+    workspaces_baseline: WorkspaceSet,
+    /// Workspaces moved out of this window; they stay in the shared registry
+    /// for the window that received them but are not listed here.
+    hidden_workspaces: HashSet<String>,
+    /// Workspace ids whose saved layout this window deleted. Applied on the
+    /// next layout write and then cleared.
+    removed_layouts: Vec<String>,
+    /// The gpui-kit command palette. `Some` while the overlay is open; the
+    /// entity owns the query, filtering and keyboard navigation.
+    palette: Option<Entity<CommandState>>,
+    settings_open: bool,
+    /// Resolved agent catalog and the PATH probe result shown in Settings.
+    agent_views: Vec<AgentView>,
+    agents_scanning: bool,
+    /// Latest background/manual release lookup. This is display-only state;
+    /// failures never propagate into the workspace lifecycle.
+    update_check: UpdateCheck,
+    /// Invalidates a release response after the update source changes.
+    update_generation: u64,
+    /// Native single-select used by the update channel row.
+    update_channel_select: Entity<UpdateChannelSelect>,
+    _update_channel_sub: Subscription,
+    /// Download state and cancellation for the available release.
+    update_download: UpdateDownload,
+    /// Invalidates progress events after cancellation or a source change.
+    update_download_generation: u64,
+    /// Shortcut currently waiting for the next chord in Settings.
+    recording_shortcut: Option<String>,
+    _shortcut_interceptor: Option<Subscription>,
+    /// The shell overlay currently shown. Dialogs use gpui-kit's dialog layer;
+    /// the command palette is rendered inline so its native `Command` keeps
+    /// ownership of the surface instead of being wrapped in another frame.
+    shell_overlay: Option<Overlay>,
+    add_ws_open: bool,
+    add_ws_input: Option<Entity<InputState>>,
+    remote_picker: RemotePicker,
+    ssh_form: Option<SshForm>,
+    /// Guards a late SSH connection result from opening a window after the
+    /// form was cancelled.
+    ssh_generation: u64,
+    /// The remote window this launch is restoring; `None` after it succeeds,
+    /// fails or is cancelled.
+    startup_remote: Option<StartupRemote>,
+    /// Guards a late automatic-reconnect result after the user cancelled.
+    startup_generation: u64,
+    /// The reconnect is started from the first paint, once the entity exists.
+    startup_started: bool,
+    git_generation: u64,
+    /// An editor save started by the close dialog; the tab closes when the
+    /// save lands, and stays open when it fails.
+    pending_close: Option<Entity<EditorPane>>,
+    /// The native window close was blocked while the unsaved-buffer
+    /// confirmation is open.
+    pending_window_close: bool,
+    /// Downloaded installer waiting for unsaved changes to be resolved.
+    pending_install: Option<PathBuf>,
+    /// The window's first SSH shell, consumed by the active workspace's first
+    /// restored pane (or by a new tab when the layout is empty).
+    pending_session: Option<SshSession>,
+    _search_sub: Subscription,
+    _add_ws_sub: Option<Subscription>,
+    _commit_sub: Subscription,
+    _prefs_sub: Subscription,
+    _activation_sub: Subscription,
+    _app_quit_sub: Subscription,
+    /// When the window size was last sampled; the platform is read at a
+    /// readable rate instead of once per frame.
+    last_window_size_check: Instant,
+    /// The windowed size last seen, so an unchanged window writes nothing.
+    last_window_size: Option<(f32, f32)>,
+    last_window_save: Instant,
+    /// Rolling root-render construction cost; its P95 drives the motion gate.
+    frame_budget: FrameBudget,
+    /// Motion was turned off because the measured P95 missed the budget.
+    /// Sticky for the process: a threshold missed once is not re-tested every
+    /// window.
+    motion_degraded: bool,
+    next_id: u64,
+}
+
+impl DeckApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let app = Self::new_local_shell(window, cx, true);
+        app.record_last_session();
+        app
+    }
+
+    /// A window that first shows a "restoring" overlay and reconnects the
+    /// saved remote host. Local panes are deliberately not started yet: the
+    /// loading window may only paint the overlay, and a failed restore
+    /// initializes the local shell at that point.
+    pub fn new_restoring_remote(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        user: String,
+        host: String,
+        port: u16,
+        hosts: Vec<HostRef>,
+    ) -> Self {
+        let mut app = Self::new_local_shell(window, cx, false);
+        app.startup_remote = Some(StartupRemote {
+            user,
+            host,
+            port,
+            hosts,
+        });
+        app
+    }
+
+    fn new_local_shell(window: &mut Window, cx: &mut Context<Self>, initialize: bool) -> Self {
+        let workspaces_path = prefs::workspaces_path();
+        let layouts_path = prefs::layouts_path();
+        let mut workspaces = WorkspaceSet::load_or_default(&workspaces_path, default_local_root());
+        workspaces.validate_active();
+        let layouts = LayoutStore::load(&layouts_path);
+        let mut app = Self::assemble(
+            window,
+            cx,
+            workspaces,
+            layouts,
+            workspaces_path,
+            layouts_path,
+            None,
+        );
+        app.reconcile_marks(cx);
+        if initialize {
+            app.init_tool_dock(window, cx);
+            let active = app.active_ws.clone();
+            app.activate_workspace(&active, window, cx);
+        }
+        app
+    }
+
+    /// Start the local shell of a window that was waiting on a remote
+    /// restore. Called once, after the restore fails or is cancelled.
+    fn ensure_local_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tool_panels.is_empty() {
+            return;
+        }
+        self.reconcile_marks(cx);
+        self.init_tool_dock(window, cx);
+        let active = self.active_ws.clone();
+        self.activate_workspace(&active, window, cx);
+    }
+
+    // -- hosts -----------------------------------------------------------
+
+    fn active_host_id(&self) -> Option<String> {
+        self.active_host.as_ref().map(HostIdentity::id)
+    }
+
+    fn host_identity(&self, host_id: &str) -> Option<HostIdentity> {
+        if self.active_host_id().as_deref() == Some(host_id) {
+            return self.active_host.clone();
+        }
+        self.hosts.get(host_id).map(|slot| slot.identity.clone())
+    }
+
+    fn host_connection(&self, host_id: &str) -> Option<HostConnection> {
+        if self.active_host_id().as_deref() == Some(host_id) {
+            return Some(if self.remote.is_some() {
+                HostConnection::Connected
+            } else {
+                HostConnection::Disconnected
+            });
+        }
+        self.hosts.get(host_id).map(|slot| slot.connection)
+    }
+
+    /// `true` when the host already has a live control channel in this window,
+    /// active or stashed.
+    fn host_is_connected(&self, host_id: &str) -> bool {
+        if self.active_host_id().as_deref() == Some(host_id) {
+            return self.remote.is_some();
+        }
+        self.hosts
+            .get(host_id)
+            .is_some_and(|slot| slot.connection.is_connected() && slot.state.remote.is_some())
+    }
+
+    /// Switch the window's active host. The outgoing host keeps its sessions
+    /// running in `hosts`; only its frames stop until it is shown again.
+    fn switch_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_host_id().as_deref() == Some(host_id) {
+            return;
+        }
+        // The watcher belongs to the installed host. Drop it before moving
+        // that host's state into the background so no old path tree can keep
+        // receiving events while the target host is installed.
+        self.stop_files_watcher();
+        // Results that belong to the host being left must not land in the
+        // next host's flat state, even when both use `w1` ids.
+        self.host_generation = self.host_generation.wrapping_add(1);
+        self.git_generation = self.git_generation.wrapping_add(1);
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.persist_layouts(cx);
+        // Background hosts keep their sessions alive but stop painting; the
+        // next `sync_pane_visibility` only sees the host that is installed.
+        for space in self.spaces.values() {
+            for pane in space.panes.values() {
+                if let Some(terminal) = pane.terminal() {
+                    terminal.update(cx, |pane, cx| pane.set_visible(false, cx));
                 }
-            })
-            .collect()
+            }
+        }
+        let was_connected = self.remote.is_some();
+        if let Some(identity) = self.active_host.take() {
+            let mut state = HostState::take_active(self);
+            // An SFTP handshake still in flight is dropped by the generation
+            // check; clear its flag so switching back retries immediately.
+            for space in state.spaces.values_mut() {
+                space.backend_connecting = false;
+                // The commit itself continues on the old host; its result is
+                // dropped, so the panel must not stay disabled forever.
+                space.git_committing = false;
+            }
+            let error = self.active_host_error.take();
+            self.hosts.insert(
+                identity.id(),
+                HostSlot {
+                    identity,
+                    connection: if was_connected {
+                        HostConnection::Connected
+                    } else {
+                        HostConnection::Disconnected
+                    },
+                    error,
+                    ever_connected: true,
+                    state,
+                },
+            );
+        }
+        let Some(mut target) = self.hosts.remove(host_id) else {
+            return;
+        };
+        self.active_host = Some(target.identity.clone());
+        self.active_host_error = target.error.take();
+        target.state.install(self);
+        // The host's panes were hidden while the theme may have changed; give
+        // them the current palette and font size before they paint again.
+        self.apply_prefs(cx);
+        let active = self.active_ws.clone();
+        self.reconcile_marks(cx);
+        self.activate_workspace(&active, window, cx);
+        self.refresh_tool_panels(cx);
+        self.sync_pane_visibility(cx);
+        self.focus_active_tab(window, cx);
+        self.record_last_session();
+        cx.notify();
     }
 
-    #[test]
-    fn git_tree_groups_paths_and_hides_collapsed_children() {
-        let files = [
-            tree_file("apps/desktop/src/ui/text_field.rs"),
-            tree_file("apps/desktop/src/app.rs"),
-            tree_file("Cargo.toml"),
-        ];
-        let refs: Vec<&GitFile> = files.iter().collect();
-        let rows = git_tree_rows(&refs, "changed", &HashSet::new());
-        let directory_prefixes: Vec<&str> = rows
+    /// Open a host row: switch when it has a live connection, otherwise ask
+    /// for the password again and reconnect into this window.
+    fn open_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_is_connected(host_id) {
+            self.switch_host(host_id, window, cx);
+            return;
+        }
+        let Some(identity) = self.host_identity(host_id) else {
+            return;
+        };
+        if !self.hosts.contains_key(host_id) && self.active_host_id().as_deref() != Some(host_id) {
+            return;
+        }
+        if self.active_host_id().as_deref() != Some(host_id) {
+            self.switch_host(host_id, window, cx);
+        }
+        let saved = crate::connections::saved_login(&identity.user, &identity.host, identity.port);
+        let saved_error = match saved {
+            Ok(Some(saved)) => {
+                let mut config = Self::config_for_saved_login(&identity.host, identity.port, saved);
+                config.resolve_alias();
+                self.start_saved_host_reconnect(identity.clone(), config, window, cx);
+                return;
+            }
+            Err(error) => Some(tr_args(
+                "无法读取已保存的凭据：{error}",
+                &[("error", error.to_string())],
+            )),
+            Ok(None) => None,
+        };
+        let error = saved_error
+            .or_else(|| self.hosts.get(host_id).and_then(|slot| slot.error.clone()))
+            .or_else(|| self.active_host_error.clone())
+            .unwrap_or_else(|| tr("主机已断开，没有可用的已保存凭据").to_string());
+        self.fill_ssh_account(
+            &identity.user,
+            &identity.host,
+            identity.port,
+            Some(error),
+            window,
+            cx,
+        );
+    }
+
+    fn start_saved_host_reconnect(
+        &mut self,
+        identity: HostIdentity,
+        config: SshConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.host_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let _ = tx.send(crate::remote::connect(config).await).await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != generation
+                    || this.host_identity(&identity.id()).is_none()
+                {
+                    if let Ok(ref start) = result {
+                        start.session.terminal.kill();
+                    }
+                    return;
+                }
+                match result {
+                    Ok(start) => {
+                        if let Err(error) = this.join_host(start, window, cx) {
+                            this.fill_ssh_account(
+                                &identity.user,
+                                &identity.host,
+                                identity.port,
+                                Some(error),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(error) => this.fill_ssh_account(
+                        &identity.user,
+                        &identity.host,
+                        identity.port,
+                        Some(error),
+                        window,
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// A workspace row under a host: switch hosts when needed and open it.
+    fn open_workspace_on_host(
+        &mut self,
+        host_id: &str,
+        workspace_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_host_id().as_deref() != Some(host_id) {
+            self.switch_host(host_id, window, cx);
+        }
+        if self.active_host_id().as_deref() != Some(host_id) {
+            return;
+        }
+        if self.remote.is_some() {
+            self.activate_workspace(workspace_id, window, cx);
+        } else if self.workspaces.activate(workspace_id) {
+            // Offline: highlight the row; its panes return after a reconnect.
+            self.stop_files_watcher();
+            self.active_ws = workspace_id.to_string();
+            self.save_workspaces();
+            self.reconcile_marks(cx);
+            cx.notify();
+        }
+    }
+
+    /// Make room for a host that has no workspace yet and return the id of the
+    /// workspace to open.
+    fn ensure_host_workspace(&mut self, home: &str) -> Option<String> {
+        if let Some(id) = self.workspaces.active_id().map(str::to_string) {
+            return Some(id);
+        }
+        if let Some(first) = self.workspaces.workspaces().first() {
+            let id = first.id.clone();
+            self.workspaces.activate(&id);
+            return Some(id);
+        }
+        match self.workspaces.add_remote(home.to_string()) {
+            Ok(workspace) => {
+                let id = workspace.id.clone();
+                self.save_workspaces();
+                Some(id)
+            }
+            Err(error) => {
+                log::warn!("1.0 remote: cannot add the login directory: {error}");
+                None
+            }
+        }
+    }
+
+    /// Adopt a connection into this window: reconnect the active host, or
+    /// register/refresh another host and switch to it.
+    fn join_host(
+        &mut self,
+        start: crate::remote::RemoteStart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let identity = HostIdentity::new(
+            start.config.user.clone(),
+            start.config.host.clone(),
+            start.config.port,
+        );
+        let host_id = identity.id();
+        let remote = RemoteWindow {
+            user: start.config.user.clone(),
+            host: start.config.host.clone(),
+            port: start.config.port,
+            home: start.home.clone(),
+            config: start.config.clone(),
+            control: start.session.control.clone(),
+        };
+        let home = start.home.clone();
+        let session = start.session;
+        if self.active_host_id().as_deref() == Some(host_id.as_str()) {
+            let live = self.remote.is_some()
+                && self
+                    .current_space()
+                    .is_some_and(|space| !space.layout.tabs.is_empty());
+            self.remote = Some(remote);
+            self.active_host_error = None;
+            if live {
+                // The host is already connected and painted; the extra shell
+                // this form opened would have no pane to live in.
+                session.terminal.kill();
+                self.record_last_session();
+                return Ok(());
+            }
+            self.pending_session = Some(session);
+            let active = match self.ensure_host_workspace(&home) {
+                Some(id) => id,
+                None => return Err(tr("无法打开远程工作区").to_string()),
+            };
+            self.activate_workspace(&active, window, cx);
+            self.record_last_session();
+            return Ok(());
+        }
+        let mut slot = match self.hosts.remove(&host_id) {
+            Some(slot) => slot,
+            None => HostSlot {
+                identity: identity.clone(),
+                connection: HostConnection::Connecting,
+                error: None,
+                ever_connected: false,
+                state: HostState::load(&identity),
+            },
+        };
+        let live = slot.state.remote.is_some()
+            && slot
+                .state
+                .spaces
+                .values()
+                .any(|space| !space.layout.tabs.is_empty());
+        slot.state.remote = Some(remote);
+        if live {
+            // Already connected in the background; keep its panes and drop
+            // the redundant shell.
+            session.terminal.kill();
+        } else {
+            slot.state.pending_session = Some(session);
+        }
+        slot.connection = HostConnection::Connected;
+        slot.error = None;
+        slot.ever_connected = true;
+        if slot.state.active_ws.is_empty() {
+            if let Some(id) = slot.state.workspaces.active_id().map(str::to_string) {
+                slot.state.active_ws = id;
+            } else if let Ok(workspace) = slot.state.workspaces.add_remote(home) {
+                slot.state.active_ws = workspace.id.clone();
+                let _ = slot.state.workspaces.save(&slot.state.workspaces_path);
+                slot.state.workspaces_baseline = slot.state.workspaces.clone();
+            }
+        }
+        if !self.host_order.contains(&host_id) {
+            self.host_order.push(host_id.clone());
+        }
+        self.hosts.insert(host_id.clone(), slot);
+        self.switch_host(&host_id, window, cx);
+        Ok(())
+    }
+
+    /// End one host's sessions, drop its control channel and keep its
+    /// workspaces (they stay as a disconnected row).
+    fn disconnect_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_has_dirty_editors(host_id, cx) {
+            window.push_notification(
+                Notification::error(tr("断开该主机前，请先保存或关闭其中未保存的文件")),
+                cx,
+            );
+            return;
+        }
+        self.host_generation = self.host_generation.wrapping_add(1);
+        self.git_generation = self.git_generation.wrapping_add(1);
+        self.search_generation = self.search_generation.wrapping_add(1);
+        if self.active_host_id().as_deref() == Some(host_id) {
+            self.stop_files_watcher();
+            self.persist_layouts(cx);
+            self.pending_session = None;
+            for space in self.spaces.values() {
+                for pane in space.panes.values() {
+                    if let Some(terminal) = pane.terminal() {
+                        terminal.update(cx, |pane, cx| pane.kill(cx));
+                    }
+                }
+            }
+            self.spaces.clear();
+            self.remote = None;
+            self.active_host_error = None;
+            self.record_last_session();
+            self.refresh_tool_panels(cx);
+            self.sync_pane_visibility(cx);
+        } else if let Some(slot) = self.hosts.get_mut(host_id) {
+            for space in slot.state.spaces.values() {
+                for pane in space.panes.values() {
+                    if let Some(terminal) = pane.terminal() {
+                        terminal.update(cx, |pane, cx| pane.kill(cx));
+                    }
+                }
+            }
+            slot.state.kill_sessions();
+            slot.connection = HostConnection::Disconnected;
+            slot.error = None;
+        }
+        cx.notify();
+    }
+
+    /// Unsaved buffers that belong to one host only; a dirty buffer on another
+    /// host must not block this one.
+    fn host_has_dirty_editors(&self, host_id: &str, cx: &App) -> bool {
+        if self.active_host_id().as_deref() == Some(host_id) {
+            return self
+                .spaces
+                .values()
+                .any(|space| space.panes.values().any(|pane| pane.is_dirty(cx)));
+        }
+        self.hosts.get(host_id).is_some_and(|slot| {
+            slot.state
+                .spaces
+                .values()
+                .any(|space| space.panes.values().any(|pane| pane.is_dirty(cx)))
+        })
+    }
+
+    /// Close every workspace of one host and remove the host from the window.
+    fn close_all_on_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_has_dirty_editors(host_id, cx) {
+            window.push_notification(
+                Notification::error(tr("关闭这些工作区前，请先保存或关闭其中未保存的文件")),
+                cx,
+            );
+            return;
+        }
+        self.host_generation = self.host_generation.wrapping_add(1);
+        self.git_generation = self.git_generation.wrapping_add(1);
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let is_active = self.active_host_id().as_deref() == Some(host_id);
+        if is_active {
+            self.stop_files_watcher();
+            self.persist_layouts(cx);
+            let ids: Vec<String> = self
+                .workspaces
+                .workspaces()
+                .iter()
+                .map(|workspace| workspace.id.clone())
+                .collect();
+            for space in self.spaces.values() {
+                for pane in space.panes.values() {
+                    if let Some(terminal) = pane.terminal() {
+                        terminal.update(cx, |pane, cx| pane.kill(cx));
+                    }
+                }
+            }
+            for id in &ids {
+                self.layouts.workspaces.remove(id);
+                if !self.removed_layouts.contains(id) {
+                    self.removed_layouts.push(id.clone());
+                }
+                let _ = self.workspaces.remove(id);
+            }
+            self.save_workspaces();
+            self.persist_layouts(cx);
+            self.spaces.clear();
+            self.remote = None;
+            self.active_ws.clear();
+            self.active_host = None;
+            self.active_host_error = None;
+        } else if let Some(mut slot) = self.hosts.remove(host_id) {
+            for space in slot.state.spaces.values() {
+                for pane in space.panes.values() {
+                    if let Some(terminal) = pane.terminal() {
+                        terminal.update(cx, |pane, cx| pane.kill(cx));
+                    }
+                }
+            }
+            slot.state.spaces.clear();
+            let ids: Vec<String> = slot
+                .state
+                .workspaces
+                .workspaces()
+                .iter()
+                .map(|workspace| workspace.id.clone())
+                .collect();
+            for id in &ids {
+                slot.state.layouts.workspaces.remove(id);
+                let _ = slot.state.workspaces.remove(id);
+            }
+            let _ = slot
+                .state
+                .workspaces
+                .save_merging(&slot.state.workspaces_path, &slot.state.workspaces_baseline);
+            let live = std::collections::BTreeMap::new();
+            let _ = slot
+                .state
+                .layouts
+                .save_merged(&slot.state.layouts_path, &live, &ids);
+        }
+        self.host_order.retain(|id| id != host_id);
+        self.hosts.remove(host_id);
+        if is_active {
+            match self.host_order.first().cloned() {
+                Some(next) => self.switch_host(&next, window, cx),
+                None => {
+                    // The last host left; this window has nothing to show.
+                    self.record_last_session();
+                    window.remove_window();
+                    return;
+                }
+            }
+        }
+        self.reconcile_marks(cx);
+        self.record_last_session();
+        cx.notify();
+    }
+
+    /// Move a whole host to a new window without reconnecting. Live sessions,
+    /// terminal views and editor buffers are handed over as-is.
+    fn pop_out_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host_has_dirty_editors(host_id, cx) {
+            window.push_notification(
+                Notification::error(tr("移动该主机前，请先保存或关闭其中未保存的文件")),
+                cx,
+            );
+            return;
+        }
+        let is_active = self.active_host_id().as_deref() == Some(host_id);
+        if is_active {
+            self.persist_layouts(cx);
+        }
+        let Some(identity) = self.host_identity(host_id) else {
+            return;
+        };
+        let state = if is_active {
+            Some(HostState::take_active(self))
+        } else {
+            self.hosts.remove(host_id).map(|slot| slot.state)
+        };
+        let Some(state) = state else {
+            return;
+        };
+        if is_active {
+            // The identity travels with the state to the new window; leaving
+            // it here would make `switch_host` stash an empty old host.
+            self.active_host = None;
+            self.active_host_error = None;
+        }
+        self.host_order.retain(|id| id != host_id);
+        self.hosts.remove(host_id);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(
+                    px(prefs::DEFAULT_WINDOW_SIZE.0),
+                    px(prefs::DEFAULT_WINDOW_SIZE.1),
+                ),
+                cx,
+            ))),
+            window_min_size: Some(size(
+                px(prefs::MIN_WINDOW_SIZE.0),
+                px(prefs::MIN_WINDOW_SIZE.1),
+            )),
+            ..TitleBar::window_options()
+        };
+        let moved_identity = identity.clone();
+        // `open_window` drops its constructor closure when it fails, so keep
+        // the host in a shared slot until the window really exists.
+        let handover = Rc::new(RefCell::new(Some(state)));
+        let handover_for_window = handover.clone();
+        // `gpui_kit::open_window` installs the Base `Root` (and the component
+        // `WindowState` plugin). A raw `cx.open_window` would leave dialogs and
+        // `has_active_dialog` without their window state and panic on the first
+        // dirty-editor close.
+        let created = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| {
+                let state = handover_for_window
+                    .borrow_mut()
+                    .take()
+                    .expect("host state is handed over once");
+                DeckApp::new_host_handover(window, cx, moved_identity, state)
+            })
+        });
+        match created {
+            Ok((handle, _)) => {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+            Err(error) => {
+                log::warn!("1.0 remote: host handover failed: {error}");
+                if let Some(state) = handover.borrow_mut().take() {
+                    let connected = state.remote.is_some();
+                    if is_active {
+                        let id = identity.id();
+                        if !self.host_order.contains(&id) {
+                            self.host_order.insert(0, id);
+                        }
+                        self.active_host = Some(identity);
+                        state.install(self);
+                        let active = self.active_ws.clone();
+                        self.activate_workspace(&active, window, cx);
+                    } else {
+                        let id = identity.id();
+                        if !self.host_order.contains(&id) {
+                            self.host_order.push(id.clone());
+                        }
+                        self.hosts.insert(
+                            id,
+                            HostSlot {
+                                identity,
+                                connection: if connected {
+                                    HostConnection::Connected
+                                } else {
+                                    HostConnection::Disconnected
+                                },
+                                error: None,
+                                ever_connected: true,
+                                state,
+                            },
+                        );
+                    }
+                }
+                window.push_notification(
+                    Notification::error(tr("无法打开新窗口，主机保留在当前窗口")),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        }
+        if is_active {
+            match self.host_order.first().cloned() {
+                Some(next) => self.switch_host(&next, window, cx),
+                None => {
+                    self.record_last_session();
+                    window.remove_window();
+                    return;
+                }
+            }
+        }
+        self.reconcile_marks(cx);
+        self.record_last_session();
+        cx.notify();
+    }
+
+    /// Ask before a destructive host action. The action is deferred because it
+    /// replaces the active host's state while the dialog is still mounted.
+    fn confirm_host_action(
+        &mut self,
+        action: HostAction,
+        host_id: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let (title, body, confirm) = match action {
+            HostAction::Disconnect => (
+                tr("断开主机"),
+                tr_args(
+                    "断开「{name}」？正在运行的终端会被关闭，工作区与布局会保留。",
+                    &[("name", name.clone())],
+                ),
+                tr("断开"),
+            ),
+            HostAction::CloseAll => (
+                tr("关闭所有工作区"),
+                tr_args(
+                    "关闭「{name}」的全部工作区？磁盘上的文件不会被删除。",
+                    &[("name", name.clone())],
+                ),
+                tr("关闭全部"),
+            ),
+            HostAction::PopOut => (
+                tr("移动到新窗口"),
+                tr_args(
+                    "把「{name}」及其终端、编辑器移动到新窗口？",
+                    &[("name", name.clone())],
+                ),
+                tr("移动"),
+            ),
+        };
+        let weak = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let weak = weak.clone();
+            let host_id = host_id.clone();
+            dialog
+                .title(title.clone())
+                .w(px(480.0))
+                .child(Label::new(body.clone()).text_sm())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("v1-host-action-cancel")
+                                .label(tr("取消"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("v1-host-action-confirm")
+                                .danger()
+                                .label(confirm.clone())
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let weak = weak.clone();
+                                    let host_id = host_id.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = weak.update(cx, |this, cx| match action {
+                                            HostAction::Disconnect => {
+                                                this.disconnect_host(&host_id, window, cx)
+                                            }
+                                            HostAction::CloseAll => {
+                                                this.close_all_on_host(&host_id, window, cx)
+                                            }
+                                            HostAction::PopOut => {
+                                                this.pop_out_host(&host_id, window, cx)
+                                            }
+                                        });
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// The sidebar when the window holds more than one host: a row per host
+    /// with its workspaces beneath. A single host keeps the original grouped
+    /// list, so its groups and their menus are unchanged.
+    fn host_sidebar_rows(&self, cx: &mut Context<Self>) -> Vec<SidebarRow> {
+        let muted = cx.theme().muted_foreground;
+        let active_id = self.active_host_id();
+        let mut rows = Vec::new();
+        for host_id in &self.host_order {
+            let Some(identity) = self.host_identity(host_id) else {
+                continue;
+            };
+            let is_active = active_id.as_deref() == Some(host_id.as_str());
+            let connection = self
+                .host_connection(host_id)
+                .unwrap_or(HostConnection::Disconnected);
+            let workspaces = if is_active {
+                &self.workspaces
+            } else {
+                match self.hosts.get(host_id) {
+                    Some(slot) => &slot.state.workspaces,
+                    None => continue,
+                }
+            };
+            let ever_connected = is_active
+                || self
+                    .hosts
+                    .get(host_id)
+                    .is_some_and(|slot| slot.ever_connected);
+            // The active host keeps its full grouped rows and menus; a
+            // background host lists its workspaces for navigation only, and
+            // a never-connected host shows no children.
+            let children = if is_active && (ever_connected || connection.is_connected()) {
+                self.workspace_rows(true, cx)
+            } else if ever_connected || connection.is_connected() {
+                let hidden = self
+                    .hosts
+                    .get(host_id)
+                    .map(|slot| &slot.state.hidden_workspaces);
+                self.background_workspace_rows(host_id, workspaces, hidden, cx)
+            } else {
+                Vec::new()
+            };
+            let detail = match connection {
+                HostConnection::Connected => tr("已连接"),
+                HostConnection::Disconnected => tr("已断开"),
+                HostConnection::Connecting => tr("连接中…"),
+            };
+            let background_indicator = (!is_active)
+                .then(|| {
+                    self.hosts.get(host_id).and_then(|slot| {
+                        status::workspace_indicator(
+                            self.indicator_for(
+                                slot.state
+                                    .spaces
+                                    .values()
+                                    .flat_map(|space| space.panes.values()),
+                                cx,
+                            ),
+                        )
+                    })
+                })
+                .flatten();
+            let background_tone = background_indicator.map(|indicator| indicator.tone);
+            let host_for_click = host_id.clone();
+            let mut item = SidebarMenuItem::new(identity.label())
+                .icon(IconName::Globe)
+                .active(is_active)
+                .suffix({
+                    move |_, cx| {
+                        let color = background_tone
+                            .map(|tone| indicator_color(cx, tone))
+                            .unwrap_or(muted);
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .when(background_tone.is_some(), |row| {
+                                row.child(
+                                    div()
+                                        .size(px(STATUS_MARK_DIAMETER))
+                                        .rounded_full()
+                                        .bg(color)
+                                        .border_1()
+                                        .border_color(cx.theme().background),
+                                )
+                            })
+                            .child(Label::new(detail.clone()).text_xs().text_color(color))
+                    }
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_host(&host_for_click, window, cx);
+                }));
+            let weak = cx.entity().downgrade();
+            let menu_host = host_id.clone();
+            let menu_name = identity.label();
+            item = item.context_menu(move |menu, _window, _cx| {
+                let mut menu = menu;
+                {
+                    let weak = weak.clone();
+                    let host = menu_host.clone();
+                    menu = menu.item(menu_action(
+                        tr("新建工作区…"),
+                        true,
+                        move |window, cx| {
+                            let weak = weak.clone();
+                            let host = host.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.active_host_id().as_deref() != Some(host.as_str()) {
+                                        this.switch_host(&host, window, cx);
+                                    }
+                                    if this.host_is_connected(&host) {
+                                        this.open_add_workspace(window, cx);
+                                    } else {
+                                        this.open_host(&host, window, cx);
+                                    }
+                                });
+                            });
+                        },
+                    ));
+                }
+                {
+                    let weak = weak.clone();
+                    let host = menu_host.clone();
+                    menu = menu.item(menu_action(
+                        tr("新建分组…"),
+                        true,
+                        move |window, cx| {
+                            let weak = weak.clone();
+                            let host = host.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.active_host_id().as_deref() != Some(host.as_str()) {
+                                        this.switch_host(&host, window, cx);
+                                    }
+                                    this.begin_new_group(None, window, cx);
+                                });
+                            });
+                        },
+                    ));
+                }
+                {
+                    let weak = weak.clone();
+                    menu = menu.item(menu_action(
+                        tr("打开本地窗口"),
+                        true,
+                        move |window, cx| {
+                            let weak = weak.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ =
+                                    weak.update(cx, |this, cx| this.open_local_window(window, cx));
+                            });
+                        },
+                    ));
+                }
+                menu = menu.item(PopupMenuItem::separator());
+                {
+                    let weak = weak.clone();
+                    let host = menu_host.clone();
+                    let name = menu_name.clone();
+                    menu = menu.item(menu_action(tr("断开连接"), true, move |window, cx| {
+                        let weak = weak.clone();
+                        let host = host.clone();
+                        let name = name.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.confirm_host_action(
+                                    HostAction::Disconnect,
+                                    host.clone(),
+                                    name.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    }));
+                }
+                {
+                    let weak = weak.clone();
+                    let host = menu_host.clone();
+                    let name = menu_name.clone();
+                    menu = menu.item(menu_action(
+                        tr("关闭所有工作区"),
+                        true,
+                        move |window, cx| {
+                            let weak = weak.clone();
+                            let host = host.clone();
+                            let name = name.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.confirm_host_action(
+                                        HostAction::CloseAll,
+                                        host.clone(),
+                                        name.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            });
+                        },
+                    ));
+                }
+                {
+                    let weak = weak.clone();
+                    let host = menu_host.clone();
+                    let name = menu_name.clone();
+                    menu = menu.item(menu_action(
+                        tr("移动到新窗口"),
+                        true,
+                        move |window, cx| {
+                            let weak = weak.clone();
+                            let host = host.clone();
+                            let name = name.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.confirm_host_action(
+                                        HostAction::PopOut,
+                                        host.clone(),
+                                        name.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            });
+                        },
+                    ));
+                }
+                menu
+            });
+            rows.push(SidebarRow::plain(item));
+            rows.extend(children);
+        }
+        rows
+    }
+
+    /// A window for one SSH host. Its workspaces and layouts live under
+    /// `remote/<user>@<host>-<port>/`; the initial shell becomes the active
+    /// workspace's first pane instead of a second connection.
+    pub fn new_remote(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        remote: RemoteWindow,
+        initial: SshSession,
+        other_hosts: Vec<HostRef>,
+    ) -> Self {
+        let workspaces_path =
+            prefs::remote_workspaces_path(&remote.user, &remote.host, remote.port);
+        let layouts_path = prefs::remote_layouts_path(&remote.user, &remote.host, remote.port);
+        let mut workspaces = WorkspaceSet::load_remote(&workspaces_path).unwrap_or_default();
+        if workspaces.is_empty() {
+            // A host with no saved workspace opens its login directory.
+            if let Ok(workspace) = workspaces.add_remote(remote.home.clone()) {
+                log::info!("1.0 remote: first workspace {}", workspace.id);
+                let _ = workspaces.save(&workspaces_path);
+            }
+        }
+        workspaces.validate_active();
+        let layouts = LayoutStore::load(&layouts_path);
+        let mut app = Self::assemble(
+            window,
+            cx,
+            workspaces,
+            layouts,
+            workspaces_path,
+            layouts_path,
+            Some(remote),
+        );
+        app.pending_session = Some(initial);
+        // The other hosts of a restored window come back as disconnected
+        // rows; only the active host reconnected. They keep their saved
+        // workspaces and layouts in this window's registry.
+        for reference in other_hosts {
+            let identity = HostIdentity::from_ref(&reference);
+            let id = identity.id();
+            if app.active_host.as_ref() == Some(&identity) || app.hosts.contains_key(&id) {
+                continue;
+            }
+            let state = HostState::load(&identity);
+            if !app.host_order.contains(&id) {
+                app.host_order.push(id.clone());
+            }
+            app.hosts.insert(
+                id,
+                HostSlot {
+                    identity,
+                    connection: HostConnection::Disconnected,
+                    error: None,
+                    ever_connected: false,
+                    state,
+                },
+            );
+        }
+        app.reconcile_marks(cx);
+        app.init_tool_dock(window, cx);
+        let active = app.active_ws.clone();
+        app.activate_workspace(&active, window, cx);
+        app.record_last_session();
+        app
+    }
+
+    /// A window that adopts one live workspace from another window ("move to
+    /// new window"). The shells, editors and backend move with the `Space`;
+    /// only their subscriptions are re-created in this window's context.
+    #[allow(clippy::too_many_arguments)]
+    fn new_handover(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        workspaces: WorkspaceSet,
+        layouts: LayoutStore,
+        workspaces_path: PathBuf,
+        layouts_path: PathBuf,
+        remote: Option<RemoteWindow>,
+        hidden: HashSet<String>,
+        space: Space,
+        space_id: String,
+    ) -> Self {
+        let mut app = Self::assemble(
+            window,
+            cx,
+            workspaces,
+            layouts,
+            workspaces_path,
+            layouts_path,
+            remote,
+        );
+        // This window lists only the workspace it received; the rest of the
+        // shared registry is hidden from its sidebar but stays in its set so
+        // the merge never deletes them.
+        app.hidden_workspaces = hidden;
+        app.active_ws = space_id.clone();
+        app.spaces.insert(space_id.clone(), space);
+        if let Some(space) = app.spaces.get_mut(&space_id) {
+            Self::resubscribe_space(space, &space_id, window, cx);
+        }
+        // A workspace that was never opened has no tabs; do not hand over an
+        // empty window.
+        if app
+            .current_space()
+            .is_none_or(|space| space.layout.tabs.is_empty())
+        {
+            app.create_terminal_tab(None, window, cx);
+        }
+        app.reconcile_marks(cx);
+        // The moved panes carry their old window's visibility; the new window
+        // must recompute it or a hidden pane's session stays frame-paused and
+        // the inherited active tab paints blank.
+        app.sync_pane_visibility(cx);
+        app.init_tool_dock(window, cx);
+        app.refresh_tool_panels(cx);
+        if app.tool_visible {
+            app.restart_files_watcher(window, cx);
+            app.reload_files(window, cx);
+            app.refresh_git(cx);
+        }
+        app.focus_active_tab(window, cx);
+        app.record_last_session();
+        app
+    }
+
+    /// A remote window that adopts one whole host from another window ("move
+    /// host to a new window"). Every live session, view, editor buffer and the
+    /// control channel move with the `HostState`; nothing reconnects.
+    fn new_host_handover(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        identity: HostIdentity,
+        state: HostState,
+    ) -> Self {
+        let HostState {
+            remote,
+            workspaces,
+            active_ws,
+            spaces,
+            layouts,
+            workspaces_path,
+            layouts_path,
+            workspaces_baseline: _,
+            hidden_workspaces,
+            removed_layouts,
+            pending_session,
+        } = state;
+        let mut app = Self::assemble(
+            window,
+            cx,
+            workspaces,
+            layouts,
+            workspaces_path,
+            layouts_path,
+            remote,
+        );
+        // A disconnected host has no `remote`, but the window is still a
+        // remote window for the rest of its life.
+        app.remote_window = true;
+        app.active_host = Some(identity.clone());
+        app.host_order = vec![identity.id()];
+        app.active_ws = active_ws.clone();
+        app.spaces = spaces;
+        app.hidden_workspaces = hidden_workspaces;
+        app.removed_layouts = removed_layouts;
+        app.pending_session = pending_session;
+        for (id, space) in app.spaces.iter_mut() {
+            Self::resubscribe_space(space, id, window, cx);
+        }
+        app.reconcile_marks(cx);
+        app.init_tool_dock(window, cx);
+        app.activate_workspace(&active_ws, window, cx);
+        app.refresh_tool_panels(cx);
+        app.sync_pane_visibility(cx);
+        app.focus_active_tab(window, cx);
+        app.record_last_session();
+        app
+    }
+
+    fn assemble(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        workspaces: WorkspaceSet,
+        layouts: LayoutStore,
+        workspaces_path: PathBuf,
+        layouts_path: PathBuf,
+        remote: Option<RemoteWindow>,
+    ) -> Self {
+        let active_ws = workspaces.active_id().unwrap_or_default().to_string();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索文件名…")));
+        let search_sub = cx.subscribe_in(
+            &search,
+            window,
+            |this, _input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.run_search(cx),
+                InputEvent::PressEnter { .. } => this.open_first_search_hit(window, cx),
+                _ => {}
+            },
+        );
+        let commit_message =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("提交信息（Enter 提交）")));
+        let commit_sub = cx.subscribe_in(
+            &commit_message,
+            window,
+            |this, _input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.commit_git(false, window, cx);
+                }
+            },
+        );
+        let update_channel = cx.global::<Prefs>().update_source;
+        let update_channel_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(vec!["GitHub", "Gitee"]),
+                Some(IndexPath::new(match update_channel {
+                    updates::UpdateSource::Github => 0,
+                    updates::UpdateSource::Gitee => 1,
+                })),
+                window,
+                cx,
+            )
+        });
+        let update_channel_sub = cx.subscribe(
+            &update_channel_select,
+            |this, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
+                let SelectEvent::Confirm(Some(value)) = event else {
+                    return;
+                };
+                this.set_update_source(
+                    if value.eq_ignore_ascii_case("github") {
+                        updates::UpdateSource::Github
+                    } else {
+                        updates::UpdateSource::Gitee
+                    },
+                    cx,
+                );
+            },
+        );
+        let prefs_sub = cx.observe_global::<Prefs>(|this, cx| this.apply_prefs(cx));
+        // External edits are noticed when the user returns to the window, not
+        // by a watcher; stat is cheap and only the active workspace is read.
+        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                // Focus is the authoritative "last active window" signal; a
+                // restoring window writes nothing until it resolves.
+                this.record_last_session();
+                this.check_open_editors(window, cx);
+            } else if matches!(
+                cx.global::<Prefs>().auto_save,
+                prefs::AutoSaveMode::OnWindowChange
+            ) {
+                this.autosave_all_editors(window, cx);
+            }
+        });
+        let app_quit_sub = cx.on_app_quit(|this, cx| {
+            this.kill_all_sessions(cx);
+            std::future::ready(())
+        });
+        let workspaces_baseline = workspaces.clone();
+        let remote_window = remote.is_some();
+        let active_host = remote.as_ref().map(HostIdentity::from_remote);
+        let host_order: Vec<String> = active_host
+            .as_ref()
+            .map(|host| vec![host.id()])
+            .unwrap_or_default();
+
+        let mut app = Self {
+            workspaces,
+            active_ws,
+            spaces: HashMap::new(),
+            layouts: layouts.clone(),
+            workspaces_path,
+            layouts_path,
+            remote,
+            active_host,
+            hosts: HashMap::new(),
+            host_order,
+            remote_window,
+            active_host_error: None,
+            host_generation: 0,
+            root_focus: cx.focus_handle(),
+            window_id: window.window_handle().window_id(),
+            tool_panels: Vec::new(),
+            tool_tab: ToolKind::Files,
+            tool_width: layouts.tool.width,
+            tool_visible: layouts.tool.visible,
+            files_watcher: None,
+            files_watcher_workspace: None,
+            files_watcher_stop: None,
+            watcher_generation: 0,
+            files_generation: 0,
+            workspace_marks: HashMap::new(),
+            tab_marks: HashMap::new(),
+            session_marks: HashMap::new(),
+            sessions_show_all: false,
+            sessions_show_terminals: false,
+            split_drag_active: false,
+            sidebar_collapsed: false,
+            sidebar_drop_target: None,
+            sidebar_width: layouts.sidebar.width,
+            search,
+            search_generation: 0,
+            search_mode: SearchMode::Names,
+            search_cancel: None,
+            file_clipboard: None,
+            prompt: None,
+            _prompt_sub: None,
+            pending_workspace_group: None,
+            commit_message,
+            workspaces_baseline,
+            hidden_workspaces: HashSet::new(),
+            removed_layouts: Vec::new(),
+            palette: None,
+            settings_open: false,
+            agent_views: Vec::new(),
+            agents_scanning: false,
+            update_check: UpdateCheck::Idle,
+            update_generation: 0,
+            update_channel_select,
+            _update_channel_sub: update_channel_sub,
+            update_download: UpdateDownload::Idle,
+            update_download_generation: 0,
+            recording_shortcut: None,
+            _shortcut_interceptor: None,
+            shell_overlay: None,
+            add_ws_open: false,
+            add_ws_input: None,
+            remote_picker: RemotePicker::default(),
+            ssh_form: None,
+            ssh_generation: 0,
+            startup_remote: None,
+            startup_generation: 0,
+            startup_started: false,
+            git_generation: 0,
+            pending_close: None,
+            pending_window_close: false,
+            pending_install: None,
+            pending_session: None,
+            _search_sub: search_sub,
+            _add_ws_sub: None,
+            _commit_sub: commit_sub,
+            _prefs_sub: prefs_sub,
+            _activation_sub: activation_sub,
+            _app_quit_sub: app_quit_sub,
+            last_window_size_check: Instant::now(),
+            last_window_size: None,
+            last_window_save: Instant::now(),
+            frame_budget: FrameBudget::default(),
+            motion_degraded: false,
+            next_id: 1,
+        };
+        let shortcut_app = cx.entity().downgrade();
+        app._shortcut_interceptor = Some(cx.intercept_keystrokes(move |event, window, cx| {
+            let event_window = window.window_handle().window_id();
+            let _ = shortcut_app.update(cx, |this, cx| {
+                if this.window_id == event_window
+                    && this.intercept_shortcut(&event.keystroke, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            });
+        }));
+        app.install_close_guard(window, cx);
+        if cx.global::<Prefs>().auto_check_updates {
+            app.check_updates(window, false, cx);
+        }
+        app
+    }
+
+    fn is_remote(&self) -> bool {
+        self.remote_window
+    }
+
+    /// Keep the native close button from dropping dirty editors in any
+    /// workspace or host owned by this window. A clean window explicitly stops
+    /// its terminal process trees before closing; a dirty one opens one
+    /// explicit confirmation and does the same after the user discards it.
+    fn install_close_guard(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            view.update(cx, |this, cx| {
+                // A restore window is a loading screen that replaces itself.
+                if this.startup_remote.is_some() {
+                    return true;
+                }
+                // The native close callback can fire again while the
+                // confirmation is open. Keep the window open until the user
+                // chooses a button.
+                if this.pending_window_close {
+                    return false;
+                }
+                let titles = this.dirty_editor_titles(cx);
+                if titles.is_empty() {
+                    this.kill_all_sessions(cx);
+                    if cx.windows().len() <= 1 {
+                        cx.quit();
+                    }
+                    return true;
+                }
+                // Never stack this confirmation over another modal decision.
+                // Closing again after that modal is gone will retry.
+                if window.has_active_dialog(cx) {
+                    return false;
+                }
+                this.pending_window_close = true;
+                let view = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.confirm_window_close(titles, window, cx);
+                    });
+                });
+                cx.notify();
+                false
+            })
+            .unwrap_or(true)
+        });
+    }
+
+    fn dirty_editor_titles(&self, cx: &App) -> Vec<SharedString> {
+        let mut titles = Vec::new();
+        for space in self.spaces.values() {
+            titles.extend(
+                space
+                    .panes
+                    .values()
+                    .filter_map(PaneItem::editor)
+                    .filter(|editor| editor.read(cx).is_dirty())
+                    .map(|editor| editor.read(cx).title()),
+            );
+        }
+        for slot in self.hosts.values() {
+            for space in slot.state.spaces.values() {
+                titles.extend(
+                    space
+                        .panes
+                        .values()
+                        .filter_map(PaneItem::editor)
+                        .filter(|editor| editor.read(cx).is_dirty())
+                        .map(|editor| editor.read(cx).title()),
+                );
+            }
+        }
+        titles
+    }
+
+    fn confirm_window_close(
+        &mut self,
+        titles: Vec<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let body = window_close_message(&titles);
+        let installing = self.pending_install.is_some();
+        let last_window = cx.windows().len() <= 1;
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let view = view.clone();
+            let discard = view.clone();
+            dialog
+                .title(tr("未保存的更改"))
+                .w(px(520.0))
+                .child(Label::new(body.clone()).text_sm())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("v1-window-close-cancel")
+                                .label(tr("取消"))
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("v1-window-close-discard")
+                                .danger()
+                                .label(if installing {
+                                    tr("不保存并安装")
+                                } else {
+                                    tr("不保存并退出")
+                                })
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let pending_install = discard
+                                        .update(cx, |this, _| {
+                                            this.pending_window_close = false;
+                                            this.pending_install.take()
+                                        })
+                                        .ok()
+                                        .flatten();
+                                    if let Some(path) = pending_install {
+                                        let _ = discard.update(cx, |this, cx| {
+                                            this.launch_downloaded_update(path, window, cx);
+                                        });
+                                    } else {
+                                        let _ = discard.update(cx, |this, cx| {
+                                            this.kill_all_sessions(cx);
+                                        });
+                                        window.defer(cx, move |window, cx| {
+                                            window.remove_window();
+                                            if last_window {
+                                                cx.quit();
+                                            }
+                                        });
+                                    }
+                                }),
+                        ),
+                )
+                .on_close(move |_, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if this.pending_window_close {
+                            this.pending_window_close = false;
+                            this.pending_install = None;
+                            cx.notify();
+                        }
+                    });
+                })
+        });
+    }
+
+    fn remote_config(&self) -> Option<&SshConfig> {
+        self.remote.as_ref().map(|remote| &remote.config)
+    }
+
+    fn config_for_saved_login(host: &str, port: u16, saved: SavedLogin) -> SshConfig {
+        SshConfig {
+            host: host.to_string(),
+            port,
+            user: saved.user,
+            auth: match saved.auth {
+                SavedLoginAuth::Password(password) => {
+                    SshAuth::Password(SecretString::new(password))
+                }
+                SavedLoginAuth::Key { path, passphrase } => SshAuth::Key {
+                    path,
+                    passphrase: passphrase.map(SecretString::new),
+                },
+                SavedLoginAuth::OneKey { password, .. } => {
+                    SshAuth::Password(SecretString::new(password))
+                }
+            },
+            cols: crate::remote::DEFAULT_COLS,
+            rows: crate::remote::DEFAULT_ROWS,
+            scrollback: crate::remote::SCROLLBACK,
+            accept_unknown_host_key: saved.accept_unknown_host_key,
+            known_hosts_path: None,
+            known_hosts_fallback_path: Some(prefs::known_hosts_fallback()),
+            inactivity_timeout: None,
+        }
+    }
+
+    // -- workspaces ------------------------------------------------------
+
+    /// Write this window's workspace changes over a fresh read of the file.
+    ///
+    /// A second window (including one opened by "move to new window") keeps
+    /// its own workspaces and groups because only the difference from
+    /// `workspaces_baseline` is applied.
+    fn save_workspaces(&mut self) {
+        if self.workspaces_path.as_os_str().is_empty() {
+            return;
+        }
+        match self
+            .workspaces
+            .save_merging(&self.workspaces_path, &self.workspaces_baseline)
+        {
+            Ok(()) => self.workspaces_baseline = self.workspaces.clone(),
+            Err(error) => log::warn!("1.0 workspaces: save failed: {error}"),
+        }
+    }
+
+    /// Toggle plain terminal sessions in one workspace's sidebar section.
+    /// Agent sessions remain visible; the choice is persisted in
+    /// `workspaces.json`.
+    fn toggle_workspace_terminals(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(show) = self
+            .workspaces
+            .get(id)
+            .map(|workspace| workspace.show_terminals)
+        else {
+            return;
+        };
+        if !self.workspaces.set_show_terminals(id, !show) {
+            return;
+        }
+        self.save_workspaces();
+        cx.notify();
+    }
+
+    fn activate_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.workspaces.activate(id) {
+            return;
+        }
+        self.stop_files_watcher();
+        self.active_ws = id.to_string();
+        self.save_workspaces();
+        self.ensure_space(id, window, cx);
+        let files_unloaded = self
+            .current_space()
+            .is_some_and(|space| !space.files.children.contains_key(""));
+        // A disconnected remote host has no space and must not open a tab; its
+        // saved layout is replayed after the reconnect.
+        let needs_tab = self
+            .current_space()
+            .is_none_or(|space| space.layout.tabs.is_empty());
+        if needs_tab && (!self.is_remote() || self.remote.is_some()) {
+            self.create_terminal_tab(None, window, cx);
+        }
+        // A previous SFTP handshake may have failed or been dropped while the
+        // workspace was in the background; opening it retries the backend.
+        if self.is_remote()
+            && let Some(root) = self
+                .current_space()
+                .filter(|space| space.backend.is_none())
+                .and_then(|space| space.remote_root.clone())
+        {
+            let ws_id = self.active_ws.clone();
+            self.connect_remote_backend(ws_id, root, window, cx);
+        }
+        // The dock owns all file-system loading. Start listening before the
+        // first listing so a write between the snapshot and the watcher
+        // registration is still observed.
+        if self.tool_visible {
+            self.restart_files_watcher(window, cx);
+        }
+        if self.tool_visible && files_unloaded {
+            self.reload_files(window, cx);
+        }
+        // Visiting a workspace acknowledges every finished turn in it, the way
+        // 0.x treats a workspace visit; the visible pane is acknowledged again
+        // by the visibility sync below.
+        let terminals = self.terminals_in_active_workspace(cx);
+        for terminal in terminals {
+            terminal.read(cx).mark_seen();
+        }
+        if self.tool_visible {
+            self.refresh_git(cx);
+        }
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
+        self.focus_active_tab(window, cx);
+        // The SEARCH input keeps its query across workspaces. Re-run it only
+        // when that tab is actually visible; a hidden dock does no file walk.
+        if self.tool_visible && self.tool_tab == ToolKind::Search {
+            self.run_search(cx);
+        }
+        cx.notify();
+    }
+
+    /// Every terminal pane in the active workspace, across all its tabs.
+    fn terminals_in_active_workspace(&self, _cx: &App) -> Vec<Entity<TerminalPane>> {
+        self.current_space()
+            .map(|space| {
+                space
+                    .panes
+                    .values()
+                    .filter_map(PaneItem::terminal)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn ensure_space(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.spaces.contains_key(id) {
+            return;
+        }
+        if self.is_remote() {
+            // A disconnected host keeps its workspaces and layouts but opens
+            // no panes: every remote pane needs a live authenticated channel.
+            if self.remote.is_none() {
+                return;
+            }
+            let Some(root) = self
+                .workspaces
+                .get(id)
+                .and_then(|workspace| workspace.remote_root().map(str::to_string))
+            else {
+                return;
+            };
+            let mut space = Space::new_remote(window, cx, id.to_string(), root.clone());
+            if let Some(stored) = self.layouts.workspaces.get(id).cloned() {
+                self.restore_space_layout(&mut space, stored, window, cx);
+            }
+            self.spaces.insert(id.to_string(), space);
+            self.connect_remote_backend(id.to_string(), root, window, cx);
+            return;
+        }
+        let Some(root) = self
+            .workspaces
+            .get(id)
+            .and_then(|workspace| workspace.local_root().map(Path::to_path_buf))
+        else {
+            return;
+        };
+        let Some(mut space) = Space::new_local(window, cx, id.to_string(), root.clone()) else {
+            window.push_notification(
+                Notification::error(tr_args(
+                    "无法打开工作区 {path}",
+                    &[("path", root.display().to_string())],
+                )),
+                cx,
+            );
+            return;
+        };
+        if let Some(stored) = self.layouts.workspaces.get(id).cloned() {
+            self.restore_space_layout(&mut space, stored, window, cx);
+        }
+        self.spaces.insert(id.to_string(), space);
+    }
+
+    /// Resolve the workspace's SFTP backend and load the FILES root. Results
+    /// are dropped when another workspace took over while the channel opened.
+    fn connect_remote_backend(
+        &mut self,
+        ws_id: String,
+        root: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(remote) = self.remote.clone() else {
+            return;
+        };
+        let control = remote.control.clone();
+        let Some(space) = self.spaces.get_mut(&ws_id) else {
+            return;
+        };
+        if space.backend.is_some() || space.backend_connecting {
+            return;
+        }
+        space.backend_connecting = true;
+        let host_generation = self.host_generation;
+        // `RemoteFs::connect` opens an SFTP channel with `tokio::time::timeout`,
+        // which panics on GPUI's executor (no Tokio reactor). The connect runs
+        // on the process runtime and only its result comes back here.
+        let connect_root = root.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let _ = tx
+                .send(Backend::connect_remote(control, connect_root).await)
+                .await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(connected) = rx.recv().await else {
+                return;
+            };
+            let backend = match connected {
+                Ok(backend) => backend,
+                Err(error) => {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.host_generation != host_generation {
+                            return;
+                        }
+                        if let Some(space) = this.spaces.get_mut(&ws_id) {
+                            space.backend_connecting = false;
+                        }
+                        window.push_notification(
+                            Notification::error(tr_args(
+                                "无法打开远程工作区 {root}：{error}",
+                                &[("root", root.to_string()), ("error", format!("{error:#}"))],
+                            )),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                let Some(space) = this.spaces.get_mut(&ws_id) else {
+                    return;
+                };
+                space.backend_connecting = false;
+                space.backend = Some(backend);
+                this.restore_pending_remote_panes(&ws_id, window, cx);
+                this.restart_files_watcher(window, cx);
+                if this.tool_visible {
+                    this.reload_files(window, cx);
+                    this.refresh_git(cx);
+                } else {
+                    this.refresh_tool_panels(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn restore_pending_remote_panes(
+        &mut self,
+        ws_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host_generation = self.host_generation;
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return;
+        };
+        let Some(backend) = space.backend.clone() else {
+            return;
+        };
+        let pending = std::mem::take(&mut space.pending_remote_panes);
+        let mut persist_now = true;
+        for (pane_id, pending) in pending {
+            if space.layout.pane_tab(&pane_id).is_none() {
+                continue;
+            }
+            match pending {
+                PendingRemotePane::Diff {
+                    path,
+                    orig_path,
+                    staged,
+                } => {
+                    let diff = cx.new(|cx| {
+                        DiffPane::new(backend.clone(), path, orig_path, staged, window, cx)
+                    });
+                    let title = diff.read(cx).title();
+                    if let Some(tab_id) = space.layout.pane_tab(&pane_id).map(|tab| tab.id.clone())
+                    {
+                        space.layout.rename_tab(&tab_id, title.as_ref());
+                    }
+                    Self::install_diff(space, pane_id, diff, window, cx);
+                }
+                PendingRemotePane::Editor { path } => {
+                    persist_now = false;
+                    let reply = backend.read_file(&path);
+                    let ws_id = ws_id.to_string();
+                    let pane_id_for_task = pane_id.clone();
+                    let backend_for_task = backend.clone();
+                    let path_for_task = path.clone();
+                    cx.spawn_in(window, async move |this, cx| {
+                        let mut result = reply.resolve().await;
+                        if let Ok(content) = &mut result {
+                            cache_remote_image(&backend_for_task, &path_for_task, content).await;
+                        }
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if this.host_generation != host_generation {
+                                return;
+                            }
+                            let config = this.remote_config().cloned();
+                            let Some(space) = this.spaces.get_mut(&ws_id) else {
+                                return;
+                            };
+                            if space.layout.pane_tab(&pane_id_for_task).is_none() {
+                                return;
+                            }
+                            match result {
+                                Ok(content) => {
+                                    let editor = cx.new(|cx| {
+                                        EditorPane::new(window, cx, &content, backend_for_task)
+                                    });
+                                    let title = editor.read(cx).title();
+                                    let pane_id_for_install = pane_id_for_task.clone();
+                                    Self::install_editor(
+                                        space,
+                                        pane_id_for_install,
+                                        editor,
+                                        window,
+                                        cx,
+                                    );
+                                    if let Some(tab_id) = space
+                                        .layout
+                                        .tabs
+                                        .iter()
+                                        .find(|tab| tab.contains(&pane_id_for_task))
+                                        .map(|tab| tab.id.clone())
+                                    {
+                                        space.layout.rename_tab(&tab_id, title.as_ref());
+                                    }
+                                }
+                                Err(error) => {
+                                    window.push_notification(
+                                        Notification::error(tr_args(
+                                            "无法恢复远程文件 {path}：{error}",
+                                            &[
+                                                ("path", path_for_task.to_string()),
+                                                ("error", error.to_string()),
+                                            ],
+                                        )),
+                                        cx,
+                                    );
+                                    if let Some(config) = config {
+                                        let start = space.remote_root.clone();
+                                        Self::install_remote_terminal(
+                                            space,
+                                            pane_id_for_task,
+                                            config,
+                                            start,
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }
+                            this.sync_pane_visibility(cx);
+                            this.persist_layouts(cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+        }
+        self.sync_pane_visibility(cx);
+        if persist_now {
+            self.persist_layouts(cx);
+        }
+        cx.notify();
+    }
+
+    fn current_space(&self) -> Option<&Space> {
+        self.spaces.get(&self.active_ws)
+    }
+
+    fn current_space_mut(&mut self) -> Option<&mut Space> {
+        self.spaces.get_mut(&self.active_ws)
+    }
+
+    // -- workspace management --------------------------------------------
+
+    fn begin_rename_tab(
+        &mut self,
+        tab_id: &str,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_prompt(
+            PromptKind::RenameTab {
+                tab_id: tab_id.to_string(),
+            },
+            tr("重命名标签"),
+            tr("标签名称"),
+            title.to_string(),
+            window,
+            cx,
+        );
+        if let Some(prompt) = &self.prompt {
+            prompt
+                .input
+                .update(cx, |state, cx| state.select_all(window, cx));
+        }
+    }
+
+    fn begin_rename_pane(
+        &mut self,
+        pane_id: &str,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_prompt(
+            PromptKind::RenamePane {
+                pane_id: pane_id.to_string(),
+            },
+            tr("重命名终端"),
+            tr("终端名称"),
+            title.to_string(),
+            window,
+            cx,
+        );
+        if let Some(prompt) = &self.prompt {
+            prompt
+                .input
+                .update(cx, |state, cx| state.select_all(window, cx));
+        }
+    }
+
+    fn begin_rename_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self
+            .workspaces
+            .get(id)
+            .map(|workspace| workspace.name.clone())
+        else {
+            return;
+        };
+        self.open_prompt(
+            PromptKind::RenameWorkspace { id: id.to_string() },
+            tr("重命名工作区"),
+            tr("工作区名称"),
+            name,
+            window,
+            cx,
+        );
+    }
+
+    fn begin_new_group(
+        &mut self,
+        member: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_prompt(
+            PromptKind::NewGroup { member },
+            tr("新建分组"),
+            tr("分组名称"),
+            String::new(),
+            window,
+            cx,
+        );
+    }
+
+    fn begin_rename_group(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.workspaces.group(id).map(|group| group.name.clone()) else {
+            return;
+        };
+        self.open_prompt(
+            PromptKind::RenameGroup { id: id.to_string() },
+            tr("重命名分组"),
+            tr("分组名称"),
+            name,
+            window,
+            cx,
+        );
+    }
+
+    fn dissolve_group(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.workspaces.dissolve_group(id) {
+            return;
+        }
+        self.save_workspaces();
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    fn move_workspace_to_group(&mut self, id: &str, group_id: &str, cx: &mut Context<Self>) {
+        if !self.workspaces.move_workspace_into_group(id, group_id) {
+            return;
+        }
+        self.save_workspaces();
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    fn move_workspace_out_of_group(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.workspaces.move_workspace_to_top_level(id) {
+            return;
+        }
+        self.save_workspaces();
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    fn set_sidebar_drop_target(
+        &mut self,
+        target: Option<SidebarDropTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_drop_target != target {
+            self.sidebar_drop_target = target;
+            cx.notify();
+        }
+    }
+
+    fn sidebar_row_preview_for(&self, target: &SidebarRowTarget, cx: &App) -> SidebarRowPreview {
+        if cx.has_active_drag() {
+            sidebar_row_preview(self.sidebar_drop_target.as_ref(), target)
+        } else {
+            SidebarRowPreview::default()
+        }
+    }
+
+    fn workspaces_on_host(&self, host_id: Option<&str>) -> Option<&WorkspaceSet> {
+        match host_id {
+            None => Some(&self.workspaces),
+            Some(host_id) if self.active_host_id().as_deref() == Some(host_id) => {
+                Some(&self.workspaces)
+            }
+            Some(host_id) => self.hosts.get(host_id).map(|slot| &slot.state.workspaces),
+        }
+    }
+
+    fn update_workspaces_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        update: impl FnOnce(&mut WorkspaceSet) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let active = host_id.is_none() || self.active_host_id().as_deref() == host_id;
+        if active {
+            if !update(&mut self.workspaces) {
+                return false;
+            }
+            self.save_workspaces();
+            cx.notify();
+            return true;
+        }
+
+        let Some(host_id) = host_id else {
+            return false;
+        };
+        let Some(slot) = self.hosts.get_mut(host_id) else {
+            return false;
+        };
+        if !update(&mut slot.state.workspaces) {
+            return false;
+        }
+        let state = &mut slot.state;
+        match state
+            .workspaces
+            .save_merging(&state.workspaces_path, &state.workspaces_baseline)
+        {
+            Ok(()) => state.workspaces_baseline = state.workspaces.clone(),
+            Err(error) => log::warn!("1.0 background workspaces: save failed: {error}"),
+        }
+        cx.notify();
+        true
+    }
+
+    fn move_workspace_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        workspace_id: &str,
+        target_workspace_id: &str,
+        after_target: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_workspaces_on_host(
+            host_id,
+            |workspaces| workspaces.move_workspace(workspace_id, target_workspace_id, after_target),
+            cx,
+        )
+    }
+
+    fn move_workspace_into_group_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        workspace_id: &str,
+        group_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_workspaces_on_host(
+            host_id,
+            |workspaces| workspaces.move_workspace_into_group(workspace_id, group_id),
+            cx,
+        )
+    }
+
+    fn move_workspace_to_top_level_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        workspace_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_workspaces_on_host(
+            host_id,
+            |workspaces| workspaces.move_workspace_to_top_level(workspace_id),
+            cx,
+        )
+    }
+
+    /// Reorder one workspace's session rows without moving panes in the
+    /// terminal split layout. The pane ids are persisted on the workspace, so
+    /// the order survives workspace switches and restarts.
+    fn move_sidebar_session(
+        &mut self,
+        workspace_id: &str,
+        pane_id: &str,
+        target_pane_id: &str,
+        after_target: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut ids: Vec<String> = self
+            .session_sidebar_rows(cx)
+            .into_iter()
+            .filter(|item| item.workspace_id.as_deref() == Some(workspace_id))
+            .filter_map(|item| item.pane_id)
+            .collect();
+        if !move_id_order(&mut ids, pane_id, target_pane_id, after_target) {
+            return false;
+        }
+        self.update_workspaces_on_host(
+            None,
+            |workspaces| workspaces.set_session_order(workspace_id, ids),
+            cx,
+        )
+    }
+
+    fn move_group_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        group_id: &str,
+        target_group_id: &str,
+        after_target: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.update_workspaces_on_host(
+            host_id,
+            |workspaces| workspaces.move_group(group_id, target_group_id, after_target),
+            cx,
+        )
+    }
+
+    fn toggle_group_collapsed_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        group_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(collapsed) = self
+            .workspaces_on_host(host_id)
+            .and_then(|workspaces| workspaces.group(group_id))
+            .map(|group| group.collapsed)
+        else {
+            return false;
+        };
+        self.update_workspaces_on_host(
+            host_id,
+            |workspaces| workspaces.set_group_collapsed(group_id, !collapsed),
+            cx,
+        )
+    }
+
+    fn fallback_sidebar_drop_after(
+        &self,
+        drag: &SidebarRowDrag,
+        target: &SidebarRowTarget,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match (drag, target) {
+            (
+                SidebarRowDrag::Workspace {
+                    host,
+                    id: workspace_id,
+                    ..
+                },
+                SidebarRowTarget::Workspace {
+                    host: target_host,
+                    id: target_id,
+                },
+            ) if host == target_host => {
+                let Some(workspaces) = self.workspaces_on_host(host.as_deref()) else {
+                    return false;
+                };
+                let source = workspaces
+                    .workspaces()
+                    .iter()
+                    .position(|workspace| &workspace.id == workspace_id);
+                let target = workspaces
+                    .workspaces()
+                    .iter()
+                    .position(|workspace| &workspace.id == target_id);
+                sidebar_drag_prefers_after(source, target)
+            }
+            (
+                SidebarRowDrag::Group {
+                    host, id: group_id, ..
+                },
+                SidebarRowTarget::Group {
+                    host: target_host,
+                    id: target_id,
+                },
+            ) if host == target_host => {
+                let Some(workspaces) = self.workspaces_on_host(host.as_deref()) else {
+                    return false;
+                };
+                let group_ids: Vec<&str> = workspaces
+                    .sidebar_nodes()
+                    .iter()
+                    .filter_map(|node| match node {
+                        SidebarNode::Group { id } => Some(id.as_str()),
+                        SidebarNode::Workspace { .. } => None,
+                    })
+                    .collect();
+                let source = group_ids.iter().position(|id| *id == group_id);
+                let target = group_ids.iter().position(|id| *id == target_id);
+                sidebar_drag_prefers_after(source, target)
+            }
+            (
+                SidebarRowDrag::Session {
+                    workspace_id,
+                    pane_id,
+                    ..
+                },
+                SidebarRowTarget::Session {
+                    workspace_id: target_workspace,
+                    pane_id: target_pane,
+                },
+            ) if workspace_id == target_workspace => {
+                let sessions = self.session_sidebar_rows(cx);
+                let source = sessions.iter().position(|item| {
+                    item.workspace_id.as_ref() == Some(workspace_id)
+                        && item.pane_id.as_ref() == Some(pane_id)
+                });
+                let target = sessions.iter().position(|item| {
+                    item.workspace_id.as_ref() == Some(target_workspace)
+                        && item.pane_id.as_ref() == Some(target_pane)
+                });
+                sidebar_drag_prefers_after(source, target)
+            }
+            _ => false,
+        }
+    }
+
+    fn drop_sidebar_row(
+        &mut self,
+        drag: &SidebarRowDrag,
+        target: &SidebarRowTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let preview = self.sidebar_drop_target.take();
+        match (drag, target) {
+            (
+                SidebarRowDrag::Workspace { host, id, .. },
+                SidebarRowTarget::Workspace {
+                    host: target_host,
+                    id: target_id,
+                },
+            ) if host == target_host => {
+                let after_target = match preview {
+                    Some(SidebarDropTarget::Workspace {
+                        host: preview_host,
+                        id: preview_id,
+                        after_target,
+                    }) if &preview_host == host && &preview_id == target_id => after_target,
+                    _ => self.fallback_sidebar_drop_after(drag, target, cx),
+                };
+                self.move_workspace_on_host(host.as_deref(), id, target_id, after_target, cx);
+            }
+            (
+                SidebarRowDrag::Workspace { host, id, .. },
+                SidebarRowTarget::Group {
+                    host: target_host,
+                    id: group_id,
+                },
+            ) if host == target_host => {
+                self.move_workspace_into_group_on_host(host.as_deref(), id, group_id, cx);
+            }
+            (
+                SidebarRowDrag::Group { host, id, .. },
+                SidebarRowTarget::Group {
+                    host: target_host,
+                    id: target_id,
+                },
+            ) if host == target_host => {
+                let after_target = match preview {
+                    Some(SidebarDropTarget::GroupOrder {
+                        host: preview_host,
+                        id: preview_id,
+                        after_target,
+                    }) if &preview_host == host && &preview_id == target_id => after_target,
+                    _ => self.fallback_sidebar_drop_after(drag, target, cx),
+                };
+                self.move_group_on_host(host.as_deref(), id, target_id, after_target, cx);
+            }
+            (
+                SidebarRowDrag::Session {
+                    workspace_id,
+                    pane_id,
+                    ..
+                },
+                SidebarRowTarget::Session {
+                    workspace_id: target_workspace,
+                    pane_id: target_pane,
+                },
+            ) if workspace_id == target_workspace => {
+                let after_target = match preview {
+                    Some(SidebarDropTarget::Session {
+                        workspace_id: preview_workspace,
+                        pane_id: preview_pane,
+                        after_target,
+                    }) if &preview_workspace == workspace_id && &preview_pane == target_pane => {
+                        after_target
+                    }
+                    _ => self.fallback_sidebar_drop_after(drag, target, cx),
+                };
+                self.move_sidebar_session(workspace_id, pane_id, target_pane, after_target, cx);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn open_add_workspace_in_group(
+        &mut self,
+        group_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_workspace_group = Some(group_id.to_string());
+        self.open_add_workspace(window, cx);
+    }
+
+    fn request_remove_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = self
+            .workspaces
+            .workspaces()
             .iter()
-            .filter_map(|row| match row {
-                GitTreeRow::Dir { path_prefix, .. } => Some(path_prefix.as_str()),
-                GitTreeRow::File { .. } => None,
+            .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+            .count();
+        if visible <= 1 {
+            window.push_notification(Notification::error(tr("至少保留一个工作区")), cx);
+            return;
+        }
+        let Some(name) = self
+            .workspaces
+            .get(id)
+            .map(|workspace| workspace.name.clone())
+        else {
+            return;
+        };
+        // A background workspace keeps its live buffers in `spaces`, so the
+        // guard covers every open editor, not only the visible tab.
+        if self
+            .spaces
+            .get(id)
+            .is_some_and(|space| space.panes.values().any(|pane| pane.is_dirty(cx)))
+        {
+            window.push_notification(
+                Notification::error(tr("工作区还有未保存的更改，请先保存或关闭")),
+                cx,
+            );
+            return;
+        }
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let this = cx.entity().downgrade();
+        let id_owned = id.to_string();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let weak = this.clone();
+            let id = id_owned.clone();
+            dialog
+                .title(tr("删除工作区"))
+                .w(px(460.0))
+                .child(
+                    Label::new(tr_args(
+                        "从侧栏删除「{name}」？磁盘上的文件不会被删除。",
+                        &[("name", name.clone())],
+                    ))
+                    .text_sm(),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("v1-ws-delete-cancel")
+                                .label(tr("取消"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("v1-ws-delete-confirm")
+                                .danger()
+                                .label(tr("删除"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let weak = weak.clone();
+                                    let id = id.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.remove_workspace_now(&id, window, cx);
+                                        });
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn remove_workspace_now(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let was_active = self.active_ws == id;
+        if self.workspaces.remove(id).is_none() {
+            return;
+        }
+        self.spaces.remove(id);
+        self.layouts.workspaces.remove(id);
+        self.removed_layouts.push(id.to_string());
+        self.save_workspaces();
+        if was_active {
+            let next = self
+                .workspaces
+                .workspaces()
+                .iter()
+                .find(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+                .map(|workspace| workspace.id.clone());
+            if let Some(next) = next {
+                self.activate_workspace(&next, window, cx);
+            }
+        }
+        self.persist_layouts(cx);
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    /// Hand one workspace to a new window without restarting its shells: the
+    /// live `Space` entities (and its dirty buffers) move to the new window,
+    /// which adopts it as the active workspace.
+    fn pop_out_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = self
+            .workspaces
+            .workspaces()
+            .iter()
+            .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+            .count();
+        if visible <= 1 {
+            window.push_notification(Notification::error(tr("至少保留一个工作区")), cx);
+            return;
+        }
+        self.ensure_space(id, window, cx);
+        // The new window reads layouts from disk; write the current
+        // arrangement first so it inherits the live split.
+        self.persist_layouts(cx);
+        let Some(space) = self.spaces.remove(id) else {
+            return;
+        };
+        let mut handed = self.workspaces.clone();
+        if !handed.activate(id) {
+            self.spaces.insert(id.to_string(), space);
+            return;
+        }
+        // One shared workspace file: the old window only hides the row and
+        // leaves the entry in place, so the new window's first write cannot
+        // race with a removal here. The moved window shows just this row.
+        let hidden_in_new: HashSet<String> = handed
+            .workspaces()
+            .iter()
+            .filter(|workspace| workspace.id != id)
+            .map(|workspace| workspace.id.clone())
+            .collect();
+        let layouts = LayoutStore::load(&self.layouts_path);
+        let remote = self.remote.clone();
+        let workspaces_path = self.workspaces_path.clone();
+        let layouts_path = self.layouts_path.clone();
+        let space_id = id.to_string();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(
+                    px(prefs::DEFAULT_WINDOW_SIZE.0),
+                    px(prefs::DEFAULT_WINDOW_SIZE.1),
+                ),
+                cx,
+            ))),
+            window_min_size: Some(size(
+                px(prefs::MIN_WINDOW_SIZE.0),
+                px(prefs::MIN_WINDOW_SIZE.1),
+            )),
+            ..TitleBar::window_options()
+        };
+        // Keep the space recoverable if the platform refuses the new window.
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(space)));
+        let slot_for_window = slot.clone();
+        let handle = gpui_kit::open_window(options, cx, move |window, cx| {
+            let space = slot_for_window
+                .borrow_mut()
+                .take()
+                .expect("the handover space is moved once");
+            cx.new(|cx| {
+                DeckApp::new_handover(
+                    window,
+                    cx,
+                    handed,
+                    layouts,
+                    workspaces_path,
+                    layouts_path,
+                    remote,
+                    hidden_in_new,
+                    space,
+                    space_id,
+                )
+            })
+        });
+        match handle {
+            Ok((handle, _)) => {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                self.hidden_workspaces.insert(id.to_string());
+                if self.active_ws == id {
+                    let next = self
+                        .workspaces
+                        .workspaces()
+                        .iter()
+                        .find(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+                        .map(|workspace| workspace.id.clone());
+                    if let Some(next) = next {
+                        self.activate_workspace(&next, window, cx);
+                    }
+                }
+                self.persist_layouts(cx);
+                self.refresh_tool_panels(cx);
+                cx.notify();
+            }
+            Err(_error) => {
+                if let Some(space) = slot.borrow_mut().take() {
+                    self.spaces.insert(id.to_string(), space);
+                }
+                window.push_notification(
+                    Notification::error(tr("无法打开新窗口，工作区保留在当前窗口")),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// Re-create the per-entity subscriptions a moved `Space` used to have in
+    /// the old window's context. The entities themselves are untouched.
+    fn resubscribe_space(
+        space: &mut Space,
+        ws_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = ws_id.to_string();
+        let sub = cx.subscribe_in(
+            &space.files.tree,
+            window,
+            move |this, _tree, event: &TreeEvent, window, cx| {
+                this.on_tree_event(&id, event, window, cx);
+            },
+        );
+        space.files._sub = Some(sub);
+        let terminals: Vec<(String, Entity<TerminalPane>)> = space
+            .panes
+            .iter()
+            .filter_map(|(pane_id, pane)| {
+                pane.terminal()
+                    .map(|terminal| (pane_id.clone(), terminal.clone()))
             })
             .collect();
-        assert_eq!(
-            directory_prefixes,
-            vec![
-                "apps/",
-                "apps/desktop/",
-                "apps/desktop/src/",
-                "apps/desktop/src/ui/",
-            ]
-        );
-        assert_eq!(
-            tree_labels(&rows),
-            vec![
-                "dir apps (2)",
-                "  dir desktop (2)",
-                "    dir src (2)",
-                "      dir ui (1)",
-                "        file text_field.rs",
-                "      file app.rs",
-                "file Cargo.toml",
-            ]
-        );
-
-        let collapsed = HashSet::from(["changed:apps/desktop/src".to_string()]);
-        let rows = git_tree_rows(&refs, "changed", &collapsed);
-        assert_eq!(
-            tree_labels(&rows),
-            vec![
-                "dir apps (2)",
-                "  dir desktop (2)",
-                "    dir src (2) [x]",
-                "file Cargo.toml",
-            ]
-        );
-    }
-
-    #[test]
-    fn git_directory_action_selects_only_descendants() {
-        let paths = vec![
-            "apps/desktop/src/app.rs".to_string(),
-            "apps/desktop/src/ui/text_field.rs".to_string(),
-            "apps/desktop/src2/not_a_child.rs".to_string(),
-            "Cargo.toml".to_string(),
-        ];
-
-        assert_eq!(
-            git_paths_under_directory(&paths, "apps/desktop/src/"),
-            vec![
-                "apps/desktop/src/app.rs".to_string(),
-                "apps/desktop/src/ui/text_field.rs".to_string(),
-            ]
-        );
-        assert_eq!(
-            git_paths_under_directory(&paths, "apps/desktop/src/ui/"),
-            vec!["apps/desktop/src/ui/text_field.rs".to_string()]
-        );
-    }
-
-    #[test]
-    fn selection_range_is_ordered_and_empty_until_the_caret_moves() {
-        let mut file = test_file("abcdef");
-        file.cursor = 5;
-        file.selection_anchor = Some(2);
-        assert_eq!(file.selection_range(), Some(2..5));
-
-        file.cursor = 2;
-        file.selection_anchor = Some(5);
-        assert_eq!(file.selection_range(), Some(2..5));
-
-        file.selection_anchor = Some(2);
-        assert_eq!(file.selection_range(), None);
-
-        file.selection_anchor = None;
-        assert_eq!(file.selection_range(), None);
-    }
-
-    #[test]
-    fn replacing_text_clears_the_selection() {
-        let mut file = test_file("one two");
-        file.cursor = 3;
-        file.selection_anchor = Some(0);
-        replace_editor_text(&mut file, 0..3, "ONE", true);
-        assert_eq!(file.text, "ONE two");
-        assert_eq!(file.cursor, 3);
-        assert_eq!(file.selection_anchor, None);
-    }
-
-    #[test]
-    fn hex_colours_never_slice_through_a_character() {
-        assert_eq!(parse_hex_color("#abc"), Some(0x00aa_bbcc));
-        assert_eq!(parse_hex_color("#112233"), Some(0x0011_2233));
-        assert_eq!(parse_hex_color("#11223344"), Some(0x0011_2233));
-        assert_eq!(parse_hex_color("#"), None);
-        // Three bytes that are one CJK character: slicing `[0..1]` panicked.
-        assert_eq!(parse_hex_color("#中"), None);
-        assert_eq!(parse_hex_color("#中文"), None);
-        assert_eq!(parse_hex_color("not-a-colour"), None);
-    }
-
-    fn test_file(text: &str) -> OpenFile {
-        OpenFile {
-            id: next_open_file_id(),
-            path: "test.txt".to_string(),
-            abs_path: PathBuf::from("test.txt"),
-            eol: LineEnding::detect(text.as_bytes()),
-            encoding: TextEncoding::Utf8,
-            text: text.to_string(),
-            original: text.to_string(),
-            dirty: false,
-            etag: String::new(),
-            mtime: 0,
-            size: text.len() as u64,
-            language: "text".to_string(),
-            binary: false,
-            image: false,
-            image_limit: None,
-            truncated: false,
-            read_only: false,
-            cursor: text.len(),
-            selection_anchor: None,
-            error: None,
-            conflict: None,
-            remote: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
-            version: 0,
-            preview: false,
-            tab_preview: false,
-            external_change: None,
-            orphan: false,
-            image_zoom: None,
-            image_pan: Point::default(),
-            diff: None,
-            save_path: None,
-            saving: false,
-            close_after_save: false,
+        for (pane_id, terminal) in terminals {
+            Self::add_terminal_item(space, pane_id, terminal, window, cx);
+        }
+        let editors: Vec<(String, Entity<EditorPane>)> = space
+            .panes
+            .iter()
+            .filter_map(|(pane_id, pane)| {
+                pane.editor()
+                    .map(|editor| (pane_id.clone(), editor.clone()))
+            })
+            .collect();
+        for (pane_id, editor) in editors {
+            Self::install_editor(space, pane_id, editor, window, cx);
+        }
+        let diffs: Vec<(String, Entity<DiffPane>)> = space
+            .panes
+            .iter()
+            .filter_map(|(pane_id, pane)| pane.diff().map(|diff| (pane_id.clone(), diff.clone())))
+            .collect();
+        for (pane_id, diff) in diffs {
+            Self::install_diff(space, pane_id, diff, window, cx);
         }
     }
 
-    /// Feed a composition the way Windows does: every keystroke replaces the
-    /// marked range, then the result arrives as a plain replacement.
-    fn compose(file: &mut OpenFile, steps: &[&str], result: &str) {
-        let mut marked: Option<Range<usize>> = None;
-        for step in steps {
-            let record_history = marked.is_none();
-            let range = marked.unwrap_or(file.cursor..file.cursor);
-            let replaced = replace_editor_text(file, range, step, record_history);
-            marked = Some(replaced);
-        }
-        replace_editor_text(file, marked.unwrap(), result, false);
-    }
+    // -- tabs ------------------------------------------------------------
 
-    #[test]
-    fn ime_composition_undoes_as_one_step() {
-        let mut file = test_file("abc");
-        compose(&mut file, &["z", "zh", "zho", "zhong", "zhongwen"], "中文");
-        assert_eq!(file.text, "abc中文");
-        assert_eq!(file.undo.len(), 1, "one undo step per committed word");
-
-        undo_edit(&mut file);
-        assert_eq!(file.text, "abc", "Ctrl+Z drops the word, not the pinyin");
-        undo_edit(&mut file);
-        assert_eq!(file.text, "abc", "history is exhausted");
-    }
-
-    #[test]
-    fn an_ime_mark_from_another_buffer_state_is_ignored() {
-        let mut file = test_file("abc");
-        let mark = EditorImeMark::new(&file, 1..3);
-        assert_eq!(mark.range_in(&file), Some(1..3));
-
-        // An edit between composition updates moves the version, so the range
-        // no longer describes the text at those offsets.
-        file.touch();
-        assert_eq!(mark.range_in(&file), None);
-
-        // A tab switch is a different `OpenFile`; a mark must never leak into
-        // it even when the version numbers happen to match.
-        let other = test_file("xyz");
-        let mark = EditorImeMark::new(&file, 0..1);
-        assert_eq!(mark.range_in(&other), None);
-        assert_eq!(mark.range_in(&file), Some(0..1));
-    }
-
-    #[test]
-    fn cancelled_composition_leaves_no_undo_step() {
-        let mut file = test_file("abc");
-        let cursor = file.cursor;
-        let marked = replace_editor_text(&mut file, cursor..cursor, "zhong", true);
-        assert_eq!(file.undo.len(), 1);
-        // Escape cancels the composition: the marked text is replaced by "".
-        replace_editor_text(&mut file, marked, "", false);
-        assert_eq!(file.text, "abc");
-        assert!(file.undo.is_empty(), "stale snapshot would break Ctrl+Z");
-
-        compose(&mut file, &["hao"], "好");
-        undo_edit(&mut file);
-        assert_eq!(file.text, "abc");
-    }
-
-    fn nav_at(path: &str, line: usize, column: usize) -> NavPosition {
-        NavPosition {
-            path: path.to_string(),
-            line,
-            column,
+    /// Ask for a terminal tab name before creating it. The lowest free number
+    /// is preselected, so Enter keeps the familiar numbered-title behavior.
+    fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_title = self
+            .current_space()
+            .map(|space| {
+                next_numbered_title(space.layout.tabs.iter().map(|tab| tab.title.as_str()))
+            })
+            .unwrap_or_else(|| "1".to_string());
+        self.open_prompt(
+            PromptKind::NewTab,
+            tr("新建终端标签页"),
+            tr("标签名称"),
+            default_title,
+            window,
+            cx,
+        );
+        if let Some(prompt) = &self.prompt {
+            prompt
+                .input
+                .update(cx, |state, cx| state.select_all(window, cx));
         }
     }
 
-    #[test]
-    fn tab_indicator_ranks_attention_over_finished_over_working() {
-        use crate::ui::motion::StatusMotion;
-        use shell::tab_indicator;
-
-        let steady = StatusMotion::Steady;
-        let working = StatusMotion::WORKING;
-        assert_eq!(
-            tab_indicator(false, false, false, false, 1, 0),
-            (theme::Tone::Muted, steady),
-            "a quiet, agentless tab uses the muted marker"
-        );
-        assert_eq!(
-            tab_indicator(false, true, true, false, 1, 0),
-            (theme::Tone::Warn, working),
-            "work is the one blinking state"
-        );
-        assert_eq!(
-            tab_indicator(false, true, false, false, 1, 0),
-            (theme::Tone::Warn, steady),
-            "thinking is yellow but steady, like the session row"
-        );
-        assert_eq!(
-            tab_indicator(true, true, true, false, 2, 0),
-            (theme::Tone::Danger, steady),
-            "attention outranks work and must stay steady"
-        );
-        assert_eq!(
-            tab_indicator(false, false, false, true, 1, 0),
-            (theme::Tone::Success, steady),
-            "a finished unread result is green and steady"
-        );
-        assert_eq!(
-            tab_indicator(false, true, true, true, 2, 0),
-            (theme::Tone::Success, steady),
-            "a finished result outranks a working sibling and must stay steady"
-        );
-        assert_eq!(
-            tab_indicator(false, false, false, false, 1, 1),
-            (theme::Tone::Danger, steady),
-            "a tab whose panes all exited is red"
-        );
-        assert_eq!(
-            tab_indicator(false, false, false, false, 0, 0),
-            (theme::Tone::Muted, steady),
-            "a tab with no panes uses the muted marker"
-        );
-        assert!(
-            status_blinks(SessionStatus::Working) && !status_blinks(SessionStatus::Thinking),
-            "only Work blinks; Thinking is a steady yellow"
-        );
-    }
-
-    #[test]
-    fn the_workspace_dot_colour_is_opaque() {
-        // `Tone` is 0xRRGGBB. The workspace/session indicators resolve it with
-        // `rgba` here (which is `rgb`); using gpui's `rgba` would read blue as
-        // alpha and turn every dot translucent teal.
-        let hex = crate::theme::snapshot().tone(theme::Tone::Success);
-        let colour = rgba(hex);
-        assert_eq!(colour.a, 1.0);
-        assert_eq!((colour.r * 255.0).round() as u32, (hex >> 16) & 0xff);
-        assert_eq!((colour.g * 255.0).round() as u32, (hex >> 8) & 0xff);
-        assert_eq!((colour.b * 255.0).round() as u32, hex & 0xff);
-    }
-
-    #[test]
-    fn workspace_status_aggregation_prefers_the_worst_status() {
-        let mut tally = StatusTally::default();
-        tally.add(SessionStatus::Working);
-        tally.add(SessionStatus::Thinking);
-        assert_eq!(tally.working, 2);
-        assert_eq!(tally.tone(), theme::Tone::Warn);
-        assert_eq!(tally.attention(), 0);
-
-        tally.add(SessionStatus::Waiting);
-        assert_eq!(tally.tone(), theme::Tone::Danger);
-        assert_eq!(tally.attention(), 1);
-
-        // A blocked agent outranks waiting, and error outranks both.
-        tally.add(SessionStatus::Blocked);
-        assert_eq!(tally.tone(), theme::Tone::Danger);
-        assert_eq!(tally.attention(), 2);
-        tally.add(SessionStatus::Error);
-        assert_eq!(tally.tone(), theme::Tone::Danger);
-        assert_eq!(tally.attention(), 3);
-        assert_eq!(tally.total, 5);
-
-        // Starting, idle and exited are counted but never raise a bucket.
-        let mut quiet = StatusTally::default();
-        quiet.add(SessionStatus::Starting);
-        quiet.add(SessionStatus::Idle);
-        quiet.add(SessionStatus::Exited);
-        assert_eq!(quiet.total, 3);
-        assert_eq!(quiet.attention(), 0);
-        assert_eq!(quiet.working, 0);
-        assert_eq!(quiet.finished, 0);
-        assert_eq!(quiet.tone(), theme::Tone::Muted);
-
-        let mut thinking = StatusTally::default();
-        thinking.add(SessionStatus::Thinking);
-        assert_eq!(thinking.tone(), theme::Tone::Warn);
-
-        // A finished, unread agent is green and outranks a working sibling:
-        // the result is waiting to be read, while working needs nothing from
-        // the user yet. Red attention still wins.
-        let mut finished = StatusTally::default();
-        finished.add(SessionStatus::Idle);
-        finished.add_finished();
-        assert_eq!(finished.finished, 1);
-        assert_eq!(finished.tone(), theme::Tone::Success);
-        finished.add(SessionStatus::Working);
-        assert_eq!(finished.tone(), theme::Tone::Success);
-        assert_eq!(finished.working, 1);
-        finished.add(SessionStatus::Blocked);
-        assert_eq!(finished.tone(), theme::Tone::Danger);
-    }
-
-    #[test]
-    fn session_status_colours_follow_herdr_semantics() {
-        assert_eq!(
-            session_status_tone(SessionStatus::Working, false),
-            theme::Tone::Warn
-        );
-        assert_eq!(
-            session_status_tone(SessionStatus::Thinking, false),
-            theme::Tone::Warn
-        );
-        assert_eq!(
-            session_status_tone(SessionStatus::Waiting, false),
-            theme::Tone::Danger
-        );
-        assert_eq!(
-            session_status_tone(SessionStatus::Blocked, false),
-            theme::Tone::Danger
-        );
-        assert_eq!(
-            session_status_tone(SessionStatus::Error, false),
-            theme::Tone::Danger
-        );
-        assert_eq!(
-            session_status_tone(SessionStatus::Idle, false),
-            theme::Tone::Muted
-        );
-        assert_eq!(
-            session_status_tone(SessionStatus::Idle, true),
-            theme::Tone::Success
-        );
-        assert_eq!(
-            session_status_tone(SessionStatus::Starting, false),
-            theme::Tone::Muted
-        );
-        assert_eq!(
-            session_status_tone(SessionStatus::Exited, false),
-            theme::Tone::Muted
-        );
-    }
-
-    #[test]
-    fn only_the_working_indicator_blinks() {
-        assert!(status_blinks(SessionStatus::Working));
-        for status in [
-            SessionStatus::Starting,
-            SessionStatus::Unknown,
-            SessionStatus::Thinking,
-            SessionStatus::Waiting,
-            SessionStatus::Blocked,
-            SessionStatus::Idle,
-            SessionStatus::Exited,
-            SessionStatus::Error,
-        ] {
-            assert!(!status_blinks(status), "{status:?} must stay static");
-        }
-    }
-
-    #[test]
-    fn red_attention_suppresses_a_mixed_tab_blink() {
-        assert!(!tab_indicator_blinks(true, true));
-        assert!(!tab_indicator_blinks(true, false));
-        assert!(tab_indicator_blinks(false, true));
-        assert!(!tab_indicator_blinks(false, false));
-    }
-
-    #[test]
-    fn navigation_shortcut_matches_alt_arrows() {
-        let alt = gpui::Modifiers {
-            alt: true,
-            ..Default::default()
+    /// Create the terminal pane and tab. User-initiated creation supplies a
+    /// name; automatic workspace recovery passes `None` for a numbered title.
+    fn create_terminal_tab(
+        &mut self,
+        title: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane_id = self.fresh_id('p');
+        let tab_id = self.fresh_id('t');
+        let pending = self.pending_session.take();
+        let remote = self.remote.clone();
+        let Some(space) = self.current_space_mut() else {
+            return;
         };
-        let keystroke = |modifiers: gpui::Modifiers, key: &str| gpui::Keystroke {
-            modifiers,
-            key: key.to_string(),
-            key_char: None,
+        if let Some(config) = remote.map(|remote| (remote.config, remote.home)) {
+            let start = space.remote_root.clone().filter(|root| root != &config.1);
+            Self::install_remote_terminal(
+                space,
+                pane_id.clone(),
+                config.0,
+                start,
+                pending,
+                window,
+                cx,
+            );
+        } else {
+            if let Some(session) = pending {
+                session.terminal.kill();
+            }
+            let cwd = space.root.clone();
+            Self::install_local_terminal(space, pane_id.clone(), cwd, window, cx);
+        }
+        let title = title
+            .map(|title| title.trim().to_string())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| {
+                next_numbered_title(space.layout.tabs.iter().map(|tab| tab.title.as_str()))
+            });
+        let tab = TabLayout::new(tab_id, title, pane_id);
+        space.insert_tab_after_same_kind(tab, PaneKindTag::Terminal);
+        self.focus_active_tab(window, cx);
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    /// Put a newly installed file pane in the workspace's preview tab, or in a
+    /// new pin-able tab when preview tabs are disabled or unavailable.
+    fn place_file_tab(
+        &mut self,
+        ws_id: &str,
+        title: String,
+        pane_id: String,
+        kind: PaneKindTag,
+        cx: &App,
+    ) -> bool {
+        let preview_enabled = cx.global::<Prefs>().preview_tabs;
+        let preview_tab_id = self.spaces.get(ws_id).and_then(|space| {
+            preview_enabled
+                .then(|| space.reusable_preview_tab_id(cx))
+                .flatten()
+        });
+        if let Some(tab_id) = preview_tab_id {
+            if let Some(space) = self.spaces.get_mut(ws_id) {
+                if space.replace_preview_file_pane(&tab_id, &pane_id, &title) {
+                    return true;
+                }
+            }
+        }
+
+        let tab_id = self.fresh_id('t');
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return false;
         };
-        assert!(chord_matches("Alt+Left", &keystroke(alt, "left")));
-        assert!(chord_matches("Alt+Right", &keystroke(alt, "right")));
-        // Plain arrows stay with the editor; Ctrl+Alt+Left is not the chord.
-        assert!(!chord_matches(
-            "Alt+Left",
-            &keystroke(Default::default(), "left")
-        ));
-        assert!(!chord_matches(
-            "Alt+Left",
-            &keystroke(
-                gpui::Modifiers {
-                    control: true,
-                    ..alt
+        if !preview_enabled {
+            space.preview_tab_id = None;
+        }
+        if !space.insert_tab_after_same_kind(TabLayout::new(tab_id.clone(), title, pane_id), kind) {
+            return false;
+        }
+        if preview_enabled {
+            space.preview_tab_id = Some(tab_id);
+        }
+        true
+    }
+
+    fn fresh_id(&self, prefix: char) -> String {
+        let mut serial = LAYOUT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        loop {
+            let id = format!("{prefix}{now:x}_{serial:x}");
+            let occupied = self.spaces.values().any(|space| {
+                space.layout.tabs.iter().any(|tab| {
+                    tab.id == id
+                        || tab.contains(&id)
+                        || tab.split_ids().into_iter().any(|split| split == id)
+                })
+            });
+            if !occupied {
+                return id;
+            }
+            serial = LAYOUT_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn install_local_terminal(
+        space: &mut Space,
+        pane_id: String,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalPane> {
+        let palette = terminal_palette(cx);
+        let font_size = px(prefs::terminal_size(cx));
+        let pane = cx.new(|cx| TerminalPane::new(cx, cwd, font_size, palette));
+        Self::add_terminal_item(space, pane_id, pane.clone(), window, cx);
+        pane
+    }
+
+    /// A remote pane. `session` is the window's first connection on startup;
+    /// every later tab opens its own.
+    fn install_remote_terminal(
+        space: &mut Space,
+        pane_id: String,
+        config: SshConfig,
+        start_dir: Option<String>,
+        session: Option<SshSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalPane> {
+        let palette = terminal_palette(cx);
+        let font_size = px(prefs::terminal_size(cx));
+        let pane = cx.new(|cx| match session {
+            Some(session) => TerminalPane::from_remote_session(
+                cx, config, start_dir, session, font_size, palette,
+            ),
+            None => TerminalPane::new_remote(cx, config, start_dir, font_size, palette),
+        });
+        Self::add_terminal_item(space, pane_id, pane.clone(), window, cx);
+        pane
+    }
+
+    fn add_terminal_item(
+        space: &mut Space,
+        pane_id: String,
+        pane: Entity<TerminalPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane_for_activation = pane_id.clone();
+        let sub = cx.subscribe_in(
+            &pane,
+            window,
+            move |this, _pane, event: &PaneEvent, window, cx| match event {
+                PaneEvent::Changed => cx.notify(),
+                PaneEvent::Zoom(step) => {
+                    let step = *step as f32;
+                    cx.defer_in(window, move |this, _window, cx| {
+                        this.zoom_terminal(step, cx);
+                    });
+                }
+                PaneEvent::Activated => {
+                    let pane_id = pane_for_activation.clone();
+                    cx.defer_in(window, move |this, window, cx| {
+                        let tab_id = this
+                            .current_space()
+                            .and_then(|space| space.layout.pane_tab(&pane_id))
+                            .map(|tab| tab.id.clone());
+                        if let Some(tab_id) = tab_id {
+                            this.activate_pane(&tab_id, &pane_id, window, cx);
+                        }
+                    });
+                }
+                // A turn finished somewhere the user is not looking. A
+                // visible pane is acknowledged by the visibility sync and by
+                // the pane itself, so it never notifies.
+                PaneEvent::Finished { agent } => {
+                    // Notify only when the result is not in front of the
+                    // user: a background tab, a hidden workspace or an
+                    // inactive window.
+                    let looking =
+                        this.pane_is_visible(&pane_for_activation) && window.is_window_active();
+                    if !looking && cx.global::<Prefs>().agent_notifications {
+                        window.push_notification(
+                            Notification::info(tr_args(
+                                "{agent} 已完成",
+                                &[("agent", agent.to_string())],
+                            )),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+            },
+        );
+        space.panes.insert(
+            pane_id,
+            PaneItem {
+                kind: PaneKind::Terminal(pane),
+                _sub: Some(sub),
+            },
+        );
+    }
+
+    fn install_editor(
+        space: &mut Space,
+        pane_id: String,
+        editor: Entity<EditorPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.subscribe_in(
+            &editor,
+            window,
+            |this, editor, event: &EditorEvent, window, cx| {
+                match event {
+                    EditorEvent::Saved => {
+                        this.refresh_git(cx);
+                        // The close dialog asked for this save; the tab closes
+                        // only now that the write actually landed.
+                        let waiting = this
+                            .pending_close
+                            .as_ref()
+                            .is_some_and(|pending| pending.entity_id() == editor.entity_id());
+                        if waiting {
+                            this.pending_close = None;
+                            let editor = editor.clone();
+                            cx.defer_in(window, move |this, window, cx| {
+                                this.close_editor_tab(&editor, window, cx);
+                            });
+                        }
+                    }
+                    EditorEvent::SaveFailed => {
+                        if this
+                            .pending_close
+                            .as_ref()
+                            .is_some_and(|pending| pending.entity_id() == editor.entity_id())
+                        {
+                            this.pending_close = None;
+                        }
+                    }
+                    EditorEvent::Changed => {}
+                }
+                cx.notify();
+            },
+        );
+        space.panes.insert(
+            pane_id,
+            PaneItem {
+                kind: PaneKind::Editor(editor),
+                _sub: Some(sub),
+            },
+        );
+    }
+
+    /// The diff tab is read-only: the kit component owns all interaction, so
+    /// the pane needs no event subscription of its own.
+    fn install_diff(
+        space: &mut Space,
+        pane_id: String,
+        diff: Entity<DiffPane>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        space.panes.insert(
+            pane_id,
+            PaneItem {
+                kind: PaneKind::Diff(diff),
+                _sub: None,
+            },
+        );
+    }
+
+    fn restore_space_layout(
+        &mut self,
+        space: &mut Space,
+        stored: WorkspaceLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        space.layout = stored.layout;
+        let leaf_ids: Vec<String> = space
+            .layout
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.leaves().into_iter().map(str::to_string))
+            .collect();
+        let remote_config = self.remote_config().cloned();
+        for pane_id in leaf_ids {
+            let record = stored
+                .panes
+                .get(&pane_id)
+                .cloned()
+                .unwrap_or_else(|| PaneRecord::terminal(tr("终端"), space.root_display()));
+            master_record_restore(
+                space,
+                &pane_id,
+                record,
+                remote_config.clone(),
+                &mut self.pending_session,
+                window,
+                cx,
+            );
+        }
+        // Older 1.0 builds stored the shell name as the tab title. Treat a
+        // single terminal whose saved title still equals that shell name as
+        // unrenamed and migrate it to the 0.x numeric default. User names and
+        // file tabs are left untouched.
+        let legacy_shell_tabs: Vec<String> = space
+            .layout
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let leaves = tab.leaves();
+                let [pane_id] = leaves.as_slice() else {
+                    return None;
+                };
+                let shell_title = space
+                    .panes
+                    .get(*pane_id)
+                    .and_then(PaneItem::terminal)?
+                    .read(cx)
+                    .title();
+                (tab.title == shell_title).then(|| tab.id.clone())
+            })
+            .collect();
+        for tab_id in legacy_shell_tabs {
+            let title = next_numbered_title(space.layout.tabs.iter().map(|tab| tab.title.as_str()));
+            space.layout.rename_tab(&tab_id, title);
+        }
+        // The layout deserializer already normalized ids and active fields.
+        // A missing editor file falls back to a terminal so the saved split
+        // remains usable instead of becoming a hole.
+        if space.layout.tabs.iter().all(|tab| {
+            tab.leaves().iter().all(|pane_id| {
+                !space.panes.contains_key(*pane_id)
+                    && !space.pending_remote_panes.contains_key(*pane_id)
+            })
+        }) {
+            space.layout = Layout::new();
+            let pane_id = self.fresh_id('p');
+            if let Some(config) = self.remote_config().cloned() {
+                let start = space.remote_root.clone();
+                let session = self.pending_session.take();
+                Self::install_remote_terminal(
+                    space,
+                    pane_id.clone(),
+                    config,
+                    start,
+                    session,
+                    window,
+                    cx,
+                );
+            } else {
+                let cwd = space.root.clone();
+                Self::install_local_terminal(space, pane_id.clone(), cwd, window, cx);
+            }
+            let title = next_numbered_title(space.layout.tabs.iter().map(|tab| tab.title.as_str()));
+            space
+                .layout
+                .add_tab(TabLayout::new(self.fresh_id('t'), title, pane_id));
+        }
+    }
+
+    fn persist_layouts(&mut self, cx: &App) {
+        // A window that just handed its host to another window has no paths
+        // until the next host is installed.
+        if self.layouts_path.as_os_str().is_empty() {
+            return;
+        }
+        let mut workspaces = std::collections::BTreeMap::new();
+        for (id, space) in &self.spaces {
+            let mut panes = std::collections::BTreeMap::new();
+            for tab in &space.layout.tabs {
+                for pane_id in tab.leaves() {
+                    let Some(pane) = space.panes.get(pane_id) else {
+                        continue;
+                    };
+                    let record = match &pane.kind {
+                        PaneKind::Terminal(terminal) => PaneRecord::terminal(
+                            terminal.read(cx).title().to_string(),
+                            terminal.read(cx).cwd_display(),
+                        ),
+                        PaneKind::Editor(editor) => {
+                            let editor = editor.read(cx);
+                            if editor.is_external() {
+                                PaneRecord::external_editor(
+                                    editor.title().to_string(),
+                                    editor.path().to_string(),
+                                )
+                            } else {
+                                PaneRecord::editor(
+                                    editor.title().to_string(),
+                                    editor.path().to_string(),
+                                )
+                            }
+                        }
+                        PaneKind::Diff(diff) => {
+                            let diff = diff.read(cx);
+                            PaneRecord::diff(
+                                diff.title().to_string(),
+                                diff.path(),
+                                diff.staged(),
+                                diff.orig_path().map(str::to_string),
+                            )
+                        }
+                    };
+                    panes.insert(pane_id.to_string(), record);
+                }
+            }
+            workspaces.insert(
+                id.clone(),
+                WorkspaceLayout {
+                    layout: space.layout.clone(),
+                    panes,
                 },
-                "left"
-            )
-        ));
-    }
-
-    #[test]
-    fn navigation_history_walks_back_and_forward_across_files() {
-        let mut history = NavigationHistory::default();
-        let a = nav_at("a.rs", 0, 0);
-        let b = nav_at("b.rs", 3, 5);
-        let c = nav_at("c.rs", 7, 1);
-
-        history.note(Some(a.clone()), &b);
-        history.note(Some(b.clone()), &c);
-
-        assert_eq!(history.go_back(Some(c.clone())), Some(b.clone()));
-        assert_eq!(history.go_back(Some(b.clone())), Some(a.clone()));
-        assert_eq!(history.go_back(Some(a.clone())), None);
-
-        assert_eq!(history.go_forward(Some(a.clone())), Some(b.clone()));
-        assert_eq!(history.go_forward(Some(b.clone())), Some(c.clone()));
-        assert_eq!(history.go_forward(Some(c)), None);
-    }
-
-    #[test]
-    fn navigation_history_skips_no_op_jumps_and_stale_notes() {
-        let mut history = NavigationHistory::default();
-        let a = nav_at("a.rs", 2, 4);
-        let b = nav_at("b.rs", 0, 0);
-
-        // Jumping to where the caret already is is not a step.
-        history.note(Some(a.clone()), &a);
-        assert!(history.back.is_empty());
-
-        // The palette records the jump and open_path records it again.
-        history.note(Some(a.clone()), &b);
-        history.note(Some(a.clone()), &b);
-        assert_eq!(history.back.len(), 1);
-
-        // A new jump after going back drops the forward branch.
-        assert_eq!(history.go_back(Some(b.clone())), Some(a.clone()));
-        assert_eq!(history.forward.len(), 1);
-        let c = nav_at("c.rs", 9, 0);
-        history.note(Some(a.clone()), &c);
-        assert!(history.forward.is_empty());
-        assert_eq!(history.back.len(), 1);
-    }
-
-    #[test]
-    fn navigation_history_is_bounded() {
-        let mut history = NavigationHistory::default();
-        for line in 0..(NAV_HISTORY_LIMIT + 20) {
-            let from = nav_at("long.rs", line, 0);
-            history.note(Some(from), &nav_at("long.rs", line + 1, 0));
+            );
         }
-        assert_eq!(history.back.len(), NAV_HISTORY_LIMIT);
-        // The oldest entries were dropped, the newest jump is still there.
-        assert_eq!(
-            history.back.last(),
-            Some(&nav_at("long.rs", NAV_HISTORY_LIMIT + 19, 0))
-        );
+        self.layouts.update_open_workspaces(workspaces.clone());
+        self.layouts.sidebar.width = self.sidebar_width;
+        self.layouts.tool.width = self.tool_width;
+        self.layouts.tool.visible = self.tool_visible;
+        match self
+            .layouts
+            .save_merged(&self.layouts_path, &workspaces, &self.removed_layouts)
+        {
+            Ok(()) => self.removed_layouts.clear(),
+            Err(error) => log::warn!("1.0 layouts: save failed: {error}"),
+        }
     }
 
-    #[test]
-    fn image_fit_uses_the_tighter_axis_and_never_crops() {
-        // A landscape photo in a portrait-ish viewer is limited by width.
-        assert_eq!(image_fit_scale((800.0, 1000.0), (4000.0, 1000.0)), 0.2);
-        // A portrait image is limited by height.
-        assert_eq!(image_fit_scale((1000.0, 600.0), (1000.0, 3000.0)), 0.2);
-        // Both axes reach the border at the same time for a matching ratio.
-        assert_eq!(image_fit_scale((800.0, 600.0), (1600.0, 1200.0)), 0.5);
-        // Small images keep their native size instead of being upscaled.
-        assert_eq!(image_fit_scale((800.0, 600.0), (320.0, 240.0)), 1.0);
-        // Degenerate sizes are harmless.
-        assert_eq!(image_fit_scale((0.0, 600.0), (320.0, 240.0)), 1.0);
-        assert_eq!(image_fit_scale((800.0, 600.0), (0.0, 0.0)), 1.0);
-    }
-
-    #[test]
-    fn image_pan_cannot_expose_empty_space() {
-        // Content smaller than the viewer is always centred.
-        assert_eq!(
-            image_clamp_pan((50.0, -50.0), (400.0, 300.0), (800.0, 600.0)),
-            (0.0, 0.0)
-        );
-        // Content larger than the viewer can only move until its edge meets
-        // the viewer edge.
-        assert_eq!(
-            image_clamp_pan((1000.0, -1000.0), (1600.0, 1200.0), (800.0, 600.0)),
-            (400.0, -300.0)
-        );
-        // A single overflowing axis clamps independently of the other.
-        assert_eq!(
-            image_clamp_pan((1000.0, 1000.0), (1600.0, 300.0), (800.0, 600.0)),
-            (400.0, 0.0)
-        );
-    }
-
-    #[test]
-    fn changed_character_ranges_isolate_the_edit() {
-        // A blank line that gained a space: only that space is highlighted.
-        let (old, new) = changed_char_ranges("", " ");
-        assert_eq!(old, 0..0);
-        assert_eq!(&" "[new], " ");
-        // Two spaces become three: only the extra space is highlighted.
-        let (old, new) = changed_char_ranges("a b", "a  b");
-        assert_eq!(old, 2..2);
-        assert_eq!(&"a  b"[new], " ");
-        // A normal word replacement.
-        let (old, new) = changed_char_ranges("abc", "abd");
-        assert_eq!(&"abc"[old], "c");
-        assert_eq!(&"abd"[new], "d");
-        // A pure insertion keeps the old range empty.
-        let (old, new) = changed_char_ranges("ab", "xab");
-        assert!(old.is_empty());
-        assert_eq!(&"xab"[new], "x");
-        // Multibyte text must use byte offsets.
-        let (old, new) = changed_char_ranges("中文", "中X文");
-        assert!(old.is_empty());
-        assert_eq!(&"中X文"[new], "X");
-        let (old, new) = changed_char_ranges("same", "same");
-        assert!(old.is_empty() && new.is_empty());
-    }
-
-    #[test]
-    fn stale_git_views_detect_committed_sides() {
-        let git_file = |path: &str, index: char, worktree: char| GitFile {
-            path: path.to_string(),
-            orig_path: None,
-            index,
-            worktree,
-            staged: index != '.' && index != '?',
-            unstaged: worktree != '.' && (worktree != '?' || index == '?'),
-            kind: "modified".to_string(),
-            label: "M".to_string(),
+    fn close_risk_for_tabs(&self, tab_ids: &[String], cx: &App) -> CloseRisk {
+        let Some(space) = self.current_space() else {
+            return CloseRisk::default();
         };
-        let status = GitStatus {
-            is_repo: true,
-            root: PathBuf::from("repo"),
-            branch: "main".to_string(),
-            upstream: Some("origin/main".to_string()),
-            ahead: 0,
-            behind: 0,
-            operation: GitOperation::None,
-            files: vec![
-                git_file("both.txt", 'M', 'M'),
-                git_file("staged-only.txt", 'M', '.'),
-                git_file("worktree-only.txt", '.', 'M'),
-                git_file("new.txt", '?', '?'),
-            ],
-            ignored: Vec::new(),
+        space
+            .layout
+            .tabs
+            .iter()
+            .filter(|tab| tab_ids.contains(&tab.id))
+            .flat_map(|tab| tab.leaves())
+            .filter_map(|pane_id| space.panes.get(pane_id))
+            .fold(CloseRisk::default(), |risk, pane| {
+                risk.add(pane.close_risk(cx))
+            })
+    }
+
+    /// Close a tab, refusing to drop unsaved edits or terminate running work
+    /// without an explicit choice.
+    fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self
+            .current_space()
+            .and_then(|space| space.layout.tabs.get(index))
+            .map(|tab| tab.id.clone())
+        else {
+            return;
+        };
+        let risk = self.close_risk_for_tabs(std::slice::from_ref(&tab_id), cx);
+        if risk.running_terminals > 0 {
+            // A split tab can contain both a running terminal and an editor
+            // with unsaved changes. One dialog must disclose both risks.
+            if !window.has_active_dialog(cx) {
+                self.confirm_close_running(CloseTarget::Tabs(vec![tab_id]), risk, window, cx);
+            }
+            return;
+        }
+
+        let editor = self
+            .current_space()
+            .and_then(|space| space.layout.tabs.get(index))
+            .and_then(|tab| {
+                tab.leaves().into_iter().find_map(|pane_id| {
+                    self.current_space()?
+                        .panes
+                        .get(pane_id)?
+                        .editor()
+                        .filter(|editor| editor.read(cx).is_dirty())
+                        .cloned()
+                })
+            });
+        if let Some(editor) = editor {
+            // A second close command while the dialog is open must not stack
+            // another dialog on top of the same decision.
+            if !window.has_active_dialog(cx) {
+                self.confirm_close_dirty(editor, window, cx);
+            }
+            return;
+        }
+        self.close_tab_now(index, window, cx);
+    }
+
+    /// Remove the tab at `index` without asking. Only call after the dirty
+    /// guard in [`Self::close_tab`] or an explicit discard.
+    fn close_tab_now(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self
+            .current_space()
+            .and_then(|space| space.layout.tabs.get(index))
+            .map(|tab| tab.id.clone())
+        else {
+            return;
+        };
+        self.close_tabs_now(&[tab_id], window, cx);
+    }
+
+    fn close_tabs(&mut self, tab_ids: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if tab_ids.is_empty() {
+            return;
+        }
+        let risk = self.close_risk_for_tabs(&tab_ids, cx);
+        if !risk.requires_confirmation() {
+            self.close_tabs_now(&tab_ids, window, cx);
+            return;
+        }
+        if risk.running_terminals > 0 {
+            if !window.has_active_dialog(cx) {
+                self.confirm_close_running(CloseTarget::Tabs(tab_ids), risk, window, cx);
+            }
+            return;
+        }
+        if risk.dirty_files > 0 {
+            if !window.has_active_dialog(cx) {
+                self.confirm_close_tabs(tab_ids, risk.dirty_files, window, cx);
+            }
+            return;
+        }
+    }
+
+    fn confirm_close_tabs(
+        &mut self,
+        tab_ids: Vec<String>,
+        dirty_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let discard = this.clone();
+            let close_ids = tab_ids.clone();
+            dialog
+                .title(tr("未保存的更改"))
+                .w(px(460.0))
+                .child(
+                    Label::new(tr_args(
+                        "选中的标签中有 {count} 个文件未保存。关闭这些标签会丢弃这些修改。",
+                        &[("count", dirty_count.to_string())],
+                    ))
+                    .text_sm(),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("v1-close-tabs-cancel")
+                                .label(tr("取消"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("v1-close-tabs-discard")
+                                .danger()
+                                .label(tr("不保存并关闭"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let close_ids = close_ids.clone();
+                                    let _ = discard.update(cx, |this, cx| {
+                                        this.close_tabs_now(&close_ids, window, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn confirm_close_running(
+        &mut self,
+        target: CloseTarget,
+        risk: CloseRisk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let body = close_running_message(&target, risk);
+        let this = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let close = this.clone();
+            let action_target = target.clone();
+            dialog
+                .title(tr("终端仍在运行"))
+                .w(px(480.0))
+                .child(Label::new(body.clone()).text_sm())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("v1-close-running-cancel")
+                                .label(tr("取消"))
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("v1-close-running-confirm")
+                                .danger()
+                                .label(tr("仍要关闭"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let target = action_target.clone();
+                                    let _ = close.update(cx, |this, cx| match target {
+                                        CloseTarget::Pane(pane_id) => {
+                                            this.close_pane_now(&pane_id, window, cx);
+                                        }
+                                        CloseTarget::Tabs(tab_ids) => {
+                                            this.close_tabs_now(&tab_ids, window, cx);
+                                        }
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn close_tabs_left(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let Some(active_id) = space.layout.active().map(|tab| tab.id.as_str()) else {
+            return;
+        };
+        let Some(index) = space.layout.tabs.iter().position(|tab| tab.id == active_id) else {
+            return;
+        };
+        let tab_ids = space.layout.tabs[..index]
+            .iter()
+            .map(|tab| tab.id.clone())
+            .collect();
+        self.close_tabs(tab_ids, window, cx);
+    }
+
+    fn close_tabs_right(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let Some(active_id) = space.layout.active().map(|tab| tab.id.as_str()) else {
+            return;
+        };
+        let Some(index) = space.layout.tabs.iter().position(|tab| tab.id == active_id) else {
+            return;
+        };
+        let tab_ids = space.layout.tabs[index + 1..]
+            .iter()
+            .map(|tab| tab.id.clone())
+            .collect();
+        self.close_tabs(tab_ids, window, cx);
+    }
+
+    fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let tab_ids = space.layout.tabs.iter().map(|tab| tab.id.clone()).collect();
+        self.close_tabs(tab_ids, window, cx);
+    }
+
+    fn close_tabs_now(&mut self, tab_ids: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        let mut removed_any = false;
+        for tab_id in tab_ids {
+            if space.preview_tab_id.as_deref() == Some(tab_id.as_str()) {
+                space.preview_tab_id = None;
+            }
+            let Some(removed) = space.layout.remove_tab(tab_id) else {
+                continue;
+            };
+            removed_any = true;
+            for pane_id in removed.leaves() {
+                if let Some(PaneItem {
+                    kind: PaneKind::Terminal(terminal),
+                    ..
+                }) = space.panes.remove(pane_id)
+                {
+                    terminal.update(cx, |terminal, cx| terminal.kill(cx));
+                }
+                space.pending_remote_panes.remove(pane_id);
+            }
+        }
+        if !removed_any {
+            return;
+        }
+        self.focus_active_tab(window, cx);
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    fn close_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let running_terminal = self
+            .current_space()
+            .and_then(|space| space.panes.get(pane_id))
+            .is_some_and(|pane| pane.close_risk(cx).running_terminals > 0);
+        if running_terminal {
+            if !window.has_active_dialog(cx) {
+                self.confirm_close_running(
+                    CloseTarget::Pane(pane_id.to_string()),
+                    CloseRisk {
+                        dirty_files: 0,
+                        running_terminals: 1,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
+
+        let dirty_editor = self
+            .current_space()
+            .and_then(|space| space.panes.get(pane_id))
+            .and_then(PaneItem::editor)
+            .filter(|editor| editor.read(cx).is_dirty())
+            .cloned();
+        if let Some(editor) = dirty_editor {
+            if !window.has_active_dialog(cx) {
+                self.confirm_close_dirty(editor, window, cx);
+            }
+            return;
+        }
+        self.close_pane_now(pane_id, window, cx);
+    }
+
+    fn close_pane_now(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        let Some(tab_id) = space.layout.pane_tab(pane_id).map(|tab| tab.id.clone()) else {
+            return;
+        };
+        space.layout.remove_pane(&tab_id, pane_id);
+        if let Some(PaneItem {
+            kind: PaneKind::Terminal(terminal),
+            ..
+        }) = space.panes.remove(pane_id)
+        {
+            terminal.update(cx, |terminal, cx| terminal.kill(cx));
+        }
+        space.pending_remote_panes.remove(pane_id);
+        if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
+            space.layout.remove_tab(&tab_id);
+            if space.preview_tab_id.as_deref() == Some(tab_id.as_str()) {
+                space.preview_tab_id = None;
+            }
+        }
+        self.focus_active_tab(window, cx);
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    /// Close every editor and diff pane in the active workspace while keeping
+    /// terminal panes, including terminals that share a split with a file.
+    fn close_all_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let has_files = space.layout.tabs.iter().any(|tab| {
+            tab.leaves().into_iter().any(|pane_id| {
+                space.panes.get(pane_id).is_some_and(PaneItem::is_file)
+                    || space.pending_remote_panes.contains_key(pane_id)
+            })
+        });
+        if !has_files {
+            return;
+        }
+        let dirty_count = space
+            .panes
+            .values()
+            .filter_map(PaneItem::editor)
+            .filter(|editor| editor.read(cx).is_dirty())
+            .count();
+        if dirty_count > 0 {
+            if !window.has_active_dialog(cx) {
+                self.confirm_close_all_files(dirty_count, window, cx);
+            }
+            return;
+        }
+        self.close_all_files_now(window, cx);
+    }
+
+    fn confirm_close_all_files(
+        &mut self,
+        dirty_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let discard = this.clone();
+            dialog
+                .title(tr("未保存的更改"))
+                .w(px(460.0))
+                .child(
+                    Label::new(tr_args(
+                        "已打开的 {count} 个文件有未保存的更改。关闭所有文件会丢弃这些修改。",
+                        &[("count", dirty_count.to_string())],
+                    ))
+                    .text_sm(),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("v1-close-all-files-cancel")
+                                .label(tr("取消"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("v1-close-all-files-discard")
+                                .danger()
+                                .label(tr("不保存并关闭全部"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = discard.update(cx, |this, cx| {
+                                        this.close_all_files_now(window, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn close_all_files_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        let targets: Vec<(String, Vec<String>)> = space
+            .layout
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let file_panes = tab
+                    .leaves()
+                    .into_iter()
+                    .filter(|pane_id| {
+                        space.panes.get(*pane_id).is_some_and(PaneItem::is_file)
+                            || space.pending_remote_panes.contains_key(*pane_id)
+                    })
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                (!file_panes.is_empty()).then(|| (tab.id.clone(), file_panes))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        for (tab_id, pane_ids) in targets {
+            for pane_id in pane_ids {
+                space.layout.remove_pane(&tab_id, &pane_id);
+                space.panes.remove(&pane_id);
+                space.pending_remote_panes.remove(&pane_id);
+            }
+            if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
+                space.layout.remove_tab(&tab_id);
+            }
+        }
+        self.focus_active_tab(window, cx);
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    fn split_active(
+        &mut self,
+        direction: SplitDirection,
+        new_first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((tab_id, pane_id)) = self.current_space().and_then(|space| {
+            let tab = space.active_tab()?;
+            Some((tab.id.clone(), tab.active_pane.clone()?))
+        }) else {
+            return;
+        };
+        self.split_pane(&tab_id, &pane_id, direction, new_first, window, cx);
+    }
+
+    fn split_pane(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        direction: SplitDirection,
+        new_first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cwd) = self
+            .current_space()
+            .and_then(|space| space.panes.get(pane_id))
+            .and_then(PaneItem::terminal)
+            .map(|terminal| terminal.read(cx).cwd_display())
+        else {
+            return;
+        };
+        let remote = self.remote.clone();
+        let pane = self.fresh_id('p');
+        let split = self.fresh_id('s');
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        if let Some(remote) = remote {
+            let start = cwd
+                .starts_with('/')
+                .then_some(cwd)
+                .or_else(|| space.remote_root.clone());
+            Self::install_remote_terminal(
+                space,
+                pane.clone(),
+                remote.config,
+                start,
+                None,
+                window,
+                cx,
+            );
+        } else {
+            Self::install_local_terminal(space, pane.clone(), PathBuf::from(cwd), window, cx);
+        }
+        if !space
+            .layout
+            .split_pane(tab_id, pane_id, direction, split, pane.clone(), 0.5)
+        {
+            space.panes.remove(&pane);
+            return;
+        }
+        if new_first {
+            space.layout.swap_panes(tab_id, pane_id, &pane);
+        }
+        space.layout.set_active_pane(tab_id, &pane);
+        self.focus_active_tab(window, cx);
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    fn activate_pane(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        if !space.layout.activate_tab(tab_id) || !space.layout.set_active_pane(tab_id, pane_id) {
+            return;
+        }
+        if let Some(editor) = space.panes.get(pane_id).and_then(PaneItem::editor).cloned() {
+            editor.update(cx, |pane, cx| pane.check_external(window, cx));
+        }
+        self.focus_active_tab(window, cx);
+        self.sync_pane_visibility(cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    /// Drop a FILES row on a terminal: hand the row's absolute path to that
+    /// shell. The file itself is never moved or copied; quoting follows the
+    /// target pane, so an SSH pane gets POSIX quoting.
+    fn insert_dropped_paths(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        drag: &FileDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if drag.path.is_empty() {
+            return;
+        }
+        let terminal = self
+            .current_space()
+            .and_then(|space| space.panes.get(pane_id))
+            .and_then(|pane| pane.terminal().cloned());
+        let Some(terminal) = terminal else {
+            return;
+        };
+        let remote_pane = terminal.read(cx).is_remote();
+        // A local path typed into a remote shell (or the reverse) points at a
+        // file that does not exist on the other side.
+        if drag.remote != remote_pane {
+            window.push_notification(
+                Notification::error(tr("本地路径只能拖入本地终端，远程路径只能拖入远程终端")),
+                cx,
+            );
+            return;
+        }
+        let Some(root) = self
+            .workspaces
+            .get(&drag.ws)
+            .map(|workspace| workspace.root_display())
+        else {
+            return;
+        };
+        let line = dropped_path_line(
+            std::slice::from_ref(&drag.path),
+            &root,
+            drag.remote,
+            shell_kind_for(remote_pane),
+        );
+        if line.is_empty() {
+            return;
+        }
+        self.activate_pane(tab_id, pane_id, window, cx);
+        terminal.read(cx).write_text(&line);
+    }
+
+    fn focus_next_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let Some(tab) = space.active_tab() else {
+            return;
+        };
+        let leaves: Vec<String> = tab.leaves().into_iter().map(str::to_string).collect();
+        if leaves.is_empty() {
+            return;
+        }
+        let current = tab
+            .active_pane
+            .as_ref()
+            .and_then(|active| leaves.iter().position(|pane| pane == active))
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % leaves.len()
+        } else {
+            (current + leaves.len() - 1) % leaves.len()
+        };
+        let tab_id = tab.id.clone();
+        let pane_id = leaves[next].clone();
+        self.activate_pane(&tab_id, &pane_id, window, cx);
+    }
+
+    fn swap_panes(
+        &mut self,
+        tab_id: &str,
+        source: &str,
+        target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        if source == target || !space.layout.swap_panes(tab_id, source, target) {
+            return;
+        }
+        space.layout.set_active_pane(tab_id, source);
+        self.focus_active_tab(window, cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    fn begin_split_drag(&mut self, cx: &App) {
+        self.split_drag_active = true;
+        for space in self.spaces.values() {
+            for pane in space.panes.values().filter_map(PaneItem::terminal) {
+                pane.read(cx).hold_pty(true);
+            }
+        }
+    }
+
+    fn end_split_drag(&mut self, cx: &App) {
+        if !self.split_drag_active {
+            return;
+        }
+        self.split_drag_active = false;
+        for space in self.spaces.values() {
+            for pane in space.panes.values().filter_map(PaneItem::terminal) {
+                pane.read(cx).hold_pty(false);
+            }
+        }
+    }
+
+    /// Close the tab that shows `editor`, identified by entity rather than
+    /// index so a dialog cannot close a different tab after a reorder.
+    fn close_editor_tab(
+        &mut self,
+        editor: &Entity<EditorPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane_id) = self.current_space().and_then(|space| {
+            space.panes.iter().find_map(|(pane_id, pane)| {
+                pane.editor()
+                    .is_some_and(|open| open.entity_id() == editor.entity_id())
+                    .then(|| pane_id.clone())
+            })
+        }) else {
+            return;
+        };
+        self.close_pane_now(&pane_id, window, cx);
+    }
+
+    fn reorder_tab_on_drop(
+        &mut self,
+        source_tab_id: &str,
+        target_tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        let Some(source_index) = space
+            .layout
+            .tabs
+            .iter()
+            .position(|tab| tab.id == source_tab_id)
+        else {
+            return;
+        };
+        let Some(target_index) = space
+            .layout
+            .tabs
+            .iter()
+            .position(|tab| tab.id == target_tab_id)
+        else {
+            return;
+        };
+        if !space.layout.move_tab(
+            source_tab_id,
+            target_tab_id,
+            tab_drop_after_target(source_index, target_index),
+        ) {
+            return;
+        }
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    fn move_tab_to_end(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        let Some(last_tab_id) = space.layout.tabs.last().map(|tab| tab.id.clone()) else {
+            return;
+        };
+        if last_tab_id == tab_id || !space.layout.move_tab(tab_id, &last_tab_id, true) {
+            return;
+        }
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        let Some(tab) = space.layout.tabs.get(index).cloned() else {
+            return;
+        };
+        if space.layout.activate_tab(&tab.id) {
+            if let Some(editor) = space.pane_in_tab(&tab).and_then(PaneItem::editor).cloned() {
+                editor.update(cx, |pane, cx| pane.check_external(window, cx));
+            }
+            self.focus_active_tab(window, cx);
+            self.sync_pane_visibility(cx);
+            self.persist_layouts(cx);
+            cx.notify();
+        }
+    }
+
+    fn select_relative_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((current, len)) = self.current_space().map(|space| {
+            let current = space
+                .layout
+                .active_tab
+                .as_deref()
+                .and_then(|active| space.layout.tabs.iter().position(|tab| tab.id == active))
+                .unwrap_or(0);
+            (current, space.layout.tabs.len())
+        }) else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        self.select_tab(relative_tab_index(current, len, forward), window, cx);
+    }
+
+    /// Give focus to the active control: the terminal, the editor, or the
+    /// shell itself when no tab is open.
+    fn focus_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.current_space().and_then(Space::active_pane) else {
+            self.root_focus.focus(window, cx);
+            return;
+        };
+        match &pane.kind {
+            PaneKind::Terminal(terminal) => {
+                terminal.update(cx, |pane, cx| pane.grab_focus(window, cx));
+            }
+            PaneKind::Editor(editor) => editor.update(cx, |pane, cx| pane.focus(window, cx)),
+            // The kit viewer owns the keyboard: focus it so its native
+            // scroll/selection/copy keys work. Without a viewer (loading or
+            // error) the shell keeps the root focus.
+            PaneKind::Diff(diff) => {
+                if !diff.update(cx, |pane, cx| pane.focus(window, cx)) {
+                    self.root_focus.focus(window, cx);
+                }
+            }
+        }
+    }
+
+    /// Pin the active preview tab, then save it when it is an editor. Returns
+    /// whether the file was written.
+    fn save_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((tab_id, editor)) = self.current_space().and_then(|space| {
+            let tab = space.active_tab()?;
+            Some((tab.id.clone(), space.active_pane()?.editor().cloned()))
+        }) else {
+            return false;
+        };
+        if let Some(space) = self.current_space_mut() {
+            if space.preview_tab_id.as_deref() == Some(tab_id.as_str()) {
+                space.preview_tab_id = None;
+            }
+        }
+        let Some(editor) = editor else {
+            return false;
+        };
+        editor.update(cx, |pane, cx| pane.save(window, cx, false)) == SaveOutcome::Saved
+    }
+
+    /// `stat` every editor tab in the active workspace after the window
+    /// becomes active again.
+    fn check_open_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editors: Vec<Entity<EditorPane>> = self
+            .current_space()
+            .map(|space| {
+                space
+                    .panes
+                    .values()
+                    .filter_map(PaneItem::editor)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for editor in editors {
+            editor.update(cx, |pane, cx| pane.check_external(window, cx));
+        }
+    }
+
+    fn autosave_all_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editors: Vec<Entity<EditorPane>> = self
+            .spaces
+            .values()
+            .flat_map(|space| space.panes.values())
+            .filter_map(PaneItem::editor)
+            .cloned()
+            .collect();
+        for editor in editors {
+            editor.update(cx, |pane, cx| {
+                pane.autosave_if_needed(window, cx);
+            });
+        }
+    }
+
+    /// Ask before closing a tab with unsaved edits. Cancel keeps the buffer,
+    /// Discard closes without writing, Save writes first and closes only when
+    /// the write succeeds.
+    fn confirm_close_dirty(
+        &mut self,
+        editor: Entity<EditorPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        let title = editor.read(cx).title();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let discard = this.clone();
+            let save = this.clone();
+            let discard_editor = editor.clone();
+            let save_editor = editor.clone();
+            let title = title.clone();
+            dialog
+                .title(tr("未保存的更改"))
+                .w(px(460.0))
+                .child(
+                    Label::new(tr_args(
+                        "「{title}」有未保存的更改。",
+                        &[("title", title.to_string())],
+                    ))
+                    .text_sm(),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(Button::new("v1-close-cancel").label(tr("取消")).on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                            },
+                        ))
+                        .child(
+                            Button::new("v1-close-discard")
+                                .danger()
+                                .label(tr("不保存"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = discard.update(cx, |this, cx| {
+                                        this.close_editor_tab(&discard_editor, window, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("v1-close-save")
+                                .primary()
+                                .label(tr("保存"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = save.update(cx, |this, cx| {
+                                        let outcome = save_editor
+                                            .update(cx, |pane, cx| pane.save(window, cx, false));
+                                        match outcome {
+                                            SaveOutcome::Saved => {
+                                                this.close_editor_tab(&save_editor, window, cx);
+                                            }
+                                            SaveOutcome::Pending => {
+                                                // Close when the remote write
+                                                // reports back; a failure keeps
+                                                // the tab open with its banner.
+                                                this.pending_close = Some(save_editor.clone());
+                                            }
+                                            SaveOutcome::Failed => {
+                                                this.refresh_git(cx);
+                                            }
+                                        }
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    // -- FILES -----------------------------------------------------------
+
+    /// Drop the active watcher and invalidate any event already queued for
+    /// the UI thread. Hiding the dock calls this immediately.
+    fn stop_files_watcher(&mut self) {
+        if let Some(stop) = self.files_watcher_stop.take() {
+            let _ = stop.send(WatchMessage::Stop);
+        }
+        self.files_watcher = None;
+        self.files_watcher_workspace = None;
+        self.watcher_generation = self.watcher_generation.wrapping_add(1);
+        self.files_generation = self.files_generation.wrapping_add(1);
+    }
+
+    /// Watch the current local workspace recursively. The watcher exists only
+    /// while the right dock is visible; remote workspaces use the manual
+    /// refresh action because they have no local filesystem to subscribe to.
+    fn restart_files_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_files_watcher();
+        if !self.tool_visible || self.is_remote() {
+            return;
+        }
+        let Some(root) = self
+            .current_space()
+            .filter(|space| !space.is_remote())
+            .map(|space| space.root.clone())
+        else {
+            return;
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let stop_tx = event_tx.clone();
+        let mut watcher = match notify::recommended_watcher(move |result| {
+            let _ = event_tx.send(WatchMessage::Event(result));
+        }) {
+            Ok(watcher) => watcher,
+            Err(error) => {
+                log::warn!("1.0 file watcher: {error}");
+                return;
+            }
+        };
+        if let Err(error) = watcher.watch(&root, RecursiveMode::Recursive) {
+            log::warn!("1.0 file watcher {}: {error}", root.display());
+            return;
+        }
+        self.files_watcher = Some(watcher);
+        self.files_watcher_stop = Some(stop_tx);
+        let watcher_generation = self.watcher_generation;
+        let watcher_ws = self.active_ws.clone();
+        self.files_watcher_workspace = Some(watcher_ws.clone());
+
+        let watch_root = root.clone();
+        std::thread::spawn(move || run_files_watcher_events(event_rx, watch_root, tx));
+
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(batch) = rx.recv().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.files_watcher_workspace.as_deref() != Some(watcher_ws.as_str())
+                        || !watcher_event_is_current(
+                            this.tool_visible,
+                            &this.active_ws,
+                            &watcher_ws,
+                            watcher_generation,
+                            this.watcher_generation,
+                        )
+                    {
+                        return;
+                    }
+                    this.handle_watch_batch(batch, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn handle_watch_batch(
+        &mut self,
+        batch: WatchBatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !batch.tree_paths.is_empty() {
+            let affected = self
+                .current_space()
+                .map(|space| {
+                    if batch.overflow {
+                        let mut dirs: Vec<_> = space.files.children.keys().cloned().collect();
+                        dirs.sort();
+                        dirs
+                    } else {
+                        loaded_dirs_for_watch(
+                            &space.files.children,
+                            &space.files.dirs,
+                            &batch.tree_paths,
+                        )
+                    }
+                })
+                .unwrap_or_default();
+            self.reload_watched_dirs(affected, window, cx);
+        }
+        // Any non-access filesystem event can change Git state. Whether the
+        // path is ignored, generated, or inside `.git` is Git's decision.
+        self.refresh_git_async(cx);
+    }
+
+    /// Re-list only loaded directories affected by a coalesced structural
+    /// event batch. The event is the source of truth: a preserved or coarse
+    /// directory mtime must not suppress a visible change.
+    fn reload_watched_dirs(
+        &mut self,
+        dirs: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if dirs.is_empty() || !self.tool_visible {
+            return;
+        }
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let Some(backend) = space.backend.clone() else {
+            return;
+        };
+        let changed = dirs;
+
+        let ws_id = self.active_ws.clone();
+        let host_generation = self.host_generation;
+        self.files_generation = self.files_generation.wrapping_add(1);
+        let files_generation = self.files_generation;
+        let show_hidden_files = cx.global::<Prefs>().show_hidden_files;
+        cx.spawn_in(window, async move |this, cx| {
+            let mut loaded = Vec::new();
+            let mut missing = Vec::new();
+            for dir in changed {
+                match backend.list(&dir, show_hidden_files).resolve().await {
+                    Ok(listing) => loaded.push((dir, listing.entries)),
+                    Err(FsError::NotFound(_)) => missing.push(dir),
+                    Err(_) => {}
+                }
+            }
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.host_generation != host_generation
+                    || !this.tool_visible
+                    || this.active_ws != ws_id
+                    || this.files_generation != files_generation
+                {
+                    return;
+                }
+                let Some(space) = this.spaces.get_mut(&ws_id) else {
+                    return;
+                };
+                if loaded.is_empty() && missing.is_empty() {
+                    return;
+                }
+                for dir in missing {
+                    space.files.forget_subtree(&dir);
+                }
+                for (dir, entries) in loaded {
+                    space.files.insert_children(&dir, entries);
+                }
+                space.files.rebuild(cx);
+                this.refresh_tool_panels(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Toggle hidden entries for the FILES tree and refresh every loaded tree
+    /// so the choice applies immediately. The preference is persisted.
+    pub(crate) fn toggle_hidden_files(
+        &mut self,
+        ws_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_ws != ws_id {
+            return;
+        }
+        prefs::update(cx, |prefs| {
+            prefs.show_hidden_files = !prefs.show_hidden_files;
+        });
+        for space in self.spaces.values_mut() {
+            space.files.children.clear();
+            space.files.dirs.clear();
+            space.files.rebuild(cx);
+        }
+        self.reload_files(window, cx);
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    fn reload_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tool_visible {
+            return;
+        }
+        let mut expanded = self
+            .current_space()
+            .map(|space| space.files.expanded.iter().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        expanded.sort();
+        let Some(backend) = self.current_space().and_then(Space::backend).cloned() else {
+            // A failed SFTP handshake leaves the workspace without a backend;
+            // Refresh retries it instead of leaving FILES empty forever.
+            if self.is_remote()
+                && let Some(root) = self
+                    .current_space()
+                    .and_then(|space| space.remote_root.clone())
+            {
+                let ws_id = self.active_ws.clone();
+                self.connect_remote_backend(ws_id, root, window, cx);
+            }
+            return;
+        };
+        let ws_id = self.active_ws.clone();
+        let host_generation = self.host_generation;
+        self.files_generation = self.files_generation.wrapping_add(1);
+        let files_generation = self.files_generation;
+        let show_hidden_files = cx.global::<Prefs>().show_hidden_files;
+        cx.spawn_in(window, async move |this, cx| {
+            let root = backend.list("", show_hidden_files).resolve().await;
+            let mut children = Vec::new();
+            if root.is_ok() {
+                for directory in expanded {
+                    if let Ok(listing) = backend.list(&directory, show_hidden_files).resolve().await
+                    {
+                        children.push((directory, listing.entries));
+                    }
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation
+                    || !this.tool_visible
+                    || this.active_ws != ws_id
+                    || this.files_generation != files_generation
+                {
+                    return;
+                }
+                let Some(space) = this.spaces.get_mut(&ws_id) else {
+                    return;
+                };
+                match root {
+                    Ok(listing) => {
+                        space.files.children.clear();
+                        space.files.dirs.clear();
+                        space.files.insert_children("", listing.entries);
+                        for (path, entries) in children {
+                            space.files.insert_children(&path, entries);
+                        }
+                        space.files.rebuild(cx);
+                    }
+                    Err(error) => {
+                        window.push_notification(
+                            Notification::error(tr_args(
+                                "无法刷新文件树：{error}",
+                                &[("error", error.to_string())],
+                            )),
+                            cx,
+                        );
+                    }
+                }
+                this.refresh_tool_panels(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_tree_event(
+        &mut self,
+        ws_id: &str,
+        event: &TreeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = match event {
+            TreeEvent::Expanded(id) => {
+                if let Some(space) = self.spaces.get_mut(ws_id) {
+                    space.files.expanded.insert(id.to_string());
+                    if space.files.children.contains_key(id.as_ref()) {
+                        None
+                    } else {
+                        Some(id.to_string())
+                    }
+                } else {
+                    None
+                }
+            }
+            TreeEvent::Collapsed(id) => {
+                if let Some(space) = self.spaces.get_mut(ws_id) {
+                    space.files.expanded.remove(id.as_ref());
+                }
+                None
+            }
+        };
+        if let Some(path) = path {
+            self.load_children(ws_id.to_string(), path, window, cx);
+        }
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    /// List one directory into the FILES tree. Both backends resolve through
+    /// `FsReply`; a remote listing lands on a later frame.
+    fn load_children(
+        &mut self,
+        ws_id: String,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.spaces.get(&ws_id).and_then(Space::backend).cloned() else {
+            return;
+        };
+        let host_generation = self.host_generation;
+        let show_hidden_files = cx.global::<Prefs>().show_hidden_files;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = backend.list(&path, show_hidden_files).resolve().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                match result {
+                    Ok(listing) => {
+                        if let Some(space) = this.spaces.get_mut(&ws_id) {
+                            space.files.insert_children(&path, listing.entries);
+                            space.files.rebuild(cx);
+                        }
+                    }
+                    Err(error) => {
+                        window.push_notification(
+                            Notification::error(tr_args(
+                                "无法列出 {path}：{error}",
+                                &[("path", path.to_string()), ("error", error.to_string())],
+                            )),
+                            cx,
+                        );
+                    }
+                }
+                this.refresh_tool_panels(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_dir(&mut self, ws_id: &str, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let loaded = self
+            .spaces
+            .get(ws_id)
+            .is_some_and(|space| space.files.children.contains_key(path));
+        if loaded {
+            return;
+        }
+        self.load_children(ws_id.to_string(), path.to_string(), window, cx);
+    }
+
+    pub(crate) fn open_file(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file_at(ws_id, path, None, window, cx);
+    }
+
+    /// Open a file and, when a one-based `line` is supplied, place and reveal
+    /// the caret on that line. Content-search hits use this path; plain file
+    /// opens keep their previous cursor and scroll behavior.
+    pub(crate) fn open_file_at(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return;
+        };
+        space.preview_open_generation = space.preview_open_generation.wrapping_add(1);
+        let preview_generation = space.preview_open_generation;
+        let existing = self.spaces.get(ws_id).and_then(|space| {
+            space.panes.iter().find_map(|(pane_id, pane)| {
+                pane.editor()
+                    .filter(|editor| editor.read(cx).path().as_ref() == path)
+                    .map(|editor| (pane_id.clone(), editor.clone()))
+            })
+        });
+        if let Some((pane_id, editor)) = existing {
+            let tab_id = self
+                .spaces
+                .get(ws_id)
+                .and_then(|space| space.layout.pane_tab(&pane_id))
+                .map(|tab| tab.id.clone());
+            if let Some(tab_id) = tab_id {
+                if self.active_ws == ws_id {
+                    self.activate_pane(&tab_id, &pane_id, window, cx);
+                } else if let Some(space) = self.spaces.get_mut(ws_id) {
+                    space.layout.activate_tab(&tab_id);
+                    space.layout.set_active_pane(&tab_id, &pane_id);
+                    self.persist_layouts(cx);
+                }
+            }
+            editor.update(cx, |pane, cx| {
+                pane.check_external(window, cx);
+                if let Some(line) = line {
+                    pane.go_to_line(line, cx);
+                }
+            });
+            return;
+        }
+
+        let Some(backend) = self.spaces.get(ws_id).and_then(Space::backend).cloned() else {
+            window.push_notification(
+                Notification::info(tr("工作区正在连接远程文件系统，请稍候…")),
+                cx,
+            );
+            return;
+        };
+        let path = path.to_string();
+        let ws_id = ws_id.to_string();
+        let host_generation = self.host_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let mut result = backend.read_file(&path).resolve().await;
+            if let Ok(content) = &mut result {
+                cache_remote_image(&backend, &path, content).await;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                if this
+                    .spaces
+                    .get(&ws_id)
+                    .is_none_or(|space| space.preview_open_generation != preview_generation)
+                {
+                    return;
+                }
+                match result {
+                    Ok(content) => {
+                        let editor = cx.new(|cx| {
+                            let mut editor = EditorPane::new(window, cx, &content, backend);
+                            if let Some(line) = line {
+                                editor.go_to_line(line, cx);
+                            }
+                            editor
+                        });
+                        let title = editor.read(cx).title().to_string();
+                        let pane_id = this.fresh_id('p');
+                        let Some(space) = this.spaces.get_mut(&ws_id) else {
+                            return;
+                        };
+                        Self::install_editor(space, pane_id.clone(), editor, window, cx);
+                        if !this.place_file_tab(
+                            &ws_id,
+                            title,
+                            pane_id.clone(),
+                            PaneKindTag::Editor,
+                            cx,
+                        ) {
+                            if let Some(space) = this.spaces.get_mut(&ws_id) {
+                                space.panes.remove(&pane_id);
+                            }
+                            return;
+                        }
+                        if this.active_ws == ws_id {
+                            this.focus_active_tab(window, cx);
+                        }
+                        this.persist_layouts(cx);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        window.push_notification(
+                            Notification::error(tr_args(
+                                "无法打开 {path}：{error}",
+                                &[("path", path.to_string()), ("error", error.to_string())],
+                            )),
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Open a path entered in the command palette. Files inside the active
+    /// workspace keep the normal workspace backend; any other local file gets
+    /// a backend rooted at its parent so reload and save still work.
+    fn open_palette_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlays(window, cx);
+        if self.is_remote() {
+            window.push_notification(
+                Notification::info(tr("命令面板中的文件路径目前仅支持本地窗口")),
+                cx,
+            );
+            return;
+        }
+        let root = self.current_space().map(|space| space.root.clone());
+        if let Some(root) = root
+            && let Some(relative) = workspace_file_path(&root, &path)
+        {
+            let ws_id = self.active_ws.clone();
+            self.open_file_at(&ws_id, &relative, None, window, cx);
+            return;
+        }
+        self.open_external_file(path, window, cx);
+    }
+
+    fn open_external_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let path_label = path.to_string_lossy().into_owned();
+        let existing = self.current_space().and_then(|space| {
+            space.panes.iter().find_map(|(pane_id, pane)| {
+                let editor = pane.editor()?;
+                let is_match = {
+                    let editor = editor.read(cx);
+                    editor.is_external() && editor.path().as_ref() == path_label
+                };
+                is_match.then(|| (pane_id.clone(), editor.clone()))
+            })
+        });
+        if let Some((pane_id, editor)) = existing {
+            if let Some(tab_id) = self
+                .current_space()
+                .and_then(|space| space.layout.pane_tab(&pane_id))
+                .map(|tab| tab.id.clone())
+            {
+                self.activate_pane(&tab_id, &pane_id, window, cx);
+            }
+            editor.update(cx, |editor, cx| editor.check_external(window, cx));
+            return;
+        }
+
+        let (backend, backend_path, content) =
+            match crate::backend::Backend::external_local_file(&path) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    window.push_notification(
+                        Notification::error(tr_args(
+                            "无法打开文件 {path}：{error}",
+                            &[("path", path_label), ("error", error.to_string())],
+                        )),
+                        cx,
+                    );
+                    return;
+                }
+            };
+        let editor =
+            cx.new(|cx| EditorPane::new_external(window, cx, &content, backend, backend_path));
+        let title = editor.read(cx).title().to_string();
+        let pane_id = self.fresh_id('p');
+        let ws_id = self.active_ws.clone();
+        let Some(space) = self.spaces.get_mut(&ws_id) else {
+            return;
+        };
+        Self::install_editor(space, pane_id.clone(), editor, window, cx);
+        if !self.place_file_tab(&ws_id, title, pane_id.clone(), PaneKindTag::Editor, cx) {
+            if let Some(space) = self.spaces.get_mut(&ws_id) {
+                space.panes.remove(&pane_id);
+            }
+            return;
+        }
+        self.focus_active_tab(window, cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn activate_path(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_dir {
+            self.load_dir(ws_id, path, window, cx);
+        } else {
+            self.open_file(ws_id, path, window, cx);
+        }
+    }
+
+    /// Open (or focus) the diff tab for one side of a changed file. Reusing an
+    /// existing tab keeps `Ctrl+Shift+R` from stacking refreshes of the same
+    /// file, and matches how clicking a SCM row behaves in 0.x.
+    pub(crate) fn open_diff(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        orig_path: Option<&str>,
+        staged: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return;
+        };
+        space.preview_open_generation = space.preview_open_generation.wrapping_add(1);
+        let existing = self.spaces.get(ws_id).and_then(|space| {
+            space.panes.iter().find_map(|(pane_id, pane)| {
+                pane.diff()
+                    .filter(|diff| {
+                        let diff = diff.read(cx);
+                        diff.path() == path
+                            && diff.staged() == staged
+                            && diff.orig_path() == orig_path
+                    })
+                    .map(|diff| (pane_id.clone(), diff.clone()))
+            })
+        });
+        if let Some((pane_id, diff)) = existing {
+            let tab_id = self
+                .spaces
+                .get(ws_id)
+                .and_then(|space| space.layout.pane_tab(&pane_id))
+                .map(|tab| tab.id.clone());
+            if let Some(tab_id) = tab_id {
+                if self.active_ws == ws_id {
+                    self.activate_pane(&tab_id, &pane_id, window, cx);
+                } else if let Some(space) = self.spaces.get_mut(ws_id) {
+                    space.layout.activate_tab(&tab_id);
+                    space.layout.set_active_pane(&tab_id, &pane_id);
+                    self.persist_layouts(cx);
+                }
+            }
+            diff.update(cx, |pane, cx| pane.load(cx));
+            return;
+        }
+
+        let Some(space) = self.spaces.get(ws_id) else {
+            return;
+        };
+        let Some(backend) = space.backend.clone() else {
+            window.push_notification(
+                Notification::info(tr("文件后端仍在连接，请稍后再打开 diff")),
+                cx,
+            );
+            return;
+        };
+        let diff = cx.new(|cx| {
+            DiffPane::new(
+                backend,
+                path.to_string(),
+                orig_path.map(str::to_string),
+                staged,
+                window,
+                cx,
+            )
+        });
+        let title = diff.read(cx).title().to_string();
+        let pane_id = self.fresh_id('p');
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return;
+        };
+        Self::install_diff(space, pane_id.clone(), diff, window, cx);
+        if !self.place_file_tab(&ws_id, title, pane_id.clone(), PaneKindTag::Diff, cx) {
+            if let Some(space) = self.spaces.get_mut(ws_id) {
+                space.panes.remove(&pane_id);
+            }
+            return;
+        }
+        if self.active_ws == ws_id {
+            self.focus_active_tab(window, cx);
+        }
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    // -- SEARCH ----------------------------------------------------------
+
+    /// Stop the running walk, if any. Called when the query changes and when
+    /// the SEARCH panel is hidden.
+    fn cancel_search(&mut self) {
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.cancel();
+        }
+    }
+
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        if !self.tool_visible || self.tool_tab != ToolKind::Search {
+            self.cancel_search();
+            return;
+        }
+        let query = self.search.read(cx).value().trim().to_string();
+        let ws_id = self.active_ws.clone();
+        // A superseded query cancels the old walk before the next one starts;
+        // a remote grep cannot be interrupted, so its result is discarded by
+        // the generation check instead.
+        self.cancel_search();
+        if query.is_empty() {
+            if let Some(space) = self.spaces.get_mut(&ws_id) {
+                space.search.clear();
+            }
+            self.refresh_tool_panels(cx);
+            cx.notify();
+            return;
+        }
+        let Some(backend) = self.spaces.get(&ws_id).and_then(Space::backend).cloned() else {
+            return;
+        };
+        let mode = self.search_mode;
+        let generation = self.next_id;
+        self.next_id += 1;
+        self.search_generation = generation;
+        let cancel = Cancellation::new();
+        self.search_cancel = Some(cancel.clone());
+        if let Some(space) = self.spaces.get_mut(&ws_id) {
+            space.search.mode = Some(mode);
+            space.search.query = query.clone();
+            space.search.error = None;
+        }
+        self.refresh_tool_panels(cx);
+        cx.notify();
+
+        match &backend {
+            Backend::Local(fs) => {
+                let root = fs.root().to_path_buf();
+                let fs = fs.clone();
+                let query_for_task = query.clone();
+                let cancel_for_task = cancel;
+                cx.spawn(async move |this, cx| {
+                    let outcome = if mode == SearchMode::Names {
+                        let query = query_for_task.clone();
+                        let cancel = cancel_for_task.clone();
+                        let fs = fs.clone();
+                        match cx
+                            .background_executor()
+                            .spawn(async move {
+                                fs.find_with_timeout_cancelled(
+                                    &query,
+                                    80,
+                                    Duration::from_millis(800),
+                                    &cancel,
+                                )
+                            })
+                            .await
+                        {
+                            Ok(hits) => SearchOutcome::Names(hits),
+                            Err(error) => SearchOutcome::Failed(error.to_string()),
+                        }
+                    } else {
+                        let query = query_for_task;
+                        let cancel = cancel_for_task;
+                        let options = content_search_options();
+                        match cx
+                            .background_executor()
+                            .spawn(async move {
+                                cob_search::search_cancellable(
+                                    &root,
+                                    &query,
+                                    &options,
+                                    Some(&cancel),
+                                )
+                            })
+                            .await
+                        {
+                            Ok(response) => SearchOutcome::Content(
+                                group_search_hits(&response.hits),
+                                response.truncated,
+                                response.timed_out,
+                            ),
+                            Err(error) => SearchOutcome::Failed(error.to_string()),
+                        }
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_search_result(&ws_id, generation, mode, outcome, cx);
+                    });
+                })
+                .detach();
+            }
+            Backend::Remote(_) => {
+                let query_for_task = query.clone();
+                cx.spawn(async move |this, cx| {
+                    let outcome = if mode == SearchMode::Names {
+                        let hits = backend
+                            .find_names(&query_for_task, 80, Duration::from_millis(800))
+                            .resolve()
+                            .await
+                            .unwrap_or_default();
+                        SearchOutcome::Names(hits)
+                    } else {
+                        match backend
+                            .search_content(
+                                &query_for_task,
+                                CONTENT_SEARCH_LIMIT,
+                                Duration::from_secs(4),
+                            )
+                            .resolve()
+                            .await
+                        {
+                            Ok(files) => SearchOutcome::Content(files, false, false),
+                            Err(error) => SearchOutcome::Failed(error.to_string()),
+                        }
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_search_result(&ws_id, generation, mode, outcome, cx);
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn apply_search_result(
+        &mut self,
+        ws_id: &str,
+        generation: u64,
+        mode: SearchMode,
+        outcome: SearchOutcome,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_generation != generation {
+            return;
+        }
+        self.search_cancel = None;
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return;
+        };
+        space.search.mode = Some(mode);
+        match outcome {
+            SearchOutcome::Names(hits) => {
+                space.search.names = hits;
+                space.search.content.clear();
+                space.search.truncated = false;
+                space.search.timed_out = false;
+            }
+            SearchOutcome::Content(files, truncated, timed_out) => {
+                space.search.content = files;
+                space.search.names.clear();
+                space.search.truncated = truncated;
+                space.search.timed_out = timed_out;
+            }
+            SearchOutcome::Failed(error) => {
+                space.search.error = Some(error.into());
+            }
+        }
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_search_mode(
+        &mut self,
+        mode: SearchMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_mode == mode {
+            return;
+        }
+        self.search_mode = mode;
+        let placeholder = match mode {
+            SearchMode::Names => tr("搜索文件名…"),
+            SearchMode::Content => tr("搜索文件内容…"),
+        };
+        self.search.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx);
+        });
+        self.run_search(cx);
+        cx.notify();
+    }
+
+    fn open_first_search_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ws_id = self.active_ws.clone();
+        let target = self
+            .current_space()
+            .and_then(|space| match self.search_mode {
+                SearchMode::Names => space
+                    .search
+                    .names
+                    .first()
+                    .map(|hit| (hit.path.clone(), None)),
+                SearchMode::Content => space.search.content.first().and_then(|file| {
+                    file.hits
+                        .first()
+                        .map(|hit| (file.path.clone(), Some(hit.line)))
+                }),
+            });
+        let Some((path, line)) = target else {
+            return;
+        };
+        self.open_file_at(&ws_id, &path, line, window, cx);
+    }
+
+    // -- FILES operations ------------------------------------------------
+
+    /// Re-list one directory after a mutation. Cached listings below it are
+    /// dropped so a renamed or deleted entry cannot linger in the tree.
+    pub(crate) fn reload_dir(
+        &mut self,
+        ws_id: &str,
+        dir: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(space) = self.spaces.get_mut(ws_id) {
+            space.files.clear_children(dir);
+        }
+        self.load_children(ws_id.to_string(), dir.to_string(), window, cx);
+    }
+
+    fn workspace_backend(&self, ws_id: &str) -> Option<Backend> {
+        self.spaces.get(ws_id).and_then(Space::backend).cloned()
+    }
+
+    fn workspace_is_remote(&self, ws_id: &str) -> bool {
+        self.spaces.get(ws_id).is_some_and(Space::is_remote)
+    }
+
+    /// Dirty editor buffers at or below `path`; a delete/rename guard uses
+    /// this so an edit is never dropped silently.
+    fn dirty_paths_under(&self, ws_id: &str, path: &str, cx: &App) -> Vec<String> {
+        self.spaces
+            .get(ws_id)
+            .map(|space| {
+                space
+                    .panes
+                    .values()
+                    .filter_map(PaneItem::editor)
+                    .filter(|editor| {
+                        let editor = editor.read(cx);
+                        editor.is_dirty() && is_within(editor.path().as_ref(), path)
+                    })
+                    .map(|editor| editor.read(cx).path().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn push_undo(&mut self, ws_id: &str, undo: FileUndo) {
+        if let Some(space) = self.spaces.get_mut(ws_id) {
+            space.undo.push(undo);
+            if space.undo.len() > 20 {
+                space.undo.remove(0);
+            }
+        }
+    }
+
+    fn selected_file_action(&self, cx: &App) -> Option<(String, bool)> {
+        let space = self.current_space()?;
+        let path = space.files.tree.read(cx).selected_item()?.id.to_string();
+        let is_dir = path.is_empty() || space.files.dirs.contains(path.as_str());
+        Some((path, is_dir))
+    }
+
+    fn copy_selected_file(&mut self, cut: bool, cx: &mut Context<Self>) {
+        let Some((path, _)) = self.selected_file_action(cx) else {
+            return;
+        };
+        if path.is_empty() {
+            return;
+        }
+        let ws_id = self.active_ws.clone();
+        self.set_file_clipboard(&ws_id, &path, cut, cx);
+    }
+
+    fn paste_selected_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ws_id = self.active_ws.clone();
+        let dir = self
+            .selected_file_action(cx)
+            .map(|(path, is_dir)| file_paste_dir(&path, is_dir))
+            .unwrap_or_default();
+        self.paste_clipboard(&ws_id, &dir, window, cx);
+    }
+
+    fn delete_selected_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, _)) = self.selected_file_action(cx) else {
+            return;
+        };
+        let ws_id = self.active_ws.clone();
+        self.request_delete_path(&ws_id, &path, window, cx);
+    }
+
+    pub(crate) fn open_file_location(&mut self, ws_id: &str, path: &str, is_dir: bool) {
+        let Some(space) = self.spaces.get(ws_id) else {
+            return;
+        };
+        if space.is_remote() {
+            return;
+        }
+        let directory = file_location_directory(&space.root, path, is_dir);
+        if let Err(error) = crate::platform::open_directory(&directory) {
+            log::warn!("open file location {}: {error}", directory.display());
+        }
+    }
+
+    pub(crate) fn set_file_clipboard(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        cut: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let remote = self.workspace_is_remote(ws_id);
+        self.file_clipboard = Some(FileClipboard {
+            ws: ws_id.to_string(),
+            paths: vec![path.to_string()],
+            cut,
+            remote,
+        });
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn begin_new_path(
+        &mut self,
+        ws_id: &str,
+        dir: &str,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = if is_dir {
+            PromptKind::NewDir {
+                ws: ws_id.to_string(),
+                dir: dir.to_string(),
+            }
+        } else {
+            PromptKind::NewFile {
+                ws: ws_id.to_string(),
+                dir: dir.to_string(),
+            }
+        };
+        let (title, hint) = if is_dir {
+            (tr("新建目录"), tr("目录名（可包含子路径）"))
+        } else {
+            (tr("新建文件"), tr("文件名（可包含子路径）"))
+        };
+        self.open_prompt(kind, title, hint, String::new(), window, cx);
+    }
+
+    pub(crate) fn begin_rename_path(
+        &mut self,
+        ws_id: &str,
+        from: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_prompt(
+            PromptKind::RenameFile {
+                ws: ws_id.to_string(),
+                from: from.to_string(),
+            },
+            tr("重命名"),
+            tr("新的名称"),
+            base_name(from).to_string(),
+            window,
+            cx,
+        );
+    }
+
+    fn confirm_delete_dialog(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.workspace_backend(ws_id) else {
+            window.push_notification(Notification::error(tr("工作区还没有文件后端")), cx);
+            return;
+        };
+        let remote = backend.is_remote();
+        let can_recycle = backend.can_recycle();
+        let name = base_name(path).to_string();
+        let this = cx.entity().downgrade();
+        let ws_owned = ws_id.to_string();
+        let path_owned = path.to_string();
+        let (message, destructive) = if remote {
+            (
+                tr_args(
+                    "永久删除「{name}」？远程文件没有回收站，此操作不可撤销。",
+                    &[("name", name.clone())],
+                ),
+                tr("永久删除"),
+            )
+        } else if can_recycle {
+            (
+                tr_args("将「{name}」移到回收站？", &[("name", name.clone())]),
+                tr("永久删除"),
+            )
+        } else {
+            (
+                tr_args(
+                    "系统回收站不可用，将永久删除「{name}」。此操作不可撤销。",
+                    &[("name", name.clone())],
+                ),
+                tr("永久删除"),
+            )
+        };
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let mut footer = DialogFooter::new().child(
+                Button::new("v1-delete-cancel")
+                    .label(tr("取消"))
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                    }),
+            );
+            if !remote && can_recycle {
+                let weak = this.clone();
+                let ws = ws_owned.clone();
+                let path = path_owned.clone();
+                footer = footer.child(
+                    Button::new("v1-delete-trash")
+                        .primary()
+                        .label(tr("移到回收站"))
+                        .on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            let weak = weak.clone();
+                            let ws = ws.clone();
+                            let path = path.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.delete_path_now(&ws, &path, true, window, cx);
+                                });
+                            });
+                        }),
+                );
+            }
+            let weak = this.clone();
+            let ws = ws_owned.clone();
+            let path = path_owned.clone();
+            footer = footer.child(
+                Button::new("v1-delete-permanent")
+                    .danger()
+                    .label(destructive.clone())
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        let weak = weak.clone();
+                        let ws = ws.clone();
+                        let path = path.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.delete_path_now(&ws, &path, false, window, cx);
+                            });
+                        });
+                    }),
+            );
+            dialog
+                .title(tr("删除"))
+                .w(px(480.0))
+                .child(Label::new(message.clone()).text_sm())
+                .footer(footer)
+        });
+    }
+
+    pub(crate) fn request_delete_path(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if path.is_empty() {
+            return;
+        }
+        let dirty = self.dirty_paths_under(ws_id, path, cx);
+        if !dirty.is_empty() {
+            window.push_notification(
+                Notification::error(tr_args(
+                    "删除前请先保存或关闭：{files}",
+                    &[("files", dirty.join(", "))],
+                )),
+                cx,
+            );
+            return;
+        }
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        self.confirm_delete_dialog(ws_id, path, window, cx);
+    }
+
+    fn delete_path_now(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        trash: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.workspace_backend(ws_id) else {
+            return;
+        };
+        let ws = ws_id.to_string();
+        let path = path.to_string();
+        let parent = parent_of(&path).to_string();
+        let label = base_name(&path).to_string();
+        let host_generation = self.host_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = backend.delete(&path, true, trash).resolve().await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                match result {
+                    Ok(outcome) => {
+                        if let Some(space) = this.spaces.get_mut(&ws) {
+                            space.files.forget_subtree(&path);
+                        }
+                        if matches!(outcome, DeleteOutcome::Recycled) {
+                            this.push_undo(
+                                &ws,
+                                FileUndo {
+                                    kind: FileUndoKind::Trashed { path: path.clone() },
+                                    label: tr_args("删除 {label}", &[("label", label.to_string())]),
+                                },
+                            );
+                        } else {
+                            window.push_notification(
+                                Notification::info(tr_args(
+                                    "已永久删除 {label}",
+                                    &[("label", label.to_string())],
+                                )),
+                                cx,
+                            );
+                        }
+                        this.reload_dir(&ws, &parent, window, cx);
+                        this.refresh_git(cx);
+                        cx.notify();
+                    }
+                    Err(error) => window.push_notification(
+                        Notification::error(tr_args(
+                            "删除失败：{error}",
+                            &[("error", error.to_string())],
+                        )),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn paste_clipboard(
+        &mut self,
+        ws_id: &str,
+        dir: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(clipboard) = self.file_clipboard.clone() else {
+            window.push_notification(Notification::info(tr("剪贴板是空的")), cx);
+            return;
+        };
+        if clipboard.ws != ws_id {
+            window.push_notification(
+                Notification::error(tr("剪贴板来自另一个工作区，路径含义不同，不能粘贴")),
+                cx,
+            );
+            return;
+        }
+        if clipboard.remote != self.workspace_is_remote(ws_id) {
+            window.push_notification(
+                Notification::error(tr("剪贴板属于另一个后端，不能跨本机与远程粘贴")),
+                cx,
+            );
+            return;
+        }
+        self.spawn_transfer(ws_id, clipboard.paths, dir, clipboard.cut, window, cx);
+    }
+
+    pub(crate) fn drop_file(
+        &mut self,
+        ws_id: &str,
+        drag: &FileDrag,
+        target_dir: &str,
+        copy: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if drag.ws != ws_id {
+            window.push_notification(Notification::error(tr("拖动来自另一个工作区，已忽略")), cx);
+            return;
+        }
+        if drag.remote != self.workspace_is_remote(ws_id) {
+            window.push_notification(
+                Notification::error(tr("不能在本机与远程工作区之间拖动文件")),
+                cx,
+            );
+            return;
+        }
+        if drag.is_dir && is_within(target_dir, &drag.path) {
+            window.push_notification(Notification::error(tr("不能把目录移动到自身内部")), cx);
+            return;
+        }
+        self.spawn_transfer(
+            ws_id,
+            vec![drag.path.clone()],
+            target_dir,
+            !copy,
+            window,
+            cx,
+        );
+    }
+
+    /// Move or copy `sources` into `target_dir`; used by both Paste and a
+    /// FILES drop. The destination of a copy is made unique, while a cut must
+    /// not overwrite anything.
+    fn spawn_transfer(
+        &mut self,
+        ws_id: &str,
+        sources: Vec<String>,
+        target_dir: &str,
+        cut: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.workspace_backend(ws_id) else {
+            window.push_notification(Notification::error(tr("工作区还没有文件后端")), cx);
+            return;
+        };
+        let ws = ws_id.to_string();
+        let target = target_dir.to_string();
+        let host_generation = self.host_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let mut moves: Vec<(String, String)> = Vec::new();
+            let mut copies: Vec<String> = Vec::new();
+            let mut reloads: Vec<String> = Vec::new();
+            let mut errors: Vec<String> = Vec::new();
+            for source in sources {
+                let dest = if cut {
+                    join_rel(&target, base_name(&source))
+                } else {
+                    match unique_copy_destination(&backend, &target, &source).await {
+                        Ok(dest) => dest,
+                        Err(error) => {
+                            errors.push(format!("{}：{error}", base_name(&source)));
+                            continue;
+                        }
+                    }
+                };
+                if dest == source {
+                    continue;
+                }
+                let source_parent = parent_of(&source).to_string();
+                let result = if cut {
+                    backend.rename(&source, &dest).resolve().await
+                } else {
+                    backend.copy(&source, &dest).resolve().await
+                };
+                match result {
+                    Ok(()) => {
+                        if cut {
+                            moves.push((source, dest.clone()));
+                        } else {
+                            copies.push(dest.clone());
+                        }
+                        reloads.push(parent_of(&dest).to_string());
+                        if source_parent != parent_of(&dest) {
+                            reloads.push(source_parent);
+                        }
+                    }
+                    Err(error) => errors.push(format!("{}：{error}", base_name(&source))),
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                if let Some(space) = this.spaces.get_mut(&ws) {
+                    for (from, to) in &moves {
+                        space.files.rename_prefix(from, to);
+                    }
+                }
+                for (from, to) in &moves {
+                    this.retarget_editors(&ws, from, to, cx);
+                    this.push_undo(
+                        &ws,
+                        FileUndo {
+                            kind: FileUndoKind::Rename {
+                                from: from.clone(),
+                                to: to.clone(),
+                            },
+                            label: tr_args("移动 {name}", &[("name", base_name(to).to_string())]),
+                        },
+                    );
+                }
+                for dest in &copies {
+                    this.push_undo(
+                        &ws,
+                        FileUndo {
+                            kind: FileUndoKind::Copied { to: dest.clone() },
+                            label: tr_args("复制 {name}", &[("name", base_name(dest).to_string())]),
+                        },
+                    );
+                }
+                if cut {
+                    this.file_clipboard = None;
+                }
+                reloads.sort();
+                reloads.dedup();
+                for dir in reloads {
+                    this.reload_dir(&ws, &dir, window, cx);
+                }
+                this.refresh_git(cx);
+                for error in errors {
+                    window.push_notification(
+                        Notification::error(tr_args(
+                            "操作失败：{error}",
+                            &[("error", error.to_string())],
+                        )),
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Point every editor whose path is inside `from` at `to` and update the
+    /// tab titles that follow.
+    fn retarget_editors(&mut self, ws_id: &str, from: &str, to: &str, cx: &mut Context<Self>) {
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return;
+        };
+        let editors: Vec<(String, Entity<EditorPane>)> = space
+            .panes
+            .iter()
+            .filter_map(|(pane_id, pane)| {
+                pane.editor()
+                    .map(|editor| (pane_id.clone(), editor.clone()))
+            })
+            .collect();
+        let mut renamed = Vec::new();
+        for (pane_id, editor) in editors {
+            if editor.update(cx, |pane, cx| pane.retarget(from, to, cx)) {
+                let title = editor.read(cx).title().to_string();
+                if let Some(tab) = space.layout.pane_tab(&pane_id) {
+                    renamed.push((tab.id.clone(), title));
+                }
+            }
+        }
+        for (tab_id, title) in renamed {
+            space.layout.rename_tab(&tab_id, title);
+        }
+    }
+
+    pub(crate) fn undo_file_op(
+        &mut self,
+        ws_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(undo) = self
+            .spaces
+            .get_mut(ws_id)
+            .and_then(|space| space.undo.pop())
+        else {
+            window.push_notification(Notification::info(tr("没有可撤销的文件操作")), cx);
+            return;
+        };
+        // Undoing a delete or copy removes/restores the entry on disk, so a
+        // dirty buffer there must not be discarded.
+        let target = match &undo.kind {
+            FileUndoKind::Copied { to } | FileUndoKind::Created { path: to } => Some(to.clone()),
+            FileUndoKind::Trashed { path } => Some(path.clone()),
+            FileUndoKind::Rename { .. } => None,
+        };
+        if let Some(target) = target {
+            let dirty = self.dirty_paths_under(ws_id, &target, cx);
+            if !dirty.is_empty() {
+                if let Some(space) = self.spaces.get_mut(ws_id) {
+                    space.undo.push(undo);
+                }
+                window.push_notification(
+                    Notification::error(tr_args(
+                        "撤销会影响未保存的文件：{files}",
+                        &[("files", dirty.join(", "))],
+                    )),
+                    cx,
+                );
+                return;
+            }
+        }
+        let Some(backend) = self.workspace_backend(ws_id) else {
+            return;
+        };
+        let ws = ws_id.to_string();
+        let kind = undo.kind.clone();
+        let host_generation = self.host_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let result: Result<(), FsError> = match &kind {
+                FileUndoKind::Rename { from, to } => backend.rename(to, from).resolve().await,
+                FileUndoKind::Copied { to } | FileUndoKind::Created { path: to } => {
+                    backend.delete(to, true, false).resolve().await.map(|_| ())
+                }
+                FileUndoKind::Trashed { path } => backend.restore_trash(path).resolve().await,
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        match &kind {
+                            FileUndoKind::Rename { from, to } => {
+                                if let Some(space) = this.spaces.get_mut(&ws) {
+                                    space.files.rename_prefix(to, from);
+                                }
+                                this.retarget_editors(&ws, to, from, cx);
+                                this.reload_dir(&ws, parent_of(to), window, cx);
+                                if parent_of(to) != parent_of(from) {
+                                    this.reload_dir(&ws, parent_of(from), window, cx);
+                                }
+                            }
+                            FileUndoKind::Copied { to } | FileUndoKind::Created { path: to } => {
+                                if let Some(space) = this.spaces.get_mut(&ws) {
+                                    space.files.forget_subtree(to);
+                                }
+                                this.reload_dir(&ws, parent_of(to), window, cx);
+                            }
+                            FileUndoKind::Trashed { path } => {
+                                if let Some(space) = this.spaces.get_mut(&ws) {
+                                    space.files.forget_subtree(path);
+                                }
+                                this.reload_dir(&ws, parent_of(path), window, cx);
+                            }
+                        }
+                        this.refresh_git(cx);
+                        cx.notify();
+                    }
+                    Err(error) => window.push_notification(
+                        Notification::error(tr_args(
+                            "撤销失败：{error}",
+                            &[("error", error.to_string())],
+                        )),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    // -- prompts ---------------------------------------------------------
+
+    fn open_prompt(
+        &mut self,
+        kind: PromptKind,
+        title: impl Into<SharedString>,
+        hint: impl Into<SharedString>,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title: SharedString = title.into();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+        input.update(cx, |state, cx| {
+            state.set_value(value, window, cx);
+            state.focus(window, cx);
+        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.confirm_prompt(window, cx);
+                }
+            },
+        );
+        self.prompt = Some(PromptState {
+            title,
+            kind,
+            input,
             error: None,
+        });
+        self._prompt_sub = Some(sub);
+        self.palette = None;
+        self.settings_open = false;
+        self.add_ws_open = false;
+        self.add_ws_input = None;
+        self.remote_picker = RemotePicker::default();
+        self._add_ws_sub = None;
+        self.dismiss_ssh();
+        self.show_overlay(Overlay::Prompt, window, cx);
+        let input = self.prompt.as_ref().map(|prompt| prompt.input.clone());
+        window.defer(cx, move |window, cx| {
+            if let Some(input) = input.clone() {
+                input.update(cx, |state, cx| state.focus(window, cx));
+            }
+        });
+        cx.notify();
+    }
+
+    fn prompt_error(&mut self, error: impl Into<SharedString>) {
+        if let Some(prompt) = &mut self.prompt {
+            prompt.error = Some(error.into());
+        }
+    }
+
+    fn close_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt = None;
+        self._prompt_sub = None;
+        if self.shell_overlay == Some(Overlay::Prompt) {
+            self.shell_overlay = None;
+            window.close_dialog(cx);
+        }
+        self.focus_active_tab(window, cx);
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_path_prompt(
+        &mut self,
+        ws: String,
+        dir: String,
+        raw: &str,
+        is_dir: bool,
+        remote: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rel = match validate_rel_path(raw, remote) {
+            Ok(rel) => rel,
+            Err(error) => {
+                self.prompt_error(error);
+                return;
+            }
+        };
+        let Some(backend) = self.workspace_backend(&ws) else {
+            self.prompt_error(tr("工作区还没有文件后端"));
+            return;
+        };
+        let path = join_rel(&dir, &rel);
+        let reload = dir;
+        self.close_prompt(window, cx);
+        let host_generation = self.host_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = if is_dir {
+                backend.create_dir(&path).resolve().await
+            } else {
+                backend.create_file(&path).resolve().await
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        this.push_undo(
+                            &ws,
+                            FileUndo {
+                                kind: FileUndoKind::Created { path: path.clone() },
+                                label: tr_args(
+                                    "新建 {name}",
+                                    &[("name", base_name(&path).to_string())],
+                                ),
+                            },
+                        );
+                        this.reload_dir(&ws, &reload, window, cx);
+                        this.refresh_git(cx);
+                        cx.notify();
+                    }
+                    Err(error) => window.push_notification(
+                        Notification::error(tr_args(
+                            "新建失败：{error}",
+                            &[("error", error.to_string())],
+                        )),
+                        cx,
+                    ),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = &self.prompt else {
+            return;
+        };
+        let raw = prompt.input.read(cx).value().trim().to_string();
+        let kind = prompt.kind.clone();
+        let remote = match &kind {
+            PromptKind::NewFile { ws, .. }
+            | PromptKind::NewDir { ws, .. }
+            | PromptKind::RenameFile { ws, .. } => self.workspace_is_remote(ws),
+            _ => false,
+        };
+        match kind {
+            PromptKind::NewTab => {
+                let title = if raw.is_empty() {
+                    self.current_space()
+                        .map(|space| {
+                            next_numbered_title(
+                                space.layout.tabs.iter().map(|tab| tab.title.as_str()),
+                            )
+                        })
+                        .unwrap_or_else(|| "1".to_string())
+                } else {
+                    raw
+                };
+                self.close_prompt(window, cx);
+                self.create_terminal_tab(Some(title), window, cx);
+            }
+            PromptKind::RenameTab { tab_id } => {
+                if raw.is_empty() {
+                    self.prompt_error(tr("名称不能为空"));
+                    return;
+                }
+                let Some(space) = self.current_space_mut() else {
+                    self.prompt_error(tr("重命名失败"));
+                    return;
+                };
+                if !space.layout.rename_tab(&tab_id, raw) {
+                    self.prompt_error(tr("重命名失败"));
+                    return;
+                }
+                self.persist_layouts(cx);
+                self.close_prompt(window, cx);
+            }
+            PromptKind::RenamePane { pane_id } => {
+                if raw.is_empty() {
+                    self.prompt_error(tr("名称不能为空"));
+                    return;
+                }
+                let terminal = self
+                    .current_space()
+                    .and_then(|space| space.panes.get(&pane_id))
+                    .and_then(PaneItem::terminal)
+                    .cloned();
+                let Some(terminal) = terminal else {
+                    self.prompt_error(tr("重命名失败"));
+                    return;
+                };
+                terminal.update(cx, |terminal, cx| terminal.rename(raw, cx));
+                self.persist_layouts(cx);
+                self.close_prompt(window, cx);
+            }
+            PromptKind::RenameWorkspace { id } => {
+                if raw.is_empty() {
+                    self.prompt_error(tr("名称不能为空"));
+                    return;
+                }
+                if !self.workspaces.rename(&id, raw) {
+                    self.prompt_error(tr("重命名失败"));
+                    return;
+                }
+                self.save_workspaces();
+                self.close_prompt(window, cx);
+                self.refresh_tool_panels(cx);
+            }
+            PromptKind::NewGroup { member } => {
+                let name = if raw.is_empty() {
+                    tr("新分组").to_string()
+                } else {
+                    raw.clone()
+                };
+                let group = self.workspaces.create_group(name);
+                if let Some(member) = member {
+                    self.workspaces
+                        .move_workspace_into_group(&member, &group.id);
+                }
+                self.save_workspaces();
+                self.close_prompt(window, cx);
+                self.refresh_tool_panels(cx);
+            }
+            PromptKind::RenameGroup { id } => {
+                if raw.is_empty() {
+                    self.prompt_error(tr("名称不能为空"));
+                    return;
+                }
+                if !self.workspaces.rename_group(&id, raw) {
+                    self.prompt_error(tr("重命名失败"));
+                    return;
+                }
+                self.save_workspaces();
+                self.close_prompt(window, cx);
+                self.refresh_tool_panels(cx);
+            }
+            PromptKind::NewFile { ws, dir } => {
+                self.create_path_prompt(ws, dir, raw.as_str(), false, remote, window, cx);
+            }
+            PromptKind::NewDir { ws, dir } => {
+                self.create_path_prompt(ws, dir, raw.as_str(), true, remote, window, cx);
+            }
+            PromptKind::RenameFile { ws, from } => {
+                let parent = parent_of(&from).to_string();
+                if let Err(error) = validate_component(&raw, remote) {
+                    self.prompt_error(error);
+                    return;
+                }
+                let to = join_rel(&parent, &raw);
+                if to == from {
+                    self.close_prompt(window, cx);
+                    return;
+                }
+                let Some(backend) = self.workspace_backend(&ws) else {
+                    self.prompt_error(tr("工作区还没有文件后端"));
+                    return;
+                };
+                self.close_prompt(window, cx);
+                let host_generation = self.host_generation;
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = backend.rename(&from, &to).resolve().await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.host_generation != host_generation {
+                            return;
+                        }
+                        match result {
+                            Ok(()) => {
+                                if let Some(space) = this.spaces.get_mut(&ws) {
+                                    space.files.rename_prefix(&from, &to);
+                                }
+                                this.retarget_editors(&ws, &from, &to, cx);
+                                this.push_undo(
+                                    &ws,
+                                    FileUndo {
+                                        kind: FileUndoKind::Rename {
+                                            from: from.clone(),
+                                            to: to.clone(),
+                                        },
+                                        label: tr_args(
+                                            "重命名 {name}",
+                                            &[("name", base_name(&to).to_string())],
+                                        ),
+                                    },
+                                );
+                                this.reload_dir(&ws, &parent, window, cx);
+                                if parent_of(&to) != parent.as_str() {
+                                    this.reload_dir(&ws, parent_of(&to), window, cx);
+                                }
+                                this.refresh_git(cx);
+                                cx.notify();
+                            }
+                            Err(error) => window.push_notification(
+                                Notification::error(tr_args(
+                                    "重命名失败：{error}",
+                                    &[("error", error.to_string())],
+                                )),
+                                cx,
+                            ),
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    // -- GIT -------------------------------------------------------------
+
+    /// Reload only the status the GIT panel shows. Diff panes that emitted a
+    /// change already reloaded themselves.
+    fn reload_git_info(&mut self, cx: &mut Context<Self>) {
+        self.git_generation = self.git_generation.wrapping_add(1);
+        if self.is_remote() {
+            self.refresh_remote_git(cx);
+            return;
+        }
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        space.git = load_git(&space.root);
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    /// Watcher refreshes run `git status` and `git log` on the blocking pool.
+    /// A generation ticket and workspace check discard a result that lands
+    /// after another refresh or a workspace switch.
+    fn refresh_git_async(&mut self, cx: &mut Context<Self>) {
+        if !self.tool_visible {
+            return;
+        }
+        if self.is_remote() {
+            self.refresh_remote_git(cx);
+            return;
+        }
+        let Some((ws_id, root)) = self
+            .current_space()
+            .filter(|space| !space.is_remote())
+            .map(|space| (self.active_ws.clone(), space.root.clone()))
+        else {
+            return;
+        };
+        let host_generation = self.host_generation;
+        self.git_generation = self.git_generation.wrapping_add(1);
+        let generation = self.git_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = crate::runtime::runtime().spawn_blocking(move || {
+            let _ = tx.send_blocking(load_git(&root));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(git) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if !this.tool_visible
+                    || this.host_generation != host_generation
+                    || this.active_ws != ws_id
+                    || this.git_generation != generation
+                {
+                    return;
+                }
+                let Some(space) = this.spaces.get_mut(&ws_id) else {
+                    return;
+                };
+                space.git = git;
+                this.refresh_tool_panels(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Remote status runs `git -C <root> status --porcelain=v2` over an exec
+    /// channel and parses it with the same `cob-git` parser as the local
+    /// backend, so both GIT panels show one model.
+    fn refresh_remote_git(&mut self, cx: &mut Context<Self>) {
+        let Some(remote) = self
+            .current_space()
+            .and_then(Space::backend)
+            .and_then(Backend::remote)
+            .cloned()
+        else {
+            return;
+        };
+        let root = remote.root().to_string();
+        let control = remote.control().clone();
+        self.git_generation = self.git_generation.wrapping_add(1);
+        let generation = self.git_generation;
+        let root_for_task = root.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let command = cob_gitcmd::status(&root_for_task).shell(cob_session::posix_quote);
+            let output = control
+                .exec(&command, Duration::from_secs(8), 2 * 1024 * 1024)
+                .await;
+            let commits = match &output {
+                Ok(output)
+                    if output.exit_status == Some(0) && !output.rejected && !output.timed_out =>
+                {
+                    let command = cob_gitcmd::log(&root_for_task, GIT_LOG_LIMIT)
+                        .shell(cob_session::posix_quote);
+                    match control
+                        .exec(&command, Duration::from_secs(8), 2 * 1024 * 1024)
+                        .await
+                    {
+                        Ok(output)
+                            if output.exit_status == Some(0)
+                                && !output.rejected
+                                && !output.timed_out =>
+                        {
+                            parse_log(&output.stdout_text())
+                        }
+                        _ => Vec::new(),
+                    }
+                }
+                _ => Vec::new(),
+            };
+            let _ = tx.send((output, commits)).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((output, commits)) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.git_generation != generation {
+                    return;
+                }
+                let Some(space) = this.current_space_mut() else {
+                    return;
+                };
+                match output {
+                    Ok(output)
+                        if output.exit_status == Some(0)
+                            && !output.rejected
+                            && !output.timed_out =>
+                    {
+                        space.git = GitInfo::from_status(
+                            parse_status(&output.stdout_text(), PathBuf::from(&root)),
+                            commits,
+                        );
+                        if !output.stderr.is_empty() {
+                            space.git.error = Some(output.stderr_text().into());
+                        }
+                    }
+                    Ok(output) => {
+                        let stderr = output.stderr_text();
+                        if stderr.to_ascii_lowercase().contains("not a git repository") {
+                            space.git = GitInfo::default();
+                        } else {
+                            space.git = GitInfo {
+                                repo: true,
+                                error: Some(if stderr.trim().is_empty() {
+                                    tr("远程 Git 命令失败").into()
+                                } else {
+                                    stderr.into()
+                                }),
+                                ..GitInfo::default()
+                            };
+                        }
+                    }
+                    Err(error) => {
+                        space.git = GitInfo {
+                            repo: true,
+                            error: Some(format!("{error:#}").into()),
+                            ..GitInfo::default()
+                        };
+                    }
+                }
+                this.refresh_tool_panels(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Reload the status and every open diff in the active workspace. Used
+    /// when something outside a diff tab may have changed repository state.
+    fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        self.reload_git_info(cx);
+        self.reload_open_diffs(cx);
+    }
+
+    fn reload_open_diffs(&mut self, cx: &mut Context<Self>) {
+        let diffs: Vec<Entity<DiffPane>> = self
+            .current_space()
+            .map(|space| {
+                space
+                    .panes
+                    .values()
+                    .filter_map(PaneItem::diff)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for diff in diffs {
+            diff.update(cx, |pane, cx| pane.load(cx));
+        }
+    }
+
+    pub(crate) fn stage_all(&mut self, cx: &mut Context<Self>) {
+        if self.is_remote() {
+            self.remote_git_command(|root| Ok(cob_gitcmd::stage_all(root)), cx);
+            return;
+        }
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let Ok(repo) = GitRepo::new(&space.root) else {
+            return;
+        };
+        if let Err(error) = repo.stage_all() {
+            log::warn!("1.0 git: stage all failed: {error}");
+        }
+        self.refresh_git(cx);
+    }
+
+    pub(crate) fn unstage_all(&mut self, cx: &mut Context<Self>) {
+        if self.is_remote() {
+            self.remote_git_command(
+                |root| Ok(cob_gitcmd::GitCommand::new(root).literal("reset")),
+                cx,
+            );
+            return;
+        }
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let Ok(repo) = GitRepo::new(&space.root) else {
+            return;
+        };
+        if let Err(error) = repo.unstage_all() {
+            log::warn!("1.0 git: unstage all failed: {error}");
+        }
+        self.refresh_git(cx);
+    }
+
+    pub(crate) fn toggle_git_file(
+        &mut self,
+        ws: &str,
+        path: &str,
+        orig_path: Option<&str>,
+        staged: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_ws != ws {
+            return;
+        }
+        let mut paths = vec![path.to_string()];
+        if let Some(orig_path) = orig_path
+            && orig_path != path
+        {
+            paths.push(orig_path.to_string());
+        }
+        if self.is_remote() {
+            self.remote_git_command(
+                move |root| {
+                    if staged {
+                        cob_gitcmd::unstage_paths(root, &paths, cob_gitcmd::PathPlatform::Posix)
+                    } else {
+                        cob_gitcmd::stage_paths(root, &paths, cob_gitcmd::PathPlatform::Posix)
+                    }
+                },
+                cx,
+            );
+            return;
+        }
+        let Some(space) = self.spaces.get(ws) else {
+            return;
+        };
+        let Ok(repo) = GitRepo::new(&space.root) else {
+            return;
+        };
+        let result = if staged {
+            repo.unstage(&paths)
+        } else {
+            repo.stage(&paths)
+        };
+        if let Err(error) = result {
+            log::warn!("1.0 git: file stage toggle failed: {error}");
+            window.push_notification(
+                Notification::error(tr_args(
+                    "操作失败：{error}",
+                    &[("error", error.to_string())],
+                )),
+                cx,
+            );
+        }
+        self.refresh_git(cx);
+    }
+
+    /// Run one fire-and-forget Git mutation on the remote and reload status.
+    fn remote_git_command(
+        &mut self,
+        build: impl FnOnce(&str) -> Result<cob_gitcmd::GitCommand, cob_gitcmd::GitCommandError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(remote) = self
+            .current_space()
+            .and_then(Space::backend)
+            .and_then(Backend::remote)
+            .cloned()
+        else {
+            return;
+        };
+        let root = remote.root().to_string();
+        let control = remote.control().clone();
+        let command = match build(&root) {
+            Ok(command) => command.shell(cob_session::posix_quote),
+            Err(error) => {
+                log::warn!("1.0 remote git: invalid command: {error}");
+                return;
+            }
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let output = control
+                .exec(&command, Duration::from_secs(15), 256 * 1024)
+                .await;
+            let _ = tx.send(output).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(output) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(output) = output
+                    && (output.exit_status != Some(0) || !output.stderr.is_empty())
+                {
+                    let message = output.stderr_text();
+                    log::warn!(
+                        "1.0 remote git: command failed: {}",
+                        if message.trim().is_empty() {
+                            "no stderr"
+                        } else {
+                            message.trim()
+                        }
+                    );
+                }
+                this.refresh_git(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Commit the staged index with the GIT panel's message. The message is
+    /// cleared only after Git accepts the commit, so a failure keeps the
+    /// user's text for a retry.
+    pub(crate) fn commit_git(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let message = self.commit_message.read(cx).value().trim().to_string();
+        if message.is_empty() {
+            if let Some(space) = self.spaces.get_mut(&self.active_ws) {
+                space.git_message_error = Some(tr("提交信息为空").into());
+            }
+            self.refresh_tool_panels(cx);
+            cx.notify();
+            return;
+        }
+        let ws = self.active_ws.clone();
+        if self
+            .spaces
+            .get(&ws)
+            .is_some_and(|space| space.git_committing)
+        {
+            return;
+        }
+        if let Some(space) = self.spaces.get_mut(&ws) {
+            space.git_committing = true;
+            space.git_message_error = None;
+        }
+        self.refresh_tool_panels(cx);
+        cx.notify();
+        if self.is_remote() {
+            self.commit_remote_git(ws, message, push, window, cx);
+        } else {
+            self.commit_local_git(ws, message, push, window, cx);
+        }
+    }
+
+    fn finish_commit(
+        &mut self,
+        ws: &str,
+        result: Result<(), String>,
+        push: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(()) => {
+                self.commit_message
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                if let Some(space) = self.spaces.get_mut(ws) {
+                    space.git_committing = false;
+                    space.git_message_error = None;
+                }
+                window.push_notification(
+                    Notification::info(if push {
+                        tr("已提交并推送")
+                    } else {
+                        tr("已提交")
+                    }),
+                    cx,
+                );
+            }
+            Err(error) => {
+                if let Some(space) = self.spaces.get_mut(ws) {
+                    space.git_committing = false;
+                    space.git_message_error = Some(error.clone().into());
+                }
+                window.push_notification(Notification::error(error), cx);
+            }
+        }
+        self.refresh_git(cx);
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    fn commit_local_git(
+        &mut self,
+        ws: String,
+        message: String,
+        push: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.spaces.get(&ws).map(|space| space.root.clone()) else {
+            self.finish_commit(&ws, Err(tr("工作区不存在")), push, window, cx);
+            return;
+        };
+        let host_generation = self.host_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn_blocking(move || {
+            let result = (|| -> Result<(), String> {
+                let repo = GitRepo::new(&root).map_err(|error| error.to_string())?;
+                repo.commit_with(&message, CommitOptions::default())
+                    .map_err(|error| error.to_string())?;
+                if push {
+                    repo.push().map_err(|error| {
+                        tr_args(
+                            "提交已完成，推送失败：{error}",
+                            &[("error", error.to_string())],
+                        )
+                    })?;
+                }
+                Ok(())
+            })();
+            let _ = tx.send_blocking(result);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                this.finish_commit(&ws, result, push, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn commit_remote_git(
+        &mut self,
+        ws: String,
+        message: String,
+        push: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(remote) = self
+            .spaces
+            .get(&ws)
+            .and_then(Space::backend)
+            .and_then(Backend::remote)
+            .cloned()
+        else {
+            self.finish_commit(&ws, Err(tr("远程文件后端尚未就绪")), push, window, cx);
+            return;
+        };
+        let root = remote.root().to_string();
+        let control = remote.control().clone();
+        let commit = cob_gitcmd::CommitFlags::default().message(&root, &message);
+        let command = if push {
+            cob_gitcmd::shell_and(&[commit, cob_gitcmd::push(&root)], cob_session::posix_quote)
+        } else {
+            commit.shell(cob_session::posix_quote)
+        };
+        let host_generation = self.host_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let output = control
+                .exec(&command, Duration::from_secs(30), 512 * 1024)
+                .await;
+            let _ = tx.send(output).await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(output) = rx.recv().await else {
+                return;
+            };
+            let result = match output {
+                Ok(output)
+                    if output.exit_status == Some(0) && !output.rejected && !output.timed_out =>
+                {
+                    Ok(())
+                }
+                Ok(output) => {
+                    let stderr = output.stderr_text();
+                    Err(if stderr.trim().is_empty() {
+                        tr("远程 Git 提交失败").to_string()
+                    } else {
+                        stderr.trim().to_string()
+                    })
+                }
+                Err(error) => Err(format!("{error:#}")),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                this.finish_commit(&ws, result, push, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    // -- preferences -----------------------------------------------------
+
+    fn zoom_terminal(&mut self, step: f32, cx: &mut Context<Self>) {
+        prefs::zoom_terminal(cx, step);
+        self.apply_prefs(cx);
+    }
+
+    fn reset_terminal_zoom(&mut self, cx: &mut Context<Self>) {
+        prefs::reset_terminal_zoom(cx);
+        self.apply_prefs(cx);
+    }
+
+    fn apply_prefs(&mut self, cx: &mut Context<Self>) {
+        let palette = terminal_palette(cx);
+        let font_size = px(prefs::terminal_size(cx));
+        let preview_tabs = cx.global::<Prefs>().preview_tabs;
+        let diff_mode = cx.global::<Prefs>().diff_mode;
+        for space in self.spaces.values_mut() {
+            if !preview_tabs {
+                space.preview_tab_id = None;
+            }
+            for pane in space.panes.values().filter_map(PaneItem::terminal) {
+                pane.update(cx, |pane, cx| {
+                    pane.set_style(font_size, palette, cx);
+                });
+            }
+            for pane in space.panes.values().filter_map(PaneItem::diff) {
+                pane.update(cx, |pane, cx| {
+                    pane.sync_preference_mode(diff_mode, cx);
+                });
+            }
+        }
+        for slot in self.hosts.values_mut() {
+            for space in slot.state.spaces.values_mut() {
+                for pane in space.panes.values().filter_map(PaneItem::diff) {
+                    pane.update(cx, |pane, cx| {
+                        pane.sync_preference_mode(diff_mode, cx);
+                    });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    // -- overlays --------------------------------------------------------
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        self.palette = Some(state.clone());
+        self.settings_open = false;
+        self.add_ws_open = false;
+        self.add_ws_input = None;
+        self._add_ws_sub = None;
+        self.show_overlay(Overlay::Palette, window, cx);
+        window.defer(cx, move |window, cx| {
+            state.update(cx, |state, cx| state.focus(window, cx));
+        });
+        cx.notify();
+    }
+
+    /// Probe the resolved agent registry for the active host. The settings
+    /// list must be populated immediately from the catalog, while PATH and
+    /// version checks stay off the render thread.
+    fn scan_agents(&mut self, cx: &mut Context<Self>) {
+        if self.agents_scanning {
+            return;
+        }
+        self.agents_scanning = true;
+        if self.is_remote() {
+            self.scan_remote_agents(cx);
+        } else {
+            self.scan_local_agents(cx);
+        }
+        cx.notify();
+    }
+
+    fn scan_local_agents(&mut self, cx: &mut Context<Self>) {
+        let registry = resolve_registry(&[], &[]);
+        let project_root = self.workspaces.active_local_root().map(Path::to_path_buf);
+        let host_generation = self.host_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn_blocking(move || {
+            let views = discover_local(
+                &registry,
+                DiscoveryOptions {
+                    project_root: project_root.as_deref(),
+                    extra_path: None,
+                },
+            );
+            let _ = tx.send_blocking(views);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(views) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.host_generation != host_generation || this.is_remote() {
+                    return;
+                }
+                this.agent_views = views;
+                this.agents_scanning = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn scan_remote_agents(&mut self, cx: &mut Context<Self>) {
+        let Some(remote) = self.remote.clone() else {
+            self.agents_scanning = false;
+            self.agent_views.clear();
+            return;
+        };
+        let registry = resolve_registry(&[], &[]);
+        let mut probe_bins = Vec::new();
+        for agent in &registry {
+            for bin in searchable_bins(&agent.definition) {
+                if !probe_bins.iter().any(|candidate| candidate == bin) {
+                    probe_bins.push(bin.to_string());
+                }
+            }
+        }
+        let bins = probe_bins
+            .iter()
+            .map(|bin| cob_session::posix_quote(bin))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let script = format!(
+            "for b in {bins}; do p=$(command -v \"$b\" 2>/dev/null) || p=\"\"; printf '%s\\t%s\\n' \"$b\" \"$p\"; done"
+        );
+        let host_generation = self.host_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let result = remote
+                .control
+                .exec(&script, Duration::from_secs(8), 512 * 1024)
+                .await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.host_generation != host_generation || !this.is_remote() {
+                    return;
+                }
+                let paths: HashMap<String, String> = result
+                    .ok()
+                    .filter(|output| {
+                        output.exit_status == Some(0) && !output.rejected && !output.timed_out
+                    })
+                    .map(|output| {
+                        output
+                            .stdout_text()
+                            .lines()
+                            .filter_map(|line| line.split_once('\t'))
+                            .filter_map(|(bin, path)| {
+                                let path = path.trim();
+                                (!path.is_empty()).then(|| (bin.to_string(), path.to_string()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                this.agent_views = registry
+                    .into_iter()
+                    .map(|agent| {
+                        let path = searchable_bins(&agent.definition)
+                            .into_iter()
+                            .find_map(|bin| paths.get(bin).cloned());
+                        let installed = path.is_some();
+                        AgentView {
+                            agent,
+                            installed,
+                            path: path.map(PathBuf::from),
+                            version: None,
+                            health: if installed {
+                                AgentHealth::Ok
+                            } else {
+                                AgentHealth::Missing
+                            },
+                        }
+                    })
+                    .collect();
+                this.agents_scanning = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn rescan_agents(&mut self, cx: &mut Context<Self>) {
+        self.agents_scanning = false;
+        self.agent_views.clear();
+        self.scan_agents(cx);
+    }
+
+    fn set_update_source(&mut self, source: updates::UpdateSource, cx: &mut Context<Self>) {
+        if cx.global::<Prefs>().update_source == source {
+            return;
+        }
+        if let UpdateDownload::Downloading { cancel, .. } = &self.update_download {
+            cancel.cancel();
+        }
+        self.update_download_generation = self.update_download_generation.wrapping_add(1);
+        self.update_generation = self.update_generation.wrapping_add(1);
+        prefs::update(cx, |prefs| prefs.update_source = source);
+        self.update_check = UpdateCheck::Idle;
+        self.update_download = UpdateDownload::Idle;
+        cx.notify();
+    }
+
+    /// Check the selected release host without holding up startup or the UI.
+    /// The request has its own timeout, and every transport/API/parse failure
+    /// lands in `UpdateCheck::Failed` rather than becoming an application
+    /// error.
+    fn check_updates(&mut self, window: &mut Window, notify: bool, cx: &mut Context<Self>) {
+        if self.update_check.is_checking() {
+            return;
+        }
+        if let UpdateDownload::Downloading { cancel, .. } = &self.update_download {
+            cancel.cancel();
+        }
+        self.update_download_generation = self.update_download_generation.wrapping_add(1);
+        self.update_download = UpdateDownload::Idle;
+        let source = cx.global::<Prefs>().update_source;
+        self.update_generation = self.update_generation.wrapping_add(1);
+        let generation = self.update_generation;
+        self.update_check = UpdateCheck::Checking;
+
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let result = updates::check(source).await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.update_generation != generation {
+                    return;
+                }
+                if notify {
+                    match &result {
+                        UpdateCheck::UpToDate { version, .. } => {
+                            window.push_notification(
+                                Notification::success(tr_args(
+                                    "当前已是最新版本（{version}）",
+                                    &[("version", version.clone())],
+                                )),
+                                cx,
+                            );
+                        }
+                        UpdateCheck::Failed => {
+                            window.push_notification(
+                                Notification::error(tr("检查更新失败，请稍后重试")),
+                                cx,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                this.update_check = result;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn start_update_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(release) = self.update_check.available_release().cloned() else {
+            return;
+        };
+        let Some(asset) = release.asset.clone() else {
+            cx.open_url(&release.url);
+            return;
+        };
+        let version = release.version;
+        let cancel = Cancellation::new();
+        self.update_download_generation = self.update_download_generation.wrapping_add(1);
+        let generation = self.update_download_generation;
+        self.update_download = UpdateDownload::Downloading {
+            progress: 0,
+            cancel: cancel.clone(),
         };
 
-        assert!(!git_side_is_stale(&status, "both.txt", true));
-        assert!(!git_side_is_stale(&status, "both.txt", false));
-        assert!(!git_side_is_stale(&status, "staged-only.txt", true));
-        assert!(git_side_is_stale(&status, "staged-only.txt", false));
-        assert!(git_side_is_stale(&status, "worktree-only.txt", true));
-        assert!(!git_side_is_stale(&status, "worktree-only.txt", false));
-        assert!(!git_side_is_stale(&status, "new.txt", false));
-        // A file that disappeared from status after a commit has no side left.
-        assert!(git_side_is_stale(&status, "committed.txt", true));
-        assert!(git_side_is_stale(&status, "committed.txt", false));
+        let (tx, rx) = async_channel::bounded(16);
+        crate::runtime::runtime().spawn(async move {
+            updates::download_asset(asset, prefs::updates_dir(), cancel, tx).await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.update_download_generation != generation {
+                        return;
+                    }
+                    match event {
+                        updates::DownloadEvent::Progress(progress) => {
+                            if let UpdateDownload::Downloading {
+                                progress: current, ..
+                            } = &mut this.update_download
+                            {
+                                *current = progress;
+                                cx.notify();
+                            }
+                        }
+                        updates::DownloadEvent::Finished(path) => {
+                            this.update_download = UpdateDownload::Downloaded {
+                                version: version.clone(),
+                                path,
+                            };
+                            window.push_notification(
+                                Notification::success(tr_args(
+                                    "版本 {version} 下载完成",
+                                    &[("version", version.clone())],
+                                )),
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                        updates::DownloadEvent::Failed(error) => {
+                            log::warn!("update download failed: {error}");
+                            this.update_download = UpdateDownload::Failed {
+                                version: version.clone(),
+                            };
+                            window.push_notification(
+                                Notification::error(tr("下载更新失败，请稍后重试")),
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
-    #[test]
-    fn image_zoom_keeps_the_point_under_the_cursor() {
-        // At scale 1 the point 100px right of centre sits at image x=100.
-        // Doubling the scale must keep it there, so the centre moves left.
-        assert_eq!(
-            image_anchor_zoom((100.0, 0.0), (0.0, 0.0), 1.0, 2.0),
-            (-100.0, 0.0)
-        );
-        // Zooming around the centre leaves the pan untouched.
-        assert_eq!(
-            image_anchor_zoom((0.0, 0.0), (40.0, -20.0), 2.0, 1.0),
-            (20.0, -10.0)
-        );
-        // An existing pan is preserved under the anchor point.
-        assert_eq!(
-            image_anchor_zoom((100.0, 100.0), (100.0, 100.0), 2.0, 4.0),
-            (100.0, 100.0)
-        );
-    }
-
-    #[test]
-    fn renames_move_open_editors_below_the_renamed_directory() {
-        assert_eq!(
-            renamed_path("src/main.rs", "src", "lib").as_deref(),
-            Some("lib/main.rs")
-        );
-        assert_eq!(
-            renamed_path("src/main.rs", "src/main.rs", "src/app.rs").as_deref(),
-            Some("src/app.rs")
-        );
-        assert_eq!(renamed_path("src-old/main.rs", "src", "lib"), None);
-        assert!(path_is_under("src/main.rs", "src"));
-        assert!(path_is_under("src", "src"));
-        assert!(!path_is_under("src-old/main.rs", "src"));
-    }
-
-    #[test]
-    fn a_renamed_diff_tab_rebuilds_its_label_from_the_file_path() {
-        // `OpenFile::path` is only the tab label for diff tabs; rename must
-        // update the real path and regenerate the label instead of treating
-        // "diff: src/main.rs" as a path component.
-        assert_eq!(diff_tab_label("src/main.rs", false), "diff: src/main.rs");
-        assert_eq!(
-            diff_tab_label("src/main.rs", true),
-            "diff (staged): src/main.rs"
-        );
-    }
-
-    #[test]
-    fn line_endings_follow_the_document() {
-        assert_eq!(LineEnding::detect(b""), LineEnding::Lf);
-        assert_eq!(LineEnding::detect(b"a\nb\n"), LineEnding::Lf);
-        assert_eq!(LineEnding::detect(b"a\r\nb\r\n"), LineEnding::Crlf);
-        assert_eq!(LineEnding::detect(b"a\r\nb\r\nc\n"), LineEnding::Crlf);
-    }
-
-    #[test]
-    fn inline_new_entries_use_the_selected_folder_or_file_parent() {
-        assert_eq!(inline_new_parent("", false), "");
-        assert_eq!(inline_new_parent("src", true), "src");
-        assert_eq!(inline_new_parent("src/main.rs", false), "src");
-        assert_eq!(inline_new_parent("a/b/c.txt", false), "a/b");
-    }
-
-    #[test]
-    fn inline_parent_depth_counts_path_components() {
-        assert_eq!(inline_parent_depth(""), 0);
-        assert_eq!(inline_parent_depth("src"), 1);
-        assert_eq!(inline_parent_depth("a/b"), 2);
-        assert_eq!(inline_parent_depth("/a/b/"), 2);
-    }
-
-    #[test]
-    fn parent_path_stops_at_the_last_separator() {
-        assert_eq!(parent_path("a/b/c"), "a/b");
-        assert_eq!(parent_path("a"), "");
-    }
-
-    #[test]
-    fn delete_targets_drop_descendants_of_selected_folders() {
-        let paths = [
-            "src/a.rs".to_string(),
-            "docs/x.md".to_string(),
-            "src".to_string(),
-        ];
-        assert_eq!(
-            top_level_delete_targets(&paths),
-            vec!["docs/x.md".to_string(), "src".to_string()]
-        );
-        // A shared string prefix is not containment.
-        let siblings = ["src".to_string(), "src2/a".to_string()];
-        assert_eq!(
-            top_level_delete_targets(&siblings),
-            vec!["src".to_string(), "src2/a".to_string()]
-        );
-        assert!(top_level_delete_targets(&[]).is_empty());
-    }
-
-    #[test]
-    fn directory_git_badge_aggregates_only_real_descendants() {
-        let git = |path: &str, label: &str| GitFile {
-            path: path.to_string(),
-            orig_path: None,
-            index: 'M',
-            worktree: 'M',
-            staged: false,
-            unstaged: true,
-            kind: "modified".to_string(),
-            label: label.to_string(),
+    fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        let UpdateDownload::Downloading { cancel, .. } = &self.update_download else {
+            return;
         };
-        let files = vec![
-            git("src/a.rs", "M"),
-            git("src/conflict.rs", "!"),
-            git("src/deep/b.rs", "D"),
-            git("src/type.rs", "T"),
-            git("src2/other.rs", "U"),
-            git("src/new.rs", "A"),
-        ];
-        assert_eq!(
-            git_directory_badge(&files, "src").map(|file| file.label.as_str()),
-            Some("!")
-        );
-        assert!(git_directory_badge(&files, "src/deep").is_some());
-        assert!(git_directory_badge(&files, "missing").is_none());
-        assert!(git_directory_badge(&files, "src2").is_some());
+        cancel.cancel();
+        self.update_download_generation = self.update_download_generation.wrapping_add(1);
+        self.update_download = UpdateDownload::Idle;
+        cx.notify();
     }
+
+    fn install_downloaded_update(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let titles = self.dirty_editor_titles(cx);
+        if titles.is_empty() {
+            self.launch_downloaded_update(path, window, cx);
+            return;
+        }
+
+        self.pending_install = Some(path);
+        self.pending_window_close = true;
+        window.close_dialog(cx);
+        let view = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.confirm_window_close(titles, window, cx);
+            });
+        });
+    }
+
+    fn launch_downloaded_update(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_install = None;
+        self.pending_window_close = false;
+        match crate::platform::launch_file(&path) {
+            Ok(()) => {
+                self.kill_all_sessions(cx);
+                cx.quit();
+            }
+            Err(error) => {
+                log::warn!("launch update installer {}: {error}", path.display());
+                window.push_notification(Notification::error(tr("无法启动更新安装程序")), cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = true;
+        self.recording_shortcut = None;
+        self.palette = None;
+        self.add_ws_open = false;
+        self.add_ws_input = None;
+        self.remote_picker = RemotePicker::default();
+        self._add_ws_sub = None;
+        self.scan_agents(cx);
+        self.show_overlay(Overlay::Settings, window, cx);
+        cx.notify();
+    }
+
+    fn open_add_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = if self.is_remote() {
+            tr("远程目录的绝对路径（例如 /srv/app）…")
+        } else {
+            tr("工作区目录的绝对路径…")
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.add_workspace_from_input(window, cx);
+                }
+                InputEvent::Change => this.sync_remote_picker(window, cx),
+                _ => {}
+            },
+        );
+        self.add_ws_input = Some(input.clone());
+        self._add_ws_sub = Some(sub);
+        self.add_ws_open = true;
+        self.palette = None;
+        self.settings_open = false;
+        self.dismiss_ssh();
+        if self.is_remote() {
+            // A new remote workspace starts at the login directory, the way a
+            // fresh shell does, rather than at the workspace that happens to
+            // be active. `~` is what the input shows; adding it expands to the
+            // home path reported by the remote `pwd`.
+            if let Some(input) = self.add_ws_input.clone() {
+                input.update(cx, |state, cx| state.set_value("~/", window, cx));
+            }
+            self.remote_picker = RemotePicker::default();
+            self.sync_remote_picker(window, cx);
+        }
+        self.show_overlay(Overlay::AddWorkspace, window, cx);
+        window.defer(cx, move |window, cx| {
+            input.update(cx, |state, cx| state.focus(window, cx));
+        });
+        cx.notify();
+    }
+
+    /// List the directories that match the current remote path input.
+    ///
+    /// This deliberately does not use the workspace-scoped [`Backend`]: that
+    /// backend is rooted at the current workspace and rejects absolute paths,
+    /// so it can never reach a sibling directory. The window's control channel
+    /// opens a temporary SFTP session instead, which is why the picker can
+    /// start at `~` and walk anywhere the account may read.
+    fn sync_remote_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_remote() {
+            return;
+        }
+        let Some(input) = self.add_ws_input.clone() else {
+            self.remote_picker = RemotePicker::default();
+            return;
+        };
+        let mut query = input.read(cx).value().to_string();
+        // A bare `~` is the default; list its children like `~/`.
+        if query == "~" {
+            query.push('/');
+        }
+        if query == self.remote_picker.query {
+            return;
+        }
+        let generation = self.remote_picker.generation.wrapping_add(1);
+        self.remote_picker = RemotePicker {
+            query: query.clone(),
+            generation,
+            loading: true,
+            ..RemotePicker::default()
+        };
+        let home = self
+            .remote
+            .as_ref()
+            .map(|remote| remote.home.clone())
+            .unwrap_or_default();
+        let Some((parent, prefix)) = crate::remote::split_remote_query(&query, &home) else {
+            self.remote_picker.loading = false;
+            cx.notify();
+            return;
+        };
+        let Some(control) = self.remote.as_ref().map(|remote| remote.control.clone()) else {
+            self.remote_picker.loading = false;
+            self.remote_picker.error = Some(tr("没有活动的 SSH 连接").into());
+            cx.notify();
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            // Typing quickly must not cost one SFTP round trip per keystroke:
+            // wait for a short pause, then list only the final query. A newer
+            // keystroke bumps the generation and this task bails out.
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let Ok(still_current) = this.update(cx, |this, _| {
+                this.remote_picker.generation == generation && this.add_ws_input.is_some()
+            }) else {
+                return;
+            };
+            if !still_current {
+                return;
+            }
+            let (tx, rx) = async_channel::bounded(1);
+            crate::runtime::runtime().spawn(async move {
+                let result = cob_remote::list_remote_dirs(&control, &parent).await;
+                let _ = tx.send(result).await;
+            });
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.remote_picker.generation != generation || this.add_ws_input.is_none() {
+                    return;
+                }
+                this.remote_picker.loading = false;
+                match result {
+                    Ok(dirs) => {
+                        let needle = prefix.to_lowercase();
+                        this.remote_picker.dirs = dirs
+                            .into_iter()
+                            .filter(|dir| {
+                                needle.is_empty() || dir.name.to_lowercase().starts_with(&needle)
+                            })
+                            .take(12)
+                            .collect();
+                    }
+                    Err(error) => {
+                        this.remote_picker.dirs.clear();
+                        this.remote_picker.error = Some(
+                            tr_args("无法列出目录：{error}", &[("error", error.to_string())])
+                                .into(),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// A suggestion click completes the typed path and lists its children.
+    fn pick_remote_dir(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.add_ws_input.clone() else {
+            return;
+        };
+        let next = if path.ends_with('/') {
+            path.to_string()
+        } else {
+            format!("{path}/")
+        };
+        input.update(cx, |state, cx| {
+            state.set_value(next, window, cx);
+            state.focus(window, cx);
+        });
+        self.sync_remote_picker(window, cx);
+    }
+
+    fn open_ssh_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = cx.new(|cx| InputState::new(window, cx).placeholder(tr("主机名或 IP")));
+        let port = cx.new(|cx| InputState::new(window, cx).placeholder("22"));
+        let user = cx.new(|cx| InputState::new(window, cx).placeholder(tr("用户名")));
+        let password = cx.new(|cx| InputState::new(window, cx).placeholder(tr("密码")));
+        password.update(cx, |state, cx| state.set_masked(true, window, cx));
+        let password_toggle =
+            cx.new(|cx| PasswordToggle::new("v1-toggle-password", password.clone(), cx));
+        let key_path = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("私钥路径（例如 ~/.ssh/id_ed25519）"))
+        });
+        let passphrase =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("私钥口令（可选）")));
+        passphrase.update(cx, |state, cx| state.set_masked(true, window, cx));
+        let passphrase_toggle =
+            cx.new(|cx| PasswordToggle::new("v1-toggle-passphrase", passphrase.clone(), cx));
+        let one_key_label = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("OneKey 名称（例如 公司跳板机）"))
+        });
+        self.ssh_form = Some(SshForm {
+            saved_sessions: crate::connections::saved_sessions(),
+            host: host.clone(),
+            port,
+            user,
+            password,
+            password_toggle,
+            auth: SshAuthChoice::Password,
+            key_path,
+            passphrase,
+            passphrase_toggle,
+            one_key_id: None,
+            save_as_one_key: false,
+            one_key_label,
+            trust_new: false,
+            connecting: false,
+            error: None,
+        });
+        self.settings_open = false;
+        self.palette = None;
+        self.add_ws_open = false;
+        self.add_ws_input = None;
+        self.remote_picker = RemotePicker::default();
+        self._add_ws_sub = None;
+        self.show_overlay(Overlay::SshForm, window, cx);
+        window.defer(cx, move |window, cx| {
+            host.update(cx, |state, cx| state.focus(window, cx));
+        });
+        cx.notify();
+    }
+
+    /// Fill the SSH form from a saved profile. Credentials stay encrypted
+    /// until this selection resolves them; connecting remains an explicit
+    /// second action so the user can change a rotated password first.
+    fn fill_saved_ssh(
+        &mut self,
+        session: cob_connections::SavedSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.ssh_form else {
+            return;
+        };
+        form.host
+            .update(cx, |state, cx| state.set_value(&session.host, window, cx));
+        form.port.update(cx, |state, cx| {
+            state.set_value(session.port.to_string(), window, cx)
+        });
+        form.user
+            .update(cx, |state, cx| state.set_value(&session.user, window, cx));
+        form.password
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        form.passphrase
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        form.trust_new = session.accept_unknown_host_key;
+        form.one_key_id = None;
+        form.error = None;
+        match &session.auth {
+            cob_connections::SavedAuth::Password { .. } => {
+                form.auth = SshAuthChoice::Password;
+            }
+            cob_connections::SavedAuth::Key { path, .. } => {
+                form.auth = SshAuthChoice::Key;
+                let path = path.to_string_lossy().into_owned();
+                form.key_path
+                    .update(cx, |state, cx| state.set_value(path, window, cx));
+            }
+            cob_connections::SavedAuth::OneKey { key_id } => {
+                form.auth = SshAuthChoice::OneKey;
+                form.one_key_id = Some(key_id.clone());
+            }
+        }
+
+        let login = match crate::connections::saved_login(
+            &session.user,
+            &session.host,
+            session.port,
+        ) {
+            Ok(Some(login)) => login,
+            Ok(None) => {
+                if let Some(form) = &mut self.ssh_form {
+                    form.error = Some(
+                            tr("该已保存会话没有可用的凭据；主机和用户已填入，请重新输入密码或选择认证方式。")
+                                .into(),
+                        );
+                    match form.auth {
+                        SshAuthChoice::Password => {
+                            form.password
+                                .update(cx, |state, cx| state.focus(window, cx));
+                        }
+                        SshAuthChoice::Key => {
+                            form.passphrase
+                                .update(cx, |state, cx| state.focus(window, cx));
+                        }
+                        SshAuthChoice::OneKey => {}
+                    }
+                }
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                if let Some(form) = &mut self.ssh_form {
+                    form.error = Some(
+                        tr_args(
+                            "无法读取已保存会话：{error}",
+                            &[("error", error.to_string())],
+                        )
+                        .into(),
+                    );
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        form.user
+            .update(cx, |state, cx| state.set_value(&login.user, window, cx));
+        form.trust_new = login.accept_unknown_host_key;
+        form.error = None;
+        match login.auth {
+            SavedLoginAuth::Password(password) => {
+                form.auth = SshAuthChoice::Password;
+                form.one_key_id = None;
+                form.password
+                    .update(cx, |state, cx| state.set_value(password, window, cx));
+            }
+            SavedLoginAuth::Key { path, passphrase } => {
+                form.auth = SshAuthChoice::Key;
+                form.one_key_id = None;
+                let path = path.to_string_lossy().into_owned();
+                form.key_path
+                    .update(cx, |state, cx| state.set_value(path, window, cx));
+                form.passphrase.update(cx, |state, cx| {
+                    state.set_value(passphrase.unwrap_or_default(), window, cx)
+                });
+            }
+            SavedLoginAuth::OneKey { .. } => {
+                form.auth = SshAuthChoice::OneKey;
+                let cob_connections::SavedAuth::OneKey { key_id } = &session.auth else {
+                    form.error = Some(tr("该已保存会话的 OneKey 已不可用。").into());
+                    cx.notify();
+                    return;
+                };
+                form.one_key_id = Some(key_id.clone());
+            }
+        }
+        match form.auth {
+            SshAuthChoice::Password => {
+                form.password
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }
+            SshAuthChoice::Key => {
+                form.passphrase
+                    .update(cx, |state, cx| state.focus(window, cx));
+            }
+            SshAuthChoice::OneKey => {}
+        }
+        cx.notify();
+    }
+
+    /// Drop the SSH form and invalidate any connection still opening for it.
+    fn dismiss_ssh(&mut self) {
+        if self.ssh_form.take().is_some() {
+            self.ssh_generation = self.ssh_generation.wrapping_add(1);
+        }
+    }
+
+    /// Record this window's mode for the next launch. A window still restoring
+    /// writes nothing: its final mode is only known once the reconnect lands
+    /// (remote) or fails (local).
+    fn record_last_session(&self) {
+        if self.startup_remote.is_some() {
+            return;
+        }
+        // The active host's identity survives a disconnect, so an offline
+        // remote window still records its host and reconnects next launch.
+        let identity = self
+            .remote
+            .as_ref()
+            .map(HostIdentity::from_remote)
+            .or_else(|| self.active_host.clone());
+        let session = match identity {
+            Some(identity) => {
+                // Every host this window had, the active one included, so the
+                // next launch can rebuild the registry rows.
+                let mut hosts: Vec<HostRef> = self
+                    .host_order
+                    .iter()
+                    .filter_map(|id| self.host_identity(id))
+                    .map(|identity| identity.host_ref())
+                    .collect();
+                if !hosts.contains(&identity.host_ref()) {
+                    hosts.push(identity.host_ref());
+                }
+                LastSession::Remote {
+                    user: identity.user,
+                    host: identity.host,
+                    port: identity.port,
+                    hosts,
+                }
+            }
+            None => LastSession::Local,
+        };
+        last_session::save(&prefs::last_session_path(), &session);
+    }
+
+    /// Reconnect the saved host with its stored credentials. The local shell
+    /// is only a loading screen: success opens the remote window and removes
+    /// it, failure keeps the local window and opens the SSH form prefilled.
+    fn start_remote_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(startup) = self.startup_remote.clone() else {
+            return;
+        };
+        let saved =
+            match crate::connections::saved_login(&startup.user, &startup.host, startup.port) {
+                Ok(Some(saved)) => saved,
+                Ok(None) => {
+                    self.finish_remote_restore_failure(
+                        tr("没有此主机的已保存会话。请输入密码后重新连接。"),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                Err(error) => {
+                    self.finish_remote_restore_failure(
+                        tr_args(
+                            "无法读取已保存的凭据：{error}",
+                            &[("error", error.to_string())],
+                        ),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+            };
+        let mut config = Self::config_for_saved_login(&startup.host, startup.port, saved);
+        config.resolve_alias();
+        self.startup_generation = self.startup_generation.wrapping_add(1);
+        let generation = self.startup_generation;
+        let startup_hosts = startup.hosts.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let _ = tx.send(crate::remote::connect(config).await).await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let current =
+                    this.startup_generation == generation && this.startup_remote.is_some();
+                match result {
+                    Ok(start) => {
+                        if !current {
+                            start.session.terminal.kill();
+                            return;
+                        }
+                        match this.open_remote_window_with_hosts(start, startup_hosts.clone(), cx) {
+                            Ok(()) => {
+                                this.startup_remote = None;
+                                window.remove_window();
+                            }
+                            Err(error) => this.finish_remote_restore_failure(&error, window, cx),
+                        }
+                    }
+                    Err(error) => {
+                        if current {
+                            this.finish_remote_restore_failure(&error, window, cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Fall back to a normal local window after a failed automatic reconnect,
+    /// with the SSH form prefilled and focused on the password field.
+    fn finish_remote_restore_failure(
+        &mut self,
+        error: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(startup) = self.startup_remote.take() else {
+            return;
+        };
+        self.startup_generation = self.startup_generation.wrapping_add(1);
+        self.ensure_local_shell(window, cx);
+        self.record_last_session();
+        self.fill_ssh_account(
+            &startup.user,
+            &startup.host,
+            startup.port,
+            Some(error.into()),
+            window,
+            cx,
+        );
+    }
+
+    /// Keep using a local window when the user declines the automatic remote
+    /// restore. The in-flight connection is discarded by its generation.
+    fn cancel_remote_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.startup_remote.take().is_none() {
+            return;
+        }
+        self.startup_generation = self.startup_generation.wrapping_add(1);
+        self.ensure_local_shell(window, cx);
+        self.record_last_session();
+        window.push_notification(Notification::info(tr("已取消恢复远程窗口")), cx);
+        cx.notify();
+    }
+
+    /// Open the SSH form with an account already filled in. Used by the
+    /// restore fallback and the SSH picker's edit action.
+    fn fill_ssh_account(
+        &mut self,
+        user: &str,
+        host: &str,
+        port: u16,
+        error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_ssh_form(window, cx);
+        if let Some(form) = &mut self.ssh_form {
+            form.host
+                .update(cx, |state, cx| state.set_value(host, window, cx));
+            form.port.update(cx, |state, cx| {
+                state.set_value(port.to_string(), window, cx)
+            });
+            form.user
+                .update(cx, |state, cx| state.set_value(user, window, cx));
+            form.error = error.map(Into::into);
+            form.password
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn connect_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.ssh_form else {
+            return;
+        };
+        if form.connecting {
+            return;
+        }
+        let host = form.host.read(cx).value().to_string();
+        let port = form.port.read(cx).value().to_string();
+        let mut user = form.user.read(cx).value().to_string();
+        let password = form.password.read(cx).value().to_string();
+        let key_path = form.key_path.read(cx).value().to_string();
+        let passphrase = form.passphrase.read(cx).value().to_string();
+        let selected_one_key = form.one_key_id.clone();
+        let save_as_one_key = form.save_as_one_key;
+        let one_key_label = form.one_key_label.read(cx).value().to_string();
+        let trust_new = form.trust_new;
+        let auth = match form.auth {
+            SshAuthChoice::Password => SshFormAuth::Password {
+                password: password.clone(),
+            },
+            SshAuthChoice::Key => SshFormAuth::Key {
+                path: PathBuf::from(key_path.trim()),
+                passphrase: passphrase.clone(),
+            },
+            SshAuthChoice::OneKey => {
+                let Some(id) = selected_one_key.as_deref() else {
+                    form.error = Some(tr("请选择一个 OneKey").into());
+                    cx.notify();
+                    return;
+                };
+                let login = match crate::connections::one_key_login(id) {
+                    Ok(Some(login)) => login,
+                    Ok(None) => {
+                        form.error = Some(tr("所选 OneKey 已不存在或没有可用的密码").into());
+                        cx.notify();
+                        return;
+                    }
+                    Err(error) => {
+                        form.error = Some(
+                            tr_args("无法读取 OneKey：{error}", &[("error", error.to_string())])
+                                .into(),
+                        );
+                        cx.notify();
+                        return;
+                    }
+                };
+                user = login.0;
+                SshFormAuth::OneKey { password: login.1 }
+            }
+        };
+        let data = SshFormData {
+            host,
+            port,
+            user: user.clone(),
+            auth,
+            trust_new,
+        };
+        if data.trimmed_host().is_empty() || data.trimmed_user().is_empty() {
+            form.error = Some(tr("请填写主机和用户名").into());
+            cx.notify();
+            return;
+        }
+        let needs_password = matches!(
+            &data.auth,
+            SshFormAuth::Password { password } | SshFormAuth::OneKey { password }
+                if password.is_empty()
+        );
+        if needs_password {
+            form.error = Some(tr("请输入密码").into());
+            cx.notify();
+            return;
+        }
+        if save_as_one_key && one_key_label.trim().is_empty() {
+            form.error = Some(tr("请填写 OneKey 名称").into());
+            cx.notify();
+            return;
+        }
+        if matches!(&data.auth, SshFormAuth::Key { path, .. } if path.as_os_str().is_empty()) {
+            form.error = Some(tr("请填写私钥路径").into());
+            cx.notify();
+            return;
+        }
+        let one_key_save = (save_as_one_key && matches!(form.auth, SshAuthChoice::Password))
+            .then_some((one_key_label, user, password));
+        let one_key_override = (form.auth == SshAuthChoice::OneKey)
+            .then_some(selected_one_key)
+            .flatten();
+        let mut config = crate::remote::config_from_form(&data, prefs::known_hosts_fallback());
+        // An OpenSSH `Host` alias resolves to the real host name before the
+        // connection and the known_hosts check.
+        config.resolve_alias();
+        form.connecting = true;
+        form.error = None;
+        self.ssh_generation = self.ssh_generation.wrapping_add(1);
+        let generation = self.ssh_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            let _ = tx.send(crate::remote::connect(config).await).await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            match result {
+                Ok(start) => {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.ssh_generation != generation {
+                            return;
+                        }
+                        if let Some(form) = &mut this.ssh_form {
+                            form.connecting = false;
+                        }
+                        // Remember the login for the next launch's remote
+                        // restore (a platform without DPAPI skips it).
+                        if cx.global::<Prefs>().remember_ssh_sessions {
+                            let auth_override = if let Some((label, user, password)) =
+                                one_key_save.clone()
+                            {
+                                match crate::connections::save_one_key(&label, &user, &password) {
+                                    Ok(id) => Some(cob_connections::SavedAuth::one_key(id)),
+                                    Err(error) => {
+                                        window.push_notification(
+                                            Notification::error(tr_args(
+                                                "OneKey 保存失败：{error}",
+                                                &[("error", error.to_string())],
+                                            )),
+                                            cx,
+                                        );
+                                        None
+                                    }
+                                }
+                            } else {
+                                one_key_override
+                                    .clone()
+                                    .map(cob_connections::SavedAuth::one_key)
+                            };
+                            crate::connections::remember(
+                                &start.config,
+                                start.session.remote_ip.as_deref(),
+                                auth_override,
+                            );
+                        }
+                        let identity = HostIdentity::new(
+                            start.config.user.clone(),
+                            start.config.host.clone(),
+                            start.config.port,
+                        );
+                        let host_id = identity.id();
+                        // A host that is already one of this window's rows
+                        // always reconnects into it; a brand-new host joins
+                        // when `multi_host_window` is on. A local window
+                        // always opens a remote one.
+                        let join = this.is_remote()
+                            && (this.hosts.contains_key(&host_id)
+                                || this.active_host_id().as_deref() == Some(host_id.as_str())
+                                || cx.global::<Prefs>().multi_host_window);
+                        let opened = if join {
+                            this.join_host(start, window, cx)
+                        } else {
+                            this.open_remote_window(start, cx)
+                        };
+                        match opened {
+                            Ok(()) => {
+                                // The form is content inside a gpui-kit native
+                                // dialog. Dropping `ssh_form` alone leaves the
+                                // dialog shell open with an empty body, so close
+                                // both the shell overlay and its dialog.
+                                this.close_overlays(window, cx);
+                            }
+                            Err(error) => {
+                                if let Some(form) = &mut this.ssh_form {
+                                    form.error = Some(error.into());
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+                Err(error) => {
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        if this.ssh_generation != generation {
+                            return;
+                        }
+                        if let Some(form) = &mut this.ssh_form {
+                            form.connecting = false;
+                            form.error = Some(error.into());
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Open the host in its own window. A remote window never mixes local
+    /// panes; the first SSH shell fills its active workspace.
+    fn open_remote_window(
+        &mut self,
+        start: crate::remote::RemoteStart,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.open_remote_window_with_hosts(start, Vec::new(), cx)
+    }
+
+    /// Open a remote window that also registers the saved window's other
+    /// hosts as disconnected rows.
+    fn open_remote_window_with_hosts(
+        &mut self,
+        start: crate::remote::RemoteStart,
+        other_hosts: Vec<HostRef>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let remote = RemoteWindow {
+            user: start.config.user.clone(),
+            host: start.config.host.clone(),
+            port: start.config.port,
+            home: start.home.clone(),
+            config: start.config.clone(),
+            control: start.session.control.clone(),
+        };
+        log::info!("1.0 remote: opening {} ({})", remote.label(), remote.home);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(
+                    px(prefs::DEFAULT_WINDOW_SIZE.0),
+                    px(prefs::DEFAULT_WINDOW_SIZE.1),
+                ),
+                cx,
+            ))),
+            window_min_size: Some(size(
+                px(prefs::MIN_WINDOW_SIZE.0),
+                px(prefs::MIN_WINDOW_SIZE.1),
+            )),
+            ..TitleBar::window_options()
+        };
+        let session = start.session;
+        let handle = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| DeckApp::new_remote(window, cx, remote, session, other_hosts.clone()))
+        })
+        .map_err(|error| {
+            tr_args(
+                "无法打开 SSH 窗口：{error}",
+                &[("error", error.to_string())],
+            )
+        })?;
+        let _ = handle.0.update(cx, |_, window, _| window.activate_window());
+        self.dismiss_ssh();
+        Ok(())
+    }
+
+    /// Open another local workspace window. A remote window never has to be
+    /// closed or converted to reach the standard local workspace set.
+    fn open_local_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(
+                    px(prefs::DEFAULT_WINDOW_SIZE.0),
+                    px(prefs::DEFAULT_WINDOW_SIZE.1),
+                ),
+                cx,
+            ))),
+            window_min_size: Some(size(
+                px(prefs::MIN_WINDOW_SIZE.0),
+                px(prefs::MIN_WINDOW_SIZE.1),
+            )),
+            ..TitleBar::window_options()
+        };
+        match gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| DeckApp::new(window, cx))
+        }) {
+            Ok((handle, _)) => {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+            Err(error) => {
+                log::warn!("1.0 window: opening a local window failed: {error}");
+                window.push_notification(
+                    Notification::error(tr_args(
+                        "无法打开本地窗口：{error}",
+                        &[("error", error.to_string())],
+                    )),
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.recording_shortcut = None;
+        self.palette = None;
+        self.add_ws_open = false;
+        self.add_ws_input = None;
+        self.remote_picker = RemotePicker::default();
+        self._add_ws_sub = None;
+        self.prompt = None;
+        self._prompt_sub = None;
+        self.pending_workspace_group = None;
+        self.dismiss_ssh();
+        // Only close a dialog when one of ours was open: `close_overlays` also
+        // runs before every command, and must not dismiss a confirmation
+        // dialog that has nothing to do with the shell's overlays.
+        if self.shell_overlay.take().is_some_and(Overlay::uses_dialog) {
+            window.close_dialog(cx);
+        }
+        self.focus_active_tab(window, cx);
+        cx.notify();
+    }
+
+    fn add_workspace_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = &self.add_ws_input else {
+            return;
+        };
+        let raw = input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        if self.is_remote() {
+            // Match 0.x/VS Code: resolve and check the typed directory before
+            // adding it, so a typo cannot create a workspace that only fails
+            // when its SFTP backend tries to connect.
+            let home = self
+                .remote
+                .as_ref()
+                .map(|remote| remote.home.clone())
+                .unwrap_or_default();
+            let expanded = expand_remote_tilde(&raw, &home);
+            let Some(control) = self.remote.as_ref().map(|remote| remote.control.clone()) else {
+                self.workspace_add_failed(tr("没有活动的 SSH 连接").to_string(), window, cx);
+                return;
+            };
+            let (tx, rx) = async_channel::bounded(1);
+            crate::runtime::runtime().spawn(async move {
+                let result = cob_remote::canonical_remote_dir(&control, &expanded).await;
+                let _ = tx.send(result).await;
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update_in(cx, |this, window, cx| match result {
+                    Ok(canonical) => match this.workspaces.add_remote(canonical) {
+                        Ok(workspace) => this.finish_add_workspace(workspace, window, cx),
+                        Err(error) => {
+                            this.workspace_add_failed(error.to_string(), window, cx);
+                        }
+                    },
+                    Err(error) => this.workspace_add_failed(error.to_string(), window, cx),
+                });
+            })
+            .detach();
+            return;
+        }
+        let mut path = PathBuf::from(&raw);
+        if path.is_relative() {
+            path = std::env::current_dir().unwrap_or_default().join(path);
+        }
+        match self.workspaces.add_local(path) {
+            Ok(workspace) => self.finish_add_workspace(workspace, window, cx),
+            Err(error) => self.workspace_add_failed(error.to_string(), window, cx),
+        }
+    }
+
+    fn finish_add_workspace(
+        &mut self,
+        workspace: cob_workspace::Workspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = workspace.id.clone();
+        // A workspace created from a group's row joins that group.
+        if let Some(group) = self.pending_workspace_group.take() {
+            self.workspaces.move_workspace_into_group(&id, &group);
+        }
+        self.save_workspaces();
+        self.close_overlays(window, cx);
+        self.activate_workspace(&id, window, cx);
+    }
+
+    fn workspace_add_failed(&mut self, error: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_workspace_group = None;
+        window.push_notification(
+            Notification::error(tr_args("无法添加工作区：{error}", &[("error", error)])),
+            cx,
+        );
+    }
+
+    /// Open the workspace rooted at this terminal's live directory, or switch
+    /// to it when it is already open. This is the same action as the 0.1 pane
+    /// header button: a folder that is already active is a no-op.
+    fn open_workspace_at_pane(
+        &mut self,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self
+            .current_space()
+            .and_then(|space| space.panes.get(pane_id))
+            .and_then(PaneItem::terminal)
+            .and_then(|terminal| terminal.read(cx).working_dir());
+        let Some(cwd) = cwd else {
+            if self.is_remote() {
+                window.push_notification(
+                    Notification::error(tr(
+                        "无法读取该 SSH 窗格的当前目录。请确认远程 shell 仍在运行后重试。",
+                    )),
+                    cx,
+                );
+            }
+            return;
+        };
+
+        let remote_root = self
+            .is_remote()
+            .then(|| cwd.to_str().filter(|root| root.starts_with('/')))
+            .flatten()
+            .map(str::to_string);
+        if self.is_remote() && remote_root.is_none() {
+            window.push_notification(
+                Notification::error(tr("该 SSH shell 没有报告绝对路径。")),
+                cx,
+            );
+            return;
+        }
+
+        let existing = match remote_root.as_deref() {
+            Some(root) => self
+                .workspaces
+                .find_remote(root)
+                .map(|workspace| workspace.id.clone()),
+            None => self
+                .workspaces
+                .find_local(&cwd)
+                .map(|workspace| workspace.id.clone()),
+        };
+        match workspace_action(existing, self.workspaces.active_id()) {
+            WorkspaceAction::Noop => {}
+            WorkspaceAction::Switch(id) => self.activate_workspace(&id, window, cx),
+            WorkspaceAction::Create => {
+                self.pending_workspace_group = None;
+                let added = match remote_root {
+                    Some(root) => self.workspaces.add_remote(root),
+                    None => self.workspaces.add_local(cwd),
+                };
+                match added {
+                    Ok(workspace) => {
+                        let id = workspace.id.clone();
+                        self.save_workspaces();
+                        self.activate_workspace(&id, window, cx);
+                    }
+                    Err(error) => self.workspace_add_failed(error.to_string(), window, cx),
+                }
+            }
+        }
+    }
+
+    fn run_command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
+        // Close first: commands that open another overlay must not be closed
+        // by the tail of this function.
+        self.close_overlays(window, cx);
+        match cmd {
+            Cmd::NewTab => self.new_tab(window, cx),
+            Cmd::CloseTab => {
+                let index = self
+                    .current_space()
+                    .and_then(|space| {
+                        let active = space.layout.active_tab.as_deref()?;
+                        space.layout.tabs.iter().position(|tab| tab.id == active)
+                    })
+                    .unwrap_or(0);
+                self.close_tab(index, window, cx);
+            }
+            Cmd::NextTab => self.select_relative_tab(true, window, cx),
+            Cmd::PrevTab => self.select_relative_tab(false, window, cx),
+            Cmd::SplitLeft => self.split_active(SplitDirection::Row, true, window, cx),
+            Cmd::SplitRight => self.split_active(SplitDirection::Row, false, window, cx),
+            Cmd::SplitUp => self.split_active(SplitDirection::Column, true, window, cx),
+            Cmd::SplitDown => self.split_active(SplitDirection::Column, false, window, cx),
+            Cmd::ClosePane => {
+                let pane_id = self
+                    .current_space()
+                    .and_then(Space::active_pane_id)
+                    .map(str::to_string);
+                if let Some(pane_id) = pane_id {
+                    self.close_pane(&pane_id, window, cx);
+                }
+            }
+            Cmd::TogglePaneZoom => {
+                let target = self.current_space().and_then(|space| {
+                    Some((
+                        space.active_tab()?.id.clone(),
+                        space.active_pane_id()?.to_string(),
+                    ))
+                });
+                if let Some((tab_id, pane_id)) = target {
+                    self.toggle_pane_zoom(&tab_id, &pane_id, cx);
+                }
+            }
+            Cmd::OpenPaneWorkspace => {
+                let pane_id = self
+                    .current_space()
+                    .and_then(Space::active_pane_id)
+                    .map(str::to_string);
+                if let Some(pane_id) = pane_id {
+                    self.open_workspace_at_pane(&pane_id, window, cx);
+                }
+            }
+            Cmd::FocusPreviousPane => self.focus_next_pane(false, window, cx),
+            Cmd::FocusNextPane => self.focus_next_pane(true, window, cx),
+            Cmd::ToggleDock => self.toggle_tool_dock(window, cx),
+            Cmd::ToggleSidebar => {
+                self.sidebar_collapsed = !self.sidebar_collapsed;
+                cx.notify();
+            }
+            Cmd::Settings => self.open_settings(window, cx),
+            Cmd::AddWorkspace => self.open_add_workspace(window, cx),
+            Cmd::NewLocalWindow => self.open_local_window(window, cx),
+            Cmd::ConnectSsh => self.open_ssh_form(window, cx),
+            Cmd::Refresh => {
+                self.reload_files(window, cx);
+                self.refresh_git(cx);
+            }
+        }
+    }
+
+    fn on_root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape"
+            && (self.settings_open
+                || self.add_ws_open
+                || self.ssh_form.is_some()
+                || self.prompt.is_some())
+        {
+            self.close_overlays(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// The application-level key interceptor runs before normal key routing.
+    /// Keeping it as the only app-shortcut dispatcher means a rebound chord
+    /// cannot leave its previous default active in GPUI's keymap.
+    fn intercept_shortcut(
+        &mut self,
+        keystroke: &gpui_kit::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.settings_open {
+            let Some(action) = self.recording_shortcut.clone() else {
+                return false;
+            };
+            let key = keystroke.key.to_ascii_lowercase();
+            if key == "escape" {
+                self.recording_shortcut = None;
+            } else if matches!(key.as_str(), "backspace" | "delete")
+                && !keystroke.modifiers.control
+                && !keystroke.modifiers.alt
+                && !keystroke.modifiers.platform
+            {
+                prefs::set_shortcut(cx, action, String::new());
+                self.recording_shortcut = None;
+            } else if shortcut_can_record(keystroke) {
+                prefs::set_shortcut(cx, action, prefs::format_shortcut(keystroke));
+                self.recording_shortcut = None;
+            }
+            cx.notify();
+            return true;
+        }
+
+        let Some(action) = prefs::matching_app_shortcut(&cx.global::<Prefs>().shortcuts, keystroke)
+        else {
+            return false;
+        };
+        let action = action.to_string();
+        if action == "save"
+            && !focused_editor_input(window)
+            && !self
+                .current_space()
+                .and_then(Space::active_pane)
+                .is_some_and(PaneItem::is_file)
+        {
+            return false;
+        }
+        if action == "markdown_preview" && !focused_markdown_editor(window) {
+            return false;
+        }
+
+        // The shortcut that opened an overlay may close it again. Every other
+        // application shortcut yields to the focused dialog.
+        if action == "palette" && self.palette.is_some() {
+            self.close_overlays(window, cx);
+            return true;
+        }
+        if action == "settings" && self.settings_open {
+            self.close_overlays(window, cx);
+            return true;
+        }
+        if self.any_overlay_open() || window.has_active_dialog(cx) {
+            return false;
+        }
+
+        match action.as_str() {
+            "palette" => self.open_palette(window, cx),
+            "settings" => self.open_settings(window, cx),
+            "zoom_in" => self.zoom_terminal(1.0, cx),
+            "zoom_out" => self.zoom_terminal(-1.0, cx),
+            "zoom_reset" => self.reset_terminal_zoom(cx),
+            "save" => {
+                self.save_active_editor(window, cx);
+            }
+            "markdown_preview" => {
+                let Some(editor) = self
+                    .current_space()
+                    .and_then(Space::active_pane)
+                    .and_then(PaneItem::editor)
+                    .cloned()
+                else {
+                    return false;
+                };
+                editor.update(cx, |pane, cx| {
+                    pane.toggle_markdown_preview(window, cx);
+                });
+            }
+            _ => {
+                let Some(command) = app_shortcut_command(&action) else {
+                    return false;
+                };
+                self.run_command(command, window, cx);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    fn any_overlay_open(&self) -> bool {
+        self.settings_open
+            || self.palette.is_some()
+            || self.add_ws_open
+            || self.ssh_form.is_some()
+            || self.prompt.is_some()
+    }
+
+    /// Create or drop the status-dot entities for the current workspace and
+    /// tab sets. Runs from update contexts only, never from `Render`.
+    fn reconcile_marks(&mut self, cx: &mut Context<Self>) {
+        let spec = StatusMarkSpec {
+            color: indicator_color(cx, StatusTone::Muted),
+            outline: cx.theme().background,
+            motion: StatusMotion::Steady,
+            diameter: STATUS_MARK_DIAMETER,
+        };
+        let workspace_ids: HashSet<String> = self
+            .workspaces
+            .workspaces()
+            .iter()
+            .map(|workspace| workspace.id.clone())
+            .collect();
+        self.workspace_marks
+            .retain(|id, _| workspace_ids.contains(id));
+        for id in workspace_ids {
+            self.workspace_marks
+                .entry(id)
+                .or_insert_with(|| cx.new(|cx| StatusMarkView::new(spec, false, cx)));
+        }
+
+        let tab_ids: HashSet<String> = self
+            .spaces
+            .values()
+            .flat_map(|space| {
+                space
+                    .layout
+                    .tabs
+                    .iter()
+                    .filter(|tab| {
+                        tab.leaves().into_iter().any(|pane_id| {
+                            space
+                                .panes
+                                .get(pane_id)
+                                .is_some_and(|pane| pane.terminal().is_some())
+                        })
+                    })
+                    .map(|tab| tab.id.clone())
+            })
+            .collect();
+        self.tab_marks.retain(|id, _| tab_ids.contains(id));
+        for id in tab_ids {
+            self.tab_marks
+                .entry(id)
+                .or_insert_with(|| cx.new(|cx| StatusMarkView::new(spec, false, cx)));
+        }
+
+        let session_ids: HashSet<String> = self
+            .spaces
+            .values()
+            .flat_map(|space| {
+                space
+                    .panes
+                    .iter()
+                    .filter(|(_, pane)| pane.terminal().is_some())
+                    .map(|(id, _)| id.clone())
+            })
+            .collect();
+        self.session_marks.retain(|id, _| session_ids.contains(id));
+        for id in session_ids {
+            self.session_marks
+                .entry(id)
+                .or_insert_with(|| cx.new(|cx| StatusMarkView::new(spec, false, cx)));
+        }
+    }
+
+    /// The panes painted right now: the active tab's leaves, or only the
+    /// zoomed pane when one fills the tab.
+    fn visible_pane_ids(&self) -> HashSet<String> {
+        let Some(tab) = self.current_space().and_then(Space::active_tab) else {
+            return HashSet::new();
+        };
+        if let Some(zoomed) = tab.zoomed_pane() {
+            return std::iter::once(zoomed.to_string()).collect();
+        }
+        tab.leaves().into_iter().map(str::to_string).collect()
+    }
+
+    fn pane_is_visible(&self, pane_id: &str) -> bool {
+        self.visible_pane_ids().contains(pane_id)
+    }
+
+    /// Tell every session what is on screen. A hidden pane stops building
+    /// frames; a visible one acknowledges its finished turn. Called whenever
+    /// the active workspace, tab, zoom or pane set changes.
+    fn sync_pane_visibility(&mut self, cx: &mut Context<Self>) {
+        let active = self.active_ws.clone();
+        let visible = self.visible_pane_ids();
+        for (ws_id, space) in &self.spaces {
+            for (pane_id, pane) in &space.panes {
+                let Some(terminal) = pane.terminal() else {
+                    continue;
+                };
+                let shown = ws_id == &active && visible.contains(pane_id);
+                terminal.update(cx, |pane, cx| pane.set_visible(shown, cx));
+                if shown {
+                    terminal.read(cx).mark_seen();
+                }
+            }
+        }
+    }
+
+    fn status_motion_enabled(&self, cx: &App) -> bool {
+        cx.global::<Prefs>().status_motion && !reduced_motion() && !self.motion_degraded
+    }
+
+    fn indicator_for<'a>(&self, panes: impl Iterator<Item = &'a PaneItem>, cx: &App) -> Flags {
+        let mut flags = Flags::default();
+        for pane in panes {
+            let Some(terminal) = pane.terminal() else {
+                continue;
+            };
+            let status = terminal.read(cx).status();
+            let has_agent = status.agent.is_some();
+            flags.add(
+                has_agent,
+                status.status,
+                status.finished_unread && !status.visible,
+                status.exited,
+            );
+        }
+        flags
+    }
+
+    fn space_indicator(&self, space: &Space, cx: &App) -> Option<Indicator> {
+        status::workspace_indicator(self.indicator_for(space.panes.values(), cx))
+    }
+
+    fn tab_indicator_for(&self, space: &Space, tab: &TabLayout, cx: &App) -> Option<Indicator> {
+        status::tab_indicator(
+            self.indicator_for(
+                tab.leaves()
+                    .into_iter()
+                    .filter_map(|pane_id| space.panes.get(pane_id)),
+                cx,
+            ),
+        )
+    }
+
+    /// Update a mark's spec and render the entity. An unchanged spec costs no
+    /// repaint; a pulse then repaints only the dot.
+    /// The mark entity plus the spec this frame paints. `set` is applied here
+    /// so a suffix closure — which must be an `Fn` and cannot move a captured
+    /// element out — can rebuild its element on every call.
+    fn mark_parts(
+        &self,
+        marks: &HashMap<String, Entity<StatusMarkView>>,
+        key: &str,
+        indicator: Indicator,
+        cx: &mut Context<Self>,
+    ) -> Option<(Entity<StatusMarkView>, StatusMarkSpec, bool)> {
+        let mark = marks.get(key)?.clone();
+        let animate = self.status_motion_enabled(cx);
+        let motion = if !animate {
+            StatusMotion::Steady
+        } else if indicator.motion == StatusMotion::WORKING {
+            StatusMotion::working(software_renderer())
+        } else {
+            indicator.motion
+        };
+        let spec = StatusMarkSpec {
+            color: indicator_color(cx, indicator.tone),
+            outline: cx.theme().background,
+            motion,
+            diameter: STATUS_MARK_DIAMETER,
+        };
+        mark.update(cx, |view, cx| view.set(spec, animate, cx));
+        Some((mark, spec, animate))
+    }
+
+    fn mark_element(
+        &self,
+        marks: &HashMap<String, Entity<StatusMarkView>>,
+        key: &str,
+        indicator: Indicator,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (mark, _, _) = self.mark_parts(marks, key, indicator, cx)?;
+        Some(div().flex_shrink_0().child(mark).into_any_element())
+    }
+
+    fn toggle_tool_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_visible = self.tool_visible;
+        self.tool_visible = !self.tool_visible;
+        if !self.tool_visible {
+            self.cancel_search();
+            self.stop_files_watcher();
+        } else if !was_visible {
+            self.restart_files_watcher(window, cx);
+            self.reload_files(window, cx);
+            self.refresh_git_async(cx);
+            if self.tool_tab == ToolKind::Search {
+                self.run_search(cx);
+            }
+        }
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    fn set_tool_tab(&mut self, kind: ToolKind, cx: &mut Context<Self>) {
+        if self.tool_tab == kind {
+            return;
+        }
+        if self.tool_tab == ToolKind::Search {
+            self.cancel_search();
+        }
+        self.tool_tab = kind;
+        if kind == ToolKind::Search {
+            self.run_search(cx);
+        }
+        cx.notify();
+    }
+}
+
+/// Point a remote image's `abs_path` at a content-addressed local temp file so
+/// `img()` can load it. A failed read or cache write leaves the binary hint
+/// rather than a blank preview. Used by both a fresh open and tab restore: the
+/// cache file can be pruned between runs, so restore must re-create it.
+async fn cache_remote_image(backend: &Backend, path: &str, content: &mut cob_fs::FileContent) {
+    if !content.image || !backend.is_remote() {
+        return;
+    }
+    match backend.read_remote_image(path).resolve().await {
+        Ok(bytes) => match crate::image_cache::write_remote(&content.path, &content.etag, &bytes) {
+            Ok(cached) => content.abs_path = cached,
+            Err(error) => {
+                log::warn!("1.0 remote image {} cache failed: {error}", content.path);
+                content.image = false;
+                content.binary = true;
+            }
+        },
+        Err(error) => {
+            log::warn!("1.0 remote image {} read failed: {error}", content.path);
+            content.image = false;
+            content.binary = true;
+        }
+    }
+}
+
+const STATUS_MARK_DIAMETER: f32 = 8.0;
+/// Match 0.1's semantic status colours: the active theme supplies yellow for
+/// work, red for attention, green for finished-unread, and grey for quiet.
+fn indicator_color(cx: &App, tone: StatusTone) -> Hsla {
+    let theme = cx.theme();
+    match tone {
+        StatusTone::Muted => theme.muted_foreground,
+        StatusTone::Success => theme.success,
+        StatusTone::Warning => theme.warning,
+        StatusTone::Danger => theme.danger,
+    }
+}
+
+fn master_record_restore(
+    space: &mut Space,
+    pane_id: &str,
+    record: PaneRecord,
+    remote_config: Option<SshConfig>,
+    pending: &mut Option<SshSession>,
+    window: &mut Window,
+    cx: &mut Context<DeckApp>,
+) {
+    if let Some(config) = remote_config {
+        match record.kind {
+            PersistedPaneKind::Editor if record.path.is_some() => {
+                space.pending_remote_panes.insert(
+                    pane_id.to_string(),
+                    PendingRemotePane::Editor {
+                        path: record.path.unwrap_or_default(),
+                    },
+                );
+                return;
+            }
+            PersistedPaneKind::Diff if record.path.is_some() => {
+                space.pending_remote_panes.insert(
+                    pane_id.to_string(),
+                    PendingRemotePane::Diff {
+                        path: record.path.unwrap_or_default(),
+                        orig_path: record.orig_path,
+                        staged: record.staged.unwrap_or(false),
+                    },
+                );
+                return;
+            }
+            _ => {}
+        }
+        let start = record
+            .cwd
+            .clone()
+            .filter(|cwd| cwd.starts_with('/'))
+            .or_else(|| space.remote_root.clone());
+        let title = record.title.clone();
+        let session = pending.take();
+        let pane = DeckApp::install_remote_terminal(
+            space,
+            pane_id.to_string(),
+            config,
+            start,
+            session,
+            window,
+            cx,
+        );
+        if !title.is_empty() {
+            pane.update(cx, |pane, cx| pane.rename(title, cx));
+        }
+        return;
+    }
+
+    if record.kind == PersistedPaneKind::Diff
+        && let Some(path) = record.path.clone()
+    {
+        let staged = record.staged.unwrap_or(false);
+        if let Some(backend) = space.backend.clone() {
+            let orig_path = record.orig_path.clone();
+            let diff = cx.new(|cx| DiffPane::new(backend, path, orig_path, staged, window, cx));
+            DeckApp::install_diff(space, pane_id.to_string(), diff, window, cx);
+            return;
+        }
+    }
+
+    if record.kind == PersistedPaneKind::Editor
+        && record.external
+        && let Some(path) = record.path.as_deref()
+        && let Ok((backend, backend_path, content)) = Backend::external_local_file(Path::new(path))
+    {
+        let editor =
+            cx.new(|cx| EditorPane::new_external(window, cx, &content, backend, backend_path));
+        DeckApp::install_editor(space, pane_id.to_string(), editor, window, cx);
+        return;
+    }
+
+    if record.kind == PersistedPaneKind::Editor
+        && let Some(path) = record.path.as_deref()
+        && let Some(backend) = space.backend.clone()
+        && let crate::backend::FsReply::Ready(Ok(content)) = backend.read_file(path)
+    {
+        let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
+        DeckApp::install_editor(space, pane_id.to_string(), editor, window, cx);
+        return;
+    }
+
+    let cwd = record
+        .cwd
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(|| space.root.clone());
+    let title = record.title;
+    let pane = DeckApp::install_local_terminal(space, pane_id.to_string(), cwd, window, cx);
+    if !title.is_empty() {
+        pane.update(cx, |pane, cx| pane.rename(title, cx));
+    }
+}
+
+impl DeckApp {
+    /// Remember the windowed size so the next launch reopens at it, the way
+    /// the 0.x shell does. A maximized window records nothing: the user's
+    /// *windowed* size is what should come back, not the screen size.
+    /// Record how long building the root element tree took and run the
+    /// motion-budget gate once per sample window. Returns `true` when motion
+    /// was degraded, so the caller repaints once without the pulse.
+    ///
+    /// Construction is only part of a frame: layout, paint and the present
+    /// happen inside GPUI after `render` returns. The wall gap between
+    /// consecutive renders (logged with `COBDECK_FRAME_BUDGET=1` or a debug
+    /// build under `RUST_LOG=debug`) is the closest in-app view of the whole
+    /// frame; the construction P95 is the gate, matching the 0.x shell.
+    fn record_frame_time(&mut self, started: Instant, cx: &App) -> bool {
+        let elapsed = started.elapsed();
+        if traces_frames() {
+            log::debug!("frame trace: build {elapsed:?}");
+        }
+        let Some(summary) = self.frame_budget.record(started, elapsed) else {
+            return false;
+        };
+        if collects_stats() {
+            log::debug!(
+                "frame budget: render avg {:.2} ms, P95 {:.2} ms, max {:.2} ms over {} frames; frame interval avg {:.2} ms",
+                summary.average_ms,
+                summary.p95_ms,
+                summary.max_ms,
+                summary.frames,
+                summary.interval_average_ms,
+            );
+        }
+        if !should_degrade(
+            summary.p95_ms,
+            self.status_motion_enabled(cx),
+            self.motion_degraded,
+        ) {
+            return false;
+        }
+        self.motion_degraded = true;
+        log::warn!(
+            "frame budget: render P95 {:.2} ms exceeds {:.0} ms, motion disabled",
+            summary.p95_ms,
+            crate::frame_budget::FRAME_BUDGET_MS,
+        );
+        true
+    }
+
+    fn remember_window_size(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // The saved size belongs to the local startup window; resizing a
+        // remote window must not change where the next launch opens.
+        if self.is_remote() {
+            return;
+        }
+        // Sample at a readable rate instead of once per rendered frame; a
+        // resize drag still persists within ~700 ms of settling.
+        if self.last_window_size_check.elapsed() < Duration::from_millis(700) {
+            return;
+        }
+        self.last_window_size_check = Instant::now();
+        if window.is_maximized() {
+            return;
+        }
+        let bounds = window.bounds();
+        let width = f32::from(bounds.size.width);
+        let height = f32::from(bounds.size.height);
+        if width < 700.0 || height < 400.0 {
+            return;
+        }
+        let changed = self.last_window_size.is_none_or(|(old_width, old_height)| {
+            (old_width - width).abs() > 2.0 || (old_height - height).abs() > 2.0
+        });
+        if !changed || self.last_window_save.elapsed() < Duration::from_millis(700) {
+            return;
+        }
+        self.last_window_size = Some((width, height));
+        self.last_window_save = Instant::now();
+        prefs::save_window_size(cx, width, height);
+    }
+}
+
+impl DeckApp {
+    /// The startup window while the saved remote host reconnects. Success
+    /// replaces this window with the remote one; Cancel keeps the local shell
+    /// that is already built underneath.
+    fn restoring_overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(startup) = &self.startup_remote else {
+            return div().into_any_element();
+        };
+        let target = if startup.port == 22 {
+            format!("{}@{}", startup.user, startup.host)
+        } else {
+            format!("{}@{}:{}", startup.user, startup.host, startup.port)
+        };
+        v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(self.title_bar(window, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_4()
+                    .child(
+                        Label::new(tr_args(
+                            "正在恢复远程窗口：{target}",
+                            &[("target", target.clone())],
+                        ))
+                        .text_lg(),
+                    )
+                    .child(
+                        Label::new(tr("正在使用已保存的凭据重新连接…"))
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .children((startup.hosts.len() > 1).then(|| {
+                        Label::new(tr_args(
+                            "该窗口保存了 {count} 台主机",
+                            &[("count", startup.hosts.len().to_string())],
+                        ))
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                    }))
+                    .child(
+                        Button::new("v1-cancel-restore")
+                            .label(tr("取消并打开本地窗口"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_remote_restore(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for DeckApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame_started = Instant::now();
+        if self.startup_remote.is_some() {
+            if !self.startup_started {
+                self.startup_started = true;
+                // Start after the frame: a missing profile falls back to the
+                // local shell synchronously, and creating its entities while
+                // this window renders would re-enter the parent.
+                cx.defer_in(window, |this, window, cx| {
+                    this.start_remote_restore(window, cx);
+                });
+            }
+            let overlay = self.restoring_overlay(window, cx);
+            let _ = self.record_frame_time(frame_started, cx);
+            return overlay;
+        }
+        let bg = cx.theme().background;
+        let fg = cx.theme().foreground;
+        self.remember_window_size(window, cx);
+        let sidebar_entity = cx.entity();
+        let dock_entity = cx.entity();
+        let palette_overlay = self
+            .palette
+            .as_ref()
+            .map(|_| self.palette_inline_overlay(window, cx));
+
+        let root = v_flex()
+            .relative()
+            .size_full()
+            .bg(bg)
+            .text_color(fg)
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(Self::on_root_key_down))
+            .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
+                if this.palette.is_some() {
+                    this.close_overlays(window, cx);
+                } else {
+                    this.open_palette(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
+                if this.settings_open {
+                    this.close_overlays(window, cx);
+                } else {
+                    this.open_settings(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &CopySelectedFile, _, cx| {
+                this.copy_selected_file(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CutSelectedFile, _, cx| {
+                this.copy_selected_file(true, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PasteSelectedFile, window, cx| {
+                this.paste_selected_file(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &UndoSelectedFile, window, cx| {
+                let ws_id = this.active_ws.clone();
+                this.undo_file_op(&ws_id, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DeleteSelectedFile, window, cx| {
+                this.delete_selected_file(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                let index = this
+                    .current_space()
+                    .and_then(|space| {
+                        let active = space.layout.active_tab.as_deref()?;
+                        space.layout.tabs.iter().position(|tab| tab.id == active)
+                    })
+                    .unwrap_or(0);
+                this.close_tab(index, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDock, window, cx| {
+                this.toggle_tool_dock(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitPaneLeft, window, cx| {
+                this.split_active(SplitDirection::Row, true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitPaneRight, window, cx| {
+                this.split_active(SplitDirection::Row, false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitPaneUp, window, cx| {
+                this.split_active(SplitDirection::Column, true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitPaneDown, window, cx| {
+                this.split_active(SplitDirection::Column, false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ClosePane, window, cx| {
+                let pane_id = this
+                    .current_space()
+                    .and_then(Space::active_pane_id)
+                    .map(str::to_string);
+                if let Some(pane_id) = pane_id {
+                    this.close_pane(&pane_id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusPreviousPane, window, cx| {
+                this.focus_next_pane(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusNextPane, window, cx| {
+                this.focus_next_pane(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _window, cx| {
+                this.sidebar_collapsed = !this.sidebar_collapsed;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &RefreshGit, window, cx| {
+                if !this.tool_visible {
+                    return;
+                }
+                this.reload_files(window, cx);
+                this.refresh_git(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SaveFile, window, cx| {
+                this.save_active_editor(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleMarkdownPreview, window, cx| {
+                let Some(editor) = this
+                    .current_space()
+                    .and_then(Space::active_pane)
+                    .and_then(PaneItem::editor)
+                    .cloned()
+                else {
+                    return;
+                };
+                editor.update(cx, |pane, cx| {
+                    pane.toggle_markdown_preview(window, cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &ZoomTerminalIn, _window, cx| {
+                this.zoom_terminal(1.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomTerminalOut, _window, cx| {
+                this.zoom_terminal(-1.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomTerminalReset, _window, cx| {
+                this.reset_terminal_zoom(cx);
+            }))
+            .child(self.title_bar(window, cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .on_drag_move::<SidebarDrag>(move |event, _window, cx| {
+                        let width = f32::from(event.event.position.x - event.bounds.origin.x);
+                        let max = (f32::from(event.bounds.size.width) * 0.4)
+                            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+                        let next = width.clamp(MIN_SIDEBAR_WIDTH, max);
+                        sidebar_entity.update(cx, |this, cx| {
+                            if !this.sidebar_collapsed && (this.sidebar_width - next).abs() > 0.5 {
+                                this.sidebar_width = next;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .on_drag_move::<DockDrag>(move |event, _window, cx| {
+                        let width = f32::from(
+                            event.bounds.origin.x + event.bounds.size.width
+                                - event.event.position.x,
+                        );
+                        let max = (f32::from(event.bounds.size.width) * 0.6).max(MIN_TOOL_WIDTH);
+                        let next = width.clamp(MIN_TOOL_WIDTH, max);
+                        dock_entity.update(cx, |this, cx| {
+                            if (this.tool_width - next).abs() > 0.5 {
+                                this.tool_width = next;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .child(self.sidebar(window, cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.tab_bar(window, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .child(self.main_area(window, cx)),
+                            ),
+                    )
+                    .child(self.tool_dock(window, cx)),
+            )
+            .children(palette_overlay);
+
+        if self.record_frame_time(frame_started, cx) {
+            // Motion was degraded; repaint once so the frame without the pulse
+            // is what the user sees next.
+            cx.notify();
+        }
+        root.into_any_element()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chrome
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Overlay {
+    Settings,
+    Palette,
+    AddWorkspace,
+    SshForm,
+    Prompt,
+}
+
+impl Overlay {
+    fn uses_dialog(self) -> bool {
+        !matches!(self, Self::Palette)
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::Overlay;
 
     #[test]
-    fn git_tree_rows_names_hidden_files_and_trailing_slash_paths() {
-        let hidden = GitFile {
-            path: "node_modules/.hunk".to_string(),
-            orig_path: None,
-            index: '?',
-            worktree: '?',
-            staged: false,
-            unstaged: true,
-            kind: "untracked".to_string(),
-            label: "U".to_string(),
+    fn the_command_palette_is_inline_while_dialogs_keep_the_dialog_layer() {
+        assert!(!Overlay::Palette.uses_dialog());
+        assert!(Overlay::Settings.uses_dialog());
+        assert!(Overlay::AddWorkspace.uses_dialog());
+        assert!(Overlay::SshForm.uses_dialog());
+        assert!(Overlay::Prompt.uses_dialog());
+    }
+}
+
+fn overlay_title(overlay: Overlay) -> SharedString {
+    match overlay {
+        Overlay::Settings => tr("设置").into(),
+        Overlay::Palette => SharedString::default(),
+        Overlay::AddWorkspace => tr("添加工作区").into(),
+        Overlay::SshForm => tr("连接 SSH").into(),
+        Overlay::Prompt => SharedString::default(),
+    }
+}
+
+fn overlay_width(overlay: Overlay) -> f32 {
+    match overlay {
+        Overlay::Settings => 900.0,
+        Overlay::Palette => 560.0,
+        Overlay::AddWorkspace => 560.0,
+        Overlay::SshForm => 520.0,
+        Overlay::Prompt => 520.0,
+    }
+}
+
+/// The body of a shell overlay's dialog.
+///
+/// The dialog layer paints the scrim and the surface; this entity renders the
+/// card itself. It observes the app, so a change to the overlay's state
+/// (picker results, connection errors, a validation message) repaints the
+/// card without rebuilding the whole window. Rendering goes back through
+/// [`DeckApp::overlay_card`], which keeps every card's `cx.listener` wiring
+/// and its state in one place.
+struct OverlayContent {
+    app: WeakEntity<DeckApp>,
+    overlay: Overlay,
+    /// Dropped with the card; the dialog layer owns one card per overlay.
+    _observed: Option<Subscription>,
+}
+
+impl OverlayContent {
+    fn new(app: WeakEntity<DeckApp>, overlay: Overlay, cx: &mut Context<Self>) -> Self {
+        let observed = app
+            .upgrade()
+            .map(|app| cx.observe(&app, |_, _, cx| cx.notify()));
+        Self {
+            app,
+            overlay,
+            _observed: observed,
+        }
+    }
+}
+
+impl Render for OverlayContent {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let overlay = self.overlay;
+        self.app
+            .update(cx, |this, cx| this.overlay_card(overlay, window, cx))
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
+impl DeckApp {
+    fn title_bar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let border = theme.border;
+        let bg = theme.title_bar;
+        let current = self
+            .workspaces
+            .get(&self.active_ws)
+            .map(|workspace| workspace.root_display())
+            .unwrap_or_default();
+        let sidebar_toggle = Button::new("v1-sidebar-toggle")
+            .ghost()
+            .xsmall()
+            .icon(if self.sidebar_collapsed {
+                IconName::PanelLeftOpen
+            } else {
+                IconName::PanelLeftClose
+            })
+            .tooltip(tr("折叠 / 展开工作区侧栏（Ctrl+Shift+B）"))
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.sidebar_collapsed = !this.sidebar_collapsed;
+                cx.notify();
+            }));
+
+        // The window buttons are plain control areas: on Windows the OS
+        // answers HTCLOSE / HTMINBUTTON / HTMAXBUTTON, which preserves snap
+        // layouts and the close-request hook. Other platforms get a click.
+        let hover_fg = theme.foreground;
+        let hover_bg = theme.secondary;
+        let danger = theme.danger;
+        let danger_fg = theme.danger_foreground;
+        let minimize = div()
+            .id("v1-window-minimize")
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(46.0))
+            .h_full()
+            .window_control_area(gpui_kit::WindowControlArea::Min)
+            .text_color(muted)
+            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+            .when(!cfg!(target_os = "windows"), |this| {
+                this.on_click(|_, window, _| window.minimize_window())
+            })
+            .child(Icon::new(IconName::WindowMinimize).small());
+        let maximize = div()
+            .id("v1-window-maximize")
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(46.0))
+            .h_full()
+            .window_control_area(gpui_kit::WindowControlArea::Max)
+            .text_color(muted)
+            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+            .when(!cfg!(target_os = "windows"), |this| {
+                this.on_click(|_, window, _| window.zoom_window())
+            })
+            .child(
+                Icon::new(if window.is_maximized() {
+                    IconName::WindowRestore
+                } else {
+                    IconName::WindowMaximize
+                })
+                .small(),
+            );
+        let close = div()
+            .id("v1-window-close")
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(46.0))
+            .h_full()
+            .window_control_area(gpui_kit::WindowControlArea::Close)
+            .text_color(muted)
+            .hover(move |s| s.bg(danger).text_color(danger_fg))
+            .when(!cfg!(target_os = "windows"), |this| {
+                this.on_click(|_, window, _| window.remove_window())
+            })
+            .child(Icon::new(IconName::WindowClose).small());
+
+        // ELY-style top bar: the tab strip carries only tabs; every action
+        // lives here. Only the empty middle is a caption area (`HTCAPTION` on
+        // Windows), so the window drags there while the button groups stay
+        // ordinary client hits. `TitleBar` cannot do this: its drag area wraps
+        // the children and swallows every press, and `start_window_move` is a
+        // no-op on Windows.
+        div()
+            .id("v1-title-bar")
+            .relative()
+            .flex()
+            .items_center()
+            .h(px(TITLEBAR_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .bg(bg)
+            .border_b_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .relative()
+                    .h_full()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .pl_2()
+                    // macOS draws its traffic lights at the leading edge.
+                    .when(cfg!(target_os = "macos"), |this| this.pl(px(80.0)))
+                    // The brand, path and empty middle are the only caption
+                    // area. Windows answers HTCAPTION for this hitbox alone,
+                    // so the window drags here while the button groups stay
+                    // clickable client area. (`Window::start_window_move` is a
+                    // no-op on Windows, and a Drag area over the whole bar
+                    // would swallow the buttons' presses.)
+                    .child(
+                        div()
+                            .id("v1-title-drag")
+                            .flex()
+                            .flex_1()
+                            .h_full()
+                            .items_center()
+                            .gap_1()
+                            .window_control_area(gpui_kit::WindowControlArea::Drag)
+                            .child(img(APP_LOGO.clone()).flex_shrink_0().size(px(16.0)))
+                            .child(Label::new("CobDeck").text_xs().font_semibold())
+                            .children(
+                                self.active_host.as_ref().map(|host| {
+                                    Label::new(host.label()).text_xs().text_color(primary)
+                                }),
+                            )
+                            .child(Label::new(current).text_xs().text_color(muted)),
+                    )
+                    .child(
+                        h_flex()
+                            .occlude()
+                            .h_full()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("v1-palette")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Command)
+                                    .tooltip(tr("命令面板（Ctrl+Shift+P）"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_palette(window, cx);
+                                    })),
+                            )
+                            .child(sidebar_toggle)
+                            .child(
+                                Button::new("v1-dock-toggle")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if self.tool_visible {
+                                        IconName::PanelRightClose
+                                    } else {
+                                        IconName::PanelRightOpen
+                                    })
+                                    .tooltip(tr("显示 / 隐藏右侧面板（Ctrl+Shift+E）"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_tool_dock(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("v1-settings")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Settings)
+                                    .tooltip(tr("设置（Ctrl+,）"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings(window, cx);
+                                    })),
+                            ),
+                    )
+                    // macOS draws its own traffic lights; the other platforms
+                    // get the three window buttons here.
+                    .when(!cfg!(target_os = "macos"), |this| {
+                        this.child(div().w(px(8.0))).child(
+                            h_flex()
+                                .occlude()
+                                .h_full()
+                                .items_center()
+                                .child(minimize)
+                                .child(maximize)
+                                .child(close),
+                        )
+                    }),
+            )
+    }
+
+    /// The grouped workspace rows of the active host. The model normalizes the
+    /// top level to ungrouped workspaces followed by groups; group members are
+    /// flattened below their group so every row can be its own drop target.
+    fn workspace_rows(&self, nested_under_host: bool, cx: &mut Context<Self>) -> Vec<SidebarRow> {
+        let host = self.active_host_id();
+        let mut rows = Vec::new();
+        for node in self.workspaces.sidebar_nodes().to_vec() {
+            match node {
+                SidebarNode::Workspace { id } => {
+                    if self.hidden_workspaces.contains(&id) {
+                        continue;
+                    }
+                    if let Some(workspace) = self.workspaces.get(&id) {
+                        rows.push(self.workspace_sidebar_row(
+                            workspace.id.clone(),
+                            workspace.name.clone(),
+                            false,
+                            nested_under_host,
+                            host.clone(),
+                            cx,
+                        ));
+                    }
+                }
+                SidebarNode::Group { id } => {
+                    let Some(group) = self.workspaces.group(&id) else {
+                        continue;
+                    };
+                    let name = group.name.clone();
+                    let drag_label = name.clone();
+                    let collapsed = group.collapsed;
+                    let members: Vec<String> = group.members().to_vec();
+                    let children: Vec<SidebarRow> = members
+                        .iter()
+                        .filter(|member| !self.hidden_workspaces.contains(*member))
+                        .filter_map(|member| {
+                            self.workspaces.get(member).map(|workspace| {
+                                self.workspace_sidebar_row(
+                                    workspace.id.clone(),
+                                    workspace.name.clone(),
+                                    true,
+                                    nested_under_host,
+                                    host.clone(),
+                                    cx,
+                                )
+                            })
+                        })
+                        .collect();
+                    // A group whose every member moved out has nothing to
+                    // show in this window; an empty group is still listed so
+                    // it can receive a new workspace.
+                    if !members.is_empty() && children.is_empty() {
+                        continue;
+                    }
+                    let weak = cx.entity().downgrade();
+                    let group_id = id.clone();
+                    let toggle_weak = weak.clone();
+                    let toggle_id = id.clone();
+                    let toggle_host = host.clone();
+                    let item = SidebarMenuItem::new(name)
+                        .icon(if collapsed {
+                            IconName::Folder
+                        } else {
+                            IconName::FolderOpen
+                        })
+                        .when(nested_under_host, |item| {
+                            item.pl(px(sidebar_tree_indent(nested_under_host, false)))
+                        })
+                        .suffix(move |_, _| {
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(Label::new(members.len().to_string()).text_xs())
+                                .child(Icon::new(if collapsed {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                }))
+                        })
+                        .on_click(move |_, _, cx| {
+                            let _ = toggle_weak.update(cx, |this, cx| {
+                                this.toggle_group_collapsed_on_host(
+                                    toggle_host.as_deref(),
+                                    &toggle_id,
+                                    cx,
+                                );
+                            });
+                        })
+                        .context_menu(move |menu, _window, _cx| {
+                            let mut menu = menu;
+                            {
+                                let weak = weak.clone();
+                                let id = group_id.clone();
+                                menu = menu.item(menu_action(
+                                    tr("重命名分组…"),
+                                    true,
+                                    move |window, cx| {
+                                        let weak = weak.clone();
+                                        let id = id.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                this.begin_rename_group(&id, window, cx);
+                                            });
+                                        });
+                                    },
+                                ));
+                            }
+                            {
+                                let weak = weak.clone();
+                                let id = group_id.clone();
+                                menu = menu.item(menu_action(
+                                    tr("新建工作区…"),
+                                    true,
+                                    move |window, cx| {
+                                        let weak = weak.clone();
+                                        let id = id.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                this.open_add_workspace_in_group(&id, window, cx);
+                                            });
+                                        });
+                                    },
+                                ));
+                            }
+                            menu = menu.item(PopupMenuItem::separator());
+                            {
+                                let weak = weak.clone();
+                                let id = group_id.clone();
+                                menu = menu.item(menu_action(
+                                    tr("解散分组"),
+                                    true,
+                                    move |window, cx| {
+                                        let weak = weak.clone();
+                                        let id = id.clone();
+                                        window.defer(cx, move |_window, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                this.dissolve_group(&id, cx);
+                                            });
+                                        });
+                                    },
+                                ));
+                            }
+                            menu
+                        });
+                    let target = SidebarRowTarget::Group {
+                        host: host.clone(),
+                        id: id.clone(),
+                    };
+                    let preview = self.sidebar_row_preview_for(&target, cx);
+                    rows.push(SidebarRow::draggable(
+                        item,
+                        SidebarRowDrag::Group {
+                            host: host.clone(),
+                            id,
+                            label: drag_label,
+                        },
+                        target,
+                        preview,
+                    ));
+                    if !collapsed {
+                        rows.extend(children);
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    /// A background host's grouped workspaces. They remain navigable and can
+    /// be reordered on that host's own workspace file without switching it to
+    /// the foreground.
+    fn background_workspace_rows(
+        &self,
+        host_id: &str,
+        workspaces: &WorkspaceSet,
+        hidden: Option<&HashSet<String>>,
+        cx: &mut Context<Self>,
+    ) -> Vec<SidebarRow> {
+        let host = Some(host_id.to_string());
+        let is_hidden = |id: &str| hidden.is_some_and(|hidden| hidden.contains(id));
+        let mut rows = Vec::new();
+        for node in workspaces.sidebar_nodes().to_vec() {
+            match node {
+                SidebarNode::Workspace { id } => {
+                    if is_hidden(&id) {
+                        continue;
+                    }
+                    let Some(workspace) = workspaces.get(&id) else {
+                        continue;
+                    };
+                    let ws_id = workspace.id.clone();
+                    let drag_label = workspace.name.clone();
+                    let click_id = ws_id.clone();
+                    let click_host = host_id.to_string();
+                    let item = SidebarMenuItem::new(workspace.name.clone())
+                        .pl(px(sidebar_tree_indent(true, false)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_workspace_on_host(&click_host, &click_id, window, cx);
+                        }));
+                    let target = SidebarRowTarget::Workspace {
+                        host: host.clone(),
+                        id: ws_id.clone(),
+                    };
+                    let preview = self.sidebar_row_preview_for(&target, cx);
+                    rows.push(SidebarRow::draggable(
+                        item,
+                        SidebarRowDrag::Workspace {
+                            host: host.clone(),
+                            id: ws_id,
+                            label: drag_label,
+                        },
+                        target,
+                        preview,
+                    ));
+                }
+                SidebarNode::Group { id } => {
+                    let Some(group) = workspaces.group(&id) else {
+                        continue;
+                    };
+                    let visible_members: Vec<String> = group
+                        .members()
+                        .iter()
+                        .filter(|member| !is_hidden(member))
+                        .cloned()
+                        .collect();
+                    if !group.members().is_empty() && visible_members.is_empty() {
+                        continue;
+                    }
+                    let collapsed = group.collapsed;
+                    let member_count = group.members().len();
+                    let drag_label = group.name.clone();
+                    let toggle_host = host_id.to_string();
+                    let toggle_id = id.clone();
+                    let item = SidebarMenuItem::new(group.name.clone())
+                        .icon(if collapsed {
+                            IconName::Folder
+                        } else {
+                            IconName::FolderOpen
+                        })
+                        .pl(px(sidebar_tree_indent(true, false)))
+                        .suffix(move |_, _| {
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(Label::new(member_count.to_string()).text_xs())
+                                .child(Icon::new(if collapsed {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                }))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_group_collapsed_on_host(Some(&toggle_host), &toggle_id, cx);
+                        }));
+                    let target = SidebarRowTarget::Group {
+                        host: host.clone(),
+                        id: id.clone(),
+                    };
+                    let preview = self.sidebar_row_preview_for(&target, cx);
+                    rows.push(SidebarRow::draggable(
+                        item,
+                        SidebarRowDrag::Group {
+                            host: host.clone(),
+                            id: id.clone(),
+                            label: drag_label,
+                        },
+                        target,
+                        preview,
+                    ));
+                    if !collapsed {
+                        for member in visible_members {
+                            let Some(workspace) = workspaces.get(&member) else {
+                                continue;
+                            };
+                            let ws_id = workspace.id.clone();
+                            let drag_label = workspace.name.clone();
+                            let click_id = ws_id.clone();
+                            let click_host = host_id.to_string();
+                            let item = SidebarMenuItem::new(workspace.name.clone())
+                                .pl(px(sidebar_tree_indent(true, true)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_workspace_on_host(&click_host, &click_id, window, cx);
+                                }));
+                            let target = SidebarRowTarget::Workspace {
+                                host: host.clone(),
+                                id: ws_id.clone(),
+                            };
+                            let preview = self.sidebar_row_preview_for(&target, cx);
+                            rows.push(SidebarRow::draggable(
+                                item,
+                                SidebarRowDrag::Workspace {
+                                    host: host.clone(),
+                                    id: ws_id,
+                                    label: drag_label,
+                                },
+                                target,
+                                preview,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    /// Terminal sessions in the active workspace, or across every live
+    /// workspace on this host when the session-area menu widens the scope.
+    /// Plain terminals stay hidden until their workspace opts in, matching 0.1.
+    fn session_sidebar_rows(&self, cx: &mut Context<Self>) -> Vec<SessionSidebarItem> {
+        let workspace_ids: Vec<String> = if self.sessions_show_all {
+            let mut ids = vec![self.active_ws.clone()];
+            ids.extend(
+                self.workspaces
+                    .workspaces()
+                    .iter()
+                    .filter(|workspace| {
+                        workspace.id != self.active_ws
+                            && !self.hidden_workspaces.contains(&workspace.id)
+                    })
+                    .map(|workspace| workspace.id.clone()),
+            );
+            ids
+        } else {
+            vec![self.active_ws.clone()]
         };
-        let rows = git_tree_rows(&[&hidden], "changed", &HashSet::new());
-        assert!(
-            rows.iter()
-                .any(|row| matches!(row, GitTreeRow::File { name, .. } if name == ".hunk"))
+        let mut rows = Vec::new();
+        let mut has_terminal_panes = false;
+        for workspace_id in workspace_ids {
+            let Some(workspace) = self.workspaces.get(&workspace_id) else {
+                continue;
+            };
+            let show_terminals =
+                sidebar_shows_terminals(self.sessions_show_terminals, workspace.show_terminals);
+            let workspace_name = workspace.name.clone();
+            let Some(space) = self.spaces.get(&workspace_id) else {
+                continue;
+            };
+            let active_tab = space.layout.active_tab.as_deref();
+            for (tab_index, tab) in space.layout.tabs.iter().enumerate() {
+                for pane_id in tab.leaves() {
+                    let Some(terminal) = space
+                        .panes
+                        .get(pane_id)
+                        .and_then(PaneItem::terminal)
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    has_terminal_panes = true;
+                    let pane_status = terminal.read(cx).status();
+                    if !sidebar_session_visible(show_terminals, pane_status.agent.is_some()) {
+                        continue;
+                    }
+                    let title = sidebar_session_label(
+                        pane_status.agent.as_deref(),
+                        terminal.read(cx).session_title().as_deref(),
+                        terminal.read(cx).title().as_ref(),
+                    );
+                    let label = if self.sessions_show_all {
+                        SharedString::from(format!("{title}  ·  {workspace_name}"))
+                    } else {
+                        SharedString::from(title.clone())
+                    };
+                    let indicator = status::session_indicator(
+                        pane_status.status,
+                        pane_status.finished_unread && !pane_status.visible,
+                    );
+                    let active_workspace = workspace_id == self.active_ws;
+                    let active = active_workspace
+                        && active_tab == Some(tab.id.as_str())
+                        && tab.active_pane.as_deref() == Some(pane_id);
+                    let tab_id = tab.id.clone();
+                    let owned_pane_id = pane_id.to_string();
+                    let click_workspace = workspace_id.clone();
+                    let activate_pane = owned_pane_id.clone();
+                    let session_identity = session_identity_icon(pane_status.agent_id.as_deref());
+                    let mut item = SidebarMenuItem::new(label)
+                        .active(active)
+                        .icon(session_identity.clone().xsmall())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.active_ws != click_workspace {
+                                this.activate_workspace(&click_workspace, window, cx);
+                            }
+                            this.activate_pane(&tab_id, &activate_pane, window, cx);
+                        }));
+                    let mark = self.mark_parts(&self.session_marks, &owned_pane_id, indicator, cx);
+                    if let Some((mark, spec, animate)) = mark.clone() {
+                        let position = SharedString::from((tab_index + 1).to_string());
+                        let muted = cx.theme().muted_foreground;
+                        item = item.suffix(move |_, cx| {
+                            mark.update(cx, |view, cx| view.set(spec, animate, cx));
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(Label::new(position.clone()).text_xs().text_color(muted))
+                                .child(mark.clone())
+                                .into_any_element()
+                        });
+                    }
+                    if active_workspace {
+                        let close_weak = cx.entity().downgrade();
+                        let close_pane = owned_pane_id.clone();
+                        item = item.context_menu(move |menu, _window, _cx| {
+                            let weak = close_weak.clone();
+                            let pane_id = close_pane.clone();
+                            menu.item(menu_action(tr("关闭会话"), true, move |window, cx| {
+                                let weak = weak.clone();
+                                let pane_id = pane_id.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.close_pane(&pane_id, window, cx);
+                                    });
+                                });
+                            }))
+                        });
+                    }
+                    let mut session_item = SessionSidebarItem::new(
+                        item,
+                        workspace_id.clone(),
+                        owned_pane_id.clone(),
+                        indicator,
+                        mark,
+                    );
+                    if !self.sessions_show_all && active_workspace {
+                        let target = SidebarRowTarget::Session {
+                            workspace_id: workspace_id.clone(),
+                            pane_id: owned_pane_id.clone(),
+                        };
+                        let preview = self.sidebar_row_preview_for(&target, cx);
+                        session_item = session_item.draggable(
+                            SidebarRowDrag::Session {
+                                workspace_id: workspace_id.clone(),
+                                pane_id: owned_pane_id,
+                                label: title,
+                            },
+                            target,
+                            preview,
+                            cx.entity().downgrade(),
+                        );
+                    }
+                    rows.push(session_item);
+                }
+            }
+        }
+        if rows.is_empty() && !has_terminal_panes {
+            rows.push(SessionSidebarItem::placeholder(
+                SidebarMenuItem::new(tr("暂无会话")).disable(true),
+            ));
+        } else if !self.sessions_show_all
+            && let Some(workspace) = self.workspaces.get(&self.active_ws)
+        {
+            let session_order = workspace.session_order();
+            rows.sort_by_key(|item| {
+                item.pane_id
+                    .as_ref()
+                    .and_then(|pane_id| session_order.iter().position(|id| id == pane_id))
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        rows
+    }
+
+    fn sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        // A multi-host window lists a row per host with its workspaces
+        // beneath; with one host the original grouped list is unchanged.
+        let rows: Vec<SidebarRow> = if self.host_order.len() > 1 {
+            self.host_sidebar_rows(cx)
+        } else {
+            self.workspace_rows(false, cx)
+        };
+
+        let menu_weak = cx.entity().downgrade();
+        let header_weak = menu_weak.clone();
+        let blank_weak = menu_weak;
+        let section_app = cx.entity().downgrade();
+        // The header occupies the tab strip's band. `Sidebar` pads its header
+        // slot above the list, so this wrapper cancels that padding and the
+        // header inside it is inset by the strip's own margins: a hovered tab
+        // highlights 28px of the 36px strip, and the workspace header fills the
+        // same box so both controls light up the same size.
+        let resize_handle = div()
+            .id("v1-sidebar-resize")
+            .occlude()
+            .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+            .w(px(SIDEBAR_RESIZE_HANDLE_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .bg(cx.theme().sidebar)
+            .on_drag(SidebarDrag, move |_drag, _, _, cx| {
+                cx.new(|_| ResizeDragGhost)
+            })
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.persist_layouts(cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.persist_layouts(cx);
+                    cx.notify();
+                }),
+            );
+        // The product entry rule puts SSH in the workspace header `+` menu and
+        // in the workspace list's blank-area right-click menu, with the
+        // command palette as the third path (CLAUDE.md, "SSH entry").
+        h_flex()
+            .h_full()
+            .flex_shrink_0()
+            .context_menu(move |menu, _window, _cx| workspace_area_menu(menu, blank_weak.clone()))
+            .child(
+                Sidebar::<SidebarSections>::new("v1-workspaces")
+                    .collapsible(SidebarCollapsible::Icon)
+                    .collapsed(self.sidebar_collapsed)
+                    .w(px(self.sidebar_width))
+                    // Keep the header's vertical rhythm in the icon rail, but
+                    // drop only the label. The section height reserves the
+                    // rail's extra list padding so this cannot add a scrollbar.
+                    .header(workspace_sidebar_header(
+                        self.sidebar_collapsed,
+                        header_weak,
+                        muted,
+                    ))
+                    .child(SidebarSections {
+                        workspace_rows: rows,
+                        session_rows: self.session_sidebar_rows(cx),
+                        workspace_ratio: cx.global::<Prefs>().sidebar_workspaces_ratio,
+                        collapsed: self.sidebar_collapsed,
+                        sessions_show_all: self.sessions_show_all,
+                        sessions_show_terminals: self.sessions_show_terminals,
+                        app: section_app,
+                    }),
+            )
+            .children((!self.sidebar_collapsed).then_some(resize_handle))
+    }
+
+    /// One workspace row, with the actions that manage it. A member row inside
+    /// a group offers "move out"; an ungrouped row offers every group.
+    fn workspace_sidebar_row(
+        &self,
+        id: String,
+        name: String,
+        in_group: bool,
+        nested_under_host: bool,
+        host: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> SidebarRow {
+        let active = id == self.active_ws;
+        let drag_label = name.clone();
+        let indicator = self
+            .spaces
+            .get(&id)
+            .and_then(|space| self.space_indicator(space, cx));
+        let mark = indicator
+            .and_then(|indicator| self.mark_parts(&self.workspace_marks, &id, indicator, cx));
+        let weak = cx.entity().downgrade();
+        let activate_id = id.clone();
+        let mut item = SidebarMenuItem::new(name)
+            .active(active)
+            .when(in_group || nested_under_host, |item| {
+                item.pl(px(sidebar_tree_indent(nested_under_host, in_group)))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.activate_workspace(&activate_id, window, cx);
+            }));
+        item = style_workspace_sidebar_item(item, self.sidebar_collapsed);
+        if let Some(indicator) = indicator {
+            let fallback = indicator_color(cx, indicator.tone);
+            match mark.clone() {
+                Some((mark, spec, animate)) => {
+                    // `suffix` takes an `Fn`, so the element is built on each
+                    // call instead of moving one captured element out.
+                    item = item.suffix(move |_, cx| {
+                        mark.update(cx, |view, cx| view.set(spec, animate, cx));
+                        div().flex_shrink_0().child(mark.clone()).into_any_element()
+                    });
+                }
+                None => {
+                    let outline = cx.theme().background;
+                    item = item.suffix(move |_, _| {
+                        div()
+                            .size(px(STATUS_MARK_DIAMETER))
+                            .rounded_full()
+                            .bg(fallback)
+                            .border_1()
+                            .border_color(outline)
+                            .into_any_element()
+                    });
+                }
+            }
+        }
+        let status_lamp = indicator.map(|indicator| SidebarStatusLamp {
+            indicator,
+            mark: mark.clone(),
+        });
+        let groups: Vec<(String, String)> = self
+            .workspaces
+            .groups()
+            .iter()
+            .map(|group| (group.id.clone(), group.name.clone()))
+            .collect();
+        let current_group = self.workspaces.group_of(&id).map(str::to_string);
+        let visible_count = self
+            .workspaces
+            .workspaces()
+            .iter()
+            .filter(|workspace| !self.hidden_workspaces.contains(&workspace.id))
+            .count();
+        let can_pop_out = visible_count > 1;
+        let show_terminals = self
+            .workspaces
+            .get(&id)
+            .is_some_and(|workspace| workspace.show_terminals);
+        let row_id = id.clone();
+        item = item.context_menu(move |menu, _window, _cx| {
+            let mut menu = menu;
+            {
+                let weak = weak.clone();
+                let id = id.clone();
+                menu = menu.item(
+                    menu_action(tr("显示终端"), true, move |window, cx| {
+                        let weak = weak.clone();
+                        let id = id.clone();
+                        window.defer(cx, move |_window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.toggle_workspace_terminals(&id, cx);
+                            });
+                        });
+                    })
+                    .checked(show_terminals),
+                );
+            }
+            menu = menu.item(PopupMenuItem::separator());
+            {
+                let weak = weak.clone();
+                let id = id.clone();
+                menu = menu.item(menu_action(tr("重命名…"), true, move |window, cx| {
+                    let weak = weak.clone();
+                    let id = id.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.begin_rename_workspace(&id, window, cx);
+                        });
+                    });
+                }));
+            }
+            menu = menu.item(PopupMenuItem::separator());
+            {
+                let weak = weak.clone();
+                let id = id.clone();
+                menu = menu.item(menu_action(
+                    tr("新建分组并移入…"),
+                    true,
+                    move |window, cx| {
+                        let weak = weak.clone();
+                        let id = id.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.begin_new_group(Some(id.clone()), window, cx);
+                            });
+                        });
+                    },
+                ));
+            }
+            for (group_id, group_name) in &groups {
+                if current_group.as_deref() == Some(group_id.as_str()) {
+                    continue;
+                }
+                let weak = weak.clone();
+                let id = id.clone();
+                let group_id = group_id.clone();
+                menu = menu.item(menu_action(
+                    SharedString::from(tr_args(
+                        "移入分组「{group_name}」",
+                        &[("group_name", group_name.clone())],
+                    )),
+                    true,
+                    move |window, cx| {
+                        let weak = weak.clone();
+                        let id = id.clone();
+                        let group_id = group_id.clone();
+                        window.defer(cx, move |_window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.move_workspace_to_group(&id, &group_id, cx);
+                            });
+                        });
+                    },
+                ));
+            }
+            if in_group {
+                let weak = weak.clone();
+                let id = id.clone();
+                menu = menu.item(menu_action(tr("移出分组"), true, move |window, cx| {
+                    let weak = weak.clone();
+                    let id = id.clone();
+                    window.defer(cx, move |_window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.move_workspace_out_of_group(&id, cx);
+                        });
+                    });
+                }));
+            }
+            menu = menu.item(PopupMenuItem::separator());
+            {
+                let weak = weak.clone();
+                let id = id.clone();
+                menu = menu.item(menu_action(
+                    tr("移动到新窗口"),
+                    can_pop_out,
+                    move |window, cx| {
+                        let weak = weak.clone();
+                        let id = id.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.pop_out_workspace(&id, window, cx);
+                            });
+                        });
+                    },
+                ));
+            }
+            {
+                let weak = weak.clone();
+                let id = id.clone();
+                menu = menu.item(menu_action(
+                    tr("删除工作区…"),
+                    visible_count > 1,
+                    move |window, cx| {
+                        let weak = weak.clone();
+                        let id = id.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.request_remove_workspace(&id, window, cx);
+                            });
+                        });
+                    },
+                ));
+            }
+            menu
+        });
+        let target = SidebarRowTarget::Workspace {
+            host: host.clone(),
+            id: row_id.clone(),
+        };
+        let preview = self.sidebar_row_preview_for(&target, cx);
+        SidebarRow::draggable(
+            item,
+            SidebarRowDrag::Workspace {
+                host,
+                id: row_id,
+                label: drag_label,
+            },
+            target,
+            preview,
+        )
+        .with_status_lamp(status_lamp)
+    }
+
+    fn tab_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bg = cx.theme().tab_bar;
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let active_index = self
+            .current_space()
+            .and_then(|space| {
+                let active = space.layout.active_tab.as_deref()?;
+                space.layout.tabs.iter().position(|tab| tab.id == active)
+            })
+            .unwrap_or(0);
+
+        let tabs: Vec<Tab> = self
+            .current_space()
+            .map(|space| {
+                space
+                    .layout
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, tab)| {
+                        let dirty = tab.leaves().into_iter().any(|pane_id| {
+                            space
+                                .panes
+                                .get(pane_id)
+                                .is_some_and(|pane| pane.is_dirty(cx))
+                        });
+                        let preview = space.preview_tab_id.as_deref() == Some(tab.id.as_str());
+                        let title = if dirty {
+                            SharedString::from(format!("{} ●", tab.title))
+                        } else {
+                            SharedString::from(tab.title.clone())
+                        };
+                        let icon = space
+                            .pane_in_tab(tab)
+                            .map(PaneItem::icon)
+                            .unwrap_or(IconName::SquareTerminal);
+                        // Terminal tabs get one dot: attention > finished >
+                        // working > quiet, the same precedence as 0.x.
+                        let dot = self
+                            .tab_indicator_for(space, tab, cx)
+                            .and_then(|indicator| {
+                                self.mark_element(&self.tab_marks, &tab.id, indicator, cx)
+                            });
+                        let drag = TabDrag {
+                            tab_id: tab.id.clone(),
+                            source_index: index,
+                            title: title.clone(),
+                        };
+                        let drop_target = tab.id.clone();
+                        let mut tab_element = Tab::new()
+                            .label(title)
+                            .prefix(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .children(dot)
+                                    .child(Icon::new(icon).xsmall()),
+                            )
+                            .on_drag(drag, |drag, _, _, cx| {
+                                cx.new(|_| TabDragGhost {
+                                    title: drag.title.clone(),
+                                })
+                            })
+                            .drag_over::<TabDrag>(move |this, drag, _, cx| {
+                                if drag.source_index == index {
+                                    this
+                                } else if tab_drop_after_target(drag.source_index, index) {
+                                    this.border_r_2().border_color(cx.theme().primary)
+                                } else {
+                                    this.border_l_2().border_color(cx.theme().primary)
+                                }
+                            })
+                            .on_drop(cx.listener(move |this, drag: &TabDrag, _window, cx| {
+                                this.reorder_tab_on_drop(&drag.tab_id, &drop_target, cx);
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, _event, window, cx| {
+                                    this.select_tab(index, window, cx);
+                                }),
+                            )
+                            .suffix(
+                                Button::new(("v1-close-tab", index))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .text_color(muted)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.close_tab(index, window, cx);
+                                    })),
+                            );
+                        if preview {
+                            tab_element = tab_element.italic();
+                        }
+                        tab_element
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // A right-clicked tab selects itself before this strip menu opens;
+        // right-clicking blank strip space falls back to the active tab. The
+        // menu is built from the shell's own actions so it cannot drift from
+        // the palette and shortcuts.
+        let menu_new = cx.entity().downgrade();
+        let menu_rename = menu_new.clone();
+        let menu_close = menu_new.clone();
+        let menu_close_left = menu_new.clone();
+        let menu_close_right = menu_new.clone();
+        let menu_close_all = menu_new.clone();
+        let menu_close_files = menu_new.clone();
+        let tab_count = self
+            .current_space()
+            .map_or(0, |space| space.layout.tabs.len());
+        let has_open_files = self.current_space().is_some_and(|space| {
+            space.layout.tabs.iter().any(|tab| {
+                tab.leaves().into_iter().any(|pane_id| {
+                    space.panes.get(pane_id).is_some_and(PaneItem::is_file)
+                        || space.pending_remote_panes.contains_key(pane_id)
+                })
+            })
+        });
+
+        div()
+            .id("v1-tab-bar-area")
+            .flex_shrink_0()
+            .bg(bg)
+            .border_b_1()
+            .border_color(border)
+            .context_menu(move |menu, _window, cx| {
+                let new_tab = menu_new.clone();
+                let rename_tab = menu_rename.clone();
+                let close_tab = menu_close.clone();
+                let close_left = menu_close_left.clone();
+                let close_right = menu_close_right.clone();
+                let close_all = menu_close_all.clone();
+                let close_files = menu_close_files.clone();
+                // The tab under the pointer selects itself before this menu
+                // opens, so resolve the target after the right-click update.
+                let active_target = rename_tab
+                    .update(cx, |this, _| {
+                        let space = this.current_space()?;
+                        let tab = space.layout.active()?;
+                        let position = space
+                            .layout
+                            .tabs
+                            .iter()
+                            .position(|candidate| candidate.id == tab.id)?;
+                        Some((tab.id.clone(), tab.title.clone(), position))
+                    })
+                    .ok()
+                    .flatten();
+                let has_left = active_target
+                    .as_ref()
+                    .is_some_and(|(_, _, index)| *index > 0);
+                let has_right = active_target
+                    .as_ref()
+                    .is_some_and(|(_, _, index)| *index + 1 < tab_count);
+                let rename_target = active_target.map(|(tab_id, title, _)| (tab_id, title));
+                menu.item(
+                    PopupMenuItem::new(tr("新建终端"))
+                        .icon(IconName::Plus)
+                        .on_click(move |_, window, cx| {
+                            let _ = new_tab.update(cx, |this, cx| this.new_tab(window, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr("重命名"))
+                        .icon(IconName::Pencil)
+                        .disabled(rename_target.is_none())
+                        .on_click(move |_, window, cx| {
+                            let Some((tab_id, title)) = rename_target.clone() else {
+                                return;
+                            };
+                            let _ = rename_tab.update(cx, |this, cx| {
+                                this.begin_rename_tab(&tab_id, &title, window, cx);
+                            });
+                        }),
+                )
+                .item(PopupMenuItem::separator())
+                .item(
+                    PopupMenuItem::new(tr("关闭标签"))
+                        .icon(IconName::Close)
+                        .on_click(move |_, window, cx| {
+                            let _ = close_tab.update(cx, |this, cx| {
+                                let index = this
+                                    .current_space()
+                                    .and_then(|space| {
+                                        let active = space.layout.active_tab.as_deref()?;
+                                        space.layout.tabs.iter().position(|tab| tab.id == active)
+                                    })
+                                    .unwrap_or(0);
+                                this.close_tab(index, window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr("关闭左侧"))
+                        .icon(IconName::ChevronLeft)
+                        .disabled(!has_left)
+                        .on_click(move |_, window, cx| {
+                            let _ = close_left.update(cx, |this, cx| {
+                                this.close_tabs_left(window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr("关闭右侧"))
+                        .icon(IconName::ChevronRight)
+                        .disabled(!has_right)
+                        .on_click(move |_, window, cx| {
+                            let _ = close_right.update(cx, |this, cx| {
+                                this.close_tabs_right(window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr("全部关闭"))
+                        .icon(IconName::Close)
+                        .disabled(tab_count == 0)
+                        .on_click(move |_, window, cx| {
+                            let _ = close_all.update(cx, |this, cx| {
+                                this.close_all_tabs(window, cx);
+                            });
+                        }),
+                )
+                .item(PopupMenuItem::separator())
+                .item(
+                    PopupMenuItem::new(tr("关闭所有文件"))
+                        .icon(IconName::FileText)
+                        .disabled(!has_open_files)
+                        .on_click(move |_, window, cx| {
+                            let _ = close_files.update(cx, |this, cx| {
+                                this.close_all_files(window, cx);
+                            });
+                        }),
+                )
+            })
+            .child(
+                TabBar::new("v1-main-tabs")
+                    .folder()
+                    .selected_index(active_index)
+                    .on_click(cx.listener(|this, index: &usize, window, cx| {
+                        this.select_tab(*index, window, cx);
+                    }))
+                    .children(tabs)
+                    .last_empty_space(
+                        div()
+                            .id("v1-main-tabs-empty-space")
+                            .h_full()
+                            .flex_grow_1()
+                            .min_w_16()
+                            .drag_over::<TabDrag>(move |this, drag, _, cx| {
+                                let after_last = tab_count > 0 && drag.source_index + 1 < tab_count;
+                                let this = this.bg(cx.theme().tokens.drop_target);
+                                if after_last {
+                                    this.border_l_2().border_color(cx.theme().primary)
+                                } else {
+                                    this
+                                }
+                            })
+                            .on_drop(cx.listener(|this, drag: &TabDrag, _window, cx| {
+                                this.move_tab_to_end(&drag.tab_id, cx);
+                            })),
+                    )
+                    .suffix(
+                        h_flex().px_2().child(
+                            Button::new("v1-new-tab")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .tooltip(tr("新建终端（Ctrl+Shift+T）"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.new_tab(window, cx);
+                                })),
+                        ),
+                    ),
+            )
+    }
+
+    fn main_area(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(space) = self.current_space() else {
+            return div().flex_1().into_any_element();
+        };
+        let Some(tab) = space.layout.active() else {
+            return Empty::new()
+                .size_full()
+                .header(
+                    EmptyHeader::new()
+                        .title(EmptyTitle::new().child(tr("这个工作区还没有标签页")))
+                        .description(
+                            EmptyDescription::new().child(tr("按 Ctrl+Shift+T 打开一个新的终端")),
+                        ),
+                )
+                .into_any_element();
+        };
+        if let Some(pane_id) = tab.zoomed_pane() {
+            self.render_pane(tab.id.as_str(), pane_id, cx)
+        } else if let Some(root) = &tab.root {
+            self.render_pane_node(tab.id.as_str(), root, cx)
+        } else {
+            div().flex_1().into_any_element()
+        }
+    }
+
+    fn render_pane_node(
+        &self,
+        tab_id: &str,
+        node: &PaneNode,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            PaneNode::Leaf { pane_id } => self.render_pane(tab_id, pane_id, cx),
+            PaneNode::Split {
+                split_id,
+                direction,
+                ratio,
+                first,
+                second,
+            } => {
+                let first = self.render_pane_node(tab_id, first, cx);
+                let second = self.render_pane_node(tab_id, second, cx);
+                let drag = SplitDrag {
+                    tab_id: tab_id.to_string(),
+                    split_id: split_id.clone(),
+                };
+                let owner = cx.entity().downgrade();
+                let hold_owner = owner.clone();
+                let listen_tab = tab_id.to_string();
+                let listen_split = split_id.clone();
+                let listen_direction = *direction;
+                let handle = div()
+                    .id(SharedString::from(format!("v1-split-handle-{split_id}")))
+                    .occlude()
+                    .cursor(match direction {
+                        SplitDirection::Row => gpui_kit::CursorStyle::ResizeLeftRight,
+                        SplitDirection::Column => gpui_kit::CursorStyle::ResizeUpDown,
+                    })
+                    .on_drag(drag, move |_drag, _, _, cx| {
+                        let _ = hold_owner.update(cx, |this, cx| this.begin_split_drag(cx));
+                        cx.new(|_| ResizeDragGhost)
+                    })
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.end_split_drag(cx);
+                            this.persist_layouts(cx);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.end_split_drag(cx);
+                            this.persist_layouts(cx);
+                            cx.notify();
+                        }),
+                    );
+
+                let container = match direction {
+                    SplitDirection::Row => div()
+                        .relative()
+                        .flex()
+                        .flex_row()
+                        .size_full()
+                        .child(
+                            div()
+                                .w(relative(*ratio))
+                                .h_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(first),
+                        )
+                        .child(div().w(px(1.0)).h_full().bg(cx.theme().border))
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(second),
+                        )
+                        .child(
+                            handle
+                                .absolute()
+                                .top_0()
+                                .left(relative(*ratio))
+                                .w(px(7.0))
+                                .h_full(),
+                        ),
+                    SplitDirection::Column => div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .child(
+                            div()
+                                .h(relative(*ratio))
+                                .w_full()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(first),
+                        )
+                        .child(div().h(px(1.0)).w_full().bg(cx.theme().border))
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(second),
+                        )
+                        .child(
+                            handle
+                                .absolute()
+                                .top(relative(*ratio))
+                                .left_0()
+                                .w_full()
+                                .h(px(7.0)),
+                        ),
+                };
+                let entity = cx.entity();
+                container
+                    .on_drag_move::<SplitDrag>(move |event, _window, cx| {
+                        let drag = event.drag(cx).clone();
+                        if drag.tab_id != listen_tab || drag.split_id != listen_split {
+                            return;
+                        }
+                        let next = match listen_direction {
+                            SplitDirection::Row => {
+                                (event.event.position.x - event.bounds.origin.x)
+                                    / event.bounds.size.width
+                            }
+                            SplitDirection::Column => {
+                                (event.event.position.y - event.bounds.origin.y)
+                                    / event.bounds.size.height
+                            }
+                        }
+                        .clamp(cob_layout::MIN_RATIO, cob_layout::MAX_RATIO);
+                        entity.update(cx, |this, cx| {
+                            let Some(space) = this.current_space_mut() else {
+                                return;
+                            };
+                            if space.layout.split_ratio(&drag.tab_id, &drag.split_id) != Some(next)
+                            {
+                                space.layout.set_ratio(&drag.tab_id, &drag.split_id, next);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_pane(&self, tab_id: &str, pane_id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let Some(space) = self.current_space() else {
+            return div().into_any_element();
+        };
+        let Some(pane) = space.panes.get(pane_id) else {
+            if space.pending_remote_panes.contains_key(pane_id) {
+                return v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Label::new(tr("正在恢复远程文件…"))
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .into_any_element();
+            }
+            return div().into_any_element();
+        };
+        let Some(tab) = space.layout.tab(tab_id) else {
+            return div().into_any_element();
+        };
+        let active = tab.active_pane.as_deref() == Some(pane_id);
+        let zoomed = tab.zoomed_pane() == Some(pane_id);
+        let can_zoom = tab.can_zoom();
+        let title = pane.title(cx);
+        let content = match &pane.kind {
+            PaneKind::Terminal(terminal) => terminal.clone().into_any_element(),
+            PaneKind::Editor(editor) => editor.clone().into_any_element(),
+            PaneKind::Diff(diff) => diff.clone().into_any_element(),
+        };
+        let is_terminal = matches!(&pane.kind, PaneKind::Terminal(_));
+
+        // A terminal pane is one surface: `PaneFrame` draws the title bar and
+        // the terminal body together. The editor still carries its own
+        // in-content header, so it keeps the plain wrapper for now.
+        if is_terminal {
+            let drag = PaneDrag {
+                tab_id: tab_id.to_string(),
+                pane_id: pane_id.to_string(),
+                label: title.clone(),
+            };
+            let activate_tab = tab_id.to_string();
+            let activate_pane = pane_id.to_string();
+            let rename_pane = pane_id.to_string();
+            let rename_title = title.clone();
+            let drop_tab = tab_id.to_string();
+            let drop_target = pane_id.to_string();
+            let file_drop_tab = tab_id.to_string();
+            let file_drop_pane = pane_id.to_string();
+            let actions = self.pane_actions(tab_id, pane_id, zoomed, can_zoom, cx);
+            return PaneFrame::new(pane_id.to_string(), content)
+                .title(title.clone())
+                .active(active)
+                .draggable(drag)
+                .on_activate(
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        this.activate_pane(&activate_tab, &activate_pane, window, cx);
+                        if event.click_count >= 2 {
+                            this.begin_rename_pane(&rename_pane, &rename_title, window, cx);
+                        }
+                    }),
+                )
+                .on_title_context_menu({
+                    let menu_app = cx.entity().downgrade();
+                    let menu_rename = menu_app.clone();
+                    let menu_split_right = menu_app.clone();
+                    let menu_split_down = menu_app.clone();
+                    let menu_zoom = menu_app.clone();
+                    let menu_close = menu_app;
+                    let menu_tab = tab_id.to_string();
+                    let menu_pane = pane_id.to_string();
+                    let menu_title = title.to_string();
+                    move |menu, _window, _cx| {
+                        let rename_app = menu_rename.clone();
+                        let rename_pane = menu_pane.clone();
+                        let rename_title = menu_title.clone();
+                        let split_right_app = menu_split_right.clone();
+                        let split_right_tab = menu_tab.clone();
+                        let split_right_pane = menu_pane.clone();
+                        let split_down_app = menu_split_down.clone();
+                        let split_down_tab = menu_tab.clone();
+                        let split_down_pane = menu_pane.clone();
+                        let zoom_app = menu_zoom.clone();
+                        let zoom_tab = menu_tab.clone();
+                        let zoom_pane = menu_pane.clone();
+                        let close_app = menu_close.clone();
+                        let close_pane = menu_pane.clone();
+                        menu.item(
+                            PopupMenuItem::new(tr("重命名"))
+                                .icon(IconName::Pencil)
+                                .on_click(move |_, window, cx| {
+                                    let _ = rename_app.update(cx, |this, cx| {
+                                        this.begin_rename_pane(
+                                            &rename_pane,
+                                            &rename_title,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .item(PopupMenuItem::separator())
+                        .item(
+                            PopupMenuItem::new(tr("向右分屏"))
+                                .icon(IconName::Columns2)
+                                .on_click(move |_, window, cx| {
+                                    let _ = split_right_app.update(cx, |this, cx| {
+                                        this.split_pane(
+                                            &split_right_tab,
+                                            &split_right_pane,
+                                            SplitDirection::Row,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(tr("向下分屏"))
+                                .icon(IconName::Rows2)
+                                .on_click(move |_, window, cx| {
+                                    let _ = split_down_app.update(cx, |this, cx| {
+                                        this.split_pane(
+                                            &split_down_tab,
+                                            &split_down_pane,
+                                            SplitDirection::Column,
+                                            false,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(if zoomed {
+                                tr("还原窗格")
+                            } else {
+                                tr("最大化窗格")
+                            })
+                            .icon(if zoomed {
+                                IconName::Minimize2
+                            } else {
+                                IconName::Maximize2
+                            })
+                            .disabled(!can_zoom)
+                            .on_click(move |_, _window, cx| {
+                                let _ = zoom_app.update(cx, |this, cx| {
+                                    this.toggle_pane_zoom(&zoom_tab, &zoom_pane, cx);
+                                });
+                            }),
+                        )
+                        .item(PopupMenuItem::separator())
+                        .item(
+                            PopupMenuItem::new(tr("关闭窗格"))
+                                .icon(IconName::Close)
+                                .on_click(move |_, window, cx| {
+                                    let _ = close_app.update(cx, |this, cx| {
+                                        this.close_pane(&close_pane, window, cx);
+                                    });
+                                }),
+                        )
+                    }
+                })
+                .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
+                    if drag.tab_id == drop_tab {
+                        this.swap_panes(&drop_tab, &drag.pane_id, &drop_target, window, cx);
+                    }
+                }))
+                .on_file_drop(cx.listener(move |this, drag: &FileDrag, window, cx| {
+                    this.insert_dropped_paths(&file_drop_tab, &file_drop_pane, drag, window, cx);
+                }))
+                .actions(actions)
+                .into_any_element();
+        }
+
+        let drop_tab = tab_id.to_string();
+        let drop_target = pane_id.to_string();
+        div()
+            .id(SharedString::from(format!("v1-pane-{pane_id}")))
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
+                if drag.tab_id == drop_tab {
+                    this.swap_panes(&drop_tab, &drag.pane_id, &drop_target, window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
+    fn pane_actions(
+        &self,
+        tab_id: &str,
+        pane_id: &str,
+        zoomed: bool,
+        can_zoom: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let split_tab = tab_id.to_string();
+        let split_pane = pane_id.to_string();
+        let close_pane = pane_id.to_string();
+        let zoom_tab = tab_id.to_string();
+        let zoom_pane = pane_id.to_string();
+        let workspace_pane = pane_id.to_string();
+        h_flex()
+            .gap_1()
+            .items_center()
+            .child(
+                Button::new(SharedString::from(format!("v1-pane-zoom-{pane_id}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(if zoomed {
+                        IconName::Minimize2
+                    } else {
+                        IconName::Maximize2
+                    })
+                    .tooltip(shortcut_tooltip(
+                        if zoomed {
+                            tr("还原窗格")
+                        } else {
+                            tr("最大化窗格")
+                        },
+                        "toggle_pane_zoom",
+                        cx.global::<Prefs>(),
+                    ))
+                    .disabled(!can_zoom)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_pane_zoom(&zoom_tab, &zoom_pane, cx);
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("v1-pane-right-{pane_id}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Columns2)
+                    .tooltip(shortcut_tooltip(
+                        tr("向右分屏"),
+                        "split_right",
+                        cx.global::<Prefs>(),
+                    ))
+                    .on_click(cx.listener({
+                        let tab = split_tab.clone();
+                        let pane = split_pane.clone();
+                        move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.split_pane(&tab, &pane, SplitDirection::Row, false, window, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("v1-pane-down-{pane_id}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Rows2)
+                    .tooltip(shortcut_tooltip(
+                        tr("向下分屏"),
+                        "split_down",
+                        cx.global::<Prefs>(),
+                    ))
+                    .on_click(cx.listener({
+                        let tab = split_tab;
+                        let pane = split_pane;
+                        move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.split_pane(&tab, &pane, SplitDirection::Column, false, window, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!(
+                    "v1-pane-open-workspace-{pane_id}"
+                )))
+                .ghost()
+                .xsmall()
+                .icon(IconName::FolderOpen)
+                .tooltip(shortcut_tooltip(
+                    tr("打开或切换到该目录的工作区"),
+                    "open_pane_workspace",
+                    cx.global::<Prefs>(),
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_workspace_at_pane(&workspace_pane, window, cx);
+                })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("v1-pane-close-{pane_id}")))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .tooltip(shortcut_tooltip(
+                        tr("关闭窗格"),
+                        "close_pane",
+                        cx.global::<Prefs>(),
+                    ))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_pane(&close_pane, window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn toggle_pane_zoom(&mut self, tab_id: &str, pane_id: &str, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space_mut() else {
+            return;
+        };
+        if space.layout.toggle_zoom(tab_id, pane_id) || space.layout.tab(tab_id).is_some() {
+            self.sync_pane_visibility(cx);
+            self.persist_layouts(cx);
+            cx.notify();
+        }
+    }
+
+    fn tools(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(panel) = self.tool_panels.get(self.tool_tab.index()).cloned() else {
+            return div().into_any_element();
+        };
+        let border = cx.theme().border;
+        let bg = cx.theme().tab_bar;
+        let handle = div()
+            .id("v1-dock-resize")
+            .occlude()
+            .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+            .w(px(TOOL_RESIZE_HANDLE_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .border_l_1()
+            .border_color(border)
+            .on_drag(DockDrag, move |_drag, _, _, cx| cx.new(|_| ResizeDragGhost))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.persist_layouts(cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.persist_layouts(cx);
+                    cx.notify();
+                }),
+            );
+        let tool_tabs = [ToolKind::Files, ToolKind::Search, ToolKind::Git]
+            .into_iter()
+            .map(|kind| {
+                let tooltip = match kind {
+                    ToolKind::Files => tr("文件"),
+                    ToolKind::Search => tr("搜索"),
+                    ToolKind::Git => "Git".to_string(),
+                };
+                Tab::new()
+                    .flex_1()
+                    .label(kind.title())
+                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            });
+
+        h_flex()
+            .h_full()
+            .flex_shrink_0()
+            .child(handle)
+            .child(
+                v_flex()
+                    .w(px(self.tool_width))
+                    .h_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .bg(bg)
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(TOOL_HEADER_HEIGHT))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .px_2()
+                            .border_b_1()
+                            .border_color(border)
+                            .child(
+                                TabBar::new("v1-tool-tabs")
+                                    .segmented()
+                                    .w_full()
+                                    .selected_index(self.tool_tab.index())
+                                    .on_click(cx.listener(|this, index: &usize, _window, cx| {
+                                        let kind = match index {
+                                            0 => ToolKind::Files,
+                                            1 => ToolKind::Search,
+                                            _ => ToolKind::Git,
+                                        };
+                                        this.set_tool_tab(kind, cx);
+                                    }))
+                                    .children(tool_tabs),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(panel),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The right dock is a shell-owned panel rather than a gpui-kit `Sidebar`,
+    /// so it needs its own width transition. Keep the content mounted while
+    /// closing, then release it after the animation.
+    fn tool_dock(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let target_width = if self.tool_visible {
+            self.tool_width + TOOL_RESIZE_HANDLE_WIDTH
+        } else {
+            0.0
+        };
+        let animation_state = window.use_keyed_state("v1-tool-dock-animation", cx, |_, _| {
+            ToolDockAnimationState::new(target_width, self.tool_visible)
+        });
+
+        let hide_request = if animation_state
+            .read(cx)
+            .needs_update(target_width, self.tool_visible)
+        {
+            animation_state.update(cx, |state, _| {
+                state.update_target(target_width, self.tool_visible)
+            })
+        } else {
+            None
+        };
+        if let Some(hide_request) = hide_request {
+            let hide_state = animation_state.clone();
+            cx.spawn(async move |_this, cx| {
+                cx.background_executor()
+                    .timer(TOOL_DOCK_TRANSITION_DURATION)
+                    .await;
+                hide_state.update(cx, |state, cx| {
+                    if state.finish_hide(hide_request) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+
+        let animation_state = *animation_state.read(cx);
+        let wrapper = div()
+            .id("v1-tool-dock-transition")
+            .flex()
+            .h_full()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .when(animation_state.render_child, |this| {
+                this.child(self.tools(cx))
+            });
+
+        EffectTransition::new(TOOL_DOCK_TRANSITION_DURATION)
+            .ease(ease_in_out_cubic)
+            .width(
+                px(animation_state.from_width),
+                px(animation_state.target_width),
+            )
+            .apply(
+                wrapper,
+                (
+                    "v1-tool-dock-animation",
+                    (animation_state.from_width.to_bits() as u64) << 32
+                        | animation_state.target_width.to_bits() as u64,
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn refresh_tool_panels(&mut self, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space() else {
+            // A disconnected host has no live workspace; an old host's rows
+            // must not stay clickable with this host's state behind them.
+            for panel in &self.tool_panels {
+                panel.update(cx, |panel, cx| panel.clear(cx));
+            }
+            return;
+        };
+        let files = FilesToolData {
+            ws_id: self.active_ws.clone(),
+            root: space.root_display(),
+            tree: space.files.tree.clone(),
+            dirs: space.files.dirs.clone(),
+            clipboard: self.file_clipboard.clone(),
+            remote: space.is_remote(),
+            git: FilesGitData {
+                repository: space.git.repo,
+                files: space
+                    .git
+                    .files
+                    .iter()
+                    .map(|file| FilesGitFile {
+                        path: file.path.clone(),
+                        label: file.label,
+                    })
+                    .collect(),
+                ignored: space.git.ignored.clone(),
+            },
+            show_hidden: cx.global::<Prefs>().show_hidden_files,
+        };
+        let search = SearchToolData {
+            ws_id: self.active_ws.clone(),
+            input: self.search.clone(),
+            mode: self.search_mode,
+            status: search_status(space, self.search_mode),
+            error: space.search.error.clone(),
+            hits: space.search.names.clone(),
+            files: space.search.content.clone(),
+        };
+        let git = GitToolData {
+            ws_id: self.active_ws.clone(),
+            repo: space.git.repo,
+            branch: space.git.branch.clone(),
+            ahead: space.git.ahead,
+            behind: space.git.behind,
+            commits: space
+                .git
+                .commits
+                .iter()
+                .map(|commit| GitToolCommit {
+                    hash: commit.hash.clone(),
+                    date: commit.date.clone(),
+                    subject: commit.subject.clone(),
+                })
+                .collect(),
+            files: space
+                .git
+                .files
+                .iter()
+                .map(|file| GitToolFile {
+                    path: file.path.clone(),
+                    code: file.code,
+                    orig_path: file.orig_path.clone(),
+                    staged: file.staged,
+                })
+                .collect(),
+            error: space.git.error.clone(),
+            message: self.commit_message.clone(),
+            committing: space.git_committing,
+            message_error: space.git_message_error.clone(),
+        };
+        for (panel, kind) in
+            self.tool_panels
+                .iter()
+                .zip([ToolKind::Files, ToolKind::Search, ToolKind::Git])
+        {
+            panel.update(cx, |panel, cx| match kind {
+                ToolKind::Files => panel.set_files(files.clone(), cx),
+                ToolKind::Search => panel.set_search(search.clone(), cx),
+                ToolKind::Git => panel.set_git(git.clone(), cx),
+            });
+        }
+    }
+
+    /// Create the three right-dock panels once. The dock is the shell's own
+    /// tab strip and splitter: gpui-kit's `DockArea` always draws an ellipsis
+    /// menu whose only actions here (zoom, close) are either broken or
+    /// unwanted.
+    fn init_tool_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tool_panels.is_empty() {
+            return;
+        }
+        let owner = cx.weak_entity();
+        for kind in [ToolKind::Files, ToolKind::Search, ToolKind::Git] {
+            let panel = cx.new(|cx| ToolPanel::new(owner.clone(), kind, window, cx));
+            self.tool_panels.push(panel);
+        }
+    }
+
+    /// Show a shell overlay in gpui-kit's `Dialog`. The dialog layer owns the
+    /// scrim, the surface and the keyboard, so the shell only supplies the
+    /// card through [`OverlayContent`].
+    fn show_overlay(&mut self, overlay: Overlay, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .shell_overlay
+            .replace(overlay)
+            .is_some_and(Overlay::uses_dialog)
+        {
+            window.close_dialog(cx);
+        }
+        if !overlay.uses_dialog() {
+            cx.notify();
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        let content = cx.new(|cx| OverlayContent::new(weak.clone(), overlay, cx));
+        let close = weak;
+        let width = overlay_width(overlay);
+        let title = match overlay {
+            Overlay::Prompt => self
+                .prompt
+                .as_ref()
+                .map(|prompt| prompt.title.clone())
+                .unwrap_or_default(),
+            _ => overlay_title(overlay),
+        };
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let weak = close.clone();
+            let dialog = match overlay {
+                Overlay::Palette => dialog.close_button(false),
+                _ => dialog.title(title.clone()),
+            };
+            dialog
+                .w(px(width))
+                .centered()
+                // Enter belongs to the field that has focus (the add-workspace
+                // path, a prompt's name, the palette's command). A dialog-level
+                // confirm would close the dialog before that field sees it.
+                .on_ok(|_, _, _| false)
+                .on_close(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.overlay_dismissed(overlay, window, cx);
+                    });
+                })
+                .child(content.clone())
+        });
+    }
+
+    /// The dialog closed itself (Esc, backdrop or its close button). Drop the
+    /// state that kept it open; the dialog layer already removed the surface.
+    fn overlay_dismissed(&mut self, overlay: Overlay, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell_overlay == Some(overlay) {
+            self.shell_overlay = None;
+        }
+        match overlay {
+            Overlay::Settings => {
+                self.settings_open = false;
+                self.recording_shortcut = None;
+            }
+            Overlay::Palette => self.palette = None,
+            Overlay::AddWorkspace => {
+                self.add_ws_open = false;
+                self.add_ws_input = None;
+                self.remote_picker = RemotePicker::default();
+                self._add_ws_sub = None;
+                self.pending_workspace_group = None;
+            }
+            Overlay::SshForm => self.dismiss_ssh(),
+            Overlay::Prompt => {
+                self.prompt = None;
+                self._prompt_sub = None;
+            }
+        }
+        self.focus_active_tab(window, cx);
+        cx.notify();
+    }
+
+    /// The card for `overlay`, built in this app's own update context so the
+    /// card's `cx.listener` handlers and its state stay where they were.
+    fn overlay_card(
+        &self,
+        overlay: Overlay,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match overlay {
+            Overlay::Settings => self.settings_card(cx).into_any_element(),
+            Overlay::Palette => self.palette_card(window, cx),
+            Overlay::AddWorkspace => self.add_workspace_card(cx),
+            Overlay::SshForm => self.ssh_form_card(window, cx),
+            Overlay::Prompt => self.prompt_card(cx),
+        }
+    }
+
+    fn settings_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("v1-settings-card")
+            .occlude()
+            .w_full()
+            .h(px(600.0))
+            .child(settings_view(
+                cx.entity().downgrade(),
+                self.recording_shortcut.clone(),
+                self.agent_views.clone(),
+                self.agents_scanning,
+                self.update_check.clone(),
+                self.update_channel_select.clone(),
+                self.update_download.clone(),
+            ))
+    }
+
+    /// The gpui-kit command palette: `CommandState` owns the query field,
+    /// filtering, selection and Enter/Esc/arrow keys; this only supplies the
+    /// command list and runs the confirmed row.
+    fn palette_inline_overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let card = self.palette_card(window, cx);
+        div()
+            .id("v1-palette-inline")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .py_4()
+            .px_4()
+            .bg(cx.theme().overlay)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.close_overlays(window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .id("v1-palette-inline-card")
+                    .occlude()
+                    .w_full()
+                    .max_w(px(680.0))
+                    .shadow_lg()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_this, _event, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(card),
+            )
+            .into_any_element()
+    }
+
+    fn palette_card(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(state) = self.palette.as_ref() else {
+            return div().into_any_element();
+        };
+        let weak = cx.entity().downgrade();
+        let cancel = weak.clone();
+        let prefs = cx.global::<Prefs>().clone();
+        let query = state.read(cx).query(cx);
+        let workspace_root = self.current_space().map(|space| space.root.as_path());
+        let path_candidate = (!self.is_remote())
+            .then(|| palette_file_path(&query, workspace_root))
+            .flatten();
+        let mut items = Vec::with_capacity(COMMANDS.len() + usize::from(path_candidate.is_some()));
+        let mut command = Command::new(state);
+        let mut has_previous_group = false;
+        if let Some(path) = path_candidate.as_ref() {
+            let path_text = path.to_string_lossy().into_owned();
+            items.push(
+                CommandItem::new()
+                    .label(tr_args("打开文件：{path}", &[("path", path_text.clone())]))
+                    .keywords([query.to_string(), path_text])
+                    .icon(Icon::new(IconName::FileText)),
+            );
+        }
+        if let Some(path_item) = items.into_iter().next() {
+            command = command.group(CommandGroup::new().label(tr("建议")).item(path_item));
+            has_previous_group = true;
+        }
+        for group in PALETTE_GROUPS {
+            if has_previous_group {
+                command = command.separator();
+            }
+            command = command.group(
+                CommandGroup::new().label(group.label()).items(
+                    group
+                        .commands()
+                        .iter()
+                        .map(|cmd| palette_command_item(*cmd, &prefs)),
+                ),
+            );
+            has_previous_group = true;
+        }
+        let path_offset = usize::from(path_candidate.is_some());
+        let palette_path = path_candidate;
+
+        v_flex()
+            .id("v1-palette-card")
+            .occlude()
+            .w_full()
+            .overflow_hidden()
+            .child(
+                command
+                    .bordered(true)
+                    .max_h(px(420.0))
+                    .placeholder(tr("搜索命令，或输入文件路径…"))
+                    .on_confirm(move |path, window, cx| {
+                        if path_offset == 1 && path.section == 0 && path.row == 0 {
+                            if let Some(path) = palette_path.clone() {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.open_palette_file(path, window, cx);
+                                });
+                            }
+                        } else if let Some(cmd) = PALETTE_GROUPS
+                            .get(path.section.saturating_sub(path_offset))
+                            .and_then(|group| group.commands().get(path.row))
+                            .copied()
+                        {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.run_command(cmd, window, cx);
+                            });
+                        }
+                    })
+                    .on_cancel(move |window, cx| {
+                        // Cancel runs inside the palette's own action
+                        // dispatch; close from the next effect cycle so the
+                        // entity is not dropped mid-update.
+                        window.defer(cx, {
+                            let weak = cancel.clone();
+                            move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.palette.is_some() {
+                                        this.close_overlays(window, cx);
+                                    }
+                                });
+                            }
+                        });
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn add_workspace_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(input) = self.add_ws_input.clone() else {
+            return div().into_any_element();
+        };
+        let picker = self.is_remote().then(|| {
+            (
+                self.remote_picker.dirs.clone(),
+                self.remote_picker.loading,
+                self.remote_picker.error.clone(),
+            )
+        });
+        let picker_view = picker.map(|(dirs, loading, error)| {
+            let rows: Vec<AnyElement> = dirs
+                .into_iter()
+                .map(|entry| {
+                    let path = entry.path.clone();
+                    Button::new(SharedString::from(format!("v1-remote-dir-{}", entry.path)))
+                        .ghost()
+                        .small()
+                        .w_full()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(Icon::new(IconName::Folder).xsmall())
+                                .child(Label::new(entry.name).text_sm()),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.pick_remote_dir(&path, window, cx);
+                        }))
+                        .into_any_element()
+                })
+                .collect();
+            v_flex()
+                .items_start()
+                .w_full()
+                .max_h(px(190.0))
+                .overflow_y_scrollbar()
+                .children(rows)
+                .children((loading || error.is_some()).then(|| {
+                    Label::new(if loading {
+                        tr("正在读取目录…").to_string()
+                    } else {
+                        error.unwrap_or_default().to_string()
+                    })
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                }))
+        });
+        v_flex()
+            .id("v1-add-workspace-card")
+            .occlude()
+            .w_full()
+            .gap_3()
+            .pt_4()
+            .child(Input::new(&input))
+            .children(picker_view)
+            .child(
+                h_flex().justify_end().child(
+                    Button::new("v1-add-ws-confirm")
+                        .primary()
+                        .small()
+                        .label(tr("添加"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.add_workspace_from_input(window, cx);
+                        })),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn prompt_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let danger = cx.theme().danger;
+        let Some(prompt) = &self.prompt else {
+            return div().into_any_element();
+        };
+        let input = prompt.input.clone();
+        let error = prompt.error.clone();
+        v_flex()
+            .id("v1-prompt-card")
+            .occlude()
+            .w_full()
+            .gap_3()
+            .pt_4()
+            .child(Input::new(&input))
+            .children(error.map(|error| Label::new(error).text_xs().text_color(danger)))
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("v1-prompt-cancel").label(tr("取消")).on_click(
+                            cx.listener(|this, _, window, cx| this.close_prompt(window, cx)),
+                        ),
+                    )
+                    .child(
+                        Button::new("v1-prompt-confirm")
+                            .primary()
+                            .label(tr("确定"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_prompt(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn ssh_form_card(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let Some(form) = &self.ssh_form else {
+            return div().into_any_element();
+        };
+        let connecting = form.connecting;
+        let error = form.error.clone();
+        let trust_new = form.trust_new;
+        let auth = form.auth;
+        let save_as_one_key = form.save_as_one_key;
+        let selected_one_key = form.one_key_id.clone();
+        let history_sessions = form.saved_sessions.clone();
+        let history_app = cx.entity().downgrade();
+        let host_history = InputGroupButton::new("v1-ssh-host-history")
+            .accessibility_label(tr("从历史主机填入"))
+            .dropdown_caret(true)
+            .tooltip(tr("从历史主机填入"))
+            .disabled(connecting || history_sessions.is_empty())
+            .dropdown_menu_with_anchor(
+                gpui_kit::Anchor::TopRight,
+                move |mut menu, _window, _cx| {
+                    menu = menu.item(PopupMenuItem::label(tr("历史主机")));
+                    if history_sessions.is_empty() {
+                        return menu.item(PopupMenuItem::label(tr(
+                            "还没有历史主机；连接成功后会自动出现在这里",
+                        )));
+                    }
+                    for session in history_sessions.iter().cloned() {
+                        let app = history_app.clone();
+                        menu = menu.item(menu_action(
+                            session.display_label(),
+                            true,
+                            move |window, cx| {
+                                let app = app.clone();
+                                let session = session.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = app.update(cx, |this, cx| {
+                                        this.fill_saved_ssh(session, window, cx);
+                                    });
+                                });
+                            },
+                        ));
+                    }
+                    menu
+                },
+            );
+        // Every field row focuses its own input on mouse down. gpui-kit's
+        // Input also focuses itself, but the first click on a freshly created
+        // row can land on the frame's auto-focus instead: the field paints, the
+        // frame gets the ring, and typing or pasting does nothing until a
+        // second click. Focusing the state from the row's own listener runs
+        // last and makes the first click work.
+        let host_input = form.host.clone();
+        let port_input = form.port.clone();
+        let user_input = form.user.clone();
+        let password_input = form.password.clone();
+        let key_path_input = form.key_path.clone();
+        let passphrase_input = form.passphrase.clone();
+        let one_key_label_input = form.one_key_label.clone();
+        let mut one_keys = crate::connections::one_keys();
+        one_keys.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
+        });
+        let latest_one_key = one_keys
+            .first()
+            .map(|key| (key.id.clone(), key.user.clone()));
+        let one_key_rows: Vec<AnyElement> = if one_keys.is_empty() {
+            vec![
+                Label::new(tr("还没有 OneKey。可先用密码登录并开启“保存为 OneKey”。"))
+                    .text_xs()
+                    .text_color(muted)
+                    .into_any_element(),
+            ]
+        } else {
+            one_keys
+                .into_iter()
+                .map(|key| {
+                    let selected = selected_one_key.as_deref() == Some(key.id.as_str());
+                    let id = key.id.clone();
+                    let user = key.user.clone();
+                    Button::new(SharedString::from(format!("v1-one-key-{}", key.id)))
+                        .small()
+                        .when(selected, |button| button.primary())
+                        .when(!selected, |button| button.ghost())
+                        .label(format!("{} ({})", key.label, key.user))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(form) = &mut this.ssh_form {
+                                form.one_key_id = Some(id.clone());
+                                form.user.update(cx, |state, cx| {
+                                    state.set_value(user.clone(), window, cx)
+                                });
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        };
+        let auth_fields = match auth {
+            SshAuthChoice::Password => v_flex()
+                .gap_1()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, window, cx| {
+                        password_input.update(cx, |state, cx| state.focus(window, cx));
+                    }),
+                )
+                .child(Label::new(tr("密码")).text_xs())
+                .child(Input::new(&form.password).suffix(form.password_toggle.clone()))
+                .into_any_element(),
+            SshAuthChoice::Key => v_flex()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, window, cx| {
+                                key_path_input.update(cx, |state, cx| state.focus(window, cx));
+                            }),
+                        )
+                        .child(Label::new(tr("私钥路径")).text_xs())
+                        .child(Input::new(&form.key_path)),
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, window, cx| {
+                                passphrase_input.update(cx, |state, cx| state.focus(window, cx));
+                            }),
+                        )
+                        .child(Label::new(tr("私钥口令（可选）")).text_xs())
+                        .child(Input::new(&form.passphrase).suffix(form.passphrase_toggle.clone())),
+                )
+                .into_any_element(),
+            SshAuthChoice::OneKey => v_flex()
+                .gap_1()
+                .child(Label::new(tr("选择 OneKey")).text_xs())
+                .child(
+                    v_flex()
+                        .max_h(px(190.0))
+                        .overflow_y_scrollbar()
+                        .gap_1()
+                        .children(one_key_rows),
+                )
+                .into_any_element(),
+        };
+        let hint = match auth {
+            SshAuthChoice::Password => tr("密码认证；首次连接需信任主机密钥"),
+            SshAuthChoice::Key => tr("私钥认证；支持无口令或带口令的 OpenSSH 私钥"),
+            SshAuthChoice::OneKey => tr("复用已加密保存的账号与密码"),
+        };
+
+        let card = v_flex()
+            .id("v1-ssh-card")
+            .occlude()
+            .w_full()
+            .gap_3()
+            .pt_4()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_1()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, window, cx| {
+                                    host_input.update(cx, |state, cx| state.focus(window, cx));
+                                }),
+                            )
+                            .child(Label::new(tr("主机")).text_xs())
+                            .child(
+                                InputGroup::new("v1-ssh-host-group")
+                                    .input(InputGroupInput::new(&form.host))
+                                    .addon(
+                                        InputGroupAddon::new("v1-ssh-host-history-addon")
+                                            .align(InputGroupAddonAlignment::InlineEnd)
+                                            .pr(px(0.0))
+                                            .child(host_history),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(90.0))
+                            .gap_1()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, window, cx| {
+                                    port_input.update(cx, |state, cx| state.focus(window, cx));
+                                }),
+                            )
+                            .child(Label::new(tr("端口")).text_xs())
+                            .child(Input::new(&form.port)),
+                    ),
+            )
+            .when(auth != SshAuthChoice::OneKey, |card| {
+                card.child(
+                    v_flex()
+                        .gap_1()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |_, _, window, cx| {
+                                user_input.update(cx, |state, cx| state.focus(window, cx));
+                            }),
+                        )
+                        .child(Label::new(tr("用户名")).text_xs())
+                        .child(Input::new(&form.user)),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("v1-ssh-auth-password")
+                            .small()
+                            .when(auth == SshAuthChoice::Password, |button| button.primary())
+                            .when(auth != SshAuthChoice::Password, |button| button.ghost())
+                            .label(tr("密码"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(form) = &mut this.ssh_form {
+                                    form.auth = SshAuthChoice::Password;
+                                    form.one_key_id = None;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("v1-ssh-auth-key")
+                            .small()
+                            .when(auth == SshAuthChoice::Key, |button| button.primary())
+                            .when(auth != SshAuthChoice::Key, |button| button.ghost())
+                            .label(tr("私钥"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(form) = &mut this.ssh_form {
+                                    form.auth = SshAuthChoice::Key;
+                                    form.one_key_id = None;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("v1-ssh-auth-one-key")
+                            .small()
+                            .when(auth == SshAuthChoice::OneKey, |button| button.primary())
+                            .when(auth != SshAuthChoice::OneKey, |button| button.ghost())
+                            .label("OneKey")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(form) = &mut this.ssh_form {
+                                    form.auth = SshAuthChoice::OneKey;
+                                    form.save_as_one_key = false;
+                                    if form.one_key_id.is_none()
+                                        && let Some((id, user)) = latest_one_key.clone()
+                                    {
+                                        form.one_key_id = Some(id);
+                                        form.user.update(cx, |state, cx| {
+                                            state.set_value(user, window, cx)
+                                        });
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(auth_fields)
+            .when(auth == SshAuthChoice::Password, |card| {
+                card.child(
+                    Checkbox::new("v1-ssh-save-one-key")
+                        .checked(save_as_one_key)
+                        .label(tr("同时保存为 OneKey"))
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            if let Some(form) = &mut this.ssh_form {
+                                form.save_as_one_key = *checked;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .when(save_as_one_key, |card| {
+                    card.child(
+                        v_flex()
+                            .gap_1()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, window, cx| {
+                                    one_key_label_input
+                                        .update(cx, |state, cx| state.focus(window, cx));
+                                }),
+                            )
+                            .child(Label::new(tr("OneKey 名称")).text_xs())
+                            .child(Input::new(&form.one_key_label)),
+                    )
+                })
+            })
+            .child(
+                Checkbox::new("v1-ssh-trust")
+                    .checked(trust_new)
+                    .label(tr("信任并记住新的主机密钥"))
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        if let Some(form) = &mut this.ssh_form {
+                            form.trust_new = *checked;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .children(error.map(|error| Label::new(error).text_xs().text_color(danger)))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Label::new(if connecting {
+                            tr("正在连接…")
+                        } else {
+                            hint
+                        })
+                        .text_xs()
+                        .text_color(muted),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("v1-ssh-connect")
+                            .primary()
+                            .small()
+                            .label(tr("连接"))
+                            .disabled(connecting)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.connect_ssh(window, cx);
+                            })),
+                    ),
+            );
+        card.into_any_element()
+    }
+}
+
+fn shortcut_item(
+    app: WeakEntity<DeckApp>,
+    action: &'static str,
+    label: impl Into<SharedString>,
+    recording: Option<&str>,
+) -> SettingItem {
+    let recording = recording.map(str::to_string);
+    SettingItem::new(
+        label,
+        SettingField::<SharedString>::render(move |_, _window, cx| {
+            let prefs = cx.global::<Prefs>();
+            let chord = prefs.shortcuts.get(action).cloned().unwrap_or_default();
+            let is_recording = recording.as_deref() == Some(action);
+            let conflict = prefs::shortcut_conflict(&prefs.shortcuts, action);
+            let display = if is_recording {
+                tr("按下快捷键…").to_string()
+            } else if chord.is_empty() {
+                tr("未绑定").to_string()
+            } else if conflict {
+                tr_args("{keys}（冲突）", &[("keys", chord)])
+            } else {
+                chord
+            };
+            let recorder = app.clone();
+            Button::new(SharedString::from(format!("v1-shortcut-{action}")))
+                .outline()
+                .small()
+                .w(px(160.0))
+                .label(display)
+                .on_click(move |_, window, cx| {
+                    let action = action.to_string();
+                    let _ = recorder.update(cx, |this, cx| {
+                        this.recording_shortcut = Some(action);
+                        window.focus(&this.root_focus, cx);
+                        cx.notify();
+                    });
+                })
+        }),
+    )
+    .keywords(["快捷键", "shortcut", action])
+}
+
+fn reset_shortcuts_action(app: WeakEntity<DeckApp>) -> SettingItem {
+    SettingItem::render(move |_, _, cx| {
+        let reset_app = app.clone();
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr("点击组合键后重新录制；退格清除，Esc 取消")),
+            )
+            .child(
+                Button::new("v1-reset-shortcuts")
+                    .ghost()
+                    .small()
+                    .flex_shrink_0()
+                    .icon(IconName::RotateCcw)
+                    .label(tr("恢复默认"))
+                    .on_click(move |_, window, cx| {
+                        confirm_reset_shortcuts(reset_app.clone(), window, cx);
+                    }),
+            )
+    })
+    .keywords(["快捷键", "恢复默认", "reset"])
+}
+
+fn confirm_reset_shortcuts(app: WeakEntity<DeckApp>, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _window, _cx| {
+        let app = app.clone();
+        dialog
+            .title(tr("恢复全部默认快捷键"))
+            .w(px(460.0))
+            .child(Label::new(tr("所有自定义快捷键将恢复为默认设置，此操作无法撤销。")).text_sm())
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("v1-reset-shortcuts-cancel")
+                            .label(tr("取消"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("v1-reset-shortcuts-confirm")
+                            .danger()
+                            .label(tr("恢复默认"))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                let app = app.clone();
+                                window.defer(cx, move |_window, cx| {
+                                    prefs::reset_shortcuts(cx);
+                                    let _ = app.update(cx, |_, cx| cx.notify());
+                                });
+                            }),
+                    ),
+            )
+    });
+}
+
+fn terminal_selection_options() -> Vec<(SharedString, SharedString)> {
+    vec![
+        (
+            SharedString::from("copy-and-clear"),
+            SharedString::from(tr("复制并取消选中")),
+        ),
+        (
+            SharedString::from("copy-and-keep"),
+            SharedString::from(tr("复制并保留选中")),
+        ),
+        (
+            SharedString::from("keep-only"),
+            SharedString::from(tr("仅保留选中")),
+        ),
+    ]
+}
+
+fn terminal_selection_id(action: prefs::TerminalSelectionAction) -> &'static str {
+    match action {
+        prefs::TerminalSelectionAction::CopyAndClear => "copy-and-clear",
+        prefs::TerminalSelectionAction::CopyAndKeep => "copy-and-keep",
+        prefs::TerminalSelectionAction::KeepOnly => "keep-only",
+    }
+}
+
+fn terminal_right_click_options() -> Vec<(SharedString, SharedString)> {
+    vec![
+        (SharedString::from("paste"), SharedString::from(tr("粘贴"))),
+        (
+            SharedString::from("copy-or-paste"),
+            SharedString::from(tr("有选中内容时复制，否则粘贴")),
+        ),
+        (
+            SharedString::from("show-menu"),
+            SharedString::from(tr("显示菜单")),
+        ),
+        (SharedString::from("none"), SharedString::from(tr("无操作"))),
+    ]
+}
+
+fn terminal_right_click_id(action: prefs::TerminalRightClickAction) -> &'static str {
+    match action {
+        prefs::TerminalRightClickAction::Paste => "paste",
+        prefs::TerminalRightClickAction::CopyOrPaste => "copy-or-paste",
+        prefs::TerminalRightClickAction::ShowMenu => "show-menu",
+        prefs::TerminalRightClickAction::None => "none",
+    }
+}
+
+fn terminal_middle_click_options() -> Vec<(SharedString, SharedString)> {
+    vec![
+        (SharedString::from("none"), SharedString::from(tr("无操作"))),
+        (SharedString::from("paste"), SharedString::from(tr("粘贴"))),
+        (
+            SharedString::from("copy-or-paste"),
+            SharedString::from(tr("有选中内容时复制，否则粘贴")),
+        ),
+    ]
+}
+
+fn terminal_middle_click_id(action: prefs::TerminalMiddleClickAction) -> &'static str {
+    match action {
+        prefs::TerminalMiddleClickAction::None => "none",
+        prefs::TerminalMiddleClickAction::Paste => "paste",
+        prefs::TerminalMiddleClickAction::CopyOrPaste => "copy-or-paste",
+    }
+}
+
+fn auto_save_id(mode: prefs::AutoSaveMode) -> &'static str {
+    match mode {
+        prefs::AutoSaveMode::Off => "off",
+        prefs::AutoSaveMode::AfterDelay => "after-delay",
+        prefs::AutoSaveMode::OnFocusChange => "on-focus-change",
+        prefs::AutoSaveMode::OnWindowChange => "on-window-change",
+    }
+}
+
+fn auto_save_from_id(id: &str) -> prefs::AutoSaveMode {
+    match id {
+        "off" => prefs::AutoSaveMode::Off,
+        "on-focus-change" => prefs::AutoSaveMode::OnFocusChange,
+        "on-window-change" => prefs::AutoSaveMode::OnWindowChange,
+        _ => prefs::AutoSaveMode::AfterDelay,
+    }
+}
+
+fn auto_save_options() -> Vec<(SharedString, SharedString)> {
+    [
+        ("off", tr("关闭")),
+        ("after-delay", tr("延迟后")),
+        ("on-focus-change", tr("焦点变化时")),
+        ("on-window-change", tr("窗口失焦时")),
+    ]
+    .into_iter()
+    .map(|(id, label)| (SharedString::from(id), SharedString::from(label)))
+    .collect()
+}
+
+fn settings_view(
+    app: WeakEntity<DeckApp>,
+    recording: Option<String>,
+    agent_views: Vec<AgentView>,
+    agents_scanning: bool,
+    update_check: UpdateCheck,
+    update_channel_select: Entity<UpdateChannelSelect>,
+    update_download: UpdateDownload,
+) -> Settings {
+    let zh = !crate::i18n::is_english();
+    let mut agent_views = agent_views;
+    if agent_views.is_empty() {
+        agent_views = resolve_registry(&[], &[])
+            .into_iter()
+            .map(|agent| AgentView {
+                agent,
+                installed: false,
+                path: None,
+                version: None,
+                health: AgentHealth::Missing,
+            })
+            .collect();
+    }
+    let mut agent_items = agent_views
+        .into_iter()
+        .map(|view| {
+            let definition = view.agent.definition;
+            let id = definition.id.clone();
+            let icon_id = id.clone();
+            let bin = definition.bin.clone();
+            let name = definition.localized_name(zh).to_string();
+            let installed = view.installed;
+            let status = if installed {
+                view.version.unwrap_or_else(|| tr("已安装"))
+            } else if agents_scanning {
+                tr("检测中…")
+            } else {
+                tr("未安装")
+            };
+            SettingItem::render(move |_, _window, cx| {
+                h_flex()
+                    .w_full()
+                    .min_h(px(20.0))
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(agent_identity_icon(&icon_id).xsmall())
+                            .child(Label::new(name.clone()).text_sm()),
+                    )
+                    .child(
+                        Label::new(status.clone())
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(if installed {
+                                cx.theme().success
+                            } else {
+                                cx.theme().muted_foreground
+                            }),
+                    )
+            })
+            .keywords([id, bin])
+        })
+        .collect::<Vec<_>>();
+    let refresh_app = app.clone();
+    agent_items.insert(
+        0,
+        SettingItem::render(move |_, _, _| {
+            let app = refresh_app.clone();
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .child(Label::new(tr("Agent列表")).text_sm())
+                .child(
+                    Button::new("refresh-agent-catalog")
+                        .ghost()
+                        .small()
+                        .icon(IconName::RefreshCw)
+                        .tooltip(tr("刷新"))
+                        .disabled(agents_scanning)
+                        .on_click(move |_, _, cx| {
+                            let _ = app.update(cx, |this, cx| this.rescan_agents(cx));
+                        }),
+                )
+        }),
+    );
+    let reset_shortcuts_app = app.clone();
+    let update_app = app.clone();
+
+    Settings::new("v1-settings")
+        .page(
+            SettingPage::new(tr("外观"))
+                .icon(IconName::Settings)
+                .description(tr("主题、字体、字号与语言；修改立即保存"))
+                .default_open(true)
+                .group(
+                    SettingGroup::new().items([
+                        SettingItem::new(
+                            tr("主题"),
+                            SettingField::dropdown(
+                                theme_options(),
+                                |cx| cx.global::<Prefs>().theme.clone(),
+                                |id, cx| {
+                                    prefs::update(cx, |prefs| prefs.theme = id);
+                                },
+                            ),
+                        ),
+                        SettingItem::new(
+                            tr("圆角"),
+                            SettingField::number_input(
+                                NumberFieldOptions {
+                                    min: prefs::MIN_CORNER_RADIUS as f64,
+                                    max: prefs::MAX_CORNER_RADIUS as f64,
+                                    step: 1.0,
+                                },
+                                |cx| cx.global::<Prefs>().corner_radius as f64,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| {
+                                        prefs.corner_radius = value as f32;
+                                    });
+                                },
+                            ),
+                        )
+                        .description(tr("统一控制按钮、输入框、列表、卡片与窗口圆角")),
+                        SettingItem::new(
+                            tr("界面语言"),
+                            SettingField::dropdown(
+                                vec![
+                                    (
+                                        SharedString::from(crate::i18n::ZH_CN),
+                                        SharedString::from(tr("中文")),
+                                    ),
+                                    (
+                                        SharedString::from(crate::i18n::EN),
+                                        SharedString::from("English"),
+                                    ),
+                                ],
+                                |cx| SharedString::from(cx.global::<Prefs>().language.clone()),
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| prefs.language = value.to_string());
+                                },
+                            ),
+                        ),
+                        SettingItem::new(
+                            tr("界面字体"),
+                            SettingField::dropdown(
+                                ui_font_options(),
+                                |cx| {
+                                    let family = &cx.global::<Prefs>().ui_font_family;
+                                    if family.trim().is_empty() {
+                                        SharedString::from(SYSTEM_UI_FONT)
+                                    } else {
+                                        SharedString::from(family.clone())
+                                    }
+                                },
+                                |name, cx| {
+                                    let value = if name.as_ref() == SYSTEM_UI_FONT {
+                                        String::new()
+                                    } else {
+                                        name.to_string()
+                                    };
+                                    prefs::update(cx, |prefs| prefs.ui_font_family = value);
+                                },
+                            ),
+                        ),
+                        SettingItem::new(
+                            tr("界面字号"),
+                            SettingField::number_input(
+                                NumberFieldOptions {
+                                    min: 11.0,
+                                    max: 22.0,
+                                    step: 1.0,
+                                },
+                                |cx| cx.global::<Prefs>().ui_font_size as f64,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| {
+                                        prefs.ui_font_size = value as f32;
+                                    });
+                                },
+                            ),
+                        )
+                        .description(tr("作为正文基准，界面各层级按比例缩放")),
+                        SettingItem::new(
+                            tr("代码字号"),
+                            SettingField::number_input(
+                                NumberFieldOptions {
+                                    min: 8.0,
+                                    max: 32.0,
+                                    step: 1.0,
+                                },
+                                |cx| cx.global::<Prefs>().code_font_size as f64,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| {
+                                        prefs.code_font_size = value as f32;
+                                    });
+                                },
+                            ),
+                        )
+                        .description(tr("编辑器与 diff 的等宽字号")),
+                        SettingItem::new(
+                            tr("终端字体"),
+                            SettingField::dropdown(
+                                terminal_font_options(),
+                                |cx| {
+                                    let family = &cx.global::<Prefs>().terminal_font_family;
+                                    if family.trim().is_empty() {
+                                        SharedString::from(BUNDLED_FONT)
+                                    } else {
+                                        SharedString::from(family.clone())
+                                    }
+                                },
+                                |name, cx| {
+                                    let value = if name.as_ref() == BUNDLED_FONT {
+                                        String::new()
+                                    } else {
+                                        name.to_string()
+                                    };
+                                    prefs::update(cx, |prefs| prefs.terminal_font_family = value);
+                                },
+                            ),
+                        ),
+                        SettingItem::new(
+                            tr("终端字号"),
+                            SettingField::number_input(
+                                NumberFieldOptions {
+                                    min: 8.0,
+                                    max: 32.0,
+                                    step: 1.0,
+                                },
+                                |cx| cx.global::<Prefs>().terminal_font_size as f64,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| {
+                                        prefs.terminal_font_size = value as f32;
+                                    });
+                                },
+                            ),
+                        )
+                        .description(tr("只影响终端网格")),
+                    ]),
+                ),
+        )
+        .page(
+            SettingPage::new(tr("编辑器"))
+                .icon(IconName::FileText)
+                .group(
+                SettingGroup::new().items([
+                    SettingItem::new(
+                        tr("自动保存"),
+                        SettingField::dropdown(
+                            auto_save_options(),
+                            |cx| SharedString::from(auto_save_id(cx.global::<Prefs>().auto_save)),
+                            |value, cx| {
+                                let mode = auto_save_from_id(value.as_ref());
+                                prefs::update(cx, |prefs| prefs.auto_save = mode);
+                            },
+                        ),
+                    ),
+                    SettingItem::new(
+                        tr("预览标签页"),
+                        SettingField::switch(
+                            |cx| cx.global::<Prefs>().preview_tabs,
+                            |value, cx| {
+                                prefs::update(cx, |prefs| prefs.preview_tabs = value);
+                            },
+                        ),
+                    )
+                    .description(tr(
+                        "打开文件或 diff 时复用同一个标签页；按 Ctrl+S 固定后，再打开会新建标签页",
+                    )),
+                ]),
+            ),
+        )
+        .page(
+            SettingPage::new(tr("鼠标"))
+                .icon(IconName::SquareTerminal)
+                .description(tr("选中、右键与中键行为"))
+                .group(SettingGroup::new().title(tr("选择与鼠标")).items([
+                    SettingItem::new(
+                        tr("选中内容时"),
+                        SettingField::dropdown(
+                            terminal_selection_options(),
+                            |cx| {
+                                SharedString::from(terminal_selection_id(
+                                    cx.global::<Prefs>().terminal_selection,
+                                ))
+                            },
+                            |value, cx| {
+                                let action = match value.as_ref() {
+                                    "copy-and-keep" => prefs::TerminalSelectionAction::CopyAndKeep,
+                                    "keep-only" => prefs::TerminalSelectionAction::KeepOnly,
+                                    _ => prefs::TerminalSelectionAction::CopyAndClear,
+                                };
+                                prefs::update(cx, |prefs| {
+                                    prefs.terminal_selection = action;
+                                });
+                            },
+                        ),
+                    ),
+                    SettingItem::new(
+                        tr("右键"),
+                        SettingField::dropdown(
+                            terminal_right_click_options(),
+                            |cx| {
+                                SharedString::from(terminal_right_click_id(
+                                    cx.global::<Prefs>().terminal_right_click,
+                                ))
+                            },
+                            |value, cx| {
+                                let action = match value.as_ref() {
+                                    "copy-or-paste" => prefs::TerminalRightClickAction::CopyOrPaste,
+                                    "show-menu" => prefs::TerminalRightClickAction::ShowMenu,
+                                    "none" => prefs::TerminalRightClickAction::None,
+                                    _ => prefs::TerminalRightClickAction::Paste,
+                                };
+                                prefs::update(cx, |prefs| {
+                                    prefs.terminal_right_click = action;
+                                });
+                            },
+                        ),
+                    ),
+                    SettingItem::new(
+                        tr("中键"),
+                        SettingField::dropdown(
+                            terminal_middle_click_options(),
+                            |cx| {
+                                SharedString::from(terminal_middle_click_id(
+                                    cx.global::<Prefs>().terminal_middle_click,
+                                ))
+                            },
+                            |value, cx| {
+                                let action = match value.as_ref() {
+                                    "paste" => prefs::TerminalMiddleClickAction::Paste,
+                                    "copy-or-paste" => {
+                                        prefs::TerminalMiddleClickAction::CopyOrPaste
+                                    }
+                                    _ => prefs::TerminalMiddleClickAction::None,
+                                };
+                                prefs::update(cx, |prefs| {
+                                    prefs.terminal_middle_click = action;
+                                });
+                            },
+                        ),
+                    ),
+                ])),
+        )
+        .page(
+            SettingPage::new(tr("连接"))
+                .icon(IconName::Globe)
+                .description(tr("SSH 会话的保存与恢复"))
+                .group(
+                    SettingGroup::new().title("SSH").items([
+                        SettingItem::new(
+                            tr("记住 SSH 会话"),
+                            SettingField::switch(
+                                |cx| cx.global::<Prefs>().remember_ssh_sessions,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| prefs.remember_ssh_sessions = value);
+                                },
+                            ),
+                        )
+                        .description(tr(
+                            "密码以系统加密存储（Windows DPAPI）；启动时用保存的会话恢复远程窗口",
+                        )),
+                        SettingItem::new(
+                            tr("多主机窗口"),
+                            SettingField::switch(
+                                |cx| cx.global::<Prefs>().multi_host_window,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| prefs.multi_host_window = value);
+                                },
+                            ),
+                        )
+                        .description(tr(
+                            "在远程窗口中连接新主机时加入当前窗口，而不是再开一个窗口",
+                        )),
+                    ]),
+                ),
+        )
+        .page(
+            SettingPage::new("Agent")
+                .icon(IconName::Bot)
+                .group(
+                    SettingGroup::new().title(tr("状态")).items([
+                        SettingItem::new(
+                            tr("状态动效"),
+                            SettingField::switch(
+                                |cx| cx.global::<Prefs>().status_motion,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| prefs.status_motion = value);
+                                },
+                            ),
+                        )
+                        .description(tr("工作中的 Agent 状态点脉动；关闭后保持静止")),
+                        SettingItem::new(
+                            tr("完成通知"),
+                            SettingField::switch(
+                                |cx| cx.global::<Prefs>().agent_notifications,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| prefs.agent_notifications = value);
+                                },
+                            ),
+                        )
+                        .description(tr("后台标签的 Agent 回合结束时弹出通知")),
+                    ]),
+                )
+                .group(SettingGroup::new().items(agent_items)),
+        )
+        .page(
+            SettingPage::new(tr("快捷键"))
+                .icon(IconName::Command)
+                .group(
+                    SettingGroup::new()
+                        .variant(GroupBoxVariant::Normal)
+                        .items([reset_shortcuts_action(reset_shortcuts_app.clone())]),
+                )
+                .group(SettingGroup::new().title(tr("全局")).items([
+                    shortcut_item(app.clone(), "palette", tr("命令面板"), recording.as_deref()),
+                    shortcut_item(app.clone(), "settings", tr("设置"), recording.as_deref()),
+                    shortcut_item(
+                        app.clone(),
+                        "new_tab",
+                        tr("新建标签页"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "close_tab",
+                        tr("关闭标签页"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "next_tab",
+                        tr("下一个标签页"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "prev_tab",
+                        tr("上一个标签页"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "toggle_dock",
+                        tr("显示 / 隐藏右侧面板"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "toggle_sidebar",
+                        tr("折叠 / 展开侧栏"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "refresh",
+                        tr("刷新文件树与 Git"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "save",
+                        tr("保存（编辑器内）"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "markdown_preview",
+                        tr("切换 Markdown 预览"),
+                        recording.as_deref(),
+                    ),
+                ]))
+                .group(SettingGroup::new().title(tr("终端")).items([
+                    shortcut_item(
+                        app.clone(),
+                        "terminal_copy",
+                        tr("复制"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "terminal_paste",
+                        tr("粘贴"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "split_left",
+                        tr("向左分屏"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "split_right",
+                        tr("向右分屏"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "split_up",
+                        tr("向上分屏"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "split_down",
+                        tr("向下分屏"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "close_pane",
+                        tr("关闭窗格"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "toggle_pane_zoom",
+                        tr("最大化 / 还原窗格"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "open_pane_workspace",
+                        tr("打开或切换到该目录的工作区"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "focus_prev_pane",
+                        tr("聚焦上一个窗格"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "focus_next_pane",
+                        tr("聚焦下一个窗格"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(app.clone(), "zoom_in", tr("终端放大"), recording.as_deref()),
+                    shortcut_item(
+                        app.clone(),
+                        "zoom_out",
+                        tr("终端缩小"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "zoom_reset",
+                        tr("终端缩放复位"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "terminal_beginning_of_line",
+                        tr("移到行首"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "terminal_end_of_line",
+                        tr("移到行尾"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "terminal_delete_to_start",
+                        tr("删除到行首"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "terminal_delete_to_end",
+                        tr("删除到行尾"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "terminal_delete_word",
+                        tr("删除前一个词"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "terminal_reverse_search",
+                        tr("反向搜索历史"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "terminal_clear_screen",
+                        tr("清屏"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app,
+                        "terminal_yank",
+                        tr("粘贴已删除文本"),
+                        recording.as_deref(),
+                    ),
+                ])),
+        )
+        .page(
+            SettingPage::new(tr("检查更新"))
+                .icon(IconName::RefreshCw)
+                .description(tr("从 GitHub 或 Gitee 检索最新发行版"))
+                .resettable(false)
+                .group(SettingGroup::new().items([
+                    auto_check_updates_card(),
+                    software_update_item(
+                        update_check,
+                        update_download,
+                        update_channel_select,
+                        update_app,
+                    ),
+                ])),
+        )
+        .page(
+            SettingPage::new(tr("关于"))
+                .icon(IconName::Info)
+                .description(tr("软件信息与源码仓库"))
+                .resettable(false)
+                .group(SettingGroup::new().items([about_item()])),
+        )
+}
+
+fn auto_check_updates_card() -> SettingItem {
+    SettingItem::render(move |_, _, cx| {
+        GroupBox::new()
+            .id("v1-auto-check-updates-card")
+            .outline()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(Label::new(tr("自动检查更新")).text_sm())
+                    .child(
+                        Switch::new("v1-auto-check-updates")
+                            .accessibility_label(tr("自动检查更新"))
+                            .checked(cx.global::<Prefs>().auto_check_updates)
+                            .on_click(|checked: &bool, _, cx| {
+                                prefs::update(cx, |prefs| {
+                                    prefs.auto_check_updates = *checked;
+                                });
+                            }),
+                    ),
+            )
+    })
+}
+
+fn software_update_item(
+    update_check: UpdateCheck,
+    update_download: UpdateDownload,
+    update_channel_select: Entity<UpdateChannelSelect>,
+    app: WeakEntity<DeckApp>,
+) -> SettingItem {
+    SettingItem::render(move |_, _, cx| {
+        let checking = update_check.is_checking();
+        let downloading = update_download.is_downloading();
+        let disabled = checking || downloading;
+        let control_width = px(104.0);
+        let check_app = app.clone();
+        let check_button = Button::new("v1-check-updates")
+            .primary()
+            .w(control_width)
+            .icon(IconName::RefreshCw)
+            .label(if checking {
+                tr("检查中…")
+            } else if update_check.available_release().is_some() {
+                tr("重新检查")
+            } else {
+                tr("检查更新")
+            })
+            .disabled(disabled)
+            .on_click(move |_, window, cx| {
+                let _ = check_app.update(cx, |this, cx| this.check_updates(window, true, cx));
+            });
+        let update_channel_control = div()
+            .w(control_width)
+            .flex_shrink_0()
+            .child(
+                Select::new(&update_channel_select)
+                    .menu_width(control_width)
+                    .accessibility_label(tr("更新渠道"))
+                    .disabled(disabled),
+            )
+            .into_any_element();
+        let version_separator = if crate::i18n::is_english() {
+            ": "
+        } else {
+            "："
+        };
+
+        let control_card = GroupBox::new().id("v1-update-main-card").outline().child(
+            v_flex()
+                .w_full()
+                .gap_4()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            Label::new(format!(
+                                "{}{}v{}",
+                                tr("当前版本"),
+                                version_separator,
+                                cob_brand::VERSION
+                            ))
+                            .text_sm()
+                            .font_semibold(),
+                        )
+                        .child(check_button),
+                )
+                .child(div().h(px(1.0)).w_full().bg(cx.theme().border))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            Label::new(tr("更新渠道"))
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(update_channel_control),
+                ),
         );
 
-        let directory = GitFile {
-            path: "node_modules/".to_string(),
-            orig_path: None,
-            index: '?',
-            worktree: '?',
-            staged: false,
-            unstaged: true,
-            kind: "untracked".to_string(),
-            label: "U".to_string(),
-        };
-        let rows = git_tree_rows(&[&directory], "changed", &HashSet::new());
-        assert!(
-            rows.iter()
-                .any(|row| matches!(row, GitTreeRow::File { name, .. } if name == "node_modules"))
-        );
-    }
+        let mut content = v_flex().w_full().gap_4().child(control_card);
+
+        if let Some(release) = update_check.available_release().cloned() {
+            content = content.child(update_available_card(
+                release,
+                update_download.clone(),
+                app.clone(),
+                cx,
+            ));
+        } else {
+            match &update_check {
+                UpdateCheck::UpToDate { version } => {
+                    content = content.child(update_result_card(
+                        IconName::CircleCheck,
+                        tr("已是最新版本"),
+                        tr_args(
+                            "你正在使用版本 {version}，无需更新。",
+                            &[("version", format!("v{version}"))],
+                        ),
+                        cx.theme().success,
+                        cx,
+                    ));
+                }
+                UpdateCheck::Failed => {
+                    content = content.child(update_result_card(
+                        IconName::TriangleAlert,
+                        tr("暂时无法连接更新服务器"),
+                        tr("请检查网络或代理设置，然后重新检查。"),
+                        cx.theme().danger,
+                        cx,
+                    ));
+                }
+                UpdateCheck::NoReleases { source } => {
+                    content = content.child(update_result_card(
+                        IconName::Info,
+                        tr("该渠道尚未发布可用版本"),
+                        tr_args(
+                            "{source} 仓库目前没有公开的 Release，发布后即可在这里检查更新。",
+                            &[("source", source.to_string())],
+                        ),
+                        cx.theme().primary,
+                        cx,
+                    ));
+                }
+                UpdateCheck::RateLimited { source } => {
+                    content = content.child(update_result_card(
+                        IconName::TriangleAlert,
+                        tr("该更新渠道请求过于频繁"),
+                        tr_args(
+                            "{source} API 已达到访问上限，请切换代理节点或稍后重试。",
+                            &[("source", source.to_string())],
+                        ),
+                        cx.theme().danger,
+                        cx,
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        content
+    })
+    .keywords([
+        "check updates",
+        "version",
+        "更新",
+        "版本",
+        "GitHub",
+        "Gitee",
+    ])
+}
+
+fn update_result_card(
+    icon: IconName,
+    title: String,
+    detail: String,
+    color: gpui_kit::Hsla,
+    cx: &App,
+) -> AnyElement {
+    GroupBox::new()
+        .id("v1-update-result-card")
+        .outline()
+        .child(
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap_3()
+                .child(Icon::new(icon).large().text_color(color))
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap_1()
+                        .child(Label::new(title).text_sm().font_semibold())
+                        .child(
+                            Label::new(detail)
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn update_available_card(
+    release: updates::ReleaseInfo,
+    download: UpdateDownload,
+    app: WeakEntity<DeckApp>,
+    cx: &App,
+) -> AnyElement {
+    let version = release.version.clone();
+    let download_button = |label: String| {
+        let app = app.clone();
+        Button::new("v1-download-update")
+            .primary()
+            .icon(IconName::Download)
+            .label(label)
+            .on_click(move |_, window, cx| {
+                let _ = app.update(cx, |this, cx| this.start_update_download(window, cx));
+            })
+    };
+
+    let action = match download {
+        UpdateDownload::Downloading { progress, .. } => {
+            let cancel_app = app.clone();
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            Label::new(tr_args(
+                                "下载中 {percent}%",
+                                &[("percent", progress.to_string())],
+                            ))
+                            .text_xs(),
+                        )
+                        .child(
+                            Progress::new("v1-update-download-progress")
+                                .value(progress as f32)
+                                .large()
+                                .w_full()
+                                .accessibility_label(tr("更新下载进度")),
+                        ),
+                )
+                .child(
+                    Button::new("v1-cancel-update-download")
+                        .outline()
+                        .small()
+                        .icon(IconName::X)
+                        .label(tr("取消"))
+                        .tooltip(tr("取消下载"))
+                        .on_click(move |_, _, cx| {
+                            let _ =
+                                cancel_app.update(cx, |this, cx| this.cancel_update_download(cx));
+                        }),
+                )
+                .into_any_element()
+        }
+        UpdateDownload::Downloaded { version, path } => {
+            let install_app = app.clone();
+            let install_path = path.clone();
+            v_flex()
+                .gap_2()
+                .child(
+                    Label::new(tr_args("版本 {version} 下载完成", &[("version", version)]))
+                        .text_sm()
+                        .text_color(cx.theme().success),
+                )
+                .child(
+                    Label::new(path.display().to_string())
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .truncate(),
+                )
+                .child(
+                    Button::new("v1-install-downloaded-update")
+                        .primary()
+                        .label(tr("关闭并安装"))
+                        .on_click(move |_, window, cx| {
+                            let path = install_path.clone();
+                            let _ = install_app.update(cx, |this, cx| {
+                                this.install_downloaded_update(path, window, cx);
+                            });
+                        }),
+                )
+                .into_any_element()
+        }
+        UpdateDownload::Failed { version } => h_flex()
+            .items_center()
+            .gap_3()
+            .child(
+                Label::new(tr_args("版本 {version} 下载失败", &[("version", version)]))
+                    .text_sm()
+                    .text_color(cx.theme().danger),
+            )
+            .child(download_button(tr("立即下载")))
+            .into_any_element(),
+        UpdateDownload::Idle => {
+            if release.asset.is_some() {
+                download_button(tr("立即下载")).into_any_element()
+            } else {
+                Link::new("v1-open-release-page")
+                    .href(release.url.clone())
+                    .child(Label::new(tr("打开下载页")).text_sm())
+                    .into_any_element()
+            }
+        }
+    };
+
+    v_flex()
+        .w_full()
+        .gap_4()
+        .p_3()
+        .rounded_md()
+        .bg(cx.theme().tokens.group_box)
+        .child(
+            h_flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    Icon::new(IconName::Download)
+                        .large()
+                        .text_color(cx.theme().primary),
+                )
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            Label::new(tr_args("版本 {version} 可用", &[("version", version)]))
+                                .text_sm()
+                                .font_semibold(),
+                        )
+                        .child(
+                            Label::new(tr_args(
+                                "当前版本 v{version}",
+                                &[("version", cob_brand::VERSION.to_string())],
+                            ))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
+                        ),
+                ),
+        )
+        .child(action)
+        .into_any_element()
+}
+
+fn about_item() -> SettingItem {
+    SettingItem::render(move |_, _, cx| {
+        GroupBox::new()
+            .id("v1-about-card")
+            .outline()
+            .child(
+                v_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        img(APP_LOGO.clone())
+                            .flex_shrink_0()
+                            .size(px(64.0)),
+                    )
+                    .child(
+                        Label::new(cob_brand::NAME)
+                            .text_lg()
+                            .font_semibold(),
+                    )
+                    .child(
+                        Label::new(tr_args(
+                            "版本 {version}",
+                            &[("version", cob_brand::VERSION.to_string())],
+                        ))
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        Label::new(tr(
+                            "为 Agent CLI 打造的终端工作台——一个窗口管理多个工作区，支持 Agent 状态跟踪、终端分屏、文件与 Git 管理，并可切换到 SSH 模式连接多台远程主机。",
+                        ))
+                        .text_sm()
+                        .text_center()
+                        .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_6()
+                            .child(
+                                Button::new("v1-about-github")
+                                    .link()
+                                    .label("GitHub")
+                                    .on_click(|_, _, cx| {
+                                        cx.open_url(updates::GITHUB_REPOSITORY);
+                                    }),
+                            )
+                            .child(
+                                Button::new("v1-about-gitee")
+                                    .link()
+                                    .label("Gitee")
+                                    .on_click(|_, _, cx| {
+                                        cx.open_url(updates::GITEE_REPOSITORY);
+                                    }),
+                            ),
+                    ),
+            )
+    })
+    .keywords(["about", "GitHub", "Gitee", "仓库", "版本"])
+}
+
+/// The workspace opened when no saved state exists: the user's home directory
+/// on every platform.
+///
+/// Launching the app from another directory (a shell in `System32`, an IDE, a
+/// shortcut with a different start-in) must not silently make that directory
+/// the workspace. `~` is the one path that is always meaningful.
+fn default_local_root() -> PathBuf {
+    dirs::home_dir()
+        .filter(|dir| dir.is_dir())
+        .or_else(|| std::env::current_dir().ok().filter(|dir| dir.is_dir()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+const BUNDLED_FONT: &str = "内置 Nerd Font";
+const SYSTEM_UI_FONT: &str = "系统默认";
+
+/// Theme choices for the settings dropdown: the id is the persisted value and
+/// the label follows the interface language. Theme names are package data, not
+/// translated UI copy, so a new theme needs no locale entry.
+fn theme_options() -> Vec<(SharedString, SharedString)> {
+    let english = crate::i18n::is_english();
+    crate::theme::catalog()
+        .iter()
+        .map(|theme| {
+            (
+                SharedString::from(theme.id.clone()),
+                SharedString::from(theme.label(english)),
+            )
+        })
+        .collect()
+}
+
+/// Common interface families plus the platform default and bundled Nerd Font.
+/// Font names are proper nouns; only the two synthetic choices are localized.
+fn ui_font_options() -> Vec<(SharedString, SharedString)> {
+    const FONTS: &[&str] = &[
+        "Segoe UI",
+        "Segoe UI Variable Text",
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Noto Sans",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "HarmonyOS Sans SC",
+        "PingFang SC",
+        "SF Pro Text",
+        "Inter",
+        "Arial",
+        "Helvetica",
+        "DejaVu Sans",
+        "Ubuntu",
+        "Cantarell",
+    ];
+    std::iter::once((SYSTEM_UI_FONT, tr(SYSTEM_UI_FONT)))
+        .chain(std::iter::once((
+            crate::fonts::BUNDLED_FONT_FAMILY,
+            tr(BUNDLED_FONT),
+        )))
+        .chain(FONTS.iter().map(|font| (*font, font.to_string())))
+        .map(|(family, label)| (SharedString::from(family), SharedString::from(label)))
+        .collect()
+}
+
+/// Monospace families a terminal plausibly ships with. A free-form family list
+/// from gpui's text system is hundreds of entries and rebuilds every frame, so
+/// the common terminal fonts are offered explicitly.
+fn terminal_font_options() -> Vec<(SharedString, SharedString)> {
+    const FONTS: &[&str] = &[
+        "Cascadia Mono",
+        "Cascadia Code",
+        "Consolas",
+        "Courier New",
+        "JetBrains Mono",
+        "Fira Code",
+        "Source Code Pro",
+        "IBM Plex Mono",
+        "Noto Sans Mono",
+        "Sarasa Mono SC",
+        "Sarasa Term SC",
+        "Menlo",
+        "Monaco",
+        "DejaVu Sans Mono",
+        "Ubuntu Mono",
+        "Hack",
+        "Inconsolata",
+        "Victor Mono",
+        "Iosevka",
+        "SF Mono",
+    ];
+    std::iter::once(BUNDLED_FONT)
+        .chain(FONTS.iter().copied())
+        .map(|font| {
+            // The value stays the sentinel; only the label is localized.
+            let label = if font == BUNDLED_FONT {
+                tr(font)
+            } else {
+                font.to_string()
+            };
+            (SharedString::from(font), SharedString::from(label))
+        })
+        .collect()
 }

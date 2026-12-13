@@ -1,210 +1,196 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.  
+This file gives coding agents the repository-specific rules they need before changing CobDeck.
 
 ## What this is
 
-CobDeck is a single native Rust process: a GPU-rendered terminal workspace built on `gpui-fast` 0.1.19 (a fork of Zed's GPUI published as `gpui-fast` / `gpui-fast-platform`; the entry point is `gpui_platform::application()`, and the pre-fork master is archived at branch `backup/gpui-official`), with local PTYs (`portable-pty`), SSH (`russh`), tabs/splits, a file tree, an editor, Git, search and agent status. There is no Node, browser or WebView runtime in the app.
+CobDeck is a native Rust terminal workspace. The production desktop shell is
+`apps/desktop` (Cargo package and binary `cobdeck`), built with
+`gpui-kit` 0.11 on `gpui-fast` 0.1.19. The old 0.x shell was removed on
+2026-12-13; its final source remains on the `cobdeck-v0.1` branch. Do not add a
+second desktop application.
 
-Local shells live in local windows; an SSH connection opens a remote window unless a remote window is already in front and `multi_host_window` is on, in which case the host joins that window. A window is either local or remote — local and SSH panes are never mixed in one window. A remote window holds one or more SSH hosts (each with its own workspaces, layouts, history and control connection); see "Multi-host remote windows" below.
+`apps/kit-demo` is a visual component demo only. It has mock data and is not a
+shipping application. Product behavior belongs in `apps/desktop`; reusable,
+testable behavior belongs in the relevant `cob-*` crate.
 
-The old Web-first prototype is **not in the worktree**; it lives in Git at tag `archive/web-first-2026-10-24` (see `docs/legacy-web.md`). Do not look for `src/`, `server/` or `TerminalPane.tsx` here.
+There is no Node, browser, or WebView runtime in the application.
 
 ## Commands
 
-Build/run on Windows with Rust GNU (the primary development path):
+Run these from the repository root on Windows:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File ./scripts/build.ps1          # debug build
-powershell -ExecutionPolicy Bypass -File ./scripts/build.ps1 -Release # release build
-powershell -ExecutionPolicy Bypass -File ./scripts/build.ps1 -Release -Sign # release + sign
-powershell -ExecutionPolicy Bypass -File ./scripts/run.ps1            # build + launch
-powershell -ExecutionPolicy Bypass -File ./scripts/dev.ps1            # incremental cargo run (debug)
-powershell -ExecutionPolicy Bypass -File ./scripts/dev.ps1 -NoBuild   # relaunch the last binary
-powershell -ExecutionPolicy Bypass -File ./scripts/kit-dev.ps1        # build + launch the gpui-kit demo
-powershell -ExecutionPolicy Bypass -File ./scripts/kit-dev.ps1 -BuildOnly # build the gpui-kit demo only
-powershell -ExecutionPolicy Bypass -File ./scripts/dev.ps1             # build + launch the current 0.2.0 shell
-powershell -ExecutionPolicy Bypass -File ./scripts/build.ps1 -Release  # build the current 0.2.0 shell only
-powershell -ExecutionPolicy Bypass -File ./scripts/sign.ps1 -SelfSigned # sign an existing exe
+.\scripts\dev.ps1                         # incremental debug build and launch
+.\scripts\dev.ps1 -NoBuild                # relaunch the last debug binary
+.\scripts\build.ps1                       # debug build
+.\scripts\build.ps1 -Release              # release build
+.\scripts\build.ps1 -Release -Package     # portable directory and zip
+.\scripts\kit-dev.ps1                     # gpui-kit demo
+.\scripts\test.ps1                        # workspace tests + layer checks
+.\scripts\test.ps1 -Package cobdeck       # one package
 ```
 
-The scripts set up MinGW (`PATH`, `CC`, `DLLTOOL`), redirect `TEMP` into `target\tmp`, and copy `libktmw32.a` into the GNU sysroot. Plain `cargo run` on Windows GNU will fail without that environment. With the MSVC toolchain, or on Linux/macOS, plain `cargo run -p cobdeck` works.
+The scripts prepare MinGW (`PATH`, `CC`, `DLLTOOL`), place temporary files
+under `target\tmp`, provide the GPUI shader compiler, and copy the vendored
+ConPTY runtime beside the executable. Use them rather than a bare Windows GNU
+`cargo run` when the shell environment has not already been prepared.
 
-The terminal kernel is `libghostty-vt` in `cob-term-core`; there is no backend feature, environment switch or fallback kernel. The official release target is Windows GNU x64 with the vendored library. MSVC, Linux and macOS require `COBDECK_GHOSTTY_LIB_DIR` and a compatible build; a missing library is a hard build error. On Linux the GPUI X11/Wayland dev libraries are required, the lockfile pins `libc` 0.2.189 (do not `cargo update` it), and small-memory machines need `CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0` or `rustc` gets OOM-killed.
-
-Logs go to `cobdeck.log` in the state directory: a repository build writes `target\debug\.cobdeck\cobdeck.log`, and an install whose program directory is not writable falls back to `%LOCALAPPDATA%\cobdeck\cobdeck.log`.
+The application binary is `target\<profile>\cobdeck.exe`. Packaged builds rename
+it to `CobDeck.exe`.
 
 Tests:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File ./scripts/test.ps1                    # cargo test --workspace
-powershell -ExecutionPolicy Bypass -File ./scripts/test.ps1 -Package cob-term-core
-cargo test -p cob-term-core                                                         # pure crate, no Windows env needed
-cargo test -p cob-term-core reflow_keeps_content_exactly_once                       # single test (runs in both kernels)
-cargo test -p cob-session                                                      # real PTY + agent attribution
-cargo test -p cob-connections -p cob-secret                                    # recents/saved SSH sessions, DPAPI
-cargo test -p cob-ssh --test ssh_e2e                                           # in-process SSH server
-cargo test -p cob-remote --test sftp_e2e                                       # SFTP against that server
-cargo test -p cob-ssh --test remote_probe_e2e                                  # opt-in; needs COBDECK_TEST_SSH_* env vars
-cargo test -p cobdeck fs_service::remote_e2e -- --ignored                      # opt-in; same env vars, real SFTP + find/grep
+cargo test -p cobdeck
+cargo test -p cob-term-core
+cargo test -p cob-session
+cargo test -p cob-connections -p cob-secret
+cargo test -p cob-ssh --test ssh_e2e
+cargo test -p cob-remote --test sftp_e2e
 cargo test --workspace
+cargo fmt --all -- --check
 ```
 
-`scripts/test.ps1` also runs `scripts/check-layers.ps1` after cargo, so the crate-boundary rules are part of the test baseline.
+`scripts/check-layers.ps1` enforces the dependency boundaries between kernel,
+display, and theme crates.
 
-Formatting/linting: `cargo fmt --all`, `cargo clippy --workspace --all-targets`. On Windows GNU, clippy needs the MinGW environment that `scripts/build.ps1` exports.
-
-There is no CI configuration; the acceptance baseline is a green `cargo test --workspace`.
-
-Real-window checks need an interactive desktop: `scripts/smoke.ps1` launches the release binary with an isolated `COBDECK_STATE_DIR` and drives it through `scripts/ui.ps1` (Win32 input + screenshots, `target\smoke\shots`), parsing `frame budget:` lines. Developer env switches: `COBDECK_FORCE_SOFTWARE=1` forces the software-render cadence on any machine, `COBDECK_FRAME_BUDGET=1` + `RUST_LOG=cobdeck=debug` prints frame-budget averages, `COBDECK_FRAME_TRACE=1` logs one line per painted frame, `COBDECK_COMPACT_WINDOW=1` opens a small window for measuring full-redraw cost. `COBDECK_STATE_DIR`, `COBDECK_THEME_DIR`, `COBDECK_AGENT_DETECTION_DIR` override state, themes and agent manifests; `COBDECK_GHOSTTY_LIB_DIR` points a Ghostty build at a locally built library.
+State and logs live in `.cobdeck` beside the executable unless overridden.
+`COBDECK_STATE_DIR` selects the state directory. The application log is
+`cobdeck.log`; panics are appended to `panic.log`.
 
 ## Architecture
 
-### Layering
-
 ```text
-apps/desktop (bin: cobdeck)       0.x, the current release
-apps/desktop-v1 (bin: cobdeck-v1) 1.0 first version on gpui-kit, local-only
-  GPUI windows, all app state, rendering, key routing
-        │  immutable Frame + input/resize/scroll commands
-        ▼
+apps/desktop (bin: cobdeck)
+  GPUI window, app state, rendering, shortcuts, dialogs
+        |
+        v
 crates/cob-session
   one actor thread per session; owns the only Terminal
-        ├── portable-pty          local shell
-        ├── cob-ssh StreamPeer    SSH shell
-        └── process probe         local agent attribution
-        ▼
+        |
+        v
 crates/cob-term-core
-  pure VT/grid/scrollback/frame snapshot + key/mouse encoding
-  (libghostty-vt kernel)
+  VT grid, scrollback, immutable Frame snapshots, key/mouse encoding
 ```
 
-The terminal kernel lives under `crates/cob-term-core/src/ghostty/`; `build.rs` links the platform-specific libghostty-vt archive and a missing native library fails the build. There is one `Terminal` implementation, so code must not branch on a backend identity or select one with Cargo features.
+The terminal kernel is libghostty-vt under `cob-term-core`. The vendored
+Windows GNU library is the release target. There is one terminal
+implementation and no backend feature or fallback kernel.
 
-`cob-term-core` must not depend on GPUI, PTY or SSH. `cob-session` must not depend on GPUI. `cob-ssh` must not know about windows. `cob-theme` is display data and must not depend on GPUI; `cob-term-core` / `cob-session` / `cob-ssh` / `cob-git` must never depend on `cob-theme` (`scripts/check-layers.ps1` enforces both). Terminal presentation is shared: `crates/cob-term-gpui` owns `TerminalElement`, the frame paint cache and the GPUI terminal view; both desktop shells consume it, and it must not know either app's state. Most other crates are pure, testable domain logic: `cob-layout` (tabs/recursive splits), `cob-workspace` (workspace list, sidebar groups + `state.json`), `cob-fs` (workspace-scoped files), `cob-fsops` (shared local/SFTP mutation + save decisions), `cob-git`, `cob-gitcmd` (local/SSH Git command construction + path/revision validation), `cob-scm` (SCM sections/resources/view model), `cob-explorer` (lazy tree, nesting, globs), `cob-search`, `cob-remote` (SFTP FS), `cob-history` (shell command history + single-command suggestion model), `cob-theme` (built-in palettes as display data; no `gpui`), `cob-config`, `cob-connections`, `cob-secret`, `cob-agent` (catalog, process attribution, screen manifests, status machine), `cob-brand`, `cob-persist` (atomic JSON writes).
+Important crate ownership:
 
-When adding a feature, put testable logic in the relevant crate and keep `apps/desktop/src/app.rs` for wiring. `app.rs` is a ~6.3k-line shell (app state, `new()`, i18n, `Drop`/`EntityInputHandler`/`Render`, tests); feature UI and actions live in child modules under `apps/desktop/src/app/` (`columns.rs`, `files.rs`, `scm.rs`, `search.rs`, `editor/`, `editor_drawer.rs`, `settings.rs`, `ssh.rs`, `remote.rs`, `hosts.rs`, `workspaces.rs`, `dock.rs`, `shell.rs`, `modals.rs`, `keys.rs`, `context_menu.rs`, `panes.rs`, `palette.rs`, `connections.rs`, `image_info.rs`, `ids.rs`, `pane_icons.rs`). `columns.rs` holds the long-lived Workspace/Terminal/Dock (Files/Search/Git) entity boundaries; keep per-column interaction there so a local hover or scroll does not rebuild the shell. The editor's children are `editor/{diff,find,image,nav,scrollbar}.rs`; the editor tab/diff models live in `editor_model.rs`, image geometry in `image_model.rs`, and Alt+Left/Right history in `nav.rs`; keep new models there rather than in the shell. Put UI changes in the module that owns the feature, not in the shell.
+- `cob-term-gpui`: `TerminalElement`, terminal paint cache, terminal input,
+  selection, scrolling, links, and the GPUI `TerminalView`.
+- `cob-session`: PTY/SSH session actors, ordered output/resize commands,
+  process probing, and immutable frame publication.
+- `cob-agent` / `cob-config`: agent detection/status and persisted settings
+  types.
+- `cob-layout` / `cob-workspace`: tabs, recursive splits, workspaces, and
+  sidebar groups.
+- `cob-fs` / `cob-fsops` / `cob-remote`: workspace-scoped file access and
+  local/SFTP mutations.
+- `cob-git` / `cob-gitcmd` / `cob-search`: Git operations, command
+  construction, and search.
+- `cob-connections` / `cob-secret` / `cob-ssh`: saved SSH sessions, DPAPI
+  secrets, and SSH transport.
+- `cob-brand` / `cob-persist` / `cob-theme`: product identity, atomic JSON
+  persistence, and display-only theme data.
 
-### Terminal correctness contract (do not break)
+Within `apps/desktop`, `src/app.rs` owns the shell and long-lived state.
+Feature code lives in focused modules such as `editor.rs`, `diff_pane.rs`,
+`tool_panel.rs`, `terminal_pane.rs`, `prefs.rs`, `layout_store.rs`,
+`connections.rs`, `remote.rs`, and `ui/`. Put new pure models in their owning
+module or crate with unit tests instead of expanding `app.rs` unnecessarily.
 
-- Exactly one `Terminal` per session, owned by the session actor thread. The UI only consumes immutable `Frame` snapshots and **never parses ANSI, replays bytes or keeps a second grid**.
-- Output, input and resize all enter the same ordered queue. Resize commands are coalesced and the newest one is applied on the actor tick (the frame interval: 8 ms on hardware, 33 ms when a software renderer is active), after draining already-arrived output (up to 512 KiB) and reflowing the grid. During a splitter drag, `HoldResize` keeps the grid at its previous size and `HoldPty` keeps the PTY size stable; releasing applies one final reflow, then flushes the PTY/SSH size (150 ms quiet outside a drag), with the width clamped to at least 20 columns. See `Command::Resize`/`Command::HoldResize`/`Command::HoldPty` in `crates/cob-session/src/actor.rs` and docs/RESIZE.md "Split hold / Grid & PTY settled".
-- Frames are latest-wins and may be dropped (published at most every 8 ms). A frame whose picture is identical to the last published one is not republished: `Frame::shows_same_picture` compares every field the renderer reads and deliberately ignores `generation` (a cache key). Add any new visible `Frame` field there, or an output that changes it will never reach the screen. Bytes are never dropped, reordered or replayed; the feed queue is **bounded** (`FEED_CAPACITY` = 128 chunks of ≤64 KiB), so when the actor is slow the transport blocks and backpressure reaches the PTY/SSH instead of growing memory. Scroll commands go through the same throttle.
-- `SessionHandle` exposes `frames()`, `wake()`, `events()` and `meta()` as accessors; the fields themselves are private so a holder can read the stream but never replace it or take another consumer's events.
-- The session title has one authority: `SessionMeta::title`, parsed by `cob-agent::StatusTracker`. Do not add a title copy to `Frame`, `Terminal` or `SessionEvent`; the UI reads it from `SessionHandle::meta()`.
-- `SessionEvent::Meta` is only a wake-up. Metadata is stored once in the handle's mutex as an `Arc<SessionMeta>`; readers clone the pointer, never the snapshot. Do not carry a `SessionMeta` snapshot in the event or cache one in `TerminalView`.
-- Keyboard ownership is `CobDeckApp::keyboard_owner()` (`app/panes.rs`, `KeyboardOwner`). Every dialog/menu/popup is listed there once; `modal_is_open()` is derived from it.
-- IME composition never gates terminal keys. An IME-owned key never reaches the app (gpui-fast does not restore `VK_PROCESSKEY` on Windows), so every `KeyDownEvent` that reaches `TerminalView` belongs to the terminal and must be forwarded; only `event.prefer_character_input` is skipped (its text arrives via WM_CHAR). `ime_preedit` is display state for the inline preedit and `marked_text_range` (candidate placement). Never reintroduce a composition flag that drops Backspace/Enter/arrows: a commit or cancel left it set and killed those keys until the next typed character (fixed 2026-11-25 by adopting ELYTerminal's model). Text fields still use `platform::ime_composition_generation` to keep Enter/commit decisions in step with `WM_IME_ENDCOMPOSITION`.
-- A `Frame` is a complete viewport snapshot with a monotonic `generation`. The renderer in `crates/cob-term-gpui/src/renderer.rs` paints it directly and never holds the `SessionHandle`; `TerminalView` measures the pane at paint time and issues the ordered resize itself. Cell colours are resolved inside `cob-term-core`, so a theme change must reach the actor: `TerminalView::apply_style(TerminalStyle, cx)` is the only caller of `SessionHandle::set_palette` (`Command::SetPalette`), and it also applies the theme's font, inset and scrollbar width; never repaint cells from the UI. The kernel still only ever receives a `Palette`.
-- `Actor::finish` is idempotent and sends `SessionEvent::Exited` exactly once; a normal exit must not be re-finished as killed by the loop tail.
-- The reflow/flood regression tests in `crates/cob-term-core/src/terminal.rs` and `crates/cob-term-core/src/ghostty/tests.rs` assert every token appears exactly once across interleaved resizes; keep both kernels passing.
+## Terminal contract
 
-### Desktop state model
+- Exactly one `Terminal` is owned by each session actor. The UI consumes
+  immutable `Frame` snapshots and never parses ANSI, replays bytes, or keeps a
+  second terminal grid.
+- Output, input, and resize enter the same ordered queue. Frames may be
+  dropped and are latest-wins, but bytes must never be dropped, reordered, or
+  replayed.
+- A new visible `Frame` field must participate in frame-equality checks or
+  the screen can become stale.
+- Theme changes reach the actor through `cob-term-gpui`; the kernel receives
+  only the plain terminal palette. Do not paint cells in the application.
+- IME composition must not gate ordinary terminal keys. Backspace, Enter,
+  arrows, and other keys that reach `TerminalView` belong to the terminal.
+- Keep `cob-term-core` independent of GPUI, PTY, and SSH. Keep `cob-session`
+  independent of GPUI. Keep `cob-theme` render-free.
 
-- `CobDeckApp` holds the active workspace's `layout: Layout` and `panes: HashMap<pane_id, PaneRuntime>`. Other open workspaces are stashed in `spaces: HashMap<workspace_id, SpaceRuntime>`; switching swaps them.
-- A `PaneRuntime` owns the `SessionHandle`, its `TerminalView`, and for SSH panes an `SshControl` plus `RemoteFs`. `PaneRuntime.cwd` is the spawn directory; the live local cwd is `SessionHandle::current_dir()` (Windows reads the PEB, Linux reads `/proc/<pid>/cwd`; macOS local returns `None`). New tabs use the workspace root, splits use the live cwd.
-- A window is local or remote (`RemoteWindow { user, host, port, home, shell, control, config }`), never both. Local windows restore `layouts.json`; remote windows own their workspace list and layouts under `remote/<user>@<host>-<port>/`. Remote panes are never restored into a local window.
-- Persistence lives in one state directory: `<exe dir>/.cobdeck/` when it is writable (the default for a repository build and a portable copy), else `dirs::config_dir()/cobdeck/`, else `./.cobdeck`; `COBDECK_STATE_DIR` overrides. A per-user installation is imported once when the portable directory takes over, and the log / `panic.log` follow the same directory. Files:
-  - `state.json` (workspace list/active id), `layouts.json` (per-workspace tabs, splits, pane config), `settings.json` (language, theme, terminal/interface font size, widths, shortcuts, agents, editor auto-save, explorer nesting/badges), `recents.json`, `ssh-sessions.json`, `history/local.json` and `history/<user>@<host>-<port>.json` (shell history for command suggestions, scoped to this machine or one SSH host; merged before each write), and `themes/*.toml` (user themes; `ThemeId` is `file:<stem>`);
-  - `workspace-state.json` (open files, active file, cursor positions), `last-session.json` (last active window mode: `local` or `remote{user,host,port}`), `backups/<workspace>.json` (hot-exit dirty buffers for **every** local workspace, written atomically and deleted together with the workspace), and the `remote/<user>@<host>-<port>/` subtree;
-  - `known_hosts` at the config dir is the fallback when `~/.ssh/known_hosts` is not writable.
-- State file names come only from `apps/desktop/src/storage.rs`; do not `with_file_name`/`join("state.json")` in a feature module.
-- `settings.editor_mode` selects `classic` (the layout column) or `drawer` (the root overlay). `editor_drawer_open` is runtime-only and starts closed; `editor_drawer_closing` plus its generation only keep the exit transition mounted. Opening/closing a drawer must never change pane layout width or send a terminal resize, and workspace/host switches reset the drawer. File/diff opens call `reveal_editor_drawer`; only the last-tab close clears it.
-- Persistence files shared by several windows (`recents.json`, `ssh-sessions.json`, `settings.json`) are re-read and merged before each write; a whole-file write from one window must not erase another window's entries.
-- `persist_layouts(cx)` only snapshots the live layout and schedules a debounced write; `flush_layouts` performs the merged atomic write. `layouts_flushed` is the baseline for the merge, so several debounced snapshots are written together and another window's entries survive. `Drop` and workspace deletion must flush synchronously; do not call `save_layout_store` directly from a feature.
-- Pane/tab activation refreshes Git through `sync_git_async` (worker thread guarded by `git_async_generation`); never put `sync_git`/`refresh_git` back on the activation path. Branch, log and stash data are fetched only while the GIT panel is visible (`git_panel_visible`), and revealing the panel calls `refresh_git_visible_async`.
-- The file watcher coalesces a 200 ms burst, drops the ignored trees on `Path` components before enqueueing, and bounds each batch at `MAX_WATCH_PATHS`. Above that bound the UI reloads the tree once and re-checks every open local editor instead of walking paths. Editor external-change `stat`/`read` runs on a worker; results are matched by `OpenFile::id` and the etag snapshotted before the check, and a result whose etag moved on (a save or reload while it ran) is discarded. Remote workspaces have no watcher: `app/editor/remote_watch.rs` polls the window's open remote tabs over SFTP while the window is active (2 s; 10 s in the background), checks the active tab immediately on window activation or an editor-tab switch, and applies the same reload/banner rules (`stat` first, read only when size/mtime move); a missing file shows the orphan banner but is never auto-closed, because a poll can land in the unlink window of a save. A server-side watcher or remote agent is the planned replacement (`docs/VSCODE-PARITY-TODO.md`).
-- Dragging a pane header swaps panes inside one tab through `Layout::swap_panes` (`drop_pane_drag`); the view never edits the split tree. The drag payload is `PaneDrag`, deliberately a different type from `FileDrag`, so a file drop and a pane drop can never trigger each other. The drop target is derived per pane from its own bounds (`pane_is_drag_target`), and a hint is painted only while `cx.has_active_drag()` is true.
-- Closing a workspace that still has unsaved local buffers is refused; deletion of a file/directory that has a dirty editor under it is refused. Both are deliberate data-loss guards.
-- The right dock (FILES/SEARCH/GIT), editor, terminal search, command palette and Git actions branch on the **active workspace's backend**, not on whether the active pane already has one: every pane of a remote workspace shares a single `RemoteFs`, resolved by `workspace_remote_ref()` (active pane first, then any pane), so a split whose SSH shell is still connecting must never blank the panels or show "remote workspace is connecting…". Only a workspace with no backend at all is connecting. Local → `LocalFs`/`cob-git`; SSH → `RemoteFs`/`git -C` through `SshControl::exec`. The two branches must reach the same result: remote staging uses `add -A -- <paths>` (deletions included), smart commit stages only the filtered paths, a failed commit keeps the message, and Commit & Push pushes after the commit lands. Build such command lines with a pure function (e.g. `remote_commit_command`) so they can be unit-tested.
-- File writes (local and remote) are "temp file in the same directory → rename over the target". Never delete the target first; a failed rename must leave the original untouched. Remote etags hash the content, matching the local `mtime-size-sha1[:12]` scheme, and a conflict is surfaced as the Reload/Force banner, not a string error.
-- FS **mutations** (delete/rename/copy) resolve the parent only and use `symlink_metadata` on the final component: a symlink is moved/removed as a link, never as its target. Reading a top-level symlink as a copy source is refused.
-- All app input fields use the shared `ui/text_field.rs`; all colors come from `theme::ThemeSnapshot` (`self.theme.*` in app code, a `&ThemeSnapshot` parameter in free render helpers, `theme::snapshot()` inside components that cannot receive one); `theme.rs` owns the type and the only file allowed to hold colour literals. `CobDeckApp::apply_theme` is the single entry point for a theme change. Anything cached across frames (FILES rows, badges, session state) stores a `cob_theme::Tone` (or `(tone, inherited)`) and resolves it with `theme.tone(..)` at paint time — never a resolved `u32` in a model or a cache key. Syntax colours come from `theme.syntax()`; the small scanner in `src/syntax.rs` labels Markdown code, diff text and the editor's visible lines (one line at a time, no cross-line block-comment state). The editor's token colours are merged with find-match and selection backgrounds by `merge_editor_highlights` so `StyledText` only ever gets sorted, disjoint ranges. All user-facing strings go through `CobDeckApp::tr(en, zh)` (or `tr_status`/`tr_command`) so English and Chinese stay in sync. The 1.0 shell (`apps/desktop-v1`) instead routes copy through `crate::i18n::{tr, tr_args}` with the Chinese source text as the `locales/ui.yml` key; `locales_cover_every_ui_string` fails on a missing English entry, so wrap new v1 copy the same way rather than hardcoding it.
-- There are two font sizes. `settings.font_size` is the **terminal** cell size, pushed only through `TerminalStyle`. `settings.ui_font_size` is the interface size: `CobDeckApp::render` sets the window rem base to `16 * ui_font_size / 14`, so every rem-based (`text_sm`/`text_xs`/`rems`) UI size, including the editor (`text_xs`) and diff, scales together. A fixed UI size that must scale uses `ui::ui_size(base)` (rem) in render code without a window, or `CobDeckApp::ui_px(base)` where hit testing needs `Pixels`; geometry measured from text (editor char width/line height/gutter) must derive from `window.rem_size()` so clicks stay aligned. **Dialogs and popups do not follow the setting**: every modal surface is wrapped in `ui::rem_scope::dialog` in the render assembly (the list mirrors `KeyboardOwner::is_modal`), keeping its card geometry and text at the reference size instead of crowding or reflowing while the user adjusts the setting. Wrap a new modal there; a `deferred` child must be wrapped inside the `deferred` call, not outside it, because its prepaint runs in a later pass. The dock rail's 9 px labels are deliberately fixed to its 46 px geometry. Editor caret geometry has exactly one source: the caret is an absolutely positioned overlay at `editor_cell_width(prefix) × editor_char_width` (East Asian wide characters count two cells) and a click resolves back through `editor_column_at_x`; the caret never takes part in layout, so moving it cannot shift text.
-- Interaction styling lives only in `ui/kit/` (`row`, `button`, `overlay`, `tabs`, `surface`, `select`, `slider`, `splitter`) — the same rule as `ui/text_field.rs` for inputs. Feature modules pass semantic state (`RowProps`/`RowState`), a `Tone`, a label and callbacks; they never write `.hover(`, `cursor_pointer()` or a selected background themselves (`interaction_styling_lives_in_kit` scans `app/**` and fails on any of them). Extend the kit for a new look instead of copying a row/button. A hover/selection/active fill comes from `kit::fill` (`hover`, `selected`, `accent_selected`, `active_plane`), never from an opaque palette colour: on the frosted window `theme.glass()` is `Some` (per-window, derived by `sync_window_material`) and the same state is painted as a translucent wash, because the theme's dark `panel` mixes would otherwise land on the glass as near-black slabs. List keyboard semantics come from `kit::classify_key`/`RowNav`; FILES, GIT, SEARCH and the SSH picker all use that one state machine, and each list needs a focus handle (`files_focus`, `git_focus`, `search_focus`, `ssh_picker_focus`) before `capture_key` will route arrows/Enter to it. Dropdown menus share their container (`kit::select_trigger`/`kit::select_menu`) **and** their option row: every option goes through `kit::select_option` (`SelectOption` for height, leading/trailing accessories and a long-label tooltip), so a style change such as dropping a check mark happens once — never hand-roll a per-feature option row.
-- **UI copy stays minimal — apply this to every dialog, menu, popup, row, empty state and settings page, in both `apps/desktop` and `apps/desktop-v1`.** A title, label or visible action already states the meaning; do not add a subtitle, caption or helper paragraph that restates it (a 「新建分组」 prompt whose placeholder is 「分组名称」 must not render a second 「分组名称」 caption under the input). Secondary text is allowed only when it carries information the interface cannot show — an irreversible consequence, a concrete risk or count, or a shortcut the user cannot see. Never surface implementation details (`rem`, `app::bind_keys`, module paths). If a small line of text is tempting, leave it out; add it back only if the screen is genuinely ambiguous without it. Code and doc comments are unaffected. This restates the standing rule from 2026-11-27 (`docs/REQUIREMENTS-2026-11-27.md` §三).
-- **UI component reuse rules — apply these to every component you create, edit, restyle, refactor or review.** Share styles through design tokens / the theme system (`ThemeSnapshot`, `cob_theme::Tone`; never a colour, size or spacing literal), structure through composition — a wrapper component plus slots — and behavior through one reusable unit (a mixin, a trait/default impl, or a higher-order wrapper) that call sites opt into instead of re-implementing hover/selection/keyboard logic. Inheritance (including trait hierarchies) exists only for a stable **is-a** contract: depth ≤ 2, and the base holds the contract only — no concrete styles, no mutable state. Never build an inheritance chain "to make bulk edits convenient"; that change belongs in the token layer, a shared wrapper, or the behavior unit. Before touching a component, decide which axis the change is on (token → composition → behavior → real is-a → otherwise compose), and fix a violation at the shared layer, never with a per-feature copy. The expanded rules, decision guide, worked example and checklist live in `.claude/skills/ui-component-reuse/SKILL.md`.
-- A theme's `[material]` declares intent only: `apps/desktop/src/backdrop.rs` picks the implementation per OS (the legacy accent acrylic on Windows 10 and, by default, on Windows 11 22H2+, where `clear_acrylic = false` selects the DWM system backdrop instead, GPUI vibrancy on macOS), falling back to the accent policy when DWM rejects the call. The legacy acrylic is the default because its 1/255 tint is the softer frost and, unlike the DWM system backdrop, it has no activation state — Windows swaps the system backdrop for a solid colour while the window is inactive, so an unfocused CobDeck keeps its blur. Windows 10 re-samples acrylic at every move step, so on builds below 22000 the window procedure is subclassed to drop to clear glass during `WM_ENTERSIZEMOVE` and restore the acrylic after; Windows 11 needs none. `settings.window_blur` splits the two translucent looks: on keeps the platform material, off leaves clear glass where only `window_opacity` decides what shows (`WindowBackgroundAppearance::Transparent`, no DWM/accent blur). Chrome painting is gated on `backdrop_active`, the *actual* result, so a failed backdrop paints solid planes instead of a see-through window; `sync_window_material` is still the single place that pushes it. `backdrop::material_support()` reports a platform that has no compositor backdrop at all (Linux today); Settings disables the frosted-window switch there and says the environment does not support it, instead of recording an inert preference. A WARP software renderer is **not** excluded: DWM/window-server composites the material, so a VM shows the same acrylic (as ELYTerminal does); the cost there is a full-window composite per frame, and the user turns the switch off to avoid it.
-- Motion lives only in `ui/motion.rs`: enter transitions for small floating surfaces (command palette, dropdown menus) and the editor drawer container, plus the status indicators' `StatusMotion`. A status mark is rendered by the entity-backed `ui/status_mark.rs`, so its pulse repaints the mark alone; its presentation is a `StatusForm` (dot today, custom forms via `StatusFormRender`) and new motions/forms are added there, not in rows. The mark entities are created by `app/columns.rs` (after construction and from the column observers) — **never during a `Render`**: a child entity created while its parent renders makes GPUI rebuild that parent on every child notification, which the `a_child_created_by_an_observer_notifies_alone` test guards. The terminal, editor/diff content, lists and dialogs must stay **otherwise** unanimated; the drawer only slides/fades its container. `MotionSpec` is theme data (`[motion]`), but `reduced_motion()` and the `FrameBudget` P95 gate (8 ms, sticky `motion_degraded`) can always switch it off. The software-renderer gate belongs to the enter transitions only: a WARP/Windows-VM window still pulses the working status mark (`CobDeckApp::status_pulse_allowed`), at a 150 ms step instead of 80 ms. Elevation/shadow colours, the text-field focus ring and the floating-surface gradient/highlight go through `ui/material.rs` and `ThemeSnapshot::shadow` — never a shadow colour literal. New theme keys must also be added to `docs/theme.schema.json`; `the_published_json_schema_matches_the_parser_keys` fails if the schema drifts from the parser. The theme directory is reloaded on opening Settings by comparing a directory fingerprint (`theme::reload_if_changed`, no watcher); `COBDECK_THEME_DIR` overrides the directory for automation.
+## Application rules
 
-### SSH and remote windows
+- Run SSH/SFTP asynchronous work on `crate::runtime::runtime()`. GPUI executor
+  futures have no Tokio reactor, and a panic there can abort the process.
+- Use `gpui_kit::open_window` for application windows so dialog/window state
+  plugins are present. A raw `cx.open_window` can make later dialog APIs panic.
+- Route every user-facing string through `crate::i18n::{tr, tr_args}` and add
+  the English entry to `locales/ui.yml`. The locale coverage test must pass.
+- UI copy stays minimal. Do not add a subtitle or helper paragraph that
+  repeats a title, label, placeholder, or visible action.
+- Use gpui-kit components and the active CobDeck theme. Theme files are JSON
+  under `apps/desktop/themes/`; `build.rs` embeds them.
+- Preserve UTF-8 BOM, UTF-16 LE/BE, and LF/CRLF/CR when saving files. Writes
+  use a sibling temporary file and rename; a failed save must leave the
+  original file intact.
+- File APIs accept workspace-relative paths unless the API explicitly handles
+  remote absolute workspace roots. Validate containment after canonicalizing
+  existing ancestors; do not rely on string prefixes.
+- Secrets and key passphrases use `cob-secret::Ciphertext` and must never be
+  logged. Never commit certificates or private keys.
+- Product identity and environment names come from `cob-brand`; do not
+  duplicate brand literals.
+- Code comments and doc comments are English. `README.md` and `docs/` may be
+  Chinese. Keep UI copy localized through the catalog.
 
-`cob-ssh::connect` verifies `~/.ssh/known_hosts` (unknown hosts require explicit `accept_unknown_host_key`; changed keys are always rejected), authenticates by password or private key, with a keyboard-interactive fallback that reuses the password, then requests a PTY + shell on one channel. The SSH form's OneKey method resolves a reusable label/user/password entry to password authentication; the transport has no SSH-agent path. `SshControl` opens independent exec/SFTP channels on the same connection for remote files, Git, search and agent discovery. All channels must be drained: russh's per-channel queue is bounded.
+## Persistence
 
-SFTP transfers go through `RemoteFs::upload_stream`/`download_stream` (64 KiB chunks, cancellation flag, uploads write a sibling temp file and rename, partial files are removed), but there is **no user-facing transfer entry point**: drag-and-drop upload/download (S7), the `TRANSFERS` strip, `drag_out.rs`, `transfer.rs` and the FILES context menu's **Download file…** were all removed on 2026-11-07 by product decision. Remote files are opened and saved through the editor only. Do not reintroduce any of them without an explicit request.
+The 1.0 shell writes:
 
-A successful connection does **not** add an SSH pane to the current local workspace. From a local window, `app/remote.rs` calls `App::open_window` and creates a `RemoteWindow` (from a remote window it may instead join that window — see "Multi-host remote windows"):
+- `prefs.json`: appearance, terminal, shortcuts, connections, and agent
+  preferences.
+- `workspaces.json`: workspace list and active workspace.
+- `layouts.json`: per-workspace tabs, splits, active pane, cwd, editor tabs,
+  and dock state.
+- `last-session.json`: local/remote window restoration.
+- `history/local.json` and remote `history/commands.json`: shell suggestions.
+- remote workspace files under `remote/<user>@<host>-<port>/`.
 
-- the workspace root is a remote absolute path; its `state.json`/`layouts.json` live under `remote/<user>@<host>-<port>/`;
-- a window reuses the host's last active workspace when it has one; a host with no saved workspace opens `pwd` (`~`) instead. The folder picker is only an SFTP fallback. The initial connection fills the stored active pane of that workspace's saved layout and enters the workspace root with one `cd` only when it differs from `~`; every other saved pane gets its own SSH connection (`RemoteInsert::Restore`), and a workspace opened later replays its stored layout the same way. A saved pane's start directory is the remote agent probe's interactive-shell cwd (`ProcessObservation::shell_pid` → `shell_cwd_for_pid` → `SessionHandle::reported_cwd`); without one it falls back to the workspace root. Background workspaces keep their layout and editors across a reconnect; their panes are cleared from the dead transport and reconnected lazily by `start_missing_remote_panes` when the workspace is opened. A new home workspace writes nothing;
-- a new tab starts in the workspace root; a split starts in the source pane shell's live cwd, probed with `SshControl::probe_shell_cwd` (PS snapshot → interactive shell PID → `readlink /proc/<pid>/cwd`, `lsof` or `pwdx`), falling back to the workspace root. Each tab/split calls `connect_session` with the window's `SshConfig`; separate connections preserve "one connection, one login shell" so `probe_agent` is not polluted by sibling shells. A split (and a restored pane) reserves its layout node immediately and renders "connecting…", and its header keeps a working `×`: `perform_close_pane` calls `cancel_pending_connection`, which drops the `russh` handshake future through an `async_channel` handle in `pending_connections`, so a loaded server cannot hold the pane until the timeout. Because the pane is then already gone, a late connection failure is dropped instead of shown as an error (`pending_panes` no longer holds the id); a late success is killed by `finish_remote_connection`'s missing-pane branch;
-- the window-level `SshControl` is used only by the folder picker until an active pane has its own `RemoteFs`.
+`legacy_migration` is a one-way import for old 0.1 state. Keep it isolated from
+normal 1.0 reads and writes.
 
-`last-session.json` records the last active window. On startup `main` restores a local window, or reconnects the saved remote host and reopens its last active remote workspace; failed/missing credentials fall back to a local window with the SSH form prefilled. The restore loader's `Drop` skips local state writes if restoration did not complete. The remote record also carries the window's other hosts (`hosts`), which come back as disconnected rows without connecting; only the active host is restored.
+## Verification
 
-#### Multi-host remote windows
+For structural changes, run the same checks before and after:
 
-`multi_host_window` (default off) decides whether a new connection made **from a remote window** joins that window or opens another one; connecting from a local window always opens a remote window. A host that is already one of the window's rows always reconnects into it.
+```powershell
+cargo fmt --all -- --check
+cargo test -p cobdeck
+.\scripts\check-layers.ps1
+```
 
-- `app/hosts.rs` owns the registry. `HostIdentity`/`HostId` is `user@host:port`; `active_host` survives a disconnect, and `remote_window` (set by the constructor) is what `is_remote()` reads — never `remote.is_some()`, or an offline host would fall back to local behaviour.
-- The active host's per-host state is the flat fields (`remote`, `workspaces`, `spaces`, `stored_layouts`, `workspace_states`, `state_path`, `command_history`, `remote_agents*`). Every other host's copy is a `HostState` inside `HostSlot`; `HostState::take_active` / `install` swap them whole, mirroring `SpaceRuntime`. Do not add a per-host field to `CobDeckApp` without putting it in `HostState` too, and do not read another host's state from the flat fields.
-- `host_order` lists all hosts (active included); the active host is never in `hosts`. A background host's remembered active workspace lives in its `spaces`; a disconnected host has no live spaces (layouts stay in `stored_layouts`).
-- Async remote work must carry its `HostId` and drop its result when the active host changed (`finish_remote_connection`, `ensure_remote_workspace`), or a late connection/SFTP backend can be installed into another host's layout. Host switches bump `remote_home_generation` and kill `pending_remote_session`.
-- The sidebar draws host rows only when the window has more than one host; with one host the flat list is unchanged. Host actions are right-click only (new workspace / new group / disconnect / close all / move to new window), and every destructive one goes through `pending_host_action` + the confirm dialog. Workspace rows have no `×`; closing goes through `Workspace { host, id }` + `pending_workspace_close`.
-- Sidebar groups live in `cob-workspace`: `WorkspaceSet.sidebar_order` (`SidebarNode::Workspace | Group`) is the top-level paint order and each `WorkspaceGroup` owns its ordered members. `normalize_sidebar`/`sync_workspace_order` keep "every workspace exactly once", put **every ungrouped workspace above every group**, and flatten `workspaces()` into group-expanded order, so existing summaries and the collapsed rail need no group knowledge. Never reorder `workspaces` directly; use `move_workspace` (lands in the target's container), `move_workspace_into_group`, `move_workspace_to_top_level` (ends the ungrouped block, before the first group), or `move_group` (reorders groups among themselves). Groups are per host (each host's `state.json`) and are edited through `app/workspaces.rs`'s host-routed `update_workspaces_on_host`, which merges for the active host and writes a background host's file directly. The group row's "New workspace…" opens the normal dialog and records `pending_workspace_group`; the creation paths call `attach_new_workspace_to_group`, so keep that marker in step with cancels. `save_merging` must keep another window's groups, members and rows. The group schema is `state.json` version 2 (version 1 had no groups); bump `cob_workspace::STATE_VERSION` again when the schema changes so an older binary backs the file up instead of dropping unknown fields and overwriting it. `WorkspaceSet::load_or_default` must keep a readable file's groups when its workspace list is empty, and persist the fallback workspace it adds: the window's baseline is a clone of the returned set, so a merge would treat that fallback as unchanged and never write it.
-- "Move to new window" is a handover, not a reconnect: `pop_out_host` moves the `HostSlot` (live `SpaceRuntime`s, `Entity<TerminalView>`, `SessionHandle`s, editors) into `CobDeckApp::new_handover`. `PaneRuntime.subscription` holds the root's view subscription so it can be dropped and re-created in the new window; `next_id` must be pushed past every moved layout id. The old window switches to a remaining host or closes.
+For release or packaging changes also run:
 
-Remote and local should behave the same; when adding a file/editor/Git/search feature, implement both sides or explicitly mark the gap.
+```powershell
+.\scripts\build.ps1 -Release
+.\scripts\build.ps1 -Release -Package
+```
 
-### Agent status
-
-Agent attribution is **process-only** — typed commands never create an agent. `cob-session/src/process.rs` scans descendants of the pane's shell every 750 ms (Windows Toolhelp + `NtQueryInformationProcess` command lines; Linux `/proc`; macOS local enumeration is unsupported). The whole-process snapshot is shared by every watcher (1 s TTL) and command lines are cached (2 s), so N panes cost roughly one snapshot per second instead of N. Only the pane's own subtree is copied and classified. SSH panes are probed every 2 s through an exec channel (`sh -c 'echo $$; ps …'`) — 5 s on a software renderer, backing off to 15 s after a minute with no agent — locating the connection's sshd root among the shell's siblings. `cob-agent` identifies direct executables, node/bun/python script hosts and shell wrappers, deepest match wins. Screen manifests (Claude Code, Codex, Gemini, OpenCode, Cursor, Amp) are versioned TOML data under `<state>/agent-detection/`; multiple files may share an agent id and use optional exact `agent_versions` or semver `applies_to` conditions. Local and SSH watchers probe the running client's `--version`; version-specific manifests are never selected for an unknown or mismatched version. A generic manifest is used as fallback with a diagnostic warning, while no generic manifest yields `Unknown`, not `Idle`. Manifests hot-reload recursively within about one second, and rule changes force fresh screen evaluation. `finished_unread` only rises for a real turn — started by user input or trusted evidence (OSC 7501, a manifest screen or a visible blocker); the startup output heuristic's transient `Working` never raises it, so an agent sitting at its first prompt is not "finished". OSC 7501/133 remain authoritative — but note OSC 7501 is currently parsed as a JSON dialect; the Program Status Protocol rev 0.4 implementation (records, kinds, progress, query reply, OSC 9;4) is planned in `docs/AGENT-OSC7501.md`. Details, schema and rollout stages are in `docs/AGENT-STATUS.md` and `docs/AGENT-MANIFESTS.md`.
-
-## Conventions and gotchas
-
-- **Product identity lives only in `cob-brand`** (`NAME`, `SLUG`, `STATE_DIR_ENV`, `LOG_FILE`, …). Never hardcode "CobDeck"/"cobdeck"; the legacy `hive-deck` slug is migration-only and must never be written.
-- Code comments and doc comments are English; UI copy is bilingual via `tr`; README and `docs/` are Chinese. Keep that split.
-- Tokio runs only on `crate::runtime::runtime()`. A GPUI `cx.spawn`/`cx.spawn_in` future is driven by GPUI's executor and has **no Tokio reactor**, so `tokio::time`, `tokio::join!` over timers or `tokio::spawn` there panics with "there is no reactor running" — and a panic on that executor is non-unwinding, so it aborts the whole app. Run remote work in `runtime::runtime().spawn(...)` and send the result back through an `async_channel` to the GPUI future, as the split and pane-workspace paths do.
-- Filesystem APIs accept only workspace-relative paths; containment is checked with canonicalized paths, not string prefixes. `cob-git` rejects drive-absolute paths, ADS (`a:b`) and `..` lexically, then canonicalizes the deepest existing ancestor of every read/write path so a symlinked component cannot escape the work tree. Git uses argv (never a shell), pathspecs over stdin and strict revision/branch validation. Hunk operations take a `FileDiff` plus a hunk index, and `GitHunk` operations use the path/side captured at parse time, so a hunk cannot be applied to another diff. Secrets (SSH password, key passphrase and OneKey password) are stored as `cob-secret::Ciphertext` (DPAPI on Windows only), a type that cannot be built from plaintext, and must never be logged or echoed. Signing certificates (`*.pfx`, `*.cer`, `certs/`) are ignored by Git; never commit a private key.
-- Keyboard ownership is centralised in `CobDeckApp::modal_is_open` (`app/panes.rs`): every dialog/popup/menu must be listed there, because both the FILES key handling and the global shortcut dispatch are gated on it. Application shortcuts, including single chords and two-step prefixes, come only from `AppSettings::shortcuts`; the default palette chord is `Ctrl+Shift+P`. A focused terminal leaves unchanged bare `Ctrl+letter` defaults to readline, but an explicitly customized app binding takes precedence.
-- One quoting rule: `cob_session::posix_quote` (the app's `shq` delegates to it). Do not hand-roll quoting for remote commands; `git -C`, grep and `cd` all go through it.
-- Dock commands have one entry point: `toggle_dock_tab` / `show_dock_tab` / `toggle_dock_visible` in `app/dock.rs`. The rail buttons, the command palette and the shortcut must call these instead of assigning `show_dock`/`dock_tab` directly.
-- The SSH entry is the workspace header's `+` menu, the workspace list's blank-area right-click, and the command palette. SSH has no application shortcut. The rail has **no** SSH button and its remote dot was deleted on 2026-11-18 (`design/ssh-entry/`); the rail bottom is `⚙ 设置` only. Do not reintroduce a separate SSH button, and do not change the add-workspace dialog or the SSH picker content when touching these entries.
-- The GIT panel row model (`GitPanelRow`) carries its `GitFile`, its section's ordered path list and the drag payload as `Rc`s; `app/scm.rs` must not re-scan `git_status.files`, re-clone a section's path list or collect the selection per painted row. Selection changes bump `git_rows_revision` because the drag payload is part of the model. `ScmViewState::is_selected` is O(1) through the per-section membership index maintained by `Selection`; add no second selection container. A file row builds its action buttons only when it is the hovered row (`git_hovered_row`: list bounds from prepaint + scroll offset + the uniform row height), and the fixed-width action slot keeps the name column stable.
-- Search walks are cooperative: `cob_fs::Cancellation` is passed into `LocalFs::find_with_timeout_cancelled` / `cob_search::search_cancellable`, and a query change (or a closed SEARCH panel) cancels the running walk before the next one is debounced. The palette's `?term` content search has the same 180 ms debounce and cancellation; ordinary quick-open stays immediate. A remote `grep` cannot be interrupted — its output is discarded when the flag is set.
-- Per-frame models are cached by a revision counter, never rebuilt on every paint: the SEARCH panel groups hits into `SearchRowsCache` (keyed by `FileSearchState::view_revision`, bumped when the results or `collapsed_files` change), the Markdown preview is rendered by `gpui_base::text::TextView` (KIT-1 — parsing, virtualization and selection live in the component; `markdown.rs` only enforces the 512 KiB cap, maps `ThemeSnapshot` onto `TextViewStyle`, colours fenced code through `syntax::scan_line` with a highlighter cached per `theme.revision` because `TextView` re-highlights every block whenever the closure's `Arc` changes, and rewrites `![alt](url)` outside code: a local image that canonicalizes inside the workspace is kept and loaded through `TextView::image_source`, while remote/HTTP/data or escaping paths become alt text), and the diff list caches `Vec<DiffListRow>` against `DiffView::rows_revision` (bumped by `update_working_text` and gap toggles). A new input that changes one of these models must bump the matching revision, or the UI paints stale rows. The multi-line `TextField` follows the same rule: `shaped_lines` caches the wrapped `ShapedLine`s under `(value_revision, width, font, colour)`, and every mutation of `value` must go through `touch()`.
-- GPUI drag-move listeners (`InteractiveElement::on_drag_move`, which goes through `window.on_mouse_event`) fire for **every element registered in the last painted frame**, not only the element under the pointer. Each handler must gate on `event.bounds.contains(&event.position)` (that is why sidebar/tab rows compare their own bounds), and any "clear another row's preview" branch needs the same guard: an unconditional clear runs from every other row and wipes the hovered row's insertion line in the same frame.
-- Dialog and menu bodies are rebuilt on every frame while they are open, so their data is prepared once: `Connections::sorted_sessions` caches the most-recently-used SSH rows (including labels), and context-menu actions share their selection through an `Rc` and clone only inside the click handler.
-- Render paths borrow: `active_file()` and `active_remote_ref()` return references, and `git_file_row`/`editor_line_element` take them as such. Cloning an `OpenFile` copies its buffer **and** up to 100 undo snapshots of it; cloning an `RemoteFs` allocates a root and an excludes list. Do that only in action handlers.
-- Remote images are decoded from temp copies under `%TEMP%/<slug>-remote/`; go through `image_cache::dir()` for the path, and `image_cache::prune` (run at startup) keeps the directory bounded. The copies are content-addressed and never reused once their tab closes.
-- Windows DPI: the app enables PerMonitorV2 and uses **logical pixels**; do not divide layout sizes by `scale_factor()`. The titlebar logo is deliberately a PNG because GPUI 0.2.2's embedded-SVG path rendered the accent color wrong (still a PNG after the gpui-fast switch until that path is re-checked).
-- `profile.release` sets `debug-assertions = false` so GPUI compiles its HLSL at build time and embeds the bytecode in the exe; runtime never reads `shaders.hlsl` from the build machine's Cargo registry. `scripts/env.ps1` supplies `fxc.exe` (a real SDK one if present, otherwise the minimal `scripts/fxc-shim.rs` shim over `d3dcompiler_47.dll`), so a release build needs no Windows SDK. Do not turn assertions back on: it would silently restore the registry-path dependency that broke portable releases.
-- `apps/desktop/build.rs` embeds the Windows icon from `resources/cobdeck.rc` at resource id 1 (GPUI loads that id).
-- `.cargo/config.toml` links the Windows GNU target with `rust-lld`; `rust-toolchain.toml` pins stable, workspace edition is 2024 and MSRV 1.90.
-- The root `package.json` only installs `bmad-method` (documentation/process tooling). `npm` is not part of building or running CobDeck.
-- Git history uses conventional-ish subjects (`feat:`, `refactor!:`), sometimes with Chinese bodies.
+Real-window checks require an interactive desktop. Use `scripts/ui.ps1` to
+drive Win32 input and capture screenshots, and `scripts/smoke.ps1` for the v1
+startup/palette smoke pass. Set `COBDECK_FRAME_BUDGET=1` and
+`RUST_LOG=cobdeck=debug` when collecting frame-budget lines.
 
 ## Where to read more
 
-- `README.md` — project overview, quick start and links to the detailed docs.
-- `docs/USAGE.md` — complete feature list and keyboard/mouse behavior.
-- `docs/BUILD.md` — Windows/Linux/macOS prerequisites, scripts, tests, signing and release caveats.
-- `docs/GPUI-FAST.md` — why master runs on gpui-fast 0.1.19 instead of the official GPUI, what was verified, the API adaptation, the `backup/gpui-official` rollback branch and its `archive/gpui-official-2026-11-25` tag, and how to roll back.
-- `docs/1.0-REFACTOR.md` — 1.0 refactor plan: component mapping, phases P1–P7, per-phase and global acceptance criteria, risks and rollback.
-- `docs/GPUI-KIT.md` — KIT-1 landed 2026-11-29: the Markdown preview renders through `gpui_base::text::TextView` (0.11.0, `default-features = false, features = ["gpui-fast"]`, so it links our `gpui-fast 0.1.19`). The document records that `gpui-base` pulls `gpui-pre 0.3.14` as a build-only extra engine, that its `windows-manifest-provided-by-host` feature stops `gpui-fast` embedding GPUI's manifest (the linked `gpui-pre` still embeds the same PerMonitorV2/comctl32-v6 manifest, so the exe keeps one), and why diff, dock/layout, list rows and the text field stay ours.
-- `docs/LIMITATIONS.md` — the full list of known limitations and unimplemented items.
-- `docs/PRD.md` — the original product requirements (copied verbatim).
-- `docs/PRODUCT.md` — confirmed product intent, the native+SSH architecture decision, PRD mapping and the guardrails future refactors must preserve.
-- `docs/ARCHITECTURE.md` — crate boundaries, session data flow, resize ordering, SSH, remote window model, thread model.
-- `docs/THEMING.md` — theme/display isolation design and phased TODO: token model, runtime theme packs, `cob-theme` crate, model color removal, metrics guardrails.
-- `docs/RESIZE.md` — why the single-actor design replaced snapshot replay, with the regression-test evidence.
-- `docs/MIGRATION.md` — Web→native capability map and the invariants inherited from the old implementation (layout, session metadata, agent heuristics, file/Git safety rules).
-- `docs/AGENT-STATUS.md` — process attribution, SSH remote probing, screen manifests, status judgment order and coverage matrix.
-- `docs/AGENT-OSC7501.md` — **planned, not implemented**: aligning the OSC 7501 parser with Program Status Protocol rev 0.4 (records by id, kinds, progress, query reply, OSC 9;4), the ELYTerminal comparison and the P0–P2 implementation plan.
-- `docs/VSCODE-PARITY.md` — Explorer / editor / search / SCM alignment design, phase plan and REA evidence.
-- `docs/VSCODE-PARITY-TODO.md` — remaining Explorer / SCM / search / editor work plus terminal quality (P8), prioritized.
-- `docs/LIBGHOSTTY-VT.md` — libghostty-vt 换核的评估与实测；`docs/LIBGHOSTTY-VT-TODO.md` — 待验证与未完成清单（libghostty-vt 是唯一内核）。
-- `docs/CODE-REVIEW-2026-11-01.md` — the 2026-11-01 review, the per-finding verdicts and fix status, and §9.7's done/todo overview (encapsulation Phase 3, performance backlog, remaining P1 IDs). Update it when picking up one of those items.
-- `docs/PERF-AUDIT-2026-11-10.md` — software-render (WARP) cost audit with per-finding IDs and status; `docs/PERF-NO-GPU-2026-11-12.md` — measured frame-cost fixes and the splitter-drag attribution; `docs/PERF-VERIFY.md` — the manual visual-verification checklist (use `COBDECK_FORCE_SOFTWARE=1`).
-- `docs/SSH-CONNECTION-REUSE.md` — **proposal only, not implemented**: one re-connectable transport per remote window instead of one full SSH connection per shell pane. The current code still builds a connection per tab/split, and that shape is what keeps `probe_agent`/`probe_shell_cwd` correct.
-- VS Code parity is a means, not the product goal: when a parity refactor would change the agent-centric remote workflow in `docs/PRODUCT.md`, stop and preserve the product intent.
+- `apps/desktop/README.md`: implemented behavior, structure, and validation
+  history.
+- `docs/1.0-REFACTOR.md`: migration phases and acceptance criteria.
+- `docs/BUILD.md`: toolchain, build, packaging, signing, and platform notes.
+- `docs/ARCHITECTURE.md`: crate boundaries and session data flow.
+- `docs/GPUI-KIT.md`: component ownership and gpui-kit integration.
+- `docs/USAGE.md` / `docs/LIMITATIONS.md`: user behavior and known gaps.
+- `docs/AGENT-STATUS.md` / `docs/AGENT-MANIFESTS.md`: agent detection.
+- `docs/RESIZE.md`: ordered resize/reflow contract and regression evidence.

@@ -1,6 +1,6 @@
 # gpui-kit 复用评估
 
-更新于 2026-12-03。**KIT-1 已落地**：`gpui-base 0.11.0` 已接入，Markdown 预览改由 `TextView` 渲染；KIT-2/KIT-3 仍是计划；KIT-5 的 1.0 第一版、P1 编辑器闭环与 P2 DockArea/分屏已在 `apps/desktop-v1` 落地。状态约定沿用 [REQUIREMENTS-2026-11-27.md](REQUIREMENTS-2026-11-27.md)：`待确认` / `待办` / `进行中` / `已完成` / `不实施` / `待讨论`。
+更新于 2026-12-03。**KIT-1 已落地**：`gpui-base 0.11.0` 已接入，Markdown 预览改由 `TextView` 渲染；KIT-2/KIT-3 仍是计划；KIT-5 的 1.0 第一版、P1 编辑器闭环与 P2 DockArea/分屏已在 `apps/desktop` 落地。状态约定沿用 [REQUIREMENTS-2026-11-27.md](REQUIREMENTS-2026-11-27.md)：`待确认` / `待办` / `进行中` / `已完成` / `不实施` / `待讨论`。
 
 结论先行：
 
@@ -8,7 +8,7 @@
 - **编辑器语法高亮已有扫描器实现**（ED-4，2026-11-28）；跨行状态或 LSP 成为瓶颈时，再只借 highlighter（KIT-2），不动 buffer / undo / cursor。
 - **编辑器整体迁移可做但属于立项评估**（KIT-3），换的是模型，不是控件。
 - **diff、dock/layout、FILES/SCM/SEARCH 行、文本框不替换**（KIT-4，0.x 现状）。
-- **1.0 方向（KIT-5，第一版、P1 与 P2 已实现）**：用户 2026-12-01 提出 1.0 版本 UI 层全面改用 gpui-kit 现有组件；2026-12-02 在 `feat/1.0-gpui-kit` 落地 `apps/desktop-v1`，是真实本地终端工作区，不再是 mock demo（见 KIT-5-v1）；2026-12-03 完成 P1 编辑器闭环与 P2 DockArea/终端分屏（见 KIT-5-v1-P1、KIT-5-v1-P2）。
+- **1.0 方向（KIT-5，第一版、P1 与 P2 已实现）**：用户 2026-12-01 提出 1.0 版本 UI 层全面改用 gpui-kit 现有组件；2026-12-02 在 `feat/1.0-gpui-kit` 落地 `apps/desktop`，是真实本地终端工作区，不再是 mock demo（见 KIT-5-v1）；2026-12-03 完成 P1 编辑器闭环与 P2 DockArea/终端分屏（见 KIT-5-v1-P1、KIT-5-v1-P2）。
 
 ## 一、当前状况
 
@@ -126,16 +126,16 @@
 
 ### KIT-5-v1 第一版 CobDeck（已完成，2026-12-02）
 
-- **状态**：已完成第一版。分支 `feat/1.0-gpui-kit` 新增 `apps/desktop-v1`（二进制 `cobdeck-v1`），是一个**真实可用**的本地终端工作区，不再是 mock demo；`apps/kit-demo` 保留作纯视觉对照。
+- **状态**：已完成第一版。分支 `feat/1.0-gpui-kit` 新增 `apps/desktop`（二进制 `cobdeck`），是一个**真实可用**的本地终端工作区，不再是 mock demo；`apps/kit-demo` 保留作纯视觉对照。
 - **复用**：`cob-term-core` / `cob-session` 提供真实 PTY 与不可变帧；`cob-fs` 提供文件树与文件名搜索；`cob-git` 提供状态；`cob-workspace` 提供工作区列表与持久化；`cob-persist` 负责原子写。
 - **共享渲染器**：把 `apps/desktop/src/ui/terminal.rs` 提取为独立渲染模块，现由 `crates/cob-term-gpui` 持有（依赖 `cob-term-core` + `gpui-fast`，不含 0.x 的 app 状态）。0.x 的 `ui::terminal` 改为重导出，1.0 的 `TerminalPane` 直接使用同一个 `TerminalElement`；终端绘制只有一份实现。
 - **第一版覆盖**：真实本地终端标签、IME 提交与 Ctrl+Shift+V 粘贴、窗口缩放 reflow；本地工作区新建/切换；FILES 懒加载树；SEARCH 文件名模糊查找（后台线程 + 代际取消）；GIT 状态与“暂存全部”；基于 gpui-kit `Editor` 的只读文件标签；命令面板；设置（深浅主题、终端/界面字号）；状态栏；七组快捷键。
 - **ui 组件**：`TitleBar`、`Sidebar` 系列、`TabBar`/`Tab`、`Tree`/`TreeState`、`ListItem`、`Input`/`InputState`、`Editor`/`EditorState`、`Button`、`Settings`/`SettingField`、`StatusBar`，全部来自 `gpui-kit 0.11`；图标使用 `AllAssets`。
 - **文件查看**：不再手写只读列表，改用 gpui-kit 的 `Editor` / `EditorState`（只读模式），行号、软换行、选区、查找与右键菜单由组件提供；`gpui-kit` 启用 `syntect` feature，≤64 KiB 的文件有语法着色。可编辑 + 保存/脏标记/etag 冲突/关闭保护仍属于后续阶段。
 - **已知限制（已在 P1 复核推翻）**：当时判断 gpui-kit 的 syntect 后端对 >64 KiB 文档走后台解析、只读编辑器不会在解析完成后重排着色。P1 实测 256 KB 文件有完整着色，后台解析完成后的 `notify` 会触发重绘（见 KIT-5-v1-P1）。
-- **状态目录**：0.2.0 默认写 EXE 旁的 `.cobdeck`（`COBDECK_V1_STATE_DIR` / `COBDECK_STATE_DIR` 可覆盖，`scripts/dev.ps1` 默认写 `target\debug\.cobdeck`）；启动时由独立兼容模块一次性导入 0.1 的工作区与终端布局。
+- **状态目录**：0.2.0 默认写 EXE 旁的 `.cobdeck`（`COBDECK_STATE_DIR` / `COBDECK_STATE_DIR` 可覆盖，`scripts/dev.ps1` 默认写 `target\debug\.cobdeck`）；启动时由独立兼容模块一次性导入 0.1 的工作区与终端布局。
 - **实测**：真实窗口中终端执行 `echo abc123` 正确回显；FILES 展开真实目录并列出子项；点击文件打开只读标签（已打开 `Cargo.lock`、`Cargo.toml`、`CLAUDE.md`）；GIT 显示真实分支与改动数。截图见 `target\v1-state`。
-- **第一版边界**：无 SSH/远程、无分屏与 `cob-layout`、无可编辑编辑器/diff、无内容搜索、无 Git 提交输入、无工作区删除/分组、无标签与会话持久化、无终端选区/鼠标上报/滚动条、无毛玻璃、无中英文切换。逐项见 `apps/desktop-v1/README.md`。
+- **第一版边界**：无 SSH/远程、无分屏与 `cob-layout`、无可编辑编辑器/diff、无内容搜索、无 Git 提交输入、无工作区删除/分组、无标签与会话持久化、无终端选区/鼠标上报/滚动条、无毛玻璃、无中英文切换。逐项见 `apps/desktop/README.md`。
 - **运行**：`.\scripts\dev.ps1`（`-Release` / `-NoBuild` / `-Watch` / `-Alacritty`）。
 - **后续计划**：阶段、组件对照、待办与验收标准见 [1.0-REFACTOR.md](1.0-REFACTOR.md)。
 
@@ -148,7 +148,7 @@
   3. `WindowExt::open_dialog` + `DialogFooter` 可做三按钮确认；对话框 builder 会重跑，必须捕获已存在的实体/Sender，不能在里面 `cx.new`。
   4. **`KeyBinding` 上下文坑**：第三个参数是 predicate，语法为 `Input && mode == editor`；直接写元素上下文 `key_context("Input mode=editor")` 会在 `bind_keys` 启动时 panic（`unexpected character 'm'`）。
   5. `syntect` >64 KiB：后台解析完成会调用 `apply_highlighter_fold_candidates` 并 `cx.notify()`，编辑器重绘后着色；256 KB 文件 250 ms 内可见颜色，首帧日志 1 ms。
-- **验收**：`cargo check --workspace`、`cargo fmt --all --check`、`cobdeck-v1` clippy 无警告、`cargo test -p cobdeck-v1` 7 项、`cargo test -p cob-fs` 53 项、`check-layers` 全部通过；明暗两套真实窗口截图见 `target\v1-p1`。
+- **验收**：`cargo check --workspace`、`cargo fmt --all --check`、`cobdeck` clippy 无警告、`cargo test -p cobdeck` 7 项、`cargo test -p cob-fs` 53 项、`check-layers` 全部通过；明暗两套真实窗口截图见 `target\v1-p1`。
 - **仍未覆盖**：热退备份、远端编辑器保存（P4）；原生窗口关闭的脏缓冲保护已于 2026-12-04 补齐。
 
 ### KIT-5-v1-P2 DockArea 与终端分屏（已实现，2026-12-03）
@@ -159,7 +159,7 @@
   2. Dock 面板不能在自己的 `render` 中 `WeakEntity::update` 根 shell；gpui-fast 会报 `cannot update DeckApp while it is already being updated`。1.0 改为面板持有工作区快照，用户输入事件才回调根实体。
   3. 终端正文点击也不能在子实体事件链中同步激活父 shell；改为 `PaneEvent::Activated` 后用 `window.defer` 更新 active pane。分隔条 mouse-up 直接使用 listener 的 `this`，禁止在 `cx.listener` 内再 `WeakEntity::update` 同一实体。
   4. `cob-layout` 的分屏新增固定把 pane 加成 second；左/上分屏通过 split 后交换实现，复用现有比例、交换和序列化测试。
-- **验收**：`cargo test -p cobdeck-v1` 12 项、`cargo check -p cobdeck-v1`、`cargo clippy -p cobdeck-v1 --no-deps -- -D warnings`、`check-layers.ps1` 通过；真实窗口截图验证 DockArea、右分屏与同状态目录重启恢复。最终点击修复后的连续窗口回归待补。
+- **验收**：`cargo test -p cobdeck` 12 项、`cargo check -p cobdeck`、`cargo clippy -p cobdeck --no-deps -- -D warnings`、`check-layers.ps1` 通过；真实窗口截图验证 DockArea、右分屏与同状态目录重启恢复。最终点击修复后的连续窗口回归待补。
 - **数据边界**：`layouts.json` schema v1 与 `workspaces.json` 分离；布局损坏只回退布局，不清工作区列表。
 
 ### KIT-5-v1-P6 Agent 状态面与标签右键（进行中，2026-12-04）

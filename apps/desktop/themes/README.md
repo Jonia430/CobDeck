@@ -1,6 +1,6 @@
 # 1.0 主题包
 
-每个 `*.json` 是一个内置主题，`apps/desktop-v1/build.rs` 在构建时把它们全部嵌入，
+每个 `*.json` 是一个内置主题，`apps/desktop/build.rs` 在构建时把它们全部嵌入，
 因此**新增主题只需要加一个数据文件**，不用改代码。解析、校验和应用在
 `src/theme.rs`。
 

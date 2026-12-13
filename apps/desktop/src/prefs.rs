@@ -1,10 +1,10 @@
 //! Persisted 1.0 preferences and the state directory.
 //!
-//! 0.2.0 keeps all CobDeck data in `.cobdeck` beside the executable, the same
-//! portable location 0.1 used. The one-way compatibility import in
+//! CobDeck keeps all data in `.cobdeck` beside the executable. The one-way
+//! compatibility import in
 //! [`crate::legacy_migration`] runs before these files are loaded.
-//! `COBDECK_V1_STATE_DIR` and the shared `COBDECK_STATE_DIR` override the
-//! location for tests and portable runs.
+//! `COBDECK_STATE_DIR` overrides the location for tests and portable runs.
+//! `COBDECK_V1_STATE_DIR` remains a compatibility alias.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,16 +18,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::updates::UpdateSource;
 
-/// Environment override for the 1.0 state directory.
-pub const STATE_DIR_ENV: &str = "COBDECK_V1_STATE_DIR";
+/// Environment override for the application state directory.
+pub const STATE_DIR_ENV: &str = cob_brand::STATE_DIR_ENV;
+const LEGACY_STATE_DIR_ENV: &str = "COBDECK_V1_STATE_DIR";
 
 pub fn state_dir() -> PathBuf {
     static RESOLVED: OnceLock<PathBuf> = OnceLock::new();
     RESOLVED
         .get_or_init(|| {
             resolve_state_dir(
-                std::env::var_os(STATE_DIR_ENV)
-                    .or_else(|| std::env::var_os(cob_brand::STATE_DIR_ENV)),
+                std::env::var_os(STATE_DIR_ENV).or_else(|| std::env::var_os(LEGACY_STATE_DIR_ENV)),
                 std::env::current_exe()
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_path_buf)),
@@ -977,7 +977,7 @@ mod tests {
     #[test]
     fn portable_state_lives_in_a_dot_cobdeck_beside_the_executable() {
         let root = std::env::temp_dir().join(format!(
-            "cobdeck-v1-state-dir-{}-{}",
+            "cobdeck-state-dir-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -999,7 +999,7 @@ mod tests {
     #[test]
     fn an_explicit_state_dir_override_wins() {
         let root = std::env::temp_dir().join(format!(
-            "cobdeck-v1-state-override-{}-{}",
+            "cobdeck-state-override-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -1,627 +1,537 @@
-//! Theme files and the process-wide active palette.
+//! Theme packages for the 1.0 shell.
 //!
-//! The theme data itself lives in `cob-theme` (display data, no `gpui`); this
-//! module is the render-side adapter: it keeps the active snapshot for the
-//! process and turns RGB values into GPUI colours. Every painted colour in the
-//! application comes from a [`ThemeSnapshot`], so a theme switch repaints the
-//! whole shell — panels, editor, dialogs and the terminal ANSI palette —
-//! without restarting anything. Models that outlive a frame hold a
-//! [`cob_theme::Tone`] and resolve it here at paint time.
+//! One JSON file per theme under `themes/`; `build.rs` embeds every file, so a
+//! new built-in theme is a data-only change. A package carries two halves that
+//! must stay together:
+//!
+//! * `chrome` is a gpui-kit `ThemeConfig`, which styles the whole component
+//!   library (title bar, sidebar, tabs, dialogs, lists, inputs);
+//! * `terminal` is the terminal's own palette: the 16 ANSI colours plus the
+//!   foreground, background, cursor and selection, none of which gpui-kit has
+//!   a concept of.
+//!
+//! `Prefs.theme` stores the package id. Only data decides what a theme looks
+//! like, and switching themes goes through [`ThemePackage::apply`], the one
+//! place that pushes a package into the gpui-kit global.
 
-use std::ops::Deref;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
 
-use cob_term_core::Palette as TerminalPalette;
-use gpui::Rgba;
+use cob_term_core::{Palette, Rgb};
+use gpui_kit::component::highlighter::HighlightTheme;
+use gpui_kit::component::{Colorize as _, Theme, ThemeConfig, ThemeMode};
+use gpui_kit::{App, Hsla, SharedString, px};
+use serde::Deserialize;
 
-pub use cob_theme::{
-    Material, MotionEasing, MotionSpec, Scheme, SyntaxColors, SyntaxToken, ThemeError, ThemeId,
-    ThemeWarning, Tone, UiMetrics, UiPalette, mix, tone_color,
-};
+include!(concat!(env!("OUT_DIR"), "/themes_generated.rs"));
 
-/// One immutable application of a theme: everything a paint needs, taken
-/// together. Render code reads it instead of the process-wide accessors, so a
-/// frame can never mix colours from two themes and a window can be painted
-/// deterministically in a test. `revision` changes on every apply, so a cached
-/// model can compare it instead of holding a colour.
+/// The theme a fresh install opens with. It must be one of the built-ins.
+pub const DEFAULT_THEME_ID: &str = "dawn";
+
+/// Parsed built-in packages, ordered by their data's `order` field.
+static CATALOG: LazyLock<Vec<ThemePackage>> = LazyLock::new(|| {
+    let mut themes = Vec::new();
+    for source in BUILTIN_THEME_SOURCES {
+        match ThemePackage::parse(source) {
+            Ok(theme) => {
+                if themes
+                    .iter()
+                    .any(|known: &ThemePackage| known.id == theme.id)
+                {
+                    log::error!("1.0 theme: duplicate id {:?} ignored", theme.id);
+                } else {
+                    themes.push(theme);
+                }
+            }
+            Err(error) => log::error!("1.0 theme: {error}"),
+        }
+    }
+    themes.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+    if !themes.iter().any(|theme| theme.id == DEFAULT_THEME_ID) {
+        log::error!("1.0 theme: default {DEFAULT_THEME_ID:?} is missing");
+    }
+    themes
+});
+
+/// A theme's terminal colours, already validated and converted from the JSON
+/// strings so painting never parses hex.
+#[derive(Clone, Copy, Debug)]
+struct TerminalColors {
+    ansi: [u32; 16],
+    foreground: u32,
+    background: u32,
+    cursor: u32,
+    dim_foreground: u32,
+    dim_background: u32,
+    selection: u32,
+}
+
+/// One built-in theme package.
 #[derive(Clone, Debug)]
-pub struct ThemeSnapshot {
-    pub revision: u64,
-    /// The resolved theme (id, name, metrics, syntax, palette).
-    pub data: Arc<cob_theme::ThemeData>,
-    /// The window-material alpha the window that derived this snapshot paints
-    /// with, or `None` when its window is solid. The backdrop result is per
-    /// window (and so is the opacity setting), while the theme data is not, so
-    /// this field is per-window: state fills read it to tint the glass instead
-    /// of painting opaque slabs over it. `data` and `revision` stay shared, so
-    /// caches keyed on the revision are unaffected.
-    glass: Option<u8>,
-    /// Whether the selection highlight this window paints sits on an opaque
-    /// plane (no frosted editor surface, or the window is not blurred). Like
-    /// `glass`, this is per-window state derived from the material in effect;
-    /// the theme's own fill is strengthened on an opaque plane, where nothing
-    /// separates the selection from the background behind it.
-    selection_opaque: bool,
+pub struct ThemePackage {
+    /// Stable identifier persisted in `prefs.json`.
+    pub id: String,
+    /// English display name.
+    pub name: String,
+    /// Chinese display name; empty falls back to [`Self::name`].
+    pub name_zh: String,
+    /// Catalog order: lower comes first in the settings list and the cycle.
+    pub order: i32,
+    /// Optional colour for FILES tree icons. A very bright `primary` (a neon
+    /// lime, say) reads as glare at 14 px, so a package may pin a calmer
+    /// accent; without one the icons follow `primary`.
+    icon: Option<u32>,
+    chrome: ThemeConfig,
+    terminal: TerminalColors,
 }
 
-impl ThemeSnapshot {
-    pub(crate) fn new(data: cob_theme::ThemeData) -> Self {
-        let revision = LAST_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
-        Self {
-            revision,
-            data: Arc::new(data),
-            glass: None,
-            selection_opaque: false,
-        }
-    }
+#[derive(Debug, Deserialize)]
+struct RawTheme {
+    id: String,
+    name: String,
+    #[serde(default)]
+    name_zh: String,
+    #[serde(default)]
+    order: i32,
+    #[serde(default)]
+    icon: Option<String>,
+    chrome: ThemeConfig,
+    terminal: RawTerminal,
+}
 
-    /// The alpha of the window material this snapshot's window paints with;
-    /// `None` when the window is solid (setting off, theme without
-    /// `[material]`, 100% opacity or a platform backdrop that failed).
-    pub fn glass(&self) -> Option<u8> {
-        self.glass
-    }
+#[derive(Debug, Deserialize)]
+struct RawTerminal {
+    ansi: [String; 16],
+    foreground: String,
+    background: String,
+    cursor: String,
+    dim_foreground: String,
+    #[serde(default)]
+    dim_background: Option<String>,
+    selection: String,
+}
 
-    /// The same theme recorded for a window whose material is (or is not)
-    /// active, together with whether text selection sits on an opaque plane.
-    /// Both are per-window: the theme data is shared and the revision is kept,
-    /// so this is a per-window view, not a second theme. Re-deriving with the
-    /// same state returns the snapshot itself, so the render path can call it
-    /// every frame.
-    pub fn with_material(self: &Arc<Self>, glass: Option<u8>, selection_opaque: bool) -> Arc<Self> {
-        if self.glass == glass && self.selection_opaque == selection_opaque {
-            return self.clone();
+impl ThemePackage {
+    fn parse(source: &str) -> Result<Self, String> {
+        let raw: RawTheme = serde_json::from_str(source).map_err(|error| error.to_string())?;
+        let id = raw.id.trim().to_string();
+        if id.is_empty() {
+            return Err("theme id is empty".to_string());
         }
-        Arc::new(Self {
-            revision: self.revision,
-            data: self.data.clone(),
-            glass,
-            selection_opaque,
+        if raw.name.trim().is_empty() {
+            return Err(format!("theme {id}: name is empty"));
+        }
+        let mut ansi = [0u32; 16];
+        for (slot, value) in ansi.iter_mut().zip(raw.terminal.ansi.iter()) {
+            *slot = parse_hex(value)
+                .ok_or_else(|| format!("theme {id}: invalid ANSI colour {value:?}"))?;
+        }
+        let parse = |field: &str, value: &str| {
+            parse_hex(value).ok_or_else(|| format!("theme {id}: invalid {field} colour {value:?}"))
+        };
+        let background = parse("terminal background", &raw.terminal.background)?;
+        let terminal = TerminalColors {
+            ansi,
+            foreground: parse("terminal foreground", &raw.terminal.foreground)?,
+            background,
+            cursor: parse("terminal cursor", &raw.terminal.cursor)?,
+            dim_foreground: parse("terminal dim foreground", &raw.terminal.dim_foreground)?,
+            dim_background: match &raw.terminal.dim_background {
+                Some(value) => parse("terminal dim background", value)?,
+                None => background,
+            },
+            selection: parse("terminal selection", &raw.terminal.selection)?,
+        };
+        let mut chrome = raw.chrome;
+        if chrome.name.trim().is_empty() {
+            chrome.name = raw.name.clone().into();
+        }
+        let icon = raw
+            .icon
+            .as_deref()
+            .map(|value| parse("icon", value))
+            .transpose()?;
+        Ok(Self {
+            id,
+            name: raw.name,
+            name_zh: raw.name_zh,
+            order: raw.order,
+            icon,
+            chrome,
+            terminal,
         })
     }
 
-    /// The text-selection fill for this window's content surface. An opaque
-    /// plane gets a stronger fill, because nothing translucent separates the
-    /// selection from the background behind it.
-    pub fn selection(&self) -> u32 {
-        self.data.palette.selection_fill(!self.selection_opaque)
+    pub fn mode(&self) -> ThemeMode {
+        self.chrome.mode
     }
 
-    /// The ANSI palette the terminal actor resolves cells with.
-    pub fn terminal(&self) -> TerminalPalette {
-        self.data.palette.terminal.clone()
+    pub fn is_dark(&self) -> bool {
+        self.mode().is_dark()
     }
 
-    /// The RGB a semantic [`Tone`] paints with in this snapshot.
-    pub fn tone(&self, tone: Tone) -> u32 {
-        tone_color(&self.data.palette, tone)
-    }
-
-    /// The resolved syntax colours (Markdown code blocks, diff text).
-    pub fn syntax(&self) -> &SyntaxColors {
-        &self.data.syntax
-    }
-
-    /// Radii, paddings and scrollbar width. Read together with the palette so
-    /// a frame never mixes metrics from two themes.
-    pub fn metrics(&self) -> &UiMetrics {
-        &self.data.metrics
-    }
-
-    /// The theme's motion policy. The render layer may still turn transitions
-    /// off (operating-system reduced motion, frame-budget gate); this is only
-    /// what the theme asks for.
-    pub fn motion(&self) -> MotionSpec {
-        self.data.motion
-    }
-
-    /// The window material the theme asks for, if any. `None` is a solid
-    /// window; the app setting can still force solid even when this is set.
-    pub fn material(&self) -> Option<Material> {
-        self.data.material
-    }
-
-    /// The chrome opacity as a byte, for `translucent`. `None` when the theme
-    /// does not request a material. `opacity` is the user's per-machine
-    /// override (`settings.window_opacity`); `None` follows the theme.
-    pub fn window_alpha_with(&self, opacity: Option<f32>) -> Option<u8> {
-        self.data.material.map(|material| {
-            let fraction = opacity.unwrap_or(material.window_alpha);
-            (fraction.clamp(0.0, 1.0) * 255.0).round() as u8
-        })
-    }
-
-    /// The chrome opacity the theme asks for, without a user override.
-    pub fn window_alpha(&self) -> Option<u8> {
-        self.window_alpha_with(None)
-    }
-
-    /// A shadow colour derived from the theme background, so an elevation can
-    /// never be a hard-coded black that vanishes on a light theme.
-    pub fn shadow(&self, alpha: u8) -> Rgba {
-        with_alpha(mix(self.data.palette.bg, 0x000000, 0.72), alpha)
-    }
-
-    /// A palette colour with an explicit opacity. Used for translucent
-    /// floating surfaces (`panel` at 95%).
-    pub fn translucent(&self, hex: u32, alpha: u8) -> Rgba {
-        with_alpha(hex, alpha)
-    }
-
-    /// The font family the theme asks for, if any. The app resolves it against
-    /// the text system and falls back to the bundled Nerd Font.
-    pub fn font_family(&self) -> Option<&str> {
-        self.data.font_family.as_deref()
-    }
-
-    /// A theme-owned overlay colour at an explicit opacity.
-    pub fn overlay_at(&self, alpha: u8) -> Rgba {
-        with_alpha(self.data.palette.overlay, alpha)
-    }
-
-    /// The modal scrim: the window background at 80% opacity.
-    pub fn overlay(&self) -> Rgba {
-        self.overlay_at(0xcc)
-    }
-}
-
-/// Field access (`theme.accent`) reads the UI palette directly.
-impl Deref for ThemeSnapshot {
-    type Target = UiPalette;
-
-    fn deref(&self) -> &Self::Target {
-        &self.data.palette
-    }
-}
-
-struct ActiveTheme {
-    snapshot: Arc<ThemeSnapshot>,
-}
-
-static LAST_REVISION: AtomicU64 = AtomicU64::new(0);
-
-/// Per-machine corner-radius override (logical pixels), or `None` to follow
-/// the theme. Only the two radius metrics change; the rest of the theme's
-/// metrics stay as declared.
-static RADIUS_OVERRIDE: LazyLock<RwLock<Option<f32>>> = LazyLock::new(|| RwLock::new(None));
-
-fn radius_override() -> Option<f32> {
-    *RADIUS_OVERRIDE
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Apply the user's override directly to both radius tokens. The setting is
-/// deliberately not proportional: Dusk's declared 7 px / 12 px scale made
-/// compact and dialog buttons differ even after the user chose one value.
-fn apply_radius_override(data: &mut cob_theme::ThemeData) {
-    apply_radius_metrics(data, radius_override());
-}
-
-fn apply_radius_metrics(data: &mut cob_theme::ThemeData, override_radius: Option<f32>) {
-    let Some(radius) = override_radius else {
-        return;
-    };
-    data.metrics.radius_sm = radius;
-    data.metrics.radius_md = radius;
-}
-
-static ACTIVE: LazyLock<RwLock<ActiveTheme>> = LazyLock::new(|| {
-    // Before `configure` runs there is no directory yet; the embedded default
-    // example keeps the first frame paintable.
-    let data = cob_theme::example_theme(cob_theme::DEFAULT_THEME)
-        .expect("the default example theme must parse");
-    RwLock::new(ActiveTheme {
-        snapshot: Arc::new(ThemeSnapshot::new(data)),
-    })
-});
-
-/// The loaded catalogue plus the last load's diagnostics.
-struct Catalog {
-    dir: PathBuf,
-    /// Name, modification time and length of every `.toml` in `dir` at load
-    /// time. Opening the settings page re-scans and reloads when this differs,
-    /// without a file watcher or a new dependency.
-    stamp: Vec<String>,
-    themes: Arc<Vec<cob_theme::ThemeData>>,
-    errors: Vec<cob_theme::ThemeError>,
-    warnings: Vec<cob_theme::ThemeWarning>,
-}
-
-static CATALOG: LazyLock<RwLock<Catalog>> = LazyLock::new(|| {
-    RwLock::new(Catalog {
-        dir: PathBuf::new(),
-        stamp: Vec::new(),
-        themes: Arc::new(Vec::new()),
-        errors: Vec::new(),
-        warnings: Vec::new(),
-    })
-});
-
-fn catalog_read() -> std::sync::RwLockReadGuard<'static, Catalog> {
-    CATALOG
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn catalog_write() -> std::sync::RwLockWriteGuard<'static, Catalog> {
-    CATALOG
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn read() -> std::sync::RwLockReadGuard<'static, ActiveTheme> {
-    ACTIVE
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Load every theme file in `dir`, then apply `id`.
-///
-/// A fresh directory is seeded with the example files first, so a user can
-/// open the folder, copy a file and edit it. Seeding runs once (a marker in
-/// the directory records it), which means a theme file the user deletes stays
-/// deleted. If no readable theme is left at all, the examples are restored so
-/// the app always starts with a palette.
-pub fn configure(dir: &Path, id: &ThemeId) -> Arc<ThemeSnapshot> {
-    seed_examples(dir);
-    let mut loaded = cob_theme::load_dir(dir);
-    if loaded.themes.is_empty() {
-        log::warn!(
-            "theme: no readable themes in {}; restoring the examples",
-            dir.display()
-        );
-        if let Err(error) = cob_theme::restore_examples(dir) {
-            log::warn!("theme: cannot restore examples: {error}");
+    /// The display name in the requested interface language. Theme names are
+    /// data, not translated UI copy: a package authors both spellings.
+    pub fn label(&self, english: bool) -> &str {
+        if !english && !self.name_zh.is_empty() {
+            &self.name_zh
         } else {
-            loaded = cob_theme::load_dir(dir);
+            &self.name
         }
     }
-    // The default theme first, then by display name, so the dropdown does not
-    // depend on file-system order and the fallback is the default theme.
-    loaded.themes.sort_by(|a, b| {
-        let rank = |theme: &cob_theme::ThemeData| theme.id.as_str() != cob_theme::DEFAULT_THEME;
-        rank(a)
-            .cmp(&rank(b))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    {
-        let mut catalog = catalog_write();
-        catalog.dir = dir.to_path_buf();
-        catalog.stamp = scan_stamp(dir);
-        catalog.themes = Arc::new(loaded.themes);
-        catalog.errors = loaded.errors;
-        catalog.warnings = loaded.warnings;
+
+    /// The terminal palette this package installs into every session.
+    pub fn palette(&self) -> Palette {
+        Palette {
+            ansi: self.terminal.ansi.map(Rgb::from_hex),
+            foreground: Rgb::from_hex(self.terminal.foreground),
+            background: Rgb::from_hex(self.terminal.background),
+            cursor: Rgb::from_hex(self.terminal.cursor),
+            bright_foreground: Rgb::from_hex(self.terminal.foreground),
+            dim_foreground: Rgb::from_hex(self.terminal.dim_foreground),
+            dim_background: Rgb::from_hex(self.terminal.dim_background),
+        }
     }
-    set_theme_id(id)
+
+    /// The fill behind selected terminal cells. An opaque colour, because the
+    /// grid paints one; the package authors it as part of the terminal half.
+    pub fn selection(&self) -> u32 {
+        self.terminal.selection
+    }
+
+    /// The colour of FILES tree icons. Falls back to the theme's `primary`
+    /// when the package does not pin a calmer accent.
+    pub fn icon_color(&self, theme: &Theme) -> Hsla {
+        self.icon
+            .map(|hex| gpui_kit::rgb(hex).into())
+            .unwrap_or(theme.primary)
+    }
+
+    /// Push the package into the gpui-kit global. The interface and code font
+    /// sizes stay user preferences, so they are applied after the package's
+    /// own tokens. A package without a Zed-style highlight table takes the
+    /// built-in one that matches its mode, so syntax colours never keep the
+    /// previous theme's lightness.
+    pub fn apply(
+        &self,
+        ui_font_family: SharedString,
+        ui_font_size: f32,
+        code_font_size: f32,
+        corner_radius: usize,
+        cx: &mut App,
+    ) {
+        let config = Rc::new(self.chrome_with_corner_radius(corner_radius));
+        let highlight = self.chrome.highlight.is_none().then(|| {
+            if self.is_dark() {
+                HighlightTheme::default_dark()
+            } else {
+                HighlightTheme::default_light()
+            }
+        });
+        Theme::update(cx, |theme| {
+            theme.apply_config(&config);
+            // Keep the focused border tint, but omit KIT's outer focus ring.
+            theme.focus_ring = false;
+            if let Some(highlight) = highlight {
+                theme.highlight_theme = highlight;
+            }
+            let selected =
+                deepen_list_selection(theme.list_active, theme.foreground, theme.is_dark());
+            theme.list_active = selected;
+            theme.tokens.list_active.background = selected.into();
+            let gutter = editor_gutter_background(theme);
+            Arc::make_mut(&mut theme.highlight_theme)
+                .style
+                .editor_gutter_background = Some(gutter);
+            theme.mono_font_family = crate::fonts::family();
+            theme.font_family = ui_font_family;
+            theme.font_size = px(interface_rem_size(ui_font_size));
+            theme.mono_font_size = px(code_font_size);
+        });
+    }
+
+    /// Derive the package chrome with one user-selected corner scale. Every
+    /// themed radius token changes together, including the GIT commit split
+    /// button, fields, cards and the window.
+    fn chrome_with_corner_radius(&self, corner_radius: usize) -> ThemeConfig {
+        let mut chrome = self.chrome.clone();
+        chrome.radius = Some(corner_radius);
+        chrome.radius_lg = Some(corner_radius);
+        chrome.window_radius = Some(corner_radius);
+        chrome
+    }
 }
 
-/// Write the example theme files the first time the directory is configured.
-/// Failures are logged, not fatal: an unwritable directory still uses the
-/// embedded default until the user fixes it.
-fn seed_examples(dir: &Path) {
-    match cob_theme::ensure_examples(dir) {
-        Ok(0) => {}
-        Ok(count) => log::info!(
-            "theme: wrote {count} example theme file(s) to {}",
-            dir.display()
-        ),
-        Err(error) => log::warn!(
-            "theme: cannot seed example themes in {}: {error}",
-            dir.display()
-        ),
+/// Keep the theme's selected-list hue, but mix it toward the foreground so the
+/// active Files/Git row is not washed out against the panel background.
+fn deepen_list_selection(active: Hsla, foreground: Hsla, dark: bool) -> Hsla {
+    let foreground_share = if dark { 0.14 } else { 0.10 };
+    foreground.mix_oklab(active, foreground_share)
+}
+
+/// Give the line-number column the editor's own colour instead of gpui-kit's
+/// neutral white/black fallback. A small foreground tint keeps the column
+/// distinguishable without making it read as a separate surface.
+fn editor_gutter_background(theme: &Theme) -> Hsla {
+    let tint = if theme.is_dark() { 0.04 } else { 0.025 };
+    // `mix_oklab` gives `factor` to the receiver, so tint the theme foreground
+    // into the editor base rather than placing the editor colour in front.
+    theme.foreground.mix_oklab(theme.background, tint)
+}
+
+/// gpui-kit uses `text_sm` (0.875 rem) as its body size. The interface size
+/// setting is that body size in pixels, so the rem base must be larger by
+/// `1 / 0.875`; otherwise an interface setting of 14 renders body text at
+/// 12.25 px while the terminal renders at 14 px.
+fn interface_rem_size(ui_font_size: f32) -> f32 {
+    ui_font_size / 0.875
+}
+
+/// Every parsed built-in package.
+pub fn catalog() -> &'static [ThemePackage] {
+    &CATALOG
+}
+
+pub fn get(id: &str) -> Option<&'static ThemePackage> {
+    CATALOG.iter().find(|theme| theme.id == id)
+}
+
+/// The package `id` names, or the default package when it is unknown.
+pub fn resolve(id: &str) -> &'static ThemePackage {
+    get(id).unwrap_or_else(default_theme)
+}
+
+pub fn default_theme() -> &'static ThemePackage {
+    get(DEFAULT_THEME_ID).unwrap_or_else(|| {
+        CATALOG
+            .first()
+            .expect("the embedded theme catalog is never empty")
+    })
+}
+
+fn default_for(mode: ThemeMode) -> &'static ThemePackage {
+    CATALOG
+        .iter()
+        .find(|theme| theme.mode() == mode)
+        .unwrap_or_else(default_theme)
+}
+
+/// Map a persisted value onto a package id. The pre-multi-theme shell stored
+/// the literal `深色` / `浅色` (or `dark` / `light`); those load as the first
+/// package of that mode instead of falling back to the default.
+pub fn normalize_id(value: &str) -> String {
+    match value {
+        "深色" | "dark" | "Dark" => default_for(ThemeMode::Dark).id.clone(),
+        "浅色" | "light" | "Light" => default_for(ThemeMode::Light).id.clone(),
+        value if get(value).is_some() => value.to_string(),
+        _ => DEFAULT_THEME_ID.to_string(),
     }
 }
 
-/// Reload only when a file in the theme directory was added, removed,
-/// rewritten or resized since the last load.
-///
-/// This is the "open Settings" / "open the theme list" check from the theme
-/// design: no watcher thread and no polling, just one directory scan when the
-/// user can actually see the list. Returns the new snapshot when a reload
-/// happened, `None` when nothing changed (so callers keep the current revision
-/// and no cache is invalidated).
-pub fn reload_if_changed(id: &ThemeId) -> Option<Arc<ThemeSnapshot>> {
-    let (dir, stamp) = {
-        let catalog = catalog_read();
-        (catalog.dir.clone(), catalog.stamp.clone())
-    };
-    if dir.as_os_str().is_empty() || scan_stamp(&dir) == stamp {
+fn parse_hex(value: &str) -> Option<u32> {
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
-    Some(configure(&dir, id))
-}
-
-/// A cheap fingerprint of a theme directory. File contents are not read: the
-/// combination of name, modification time and length catches the edit a
-/// theme author makes, and the cost is one `read_dir` over a handful of files.
-fn scan_stamp(dir: &Path) -> Vec<String> {
-    let mut stamp = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            if !name.ends_with(".toml") || name.starts_with('.') {
-                continue;
-            }
-            let metadata = entry.metadata().ok();
-            let modified = metadata
-                .as_ref()
-                .and_then(|metadata| metadata.modified().ok())
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or(0);
-            let length = metadata
-                .as_ref()
-                .map(|metadata| metadata.len())
-                .unwrap_or(0);
-            stamp.push(format!("{name}:{modified}:{length}"));
-        }
-    }
-    stamp.sort();
-    // Directory metadata catches a file added or removed on filesystems with
-    // coarse file timestamps (FAT, some network shares).
-    let dir_modified = std::fs::metadata(dir)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
-    stamp.push(format!("dir:{dir_modified}"));
-    stamp
-}
-
-/// Apply a theme by id. An unknown id keeps the default palette and leaves the
-/// stored key alone, so restoring the theme file makes it active on reload.
-pub fn set_theme_id(id: &ThemeId) -> Arc<ThemeSnapshot> {
-    let catalog = catalog_read();
-    let data = catalog
-        .themes
-        .iter()
-        .find(|theme| &theme.id == id)
-        .or_else(|| catalog.themes.first())
-        .cloned();
-    drop(catalog);
-    let Some(mut data) = data else {
-        return snapshot();
-    };
-    apply_radius_override(&mut data);
-    let mut active = ACTIVE
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Re-applying an unchanged theme must not bump the revision: caches keyed
-    // on it would otherwise rebuild on every settings-page open.
-    if active.snapshot.data.as_ref() == &data {
-        return active.snapshot.clone();
-    }
-    let snapshot = Arc::new(ThemeSnapshot::new(data));
-    active.snapshot = snapshot.clone();
-    snapshot
-}
-
-/// Store the per-machine corner-radius override and rebuild the active
-/// snapshot so the next frame paints with it. `None` follows the theme again.
-/// The theme id does not change: the catalogue keeps the declared metrics and
-/// only the active snapshot is derived from them plus the override.
-pub fn set_radius_override(base: Option<f32>) -> Arc<ThemeSnapshot> {
-    *RADIUS_OVERRIDE
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = base;
-    let id = read().snapshot.data.id.clone();
-    set_theme_id(&id)
-}
-
-/// The palette, metrics and syntax colours currently in effect. Callers that
-/// paint should hold this rather than the process-wide accessors.
-pub fn snapshot() -> Arc<ThemeSnapshot> {
-    read().snapshot.clone()
-}
-
-/// Every theme file the settings page offers.
-pub fn catalog() -> Arc<Vec<cob_theme::ThemeData>> {
-    catalog_read().themes.clone()
-}
-
-/// Diagnostics from the last load, for the settings page's expandable banner.
-/// Errors never stop the catalogue from loading; they are reported here with
-/// the file path and the parser message.
-pub fn diagnostics() -> (Vec<ThemeError>, Vec<ThemeWarning>) {
-    let catalog = catalog_read();
-    (catalog.errors.clone(), catalog.warnings.clone())
-}
-
-/// Blend two colors, `t == 0` keeping `a` and `t == 1` returning `b`. Used to
-/// dim aggregated decorations (for example a directory's Git status).
-pub fn blend(a: u32, b: u32, t: f32) -> u32 {
-    mix(a, b, t)
-}
-
-fn with_alpha(hex: u32, alpha: u8) -> Rgba {
-    Rgba {
-        r: ((hex >> 16) & 0xff) as f32 / 255.0,
-        g: ((hex >> 8) & 0xff) as f32 / 255.0,
-        b: (hex & 0xff) as f32 / 255.0,
-        a: alpha as f32 / 255.0,
-    }
+    u32::from_str_radix(hex, 16).ok()
 }
 
 #[cfg(test)]
 mod tests {
-    /// Before `configure` runs the catalogue is empty: nothing to report, so
-    /// the settings banner stays hidden instead of pointing at an empty path.
-    #[test]
-    fn diagnostics_are_empty_until_a_theme_directory_is_configured() {
-        let (errors, warnings) = super::diagnostics();
-        assert!(errors.is_empty());
-        assert!(warnings.is_empty());
-    }
+    use super::*;
 
     #[test]
-    fn a_theme_without_a_material_has_no_window_alpha() {
-        let mut data = cob_theme::example_theme("cobdeck").expect("example theme");
-        data.material = None;
-        let theme = super::ThemeSnapshot::new(data);
-        assert_eq!(theme.window_alpha(), None);
-    }
-
-    #[test]
-    fn corner_radius_override_is_one_value_for_every_radius_token() {
-        let mut data = cob_theme::example_theme("dusk").expect("example theme");
-        assert_ne!(data.metrics.radius_sm, data.metrics.radius_md);
-
-        super::apply_radius_metrics(&mut data, Some(9.0));
-
-        assert_eq!(data.metrics.radius_sm, 9.0);
-        assert_eq!(data.metrics.radius_md, 9.0);
-    }
-
-    /// The glass flag is the one part of a snapshot a window owns: deriving it
-    /// must share the theme data and keep the identity caches key on, so a
-    /// material change never looks like a theme change, and re-deriving with
-    /// the same alpha must not allocate a new snapshot every frame.
-    #[test]
-    fn a_window_derives_its_own_glass_without_touching_the_theme_identity() {
-        let data = cob_theme::example_theme("cobdeck").expect("example theme");
-        let base = std::sync::Arc::new(super::ThemeSnapshot::new(data));
-        assert_eq!(base.glass(), None);
-
-        let glass = base.with_material(Some(0xae), false);
-        assert_eq!(glass.glass(), Some(0xae));
-        assert_eq!(glass.revision, base.revision);
-        assert!(std::sync::Arc::ptr_eq(&glass.data, &base.data));
-        assert!(
-            std::sync::Arc::ptr_eq(&glass.with_material(Some(0xae), false), &glass),
-            "the render path re-derives every frame; unchanged state must be free"
-        );
-        assert_ne!(
-            glass.selection(),
-            glass.with_material(Some(0xae), true).selection(),
-            "an opaque plane strengthens the selection fill"
-        );
-
-        let solid = glass.with_material(None, false);
-        assert_eq!(solid.glass(), None);
-        assert_eq!(solid.revision, base.revision);
-    }
-
-    #[test]
-    fn user_opacity_is_the_single_alpha_for_every_material_surface() {
-        let data = cob_theme::example_theme("cobdeck").expect("example theme");
-        let theme = super::ThemeSnapshot::new(data);
-        let theme_alpha = theme.window_alpha().expect("CobDeck declares [material]");
+    fn every_builtin_theme_parses_and_is_unique() {
+        assert!(!BUILTIN_THEME_SOURCES.is_empty());
+        for (index, source) in BUILTIN_THEME_SOURCES.iter().enumerate() {
+            ThemePackage::parse(source).unwrap_or_else(|error| panic!("theme {index}: {error}"));
+        }
         assert_eq!(
-            theme.window_alpha_with(Some(0.5)),
-            Some(128),
-            "the slider value must reach chrome, panes and the editor unchanged"
-        );
-        assert!(128 < theme_alpha, "0.5 must be lighter than the theme");
-        assert_eq!(
-            theme.window_alpha_with(Some(1.0)),
-            Some(255),
-            "100% turns the material opaque"
+            catalog().len(),
+            BUILTIN_THEME_SOURCES.len(),
+            "every built-in theme must parse and have a unique id"
         );
     }
 
-    /// The directory fingerprint is what "open Settings → reload changed
-    /// themes" compares. Editing a file must change it; reading it twice must
-    /// not.
     #[test]
-    fn the_directory_stamp_changes_when_a_theme_file_is_edited() {
-        let dir = std::env::temp_dir().join(format!(
-            "cobdeck-theme-stamp-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("aurora.toml");
-        std::fs::write(&file, "schema = 1\n").unwrap();
-        let first = super::scan_stamp(&dir);
-        assert_eq!(first, super::scan_stamp(&dir), "a read must not move it");
-
-        // Changing the length is enough even on a filesystem with coarse
-        // timestamps.
-        std::fs::write(&file, "schema = 1\n# edited\n").unwrap();
-        let second = super::scan_stamp(&dir);
-        assert_ne!(first, second);
-
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn the_default_theme_exists_and_the_catalog_has_both_modes() {
+        assert_eq!(default_theme().id, DEFAULT_THEME_ID);
+        assert!(catalog().iter().any(|theme| theme.is_dark()));
+        assert!(catalog().iter().any(|theme| !theme.is_dark()));
     }
 
-    /// Every colour must come from the theme, so changing a theme repaints the
-    /// UI without touching feature code. `theme.rs` is no longer where the
-    /// values live (`cob-theme` is), but it is the only app-side module allowed
-    /// to convert RGB into `gpui` colours; a literal elsewhere means the
-    /// display layer can no longer be swapped from data alone.
     #[test]
-    fn no_colour_literals_outside_theme() {
-        /// Files allowed to define colours, each with a reason.
-        const ALLOWED: &[&str] = &["theme.rs"];
+    fn the_interface_size_is_the_body_text_size() {
+        let rem_size = interface_rem_size(14.0);
+        assert!((rem_size * 0.875 - 14.0).abs() < f32::EPSILON);
+    }
 
-        fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            for entry in std::fs::read_dir(dir).expect("read source directory") {
-                let path = entry.expect("read directory entry").path();
-                if path.is_dir() {
-                    collect(&path, out);
-                } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-                    out.push(path);
-                }
+    #[test]
+    fn one_corner_radius_replaces_every_theme_radius_token() {
+        for theme in catalog() {
+            let chrome = theme.chrome_with_corner_radius(9);
+            assert_eq!(chrome.radius, Some(9));
+            assert_eq!(chrome.radius_lg, Some(9));
+            assert_eq!(chrome.window_radius, Some(9));
+        }
+    }
+
+    /// FILES icons follow `primary` unless a package pins a calmer accent,
+    /// so a neon main colour does not glare at tree-row size.
+    #[test]
+    fn explorer_icons_follow_primary_unless_the_package_pins_one() {
+        let theme = Theme::default();
+        assert_eq!(default_theme().icon_color(&theme), theme.primary);
+        let lime = get("lime").expect("lime theme");
+        assert_eq!(lime.icon_color(&theme), gpui_kit::rgb(0x00ad43).into());
+    }
+
+    #[test]
+    fn selected_list_rows_move_toward_the_foreground() {
+        for (active, foreground, dark) in [(0x3a301a, 0xf4f1e8, true), (0xdbe6f5, 0x1d2733, false)]
+        {
+            let active: Hsla = gpui_kit::rgb(active).into();
+            let foreground: Hsla = gpui_kit::rgb(foreground).into();
+            let deeper = deepen_list_selection(active, foreground, dark);
+            assert!(
+                (deeper.l - foreground.l).abs() < (active.l - foreground.l).abs(),
+                "selected background should gain contrast against the panel"
+            );
+        }
+    }
+
+    /// The shell paints these tokens directly. Leaving one unset would make
+    /// the component fall back to gpui-kit's neutral palette and drift from
+    /// the theme the file describes.
+    #[test]
+    fn every_theme_defines_the_tokens_the_shell_paints() {
+        for theme in catalog() {
+            let colors = &theme.chrome.colors;
+            let missing = [
+                ("background", colors.background.is_none()),
+                ("foreground", colors.foreground.is_none()),
+                ("border", colors.border.is_none()),
+                ("title_bar.background", colors.title_bar.is_none()),
+                ("title_bar.border", colors.title_bar_border.is_none()),
+                ("status_bar.background", colors.status_bar.is_none()),
+                ("status_bar.border", colors.status_bar_border.is_none()),
+                ("tab_bar.background", colors.tab_bar.is_none()),
+                ("tab.foreground", colors.tab_foreground.is_none()),
+                ("tab.active.background", colors.tab_active.is_none()),
+                (
+                    "tab.active.foreground",
+                    colors.tab_active_foreground.is_none(),
+                ),
+                ("sidebar.background", colors.sidebar.is_none()),
+                ("sidebar.foreground", colors.sidebar_foreground.is_none()),
+                ("sidebar.border", colors.sidebar_border.is_none()),
+                ("sidebar.accent.background", colors.sidebar_accent.is_none()),
+                (
+                    "sidebar.accent.foreground",
+                    colors.sidebar_accent_foreground.is_none(),
+                ),
+                ("primary.background", colors.primary.is_none()),
+                ("primary.foreground", colors.primary_foreground.is_none()),
+                ("secondary.background", colors.secondary.is_none()),
+                (
+                    "secondary.foreground",
+                    colors.secondary_foreground.is_none(),
+                ),
+                ("accent.background", colors.accent.is_none()),
+                ("accent.foreground", colors.accent_foreground.is_none()),
+                ("muted.background", colors.muted.is_none()),
+                ("muted.foreground", colors.muted_foreground.is_none()),
+                ("popover.background", colors.popover.is_none()),
+                ("popover.foreground", colors.popover_foreground.is_none()),
+                ("selection.background", colors.selection.is_none()),
+                ("input.border", colors.input.is_none()),
+                ("ring", colors.ring.is_none()),
+                ("caret", colors.caret.is_none()),
+                ("list.background", colors.list.is_none()),
+                ("list.hover.background", colors.list_hover.is_none()),
+                ("list.active.background", colors.list_active.is_none()),
+                (
+                    "scrollbar.thumb.background",
+                    colors.scrollbar_thumb.is_none(),
+                ),
+                ("danger.background", colors.danger.is_none()),
+                ("danger.foreground", colors.danger_foreground.is_none()),
+                ("success.background", colors.success.is_none()),
+                ("warning.background", colors.warning.is_none()),
+                ("info.background", colors.info.is_none()),
+            ];
+            for (token, absent) in missing {
+                assert!(!absent, "theme {} does not set {token}", theme.id);
             }
         }
+    }
 
-        /// A 6- or 8-digit hex literal is a colour; shorter values are masks,
-        /// shifts and offsets, which are not display data.
-        fn has_colour_literal(line: &str) -> bool {
-            let bytes = line.as_bytes();
-            let mut index = 0;
-            while index + 2 < bytes.len() {
-                if bytes[index] == b'0' && bytes[index + 1] == b'x' {
-                    let mut end = index + 2;
-                    while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
-                        end += 1;
-                    }
-                    let digits = end - (index + 2);
-                    if digits == 6 || digits == 8 {
-                        return true;
-                    }
-                    index = end;
-                } else {
-                    index += 1;
-                }
-            }
-            false
+    #[test]
+    fn legacy_theme_names_map_onto_builtin_ids() {
+        assert_eq!(normalize_id("深色"), default_for(ThemeMode::Dark).id);
+        assert_eq!(normalize_id("浅色"), default_for(ThemeMode::Light).id);
+        assert_eq!(normalize_id("dark"), default_for(ThemeMode::Dark).id);
+        assert_eq!(normalize_id(DEFAULT_THEME_ID), DEFAULT_THEME_ID);
+        assert_eq!(normalize_id("no-such-theme"), DEFAULT_THEME_ID);
+    }
+
+    #[test]
+    fn terminal_colours_are_opaque_six_digit_hex() {
+        assert_eq!(parse_hex("#0d1117"), Some(0x0d1117));
+        assert_eq!(parse_hex("0D1117"), Some(0x0d1117));
+        assert_eq!(parse_hex("#0d1117ff"), None);
+        assert_eq!(parse_hex("#0d11"), None);
+        assert_eq!(parse_hex("#0d11zz"), None);
+    }
+
+    /// A package that cannot be read is not a theme. Keep text and the
+    /// primary button legible in every built-in.
+    #[test]
+    fn every_theme_keeps_text_legible() {
+        for theme in catalog() {
+            let colors = &theme.chrome.colors;
+            let foreground = parse_hex(colors.foreground.as_ref().unwrap()).unwrap();
+            let background = parse_hex(colors.background.as_ref().unwrap()).unwrap();
+            let muted = parse_hex(colors.muted_foreground.as_ref().unwrap()).unwrap();
+            let primary = parse_hex(colors.primary.as_ref().unwrap()).unwrap();
+            let primary_text = parse_hex(colors.primary_foreground.as_ref().unwrap()).unwrap();
+            assert!(
+                contrast(foreground, background) >= 7.0,
+                "theme {}: text contrast too low",
+                theme.id
+            );
+            assert!(
+                contrast(muted, background) >= 3.0,
+                "theme {}: muted text contrast too low",
+                theme.id
+            );
+            assert!(
+                contrast(primary_text, primary) >= 3.0,
+                "theme {}: primary button text contrast too low",
+                theme.id
+            );
         }
+    }
 
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = Vec::new();
-        collect(&root, &mut files);
+    fn contrast(a: u32, b: u32) -> f32 {
+        let (lighter, darker) = {
+            let (a, b) = (luminance(a), luminance(b));
+            if a > b { (a, b) } else { (b, a) }
+        };
+        (lighter + 0.05) / (darker + 0.05)
+    }
 
-        let mut offenders = Vec::new();
-        for path in &files {
-            let allowed = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| ALLOWED.contains(&name));
-            if allowed {
-                continue;
+    fn luminance(hex: u32) -> f32 {
+        let channel = |value: u32| {
+            let channel = value as f32 / 255.0;
+            if channel <= 0.04045 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
             }
-            let source = std::fs::read_to_string(path).expect("read source file");
-            for (number, line) in source.lines().enumerate() {
-                if has_colour_literal(line) {
-                    offenders.push(format!("{}:{}", path.display(), number + 1));
-                }
-            }
-        }
-
-        assert!(
-            offenders.is_empty(),
-            "colour literals outside theme.rs (use theme::* and rgba): {offenders:?}"
-        );
+        };
+        0.2126 * channel((hex >> 16) & 0xff)
+            + 0.7152 * channel((hex >> 8) & 0xff)
+            + 0.0722 * channel(hex & 0xff)
     }
 }

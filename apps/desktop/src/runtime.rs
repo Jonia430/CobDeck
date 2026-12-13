@@ -1,5 +1,10 @@
-//! One Tokio runtime for all SSH work. It lives for the whole process so the
-//! per-session channel tasks keep running after `connect` returns.
+//! One Tokio runtime for all SSH work in the 1.0 shell.
+//!
+//! GPUI futures run on GPUI's own executor, which has no Tokio reactor, so
+//! every SSH connect, SFTP call and remote Git exec is spawned here and its
+//! result comes back through an `async_channel`. The runtime lives for the
+//! whole process so the per-session channel tasks keep running after
+//! `connect_session` returns.
 
 use std::sync::OnceLock;
 use std::thread::available_parallelism;
@@ -10,12 +15,9 @@ static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 pub fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
-        // These workers service every SSH pane's channel, SFTP operations and
-        // exec probes at once; two workers starved the channels as soon as a
-        // pane produced output while another did SFTP work. CPU-heavy work
-        // (decode/hash) runs on the blocking pool instead (see
-        // `cob_remote::RemoteFs::read_file`), so this only has to cover
-        // concurrency, not compute.
+        // Workers service every SSH pane's channel, SFTP operations and exec
+        // probes at once. CPU-heavy work stays on the blocking pool, so this
+        // only has to cover concurrency.
         let workers = available_parallelism()
             .map(|count| count.get())
             .unwrap_or(2)
@@ -23,8 +25,8 @@ pub fn runtime() -> &'static Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
             .enable_all()
-            .thread_name(format!("{}-ssh", cob_brand::SLUG))
+            .thread_name(format!("{}-v1-ssh", cob_brand::SLUG))
             .build()
-            .expect("failed to create the SSH runtime")
+            .expect("failed to create the 1.0 SSH runtime")
     })
 }

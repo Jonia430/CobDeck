@@ -1,97 +1,94 @@
 [package]
 name = "cobdeck"
-description = "Native, GPU-accelerated terminal workspace for coding agents"
+description = "CobDeck 1.0: the native agent workspace rebuilt on gpui-kit"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-# `cobdeck-demo` is a second binary in this package; without a default,
-# `cargo run -p cobdeck` refuses to pick one.
+publish = false
 default-run = "cobdeck"
 
 [[bin]]
 name = "cobdeck"
 path = "src/main.rs"
 
-[[bin]]
-name = "cobdeck-demo"
-path = "src/bin/cobdeck-demo.rs"
-
 [dependencies]
-cob-brand.workspace = true
-cob-term-core.workspace = true
-cob-term-gpui.workspace = true
-cob-theme.workspace = true
-cob-session.workspace = true
-cob-ssh.workspace = true
-cob-layout.workspace = true
-cob-agent.workspace = true
-cob-config.workspace = true
-cob-persist.workspace = true
-cob-workspace.workspace = true
-cob-connections.workspace = true
-cob-secret.workspace = true
-cob-fs.workspace = true
-cob-git.workspace = true
-cob-gitcmd.workspace = true
-cob-history.workspace = true
-cob-scm.workspace = true
-cob-explorer.workspace = true
-cob-remote.workspace = true
-cob-search.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-regex.workspace = true
-log.workspace = true
-env_logger.workspace = true
-async-channel.workspace = true
-tokio.workspace = true
-dirs.workspace = true
-notify.workspace = true
-uuid.workspace = true
-gpui = { package = "gpui-fast", version = "=0.1.19", default-features = false, features = ["windows-manifest"] }
-gpui-base.workspace = true
+# The 1.0 shell takes one UI dependency: gpui-kit re-exports GPUI, the base
+# behaviours, the styled components and the icon/assets catalog.
 gpui-kit = { version = "0.11", default-features = false, features = [
     "gpui-fast",
     "component",
+    "assets",
+    # Core language grammars only. Unsupported languages stay plain text until
+    # the optional grammar package path is implemented.
+    "tree-sitter",
+    "tree-sitter-bash",
+    "tree-sitter-css",
+    "tree-sitter-html",
+    "tree-sitter-javascript",
+    "tree-sitter-markdown",
+    "tree-sitter-python",
+    "tree-sitter-rust",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
 ] }
+cob-brand.workspace = true
+cob-term-core.workspace = true
+cob-term-gpui.workspace = true
+cob-session.workspace = true
+cob-agent.workspace = true
+cob-ssh.workspace = true
+cob-config.workspace = true
+cob-history.workspace = true
+cob-secret.workspace = true
+cob-connections.workspace = true
+cob-remote.workspace = true
+cob-search.workspace = true
+cob-gitcmd.workspace = true
+cob-layout.workspace = true
+cob-workspace.workspace = true
+cob-persist.workspace = true
+cob-fs.workspace = true
+cob-git.workspace = true
+dirs.workspace = true
+anyhow.workspace = true
+# Runtime UI locale; the same crate gpui-kit uses for component copy, so
+# `set_locale` switches both in one call.
+rust-i18n.workspace = true
+async-channel.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+semver.workspace = true
+# GPUI already links this maintained reqwest fork. Reuse the same package so
+# the update lookup adds no second HTTP/TLS stack to the portable executable.
+reqwest = { package = "gpui-pre-reqwest", version = "0.12.15", default-features = false, features = [
+    "rustls-tls-native-roots",
+    "rustls-tls-webpki-roots",
+] }
+bca-tree-sitter-tcl = "=2.6.0"
+tree-sitter = "=0.26.13"
+tree-sitter-containerfile = "=0.9.2"
+log.workspace = true
+env_logger.workspace = true
+notify.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# CF_HDROP for copying files to Explorer and other applications.
+# SPI_GETCLIENTAREAANIMATION: the operating system's reduced-motion switch,
+# which gates the only ambient motion in the 1.0 shell (the status dot).
 windows-sys = { workspace = true, features = [
-    # HWND/HINSTANCE for ShellExecuteW and the DataExchange types.
     "Win32_Foundation",
-    "Win32_System_DataExchange",
-    "Win32_System_Memory",
     "Win32_System_Ole",
-    "Win32_System_Registry",
     "Win32_UI_Shell",
-    # SPI_GETCLIENTAREAANIMATION: the OS reduced-motion switch.
     "Win32_UI_WindowsAndMessaging",
-    # The window backdrop: DWM system backdrop on Windows 11 22H2+, and
-    # RtlGetVersion for the build number that decides which path to take.
-    "Win32_Graphics_Dwm",
-    "Win32_System_SystemInformation",
-    "Win32_UI_Controls",
-    "Wdk_System_SystemServices",
-    # GetModuleHandleA/GetProcAddress for the legacy acrylic
-    # (`SetWindowCompositionAttribute`), which gpui-fast no longer exposes.
-    "Win32_System_LibraryLoader",
 ] }
-gpui-platform = { package = "gpui-fast-platform", version = "=0.1.19", default-features = false }
-# `gpui::Window` hands out its native handle through this trait, so the DWM
-# backdrop can be applied without patching GPUI.
-raw-window-handle = "0.6"
-
-# GPUI gates its windowing/render backends behind per-platform features. The
-# Windows entry above intentionally enables only the manifest; Linux needs the
-# X11/Wayland backends explicitly, otherwise gpui has no platform backend.
-[target.'cfg(target_os = "linux")'.dependencies]
-gpui = { package = "gpui-fast", version = "=0.1.19", default-features = false, features = ["x11", "wayland"] }
-gpui-platform = { package = "gpui-fast-platform", version = "=0.1.19", default-features = false, features = ["x11", "wayland"] }
 
 [dev-dependencies]
-gpui = { package = "gpui-fast", version = "=0.1.19", default-features = false, features = ["test-support"] }
+gpui-kit = { version = "0.11", default-features = false, features = [
+    "test-support",
+] }
 
 [build-dependencies]
 cob-brand.workspace = true

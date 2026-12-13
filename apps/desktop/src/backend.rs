@@ -572,7 +572,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
-            "cobdeck-v1-backend-{name}-{}-{nanos}",
+            "cobdeck-backend-{name}-{}-{nanos}",
             std::process::id(),
         ));
         std::fs::create_dir_all(&path).unwrap();

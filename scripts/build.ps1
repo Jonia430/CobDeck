@@ -6,11 +6,10 @@
 #   .\scripts\build.ps1 -Run              # build and launch
 #   .\scripts\build.ps1 -Release -Sign    # build, then sign the exe
 #
-# On feat/1.0-gpui-kit this builds apps/desktop-v1 (Cargo package
-# cobdeck-v1), while keeping the historical command names and switches.
+# This builds apps/desktop (Cargo package cobdeck).
 #
 # -Release embeds GPUI's HLSL bytecode at build time. The resulting
-# target\<profile>\cobdeck-v1.exe has no dependency on this machine's Cargo
+# target\<profile>\cobdeck.exe has no dependency on this machine's Cargo
 # registry or Windows SDK. -Package verifies its imports and writes
 # target\dist\CobDeck-win64-<version>\CobDeck.exe plus a zip. The version
 # comes from [workspace.package] in Cargo.toml.
@@ -36,9 +35,9 @@ if ($Release -and (-not $env:GPUI_FXC_PATH -or -not (Test-Path $env:GPUI_FXC_PAT
 
 $profileName = if ($Release) { 'release' } else { 'debug' }
 $exeDir = Join-Path $root "target\$profileName"
-$binary = Join-Path $exeDir 'cobdeck-v1.exe'
+$binary = Join-Path $exeDir 'cobdeck.exe'
 
-$cargoArgs = @('build', '-p', 'cobdeck-v1', '--bin', 'cobdeck-v1')
+$cargoArgs = @('build', '-p', 'cobdeck', '--bin', 'cobdeck')
 if ($Release) { $cargoArgs += '--release' }
 
 Write-Host "cargo $($cargoArgs -join ' ')"
@@ -122,7 +121,7 @@ if ($Package) {
     )
     $licenses = Join-Path $dist 'LICENSES'
     New-Item -ItemType Directory -Force $licenses | Out-Null
-    Copy-Item (Join-Path $root 'apps\desktop-v1\resources\fonts\LICENSE') (
+    Copy-Item (Join-Path $root 'apps\desktop\resources\fonts\LICENSE') (
         Join-Path $licenses 'CaskaydiaMono.txt'
     )
     Copy-Item (Join-Path $root 'vendor\conpty\1.25.261109001\LICENSE') (
@@ -146,7 +145,7 @@ conpty.dll and OpenConsole.exe are Microsoft's ConPTY host and must stay next
 to CobDeck.exe. Fonts, icons and shader bytecode are embedded in the exe.
 
 Settings, workspaces, SSH profiles and logs are stored in `.cobdeck` beside
-CobDeck.exe. Set COBDECK_V1_STATE_DIR or COBDECK_STATE_DIR to choose another
+CobDeck.exe. Set COBDECK_STATE_DIR to choose another
 directory.
 
 Optional integrations:
@@ -172,11 +171,9 @@ libghostty-vt is MIT licensed; see LICENSES\libghostty-vt.txt.
 }
 
 if ($Run) {
-    $runArgs = @('run', '-p', 'cobdeck-v1', '--bin', 'cobdeck-v1')
+    $runArgs = @('run', '-p', 'cobdeck', '--bin', 'cobdeck')
     if ($Release) { $runArgs += '--release' }
-    $stateLabel = if ($env:COBDECK_V1_STATE_DIR) {
-        $env:COBDECK_V1_STATE_DIR
-    } elseif ($env:COBDECK_STATE_DIR) {
+    $stateLabel = if ($env:COBDECK_STATE_DIR) {
         $env:COBDECK_STATE_DIR
     } else {
         $profileName = if ($Release) { 'release' } else { 'debug' }

@@ -4,7 +4,6 @@
 
 产品目标见 [docs/PRD.md](docs/PRD.md)，产品意图与架构取舍见 [docs/PRODUCT.md](docs/PRODUCT.md)。
 
-![CobDeck](docs/overview.png)
 
 ## 特性
 

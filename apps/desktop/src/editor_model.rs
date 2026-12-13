@@ -96,7 +96,7 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         let path =
-            std::env::temp_dir().join(format!("cobdeck-v1-editor-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("cobdeck-editor-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         path

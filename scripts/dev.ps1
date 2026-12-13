@@ -5,8 +5,7 @@
 #   .\scripts\dev.ps1 -Release     # release binary
 #   .\scripts\dev.ps1 -Watch       # rebuild + relaunch on every save
 #
-# On feat/1.0-gpui-kit this builds apps/desktop-v1 (Cargo package
-# cobdeck-v1), while keeping the historical script names and switches.
+# This builds apps/desktop (Cargo package cobdeck).
 #
 # `-Watch` needs cargo-watch: `cargo install cargo-watch`.
 
@@ -21,14 +20,11 @@ $ErrorActionPreference = 'Stop'
 Set-Location $root
 
 $profileName = if ($Release) { 'release' } else { 'debug' }
-$exe = Join-Path $root "target\$profileName\cobdeck-v1.exe"
+$exe = Join-Path $root "target\$profileName\cobdeck.exe"
 
-# Development runs use `.cobdeck` beside target\<profile>\cobdeck-v1.exe, the
-# shared portable layout used by 0.1 and 0.2. An explicit
-# COBDECK_V1_STATE_DIR or COBDECK_STATE_DIR still wins.
-$stateLabel = if ($env:COBDECK_V1_STATE_DIR) {
-    $env:COBDECK_V1_STATE_DIR
-} elseif ($env:COBDECK_STATE_DIR) {
+# Development runs use `.cobdeck` beside target\<profile>\cobdeck.exe.
+# An explicit COBDECK_STATE_DIR still wins.
+$stateLabel = if ($env:COBDECK_STATE_DIR) {
     $env:COBDECK_STATE_DIR
 } else {
     Join-Path (Split-Path $exe) '.cobdeck'
@@ -47,7 +43,7 @@ if ($NoBuild) {
     exit 0
 }
 
-$cargoArgs = @('run', '-p', 'cobdeck-v1', '--bin', 'cobdeck-v1')
+$cargoArgs = @('run', '-p', 'cobdeck', '--bin', 'cobdeck')
 if ($Release) { $cargoArgs += '--release' }
 
 if ($Watch) {

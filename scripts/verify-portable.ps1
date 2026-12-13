@@ -1,6 +1,6 @@
 # Verify that a CobDeck release exe only imports DLLs shipped by Windows.
 #
-#   .\scripts\verify-portable.ps1 -Exe target\release\cobdeck-v1.exe
+#   .\scripts\verify-portable.ps1 -Exe target\release\cobdeck.exe
 #
 # `build.ps1 -Release -Package` runs this before zipping. The allowlist keeps
 # the "copy the exe to a clean machine" promise honest: a future dependency

@@ -1,24 +1,17 @@
-//! The terminal font.
+//! The bundled terminal and code font.
 //!
-//! The embedded faces are a Nerd Font build of Cascadia Mono: they cover the
-//! Powerline separators, branch icons and OS symbols that shells and prompts
-//! (including a system-installed Starship) commonly print. Windows does not
-//! ship a Nerd Font and Cascadia Mono has no private-use glyphs, so the
-//! regular/bold/italic faces are embedded here and registered with GPUI's
-//! DirectWrite text system at startup. This keeps a portable executable
-//! self-contained and avoids installing a font into the user's font library.
+//! The 1.0 shell carries the CaskaydiaMono Nerd Font faces from 0.x in its own
+//! resources tree. Registering them into GPUI's text system makes a portable
+//! 1.0 build show Powerline separators, branch icons and other Nerd Font
+//! private-use glyphs without requiring the user to install a font.
 
 use std::borrow::Cow;
 
-use cob_config::FontChoice;
-use gpui::{App, FontFallbacks, SharedString};
-
-use crate::theme;
+use gpui_kit::{App, SharedString};
 
 /// Family name exposed by the embedded Nerd Font faces.
-pub const TERMINAL_FONT_FAMILY: &str = "CaskaydiaMono Nerd Font Mono";
-/// GPUI's platform-specific UI family. It is resolved by the text system and
-/// is not a concrete font name in the installed-font catalog.
+pub const BUNDLED_FONT_FAMILY: &str = "CaskaydiaMono Nerd Font Mono";
+/// GPUI's platform-specific UI family.
 pub const SYSTEM_UI_FONT_FAMILY: &str = ".SystemUIFont";
 
 const REGULAR: &[u8] = include_bytes!("../resources/fonts/CaskaydiaMonoNerdFontMono-Regular.ttf");
@@ -27,8 +20,40 @@ const ITALIC: &[u8] = include_bytes!("../resources/fonts/CaskaydiaMonoNerdFontMo
 const BOLD_ITALIC: &[u8] =
     include_bytes!("../resources/fonts/CaskaydiaMonoNerdFontMono-BoldItalic.ttf");
 
-/// Register the bundled faces before any window or text layout is created.
+pub fn family() -> SharedString {
+    SharedString::from(BUNDLED_FONT_FAMILY)
+}
+
+/// Resolve an interface family without ever laying out text in a missing
+/// explicit family. An empty preference means the platform UI font.
+pub fn ui_font_family(choice: &str, cx: &App) -> SharedString {
+    let choice = choice.trim();
+    if choice.is_empty() {
+        return SharedString::from(SYSTEM_UI_FONT_FAMILY);
+    }
+    if cx
+        .text_system()
+        .all_font_names()
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(choice))
+    {
+        SharedString::from(choice)
+    } else {
+        log::warn!(
+            "font: interface family {choice:?} is not installed; falling back to {SYSTEM_UI_FONT_FAMILY}"
+        );
+        SharedString::from(SYSTEM_UI_FONT_FAMILY)
+    }
+}
+
+/// Register the bundled faces before gpui-kit initializes its theme or opens
+/// a window. Font registration is process-wide and idempotent for our use.
 pub fn install(cx: &App) {
+    let names = cx.text_system().all_font_names();
+    if names.iter().any(|name| name == BUNDLED_FONT_FAMILY) {
+        return;
+    }
+
     let fonts = vec![
         Cow::Borrowed(REGULAR),
         Cow::Borrowed(BOLD),
@@ -36,105 +61,34 @@ pub fn install(cx: &App) {
         Cow::Borrowed(BOLD_ITALIC),
     ];
     if let Err(error) = cx.text_system().add_fonts(fonts) {
-        log::warn!("font: unable to register {TERMINAL_FONT_FAMILY}: {error}");
+        log::warn!("font: unable to register {BUNDLED_FONT_FAMILY}: {error}");
         return;
     }
+
     let names = cx.text_system().all_font_names();
-    if !names.iter().any(|name| name == TERMINAL_FONT_FAMILY) {
-        log::warn!("font: {TERMINAL_FONT_FAMILY} was not found after registration");
+    if names.iter().any(|name| name == BUNDLED_FONT_FAMILY) {
+        log::info!("font: {BUNDLED_FONT_FAMILY} is available");
     } else {
-        log::info!("font: {TERMINAL_FONT_FAMILY} is available");
+        log::warn!("font: {BUNDLED_FONT_FAMILY} was not found after registration");
     }
 }
 
-/// Installed families plus the embedded faces, sorted for a settings picker.
-///
-/// GPUI includes platform fonts and every successfully registered embedded
-/// face in this list. Internal family aliases beginning with `.` are omitted;
-/// the platform UI font is offered explicitly as the automatic UI choice.
-pub fn available_families(cx: &App) -> Vec<SharedString> {
-    let mut names: Vec<SharedString> = cx
-        .text_system()
-        .all_font_names()
-        .into_iter()
-        .filter(|name| !name.is_empty() && !name.starts_with('.'))
-        .map(SharedString::from)
-        .collect();
-    names.sort_by(|left, right| left.to_lowercase().cmp(&right.to_lowercase()));
-    names.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
-    names
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub fn is_installed(cx: &App, family: &str) -> bool {
-    cx.text_system()
-        .all_font_names()
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(family))
-}
-
-/// Resolve the code font. An explicit missing system family falls back to the
-/// embedded Nerd Font and reports the requested name for the Settings hint.
-pub fn resolve_code_font(
-    choice: &FontChoice,
-    theme: &theme::ThemeSnapshot,
-    cx: &App,
-) -> (SharedString, Option<SharedString>) {
-    let bundled = SharedString::from(TERMINAL_FONT_FAMILY);
-    match choice {
-        FontChoice::Auto => {
-            let Some(theme_family) = theme.font_family() else {
-                return (bundled, None);
-            };
-            if is_installed(cx, theme_family) {
-                (SharedString::from(theme_family.to_string()), None)
-            } else {
-                log::warn!(
-                    "font: theme family {theme_family:?} is not installed; falling back to {TERMINAL_FONT_FAMILY}"
-                );
-                (bundled, Some(SharedString::from(theme_family.to_string())))
-            }
-        }
-        FontChoice::Bundled => (bundled, None),
-        FontChoice::System(family) => {
-            if is_installed(cx, family) {
-                (SharedString::from(family.clone()), None)
-            } else {
-                log::warn!(
-                    "font: code family {family:?} is not installed; falling back to {TERMINAL_FONT_FAMILY}"
-                );
-                (bundled, Some(SharedString::from(family.clone())))
-            }
+    #[test]
+    fn every_embedded_face_is_a_font_file() {
+        for (name, face) in [
+            ("regular", REGULAR),
+            ("bold", BOLD),
+            ("italic", ITALIC),
+            ("bold italic", BOLD_ITALIC),
+        ] {
+            assert!(
+                matches!(&face[..4], b"\0\x01\0\0" | b"OTTO" | b"true"),
+                "{name} is not an OpenType/TrueType face"
+            );
         }
     }
-}
-
-/// Resolve the chrome font. The platform UI family is always available and is
-/// therefore a safe fallback for a system family removed after it was saved.
-pub fn resolve_ui_font(choice: &FontChoice, cx: &App) -> (SharedString, Option<SharedString>) {
-    let system = SharedString::from(SYSTEM_UI_FONT_FAMILY);
-    match choice {
-        FontChoice::Auto => (system, None),
-        FontChoice::Bundled => (SharedString::from(TERMINAL_FONT_FAMILY), None),
-        FontChoice::System(family) => {
-            if is_installed(cx, family) {
-                (SharedString::from(family.clone()), None)
-            } else {
-                log::warn!(
-                    "font: UI family {family:?} is not installed; falling back to the system UI font"
-                );
-                (system, Some(SharedString::from(family.clone())))
-            }
-        }
-    }
-}
-
-/// A code font with the embedded Nerd Font as its glyph fallback. A selected
-/// system font can therefore keep Powerline and agent icons without forcing
-/// the user to choose a Nerd Font build.
-pub fn code_font(family: impl Into<SharedString>) -> gpui::Font {
-    let mut font = gpui::font(family);
-    font.fallbacks = Some(FontFallbacks::from_fonts(vec![
-        TERMINAL_FONT_FAMILY.to_string(),
-    ]));
-    font
 }

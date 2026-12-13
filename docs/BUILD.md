@@ -43,10 +43,10 @@ libghostty-vt 是唯一终端内核。
    - 把 MinGW 加入 `PATH`，设置 `CC` / `DLLTOOL`；
    - 把 `TEMP` 指到 `target\tmp`（cc-rs 在部分 Windows 账户下会拒绝写用户 Temp）；
    - 把 `libktmw32.a` 复制进 Rust GNU sysroot（GPUI 依赖的 `windows` crate 需要它）；
-   - 调用 `cargo build -p cobdeck-v1 --bin cobdeck-v1`；Ghostty 由 Cargo 默认 feature 启用，不再依赖脚本额外传 feature。
+   - 调用 `cargo build -p cobdeck --bin cobdeck`；Ghostty 由 Cargo 默认 feature 启用，不再依赖脚本额外传 feature。
 
    脚本开发运行默认把 0.2.0 状态写到 `target\debug\.cobdeck`，日志是
-   `target\debug\.cobdeck\cobdeck-v1.log`；可用 `COBDECK_V1_STATE_DIR` 或
+   `target\debug\.cobdeck\cobdeck.log`；可用 `COBDECK_STATE_DIR` 或
    `COBDECK_STATE_DIR` 覆盖。
 
    **改代码后快速看效果**：用 `dev.ps1`，它复用同一套环境，直接 `cargo run`（只重编改动过的 crate，不会整包重来）：
@@ -64,7 +64,7 @@ libghostty-vt 是唯一终端内核。
    $env:CC = "gcc"
    $env:DLLTOOL = "dlltool"
    $env:TEMP = "$PWD\target\tmp"; $env:TMP = $env:TEMP
-   cargo run -p cobdeck-v1
+   cargo run -p cobdeck
    ```
 
 ## 可选：给 exe 签名
@@ -72,7 +72,7 @@ libghostty-vt 是唯一终端内核。
 ```powershell
 .\scripts\sign.ps1 -SelfSigned              # 开发用自签名证书（CN=CobDeck Dev）
 .\scripts\sign.ps1 -Pfx .\certs\cobdeck.pfx # CA 签发的证书，会提示输入密码
-.\scripts\build.ps1 -Release -Sign          # 构建后自动签 target\release\cobdeck-v1.exe
+.\scripts\build.ps1 -Release -Sign          # 构建后自动签 target\release\cobdeck.exe
 ```
 
 签名只证明“谁构建的、文件没被改过”，**不等于**能跳过 SmartScreen：SmartScreen 的信誉是另一套机制，只认受公开信任的 CA 签发、且已有下载信誉的证书（EV 证书建立信誉最快）。所以自签名证书照样会弹“Windows 已保护你的电脑”。开发机上要消掉这个提示，只能关闭 Windows 安全中心 → 应用和浏览器控制 → 基于声誉的保护里的“检查应用和文件”，或者从终端启动 exe（不经过 Explorer 的 SmartScreen 检查）。证书文件（`*.pfx`、`*.cer`、`certs/`）已在 `.gitignore` 里，私钥不要提交。
@@ -93,7 +93,7 @@ MSVC 目前不是发布目标。仓库内的 libghostty-vt 静态库面向 Windo
 ```powershell
 $env:COBDECK_GHOSTTY_LIB_DIR = "C:\path\to\libghostty-vt\lib"
 rustup default stable-x86_64-pc-windows-msvc
-cargo run -p cobdeck-v1
+cargo run -p cobdeck
 ```
 
 ## Linux / macOS
@@ -102,11 +102,11 @@ cargo run -p cobdeck-v1
 
 ```bash
 export COBDECK_GHOSTTY_LIB_DIR=/path/to/libghostty-vt/lib
-cargo run -p cobdeck-v1
+cargo run -p cobdeck
 ```
 
 - Linux 需要 X11/Wayland 开发库与显卡驱动（GPUI 的 Linux 后端）；
-- `apps/desktop/Cargo.toml` 会为 Linux 显式启用 GPUI 的 `x11` / `wayland` features；
+- 当前唯一的桌面应用是 `apps/desktop`；
 - 锁文件把 `libc` 固定在 **0.2.189**：gpui 的 `gpui_http_client → zed-async-tar → xattr 0.2.3` 仍引用 Linux 上从 0.2.190 起被移除的 `ENOATTR`。在 xattr 升级前不要执行 `cargo update` 把它升上去；
 - 内存较小的机器编译 gpui 时建议 `CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 cargo build -p cobdeck`，否则单个 `rustc` 进程可能被 OOM Killer 终止；
 - macOS 需要 Xcode Command Line Tools；
@@ -142,18 +142,18 @@ cargo test --workspace
 的构造耗时：
 
 ```powershell
-.\scripts\smoke.ps1 -Scenario smoke   # 小仓库功能冒烟：启动、Git 面板、SEARCH
-.\scripts\smoke.ps1                   # 大 fixture 帧预算基准（首次会先生成 fixture）
-.\scripts\smoke.ps1 -NoBuild -Phases git,search
+.\scripts\smoke.ps1                   # 构建 release、启动真实窗口并验证命令面板
+.\scripts\smoke.ps1 -NoBuild          # 复用 target\release\cobdeck.exe
+.\scripts\smoke.ps1 -KeepState        # 保留 target\v1-smoke\state 供排查
 ```
 
 - `scripts\bench-fixture.ps1` 在 `target\bench` 生成 10 万文件树、2000 个 Git 变更、
   约 1 万行 diff 和 2 万条搜索命中；已有 fixture 会跳过，`-Clean` 强制重建。
 - `scripts\ui.ps1` 是通用窗口驱动（`wait` / `shot` / `click` / `type` / `scroll` /
   `drag`），坐标是窗口内逻辑像素，按窗口 DPI 换算成物理坐标。
-- `smoke.ps1` 为每个阶段使用独立状态目录 `target\smoke\state-<phase>`，通过
-  `COBDECK_STATE_DIR` 隔离，不读写用户配置；截图在 `target\smoke\shots`，报告在
-  `target\smoke\report.md`。
+- `smoke.ps1` 使用隔离状态目录 `target\v1-smoke\state`，通过
+  `COBDECK_STATE_DIR` 隔离，不读写用户配置；截图在 `target\v1-smoke\shots`，报告在
+  `target\v1-smoke\report.md`。
 - 帧预算只统计根元素树的**构造**耗时（`COBDECK_FRAME_BUDGET=1` +
   `RUST_LOG=cobdeck=debug`）；GPUI 的 layout/paint 在应用无法计时的回调里。
 - 脚本需要**交互式桌面会话**，运行期间不要操作鼠标键盘，也不要同时开着另一个
@@ -161,7 +161,7 @@ cargo test --workspace
 - 每次重新构建 release 后，**第一次启动**可能被 Windows Defender 实时扫描拖住几分钟
   （`Start-Process` 在进程创建前等待扫描）；不是应用卡死，等它完成后后续启动正常。
 
-设置 `COBDECK_STATE_DIR` 会把 `state.json`、`themes/`、`cobdeck.log` / `panic.log` 全部放进该目录。
+设置 `COBDECK_STATE_DIR`（或共享的 `COBDECK_STATE_DIR`）会把 `prefs.json`、`workspaces.json`、`layouts.json`、`cobdeck.log` / `panic.log` 全部放进该目录。
 默认状态目录是 exe 旁的 `.cobdeck\`（仓库里跑就是 `target\debug\.cobdeck\`）；程序目录不可写时退回
 `%APPDATA%\cobdeck\`（配置）与 `%LOCALAPPDATA%\cobdeck\`（日志）。这是自动化运行与便携部署的入口。
 
@@ -169,7 +169,7 @@ cargo test --workspace
 
 ```powershell
 .\scripts\build.ps1 -Release
-# 产物：target\release\cobdeck-v1.exe
+# 产物：target\release\cobdeck.exe
 # 同时复制：target\release\conpty.dll、target\release\OpenConsole.exe
 ```
 
@@ -207,7 +207,7 @@ cargo test --workspace
 安装包：
 
 ```powershell
-.\scripts\installer.ps1                  # 用 target\release\cobdeck-v1.exe 打包
+.\scripts\installer.ps1                  # 用 target\release\cobdeck.exe 打包
 .\scripts\installer.ps1 -Build -Sign     # 先 release 构建并签名
 # 产物：target\dist\CobDeck-Setup-<version>-x64.exe
 ```
