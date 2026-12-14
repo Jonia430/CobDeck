@@ -503,11 +503,13 @@ impl SshControl {
 
         let token = Uuid::new_v4().simple().to_string();
         let marker_start = format!("\x1eCOBDECK_SHELL_ANCHOR:{token}:");
-        let started_at = shell_start_time_script("$pid");
-        let session = shell_session_script("$pid");
-        let tty = shell_tty_script("$pid");
+        let failure_marker = format!("\x1eCOBDECK_SHELL_ANCHOR_FAIL:{token}\x1f");
+        let identity = shell_identity_assignment_script("$pid");
         let script = format!(
-            "pid=$$; start=$({started_at}); session=$({session}); tty=$({tty}); \
+            "pid=$$; {identity}; \
+             if [ \"$#\" -ne 7 ] || [ -z \"$start\" ] || [ -z \"$session\" ] || [ -z \"$tty\" ]; then \
+                 printf \"\\036COBDECK_SHELL_ANCHOR_FAIL:{token}\\037\"; exit 1; \
+             fi; \
              printf \"\\036COBDECK_SHELL_ANCHOR:{token}:%s\\t%s\\t%s\\t%s\\037\" \
              \"$pid\" \"$start\" \"$session\" \"$tty\"; \
              exec \"${{SHELL:-/bin/sh}}\" -l"
@@ -518,7 +520,13 @@ impl SshControl {
                 .await
                 .map_err(|_| anyhow::anyhow!("server did not answer the anchored shell request"))?
                 .context("server rejected the anchored shell request")?;
-            read_shell_anchor(&mut channel, marker_start.as_bytes(), deadline).await
+            read_shell_anchor(
+                &mut channel,
+                marker_start.as_bytes(),
+                failure_marker.as_bytes(),
+                deadline,
+            )
+            .await
         }
         .await;
 
@@ -907,6 +915,7 @@ async fn request_shell_pty(
 async fn read_shell_anchor(
     channel: &mut Channel<russh::client::Msg>,
     marker_start: &[u8],
+    failure_marker: &[u8],
     deadline: Instant,
 ) -> anyhow::Result<(ShellAnchor, Vec<u8>)> {
     let mut output = Vec::new();
@@ -917,6 +926,12 @@ async fn read_shell_anchor(
         match message {
             Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                 output.extend_from_slice(&data);
+                if output
+                    .windows(failure_marker.len())
+                    .any(|window| window == failure_marker)
+                {
+                    bail!("shell PID anchor could not read a complete process identity");
+                }
                 if let Some((anchor, visible)) = take_shell_anchor(&output, marker_start)? {
                     return Ok((anchor, visible));
                 }
@@ -991,35 +1006,30 @@ fn take_shell_anchor(
     Ok(None)
 }
 
-fn shell_start_time_script(pid: &str) -> String {
+fn shell_identity_script(pid: &str) -> String {
     format!(
-        "LC_ALL=C ps -o lstart= -p {pid} 2>/dev/null || \
-         LC_ALL=C ps -p {pid} -o lstart= 2>/dev/null"
+        "identity=$(LC_ALL=C ps -o lstart=,sid=,tty= -p {pid} 2>/dev/null || \
+         LC_ALL=C ps -p {pid} -o lstart=,sid=,tty= 2>/dev/null); \
+         [ -n \"$identity\" ] || identity=$(LC_ALL=C ps -o lstart=,sess=,tty= -p {pid} 2>/dev/null || \
+         LC_ALL=C ps -p {pid} -o lstart=,sess=,tty= 2>/dev/null); \
+         printf '%s' \"$identity\""
     )
 }
 
-fn shell_session_script(pid: &str) -> String {
+fn shell_identity_assignment_script(pid: &str) -> String {
+    let identity = shell_identity_script(pid);
     format!(
-        "LC_ALL=C ps -o sid= -p {pid} 2>/dev/null || \
-         LC_ALL=C ps -p {pid} -o sid= 2>/dev/null"
-    )
-}
-
-fn shell_tty_script(pid: &str) -> String {
-    format!(
-        "LC_ALL=C ps -o tty= -p {pid} 2>/dev/null || \
-         LC_ALL=C ps -p {pid} -o tty= 2>/dev/null"
+        "identity=$({identity}); set -- $identity; \
+         start=\"$1 $2 $3 $4 $5\"; session=\"$6\"; tty=\"$7\""
     )
 }
 
 fn shell_identity_marker_script(pid: u32, marker_start: &str) -> String {
     let pid = pid.to_string();
-    let started_at = shell_start_time_script(&pid);
-    let session = shell_session_script(&pid);
-    let tty = shell_tty_script(&pid);
+    let identity = shell_identity_assignment_script(&pid);
     let marker = marker_start.trim_start_matches('\x1e');
     format!(
-        "start=$({started_at}); session=$({session}); tty=$({tty}); \
+        "{identity}; \
          printf \"\\036{marker}%s\\t%s\\t%s\\037\" \"$start\" \"$session\" \"$tty\""
     )
 }
@@ -1451,6 +1461,14 @@ mod tests {
 
         let changed = b"\x1eCOBDECK_CWD_BEFORE:token:Sun Dec 14 14:02:17 2026\t4321\tpts/1\x1f/home/me\n\x1eCOBDECK_CWD_AFTER:token:Sun Dec 14 14:02:18 2026\t4321\tpts/1\x1f";
         assert!(validated_shell_cwd_output(changed, before, after, &shell).is_none());
+    }
+
+    #[test]
+    fn shell_identity_query_falls_back_from_sid_to_sess() {
+        let script = shell_identity_script("4321");
+        let sid = script.find("lstart=,sid=,tty=").expect("sid query");
+        let sess = script.find("lstart=,sess=,tty=").expect("sess fallback");
+        assert!(sid < sess, "sid must be attempted before sess");
     }
 
     #[test]
