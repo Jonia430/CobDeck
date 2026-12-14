@@ -120,6 +120,8 @@ pub(crate) fn config_from_form(data: &SshFormData, fallback_known_hosts: PathBuf
         // Keepalive still detects a dead link; a healthy idle session may
         // stay open indefinitely.
         inactivity_timeout: None,
+        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
     }
 }
 

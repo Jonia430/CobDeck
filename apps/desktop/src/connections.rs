@@ -198,6 +198,8 @@ mod tests {
             known_hosts_path: None,
             known_hosts_fallback_path: None,
             inactivity_timeout: None,
+            max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+            idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
         };
         remember(&config, None, None);
         assert!(

@@ -70,6 +70,8 @@ fn config(temp: &std::path::Path) -> Option<SshConfig> {
         known_hosts_path: Some(known_hosts_path),
         known_hosts_fallback_path: None,
         inactivity_timeout: None,
+        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
     })
 }
 

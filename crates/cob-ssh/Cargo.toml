@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# In-process SSH server for application tests in dependent crates.
+test-support = []
+
 [dependencies]
 cob-session.workspace = true
 cob-agent.workspace = true

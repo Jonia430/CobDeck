@@ -930,7 +930,7 @@ mod tests {
     fn multiline_regex_and_context_lines() {
         let root = temp_dir("multiline");
         fs::write(root.join("a.txt"), "before\nstart\nmiddle\nend\nafter\n").unwrap();
-        let mut options = SearchOptions {
+        let options = SearchOptions {
             regex: true,
             multiline: true,
             context_lines: 1,
@@ -949,7 +949,7 @@ mod tests {
     fn preserve_case_applies_blum_style_patterns() {
         let root = temp_dir("preserve");
         fs::write(root.join("a.txt"), "FOO foo Foo\n").unwrap();
-        let mut options = SearchOptions {
+        let options = SearchOptions {
             preserve_case: true,
             ..SearchOptions::default()
         };

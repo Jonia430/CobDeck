@@ -74,6 +74,14 @@ impl PaneDockContent {
         }
     }
 
+    #[cfg(test)]
+    fn deferred_title(&self) -> Option<SharedString> {
+        match self {
+            Self::DeferredTerminal { title, .. } => Some(title.clone()),
+            _ => None,
+        }
+    }
+
     fn title(&self, _fallback: &SharedString, cx: &App) -> SharedString {
         match self {
             Self::Terminal(pane) => pane.read(cx).title(),
@@ -606,6 +614,18 @@ impl DockPanePanel {
     }
 }
 
+fn is_deferred_activation_key(key: &str) -> bool {
+    matches!(key, "enter" | "space")
+}
+
+fn deferred_action_text(remote_available: bool) -> SharedString {
+    if remote_available {
+        tr("点击连接").into()
+    } else {
+        tr("连接已断开，点击重连").into()
+    }
+}
+
 impl PaneDockContent {
     fn observe(&self, cx: &mut Context<DockPanePanel>) -> Option<Subscription> {
         match self {
@@ -961,7 +981,7 @@ impl Render for DockPanePanel {
                     .cursor_pointer()
                     .track_focus(&self.focus_handle)
                     .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                        if !matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        if !is_deferred_activation_key(event.keystroke.key.as_str()) {
                             return;
                         }
                         cx.stop_propagation();
@@ -979,13 +999,9 @@ impl Render for DockPanePanel {
                     })
                     .child(Label::new(title.clone()).text_sm())
                     .child(
-                        Label::new(if *remote_available {
-                            tr("点击连接")
-                        } else {
-                            tr("连接已断开，点击重连")
-                        })
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground),
+                        Label::new(deferred_action_text(*remote_available))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground),
                     )
                     .into_any_element()
             }
@@ -1798,5 +1814,31 @@ mod tests {
         assert!(online.same_entity(&same));
         assert!(!online.same_entity(&offline));
         assert!(!online.same_entity(&renamed));
+    }
+
+    #[test]
+    fn deferred_placeholder_activates_on_enter_and_space_only() {
+        assert!(is_deferred_activation_key("enter"));
+        assert!(is_deferred_activation_key("space"));
+        assert!(!is_deferred_activation_key("escape"));
+        assert!(!is_deferred_activation_key("a"));
+    }
+
+    #[test]
+    fn deferred_placeholder_title_and_labels_follow_saved_state() {
+        let saved = PaneDockContent::DeferredTerminal {
+            title: "Build shell".into(),
+            remote_available: true,
+        };
+        assert_eq!(
+            saved.deferred_title(),
+            Some(SharedString::from("Build shell"))
+        );
+        assert_ne!(
+            saved.deferred_title(),
+            Some(SharedString::from("Terminal 1"))
+        );
+        assert_eq!(deferred_action_text(true), tr("点击连接"));
+        assert_eq!(deferred_action_text(false), tr("连接已断开，点击重连"));
     }
 }

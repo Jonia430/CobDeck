@@ -171,10 +171,12 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 
 - 工作区根是远程绝对路径，列表和布局存到 `state.json` 同级的 `remote/<user>@<host>-<port>/`；
 - 窗口打开时优先复用该主机上次 active 的 workspace；主机还没有工作区时才用登录 shell 的 `pwd`（`~`）作为第一个 workspace，不自动弹选择器，只有该目录无法通过 SFTP 规范化时才回退到远程文件夹选择器。连接本身放进 `pending_remote_session`，填入该 workspace 保存布局的 active pane（新 workspace 则是第一个 tab），不额外建一条连接；workspace 根与登录目录不同时，这条 shell 会收到一行 `cd` 进入启动目录；
-- 远程 workspace 的 tab/分屏布局在启动或主机重连时重放：保存的 layout、tab 标题、分屏比例和 active tab/pane 立即安装，但已保存的终端 pane 先显示“点击连接”占位，不创建 shell; 用户点击窗格或选择该 tab 时，才消费初始连接或通过 `RemoteWindow.control.open_shell` 创建这一个 pane 的 shell。因此重连 100 个历史终端不会瞬间启动 100 个远端进程。pane 从保存的 cwd（没有则 workspace 根）启动；cwd 由该 pane 的 `ShellAnchor` 进程子树探测顺带读取并写入布局。后台 workspace 同样只恢复结构和占位，切回后仍按 pane 激活；
+- 远程 workspace 重放与按需恢复规则：启动或主机重连时立即安装保存的 layout、tab 标题、分屏比例和 active tab/pane，但已保存的终端 pane 只显示“点击连接”占位，不创建 shell。用户点击窗格、按 Enter/Space 或选择该 tab 时，才消费初始连接或通过 `RemoteWindow.control.open_shell` 为这一个 pane 创建 shell，因此重连 100 个历史终端不会瞬间启动 100 个远端进程。
+- 远程窗格启动目录规则：pane 从保存的 cwd 启动，没有有效 cwd 时回退到 workspace 根；cwd 由该 pane 的 `ShellAnchor` 进程子树探测顺带读取并写回布局。
+- 后台 workspace 与离线主机规则：后台 workspace 同样只恢复结构和占位，切回后仍按 pane 激活。宿主和占位符按 `SshControl` 的真实链路健康状态（`Healthy` / `Degraded` / `Down`）判断在线；控制链路全部失效时保留 deferred 记录并触发宿主重连，重连成功后激活等待中的 pane；
 - tab、分屏和 workspace 共享窗口级已认证 transport pool，每个 shell 只占自己的 session channel，并携带独立 PID anchor。探针只扫描 anchor 子树，缺失或失效时返回不可用，不再把连接级 sshd 当成 pane；
 - 新 tab 在共享连接上打开 shell 后进入 workspace 根；分屏先通过源 pane 的 anchor 探测其交互 shell 的当前目录（`PS_COMMAND` 先取 `pgid,sid,tpgid,tty`，按终端的**前台进程组**向上找到用户正在输入的交互 shell——兼容 `csh -c csh` 这类登录包装壳和前台命令/管道；`ps` 不支持这些列时回退到树形规则；再 `readlink /proc/<pid>/cwd`，或 `lsof`/`pwdx`），探测与新 shell channel 并行，新 shell 随后进入探测目录；探测失败时回退到 workspace 根并提示。窗格标题栏的 **以此目录打开工作区** 复用同一探测和超时预算，并支持 sshd 与非 shell 登录包装进程之间的嵌套 shell；快速打开在探测失败时不回退到 workspace 根，而是显示错误，避免在 pane 已 `cd` 后误开 `~`；
-- `ensure_remote_workspace` 为活动 pane 建立 `RemoteFs` 并同步 FILES/GIT/Agent；窗口级 `control`、FILES/GIT/搜索和远程目录选择器共享连接池。每条 transport 按 OpenSSH 默认 `MaxSessions=10` 规划：shell 上限 8、SFTP 上限 1，并始终为 exec/探针保留 1 个轮转名额；shell 名额耗尽或服务端以更小的 `MaxSessions` 拒绝新 session 时，自动串行建立并认证下一条 transport，因此终端数量不受单连接上限约束；任何 permit 获取都受调用方 deadline 约束并返回明确错误；
+- `ensure_remote_workspace` 为活动 pane 建立 `RemoteFs` 并同步 FILES/GIT/Agent；窗口级 `control`、FILES/GIT/搜索和远程目录选择器共享连接池。每条 transport 按 OpenSSH 默认 `MaxSessions=10` 规划：shell 上限 8、SFTP 上限 1，并始终为 exec/探针保留 1 个轮转名额；shell 名额耗尽或服务端以更小的 `MaxSessions` 拒绝新 session 时，自动串行建立并认证下一条 transport，因此终端数量不受单连接上限约束；空闲 transport 自动收缩到至少一条，池总量受 `max_transports` 限制，认证失败按指数退避；溢出认证受调用方 deadline 约束，空闲回收关闭 transport 受固定超时约束；
 - 本地窗口恢复旧 `layouts.json` 时拒绝 `ssh` pane，防止重新出现本地/远程混用。
 
 **多主机窗口**（2026-11-18，`app/hosts.rs`）：
@@ -186,7 +188,7 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 - 「移到新窗口」不重连：`pop_out_host` 把整个 `HostSlot`（含 `SpaceRuntime`、`Entity<TerminalView>`、`SessionHandle`、编辑器缓冲和 undo）交给 `CobDeckApp::new_handover`。`PaneRuntime.subscription` 保存根实体对视图的订阅；交接时先 drop 旧订阅，新窗口对活动与后台工作区的每个 pane 重新 `subscribe_terminal_events`，再 `sync_pane_visibility` 并把 `next_id` 推到已搬走的 pane/tab/split id 之后。
 - 后台主机在窗口关闭时由 `write_stashed_host_backups` / `flush_stashed_hosts` 各自落盘，主题/字体变化通过 `apply_terminal_style` 同样推到后台主机的 pane。
 
-> 2026-12-14 已落地共享 transport、shell PID anchor 和分池通道预算；断线状态机仍未完整实现，见 [SSH-CONNECTION-REUSE.md](SSH-CONNECTION-REUSE.md) 与 [SSH 重连评审](CODE-REVIEW-2026-12-14-SSH-RECONNECT.md)。
+> 2026-12-14 已落地共享 transport、shell PID anchor、分池通道预算、链路健康状态（`Healthy` / `Degraded` / `Down`）与按需宿主重连入口；自动断线恢复状态机仍未完整实现，见 [SSH-CONNECTION-REUSE.md](SSH-CONNECTION-REUSE.md) 与 [SSH 重连评审](CODE-REVIEW-2026-12-14-SSH-RECONNECT.md)。
 
 > 2026-11-26 记录了更长期的持久会话方向，**尚未实现**：见
 > [SESSION-SERVER.md](SESSION-SERVER.md)。它把 PTY/VT 权威、固定逻辑尺寸、

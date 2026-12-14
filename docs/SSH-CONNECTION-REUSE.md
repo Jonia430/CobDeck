@@ -1,15 +1,16 @@
 # SSH 连接复用与断线重连（方案记录）
 
-> 状态：**部分实现**（方案记录于 2026-11-16；共享 shell、PID anchor 与通道预算于 2026-12-14 落地，断线状态机仍未完成）。
+> 状态：**部分实现**（方案记录于 2026-11-16；共享 shell、PID anchor、通道预算、链路健康状态与按需宿主重连于 2026-12-14 落地，自动断线恢复状态机仍未完成）。
 > 基线：`a736d2f`（2026-11-16，工作区干净）。
-> 一句话：现在一个远程窗口维护一组可自动扩展的已认证 transport，tab/分屏/工作区只开 shell channel，SFTP 在窗口内共享一个 subsystem；单条 transport 的 shell 名额满后继续建立下一条。断线状态机仍未完成。
+> 一句话：现在一个远程窗口维护一组可自动扩展的已认证 transport，tab/分屏/工作区只开 shell channel，SFTP 在窗口内共享一个 subsystem；单条 transport 的 shell 名额满后继续建立下一条，空闲 transport 收缩、总量上限与认证失败退避已实现。
 
 > 实现差异（2026-12-14）：PID + 进程启动时间 + SID/TTY anchor 由 `open_shell` 在 PTY exec 包装中输出随机
 > marker 并原地捕获，没有使用 PID 文件；anchor 在进入终端网格前剥离，探针在同一份带 `lstart` 的 `ps`
 > 快照中同时校验这些字段以拒绝 PID 复用；CWD 读取前后也会复核同一身份。通道预算实际
 > 每条 transport 为总 10、shell 8、SFTP 1，并为交互 exec 与探针保留 1 个轮转名额；
 > shell 满载时自动增加 transport，终端数量不受单连接上限约束，所有获取都带 deadline。
-> 这已消除多 pane 串号和长生命周期通道永久饿死控制操作的问题；自动/手动断线重连
+> 这已消除多 pane 串号和长生命周期通道永久饿死控制操作的问题；链路健康状态
+> （`Healthy` / `Degraded` / `Down`）和占位符/终端的手动宿主重连入口已落地，自动断线重连
 > 仍需按 §6.4 单独实现。
 
 ## 1. 结论先行
@@ -192,7 +193,7 @@ UI：
 ### 6.5 容量与第二条连接
 
 - 当前每条 transport 预算为总 10、shell 8、SFTP 1，并保留 1 个 exec/探针名额；在 OpenSSH 默认 `MaxSessions=10` 下，8 个终端加 FILES 的共享 SFTP 可以同时工作。第 9 个 shell 及其他超出单连接容量的终端会自动触发下一条 transport，不再向用户返回 `MaxSessions` 配额错误。
-- 已实现连接池基础版：`RemoteWindow.control` 维护按需扩容的 transport pool，关闭 pane 时归还对应 shell 名额；探针锚点是 PID，不受 transport 归属影响。后续只保留显式 `MaxSessions` 探测与空闲收缩。
+- 已实现连接池：`RemoteWindow.control` 维护按需扩容的 transport pool，关闭 pane 时归还对应 shell 名额；探针锚点是 PID，不受 transport 归属影响；空闲 transport 自动收缩到至少一条，池总量受 `max_transports` 限制，认证失败按指数退避。后续只保留显式 `MaxSessions` 探测。
 
 ### 6.6 文档与测试同步
 
@@ -237,7 +238,7 @@ UI：
 - **阶段 1**：`cob-ssh` 引入 `SshLink` + `open_shell` + anchored 探针（旧路径保留）；`cob-agent` 加 `probe_agent_for_pid` / `probe_cwd_for_pid`；`ssh_e2e` 覆盖“一条连接两个 shell、两个 agent 不串、anchor 读回”。
 - **阶段 2**：桌面端切换到共享 link（tab/split/工作区），删除逐 pane `connect_session`；SFTP 跨工作区复用；修僵尸句柄。
 - **阶段 3**：重连状态机 + UI + 编辑器断线保护 + 文档改写 + 手工回归。
-- **阶段 4（已完成基础版）**：连接池/自动扩容；按服务端容量拒绝继续增加 transport，后续可增加显式 `MaxSessions` 探测与空闲收缩。
+- **阶段 4（已实现）**：连接池/自动扩容；按服务端容量拒绝继续增加 transport；已增加空闲 transport 收缩、总量上限与认证失败退避；后续可增加显式 `MaxSessions` 探测。
 
 ## 9. 验收
 

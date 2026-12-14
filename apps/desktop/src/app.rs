@@ -20,7 +20,7 @@ use cob_git::{CommitOptions, GitCommit, GitRepo, GitStatus, parse_log, parse_sta
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use cob_search::SearchOptions;
 use cob_secret::SecretString;
-use cob_ssh::{SshAuth, SshConfig, SshControl, SshSession};
+use cob_ssh::{ConnectionState, SshAuth, SshConfig, SshControl, SshSession};
 use cob_workspace::{SidebarNode, WorkspaceSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -3459,6 +3459,8 @@ struct SshForm {
     one_key_label: Entity<InputState>,
     trust_new: bool,
     connecting: bool,
+    /// Host id of the in-flight connection attempt, for scoped cancellation.
+    connecting_host: Option<String>,
     error: Option<SharedString>,
 }
 
@@ -3546,13 +3548,24 @@ impl HostIdentity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostConnection {
     Connected,
+    /// At least one pooled transport still works, but another link is dead or
+    /// unhealthy.
+    Degraded,
     Disconnected,
     Connecting,
 }
 
 impl HostConnection {
     fn is_connected(self) -> bool {
-        matches!(self, Self::Connected)
+        matches!(self, Self::Connected | Self::Degraded)
+    }
+}
+
+fn host_connection_from_state(state: ConnectionState) -> HostConnection {
+    match state {
+        ConnectionState::Healthy => HostConnection::Connected,
+        ConnectionState::Degraded => HostConnection::Degraded,
+        ConnectionState::Down => HostConnection::Disconnected,
     }
 }
 
@@ -3694,6 +3707,15 @@ struct HostSlot {
     state: HostState,
 }
 
+/// The deferred pane a user tried to activate while its host was offline.
+#[derive(Clone)]
+struct PendingDeferredActivation {
+    host_id: String,
+    workspace_id: String,
+    tab_id: String,
+    pane_id: String,
+}
+
 type UpdateChannelSelect = SelectState<SearchableVec<&'static str>>;
 
 pub struct DeckApp {
@@ -3705,6 +3727,13 @@ pub struct DeckApp {
     /// directory in a remote window.
     workspaces_path: PathBuf,
     layouts_path: PathBuf,
+    /// Where this window records its mode for the next launch. Empty disables
+    /// the write.
+    last_session_path: PathBuf,
+    /// Keeps a test window's temporary state directory alive exactly as long
+    /// as the window.
+    #[cfg(test)]
+    test_state_dir: Option<tempfile::TempDir>,
     /// The active host's connection. `None` for a local window and while the
     /// active remote host is disconnected.
     remote: Option<RemoteWindow>,
@@ -3841,6 +3870,9 @@ pub struct DeckApp {
     /// The window's first SSH shell, consumed by the active workspace's first
     /// restored pane (or by a new tab when the layout is empty).
     pending_session: Option<SshSession>,
+    /// A deferred pane the user activated while the host was down. It is
+    /// activated as soon as the host reconnect succeeds.
+    pending_deferred_activation: Option<PendingDeferredActivation>,
     _search_sub: Subscription,
     _add_ws_sub: Option<Subscription>,
     _commit_sub: Subscription,
@@ -3945,24 +3977,96 @@ impl DeckApp {
             return Some(HostConnection::Connecting);
         }
         if self.active_host_id().as_deref() == Some(host_id) {
-            return Some(if self.remote.is_some() {
-                HostConnection::Connected
-            } else {
-                HostConnection::Disconnected
+            return Some(match self.remote.as_ref() {
+                Some(remote) => host_connection_from_state(remote.control.connection_state_now()),
+                None => HostConnection::Disconnected,
             });
         }
-        self.hosts.get(host_id).map(|slot| slot.connection)
+        self.hosts.get(host_id).map(|slot| {
+            if slot.connection.is_connected() {
+                // A silently dead or degraded control behind a background
+                // host must be reported from the actual pool state.
+                match slot.state.remote.as_ref() {
+                    Some(remote) => {
+                        host_connection_from_state(remote.control.connection_state_now())
+                    }
+                    None => HostConnection::Disconnected,
+                }
+            } else {
+                slot.connection
+            }
+        })
+    }
+
+    /// Whether the active remote host's transport pool still has a live link.
+    fn remote_connected(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|remote| remote.control.is_connected_now())
+    }
+
+    fn clear_pending_deferred_for_host(&mut self, host_id: &str) {
+        if self
+            .pending_deferred_activation
+            .as_ref()
+            .is_some_and(|pending| pending.host_id == host_id)
+        {
+            self.pending_deferred_activation = None;
+        }
+    }
+
+    /// Reset remote panes that were waiting for a host reconnect after that
+    /// reconnect failed or was cancelled, so their retry UI returns.
+    /// Only panes of `host_id` are touched: another host's pane may be
+    /// mid-connect and must keep its pending result.
+    fn abort_remote_reconnect_waiters(
+        &mut self,
+        host_id: &str,
+        message: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut terminals: Vec<Entity<TerminalPane>> = Vec::new();
+        for space in self.spaces.values().chain(
+            self.hosts
+                .values()
+                .flat_map(|slot| slot.state.spaces.values()),
+        ) {
+            for pane in space.panes.values() {
+                if let Some(terminal) = pane.terminal() {
+                    terminals.push(terminal.clone());
+                }
+            }
+        }
+        terminals.retain(|terminal| {
+            terminal
+                .read(cx)
+                .remote_endpoint()
+                .is_some_and(|(user, host, port)| {
+                    HostIdentity::new(user, host, port).id() == host_id
+                })
+        });
+        let message: Option<SharedString> = message.map(Into::into);
+        for terminal in terminals {
+            terminal.update(cx, |pane, cx| {
+                pane.reconnect_aborted(message.clone(), cx);
+            });
+        }
     }
 
     /// `true` when the host already has a live control channel in this window,
     /// active or stashed.
     fn host_is_connected(&self, host_id: &str) -> bool {
         if self.active_host_id().as_deref() == Some(host_id) {
-            return self.remote.is_some();
+            return self.remote_connected();
         }
-        self.hosts
-            .get(host_id)
-            .is_some_and(|slot| slot.connection.is_connected() && slot.state.remote.is_some())
+        self.hosts.get(host_id).is_some_and(|slot| {
+            slot.connection.is_connected()
+                && slot
+                    .state
+                    .remote
+                    .as_ref()
+                    .is_some_and(|remote| remote.control.is_connected_now())
+        })
     }
 
     /// Switch the window's active host. The outgoing host keeps its sessions
@@ -3970,6 +4074,13 @@ impl DeckApp {
     fn switch_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_host_id().as_deref() == Some(host_id) {
             return;
+        }
+        if self
+            .pending_deferred_activation
+            .as_ref()
+            .is_some_and(|pending| pending.host_id != host_id)
+        {
+            self.pending_deferred_activation = None;
         }
         // The watcher belongs to the installed host. Drop it before moving
         // that host's state into the background so no old path tree can keep
@@ -3990,7 +4101,7 @@ impl DeckApp {
                 }
             }
         }
-        let was_connected = self.remote.is_some();
+        let was_connected = self.remote_connected();
         if let Some(identity) = self.active_host.take() {
             let mut state = HostState::take_active(self);
             // An SFTP handshake still in flight is dropped by the generation
@@ -4105,6 +4216,12 @@ impl DeckApp {
                 Err(_) => {
                     let _ = this.update_in(cx, |this, _, cx| {
                         this.host_reconnecting.remove(&host_id);
+                        this.clear_pending_deferred_for_host(&host_id);
+                        this.abort_remote_reconnect_waiters(
+                            &host_id,
+                            Some(tr("SSH 连接已断开").to_string()),
+                            cx,
+                        );
                         cx.notify();
                     });
                     return;
@@ -4123,6 +4240,7 @@ impl DeckApp {
                 match result {
                     Ok(start) => {
                         if let Err(error) = this.join_host(start, window, cx) {
+                            this.abort_remote_reconnect_waiters(&host_id, Some(error.clone()), cx);
                             this.fill_ssh_account(
                                 &identity.user,
                                 &identity.host,
@@ -4133,14 +4251,17 @@ impl DeckApp {
                             );
                         }
                     }
-                    Err(error) => this.fill_ssh_account(
-                        &identity.user,
-                        &identity.host,
-                        identity.port,
-                        Some(error),
-                        window,
-                        cx,
-                    ),
+                    Err(error) => {
+                        this.abort_remote_reconnect_waiters(&host_id, Some(error.clone()), cx);
+                        this.fill_ssh_account(
+                            &identity.user,
+                            &identity.host,
+                            identity.port,
+                            Some(error),
+                            window,
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -4166,7 +4287,7 @@ impl DeckApp {
         if self.active_host_id().as_deref() != Some(host_id) {
             return;
         }
-        if self.remote.is_some() {
+        if self.remote_connected() {
             self.activate_workspace(workspace_id, window, cx);
         }
     }
@@ -4220,10 +4341,14 @@ impl DeckApp {
         let home = start.home.clone();
         let session = start.session;
         if self.active_host_id().as_deref() == Some(host_id.as_str()) {
-            let live = self.remote.is_some()
+            let live = self.remote_connected()
                 && self
                     .current_space()
                     .is_some_and(|space| !space.layout.tabs.is_empty());
+            let previous_dead = self
+                .remote
+                .as_ref()
+                .is_some_and(|remote| !remote.control.is_connected_now());
             self.remote = Some(remote);
             self.active_host_error = None;
             if live {
@@ -4233,12 +4358,24 @@ impl DeckApp {
                 self.record_last_session();
                 return Ok(());
             }
+            if previous_dead {
+                // The old control died silently. Persist the layouts and
+                // rebuild the spaces with the new control so every terminal
+                // returns to a deferred placeholder instead of staying bound
+                // to the dead pool.
+                self.persist_layouts(cx);
+                self.spaces.clear();
+                self.host_generation = self.host_generation.wrapping_add(1);
+                self.git_generation = self.git_generation.wrapping_add(1);
+                self.search_generation = self.search_generation.wrapping_add(1);
+            }
             self.pending_session = Some(session);
             let active = match self.ensure_host_workspace(&home) {
                 Some(id) => id,
                 None => return Err(tr("无法打开远程工作区").to_string()),
             };
             self.activate_workspace(&active, window, cx);
+            self.finish_pending_deferred_activation(window, cx);
             self.record_last_session();
             return Ok(());
         }
@@ -4252,12 +4389,20 @@ impl DeckApp {
                 state: HostState::load(&identity),
             },
         };
-        let live = slot.state.remote.is_some()
+        let previous_dead = slot
+            .state
+            .remote
+            .as_ref()
+            .is_some_and(|remote| !remote.control.is_connected_now());
+        let live = !previous_dead
             && slot
                 .state
                 .spaces
                 .values()
                 .any(|space| !space.layout.tabs.is_empty());
+        if previous_dead {
+            slot.state.spaces.clear();
+        }
         slot.state.remote = Some(remote);
         if live {
             // Already connected in the background; keep its panes and drop
@@ -4283,7 +4428,65 @@ impl DeckApp {
         }
         self.hosts.insert(host_id.clone(), slot);
         self.switch_host(&host_id, window, cx);
+        self.finish_pending_deferred_activation(window, cx);
         Ok(())
+    }
+
+    /// Activate the deferred pane that waited for a host reconnect.
+    fn finish_pending_deferred_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_deferred_activation.clone() else {
+            return;
+        };
+        if self.active_host_id().as_deref() != Some(pending.host_id.as_str()) {
+            return;
+        }
+        if !self.remote_connected() {
+            return;
+        }
+        if !self.spaces.contains_key(&pending.workspace_id) {
+            if self.workspaces.get(&pending.workspace_id).is_none() {
+                self.pending_deferred_activation = None;
+                return;
+            }
+            self.activate_workspace(&pending.workspace_id, window, cx);
+        }
+        let pending_deferred = self.spaces.get(&pending.workspace_id).is_some_and(|space| {
+            space
+                .deferred_remote_terminals
+                .contains_key(&pending.pane_id)
+        });
+        self.pending_deferred_activation = None;
+        if !pending_deferred {
+            return;
+        }
+        if self.active_ws != pending.workspace_id {
+            self.activate_workspace(&pending.workspace_id, window, cx);
+        }
+        self.activate_pane(&pending.tab_id, &pending.pane_id, window, cx);
+    }
+
+    /// Remember a deferred pane whose host is down and start the real host
+    /// reconnect path (saved credentials or the SSH form).
+    #[allow(clippy::too_many_arguments)]
+    fn request_deferred_activation(
+        &mut self,
+        host_id: String,
+        workspace_id: String,
+        tab_id: &str,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_host_id().as_deref() != Some(host_id.as_str()) {
+            return;
+        }
+        self.pending_deferred_activation = Some(PendingDeferredActivation {
+            host_id: host_id.clone(),
+            workspace_id,
+            tab_id: tab_id.to_string(),
+            pane_id: pane_id.to_string(),
+        });
+        self.open_host(&host_id, window, cx);
     }
 
     /// End one host's sessions, drop its control channel and keep its
@@ -4296,6 +4499,7 @@ impl DeckApp {
             );
             return;
         }
+        self.clear_pending_deferred_for_host(host_id);
         self.host_generation = self.host_generation.wrapping_add(1);
         self.git_generation = self.git_generation.wrapping_add(1);
         self.search_generation = self.search_generation.wrapping_add(1);
@@ -4357,6 +4561,7 @@ impl DeckApp {
             );
             return;
         }
+        self.clear_pending_deferred_for_host(host_id);
         self.host_generation = self.host_generation.wrapping_add(1);
         self.git_generation = self.git_generation.wrapping_add(1);
         self.search_generation = self.search_generation.wrapping_add(1);
@@ -4449,6 +4654,7 @@ impl DeckApp {
             );
             return;
         }
+        self.clear_pending_deferred_for_host(host_id);
         let is_active = self.active_host_id().as_deref() == Some(host_id);
         if is_active {
             self.persist_layouts(cx);
@@ -4512,7 +4718,10 @@ impl DeckApp {
             Err(error) => {
                 log::warn!("1.0 remote: host handover failed: {error}");
                 if let Some(state) = handover.borrow_mut().take() {
-                    let connected = state.remote.is_some();
+                    let connected = state
+                        .remote
+                        .as_ref()
+                        .is_some_and(|remote| remote.control.is_connected_now());
                     if is_active {
                         let id = identity.id();
                         if !self.host_order.contains(&id) {
@@ -4692,6 +4901,7 @@ impl DeckApp {
             };
             let detail = match connection {
                 HostConnection::Connected => tr("已连接"),
+                HostConnection::Degraded => tr("部分连接异常"),
                 HostConnection::Disconnected => tr("已断开"),
                 HostConnection::Connecting => tr("连接中…"),
             };
@@ -5155,6 +5365,9 @@ impl DeckApp {
             layouts: layouts.clone(),
             workspaces_path,
             layouts_path,
+            last_session_path: prefs::last_session_path(),
+            #[cfg(test)]
+            test_state_dir: None,
             remote,
             active_host,
             hosts: HashMap::new(),
@@ -5222,6 +5435,7 @@ impl DeckApp {
             pending_window_close: false,
             pending_install: None,
             pending_session: None,
+            pending_deferred_activation: None,
             _search_sub: search_sub,
             _add_ws_sub: None,
             _commit_sub: commit_sub,
@@ -5426,6 +5640,8 @@ impl DeckApp {
             known_hosts_path: None,
             known_hosts_fallback_path: Some(prefs::known_hosts_fallback()),
             inactivity_timeout: None,
+            max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+            idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
         }
     }
 
@@ -5471,7 +5687,7 @@ impl DeckApp {
         // An offline remote workspace has no pane runtime. Only the host row
         // may reconnect it; a workspace click or shortcut must not turn into a
         // second connection path.
-        if self.is_remote() && self.remote.is_none() {
+        if self.is_remote() && !self.remote_connected() {
             return;
         }
         if !self.workspaces.activate(id) {
@@ -5489,7 +5705,7 @@ impl DeckApp {
         let needs_tab = self
             .current_space()
             .is_none_or(|space| space.layout.tabs.is_empty());
-        if needs_tab && (!self.is_remote() || self.remote.is_some()) {
+        if needs_tab && (!self.is_remote() || self.remote_connected()) {
             self.create_terminal_tab(None, window, cx);
         }
         // A previous SFTP handshake may have failed or been dropped while the
@@ -5554,7 +5770,7 @@ impl DeckApp {
         if self.is_remote() {
             // A disconnected host keeps its workspaces and layouts but opens
             // no panes: every remote pane needs a live authenticated channel.
-            if self.remote.is_none() {
+            if !self.remote_connected() {
                 return;
             }
             let Some(root) = self
@@ -5607,6 +5823,9 @@ impl DeckApp {
         let Some(remote) = self.remote.clone() else {
             return;
         };
+        if !remote.control.is_connected_now() {
+            return;
+        }
         let control = remote.control.clone();
         let Some(space) = self.spaces.get_mut(&ws_id) else {
             return;
@@ -6813,6 +7032,32 @@ impl DeckApp {
                         }
                     });
                 }
+                PaneEvent::ReconnectRequested => {
+                    let pane_id = pane_for_activation.clone();
+                    // Resolve the target host/workspace/tab now, while the
+                    // event still belongs to the pane that emitted it.
+                    let host_id = this.active_host_id();
+                    let workspace_id = this.active_ws.clone();
+                    let tab_id = this
+                        .current_space()
+                        .and_then(|space| space.layout.pane_tab(&pane_id))
+                        .map(|tab| tab.id.clone());
+                    if let (Some(host_id), Some(tab_id)) = (host_id, tab_id) {
+                        cx.defer_in(window, move |this, window, cx| {
+                            if this.active_host_id().as_deref() != Some(host_id.as_str()) {
+                                return;
+                            }
+                            this.request_deferred_activation(
+                                host_id,
+                                workspace_id,
+                                &tab_id,
+                                &pane_id,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                }
                 // A turn finished somewhere the user is not looking. A
                 // visible pane is acknowledged by the visibility sync and by
                 // the pane itself, so it never notifies.
@@ -7613,7 +7858,13 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let host_id = self.active_host_id();
+        let workspace_id = self.active_ws.clone();
         self.restore_deferred_remote_terminal(pane_id, window, cx);
+        let still_deferred = self
+            .spaces
+            .get(&workspace_id)
+            .is_some_and(|space| space.deferred_remote_terminals.contains_key(pane_id));
         let Some(space) = self.current_space_mut() else {
             return;
         };
@@ -7627,6 +7878,12 @@ impl DeckApp {
         self.sync_pane_visibility(cx);
         self.persist_layouts(cx);
         cx.notify();
+        if still_deferred
+            && !self.remote_connected()
+            && let Some(host_id) = host_id
+        {
+            self.request_deferred_activation(host_id, workspace_id, tab_id, pane_id, window, cx);
+        }
     }
 
     fn restore_deferred_remote_terminal(
@@ -7638,8 +7895,11 @@ impl DeckApp {
         let Some(remote) = self
             .remote
             .as_ref()
+            .filter(|remote| remote.control.is_connected_now())
             .map(|remote| (remote.config.clone(), remote.control.clone()))
         else {
+            // Keep the deferred record while the host is down so a later
+            // reconnect can still activate it; never bind it to a dead pool.
             return false;
         };
         let workspace_id = self.active_ws.clone();
@@ -7819,12 +8079,35 @@ impl DeckApp {
     }
 
     fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(pane_id) = self
+        let target = self
             .current_space()
             .and_then(|space| space.layout.tabs.get(index))
-            .and_then(|tab| tab.active_pane.clone())
-        {
+            .and_then(|tab| {
+                tab.active_pane
+                    .clone()
+                    .map(|pane_id| (tab.id.clone(), pane_id))
+            });
+        if let Some((tab_id, pane_id)) = target {
+            let host_id = self.active_host_id();
             self.restore_deferred_remote_terminal(&pane_id, window, cx);
+            let workspace_id = self.active_ws.clone();
+            let still_deferred = self
+                .spaces
+                .get(&workspace_id)
+                .is_some_and(|space| space.deferred_remote_terminals.contains_key(&pane_id));
+            if still_deferred
+                && !self.remote_connected()
+                && let Some(host_id) = host_id
+            {
+                self.request_deferred_activation(
+                    host_id,
+                    workspace_id,
+                    &tab_id,
+                    &pane_id,
+                    window,
+                    cx,
+                );
+            }
         }
         let Some(space) = self.current_space_mut() else {
             return;
@@ -9589,7 +9872,7 @@ impl DeckApp {
         self.add_ws_input = None;
         self.remote_picker = RemotePicker::default();
         self._add_ws_sub = None;
-        self.dismiss_ssh();
+        self.dismiss_ssh(cx);
         self.show_overlay(Overlay::Prompt, window, cx);
         let input = self.prompt.as_ref().map(|prompt| prompt.input.clone());
         window.defer(cx, move |window, cx| {
@@ -10806,7 +11089,7 @@ impl DeckApp {
         self.add_ws_open = true;
         self.palette = None;
         self.settings_open = false;
-        self.dismiss_ssh();
+        self.dismiss_ssh(cx);
         if self.is_remote() {
             // A new remote workspace starts at the login directory, the way a
             // fresh shell does, rather than at the workspace that happens to
@@ -10977,6 +11260,7 @@ impl DeckApp {
             one_key_label,
             trust_new: false,
             connecting: false,
+            connecting_host: None,
             error: None,
         });
         self.settings_open = false;
@@ -11122,9 +11406,17 @@ impl DeckApp {
     }
 
     /// Drop the SSH form and invalidate any connection still opening for it.
-    fn dismiss_ssh(&mut self) {
-        if self.ssh_form.take().is_some() {
+    fn dismiss_ssh(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = self.ssh_form.take() {
             self.ssh_generation = self.ssh_generation.wrapping_add(1);
+            self.pending_deferred_activation = None;
+            if let Some(host_id) = form.connecting_host {
+                self.abort_remote_reconnect_waiters(
+                    &host_id,
+                    Some(tr("SSH 连接已断开").to_string()),
+                    cx,
+                );
+            }
         }
     }
 
@@ -11164,7 +11456,10 @@ impl DeckApp {
             }
             None => LastSession::Local,
         };
-        last_session::save(&prefs::last_session_path(), &session);
+        if self.last_session_path.as_os_str().is_empty() {
+            return;
+        }
+        last_session::save(&self.last_session_path, &session);
     }
 
     /// Reconnect the saved host with its stored credentials. The local shell
@@ -11395,7 +11690,10 @@ impl DeckApp {
         // An OpenSSH `Host` alias resolves to the real host name before the
         // connection and the known_hosts check.
         config.resolve_alias();
+        let attempt_host =
+            HostIdentity::new(config.user.clone(), config.host.clone(), config.port).id();
         form.connecting = true;
+        form.connecting_host = Some(attempt_host.clone());
         form.error = None;
         self.ssh_generation = self.ssh_generation.wrapping_add(1);
         let generation = self.ssh_generation;
@@ -11474,6 +11772,11 @@ impl DeckApp {
                                 this.close_overlays(window, cx);
                             }
                             Err(error) => {
+                                this.abort_remote_reconnect_waiters(
+                                    &host_id,
+                                    Some(error.clone()),
+                                    cx,
+                                );
                                 if let Some(form) = &mut this.ssh_form {
                                     form.error = Some(error.into());
                                 }
@@ -11487,8 +11790,10 @@ impl DeckApp {
                         if this.ssh_generation != generation {
                             return;
                         }
+                        this.abort_remote_reconnect_waiters(&attempt_host, Some(error.clone()), cx);
                         if let Some(form) = &mut this.ssh_form {
                             form.connecting = false;
+                            form.connecting_host = None;
                             form.error = Some(error.into());
                         }
                         cx.notify();
@@ -11553,7 +11858,7 @@ impl DeckApp {
             )
         })?;
         let _ = handle.0.update(cx, |_, window, _| window.activate_window());
-        self.dismiss_ssh();
+        self.dismiss_ssh(cx);
         Ok(())
     }
 
@@ -11605,7 +11910,7 @@ impl DeckApp {
         self.prompt = None;
         self._prompt_sub = None;
         self.pending_workspace_group = None;
-        self.dismiss_ssh();
+        self.dismiss_ssh(cx);
         // Only close a dialog when one of ours was open: `close_overlays` also
         // runs before every command, and must not dismiss a confirmation
         // dialog that has nothing to do with the shell's overlays.
@@ -12212,6 +12517,19 @@ fn should_defer_remote_terminal(remote_connected: bool, record: &PaneRecord) -> 
     remote_connected && record.kind == PersistedPaneKind::Terminal
 }
 
+/// The placeholder title prefers the saved `PaneRecord::title`; only an empty
+/// saved title falls back to the caller's label.
+fn deferred_remote_title(
+    record: &PaneRecord,
+    fallback: impl FnOnce() -> SharedString,
+) -> SharedString {
+    if record.title.is_empty() {
+        fallback()
+    } else {
+        SharedString::from(record.title.clone())
+    }
+}
+
 fn take_deferred_remote_terminal(
     deferred: &mut HashMap<String, PaneRecord>,
     layout: &Layout,
@@ -12231,9 +12549,21 @@ fn take_deferred_remote_terminal(
 #[cfg(test)]
 mod deferred_restore_tests {
     use super::{
-        HashMap, Layout, PaneRecord, PersistedPaneKind, TabLayout, should_defer_remote_terminal,
-        take_deferred_remote_terminal,
+        DeckApp, HashMap, HostConnection, HostIdentity, Layout, PaneRecord, PersistedPaneKind,
+        RemoteWindow, SshAuthChoice, TabLayout, deferred_remote_title,
+        should_defer_remote_terminal, take_deferred_remote_terminal,
     };
+    use crate::layout_store::{LayoutStore, WorkspaceLayout};
+    use crate::prefs::{self, Prefs};
+    use cob_ssh::test_support::TestSshServer;
+    use cob_ssh::{SshControl, SshSession};
+    use cob_workspace::WorkspaceSet;
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn remote_restore_defers_all_terminals_and_activates_only_the_requested_pane() {
@@ -12274,6 +12604,462 @@ mod deferred_restore_tests {
             false,
             &PaneRecord::terminal("local", "/tmp")
         ));
+    }
+
+    #[test]
+    fn deferred_placeholder_prefers_the_saved_title() {
+        let saved = PaneRecord::terminal("Build shell", "/srv/app");
+        assert_eq!(
+            deferred_remote_title(&saved, || "Terminal 1".into()),
+            "Build shell"
+        );
+        let untitled = PaneRecord::terminal("", "/srv/app");
+        assert_eq!(
+            deferred_remote_title(&untitled, || "Terminal 1".into()),
+            "Terminal 1"
+        );
+    }
+
+    fn init_gpui(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            prefs::install(cx);
+            // Never write test logins into the shared state directory.
+            let mut prefs = cx.global::<Prefs>().clone();
+            prefs.remember_ssh_sessions = false;
+            cx.set_global(prefs);
+        });
+        // The SSH session and test server run on CobDeck's Tokio runtime, so
+        // their wakeups are real cross-thread I/O, not deterministic test ticks.
+        cx.executor().allow_parking();
+    }
+
+    fn remote_fixture(server: &TestSshServer, count: usize) -> (WorkspaceSet, LayoutStore, String) {
+        let local = tempfile::tempdir().expect("local fallback root");
+        let mut workspaces =
+            WorkspaceSet::new_default(local.path().to_path_buf()).expect("workspace set");
+        let remote = workspaces
+            .add_remote("/srv/work")
+            .expect("remote workspace");
+        let mut layout = Layout::new();
+        let mut records = BTreeMap::new();
+        for index in 0..count {
+            let tab_id = format!("t{index}");
+            let pane_id = format!("p{index}");
+            layout.add_tab(TabLayout::new(
+                tab_id,
+                format!("Terminal {index}"),
+                pane_id.clone(),
+            ));
+            records.insert(
+                pane_id,
+                PaneRecord::terminal(format!("Pane {index}"), format!("/srv/work/{index}")),
+            );
+        }
+        let _ = server;
+        let mut store = LayoutStore::default();
+        store.workspaces.insert(
+            remote.id.clone(),
+            WorkspaceLayout {
+                layout,
+                panes: records,
+            },
+        );
+        (workspaces, store, remote.id)
+    }
+
+    fn start_server_and_session() -> (TestSshServer, SshSession) {
+        crate::runtime::runtime().block_on(async {
+            let server = TestSshServer::start().await.expect("test SSH server");
+            let session = server.connect().await.expect("initial shell");
+            (server, session)
+        })
+    }
+
+    fn restart_server(server: TestSshServer) -> TestSshServer {
+        crate::runtime::runtime().block_on(async {
+            let listener = server
+                .stop_and_take_listener()
+                .await
+                .expect("listener returned");
+            TestSshServer::start_on(listener)
+                .await
+                .expect("restarted test server")
+        })
+    }
+
+    fn remote_window(server: &TestSshServer, session: &SshSession) -> RemoteWindow {
+        RemoteWindow {
+            user: server.config.user.clone(),
+            host: server.config.host.clone(),
+            port: server.config.port,
+            home: "/srv/work".to_string(),
+            config: server.config.clone(),
+            control: session.control.clone(),
+        }
+    }
+
+    fn open_remote_app<'a>(
+        cx: &'a mut TestAppContext,
+        server: &TestSshServer,
+        initial: SshSession,
+        count: usize,
+    ) -> (Entity<DeckApp>, String, &'a mut gpui_kit::VisualTestContext) {
+        let (workspaces, layouts, workspace_id) = remote_fixture(server, count);
+        let state_dir = tempfile::tempdir().expect("temp app state");
+        let workspaces_path = state_dir.path().join("workspaces.json");
+        let layouts_path = state_dir.path().join("layouts.json");
+        let last_session_path = state_dir.path().join("last-session.json");
+        let remote = remote_window(server, &initial);
+        let mut state_dir = Some(state_dir);
+        let app_slot = Rc::new(RefCell::new(None));
+        let slot = app_slot.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let app = cx.new(|cx| {
+                let mut app = DeckApp::assemble(
+                    window,
+                    cx,
+                    workspaces,
+                    layouts,
+                    workspaces_path,
+                    layouts_path,
+                    Some(remote),
+                );
+                app.last_session_path = last_session_path;
+                app.test_state_dir = state_dir.take();
+                app.pending_session = Some(initial);
+                app.reconcile_marks(cx);
+                app.init_tool_dock(window, cx);
+                let active = app.active_ws.clone();
+                app.activate_workspace(&active, window, cx);
+                app
+            });
+            *slot.borrow_mut() = Some(app.clone());
+            gpui_kit::base::Root::new(app, window, cx)
+        });
+        let app = app_slot.borrow_mut().take().expect("DeckApp entity");
+        (app, workspace_id, cx)
+    }
+
+    fn wait_until_down(control: &SshControl) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while crate::runtime::runtime().block_on(control.connection_state())
+            != cob_ssh::ConnectionState::Down
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            crate::runtime::runtime().block_on(control.connection_state()),
+            cob_ssh::ConnectionState::Down
+        );
+    }
+
+    fn wait_for_app(
+        cx: &mut gpui_kit::VisualTestContext,
+        app: &Entity<DeckApp>,
+        mut ready: impl FnMut(&DeckApp) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let done = cx.update(|_, cx| app.update(cx, |app, _| ready(app)));
+            if done {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_for_shells(
+        server: &TestSshServer,
+        expected: usize,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.shell_requests.load(Ordering::SeqCst) < expected && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        cx.run_until_parked();
+    }
+
+    fn click_deferred_pane(
+        app: &Entity<DeckApp>,
+        cx: &mut gpui_kit::VisualTestContext,
+        tab_id: &str,
+        pane_id: &str,
+    ) {
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.dock_pane_activate(tab_id, pane_id, window, cx);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn remote_restore_creates_a_shell_only_for_an_activated_pane(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let (mut server, initial) = start_server_and_session();
+        let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 100);
+
+        assert_eq!(
+            server.shell_requests.load(Ordering::SeqCst),
+            1,
+            "connecting opens the initial shell"
+        );
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let space = app.current_space().expect("active remote workspace");
+                assert_eq!(space.deferred_remote_terminals.len(), 100);
+                assert!(
+                    space.panes.is_empty(),
+                    "restoring a remote layout must not create shells"
+                );
+                app.dock_pane_activate("t42", "p42", window, cx);
+                let space = app.current_space().expect("active remote workspace");
+                assert_eq!(space.deferred_remote_terminals.len(), 99);
+                assert_eq!(space.panes.len(), 1);
+                assert!(!space.deferred_remote_terminals.contains_key("p42"));
+                assert!(space.deferred_remote_terminals.contains_key("p43"));
+            });
+        });
+        assert_eq!(
+            server.shell_requests.load(Ordering::SeqCst),
+            1,
+            "the first activated pane consumes the initial connection shell"
+        );
+
+        click_deferred_pane(&app, cx, "t43", "p43");
+        wait_for_shells(&server, 2, cx);
+        assert_eq!(
+            server.shell_requests.load(Ordering::SeqCst),
+            2,
+            "activating one more deferred pane must open exactly one shell"
+        );
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                let space = app.current_space().expect("active remote workspace");
+                assert_eq!(space.panes.len(), 2);
+                assert_eq!(space.deferred_remote_terminals.len(), 98);
+                app.kill_all_sessions(cx);
+            });
+        });
+        server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    fn ssh_form_submission_reconnects_the_host_and_activates_the_pending_pane(
+        cx: &mut TestAppContext,
+    ) {
+        init_gpui(cx);
+        let (server, initial) = start_server_and_session();
+        let (app, workspace_id, cx) = open_remote_app(cx, &server, initial, 2);
+        let host_id = HostIdentity::new(
+            server.config.user.clone(),
+            server.config.host.clone(),
+            server.config.port,
+        )
+        .id();
+        let control = cx.update(|_, cx| {
+            app.update(cx, |app, _| {
+                app.remote.as_ref().expect("remote window").control.clone()
+            })
+        });
+
+        // Drop the transport pool and wait until the client observes it.
+        let mut server = server;
+        server.disconnect_all();
+        wait_until_down(&control);
+        click_deferred_pane(&app, cx, "t1", "p1");
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _| {
+                assert!(!app.remote_connected());
+                assert_eq!(
+                    app.host_connection(&host_id),
+                    Some(HostConnection::Disconnected)
+                );
+                let space = app.current_space().expect("active remote workspace");
+                assert_eq!(space.deferred_remote_terminals.len(), 2);
+                assert!(space.panes.is_empty());
+                assert_eq!(
+                    app.pending_deferred_activation
+                        .as_ref()
+                        .map(|pending| (pending.host_id.as_str(), pending.pane_id.as_str())),
+                    Some((host_id.as_str(), "p1"))
+                );
+                assert!(
+                    app.ssh_form.is_some(),
+                    "a host with no saved credentials must open the reconnect form"
+                );
+            });
+        });
+
+        // Restart the same endpoint on the same port, then submit the real
+        // SSH form against it.
+        let port = server.config.port;
+        let mut server = restart_server(server);
+        assert_eq!(server.config.port, port);
+        let login = server.config.clone();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let form = app.ssh_form.as_mut().expect("reconnect form");
+                form.auth = SshAuthChoice::Password;
+                form.trust_new = true;
+                let host = form.host.clone();
+                let port = form.port.clone();
+                let user = form.user.clone();
+                let password = form.password.clone();
+                host.update(cx, |state, cx| {
+                    state.set_value(login.host.clone(), window, cx)
+                });
+                port.update(cx, |state, cx| {
+                    state.set_value(login.port.to_string(), window, cx)
+                });
+                user.update(cx, |state, cx| {
+                    state.set_value(login.user.clone(), window, cx)
+                });
+                password.update(cx, |state, cx| state.set_value("secret", window, cx));
+                app.connect_ssh(window, cx);
+            });
+        });
+        assert!(
+            wait_for_app(cx, &app, |app| {
+                app.remote_connected()
+                    && app.pending_deferred_activation.is_none()
+                    && app.ssh_form.is_none()
+            }),
+            "the SSH form did not reconnect the host"
+        );
+        cx.run_until_parked();
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                assert!(app.remote_connected());
+                assert_eq!(
+                    app.host_connection(&host_id),
+                    Some(HostConnection::Connected)
+                );
+                assert!(app.pending_deferred_activation.is_none());
+                assert!(app.pending_session.is_none());
+                let space = app.spaces.get(&workspace_id).expect("rebuilt workspace");
+                assert_eq!(space.deferred_remote_terminals.len(), 1);
+                assert!(space.deferred_remote_terminals.contains_key("p0"));
+                assert_eq!(space.panes.len(), 1);
+                app.kill_all_sessions(cx);
+            });
+        });
+        assert_eq!(
+            server.shell_requests.load(Ordering::SeqCst),
+            1,
+            "the reconnect shell is reused by the pending pane; no extra shell is opened"
+        );
+        server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_the_ssh_form_clears_the_pending_activation(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let (server, initial) = start_server_and_session();
+        let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 2);
+        let control = cx.update(|_, cx| {
+            app.update(cx, |app, _| {
+                app.remote.as_ref().expect("remote window").control.clone()
+            })
+        });
+        let mut server = server;
+        server.disconnect_all();
+        wait_until_down(&control);
+        click_deferred_pane(&app, cx, "t0", "p0");
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                assert!(app.pending_deferred_activation.is_some());
+                assert!(app.ssh_form.is_some());
+                app.dismiss_ssh(cx);
+                assert!(app.pending_deferred_activation.is_none());
+                assert!(app.ssh_form.is_none());
+                let space = app.current_space().expect("active remote workspace");
+                assert_eq!(space.deferred_remote_terminals.len(), 2);
+                assert!(space.panes.is_empty());
+            });
+        });
+        // The placeholder remains retryable after cancellation.
+        click_deferred_pane(&app, cx, "t0", "p0");
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _| {
+                assert!(app.pending_deferred_activation.is_some());
+                assert!(app.ssh_form.is_some());
+            });
+        });
+        server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    fn saved_reconnect_path_activates_the_pending_pane(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let (server, initial) = start_server_and_session();
+        let (app, workspace_id, cx) = open_remote_app(cx, &server, initial, 2);
+        let identity = HostIdentity::new(
+            server.config.user.clone(),
+            server.config.host.clone(),
+            server.config.port,
+        );
+        let host_id = identity.id();
+        let control = cx.update(|_, cx| {
+            app.update(cx, |app, _| {
+                app.remote.as_ref().expect("remote window").control.clone()
+            })
+        });
+        let mut server = server;
+        server.disconnect_all();
+        wait_until_down(&control);
+        click_deferred_pane(&app, cx, "t1", "p1");
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _| {
+                assert_eq!(
+                    app.pending_deferred_activation
+                        .as_ref()
+                        .map(|pending| pending.pane_id.as_str()),
+                    Some("p1")
+                );
+                // Drop the fallback form; the saved-credential path drives the
+                // reconnect instead.
+                app.ssh_form = None;
+            });
+        });
+        let mut server = restart_server(server);
+        let config = server.config.clone();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.start_saved_host_reconnect(identity.clone(), config, window, cx);
+            });
+        });
+        assert!(
+            wait_for_app(cx, &app, |app| {
+                app.remote_connected() && app.pending_deferred_activation.is_none()
+            }),
+            "the saved reconnect path did not finish"
+        );
+        cx.run_until_parked();
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                assert!(app.remote_connected());
+                assert_eq!(
+                    app.host_connection(&host_id),
+                    Some(HostConnection::Connected)
+                );
+                assert!(app.pending_session.is_none());
+                let space = app.spaces.get(&workspace_id).expect("rebuilt workspace");
+                assert_eq!(space.deferred_remote_terminals.len(), 1);
+                assert!(space.deferred_remote_terminals.contains_key("p0"));
+                assert_eq!(space.panes.len(), 1);
+                app.kill_all_sessions(cx);
+            });
+        });
+        assert_eq!(server.shell_requests.load(Ordering::SeqCst), 1);
+        server.disconnect_all();
     }
 }
 
@@ -13496,7 +14282,7 @@ impl DeckApp {
         let rows: Vec<SidebarRow> = if self.host_order.len() > 1 {
             self.host_sidebar_rows(cx)
         } else {
-            self.workspace_rows(false, !self.is_remote() || self.remote.is_some(), cx)
+            self.workspace_rows(false, !self.is_remote() || self.remote_connected(), cx)
         };
 
         let menu_weak = cx.entity().downgrade();
@@ -14110,11 +14896,9 @@ impl DeckApp {
                     .get(pane_id)
                     .map(|pane| pane.title(cx))
                     .or_else(|| {
-                        space
-                            .deferred_remote_terminals
-                            .get(pane_id)
-                            .map(|record| SharedString::from(record.title.clone()))
-                            .filter(|title| !title.is_empty())
+                        space.deferred_remote_terminals.get(pane_id).map(|record| {
+                            deferred_remote_title(record, || tr("正在恢复远程文件…").into())
+                        })
                     })
                     .unwrap_or_else(|| tr("正在恢复远程文件…").into());
                 let content = match space.panes.get(pane_id).map(|pane| &pane.kind) {
@@ -14124,7 +14908,7 @@ impl DeckApp {
                     None if space.deferred_remote_terminals.contains_key(pane_id) => {
                         PaneDockContent::DeferredTerminal {
                             title: fallback_title.clone(),
-                            remote_available: self.remote.is_some(),
+                            remote_available: self.remote_connected(),
                         }
                     }
                     None => PaneDockContent::Missing(fallback_title.clone()),
@@ -14189,15 +14973,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let deferred = self
-            .current_space()
-            .is_some_and(|space| space.deferred_remote_terminals.contains_key(pane_id));
         self.activate_pane(tab_id, pane_id, window, cx);
-        if deferred && self.remote.is_none() {
-            if let Some(host_id) = self.active_host_id() {
-                self.open_host(&host_id, window, cx);
-            }
-        }
     }
 
     pub(crate) fn dock_pane_split(
@@ -14624,7 +15400,7 @@ impl DeckApp {
                 self._add_ws_sub = None;
                 self.pending_workspace_group = None;
             }
-            Overlay::SshForm => self.dismiss_ssh(),
+            Overlay::SshForm => self.dismiss_ssh(cx),
             Overlay::Prompt => {
                 self.prompt = None;
                 self._prompt_sub = None;

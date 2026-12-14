@@ -1,5 +1,10 @@
 //! Opt-in regression against a real SSH server.
 //!
+//! Scope: this test opens all 100 shells eagerly to verify that a real sshd
+//! spreads them across pooled transports within its `MaxSessions` limit and
+//! survives a restart. Deferred on-demand pane activation is a desktop app
+//! behavior and is covered by the app-state tests, not by this file.
+//!
 //! Run explicitly with:
 //!
 //!   COBDECK_REAL_SSH_HOST=... \
@@ -42,7 +47,10 @@ fn octal_printf(text: &str) -> String {
     text.bytes().map(|byte| format!("\\{byte:03o}")).collect()
 }
 
-async fn open_and_verify_100_panes(initial: SshSession, config: &SshConfig) -> Vec<SshSession> {
+async fn open_and_verify_100_panes_eagerly(
+    initial: SshSession,
+    config: &SshConfig,
+) -> Vec<SshSession> {
     let control = initial.control.clone();
     let mut panes = vec![(0usize, initial)];
     for index in 1..TOTAL_PANES {
@@ -116,13 +124,15 @@ async fn real_server_four_workspaces_with_100_terminals_reconnect() {
             known_hosts_path: Some(dir.path().join("known_hosts")),
             known_hosts_fallback_path: None,
             inactivity_timeout: None,
+            max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+            idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
         };
 
         let first = connect_session(config.clone())
             .await
             .expect("initial real SSH connection");
         let first_control = first.control.clone();
-        let original = open_and_verify_100_panes(first, &config).await;
+        let original = open_and_verify_100_panes_eagerly(first, &config).await;
         assert_eq!(original.len(), TOTAL_PANES);
         eprintln!("real SSH connected: 4 workspaces / 100 terminals");
 
@@ -139,7 +149,7 @@ async fn real_server_four_workspaces_with_100_terminals_reconnect() {
             .await
             .expect("real SSH reconnect");
         let reconnected_control = reconnected.control.clone();
-        let restored = open_and_verify_100_panes(reconnected, &config).await;
+        let restored = open_and_verify_100_panes_eagerly(reconnected, &config).await;
         assert_eq!(restored.len(), TOTAL_PANES);
         eprintln!("real SSH reconnected: 4 workspaces / 100 terminals");
 

@@ -619,6 +619,9 @@ _version: 2
 "已连接":
   en: "Connected"
   zh-CN: "已连接"
+"部分连接异常":
+  en: "Degraded connection"
+  zh-CN: "部分连接异常"
 "已退出":
   en: "Exited"
   zh-CN: "已退出"

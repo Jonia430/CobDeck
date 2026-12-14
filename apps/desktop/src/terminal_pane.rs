@@ -41,8 +41,13 @@ use crate::prefs::{self, Prefs};
 pub enum PaneEvent {
     Changed,
     Activated,
-    Finished { agent: SharedString },
+    Finished {
+        agent: SharedString,
+    },
     Zoom(i32),
+    /// A remote pane asked to retry while its pooled control is down. The
+    /// window must reconnect the host instead of reusing the dead pool.
+    ReconnectRequested,
 }
 
 /// The snapshot the shell uses for status dots.
@@ -772,6 +777,31 @@ impl TerminalPane {
         matches!(self.transport, Transport::Remote { .. })
     }
 
+    /// `(user, host, port)` of the remote transport, `None` for a local pane.
+    pub fn remote_endpoint(&self) -> Option<(&str, &str, u16)> {
+        match &self.transport {
+            Transport::Remote { config, .. } => {
+                Some((config.user.as_str(), config.host.as_str(), config.port))
+            }
+            Transport::Local { .. } => None,
+        }
+    }
+
+    /// The host reconnect this pane was waiting for failed or was cancelled.
+    /// Return to the retry state instead of staying on "connecting" forever.
+    pub fn reconnect_aborted(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.session.is_some() || !self.connecting || !self.is_remote() {
+            return;
+        }
+        self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
+        self.connecting = false;
+        if let Some(error) = error {
+            self.connect_error = Some(error);
+        }
+        cx.notify();
+        cx.emit(PaneEvent::Changed);
+    }
+
     pub fn write_text(&self, text: &str) {
         if !text.is_empty()
             && let Some(session) = &self.session
@@ -832,6 +862,16 @@ impl TerminalPane {
                 self.session = Some(session);
                 self.connecting = false;
                 self.install_view(cx);
+            }
+            Transport::Remote { control, .. } if !control.is_connected_now() => {
+                // Retrying against the same dead control can never succeed;
+                // ask the window to run the host reconnect path instead.
+                self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
+                self.connecting = true;
+                self.connect_error = None;
+                self.remote_connect_cancel = None;
+                self._task = cx.spawn(async move |_, _| {});
+                cx.emit(PaneEvent::ReconnectRequested);
             }
             Transport::Remote { .. } => {
                 self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
@@ -1088,10 +1128,14 @@ fn process_means_running(
 
 #[cfg(test)]
 mod tests {
-    use super::{RemoteReconnect, process_means_running, resolved_title};
+    use super::{RemoteReconnect, TerminalPane, process_means_running, resolved_title};
     use cob_agent::SessionStatus;
     use cob_session::ProcessActivity;
-    use gpui_kit::SharedString;
+    use gpui_kit::{AppContext as _, SharedString, TestAppContext, px};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     #[test]
     fn remote_reconnect_needs_two_enters() {
@@ -1147,5 +1191,80 @@ mod tests {
             true,
             true
         ));
+    }
+
+    #[gpui_kit::test]
+    fn dead_control_retry_requests_host_reconnect_and_cancel_returns_to_retry(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::prefs::install(cx);
+        });
+        cx.executor().allow_parking();
+        let (mut server, initial) = crate::runtime::runtime().block_on(async {
+            let server = cob_ssh::test_support::TestSshServer::start()
+                .await
+                .expect("test server");
+            let session = server.connect().await.expect("initial shell");
+            (server, session)
+        });
+        let control = initial.control.clone();
+        let pane_control = control.clone();
+        let config = server.config.clone();
+        initial.terminal.kill();
+        // Keep the transport alive but leave the new shell request pending so
+        // the pane remains in its connecting state.
+        server.hang_shells.store(true, Ordering::SeqCst);
+        let slot = Rc::new(RefCell::new(None));
+        let slot_for_view = slot.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let pane = cx.new(|cx| {
+                TerminalPane::new_remote(
+                    cx,
+                    "p1".to_string(),
+                    config.clone(),
+                    pane_control.clone(),
+                    None,
+                    px(14.0),
+                    cob_term_core::Palette::default(),
+                    false,
+                )
+            });
+            *slot_for_view.borrow_mut() = Some(pane.clone());
+            gpui_kit::base::Root::new(pane, window, cx)
+        });
+        let pane = slot.borrow_mut().take().expect("pane entity");
+        pane.update(cx, |pane, cx| {
+            assert!(pane.connecting);
+            pane.reconnect_aborted(Some("连接失败".into()), cx);
+            assert!(
+                !pane.connecting,
+                "cancel/failure must restore the retry state"
+            );
+            assert_eq!(pane.connect_error.as_deref(), Some("连接失败"));
+        });
+
+        // With the pool closed, retry must request a host reconnect rather
+        // than opening another shell on the dead control.
+        let requests_before = server.shell_requests.load(Ordering::SeqCst);
+        crate::runtime::runtime().block_on(control.shutdown());
+        pane.update(cx, |pane, cx| {
+            pane.restart(cx);
+            assert!(pane.connecting);
+            assert!(pane.session.is_none());
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(
+            server.shell_requests.load(Ordering::SeqCst),
+            requests_before,
+            "retry against a dead control must not open a shell on it"
+        );
+        pane.update(cx, |pane, cx| {
+            pane.reconnect_aborted(None, cx);
+            assert!(!pane.connecting);
+        });
+        server.disconnect_all();
     }
 }

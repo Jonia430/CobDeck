@@ -3,10 +3,11 @@
 //! It exercises the real path: TCP, host-key trust, public-key auth, session
 //! channel, PTY request, shell request, byte forwarding, and the session actor.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cob_ssh::{SshAuth, SshConfig, SshSession, connect, connect_session};
@@ -71,8 +72,16 @@ struct EchoServer {
     /// Per-connection session limit, matching OpenSSH's `MaxSessions`.
     max_sessions: usize,
     connections: Option<Arc<AtomicUsize>>,
+    active_connections: Option<Arc<AtomicUsize>>,
     peak_channels: Option<Arc<AtomicUsize>>,
     reject_next_resource: Option<Arc<AtomicBool>>,
+    reject_auth: Option<Arc<AtomicBool>>,
+    /// Connection ids (0-based in accept order) whose session channels are
+    /// rejected with `ConnectFailed`.
+    fail_channel_connections: Option<Arc<Mutex<HashSet<usize>>>>,
+    /// Connection ids whose channel-open requests never receive a reply.
+    hang_channel_connections: Option<Arc<Mutex<HashSet<usize>>>>,
+    next_connection_id: usize,
 }
 
 impl EchoServer {
@@ -82,8 +91,13 @@ impl EchoServer {
             fail_anchor: false,
             max_sessions: usize::MAX,
             connections: None,
+            active_connections: None,
             peak_channels: None,
             reject_next_resource: None,
+            reject_auth: None,
+            fail_channel_connections: None,
+            hang_channel_connections: None,
+            next_connection_id: 0,
         }
     }
 
@@ -102,12 +116,22 @@ impl russh::server::Server for EchoServer {
         if let Some(connections) = &self.connections {
             connections.fetch_add(1, Ordering::SeqCst);
         }
+        if let Some(active) = &self.active_connections {
+            active.fetch_add(1, Ordering::SeqCst);
+        }
+        let connection_id = self.next_connection_id;
+        self.next_connection_id += 1;
         EchoHandler {
             synthetic_ps: self.synthetic_ps,
             fail_anchor: self.fail_anchor,
             max_sessions: self.max_sessions,
+            active_connections: self.active_connections.clone(),
             peak_channels: self.peak_channels.clone(),
             reject_next_resource: self.reject_next_resource.clone(),
+            reject_auth: self.reject_auth.clone(),
+            fail_channel_connections: self.fail_channel_connections.clone(),
+            hang_channel_connections: self.hang_channel_connections.clone(),
+            connection_id,
             open_channels: 0,
             next_shell_pid: 150,
             last_anchor_pid: None,
@@ -120,12 +144,25 @@ struct EchoHandler {
     synthetic_ps: bool,
     fail_anchor: bool,
     max_sessions: usize,
+    active_connections: Option<Arc<AtomicUsize>>,
     peak_channels: Option<Arc<AtomicUsize>>,
     reject_next_resource: Option<Arc<AtomicBool>>,
+    reject_auth: Option<Arc<AtomicBool>>,
+    fail_channel_connections: Option<Arc<Mutex<HashSet<usize>>>>,
+    hang_channel_connections: Option<Arc<Mutex<HashSet<usize>>>>,
+    connection_id: usize,
     open_channels: usize,
     next_shell_pid: u32,
     last_anchor_pid: Option<u32>,
     cwd_probes: u32,
+}
+
+impl Drop for EchoHandler {
+    fn drop(&mut self) {
+        if let Some(active) = &self.active_connections {
+            active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 impl ServerHandler for EchoHandler {
@@ -136,6 +173,16 @@ impl ServerHandler for EchoHandler {
         _user: &str,
         _key: &russh::keys::ssh_key::PublicKey,
     ) -> Result<Auth, Self::Error> {
+        if self
+            .reject_auth
+            .as_ref()
+            .is_some_and(|reject| reject.load(Ordering::SeqCst))
+        {
+            return Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            });
+        }
         Ok(Auth::Accept)
     }
 
@@ -145,6 +192,24 @@ impl ServerHandler for EchoHandler {
         reply: ChannelOpenHandle,
         _session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        if self.fail_channel_connections.as_ref().is_some_and(|ids| {
+            ids.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&self.connection_id)
+        }) {
+            reply.reject(ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        }
+        if self.hang_channel_connections.as_ref().is_some_and(|ids| {
+            ids.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&self.connection_id)
+        }) {
+            // Simulate a half-open transport: never answer this request
+            // within the client's per-link probe window.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            return Ok(());
+        }
         if self
             .reject_next_resource
             .as_ref()
@@ -255,6 +320,14 @@ impl ServerHandler for EchoHandler {
             session.close(channel)?;
             return Ok(());
         }
+        if command.contains("slow-ok") {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            session.data(channel, b"slow-ok\n".to_vec())?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            return Ok(());
+        }
         // Match the probe by its column list rather than by a specific `ps`
         // flag form, so adding fallbacks to `PS_COMMAND` does not break the
         // synthetic server.
@@ -327,10 +400,67 @@ async fn local_session(server: EchoServer) -> (SshSession, tempfile::TempDir) {
         known_hosts_path: Some(dir.path().join("known_hosts")),
         known_hosts_fallback_path: None,
         inactivity_timeout: None,
+        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
     })
     .await
     .expect("ssh connect");
     (session, dir)
+}
+
+async fn spawn_and_connect(
+    server: EchoServer,
+    edit: impl FnOnce(&mut SshConfig),
+) -> (SshSession, SshConfig, tempfile::TempDir) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut rng = UnwrapErr(getrandom::SysRng);
+    let server_config = Arc::new(russh::server::Config {
+        inactivity_timeout: Some(Duration::from_secs(60)),
+        keys: vec![PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()],
+        ..Default::default()
+    });
+    tokio::spawn(async move {
+        let mut server = server;
+        let _ = server.run_on_socket(server_config, &listener).await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+    let key_path: PathBuf = dir.path().join("id_ed25519");
+    std::fs::write(&key_path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
+    let mut config = SshConfig {
+        host: "127.0.0.1".to_string(),
+        port,
+        user: "tester".to_string(),
+        auth: SshAuth::Key {
+            path: key_path,
+            passphrase: None,
+        },
+        cols: 80,
+        rows: 24,
+        scrollback: 1000,
+        accept_unknown_host_key: true,
+        known_hosts_path: Some(dir.path().join("known_hosts")),
+        known_hosts_fallback_path: None,
+        inactivity_timeout: None,
+        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
+    };
+    edit(&mut config);
+    let session = connect_session(config.clone()).await.expect("ssh connect");
+    (session, config, dir)
+}
+
+async fn fill_first_transport_with_shells(
+    initial: SshSession,
+    config: &SshConfig,
+) -> Vec<SshSession> {
+    let control = initial.control.clone();
+    let mut shells = vec![initial];
+    while shells.len() < 8 {
+        shells.push(control.open_shell(config).await.expect("shell on link 0"));
+    }
+    shells
 }
 
 struct RunningEchoServer {
@@ -385,7 +515,10 @@ async fn wait_until_disconnected(control: &cob_ssh::SshControl, timeout: Duratio
     false
 }
 
-async fn open_four_workspaces_with_100_panes_on_demand(
+/// Opens all 100 shells eagerly to stress transport-pool fan-out and channel
+/// budgets. Deferred UI activation is covered by the desktop app-state tests;
+/// this helper does not model a deferred restore.
+async fn open_four_workspaces_with_100_panes_eagerly(
     initial: SshSession,
     config: &SshConfig,
 ) -> Vec<SshSession> {
@@ -472,6 +605,8 @@ async fn connects_authenticates_and_echoes() {
         known_hosts_path: Some(dir.path().join("known_hosts")),
         known_hosts_fallback_path: None,
         inactivity_timeout: None,
+        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
     })
     .await
     .expect("ssh connect");
@@ -535,6 +670,8 @@ async fn control_exec_expands_the_transport_pool_and_keeps_exec_available() {
         known_hosts_path: Some(dir.path().join("known_hosts")),
         known_hosts_fallback_path: None,
         inactivity_timeout: None,
+        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
     };
     let session = connect_session(config.clone()).await.expect("ssh connect");
 
@@ -644,6 +781,8 @@ async fn server_max_sessions_one_keeps_shells_and_control_available() {
         known_hosts_path: Some(dir.path().join("known_hosts")),
         known_hosts_fallback_path: None,
         inactivity_timeout: None,
+        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
     };
 
     let first = connect_session(config.clone())
@@ -718,6 +857,8 @@ async fn transient_resource_shortage_retries_without_poisoning_the_transport() {
         known_hosts_path: Some(dir.path().join("known_hosts")),
         known_hosts_fallback_path: None,
         inactivity_timeout: None,
+        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
     };
 
     let first = connect_session(config.clone())
@@ -770,6 +911,8 @@ async fn four_workspaces_with_100_terminals_reconnect_after_server_restart() {
             known_hosts_path: Some(dir.path().join("known_hosts")),
             known_hosts_fallback_path: None,
             inactivity_timeout: None,
+            max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+            idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
         };
 
         let running = RunningEchoServer::start(listener, server_config.clone()).await;
@@ -777,7 +920,7 @@ async fn four_workspaces_with_100_terminals_reconnect_after_server_restart() {
             .await
             .expect("initial SSH connect");
         let first_control = first.control.clone();
-        let original = open_four_workspaces_with_100_panes_on_demand(first, &config).await;
+        let original = open_four_workspaces_with_100_panes_eagerly(first, &config).await;
         assert_eq!(original.len(), RECONNECT_TOTAL_PANES);
         assert_eq!(
             running.connections.load(Ordering::SeqCst),
@@ -804,7 +947,7 @@ async fn four_workspaces_with_100_terminals_reconnect_after_server_restart() {
             .await
             .expect("reconnect after the server restarted");
         let reconnected_control = reconnected.control.clone();
-        let restored = open_four_workspaces_with_100_panes_on_demand(reconnected, &config).await;
+        let restored = open_four_workspaces_with_100_panes_eagerly(reconnected, &config).await;
         assert_eq!(restored.len(), RECONNECT_TOTAL_PANES);
         assert_eq!(
             running.connections.load(Ordering::SeqCst),
@@ -865,6 +1008,8 @@ async fn probe_agent_attributes_a_process_from_the_remote_ps() {
         known_hosts_path: Some(dir.path().join("known_hosts")),
         known_hosts_fallback_path: None,
         inactivity_timeout: None,
+        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
     })
     .await
     .expect("ssh connect");
@@ -925,6 +1070,8 @@ async fn shared_shells_keep_anchors_agents_and_markers_isolated() {
         known_hosts_path: Some(dir.path().join("known_hosts")),
         known_hosts_fallback_path: None,
         inactivity_timeout: None,
+        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
     };
 
     let first = connect_session(config.clone()).await.expect("ssh connect");
@@ -1049,4 +1196,421 @@ async fn incomplete_anchor_identity_falls_back_without_waiting_for_the_deadline(
 
     session.terminal.kill();
     session.control.shutdown().await;
+}
+
+async fn kill_and_shutdown(control: &cob_ssh::SshControl, shells: Vec<SshSession>) {
+    for shell in shells {
+        shell.terminal.kill();
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(3), control.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn falls_back_to_a_healthy_transport_after_the_first_link_refuses_a_channel() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(Mutex::new(HashSet::new()));
+    let server = EchoServer {
+        connections: Some(connections.clone()),
+        fail_channel_connections: Some(failed.clone()),
+        ..EchoServer::new()
+    };
+    let (initial, config, _dir) = spawn_and_connect(server, |_| {}).await;
+    let control = initial.control.clone();
+    let mut shells = fill_first_transport_with_shells(initial, &config).await;
+    // The ninth shell grows a second transport.
+    shells.push(control.open_shell(&config).await.expect("second link"));
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    failed
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(0);
+
+    let output = control
+        .exec("probe", Duration::from_secs(5), 4096)
+        .await
+        .expect("the healthy second link must carry the exec");
+    assert_eq!(output.exit_status, Some(0));
+    assert!(output.stdout_text().contains("exec-ok"));
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "falling back must reuse the healthy transport"
+    );
+
+    kill_and_shutdown(&control, shells).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_half_open_link_times_out_and_is_skipped_for_a_healthy_transport() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let hung = Arc::new(Mutex::new(HashSet::new()));
+    let server = EchoServer {
+        connections: Some(connections.clone()),
+        hang_channel_connections: Some(hung.clone()),
+        ..EchoServer::new()
+    };
+    let (initial, config, _dir) = spawn_and_connect(server, |_| {}).await;
+    let control = initial.control.clone();
+    let mut shells = fill_first_transport_with_shells(initial, &config).await;
+    shells.push(control.open_shell(&config).await.expect("second link"));
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    hung.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(0);
+
+    // A short caller deadline must time out without marking the link
+    // unhealthy; only the link's own probe timeout may poison it.
+    let short = control
+        .exec("probe", Duration::from_millis(500), 4096)
+        .await
+        .err()
+        .expect("the half-open link must time out the short caller deadline");
+    assert!(
+        format!("{short:#}").contains("timed out"),
+        "unexpected short-timeout error: {short:#}"
+    );
+    assert_eq!(
+        control.connection_state().await,
+        cob_ssh::ConnectionState::Healthy,
+        "a caller deadline must not mark a healthy link unhealthy"
+    );
+
+    let started = tokio::time::Instant::now();
+    let output = control
+        .exec("probe", Duration::from_secs(8), 4096)
+        .await
+        .expect("the healthy link must answer after the half-open link times out");
+    let elapsed = started.elapsed();
+    assert_eq!(output.exit_status, Some(0));
+    assert!(output.stdout_text().contains("exec-ok"));
+    assert!(
+        elapsed < Duration::from_secs(7),
+        "the half-open link consumed the caller deadline: {elapsed:?}"
+    );
+    assert_eq!(
+        control.connection_state().await,
+        cob_ssh::ConnectionState::Degraded,
+        "an unhealthy link must be reported as degraded while one link survives"
+    );
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "the timeout must mark the link unhealthy instead of authenticating again"
+    );
+
+    let started = tokio::time::Instant::now();
+    let output = control
+        .exec("probe", Duration::from_secs(5), 4096)
+        .await
+        .expect("later calls skip the unhealthy link");
+    assert!(output.stdout_text().contains("exec-ok"));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "an unhealthy link must not be tried first again"
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+
+    kill_and_shutdown(&control, shells).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_transports_beyond_the_first_shrink() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let server = EchoServer {
+        connections: Some(connections.clone()),
+        active_connections: Some(active.clone()),
+        ..EchoServer::new()
+    };
+    let (initial, config, _dir) = spawn_and_connect(server, |config| {
+        config.idle_transport_timeout = Duration::from_millis(150);
+    })
+    .await;
+    let control = initial.control.clone();
+    let mut shells = fill_first_transport_with_shells(initial, &config).await;
+    shells.push(control.open_shell(&config).await.expect("second link"));
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    assert_eq!(active.load(Ordering::SeqCst), 2);
+
+    for shell in shells.drain(..) {
+        shell.terminal.kill();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while active.load(Ordering::SeqCst) > 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        active.load(Ordering::SeqCst),
+        1,
+        "idle overflow transports must close and leave one live transport"
+    );
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "shrinking must not authenticate replacements"
+    );
+    control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_transports_bounds_pool_growth() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let server = EchoServer {
+        connections: Some(connections.clone()),
+        ..EchoServer::new()
+    };
+    let (initial, config, _dir) = spawn_and_connect(server, |config| {
+        config.max_transports = 1;
+    })
+    .await;
+    let control = initial.control.clone();
+    let shells = fill_first_transport_with_shells(initial, &config).await;
+    let error = control
+        .open_shell(&config)
+        .await
+        .err()
+        .expect("the transport cap must reject another transport");
+    assert!(
+        format!("{error:#}").contains("transport limit"),
+        "unexpected error: {error:#}"
+    );
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        1,
+        "the capped pool must not authenticate another transport"
+    );
+    kill_and_shutdown(&control, shells).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_overflow_authentication_backs_off_and_recovers() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let reject_auth = Arc::new(AtomicBool::new(false));
+    let server = EchoServer {
+        connections: Some(connections.clone()),
+        reject_auth: Some(reject_auth.clone()),
+        ..EchoServer::new()
+    };
+    let (initial, config, _dir) = spawn_and_connect(server, |_| {}).await;
+    let control = initial.control.clone();
+    let mut shells = fill_first_transport_with_shells(initial, &config).await;
+    reject_auth.store(true, Ordering::SeqCst);
+    let error = control
+        .open_shell(&config)
+        .await
+        .err()
+        .expect("the rejected overflow authentication must fail");
+    let message = format!("{error:#}");
+    assert_eq!(connections.load(Ordering::SeqCst), 2, "{message}");
+
+    let error = control
+        .open_shell(&config)
+        .await
+        .err()
+        .expect("the backoff window must reject an immediate retry");
+    assert!(
+        format!("{error:#}").contains("backing off"),
+        "unexpected error: {error:#}"
+    );
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "a backed-off retry must not start another authentication"
+    );
+
+    reject_auth.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let recovered = control
+        .open_shell(&config)
+        .await
+        .expect("authentication recovers after the backoff window");
+    assert_eq!(connections.load(Ordering::SeqCst), 3);
+    shells.push(recovered);
+    kill_and_shutdown(&control, shells).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_all_unhealthy_pool_reports_down_and_is_not_connected() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let hung = Arc::new(Mutex::new(HashSet::new()));
+    let server = EchoServer {
+        connections: Some(connections.clone()),
+        hang_channel_connections: Some(hung.clone()),
+        ..EchoServer::new()
+    };
+    let (initial, _config, _dir) = spawn_and_connect(server, |config| {
+        config.max_transports = 1;
+    })
+    .await;
+    let control = initial.control.clone();
+    hung.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(0);
+    let error = control
+        .exec("probe", Duration::from_secs(4), 4096)
+        .await
+        .err()
+        .expect("the only link is half-open");
+    assert!(
+        format!("{error:#}").contains("transport limit")
+            || format!("{error:#}").contains("timed out"),
+        "unexpected error: {error:#}"
+    );
+    assert_eq!(
+        control.connection_state().await,
+        cob_ssh::ConnectionState::Down,
+        "a pool with only unhealthy links must be Down"
+    );
+    assert!(!control.is_connected_now());
+    assert!(!control.is_connected().await);
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    initial.terminal.kill();
+    control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reaper_keeps_the_last_unhealthy_link_so_the_pool_can_regrow() {
+    let hung = Arc::new(Mutex::new(HashSet::new()));
+    let server = EchoServer {
+        hang_channel_connections: Some(hung.clone()),
+        ..EchoServer::new()
+    };
+    let (initial, _config, _dir) = spawn_and_connect(server, |config| {
+        config.max_transports = 2;
+        config.idle_transport_timeout = Duration::from_millis(100);
+    })
+    .await;
+    let control = initial.control.clone();
+    hung.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(0);
+    // Marks the only link unhealthy; the replacement (connection 1) works.
+    let _ = control.exec("probe", Duration::from_secs(4), 4096).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    control
+        .exec("probe", Duration::from_secs(4), 4096)
+        .await
+        .expect("the pool regrows after the unhealthy link is reaped");
+    initial.terminal.kill();
+    control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_exec_keeps_its_transport_from_idle_reaping() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let server = EchoServer {
+        connections: Some(connections.clone()),
+        active_connections: Some(active.clone()),
+        ..EchoServer::new()
+    };
+    let (initial, config, _dir) = spawn_and_connect(server, |config| {
+        config.idle_transport_timeout = Duration::from_millis(200);
+    })
+    .await;
+    let control = initial.control.clone();
+    let mut shells = fill_first_transport_with_shells(initial, &config).await;
+    shells.push(control.open_shell(&config).await.expect("second link"));
+    assert_eq!(active.load(Ordering::SeqCst), 2);
+
+    // Keep only the shell on link 1; link 0 has no channels and becomes the
+    // idle transport that the reaper targets.
+    for shell in shells.drain(..8) {
+        shell.terminal.kill();
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let output = control
+        .exec("slow-ok", Duration::from_secs(3), 1024)
+        .await
+        .expect("long exec on the idle-looking link");
+    assert!(output.stdout_text().contains("slow-ok"));
+    assert_eq!(
+        active.load(Ordering::SeqCst),
+        2,
+        "the transport carrying the running exec must not be reaped"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while active.load(Ordering::SeqCst) > 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        active.load(Ordering::SeqCst),
+        1,
+        "the now-idle transport must be reaped after the exec lease drops"
+    );
+    kill_and_shutdown(&control, shells).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reaper_keeps_the_only_healthy_link_when_an_unhealthy_link_has_shells() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let hung = Arc::new(Mutex::new(HashSet::new()));
+    let server = EchoServer {
+        connections: Some(connections.clone()),
+        active_connections: Some(active.clone()),
+        hang_channel_connections: Some(hung.clone()),
+        ..EchoServer::new()
+    };
+    let (initial, config, _dir) = spawn_and_connect(server, |config| {
+        config.idle_transport_timeout = Duration::from_millis(150);
+    })
+    .await;
+    let control = initial.control.clone();
+    let mut shells = fill_first_transport_with_shells(initial, &config).await;
+    shells.push(control.open_shell(&config).await.expect("second link"));
+    assert_eq!(active.load(Ordering::SeqCst), 2);
+    hung.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(0);
+
+    // Mark link 0 unhealthy while its eight shells stay alive.
+    let output = control
+        .exec("probe", Duration::from_secs(5), 4096)
+        .await
+        .expect("the healthy second link answers");
+    assert!(output.stdout_text().contains("exec-ok"));
+    assert_eq!(
+        control.connection_state().await,
+        cob_ssh::ConnectionState::Degraded
+    );
+
+    // Link 1 becomes healthy and idle; link 0 is unhealthy with live shells.
+    let link_one_shell = shells.remove(8);
+    link_one_shell.terminal.kill();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        active.load(Ordering::SeqCst),
+        2,
+        "the reaper must not close the only healthy transport"
+    );
+    assert_eq!(
+        control.connection_state().await,
+        cob_ssh::ConnectionState::Degraded
+    );
+    let started = tokio::time::Instant::now();
+    let output = control
+        .exec("probe", Duration::from_secs(2), 4096)
+        .await
+        .expect("the kept healthy link still works");
+    assert!(output.stdout_text().contains("exec-ok"));
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    // Once the unhealthy link is idle it is retired and only the healthy link
+    // remains.
+    for shell in shells {
+        shell.terminal.kill();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while active.load(Ordering::SeqCst) > 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(active.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        control.connection_state().await,
+        cob_ssh::ConnectionState::Healthy
+    );
+    control.shutdown().await;
 }

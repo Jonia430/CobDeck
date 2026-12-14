@@ -1,6 +1,6 @@
 //! End-to-end SFTP test against an in-process russh server backed by a tempdir.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
@@ -19,6 +19,7 @@ use russh_sftp::protocol::{
     Attrs, Data, File as SftpFile, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
     Version,
 };
+use std::sync::Mutex as StdMutex;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
@@ -26,14 +27,22 @@ const REMOTE_ROOT: &str = "/ws";
 
 struct TestServer {
     root: PathBuf,
+    next_connection_id: usize,
+    sftp_delay: Option<Duration>,
+    hang_channel_connections: Option<Arc<StdMutex<HashSet<usize>>>>,
 }
 
 impl russh::server::Server for TestServer {
     type Handler = TestSession;
 
     fn new_client(&mut self, _peer: Option<SocketAddr>) -> Self::Handler {
+        let connection_id = self.next_connection_id;
+        self.next_connection_id += 1;
         TestSession {
             root: self.root.clone(),
+            connection_id,
+            sftp_delay: self.sftp_delay,
+            hang_channel_connections: self.hang_channel_connections.clone(),
             channels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -41,6 +50,9 @@ impl russh::server::Server for TestServer {
 
 struct TestSession {
     root: PathBuf,
+    connection_id: usize,
+    sftp_delay: Option<Duration>,
+    hang_channel_connections: Option<Arc<StdMutex<HashSet<usize>>>>,
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
 }
 
@@ -55,12 +67,47 @@ impl ServerHandler for TestSession {
         Ok(Auth::Accept)
     }
 
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        command: &[u8],
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        let command = String::from_utf8_lossy(command);
+        if command.contains("drop-link") {
+            // Test hook: drop the first transport like a network failure.
+            if self.connection_id == 0 {
+                let _ = session.channel_success(channel);
+                session.disconnect(russh::Disconnect::ByApplication, "drop-link", "en")?;
+            } else {
+                session.channel_success(channel)?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            }
+            return Ok(());
+        }
+        session.channel_success(channel)?;
+        session.exit_status_request(channel, 0)?;
+        session.eof(channel)?;
+        session.close(channel)?;
+        Ok(())
+    }
+
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
         reply: ChannelOpenHandle,
         _session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        if self.hang_channel_connections.as_ref().is_some_and(|ids| {
+            ids.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&self.connection_id)
+        }) {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            return Ok(());
+        }
         self.channels.lock().await.insert(channel.id(), channel);
         reply.accept().await;
         Ok(())
@@ -104,6 +151,9 @@ impl ServerHandler for TestSession {
             session.channel_failure(channel)?;
             return Ok(());
         };
+        if let Some(delay) = self.sftp_delay {
+            tokio::time::sleep(delay).await;
+        }
         session.channel_success(channel.id())?;
         let handler = TempFs::new(self.root.clone());
         tokio::spawn(async move {
@@ -413,6 +463,9 @@ async fn sftp_list_read_write_rename_delete() {
     });
     let mut server = TestServer {
         root: root.path().to_path_buf(),
+        next_connection_id: 0,
+        sftp_delay: None,
+        hang_channel_connections: None,
     };
     tokio::spawn(async move {
         let _ = server.run_on_socket(server_config, &listener).await;
@@ -438,6 +491,8 @@ async fn sftp_list_read_write_rename_delete() {
         known_hosts_path: Some(dir.path().join("known_hosts")),
         known_hosts_fallback_path: None,
         inactivity_timeout: None,
+        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
     })
     .await
     .expect("ssh connect");
@@ -855,4 +910,256 @@ async fn sftp_list_read_write_rename_delete() {
 
     let _ = Path::new("");
     let _ = session.terminal;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_sftp_is_rebuilt_on_the_surviving_transport_after_its_link_dies() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = temp_root();
+
+    let mut rng = UnwrapErr(getrandom::SysRng);
+    let server_config = Arc::new(russh::server::Config {
+        inactivity_timeout: Some(Duration::from_secs(60)),
+        keys: vec![PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()],
+        ..Default::default()
+    });
+    let mut server = TestServer {
+        root: root.path().to_path_buf(),
+        next_connection_id: 0,
+        sftp_delay: None,
+        hang_channel_connections: None,
+    };
+    tokio::spawn(async move {
+        let _ = server.run_on_socket(server_config, &listener).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+    let key_path: PathBuf = dir.path().join("id_ed25519");
+    std::fs::write(&key_path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
+    let config = SshConfig {
+        host: "127.0.0.1".to_string(),
+        port,
+        user: "tester".to_string(),
+        auth: SshAuth::Key {
+            path: key_path,
+            passphrase: None,
+        },
+        cols: 80,
+        rows: 24,
+        scrollback: 1000,
+        accept_unknown_host_key: true,
+        known_hosts_path: Some(dir.path().join("known_hosts")),
+        known_hosts_fallback_path: None,
+        inactivity_timeout: None,
+        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
+    };
+    let initial = connect_session(config.clone())
+        .await
+        .expect("initial ssh connect");
+    let control = initial.control.clone();
+    let mut shells = vec![initial];
+    for _ in 0..8 {
+        shells.push(control.open_shell(&config).await.expect("shell"));
+    }
+    // Nine shells spread across two transports: eight on link 0, one on link 1.
+    assert_eq!(
+        control.connection_state().await,
+        cob_ssh::ConnectionState::Healthy
+    );
+
+    let fs = RemoteFs::connect(control.clone(), REMOTE_ROOT)
+        .await
+        .expect("initial SFTP on link 0");
+    assert!(fs.list("", false).await.is_ok());
+    let old = control.sftp().await.expect("cached subsystem");
+
+    // Drop link 0 (the transport that owns the cached SFTP subsystem).
+    let _ = control
+        .exec("drop-link", Duration::from_secs(3), 1024)
+        .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut fresh = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(candidate) = control.sftp().await
+            && !Arc::ptr_eq(&old, &candidate)
+        {
+            fresh = Some(candidate);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let fresh = fresh.expect("the dead link's cached SFTP must be replaced");
+    assert!(!Arc::ptr_eq(&old, &fresh));
+
+    let rebuilt = RemoteFs::connect(control.clone(), REMOTE_ROOT)
+        .await
+        .expect("SFTP reconnects on the surviving link");
+    let listing = rebuilt
+        .list("", false)
+        .await
+        .expect("listing after rebuild");
+    assert!(
+        listing
+            .entries
+            .iter()
+            .any(|entry| entry.name == "hello.txt")
+    );
+
+    for shell in shells {
+        shell.terminal.kill();
+    }
+    control.shutdown().await;
+}
+
+fn sftp_test_config(port: u16, key_path: PathBuf, dir: &Path) -> SshConfig {
+    SshConfig {
+        host: "127.0.0.1".to_string(),
+        port,
+        user: "tester".to_string(),
+        auth: SshAuth::Key {
+            path: key_path,
+            passphrase: None,
+        },
+        cols: 80,
+        rows: 24,
+        scrollback: 1000,
+        accept_unknown_host_key: true,
+        known_hosts_path: Some(dir.join("known_hosts")),
+        known_hosts_fallback_path: None,
+        inactivity_timeout: None,
+        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_sftp_initialization_and_shutdown_do_not_deadlock() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = temp_root();
+    let mut rng = UnwrapErr(getrandom::SysRng);
+    let server_config = Arc::new(russh::server::Config {
+        inactivity_timeout: Some(Duration::from_secs(60)),
+        keys: vec![PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()],
+        ..Default::default()
+    });
+    let mut server = TestServer {
+        root: root.path().to_path_buf(),
+        next_connection_id: 0,
+        sftp_delay: Some(Duration::from_millis(200)),
+        hang_channel_connections: None,
+    };
+    tokio::spawn(async move {
+        let _ = server.run_on_socket(server_config, &listener).await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+    let key_path = dir.path().join("id_ed25519");
+    std::fs::write(&key_path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
+    let config = sftp_test_config(port, key_path, dir.path());
+    let session = connect_session(config).await.expect("initial ssh connect");
+    let control = session.control.clone();
+
+    let sftp_control = control.clone();
+    let sftp_task = tokio::spawn(async move { sftp_control.sftp().await });
+    // Let the SFTP open take lifecycle.read() and wait on the delayed server.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let shutdown_control = control.clone();
+    let shutdown_task = tokio::spawn(async move { shutdown_control.shutdown().await });
+    let (sftp_result, shutdown_result) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(sftp_task, shutdown_task)
+    })
+    .await
+    .expect("concurrent sftp initialization and shutdown deadlocked");
+    let sftp_result = sftp_result.expect("sftp task panicked");
+    if let Err(error) = &sftp_result {
+        assert!(
+            format!("{error:#}").contains("closed"),
+            "unexpected SFTP error: {error:#}"
+        );
+    }
+    shutdown_result.expect("shutdown task panicked");
+    assert!(
+        control.sftp().await.is_err(),
+        "shutdown must not leave a cached SFTP subsystem"
+    );
+    session.terminal.kill();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_sftp_moves_off_an_unhealthy_link() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = temp_root();
+    let hung = Arc::new(StdMutex::new(HashSet::new()));
+    let mut rng = UnwrapErr(getrandom::SysRng);
+    let server_config = Arc::new(russh::server::Config {
+        inactivity_timeout: Some(Duration::from_secs(60)),
+        keys: vec![PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()],
+        ..Default::default()
+    });
+    let mut server = TestServer {
+        root: root.path().to_path_buf(),
+        next_connection_id: 0,
+        sftp_delay: None,
+        hang_channel_connections: Some(hung.clone()),
+    };
+    tokio::spawn(async move {
+        let _ = server.run_on_socket(server_config, &listener).await;
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+    let key_path = dir.path().join("id_ed25519");
+    std::fs::write(&key_path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
+    let config = sftp_test_config(port, key_path, dir.path());
+    let initial = connect_session(config.clone())
+        .await
+        .expect("initial ssh connect");
+    let control = initial.control.clone();
+    let mut shells = vec![initial];
+    for _ in 0..8 {
+        shells.push(control.open_shell(&config).await.expect("shell"));
+    }
+    let old = control.sftp().await.expect("cached sftp on link 0");
+    assert!(
+        RemoteFs::connect(control.clone(), REMOTE_ROOT)
+            .await
+            .is_ok()
+    );
+
+    // Link 0 is alive but its channel opens hang, so it becomes unhealthy.
+    hung.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(0);
+    let output = control
+        .exec("probe", Duration::from_secs(5), 1024)
+        .await
+        .expect("exec falls back to healthy link 1");
+    assert!(output.stdout_text().contains("exec-ok") || output.exit_status == Some(0));
+    assert_eq!(
+        control.connection_state().await,
+        cob_ssh::ConnectionState::Degraded
+    );
+
+    let fresh = control
+        .sftp()
+        .await
+        .expect("cached SFTP must rebuild on the healthy link");
+    assert!(
+        !Arc::ptr_eq(&old, &fresh),
+        "an unhealthy link's cached SFTP must not be reused"
+    );
+    let rebuilt = RemoteFs::connect(control.clone(), REMOTE_ROOT)
+        .await
+        .expect("rebuilt SFTP works");
+    assert!(rebuilt.list("", false).await.is_ok());
+
+    for shell in shells {
+        shell.terminal.kill();
+    }
+    control.shutdown().await;
 }

@@ -1380,6 +1380,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tree-sitter",
  "tree-sitter-containerfile",
