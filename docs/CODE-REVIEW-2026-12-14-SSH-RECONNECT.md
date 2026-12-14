@@ -59,9 +59,9 @@
 pane 的 shell PID 归属）；在锚点落地前，要么回退为每 pane 独立连接，要么对
 共享连接上的探针返回 `Unavailable`（宁可不显示，也不要串号）。
 
-修复记录（2026-12-14）：`open_shell` 通过随机 token exec 包装捕获登录 shell PID
-和进程启动时间，标记字节在进入终端流前剥离；`SshControl` 的探针接口必须携带 anchor，
-每次探测在同一份带 `lstart` 的 `ps` 快照中校验二者，再从该行扫描 shell 子树。marker 失败时回退 `request_shell` 且 anchor 为空，共享连接探针返回
+修复记录（2026-12-14）：`open_shell` 通过随机 token exec 包装捕获登录 shell PID、
+进程启动时间、SID 和 TTY，标记字节在进入终端流前剥离；`SshControl` 的探针接口必须携带 anchor，
+每次探测在同一份带 `lstart` 的 `ps` 快照中校验这些字段，再从该行扫描 shell 子树。CWD 读取也会在操作前后复核交互 shell 身份。marker 失败时回退 `request_shell` 且 anchor 为空，共享连接探针返回
 `Unavailable`。合成 E2E 已覆盖一条连接上两个 shell、两个 Agent、不同 cwd/count 互不串。
 
 ### P0-2 6 个 channel 的配额被长生命周期 shell/SFTP 占满，控制类操作会被饿死（已修复）

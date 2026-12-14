@@ -108,6 +108,17 @@ pub struct ProcessObservation {
     /// identified. The remote cwd probe reads this PID's `/proc/<pid>/cwd` so
     /// a restored pane can start in the directory the user left.
     pub shell_pid: Option<u32>,
+    /// Stable identity of the interactive shell in this same snapshot.
+    pub shell_identity: Option<ShellObservation>,
+}
+
+/// Interactive shell identity captured from one process snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShellObservation {
+    pub pid: u32,
+    pub started_at: String,
+    pub session: u32,
+    pub tty: String,
 }
 
 /// One process from a platform snapshot.
@@ -154,6 +165,7 @@ pub enum ProcessMatchKind {
 pub struct ProcessMatch {
     pub agent: AgentRef,
     pub pid: u32,
+    pub started_at: Option<String>,
     pub name: String,
     pub kind: ProcessMatchKind,
 }
@@ -222,6 +234,7 @@ pub fn identify_agent(
                 ProcessMatch {
                     agent,
                     pid: entry.pid,
+                    started_at: entry.started_at.clone(),
                     name: entry.name.clone(),
                     kind,
                 },
@@ -286,6 +299,7 @@ pub fn observe_processes_from_ps(
         agent: identify_agent(root, &processes, registry),
         running_processes,
         shell_pid: interactive_shell,
+        shell_identity: interactive_shell.and_then(|pid| shell_observation(pid, &processes)),
     })
 }
 
@@ -296,9 +310,12 @@ pub fn identify_agent_for_anchor_from_ps(
     output: &str,
     anchor_pid: u32,
     started_at: &str,
+    session: u32,
+    tty: &str,
     registry: &[RegistryAgent],
 ) -> ProcessProbe {
-    let Some((_, processes)) = anchored_processes(output, anchor_pid, started_at) else {
+    let Some((_, processes)) = anchored_processes(output, anchor_pid, started_at, session, tty)
+    else {
         return ProcessProbe::Unavailable;
     };
     ProcessProbe::Snapshot(identify_agent(anchor_pid, &processes, registry))
@@ -311,14 +328,18 @@ pub fn observe_processes_for_anchor_from_ps(
     output: &str,
     anchor_pid: u32,
     started_at: &str,
+    session: u32,
+    tty: &str,
     registry: &[RegistryAgent],
 ) -> Option<ProcessObservation> {
-    let (_, processes) = anchored_processes(output, anchor_pid, started_at)?;
+    let (_, processes) = anchored_processes(output, anchor_pid, started_at, session, tty)?;
     let interactive_shell = interactive_shell_for_anchor(anchor_pid, &processes)?;
+    let shell_identity = shell_observation(interactive_shell, &processes)?;
     Some(ProcessObservation {
         agent: identify_agent(anchor_pid, &processes, registry),
         running_processes: Some(descendant_pids(interactive_shell, &processes).len()),
         shell_pid: Some(interactive_shell),
+        shell_identity: Some(shell_identity),
     })
 }
 
@@ -327,9 +348,23 @@ pub fn interactive_shell_pid_for_anchor_from_ps(
     output: &str,
     anchor_pid: u32,
     started_at: &str,
+    session: u32,
+    tty: &str,
 ) -> Option<u32> {
-    let (_, processes) = anchored_processes(output, anchor_pid, started_at)?;
+    let (_, processes) = anchored_processes(output, anchor_pid, started_at, session, tty)?;
     interactive_shell_for_anchor(anchor_pid, &processes)
+}
+
+pub fn interactive_shell_for_anchor_from_ps(
+    output: &str,
+    anchor_pid: u32,
+    started_at: &str,
+    session: u32,
+    tty: &str,
+) -> Option<ShellObservation> {
+    let (_, processes) = anchored_processes(output, anchor_pid, started_at, session, tty)?;
+    let interactive_shell = interactive_shell_for_anchor(anchor_pid, &processes)?;
+    shell_observation(interactive_shell, &processes)
 }
 
 /// PID of the pane's interactive shell, read from the same snapshot as
@@ -369,11 +404,16 @@ fn anchored_processes(
     output: &str,
     anchor_pid: u32,
     started_at: &str,
+    session: u32,
+    tty: &str,
 ) -> Option<(u32, Vec<ProcessEntry>)> {
     let (probe_pid, processes) = parse_probe(output)?;
     let anchor = processes.iter().find(|entry| entry.pid == anchor_pid)?;
-    (is_shell_process(anchor) && anchor.started_at.as_deref() == Some(started_at))
-        .then_some((probe_pid, processes))
+    let terminal = anchor.terminal.as_ref();
+    (is_shell_process(anchor)
+        && anchor.started_at.as_deref() == Some(started_at)
+        && terminal.is_some_and(|terminal| terminal.session == session && terminal.tty == tty))
+    .then_some((probe_pid, processes))
 }
 
 fn interactive_shell_for_anchor(anchor_pid: u32, processes: &[ProcessEntry]) -> Option<u32> {
@@ -385,6 +425,17 @@ fn interactive_shell_for_anchor(anchor_pid: u32, processes: &[ProcessEntry]) -> 
     // the anchored pane. A direct shell can itself be the answer when it has no
     // terminal child (the idle-prompt case).
     interactive_shell_pid(anchor_pid, 0, processes).or(Some(anchor_pid))
+}
+
+fn shell_observation(pid: u32, processes: &[ProcessEntry]) -> Option<ShellObservation> {
+    let entry = processes.iter().find(|entry| entry.pid == pid)?;
+    let terminal = entry.terminal.as_ref()?;
+    Some(ShellObservation {
+        pid,
+        started_at: entry.started_at.clone()?,
+        session: terminal.session,
+        tty: terminal.tty.clone(),
+    })
 }
 
 /// Select the shell from the terminal's foreground process group. `None` when
@@ -1251,18 +1302,32 @@ mod tests {
         const FIRST_START: &str = "Sun Dec 14 14:02:17 2026";
         const SECOND_START: &str = "Sun Dec 14 14:02:18 2026";
         let output = format!(
-            "990\n{REMOTE_HEADER}\n\
+            "990\n{FOREGROUND_HEADER}\n\
              900 700 sshd: me@notty\n\
-             901 900 {FIRST_START} -bash\n\
+             901 900 901 901 901 pts/1 {FIRST_START} -bash\n\
              930 901 /usr/local/bin/claude\n\
-             902 900 {SECOND_START} -zsh\n\
+             902 900 902 902 902 pts/2 {SECOND_START} -zsh\n\
              940 902 /usr/local/bin/codex\n\
              990 900 sh -c echo $$; ps\n"
         );
-        let first = observe_processes_for_anchor_from_ps(&output, 901, FIRST_START, &registry())
-            .expect("first pane");
-        let second = observe_processes_for_anchor_from_ps(&output, 902, SECOND_START, &registry())
-            .expect("second pane");
+        let first = observe_processes_for_anchor_from_ps(
+            &output,
+            901,
+            FIRST_START,
+            901,
+            "pts/1",
+            &registry(),
+        )
+        .expect("first pane");
+        let second = observe_processes_for_anchor_from_ps(
+            &output,
+            902,
+            SECOND_START,
+            902,
+            "pts/2",
+            &registry(),
+        )
+        .expect("second pane");
 
         assert_eq!(
             first.agent.as_ref().map(|found| found.agent.id.as_str()),
@@ -1277,11 +1342,18 @@ mod tests {
         assert_eq!(first.shell_pid, Some(901));
         assert_eq!(second.shell_pid, Some(902));
         assert_eq!(
-            interactive_shell_pid_for_anchor_from_ps(&output, 901, FIRST_START),
+            first
+                .shell_identity
+                .as_ref()
+                .map(|shell| shell.tty.as_str()),
+            Some("pts/1")
+        );
+        assert_eq!(
+            interactive_shell_pid_for_anchor_from_ps(&output, 901, FIRST_START, 901, "pts/1"),
             Some(901)
         );
         assert_eq!(
-            interactive_shell_pid_for_anchor_from_ps(&output, 902, SECOND_START),
+            interactive_shell_pid_for_anchor_from_ps(&output, 902, SECOND_START, 902, "pts/2"),
             Some(902)
         );
     }
@@ -1290,14 +1362,14 @@ mod tests {
     fn anchored_observations_require_a_live_shell_anchor() {
         const START: &str = "Sun Dec 14 14:02:17 2026";
         let output = format!(
-            "990\n{REMOTE_HEADER}\n\
+            "990\n{FOREGROUND_HEADER}\n\
              900 700 sshd: me@notty\n\
-             901 900 {START} -bash\n\
+             901 900 901 901 901 pts/1 {START} -bash\n\
              930 901 /usr/local/bin/claude\n\
              990 900 sh -c echo $$; ps\n"
         );
         assert_eq!(
-            identify_agent_for_anchor_from_ps(&output, 999, START, &registry()),
+            identify_agent_for_anchor_from_ps(&output, 999, START, 901, "pts/1", &registry()),
             ProcessProbe::Unavailable
         );
         assert_eq!(
@@ -1305,12 +1377,23 @@ mod tests {
                 &output,
                 901,
                 "Sun Dec 14 14:02:18 2026",
+                901,
+                "pts/1",
                 &registry()
             ),
             ProcessProbe::Unavailable
         );
-        assert!(observe_processes_for_anchor_from_ps(&output, 930, START, &registry()).is_none());
-        assert!(interactive_shell_pid_for_anchor_from_ps(&output, 999, START).is_none());
+        assert_eq!(
+            identify_agent_for_anchor_from_ps(&output, 901, START, 902, "pts/2", &registry()),
+            ProcessProbe::Unavailable
+        );
+        assert!(
+            observe_processes_for_anchor_from_ps(&output, 930, START, 901, "pts/1", &registry())
+                .is_none()
+        );
+        assert!(
+            interactive_shell_pid_for_anchor_from_ps(&output, 999, START, 901, "pts/1").is_none()
+        );
     }
 
     fn parse_remote(output: &str) -> Vec<ProcessEntry> {
@@ -1770,5 +1853,26 @@ mod tests {
         assert!(needs_command_line("C:\\Program Files\\Git\\bin\\bash.exe"));
         assert!(!needs_command_line("claude.exe"));
         assert!(!needs_command_line("ping.exe"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ps_command_reads_start_time_from_real_procps() {
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(PS_COMMAND)
+            .output()
+            .expect("run PS_COMMAND");
+        assert!(output.status.success(), "PS_COMMAND failed");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let (_, processes) = parse_probe(&text).expect("parse real ps output");
+        let current = processes
+            .iter()
+            .find(|entry| entry.pid == std::process::id())
+            .expect("current process in ps output");
+        assert!(
+            current.started_at.is_some(),
+            "procps must expose lstart for the current process"
+        );
     }
 }

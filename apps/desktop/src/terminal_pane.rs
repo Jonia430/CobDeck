@@ -533,7 +533,8 @@ impl TerminalPane {
         let registry = resolve_registry(&[], &[]);
         crate::runtime::runtime().spawn(async move {
             let mut announced = None;
-            let mut versions: HashMap<(String, u32), Option<String>> = HashMap::new();
+            let mut versions: HashMap<(String, u32, Option<String>), Option<String>> =
+                HashMap::new();
             loop {
                 let Some(handle) = weak.upgrade() else {
                     break;
@@ -562,7 +563,8 @@ impl TerminalPane {
                             );
                         }
                         announced = Some(found.agent.id.clone());
-                        let version_key = (found.agent.id.clone(), found.pid);
+                        let version_key =
+                            (found.agent.id.clone(), found.pid, found.started_at.clone());
                         if let Some(Some(version)) = versions.get(&version_key) {
                             found.agent.version = Some(version.clone());
                         }
@@ -589,9 +591,9 @@ impl TerminalPane {
                         announced = None;
                         handle.set_agent_from_process(None);
                     }
-                    if let Some(shell_pid) = observation.shell_pid
+                    if let Some(shell) = observation.shell_identity.as_ref()
                         && let Some(cwd) = control
-                            .shell_cwd_for_pid(shell_pid, Duration::from_secs(4), 4096)
+                            .shell_cwd_for_pid(shell, Duration::from_secs(4), 4096)
                             .await
                     {
                         handle.report_cwd(PathBuf::from(cwd));

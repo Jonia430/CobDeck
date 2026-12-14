@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use cob_agent::{
-    PS_COMMAND, ProcessObservation, ProcessProbe, RegistryAgent, ShellKind, extract_agent_version,
-    interactive_shell_pid_for_anchor_from_ps, observe_processes_for_anchor_from_ps,
-    quote_shell_token,
+    PS_COMMAND, ProcessObservation, ProcessProbe, RegistryAgent, ShellKind, ShellObservation,
+    extract_agent_version, interactive_shell_for_anchor_from_ps,
+    observe_processes_for_anchor_from_ps, quote_shell_token,
 };
 use cob_session::{SessionHandle, spawn_stream};
 use russh::client::{self, Handle};
@@ -325,6 +325,8 @@ pub struct SshSession {
 pub struct ShellAnchor {
     pub pid: u32,
     pub started_at: String,
+    pub session: u32,
+    pub tty: String,
 }
 
 #[derive(Clone)]
@@ -502,9 +504,12 @@ impl SshControl {
         let token = Uuid::new_v4().simple().to_string();
         let marker_start = format!("\x1eCOBDECK_SHELL_ANCHOR:{token}:");
         let started_at = shell_start_time_script("$pid");
+        let session = shell_session_script("$pid");
+        let tty = shell_tty_script("$pid");
         let script = format!(
-            "pid=$$; start=$({started_at}); \
-             printf \"\\036COBDECK_SHELL_ANCHOR:{token}:%s\\t%s\\037\" \"$pid\" \"$start\"; \
+            "pid=$$; start=$({started_at}); session=$({session}); tty=$({tty}); \
+             printf \"\\036COBDECK_SHELL_ANCHOR:{token}:%s\\t%s\\t%s\\t%s\\037\" \
+             \"$pid\" \"$start\" \"$session\" \"$tty\"; \
              exec \"${{SHELL:-/bin/sh}}\" -l"
         );
         let command = format!("sh -c {}", quote_shell_token(&script, ShellKind::Posix));
@@ -745,6 +750,8 @@ impl SshControl {
             &output.stdout_text(),
             anchor.pid,
             &anchor.started_at,
+            anchor.session,
+            &anchor.tty,
             registry,
         )
     }
@@ -771,15 +778,17 @@ impl SshControl {
             );
             return None;
         }
-        let Some(shell_pid) = interactive_shell_pid_for_anchor_from_ps(
+        let Some(shell) = interactive_shell_for_anchor_from_ps(
             &output.stdout_text(),
             anchor.pid,
             &anchor.started_at,
+            anchor.session,
+            &anchor.tty,
         ) else {
             log::warn!("remote shell cwd: could not identify the pane's interactive shell");
             return None;
         };
-        self.shell_cwd_for_pid(shell_pid, timeout, max_output).await
+        self.shell_cwd_for_pid(&shell, timeout, max_output).await
     }
 
     /// Read one known process's current directory. The caller usually already
@@ -787,29 +796,33 @@ impl SshControl {
     /// shell PID), so this is one extra exec instead of another full `ps`.
     pub async fn shell_cwd_for_pid(
         &self,
-        shell_pid: u32,
+        shell: &ShellObservation,
         timeout: Duration,
         max_output: usize,
     ) -> Option<String> {
-        let command = format!(
-            "sh -c 'readlink /proc/{shell_pid}/cwd 2>/dev/null || \
-             lsof -a -p {shell_pid} -d cwd -Fn 2>/dev/null || \
-             pwdx {shell_pid} 2>/dev/null'"
-        );
+        let token = Uuid::new_v4().simple().to_string();
+        let before = format!("\x1eCOBDECK_CWD_BEFORE:{token}:");
+        let after = format!("\x1eCOBDECK_CWD_AFTER:{token}:");
+        let command = validated_shell_cwd_command(shell, &before, &after);
         let output = self.exec(&command, timeout, max_output).await.ok()?;
         if output.timed_out || output.rejected || output.truncated {
             log::warn!(
-                "remote shell cwd: cwd lookup for pid {shell_pid} failed \
+                "remote shell cwd: cwd lookup for pid {} failed \
                  (timed_out={}, rejected={}, truncated={})",
+                shell.pid,
                 output.timed_out,
                 output.rejected,
                 output.truncated
             );
             return None;
         }
-        let cwd = parse_shell_cwd_output(&output.stdout_text());
+        let cwd =
+            validated_shell_cwd_output(&output.stdout, before.as_bytes(), after.as_bytes(), shell);
         if cwd.is_none() {
-            log::warn!("remote shell cwd: pid {shell_pid} did not return an absolute path");
+            log::warn!(
+                "remote shell cwd: pid {} changed identity or did not return an absolute path",
+                shell.pid
+            );
         }
         cwd
     }
@@ -941,18 +954,35 @@ fn take_shell_anchor(
         let end = value_start + end_offset;
         let value = &output[value_start..end];
         let value = std::str::from_utf8(value).context("shell PID anchor was not UTF-8")?;
-        if let Some((pid, started_at)) = value.split_once('\t')
-            && !pid.is_empty()
-            && pid.bytes().all(|byte| byte.is_ascii_digit())
-            && let Some(started_at) = normalize_shell_identity(started_at)
-        {
-            let pid = pid
-                .parse::<u32>()
-                .context("shell PID anchor was not a PID")?;
+        let mut parts = value.split('\t');
+        let (Some(pid), Some(started_at), Some(session), Some(tty), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            search_from = value_start;
+            continue;
+        };
+        if let (Ok(pid), Some(started_at), Ok(session), Some(tty)) = (
+            pid.parse::<u32>(),
+            normalize_shell_identity(started_at),
+            session.trim().parse::<u32>(),
+            normalize_shell_identity(tty),
+        ) {
             let mut visible = Vec::with_capacity(output.len() - (end + 1 - start));
             visible.extend_from_slice(&output[..start]);
             visible.extend_from_slice(&output[end + 1..]);
-            return Ok(Some((ShellAnchor { pid, started_at }, visible)));
+            return Ok(Some((
+                ShellAnchor {
+                    pid,
+                    started_at,
+                    session,
+                    tty,
+                },
+                visible,
+            )));
         }
         // A PTY can echo the wrapper command before it runs. That echo contains
         // the same random prefix but no PID; continue to the real marker.
@@ -966,6 +996,90 @@ fn shell_start_time_script(pid: &str) -> String {
         "LC_ALL=C ps -o lstart= -p {pid} 2>/dev/null || \
          LC_ALL=C ps -p {pid} -o lstart= 2>/dev/null"
     )
+}
+
+fn shell_session_script(pid: &str) -> String {
+    format!(
+        "LC_ALL=C ps -o sid= -p {pid} 2>/dev/null || \
+         LC_ALL=C ps -p {pid} -o sid= 2>/dev/null"
+    )
+}
+
+fn shell_tty_script(pid: &str) -> String {
+    format!(
+        "LC_ALL=C ps -o tty= -p {pid} 2>/dev/null || \
+         LC_ALL=C ps -p {pid} -o tty= 2>/dev/null"
+    )
+}
+
+fn shell_identity_marker_script(pid: u32, marker_start: &str) -> String {
+    let pid = pid.to_string();
+    let started_at = shell_start_time_script(&pid);
+    let session = shell_session_script(&pid);
+    let tty = shell_tty_script(&pid);
+    let marker = marker_start.trim_start_matches('\x1e');
+    format!(
+        "start=$({started_at}); session=$({session}); tty=$({tty}); \
+         printf \"\\036{marker}%s\\t%s\\t%s\\037\" \"$start\" \"$session\" \"$tty\""
+    )
+}
+
+fn validated_shell_cwd_command(shell: &ShellObservation, before: &str, after: &str) -> String {
+    let before = shell_identity_marker_script(shell.pid, before);
+    let after = shell_identity_marker_script(shell.pid, after);
+    let cwd = format!(
+        "readlink /proc/{}/cwd 2>/dev/null || \
+         lsof -a -p {} -d cwd -Fn 2>/dev/null || \
+         pwdx {} 2>/dev/null",
+        shell.pid, shell.pid, shell.pid
+    );
+    let script = format!("{before}; {cwd}; {after}");
+    format!("sh -c {}", quote_shell_token(&script, ShellKind::Posix))
+}
+
+fn validated_shell_cwd_output(
+    output: &[u8],
+    before: &[u8],
+    after: &[u8],
+    shell: &ShellObservation,
+) -> Option<String> {
+    let before = marker_span(output, before, 0)?;
+    let before_identity = std::str::from_utf8(&output[before.1..before.2]).ok()?;
+    if !shell_identity_matches(before_identity, shell) {
+        return None;
+    }
+    let after = marker_span(output, after, before.3)?;
+    let after_identity = std::str::from_utf8(&output[after.1..after.2]).ok()?;
+    if !shell_identity_matches(after_identity, shell) {
+        return None;
+    }
+    parse_shell_cwd_output(&String::from_utf8_lossy(&output[before.3..after.0]))
+}
+
+/// `(marker start, value start, value end, bytes after marker)`.
+fn marker_span(output: &[u8], marker: &[u8], from: usize) -> Option<(usize, usize, usize, usize)> {
+    let start = from
+        + output[from..]
+            .windows(marker.len())
+            .position(|window| window == marker)?;
+    let value_start = start + marker.len();
+    let value_end = value_start
+        + output[value_start..]
+            .iter()
+            .position(|byte| *byte == b'\x1f')?;
+    Some((start, value_start, value_end, value_end + 1))
+}
+
+fn shell_identity_matches(value: &str, shell: &ShellObservation) -> bool {
+    let mut parts = value.split('\t');
+    let (Some(started_at), Some(session), Some(tty), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    normalize_shell_identity(started_at).as_deref() == Some(shell.started_at.as_str())
+        && session.trim().parse::<u32>().ok() == Some(shell.session)
+        && normalize_shell_identity(tty).as_deref() == Some(shell.tty.as_str())
 }
 
 fn normalize_shell_identity(value: &str) -> Option<String> {
@@ -1320,6 +1434,26 @@ mod tests {
     }
 
     #[test]
+    fn shell_cwd_requires_matching_identity_before_and_after_read() {
+        let shell = ShellObservation {
+            pid: 4321,
+            started_at: "Sun Dec 14 14:02:17 2026".to_string(),
+            session: 4321,
+            tty: "pts/1".to_string(),
+        };
+        let before = b"\x1eCOBDECK_CWD_BEFORE:token:";
+        let after = b"\x1eCOBDECK_CWD_AFTER:token:";
+        let stable = b"\x1eCOBDECK_CWD_BEFORE:token:Sun Dec 14 14:02:17 2026\t4321\tpts/1\x1f/home/me\n\x1eCOBDECK_CWD_AFTER:token:Sun Dec 14 14:02:17 2026\t4321\tpts/1\x1f";
+        assert_eq!(
+            validated_shell_cwd_output(stable, before, after, &shell).as_deref(),
+            Some("/home/me")
+        );
+
+        let changed = b"\x1eCOBDECK_CWD_BEFORE:token:Sun Dec 14 14:02:17 2026\t4321\tpts/1\x1f/home/me\n\x1eCOBDECK_CWD_AFTER:token:Sun Dec 14 14:02:18 2026\t4321\tpts/1\x1f";
+        assert!(validated_shell_cwd_output(changed, before, after, &shell).is_none());
+    }
+
+    #[test]
     fn label_format() {
         let mut config = SshConfig {
             host: "example.com".into(),
@@ -1421,12 +1555,14 @@ mod tests {
     fn shell_anchor_marker_is_removed_without_dropping_surrounding_output() {
         let marker = b"\x1eCOBDECK_SHELL_ANCHOR:token:";
         let output = b"command COBDECK_SHELL_ANCHOR:token:%s\\037\r\n\
-                       before\r\n\x1eCOBDECK_SHELL_ANCHOR:token:4321\t98765\x1fafter\r\n";
+                       before\r\n\x1eCOBDECK_SHELL_ANCHOR:token:4321\t98765\t4321\tpts/1\x1fafter\r\n";
         let (anchor, visible) = take_shell_anchor(output, marker)
             .expect("anchor scan")
             .expect("anchor marker");
         assert_eq!(anchor.pid, 4321);
         assert_eq!(anchor.started_at, "98765");
+        assert_eq!(anchor.session, 4321);
+        assert_eq!(anchor.tty, "pts/1");
         assert!(visible.starts_with(b"command "));
         assert!(visible.ends_with(b"before\r\nafter\r\n"));
         assert!(!visible.windows(marker.len()).any(|window| window == marker));
