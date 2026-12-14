@@ -2,12 +2,13 @@
 
 > 状态：**部分实现**（方案记录于 2026-11-16；共享 shell、PID anchor 与通道预算于 2026-12-14 落地，断线状态机仍未完成）。
 > 基线：`a736d2f`（2026-11-16，工作区干净）。
-> 一句话：现在是“一个 shell pane 一条完整 SSH 连接”；SFTP 按连接缓存、按工作区共享；断线后没有任何重连入口。目标是把连接收成“一个远程窗口一条可重连的 transport”，tab/分屏只开 shell 通道，工作区切换只换 `RemoteFs` 的根。
+> 一句话：现在一个远程窗口维护一组可自动扩展的已认证 transport，tab/分屏/工作区只开 shell channel，SFTP 在窗口内共享一个 subsystem；单条 transport 的 shell 名额满后继续建立下一条。断线状态机仍未完成。
 
 > 实现差异（2026-12-14）：PID + 进程启动时间 + SID/TTY anchor 由 `open_shell` 在 PTY exec 包装中输出随机
 > marker 并原地捕获，没有使用 PID 文件；anchor 在进入终端网格前剥离，探针在同一份带 `lstart` 的 `ps`
 > 快照中同时校验这些字段以拒绝 PID 复用；CWD 读取前后也会复核同一身份。通道预算实际
-> 为总 10、shell 6、SFTP 1，交互 exec 与探针共用剩余名额，所有获取都带 deadline。
+> 每条 transport 为总 10、shell 8、SFTP 1，并为交互 exec 与探针保留 1 个轮转名额；
+> shell 满载时自动增加 transport，终端数量不受单连接上限约束，所有获取都带 deadline。
 > 这已消除多 pane 串号和长生命周期通道永久饿死控制操作的问题；自动/手动断线重连
 > 仍需按 §6.4 单独实现。
 
@@ -16,15 +17,15 @@
 | 问题 | 现状 |
 | --- | --- |
 | 首要目的是什么？ | 降 SSH 场景的性能消耗：省掉反复的 TCP + 握手 + 认证与 SFTP 握手，让 tab/分屏/工作区切换即时可用（见 §4 G5）；登录 shell 启动开销不在本方案范围（见 §4 非目标） |
-| 一条 SSH 连接能承载多个 shell 吗？ | 协议层可以（每个 tab 开一个 session channel），但实现层没有这么做：每次建 tab/分屏都重建整条 transport |
-| 同一工作区开多个 tab 会重连吗？ | 会。每个 tab 一次完整 TCP + 握手 + 认证 |
-| 多个远程工作区会各自重连吗？ | 会。每个工作区首个 tab 各建一条连接；切回已打开的工作区不重连（pane 存在 `spaces` 里） |
-| SFTP 会复用吗？ | 同一连接内复用（`SshControl` 缓存 1 个 subsystem）；跨工作区**不**复用，因为每个工作区落在不同连接上 |
-| 断线后能重连吗？ | 不能。只有“重开 SSH（会新开一个窗口）”或“重启应用走 startup restore” |
+| 一条 SSH 连接能承载多个 shell 吗？ | 能。每条 transport 默认承载 8 个 shell；容量满后连接池自动认证下一条 transport |
+| 同一工作区开多个 tab 会重连吗？ | 通常不会。优先复用连接池中的空闲 shell 名额，只有全部满载才新增 transport |
+| 多个远程工作区会各自重连吗？ | 不会。窗口内所有工作区共享同一个连接池 |
+| SFTP 会复用吗？ | 会。窗口内共享一个 SFTP subsystem，远程文件能力复用同一 `SshControl` |
+| 断线后能重连吗？ | 仍不能自动恢复整个主机；这是尚未完成的独立状态机 |
 
 ## 2. 现状确认（含证据）
 
-### 2.1 连接从哪来
+### 2.1 连接从哪来（改造前基线）
 
 - 新 tab：`spawn_remote_tab_named`（`apps/desktop/src/app/remote.rs:579`）→ `start_remote_connection`（`:735`）→ `connect_remote_session`（`:1671`）→ `cob_ssh::connect_session`（`crates/cob-ssh/src/lib.rs:656`）。每次都新建 TCP、握手、认证、PTY、shell。
 - 分屏：`split_remote_pane`（`remote.rs:603`）同样走 `connect_remote_session`；cwd 探测用**源 pane 自己那条连接**的 exec 通道。
@@ -53,7 +54,7 @@
 ## 3. 为什么当初这样（约束，不是随手写）
 
 1. **Agent 进程归属绑定 sshd 父子结构**：`probe_agent` 执行 `PS_COMMAND`，从探测 shell 向上找“除探测分支外还有交互 shell 子进程”的祖先进程，也就是连接 sshd（`crates/cob-agent/src/process.rs:66`、`:187`、`:250`）。多 pane 共享一条连接时，所有 pane 的 shell 都成了同一个 sshd 的兄弟，探针会把整条连接上所有 agent 算给每个 pane；`probe_shell_cwd` 取“第一个交互 shell”也会拿错 pane 的目录（`:205`）。
-2. **通道预算**：每条连接 `Semaphore::new(6)`（`cob-ssh/src/lib.rs:338`），且许可与通道同生命周期；服务端 `MaxSessions` 默认 10。共享后 5 个 shell + SFTP 就会让 exec 探针永久排队。
+2. **通道预算（修复前）**：每条连接 `Semaphore::new(6)`，且许可与通道同生命周期；服务端 `MaxSessions` 默认 10。共享后 5 个 shell + SFTP 就会让 exec 探针永久排队。
 3. 这个决定被写进了文档：`docs/ARCHITECTURE.md:173`、`docs/AGENT-STATUS.md:66-95`。本方案落地时必须同步改写这些段落，而不是留下互相矛盾的两套说法。
 
 ## 4. 目标与非目标
@@ -71,7 +72,7 @@
 - 不做 tmux/screen 式的“远端进程持久化”（断线后 shell 本身丢失，和 VS Code 一致，只恢复布局与起始目录）。
 - 不做跨窗口/跨进程共享连接。
 - 不改本地 pane、不改 SFTP 传输功能（下载入口仍是产品决定移除的状态）。
-- 不把连接池做成无限扩容；超限时给明确提示。
+- 不设置固定终端数量上限；连接池按需增长，单条 transport 达到容量时增加下一条。
 - 不优化登录 shell 启动：每个新 tab/分屏仍要开一条 shell channel、跑一次登录 shell（rc 加载），这部分延迟不在本方案范围内——本方案只省 transport 层开销。
 
 > 更长期的远端进程持久化、client detach/attach 和权威 VT 方案单独记录在
@@ -121,7 +122,7 @@ pub struct ShellSession {
 语义要点：
 
 - `LinkInner`（即升级后的 `ControlInner`）用 `Mutex<Option<Handle>> + generation: AtomicU64`；`reconnect()` 持锁完成 connect/auth 后原子替换 `Handle`，清空 SFTP 缓存与旧通道许可。`exec`/`sftp`/`open_shell` 先取 generation，失败且 generation 未变时重试一次；generation 变了直接返回“正在重连”。**关键：`RemoteFs`/`RemoteGit`/agent watcher 手里的 `SshControl` 都是同一个 `Arc<LinkInner>` 的克隆，`reconnect()` 替换 `Handle` 后它们自动指向新连接、无需逐个刷新——这是“FILES/GIT 自动恢复”能成立的前提。**
-- 通道许可改成每 link 一个预算，并拆成**三个池**：长生命周期池（shell + SFTP）记作 `LONG = min(MaxSessions-3, 9)`（`MaxSessions` 作为可选配置，默认按 10 估，即 `LONG = 7`；-3 保证 shell 占满后瞬时 exec 不被永久饿死）；交互 exec（Git/搜索/目录选择器，Git 单次 8–20 s，`scm.rs:1820/2116/3132`；搜索更长）一个池；探针 exec（agent/cwd，2 s 级短平快）单独一个池、至少 1 个专用许可，保证长任务占满时徽标/cwd 探针不被饿死。`open_shell` 预算耗尽返回可识别的 `ChannelBudgetExhausted`，由桌面层决定“提示”或“开备用 link”。MVP 只做提示，链接池放阶段 4。
+- 通道许可改成每 link 一个预算：默认总 10，长生命周期的 shell 8 和共享 SFTP 1 各占分类许可，同时各持一个总许可；剩余 1 个总许可由交互 exec 与探针共享并轮转，保证长任务不会永久饿死控制类操作。`SshControl` 维护连接池；所有现有 link 的 shell 名额都占满时，串行认证并加入下一条 link，再继续打开终端。
 - 断线检测：keepalive 已有（30 s × 3，`lib.rs:687`）；再加两个即时信号——(a) shell channel 在用户未关闭 pane 时结束，(b) exec/sftp 返回连接关闭错误。任一信号 → `mark_broken` → 状态机进入 `Reconnecting`，由窗口统一重连，避免每个 pane 各自探测。
 - `SshControl` 就是门面（可保留名字，或改名 `SshLink`），`state()`/`reconnect()`/`open_shell()` 都挂在 `LinkInner` 上、克隆共享同一个 `generation`；`RemoteFs` 现在持有 `SshControl`，可以最小改动继续用，不要求一次性重写所有调用点。
 - 现有 `connect_session`（`cob-ssh/src/lib.rs:656`）一次做完 transport + 认证 + PTY + shell，返回 `SshSession { terminal, control, remote_ip, warning }`，桌面端 6 处消费/构造：`open_remote_window`（remote.rs:132，取 `control` 给 `RemoteWindow`）、`build_remote_pane`（remote.rs:521，解构四个字段）、`install_pending_remote_session` / `discard_pending_remote_session`（remote.rs:424/458，`pending_remote_session` 存整个 `SshSession`）、`start_remote_restore`（remote.rs:242）、`connect_remote_session`（remote.rs:1671）、SSH 连接表单（ssh.rs:282/369）。改造拆成 `SshLink::connect`（transport + 认证）+ `open_shell`，`SshSession` 变成 `(SshLink, 首个 ShellSession)`，`remote_ip`/`warning` 上移到 `SshLink` 或窗口；上述调用点逐个改，不能只改 `cob-ssh`。
@@ -190,8 +191,8 @@ UI：
 
 ### 6.5 容量与第二条连接
 
-- shell 上限 = `LONG - 1 = min(MaxSessions-4, 8)`（SFTP 占 1 个名额）：默认（MaxSessions=10）为 **6**，8 个 shell 需 `MaxSessions ≥ 12`（§9 的 3 tab + 2 分屏 = 5 shell + SFTP = 6，仍在 `LONG=7` 内）；交互 exec 与探针 exec 分池、不占 shell 名额。超过时 MVP 提示“已达单连接通道上限（服务端 MaxSessions）”。
-- 阶段 4 再做链接池：`RemoteWindow` 持 `Vec<SshLink>`，按需扩容；pane 记住自己属于哪条 link；探针锚点是 PID，不受 pool 影响。关闭 pane 时归还 shell 名额。
+- 当前每条 transport 预算为总 10、shell 8、SFTP 1，并保留 1 个 exec/探针名额；在 OpenSSH 默认 `MaxSessions=10` 下，8 个终端加 FILES 的共享 SFTP 可以同时工作。第 9 个 shell 及其他超出单连接容量的终端会自动触发下一条 transport，不再向用户返回 `MaxSessions` 配额错误。
+- 已实现连接池基础版：`RemoteWindow.control` 维护按需扩容的 transport pool，关闭 pane 时归还对应 shell 名额；探针锚点是 PID，不受 transport 归属影响。后续只保留显式 `MaxSessions` 探测与空闲收缩。
 
 ### 6.6 文档与测试同步
 
@@ -214,14 +215,14 @@ UI：
 5. **锚点健壮性**：登录 shell 若是 tmux 等非 shell 程序，anchor 的 cwd 不可信，要按进程名校验；PID 复用判 `Unavailable`；`parse_probe` 现在假设第一行是 `$$`，anchor 版要加“无 `$$` 行”的入口。
 6. **初始连接语义**：初始 link 变成窗口控制连接后，“选已有工作区就 `discard_pending_remote_session`”要改成“复用 link、只关初始 shell”，否则 link 没人持有（§6.3 已原则覆盖，此处补强）。
 7. **回退开关语义**：`COBDECK_SSH_SHARED=0` 时是否保留重连要写明。建议重连只在共享模式实现，旧模式保持“断开即重开窗口”，避免维护两套状态机。
-8. **`MaxSessions` 只有本地估算**：没有探测手段。MVP 用设置/环境变量显式指定（默认 10），并在 channel open 失败时给可读错误；Phase 1 不做自适应（自适应留给 §8 阶段 4）。
+8. **`MaxSessions` 只有本地估算**：没有探测手段。当前按 OpenSSH 默认 10 规划每条 transport；若服务端以更小的 `MaxSessions` 拒绝新 session，客户端识别容量错误、标记该 transport 已满并自动扩池。
 
 ## 7. 风险与回退
 
 | 风险 | 影响 | 缓解 |
 | --- | --- | --- |
 | exec 包装改变登录 shell 语义 | shell 启动失败 / rc 不加载 / 别名丢失 | 真机验证 bash/zsh/fish/dash；失败自动回退 `request_shell`；用设置/环境变量 `COBDECK_SSH_SHARED=0` 强制旧行为 |
-| 服务端 `MaxSessions` 很小 | 多 tab 打不开 channel | 预算 + 明确错误 + 阶段 4 链接池 |
+| 服务端 `MaxSessions` 很小 | 多 tab 打不开 channel | 每条 transport 保留控制名额；容量拒绝时自动增加 transport |
 | PID 文件不可写 / exec 被禁 | 退化为无归属 | 归 `Unavailable`，绝不用 sshd 启发式跨 pane 猜 |
 | 一条连接断开 = 整窗 pane 同时断 | 一次性影响面比现在大（共享连接的代价） | 统一状态机与一次性重连；保留手动重连；缓冲与布局不丢；明确取舍——省下的每-tab 认证开销须大于单点故障影响面，必要时把 §6.5 的第二条 link 提前为断线容错兜底 |
 | 重连竞态（用户同时关 pane/切工作区） | 把 shell 挂到已关闭的 pane | 沿用现有 generation/`pending_panes` 守卫；回包时按 pane 是否仍在布局里判断 |
@@ -236,7 +237,7 @@ UI：
 - **阶段 1**：`cob-ssh` 引入 `SshLink` + `open_shell` + anchored 探针（旧路径保留）；`cob-agent` 加 `probe_agent_for_pid` / `probe_cwd_for_pid`；`ssh_e2e` 覆盖“一条连接两个 shell、两个 agent 不串、anchor 读回”。
 - **阶段 2**：桌面端切换到共享 link（tab/split/工作区），删除逐 pane `connect_session`；SFTP 跨工作区复用；修僵尸句柄。
 - **阶段 3**：重连状态机 + UI + 编辑器断线保护 + 文档改写 + 手工回归。
-- **阶段 4（可选）**：链接池/自动扩容；按服务端 `MaxSessions` 探测做自适应。
+- **阶段 4（已完成基础版）**：连接池/自动扩容；按服务端容量拒绝继续增加 transport，后续可增加显式 `MaxSessions` 探测与空闲收缩。
 
 ## 9. 验收
 
@@ -247,7 +248,7 @@ UI：
 - 切工作区、切 tab：无新的 TCP/认证；FILES/GIT/搜索立即可用。
 - 每个 pane 的 agent 徽标、分屏 cwd 与单连接前一致；两个 pane 跑不同 agent 时不串。
 - 断网持续到 keepalive 判定（约 90 s：30 s × 3 次）或服务端/exec 主动断链：pane 显示重连中；恢复后所有 pane（含折叠工作区）回到各自目录；编辑器缓冲与布局不变；远程保存期间给出明确错误。
-- 服务端 `MaxSessions=2`：给出可读错误，不静默卡住。
+- 服务端 `MaxSessions=2`：继续打开终端时自动增加 transport；只有认证或 TCP 本身失败才向用户报错。
 
 性能（相对基线 `a736d2f`，同一主机、同一账号、稳定网络）：
 
@@ -258,7 +259,9 @@ UI：
 
 测试：
 
-- `crates/cob-ssh/tests/ssh_e2e.rs`：单连接多 shell、anchor 读回、传输断开后 `reconnect` 成功、`shutdown` 后拒绝新通道。**前置**：现有 `EchoServer` + `SYNTHETIC_PS`（固定 echo/合成 ps）要改造——按 exec 命令里的 uuid 返回不同 anchor PID、支持多条 shell channel、能被关掉再重启同一端口；真实 `ps` 仍走 opt-in 的 `remote_probe_e2e`。
+- `crates/cob-ssh/tests/ssh_e2e.rs`：单连接多 shell、超出容量自动扩展 transport、4 个工作区 × 25 个终端按需逐一建立、SSH 服务端整连接断开并在同一端口重启后按 pane 重新建立、anchor 读回、`shutdown` 后拒绝新通道。**前置**：现有 `EchoServer` + `SYNTHETIC_PS`（固定 echo/合成 ps）要改造——按 exec 命令里的 uuid 返回不同 anchor PID、支持多条 shell channel、能被关掉再重启同一端口；真实 `ps` 仍走 opt-in 的 `remote_probe_e2e`。
+- `crates/cob-ssh/tests/real_ssh_regression.rs`：默认忽略的真实主机验收；从 `COBDECK_REAL_SSH_HOST` / `COBDECK_REAL_SSH_USER` / `COBDECK_REAL_SSH_PASSWORD`（可选 `COBDECK_REAL_SSH_PORT`）读取凭据，4 个工作区 × 25 个终端按需逐一建立，关闭连接池后再逐一重建。
+- `apps/desktop/src/layout_store.rs`：4 个远程工作区各保存 25 个终端 pane，重载后 100 个 pane 与 cwd 元数据完整保留；主机断开清理只释放 live session，不删除工作区和布局。
 - `crates/cob-agent`：`identify_agent(root=pid)` 的远端快照用例；无 anchor 时 `Unavailable`；旧启发式用例保持。
 - `crates/cob-remote/tests/sftp_e2e.rs`：两个 `RemoteFs` 根共用一个 `SftpSession`；reconnect 后旧 subsystem 被丢弃、新 subsystem 可用。
 - `apps/desktop`：重连计划的纯函数测试（哪些 pane、什么 `start_dir`、generation 守卫）；状态迁移测试。

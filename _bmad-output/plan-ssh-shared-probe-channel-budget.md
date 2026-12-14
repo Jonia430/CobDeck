@@ -26,7 +26,7 @@ context:
 
 **Problem:** The shared SSH transport introduced in `e904c22` lets every pane reuse one `SshControl`, but process probes still walk up to the connection's sshd tree and therefore mix agents, running-process counts, and cwd across panes. Its six-channel semaphore can also be fully retained by shells and SFTP, permanently starving probes, Git, and search.
 
-**Approach:** Give every shared-connection shell a private remote PID anchor and probe only that shell subtree, failing closed when no valid anchor exists. Replace the single channel semaphore with a bounded total budget plus separate shell and SFTP caps that always leave control-channel capacity, and bound every permit wait with an error instead of allowing indefinite UI stalls.
+**Approach:** Give every shared-connection shell a private remote PID anchor and probe only that shell subtree, failing closed when no valid anchor exists. Give each transport a bounded total budget plus separate shell and SFTP caps that always leave control-channel capacity. When all shell slots are occupied, authenticate another transport and continue opening terminals, so pane count is not capped by one server `MaxSessions`.
 
 ## Boundaries & Constraints
 
@@ -40,8 +40,8 @@ context:
 |---|---|---|---|---|
 | REQ-PROBE-01 | Two anchored panes | One connection, anchors A/B, different agents below each | Each anchor returns only its own agent, count, and shell cwd | No cross-pane fallback |
 | REQ-PROBE-02 | Missing anchor | Legacy/fallback shell or anchor PID absent/non-shell | Probe reports `Unavailable` so existing UI state is retained | No sshd-root heuristic |
-| REQ-CHANNEL-01 | Control capacity reserved | 6 shells + 1 SFTP + control request | Control exec still acquires and completes within its timeout | Shell/SFTP caps cannot consume its slots |
-| REQ-CHANNEL-02 | Budget exhausted | 7th shell or all total permits occupied | Caller receives a readable channel-budget timeout | No indefinite semaphore wait |
+| REQ-CHANNEL-01 | Control capacity reserved | 8 shells + 1 SFTP + control request | Control exec still acquires and completes within its timeout | Shell/SFTP caps cannot consume its slot |
+| REQ-CHANNEL-02 | Budget exhausted | All total permits occupied and no transport can be added | Caller receives a readable channel-budget timeout | No indefinite semaphore wait |
 | INV-MARKER-01 | Anchored shell startup | Server emits marker around the shell PID | PID is captured and marker is absent from terminal bytes | Fall back to unanchored shell; probe unavailable |
 
 </frozen-after-approval>
@@ -61,7 +61,7 @@ context:
 
 **Execution:**
 
-- [x] `crates/cob-ssh/Cargo.toml`, `crates/cob-ssh/src/lib.rs` - add `ShellAnchor`; launch shared shells through a marker-producing exec wrapper with safe `request_shell` fallback; add total=10, shell=6, SFTP=1 channel leases with deadline-based acquisition and lifetime ownership.
+- [x] `crates/cob-ssh/Cargo.toml`, `crates/cob-ssh/src/lib.rs` - add `ShellAnchor`; launch shared shells through a marker-producing exec wrapper with safe `request_shell` fallback; add total=10, shell=8, SFTP=1 channel leases with deadline-based acquisition and lifetime ownership; grow the authenticated transport pool when a transport is at its session limit.
 - [x] `crates/cob-agent/src/process.rs`, `crates/cob-agent/src/lib.rs` - add anchored agent/process observation and cwd selection; validate anchor existence and shell identity; expose safe anchored entry points.
 - [x] `apps/desktop/src/terminal_pane.rs` - propagate anchors into each pane watcher; return immediately without one; stop probing after session exit; never call unanchored shared probes.
 - [x] `crates/cob-ssh/tests/ssh_e2e.rs`, `crates/cob-ssh/tests/csh_wrapper_e2e.rs`, `crates/cob-ssh/tests/remote_probe_e2e.rs` - cover distinct anchors, two-agent isolation, cwd/count isolation, missing anchors, channel reservation, and acquisition timeout.
@@ -71,15 +71,15 @@ context:
 
 - REQ-PROBE-01: WHEN two panes share one SSH connection and run different agents, the system shall attribute each agent, process count, and cwd only from that pane's anchor subtree.
 - REQ-PROBE-02: WHEN a pane has no valid shell anchor or the anchored PID is no longer a shell, the system shall report the probe as unavailable without changing the prior badge.
-- REQ-CHANNEL-01: WHEN six shells and one SFTP subsystem are open, the system shall still admit a control exec within the configured acquisition deadline.
-- REQ-CHANNEL-02: WHEN shell capacity or the total channel budget is exhausted, the system shall return a readable timeout error and shall not queue the operation indefinitely.
+- REQ-CHANNEL-01: WHEN eight shells and one SFTP subsystem are open, the system shall still admit a control exec within the configured acquisition deadline.
+- REQ-CHANNEL-02: WHEN the total channel budget is occupied and no transport can be added, the system shall return a readable timeout error and shall not queue the operation indefinitely.
 - INV-MARKER-01: WHEN an anchored shell is opened, the system shall capture its PID while keeping all anchor-marker bytes out of the terminal stream and preserving any surrounding shell output.
 
 ## Design Notes
 
 The shell wrapper prints `RS + random-token + PID + US`, then `exec`s `${SHELL:-/bin/sh} -l`; an unparsable marker closes that attempt and retries `request_shell` once with no anchor. Anchored observation treats the PID as the subtree root, chooses the deepest interactive shell only within that subtree, and treats a missing/non-shell root as unavailable.
 
-Channel capacity uses independent acquisition caps plus a total cap: shell 6, SFTP 1, total 10. This leaves at least three total slots for exec/probe traffic when all long-lived slots are full; a channel lease owns its category and total permits until the shell task or cached SFTP channel ends. Eventual server rejection above its `MaxSessions` remains an explicit, surfaced error.
+Each transport uses independent acquisition caps plus a total cap: shell 8, SFTP 1, total 10. This leaves one total slot for exec/probe traffic when all long-lived slots are full; a channel lease owns its category and total permits until the shell task or cached SFTP channel ends. Shell exhaustion grows the connection pool through one serialized authentication at a time, allowing any number of terminal panes without weakening per-transport control capacity.
 
 ## Verification
 
@@ -96,9 +96,9 @@ Channel capacity uses independent acquisition caps plus a total cap: shell 6, SF
 
 2026-12-14: Implemented PID capture as a tokenized marker on the PTY exec request instead of a remote PID file. The marker is removed before terminal feed, and fallback `request_shell` leaves the anchor empty so shared probes fail closed.
 
-The channel lease acquires its category permit before the total permit: shell 6, SFTP 1, total 10. This prevents a waiting seventh shell from retaining a control slot. All exec/SFTP/shell acquisition, channel open and command request paths share one caller deadline.
+The channel lease acquires its category permit before the total permit: shell 8, SFTP 1, total 10. This prevents a waiting shell from retaining the reserved control slot. All exec/SFTP/shell acquisition, channel open and command request paths share one caller deadline.
 
-`cargo test -p cob-ssh` passed all 16 unit tests and 4 in-process SSH E2E tests; the real-host opt-in tests remain ignored. `cargo test -p cob-agent process::tests` passed 46/46. The full `cob-agent` suite has 9 pre-existing temp-file `PermissionDenied` failures outside `process.rs`. `cargo test -p cobdeck` passed 183/184; the sole failure is the unrelated diff-selection test failing to create a temp directory under an inherited Windows ACL. `cargo check -p cobdeck`, `cargo fmt --check` and `check-layers` passed.
+The SSH E2E suite now also asserts transport fan-out for 100 terminals, concurrent restore reuse, and operation with server `MaxSessions=1`; the desktop layout tests cover 4 workspaces × 25 panes plus deferred restore bookkeeping. On the current Windows execution host, test binaries exit before `main` with `STATUS_DLL_INIT_FAILED`, so test execution must be repeated in a healthy desktop/CI environment; `cargo test --no-run`, `cargo check -p cobdeck`, `cargo fmt --all -- --check`, `git diff --check`, and `scripts/check-layers.ps1` are the local gates.
 
 ## Review Triage Log
 

@@ -318,6 +318,58 @@ mod tests {
     }
 
     #[test]
+    fn four_remote_workspaces_keep_one_hundred_panes_across_reload() {
+        let path = temp_layouts_path("remote-100");
+        let mut store = LayoutStore::default();
+        for workspace in 0..4 {
+            let mut layout = Layout::new();
+            let mut panes = BTreeMap::new();
+            for pane in 0..25 {
+                let pane_id = format!("w{workspace}-p{pane}");
+                layout.add_tab(TabLayout::new(
+                    format!("t{workspace}-{pane}"),
+                    format!("Terminal {pane}"),
+                    pane_id.clone(),
+                ));
+                panes.insert(
+                    pane_id,
+                    PaneRecord::terminal(
+                        format!("Terminal {pane}"),
+                        format!("/srv/workspace-{workspace}"),
+                    ),
+                );
+            }
+            store
+                .workspaces
+                .insert(format!("w{workspace}"), WorkspaceLayout { layout, panes });
+        }
+        store.save(&path).unwrap();
+
+        let restored = LayoutStore::load(&path);
+        let _ = std::fs::remove_file(path);
+        assert_eq!(restored.workspaces.len(), 4);
+        assert_eq!(
+            restored
+                .workspaces
+                .values()
+                .map(|workspace| workspace.panes.len())
+                .sum::<usize>(),
+            100
+        );
+        for workspace in 0..4 {
+            let workspace_id = format!("w{workspace}");
+            let restored = &restored.workspaces[&workspace_id];
+            assert_eq!(restored.layout.tabs.len(), 25);
+            assert_eq!(restored.panes.len(), 25);
+            let expected_cwd = format!("/srv/workspace-{workspace}");
+            assert!(restored.panes.values().all(|pane| {
+                pane.kind == PaneKind::Terminal
+                    && pane.cwd.as_deref() == Some(expected_cwd.as_str())
+            }));
+        }
+    }
+
+    #[test]
     fn tool_width_is_clamped_and_missing_fields_use_defaults() {
         let mut store: LayoutStore = serde_json::from_str(
             r#"{

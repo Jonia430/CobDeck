@@ -18,6 +18,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// How long the form waits for a TCP/SSH handshake before reporting a
 /// timeout. Authentication and channel setup are bounded inside `cob-ssh`.
 pub(crate) const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A restored remote window can establish several pooled transports and many
+/// terminal channels. This is deliberately separate from the first transport's
+/// login timeout.
+pub(crate) const SSH_SHELL_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// Initial grid until the first frame measures the pane. SSH needs a PTY size
 /// at connect time; the measured grid replaces it immediately.
 pub(crate) const DEFAULT_COLS: u16 = 120;
@@ -162,10 +166,11 @@ pub(crate) async fn connect(config: SshConfig) -> Result<RemoteStart, String> {
     })
 }
 
-/// A remote window's identity and transport. Workspaces, file operations and
-/// terminal panes share one authenticated SSH connection; each pane owns only
-/// its shell channel. This avoids repeated password authentication when a
-/// saved multi-workspace layout is restored.
+/// A remote window's identity and transport pool. Workspaces, file operations
+/// and terminal panes share authenticated SSH transports; each pane owns only
+/// its shell channel. An additional transport is added only when the existing
+/// ones have no shell capacity, so saved multi-workspace layouts are not capped
+/// by one server `MaxSessions`.
 #[derive(Clone)]
 pub(crate) struct RemoteWindow {
     pub(crate) user: String,

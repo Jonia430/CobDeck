@@ -86,9 +86,10 @@ pane 的 shell PID 归属）；在锚点落地前，要么回退为每 pane 独�
 建议方向：至少给控制类 channel 预留专用 permit（shell 池用更小的上限）；
 把 `open_session` 的 permit 获取也纳入超时，避免 UI 状态永久挂起。
 
-修复记录（2026-12-14）：通道预算改为总计 10、shell 6、SFTP 1；组合 lease
-同时持有分类和总 permit，始终为 exec/探针保留名额。permit 获取、通道打开和命令
-执行共享调用方 deadline，耗尽返回 `SSH channel budget exhausted ...`，不再无限等待。
+修复记录（2026-12-14）：每条 transport 的通道预算为总计 10、shell 8、SFTP 1，
+为 exec/探针保留 1 个轮转名额；组合 lease 同时持有分类和总 permit。shell 满载时
+自动串行认证下一条 transport，因此打开任意数量的终端不会被单连接配额挡住。permit
+获取、通道打开和命令执行共享调用方 deadline，异常耗尽返回明确错误且不再无限等待。
 
 ### P0-3 共享 transport 自己断掉后，单 pane 的“重新连接”无法恢复
 
@@ -145,7 +146,10 @@ pane 的 shell PID 归属）；在锚点落地前，要么回退为每 pane 独�
 - [x] P0-1：实现 PID 锚点探针（或暂时回退 `open_shell` 共享）；补 e2e：
       “一条连接两个 pane、两个不同 agent 互不串、cwd 各自正确”。
 - [x] P0-2：拆 channel 预算（shell / SFTP / 交互 exec / 探针分池或预留），
-      并给 permit 获取加超时；验证 5–7 个 pane 时 FILES/GIT/徽标仍可用。
+      并给 permit 获取加超时；验证超过单连接容量的 pane 会自动扩展 transport，
+      且 FILES/GIT/徽标仍可用。
+- [x] 回归：4 个工作区共 100 个 SSH 终端可逐个建立；服务端断开并重启后
+      布局与 pane 元数据不丢失，终端保持按需恢复，用户激活哪个 pane 才重连哪个。
 - [ ] P0-3：断线后的主机级重连入口 + `host_connection` 感知
       `control.is_connected()`；真机验证拔网/服务端重启后的恢复。
 - [ ] P1：握手排队超时；清理 info 日志与 50 ms 补帧。

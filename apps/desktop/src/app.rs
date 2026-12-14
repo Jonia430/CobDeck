@@ -3168,6 +3168,9 @@ struct Space {
     /// Editor and diff panes waiting for the workspace's SFTP backend before
     /// their remote content can be read.
     pending_remote_panes: HashMap<String, PendingRemotePane>,
+    /// Restored remote terminal records stay dormant until the user activates
+    /// that pane. This avoids opening every saved shell after a reconnect.
+    deferred_remote_terminals: HashMap<String, PaneRecord>,
     files: FileTree,
     git: GitInfo,
     search: SearchState,
@@ -3226,6 +3229,7 @@ impl Space {
             preview_tab_id: None,
             preview_open_generation: 0,
             pending_remote_panes: HashMap::new(),
+            deferred_remote_terminals: HashMap::new(),
             files,
             git: GitInfo::default(),
             search: SearchState::default(),
@@ -3281,6 +3285,7 @@ impl Space {
             preview_tab_id: None,
             preview_open_generation: 0,
             pending_remote_panes: HashMap::new(),
+            deferred_remote_terminals: HashMap::new(),
             files,
             git: GitInfo::default(),
             search: SearchState::default(),
@@ -6932,6 +6937,10 @@ impl DeckApp {
                 .get(&pane_id)
                 .cloned()
                 .unwrap_or_else(|| PaneRecord::terminal(tr("终端"), space.root_display()));
+            if should_defer_remote_terminal(remote.is_some(), &record) {
+                space.deferred_remote_terminals.insert(pane_id, record);
+                continue;
+            }
             master_record_restore(
                 space,
                 &pane_id,
@@ -6975,6 +6984,7 @@ impl DeckApp {
             tab.leaves().iter().all(|pane_id| {
                 !space.panes.contains_key(*pane_id)
                     && !space.pending_remote_panes.contains_key(*pane_id)
+                    && !space.deferred_remote_terminals.contains_key(*pane_id)
             })
         }) {
             space.layout = Layout::new();
@@ -7014,41 +7024,44 @@ impl DeckApp {
             let mut panes = std::collections::BTreeMap::new();
             for tab in &space.layout.tabs {
                 for pane_id in tab.leaves() {
-                    let Some(pane) = space.panes.get(pane_id) else {
-                        continue;
-                    };
-                    let record = match &pane.kind {
-                        PaneKind::Terminal(terminal) => {
-                            let terminal = terminal.read(cx);
-                            PaneRecord::terminal(
-                                terminal.title().to_string(),
-                                terminal.cwd_display(),
-                            )
-                            .with_line_timestamps(terminal.line_timestamps())
-                        }
-                        PaneKind::Editor(editor) => {
-                            let editor = editor.read(cx);
-                            if editor.is_external() {
-                                PaneRecord::external_editor(
-                                    editor.title().to_string(),
-                                    editor.path().to_string(),
+                    let record = if let Some(pane) = space.panes.get(pane_id) {
+                        match &pane.kind {
+                            PaneKind::Terminal(terminal) => {
+                                let terminal = terminal.read(cx);
+                                PaneRecord::terminal(
+                                    terminal.title().to_string(),
+                                    terminal.cwd_display(),
                                 )
-                            } else {
-                                PaneRecord::editor(
-                                    editor.title().to_string(),
-                                    editor.path().to_string(),
+                                .with_line_timestamps(terminal.line_timestamps())
+                            }
+                            PaneKind::Editor(editor) => {
+                                let editor = editor.read(cx);
+                                if editor.is_external() {
+                                    PaneRecord::external_editor(
+                                        editor.title().to_string(),
+                                        editor.path().to_string(),
+                                    )
+                                } else {
+                                    PaneRecord::editor(
+                                        editor.title().to_string(),
+                                        editor.path().to_string(),
+                                    )
+                                }
+                            }
+                            PaneKind::Diff(diff) => {
+                                let diff = diff.read(cx);
+                                PaneRecord::diff(
+                                    diff.title().to_string(),
+                                    diff.path(),
+                                    diff.staged(),
+                                    diff.orig_path().map(str::to_string),
                                 )
                             }
                         }
-                        PaneKind::Diff(diff) => {
-                            let diff = diff.read(cx);
-                            PaneRecord::diff(
-                                diff.title().to_string(),
-                                diff.path(),
-                                diff.staged(),
-                                diff.orig_path().map(str::to_string),
-                            )
-                        }
+                    } else if let Some(record) = space.deferred_remote_terminals.get(pane_id) {
+                        record.clone()
+                    } else {
+                        continue;
                     };
                     panes.insert(pane_id.to_string(), record);
                 }
@@ -7326,6 +7339,7 @@ impl DeckApp {
                     terminal.update(cx, |terminal, cx| terminal.kill(cx));
                 }
                 space.pending_remote_panes.remove(pane_id);
+                space.deferred_remote_terminals.remove(pane_id);
             }
         }
         if !removed_any {
@@ -7389,6 +7403,7 @@ impl DeckApp {
             terminal.update(cx, |terminal, cx| terminal.kill(cx));
         }
         space.pending_remote_panes.remove(pane_id);
+        space.deferred_remote_terminals.remove(pane_id);
         if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
             space.layout.remove_tab(&tab_id);
             if space.preview_tab_id.as_deref() == Some(tab_id.as_str()) {
@@ -7598,6 +7613,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.restore_deferred_remote_terminal(pane_id, window, cx);
         let Some(space) = self.current_space_mut() else {
             return;
         };
@@ -7611,6 +7627,48 @@ impl DeckApp {
         self.sync_pane_visibility(cx);
         self.persist_layouts(cx);
         cx.notify();
+    }
+
+    fn restore_deferred_remote_terminal(
+        &mut self,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(remote) = self
+            .remote
+            .as_ref()
+            .map(|remote| (remote.config.clone(), remote.control.clone()))
+        else {
+            return false;
+        };
+        let workspace_id = self.active_ws.clone();
+        let Some(space) = self.spaces.get_mut(&workspace_id) else {
+            return false;
+        };
+        if space.panes.contains_key(pane_id) {
+            return false;
+        }
+        let Some(record) = take_deferred_remote_terminal(
+            &mut space.deferred_remote_terminals,
+            &space.layout,
+            pane_id,
+        ) else {
+            return false;
+        };
+        master_record_restore(
+            space,
+            pane_id,
+            record,
+            Some(remote),
+            &mut self.pending_session,
+            window,
+            cx,
+        );
+        self.reconcile_marks(cx);
+        self.persist_layouts(cx);
+        cx.notify();
+        true
     }
 
     /// Drop a FILES row on a terminal: hand the row's absolute path to that
@@ -7761,6 +7819,13 @@ impl DeckApp {
     }
 
     fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pane_id) = self
+            .current_space()
+            .and_then(|space| space.layout.tabs.get(index))
+            .and_then(|tab| tab.active_pane.clone())
+        {
+            self.restore_deferred_remote_terminal(&pane_id, window, cx);
+        }
         let Some(space) = self.current_space_mut() else {
             return;
         };
@@ -12143,6 +12208,75 @@ fn indicator_color(cx: &App, tone: StatusTone) -> Hsla {
     }
 }
 
+fn should_defer_remote_terminal(remote_connected: bool, record: &PaneRecord) -> bool {
+    remote_connected && record.kind == PersistedPaneKind::Terminal
+}
+
+fn take_deferred_remote_terminal(
+    deferred: &mut HashMap<String, PaneRecord>,
+    layout: &Layout,
+    pane_id: &str,
+) -> Option<PaneRecord> {
+    if !layout
+        .tabs
+        .iter()
+        .any(|tab| tab.leaves().contains(&pane_id))
+    {
+        deferred.remove(pane_id);
+        return None;
+    }
+    deferred.remove(pane_id)
+}
+
+#[cfg(test)]
+mod deferred_restore_tests {
+    use super::{
+        HashMap, Layout, PaneRecord, PersistedPaneKind, TabLayout, should_defer_remote_terminal,
+        take_deferred_remote_terminal,
+    };
+
+    #[test]
+    fn remote_restore_defers_all_terminals_and_activates_only_the_requested_pane() {
+        let mut layout = Layout::new();
+        let mut deferred = HashMap::new();
+        for index in 0..100 {
+            let pane_id = format!("p{index}");
+            layout.add_tab(TabLayout::new(
+                format!("t{index}"),
+                format!("Terminal {index}"),
+                pane_id.clone(),
+            ));
+            let record = PaneRecord::terminal(format!("Pane {index}"), format!("/srv/{index}"));
+            assert!(should_defer_remote_terminal(true, &record));
+            assert_eq!(record.kind, PersistedPaneKind::Terminal);
+            deferred.insert(pane_id, record);
+        }
+        assert_eq!(
+            deferred.len(),
+            100,
+            "restoring a 100-terminal layout must not create live panes"
+        );
+
+        let activated = take_deferred_remote_terminal(&mut deferred, &layout, "p42")
+            .expect("the activated pane");
+        assert_eq!(activated.title, "Pane 42");
+        assert_eq!(deferred.len(), 99);
+        assert!(!deferred.contains_key("p42"));
+        assert!(deferred.contains_key("p41"));
+        assert!(deferred.contains_key("p43"));
+        assert!(take_deferred_remote_terminal(&mut deferred, &layout, "missing").is_none());
+
+        assert!(!should_defer_remote_terminal(
+            true,
+            &PaneRecord::editor("main.rs", "/srv/main.rs")
+        ));
+        assert!(!should_defer_remote_terminal(
+            false,
+            &PaneRecord::terminal("local", "/tmp")
+        ));
+    }
+}
+
 fn master_record_restore(
     space: &mut Space,
     pane_id: &str,
@@ -13975,11 +14109,24 @@ impl DeckApp {
                     .panes
                     .get(pane_id)
                     .map(|pane| pane.title(cx))
+                    .or_else(|| {
+                        space
+                            .deferred_remote_terminals
+                            .get(pane_id)
+                            .map(|record| SharedString::from(record.title.clone()))
+                            .filter(|title| !title.is_empty())
+                    })
                     .unwrap_or_else(|| tr("正在恢复远程文件…").into());
                 let content = match space.panes.get(pane_id).map(|pane| &pane.kind) {
                     Some(PaneKind::Terminal(pane)) => PaneDockContent::Terminal(pane.clone()),
                     Some(PaneKind::Editor(pane)) => PaneDockContent::Editor(pane.clone()),
                     Some(PaneKind::Diff(pane)) => PaneDockContent::Diff(pane.clone()),
+                    None if space.deferred_remote_terminals.contains_key(pane_id) => {
+                        PaneDockContent::DeferredTerminal {
+                            title: fallback_title.clone(),
+                            remote_available: self.remote.is_some(),
+                        }
+                    }
                     None => PaneDockContent::Missing(fallback_title.clone()),
                 };
                 PaneDockSeed::new(pane_id.to_string(), fallback_title, content)
@@ -14033,6 +14180,24 @@ impl DeckApp {
         self.focus_active_tab(window, cx);
         self.persist_layouts(cx);
         cx.notify();
+    }
+
+    pub(crate) fn dock_pane_activate(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let deferred = self
+            .current_space()
+            .is_some_and(|space| space.deferred_remote_terminals.contains_key(pane_id));
+        self.activate_pane(tab_id, pane_id, window, cx);
+        if deferred && self.remote.is_none() {
+            if let Some(host_id) = self.active_host_id() {
+                self.open_host(&host_id, window, cx);
+            }
+        }
     }
 
     pub(crate) fn dock_pane_split(

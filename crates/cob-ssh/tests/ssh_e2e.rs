@@ -3,8 +3,10 @@
 //! It exercises the real path: TCP, host-key trust, public-key auth, session
 //! channel, PTY request, shell request, byte forwarding, and the session actor.
 
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cob_ssh::{SshAuth, SshConfig, SshSession, connect, connect_session};
@@ -12,8 +14,12 @@ use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::rand_core::UnwrapErr;
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, ChannelOpenHandle, Handler as ServerHandler, Msg, Server as _};
-use russh::{Channel, ChannelId};
+use russh::{Channel, ChannelId, ChannelOpenFailure};
 use tokio::net::TcpListener;
+
+const RECONNECT_WORKSPACES: usize = 4;
+const RECONNECT_PANES_PER_WORKSPACE: usize = 25;
+const RECONNECT_TOTAL_PANES: usize = RECONNECT_WORKSPACES * RECONNECT_PANES_PER_WORKSPACE;
 
 async fn wait_for_terminal_text(
     handle: &cob_session::SessionHandle,
@@ -62,6 +68,11 @@ struct EchoServer {
     synthetic_ps: bool,
     /// Return the anchor failure record instead of a valid shell identity.
     fail_anchor: bool,
+    /// Per-connection session limit, matching OpenSSH's `MaxSessions`.
+    max_sessions: usize,
+    connections: Option<Arc<AtomicUsize>>,
+    peak_channels: Option<Arc<AtomicUsize>>,
+    reject_next_resource: Option<Arc<AtomicBool>>,
 }
 
 impl EchoServer {
@@ -69,6 +80,17 @@ impl EchoServer {
         Self {
             synthetic_ps: false,
             fail_anchor: false,
+            max_sessions: usize::MAX,
+            connections: None,
+            peak_channels: None,
+            reject_next_resource: None,
+        }
+    }
+
+    fn with_session_limit(max_sessions: usize) -> Self {
+        Self {
+            max_sessions,
+            ..Self::new()
         }
     }
 }
@@ -77,9 +99,16 @@ impl russh::server::Server for EchoServer {
     type Handler = EchoHandler;
 
     fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> Self::Handler {
+        if let Some(connections) = &self.connections {
+            connections.fetch_add(1, Ordering::SeqCst);
+        }
         EchoHandler {
             synthetic_ps: self.synthetic_ps,
             fail_anchor: self.fail_anchor,
+            max_sessions: self.max_sessions,
+            peak_channels: self.peak_channels.clone(),
+            reject_next_resource: self.reject_next_resource.clone(),
+            open_channels: 0,
             next_shell_pid: 150,
             last_anchor_pid: None,
             cwd_probes: 0,
@@ -90,6 +119,10 @@ impl russh::server::Server for EchoServer {
 struct EchoHandler {
     synthetic_ps: bool,
     fail_anchor: bool,
+    max_sessions: usize,
+    peak_channels: Option<Arc<AtomicUsize>>,
+    reject_next_resource: Option<Arc<AtomicBool>>,
+    open_channels: usize,
     next_shell_pid: u32,
     last_anchor_pid: Option<u32>,
     cwd_probes: u32,
@@ -112,7 +145,34 @@ impl ServerHandler for EchoHandler {
         reply: ChannelOpenHandle,
         _session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        if self
+            .reject_next_resource
+            .as_ref()
+            .is_some_and(|reject| reject.swap(false, Ordering::SeqCst))
+        {
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
+        if self.open_channels >= self.max_sessions {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        self.open_channels += 1;
+        if let Some(peak) = &self.peak_channels {
+            peak.fetch_max(self.open_channels, Ordering::SeqCst);
+        }
         reply.accept().await;
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        _channel: ChannelId,
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        self.open_channels = self.open_channels.saturating_sub(1);
         Ok(())
     }
 
@@ -273,6 +333,109 @@ async fn local_session(server: EchoServer) -> (SshSession, tempfile::TempDir) {
     (session, dir)
 }
 
+struct RunningEchoServer {
+    handle: russh::server::RunningServerHandle,
+    task: tokio::task::JoinHandle<(TcpListener, io::Result<()>)>,
+    connections: Arc<AtomicUsize>,
+    peak_channels: Arc<AtomicUsize>,
+}
+
+impl RunningEchoServer {
+    async fn start(listener: TcpListener, config: Arc<russh::server::Config>) -> Self {
+        let (handle_tx, handle_rx) = tokio::sync::oneshot::channel();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let peak_channels = Arc::new(AtomicUsize::new(0));
+        let counters = (connections.clone(), peak_channels.clone());
+        let task = tokio::spawn(async move {
+            let mut server = EchoServer {
+                connections: Some(counters.0),
+                peak_channels: Some(counters.1),
+                ..EchoServer::new()
+            };
+            let running = server.run_on_socket(config, &listener);
+            let handle = running.handle();
+            let _ = handle_tx.send(handle);
+            let result = running.await;
+            (listener, result)
+        });
+        Self {
+            handle: handle_rx.await.expect("running SSH server handle"),
+            task,
+            connections,
+            peak_channels,
+        }
+    }
+
+    async fn stop(self) -> TcpListener {
+        self.handle.shutdown("test reconnect".to_string());
+        let (listener, result) = self.task.await.expect("SSH server task");
+        result.expect("SSH server shutdown");
+        listener
+    }
+}
+
+async fn wait_until_disconnected(control: &cob_ssh::SshControl, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if !control.is_connected().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    false
+}
+
+async fn open_four_workspaces_with_100_panes_on_demand(
+    initial: SshSession,
+    config: &SshConfig,
+) -> Vec<SshSession> {
+    let control = initial.control.clone();
+    let mut panes = vec![(0usize, initial)];
+    for index in 1..RECONNECT_TOTAL_PANES {
+        panes.push((
+            index,
+            control
+                .open_shell(config)
+                .await
+                .unwrap_or_else(|error| panic!("pane {index} failed to open: {error:#}")),
+        ));
+    }
+    panes.sort_by_key(|(index, _)| *index);
+    assert_eq!(panes.len(), RECONNECT_TOTAL_PANES);
+    for workspace in 0..RECONNECT_WORKSPACES {
+        let start = workspace * RECONNECT_PANES_PER_WORKSPACE;
+        let end = start + RECONNECT_PANES_PER_WORKSPACE;
+        assert!(
+            panes[start..end]
+                .iter()
+                .all(|(index, _)| *index / RECONNECT_PANES_PER_WORKSPACE == workspace),
+            "workspace {workspace} did not receive its full pane set"
+        );
+    }
+
+    let mut checks = tokio::task::JoinSet::new();
+    for (index, shell) in panes {
+        let workspace = index / RECONNECT_PANES_PER_WORKSPACE;
+        let pane = index % RECONNECT_PANES_PER_WORKSPACE;
+        let tag = format!("workspace-{workspace}-pane-{pane}");
+        shell.terminal.write_text(format!("{tag}\r"));
+        let expected = tag.clone();
+        checks.spawn(async move {
+            let echoed =
+                wait_for_terminal_text(&shell.terminal, &expected, Duration::from_secs(5)).await;
+            (tag, shell, echoed)
+        });
+    }
+
+    let mut panes = Vec::with_capacity(RECONNECT_TOTAL_PANES);
+    while let Some(result) = checks.join_next().await {
+        let (tag, shell, echoed) = result.expect("terminal-check task panicked");
+        assert!(echoed, "terminal {tag} did not become interactive");
+        panes.push(shell);
+    }
+    panes
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connects_authenticates_and_echoes() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -331,7 +494,7 @@ async fn connects_authenticates_and_echoes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn control_exec_shares_the_connection() {
+async fn control_exec_expands_the_transport_pool_and_keeps_exec_available() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
 
@@ -341,7 +504,13 @@ async fn control_exec_shares_the_connection() {
         keys: vec![PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()],
         ..Default::default()
     });
-    let mut server = EchoServer::new();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let peak_channels = Arc::new(AtomicUsize::new(0));
+    let mut server = EchoServer {
+        connections: Some(connections.clone()),
+        peak_channels: Some(peak_channels.clone()),
+        ..EchoServer::new()
+    };
     tokio::spawn(async move {
         let _ = server.run_on_socket(server_config, &listener).await;
     });
@@ -369,23 +538,35 @@ async fn control_exec_shares_the_connection() {
     };
     let session = connect_session(config.clone()).await.expect("ssh connect");
 
-    let (first, second, third, fourth, fifth) = tokio::join!(
-        session.control.open_shell(&config),
-        session.control.open_shell(&config),
-        session.control.open_shell(&config),
-        session.control.open_shell(&config),
-        session.control.open_shell(&config),
-    );
-    let shells = [
-        first.expect("the first additional shell"),
-        second.expect("the second additional shell"),
-        third.expect("the third additional shell"),
-        fourth.expect("the fourth additional shell"),
-        fifth.expect("the fifth additional shell"),
-    ];
+    // The initial shell fills one slot on the first transport. Asking for more
+    // than one link's shell budget must transparently authenticate a second
+    // transport and keep opening panes.
+    let mut opening = tokio::task::JoinSet::new();
+    for _ in 0..10 {
+        let control = session.control.clone();
+        let config = config.clone();
+        opening.spawn(async move { control.open_shell(&config).await });
+    }
+    let mut shells = Vec::new();
+    while let Some(result) = opening.join_next().await {
+        shells.push(
+            result
+                .expect("shell-opening task panicked")
+                .unwrap_or_else(|error| panic!("additional shell: {error:#}")),
+        );
+    }
     for shell in &shells {
         assert!(shell.control.is_connected().await);
     }
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "eleven shells must use two transports instead of authenticating one per concurrent restore"
+    );
+    assert!(
+        peak_channels.load(Ordering::SeqCst) <= 10,
+        "one transport must never exceed its SSH channel budget"
+    );
 
     let output = session
         .control
@@ -412,7 +593,237 @@ async fn control_exec_shares_the_connection() {
     for shell in &shells {
         shell.terminal.kill();
     }
-    let _ = session.terminal;
+    session.terminal.kill();
+    session.control.shutdown().await;
+    assert!(!session.control.is_connected().await);
+    let error = match session.control.open_shell(&config).await {
+        Ok(_) => panic!("a shut-down pool must not open another transport"),
+        Err(error) => error,
+    };
+    assert!(format!("{error:#}").contains("connection is closed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_max_sessions_one_keeps_shells_and_control_available() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let mut rng = UnwrapErr(getrandom::SysRng);
+    let server_config = Arc::new(russh::server::Config {
+        inactivity_timeout: Some(Duration::from_secs(60)),
+        keys: vec![PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()],
+        ..Default::default()
+    });
+    let connections = Arc::new(AtomicUsize::new(0));
+    let peak_channels = Arc::new(AtomicUsize::new(0));
+    let mut server = EchoServer {
+        connections: Some(connections.clone()),
+        peak_channels: Some(peak_channels.clone()),
+        ..EchoServer::with_session_limit(1)
+    };
+    tokio::spawn(async move {
+        let _ = server.run_on_socket(server_config, &listener).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+    let key_path: PathBuf = dir.path().join("id_ed25519");
+    std::fs::write(&key_path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
+    let config = SshConfig {
+        host: "127.0.0.1".to_string(),
+        port,
+        user: "tester".to_string(),
+        auth: SshAuth::Key {
+            path: key_path,
+            passphrase: None,
+        },
+        cols: 80,
+        rows: 24,
+        scrollback: 1000,
+        accept_unknown_host_key: true,
+        known_hosts_path: Some(dir.path().join("known_hosts")),
+        known_hosts_fallback_path: None,
+        inactivity_timeout: None,
+    };
+
+    let first = connect_session(config.clone())
+        .await
+        .expect("initial shell");
+    let second = tokio::time::timeout(Duration::from_secs(10), first.control.open_shell(&config))
+        .await
+        .expect("second shell timed out")
+        .expect("second shell on a fresh transport");
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        first.control.exec("probe", Duration::from_secs(5), 4096),
+    )
+    .await
+    .expect("control exec timed out")
+    .expect("control exec on a fresh transport");
+    assert!(output.stdout_text().contains("exec-ok"));
+
+    assert!(
+        connections.load(Ordering::SeqCst) >= 3,
+        "MaxSessions=1 needs dedicated transports for shells and control"
+    );
+    assert_eq!(
+        peak_channels.load(Ordering::SeqCst),
+        1,
+        "the client must stop reusing a transport after the server rejects another session"
+    );
+
+    second.terminal.kill();
+    first.terminal.kill();
+    first.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_resource_shortage_retries_without_poisoning_the_transport() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let mut rng = UnwrapErr(getrandom::SysRng);
+    let server_config = Arc::new(russh::server::Config {
+        inactivity_timeout: Some(Duration::from_secs(60)),
+        keys: vec![PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()],
+        ..Default::default()
+    });
+    let connections = Arc::new(AtomicUsize::new(0));
+    let reject_next_resource = Arc::new(AtomicBool::new(false));
+    let mut server = EchoServer {
+        connections: Some(connections.clone()),
+        reject_next_resource: Some(reject_next_resource.clone()),
+        ..EchoServer::new()
+    };
+    tokio::spawn(async move {
+        let _ = server.run_on_socket(server_config, &listener).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+    let key_path: PathBuf = dir.path().join("id_ed25519");
+    std::fs::write(&key_path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
+    let config = SshConfig {
+        host: "127.0.0.1".to_string(),
+        port,
+        user: "tester".to_string(),
+        auth: SshAuth::Key {
+            path: key_path,
+            passphrase: None,
+        },
+        cols: 80,
+        rows: 24,
+        scrollback: 1000,
+        accept_unknown_host_key: true,
+        known_hosts_path: Some(dir.path().join("known_hosts")),
+        known_hosts_fallback_path: None,
+        inactivity_timeout: None,
+    };
+
+    let first = connect_session(config.clone())
+        .await
+        .expect("initial shell");
+    reject_next_resource.store(true, Ordering::SeqCst);
+    let second = tokio::time::timeout(Duration::from_secs(5), first.control.open_shell(&config))
+        .await
+        .expect("resource-shortage retry timed out")
+        .expect("the same transport must recover after ResourceShortage");
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        1,
+        "a transient resource shortage must not permanently retire the transport"
+    );
+
+    second.terminal.kill();
+    first.terminal.kill();
+    first.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_workspaces_with_100_terminals_reconnect_after_server_restart() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut rng = UnwrapErr(getrandom::SysRng);
+        let server_config = Arc::new(russh::server::Config {
+            inactivity_timeout: Some(Duration::from_secs(60)),
+            keys: vec![PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()],
+            ..Default::default()
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+        let key_path = dir.path().join("id_ed25519");
+        std::fs::write(&key_path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
+        let config = SshConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            user: "tester".to_string(),
+            auth: SshAuth::Key {
+                path: key_path,
+                passphrase: None,
+            },
+            cols: 80,
+            rows: 24,
+            scrollback: 1000,
+            accept_unknown_host_key: true,
+            known_hosts_path: Some(dir.path().join("known_hosts")),
+            known_hosts_fallback_path: None,
+            inactivity_timeout: None,
+        };
+
+        let running = RunningEchoServer::start(listener, server_config.clone()).await;
+        let first = connect_session(config.clone())
+            .await
+            .expect("initial SSH connect");
+        let first_control = first.control.clone();
+        let original = open_four_workspaces_with_100_panes_on_demand(first, &config).await;
+        assert_eq!(original.len(), RECONNECT_TOTAL_PANES);
+        assert_eq!(
+            running.connections.load(Ordering::SeqCst),
+            13,
+            "100 shells must spread across 13 transports with eight shells each"
+        );
+        assert!(
+            running.peak_channels.load(Ordering::SeqCst) <= 10,
+            "every transport must respect the SSH session limit"
+        );
+
+        let listener = running.stop().await;
+        assert!(
+            wait_until_disconnected(&first_control, Duration::from_secs(10)).await,
+            "the client did not observe the server disconnect"
+        );
+        for pane in original {
+            pane.terminal.kill();
+        }
+        first_control.shutdown().await;
+
+        let running = RunningEchoServer::start(listener, server_config).await;
+        let reconnected = connect_session(config.clone())
+            .await
+            .expect("reconnect after the server restarted");
+        let reconnected_control = reconnected.control.clone();
+        let restored = open_four_workspaces_with_100_panes_on_demand(reconnected, &config).await;
+        assert_eq!(restored.len(), RECONNECT_TOTAL_PANES);
+        assert_eq!(
+            running.connections.load(Ordering::SeqCst),
+            13,
+            "reconnecting 100 shells must use the same bounded transport fan-out"
+        );
+        assert!(
+            running.peak_channels.load(Ordering::SeqCst) <= 10,
+            "every reconnected transport must respect the SSH session limit"
+        );
+
+        for pane in restored {
+            pane.terminal.kill();
+        }
+        reconnected_control.shutdown().await;
+        let _listener = running.stop().await;
+    })
+    .await
+    .expect("100-terminal reconnect scenario timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

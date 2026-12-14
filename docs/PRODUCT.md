@@ -84,8 +84,8 @@ SSH 连接不再往当前本地工作区插入 tab。连接成功后打开一个
 - 确认文件夹后复用打开窗口的那条 SSH 连接作为第一个 tab（不额外建连）；如果选中的目录与登录目录不同，向 shell 写入一行 `cd` 进入该目录；
 - 远程窗口的侧栏工作区是远程绝对路径，按连接持久化到 `remote/<user>@<host>-<port>/state.json`（`layouts.json` 同目录）；
 - 在远程窗口点 `+` 新建工作区时，输入路径会异步列出服务器上的子目录，点击补全/下钻；`打开` 先用 SFTP `canonicalize` + 目录校验，再把规范路径加为 workspace；
-- 远程 tab/分屏各自建立一条 SSH 连接（复用窗口的连接凭据）；新 tab 进入当前 workspace 根，分屏进入源 pane 当前 shell 的目录（必要时写一行 `cd`）；不共用一条连接承载多个交互 shell，因为 agent 进程探测依赖“一个连接只有一个登录 shell”的 sshd 进程树；
-- 启动恢复远程场景时，用已保存凭据重连并打开该主机上次 active 的 workspace；该 workspace 的 tab/分屏布局会重放（初始连接填入保存的 active pane，其余 pane 各开一条新连接），其他 workspace 在切回时重放各自的布局；远程编辑器本身仍不跨启动恢复；
+- 远程 tab/分屏共享窗口级 SSH transport pool；新 tab 优先复用已有 transport 的 shell 名额，名额满后自动认证下一条 transport，终端数量不受单连接 `MaxSessions` 限制；每个 shell 通过独立 PID anchor 归属进程，不再依赖“一个连接只有一个登录 shell”的 sshd 进程树；
+- 启动恢复远程场景时，用已保存凭据重连并打开该主机上次 active 的 workspace；tab/分屏结构立即恢复，但终端 pane 保持“点击连接”占位，只有用户激活某个 pane 时才为它创建一条 shell。其他 workspace 在切回时只恢复结构；远程编辑器本身仍不跨启动恢复；
 - 本地 `layouts.json` 中遗留的 SSH pane 不再在本地窗口恢复，避免重新引入本地/远程混用。
 
 ## 4. PRD 映射

@@ -1,15 +1,16 @@
 //! SSH transport and control channel.
 //!
 //! The terminal side is deliberately a byte pipe: one session channel carries
-//! the PTY and resize events. The same connection can open independent exec and
-//! SFTP channels through [`SshControl`], which is what the remote workspace
-//! uses. All channels must be drained; russh's per-channel queue is bounded.
+//! the PTY and resize events. [`SshControl`] maintains one or more authenticated
+//! transports and can open independent shell, exec and SFTP channels across
+//! them. All channels must be drained; russh's per-channel queue is bounded.
 
 pub mod ssh_config;
 
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -25,8 +26,8 @@ use russh::keys::{PrivateKeyWithHashAlg, load_secret_key, ssh_key};
 use russh::{Channel, ChannelMsg};
 use russh_sftp::client::SftpSession;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
-use tokio::time::{Instant, timeout_at};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::time::{Instant, sleep, timeout_at};
 use uuid::Uuid;
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -37,9 +38,19 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
 const CHANNEL_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Opening a large restored layout can require several serialized overflow
+/// authentications before all pane shells have a channel. Keep that bounded,
+/// but separate it from the short per-channel setup deadline.
+const SHELL_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// OpenSSH's default `MaxSessions` is 10. Long-lived shell and SFTP channels
+/// share this connection; at least one slot must remain available for exec
+/// probes, Git, search and directory reads.
 const TOTAL_CHANNEL_BUDGET: usize = 10;
-const SHELL_CHANNEL_BUDGET: usize = 6;
 const SFTP_CHANNEL_BUDGET: usize = 1;
+const RESERVED_CONTROL_CHANNELS: usize = 1;
+const SHELL_CHANNEL_BUDGET: usize =
+    TOTAL_CHANNEL_BUDGET - SFTP_CHANNEL_BUDGET - RESERVED_CONTROL_CHANNELS;
+const TRANSIENT_CHANNEL_RETRY_DELAY: Duration = Duration::from_millis(50);
 const ANCHOR_SCAN_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone)]
@@ -303,8 +314,7 @@ impl client::Handler for ClientHandler {
     }
 }
 
-/// A connected SSH session: the terminal pipe plus a control handle that can
-/// open exec/SFTP channels on the same transport.
+/// A connected SSH session: the terminal pipe plus the window's transport pool.
 pub struct SshSession {
     pub terminal: SessionHandle,
     pub control: SshControl,
@@ -336,11 +346,30 @@ pub struct SshControl {
 
 struct ControlInner {
     config: SshConfig,
-    handle: Mutex<Option<Handle<ClientHandler>>>,
+    closed: AtomicBool,
+    /// Keeps channel-open work and shutdown from crossing. Readers may open
+    /// concurrently; shutdown takes the write side before closing transports,
+    /// so no channel can be returned after shutdown completes.
+    lifecycle: RwLock<()>,
+    /// One authenticated transport per `MaxSessions` window. The first link is
+    /// created by `connect_session`; more are added when long-lived shells
+    /// exhaust its channel budget.
+    links: Mutex<Vec<Arc<SshLink>>>,
+    /// Serializes overflow authentication so a burst of pane restores reuses
+    /// the capacity of the newly added link instead of opening one each.
+    grow: Mutex<()>,
     /// Cached SFTP subsystem plus the channel permit that keeps the live-channel
     /// budget reserved while it exists.
-    sftp: Mutex<Option<(Arc<SftpSession>, ChannelLease)>>,
+    sftp: Mutex<Option<(Arc<SftpSession>, ChannelLease, Arc<SshLink>)>>,
+}
+
+struct SshLink {
+    handle: Mutex<Option<Handle<ClientHandler>>>,
     budget: ChannelBudget,
+    /// Set when the server reports that this transport has reached its session
+    /// limit. New channel requests then use a fresh transport instead of
+    /// repeatedly retrying a known-saturated one.
+    session_limit_reached: AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -353,6 +382,18 @@ enum ChannelKind {
 struct ChannelLease {
     _category: Option<OwnedSemaphorePermit>,
     _total: OwnedSemaphorePermit,
+}
+
+struct OpenedSessionChannel {
+    channel: Channel<russh::client::Msg>,
+    lease: ChannelLease,
+    link: Arc<SshLink>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChannelRejection {
+    SessionLimit,
+    ResourceShortage,
 }
 
 struct ChannelBudget {
@@ -370,35 +411,89 @@ impl ChannelBudget {
         }
     }
 
-    async fn acquire(&self, kind: ChannelKind, deadline: Instant) -> anyhow::Result<ChannelLease> {
+    fn try_acquire(&self, kind: ChannelKind) -> Option<ChannelLease> {
         // Category permits are acquired before the total so a waiting shell
         // cannot retain one of the control slots while its shell cap is full.
-        let (category, category_name) = match kind {
-            ChannelKind::Shell => (Some(self.shells.clone()), "shell"),
-            ChannelKind::Sftp => (Some(self.sftp.clone()), "SFTP"),
-            ChannelKind::Control => (None, "control"),
+        let category = match kind {
+            ChannelKind::Shell => Some(self.shells.clone().try_acquire_owned().ok()?),
+            ChannelKind::Sftp => Some(self.sftp.clone().try_acquire_owned().ok()?),
+            ChannelKind::Control => None,
         };
-        let category = match category {
-            Some(semaphore) => Some(acquire_permit(semaphore, category_name, deadline).await?),
-            None => None,
-        };
-        let total = acquire_permit(self.total.clone(), "total", deadline).await?;
-        Ok(ChannelLease {
+        let total = self.total.clone().try_acquire_owned().ok()?;
+        Some(ChannelLease {
             _category: category,
             _total: total,
         })
     }
+
+    fn has_capacity(&self, kind: ChannelKind) -> bool {
+        let category_available = match kind {
+            ChannelKind::Shell => self.shells.available_permits() > 0,
+            ChannelKind::Sftp => self.sftp.available_permits() > 0,
+            ChannelKind::Control => true,
+        };
+        category_available && self.total.available_permits() > 0
+    }
 }
 
-async fn acquire_permit(
-    semaphore: Arc<Semaphore>,
-    name: &str,
-    deadline: Instant,
-) -> anyhow::Result<OwnedSemaphorePermit> {
-    timeout_at(deadline, semaphore.acquire_owned())
+impl SshLink {
+    fn new(handle: Handle<ClientHandler>) -> Self {
+        Self {
+            handle: Mutex::new(Some(handle)),
+            budget: ChannelBudget::new(),
+            session_limit_reached: AtomicBool::new(false),
+        }
+    }
+
+    fn try_acquire(&self, kind: ChannelKind) -> Option<ChannelLease> {
+        if self.session_limit_reached.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.budget.try_acquire(kind)
+    }
+
+    fn has_capacity(&self, kind: ChannelKind) -> bool {
+        !self.session_limit_reached.load(Ordering::SeqCst) && self.budget.has_capacity(kind)
+    }
+
+    fn reach_session_limit(&self) {
+        self.session_limit_reached.store(true, Ordering::SeqCst);
+    }
+
+    fn at_session_limit(&self) -> bool {
+        self.session_limit_reached.load(Ordering::SeqCst)
+    }
+
+    async fn is_connected(&self) -> bool {
+        self.handle
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|handle| !handle.is_closed())
+    }
+
+    async fn open_channel(&self, deadline: Instant) -> anyhow::Result<Channel<russh::client::Msg>> {
+        let guard = self.handle.lock().await;
+        let handle = guard
+            .as_ref()
+            .context("SSH connection is closed; reconnect required")?;
+        timeout_at(
+            channel_setup_deadline(deadline),
+            handle.channel_open_session(),
+        )
         .await
-        .map_err(|_| anyhow::anyhow!("SSH channel budget exhausted while waiting for {name}"))?
-        .context("SSH channel budget closed")
+        .map_err(|_| anyhow::anyhow!("timed out opening SSH channel"))?
+        .context("server refused an SSH session channel")
+    }
+
+    async fn shutdown(&self) {
+        let handle = self.handle.lock().await.take();
+        if let Some(handle) = handle {
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+        }
+    }
 }
 
 impl SshControl {
@@ -406,9 +501,11 @@ impl SshControl {
         Self {
             inner: Arc::new(ControlInner {
                 config,
-                handle: Mutex::new(Some(handle)),
+                closed: AtomicBool::new(false),
+                lifecycle: RwLock::new(()),
+                links: Mutex::new(vec![Arc::new(SshLink::new(handle))]),
+                grow: Mutex::new(()),
                 sftp: Mutex::new(None),
-                budget: ChannelBudget::new(),
             }),
         }
     }
@@ -418,34 +515,215 @@ impl SshControl {
     }
 
     pub async fn is_connected(&self) -> bool {
-        self.inner
-            .handle
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|handle| !handle.is_closed())
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        !self.live_links().await.is_empty()
+    }
+
+    async fn live_links(&self) -> Vec<Arc<SshLink>> {
+        let links = self.inner.links.lock().await.clone();
+        let mut live = Vec::with_capacity(links.len());
+        let mut dead = Vec::new();
+        for link in links {
+            if link.is_connected().await {
+                live.push(link);
+            } else {
+                dead.push(link);
+            }
+        }
+        if !dead.is_empty() {
+            let mut links = self.inner.links.lock().await;
+            links.retain(|candidate| !dead.iter().any(|dead| Arc::ptr_eq(candidate, dead)));
+        }
+        live
     }
 
     async fn open_session_at(
         &self,
         kind: ChannelKind,
         deadline: Instant,
-    ) -> anyhow::Result<(Channel<russh::client::Msg>, ChannelLease)> {
-        let lease = self.inner.budget.acquire(kind, deadline).await?;
-        let guard = self.inner.handle.lock().await;
-        let handle = guard
-            .as_ref()
-            .context("SSH connection is closed; reconnect required")?;
-        let channel = timeout_at(deadline, handle.channel_open_session())
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out opening SSH channel"))?
-            .context("server refused an SSH session channel")?;
-        Ok((channel, lease))
+    ) -> anyhow::Result<OpenedSessionChannel> {
+        let _lifecycle = self.inner.lifecycle.read().await;
+        loop {
+            if self.inner.closed.load(Ordering::SeqCst) {
+                bail!("SSH connection is closed; reconnect required");
+            }
+            let links = self.live_links().await;
+            if links.is_empty() {
+                bail!("SSH connection is closed; reconnect required");
+            }
+
+            let mut any_local_capacity = false;
+            let mut saw_session_limit = false;
+            let mut saw_resource_shortage = false;
+            let mut last_error = None;
+            for link in links {
+                if link.at_session_limit() {
+                    saw_session_limit = true;
+                    continue;
+                }
+                if !link.has_capacity(kind) {
+                    continue;
+                }
+                any_local_capacity = true;
+                let Some(lease) = link.try_acquire(kind) else {
+                    continue;
+                };
+                match link.open_channel(deadline).await {
+                    Ok(channel) => {
+                        return Ok(OpenedSessionChannel {
+                            channel,
+                            lease,
+                            link,
+                        });
+                    }
+                    Err(error) => {
+                        drop(lease);
+                        match channel_rejection(&error) {
+                            Some(ChannelRejection::SessionLimit) => {
+                                link.reach_session_limit();
+                                saw_session_limit = true;
+                            }
+                            Some(ChannelRejection::ResourceShortage) => {
+                                saw_resource_shortage = true;
+                            }
+                            None => last_error = Some(error),
+                        }
+                    }
+                }
+            }
+
+            // The server is authoritative when it reports a lower MaxSessions
+            // than our conservative local budget. Grow for every channel kind,
+            // so even MaxSessions=1 keeps control and SFTP usable alongside
+            // long-lived shells.
+            if saw_session_limit || (matches!(kind, ChannelKind::Shell) && !any_local_capacity) {
+                match self.open_overflow_channel(kind, deadline).await {
+                    Ok(opened) => return Ok(opened),
+                    Err(error)
+                        if channel_rejection(&error)
+                            == Some(ChannelRejection::ResourceShortage)
+                            && Instant::now() < deadline =>
+                    {
+                        sleep(TRANSIENT_CHANNEL_RETRY_DELAY).await;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(error) = last_error {
+                return Err(error);
+            }
+            if saw_resource_shortage {
+                if Instant::now() >= deadline {
+                    bail!("server temporarily ran out of resources for an SSH channel");
+                }
+                sleep(TRANSIENT_CHANNEL_RETRY_DELAY).await;
+                continue;
+            }
+            if Instant::now() >= deadline {
+                let name = match kind {
+                    ChannelKind::Shell => "shell",
+                    ChannelKind::Sftp => "SFTP",
+                    ChannelKind::Control => "control",
+                };
+                bail!("SSH channel budget exhausted while waiting for {name}");
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
     }
 
-    /// Open another interactive shell on this authenticated transport. SSH
-    /// permits several session channels per connection, so workspaces with
-    /// multiple panes do not need a separate TCP/PAM authentication each.
+    async fn open_overflow_channel(
+        &self,
+        kind: ChannelKind,
+        deadline: Instant,
+    ) -> anyhow::Result<OpenedSessionChannel> {
+        let _grow = self.inner.grow.lock().await;
+        if self.inner.closed.load(Ordering::SeqCst) {
+            bail!("SSH connection is closed; reconnect required");
+        }
+        // Another pane may have added a link while this caller waited for the
+        // grow lock. Always rescan every link, including for a server-reported
+        // session limit, so concurrent restores do not authenticate redundant
+        // transports.
+        for link in self.live_links().await {
+            if !link.has_capacity(kind) {
+                continue;
+            }
+            let Some(lease) = link.try_acquire(kind) else {
+                continue;
+            };
+            match link.open_channel(deadline).await {
+                Ok(channel) => {
+                    return Ok(OpenedSessionChannel {
+                        channel,
+                        lease,
+                        link,
+                    });
+                }
+                Err(error) => {
+                    drop(lease);
+                    if channel_rejection(&error) == Some(ChannelRejection::SessionLimit) {
+                        link.reach_session_limit();
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
+        let (handle, warning) = timeout_at(deadline, connect_transport(&self.inner.config))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("timed out opening another SSH connection for a new shell")
+            })??;
+        if let Some(warning) = warning {
+            log::warn!(
+                "SSH transport {}: overflow connection warning: {warning}",
+                self.inner.config.label()
+            );
+        }
+        let link = Arc::new(SshLink::new(handle));
+        if self.inner.closed.load(Ordering::SeqCst) {
+            link.shutdown().await;
+            bail!("SSH connection is closed; reconnect required");
+        }
+        let lease = link
+            .budget
+            .try_acquire(kind)
+            .context("new SSH connection did not provide a channel slot")?;
+        let channel = match link.open_channel(deadline).await {
+            Ok(channel) => channel,
+            Err(error) => {
+                drop(lease);
+                link.shutdown().await;
+                return Err(error);
+            }
+        };
+        if self.inner.closed.load(Ordering::SeqCst) {
+            drop(lease);
+            let _ = channel.close().await;
+            link.shutdown().await;
+            bail!("SSH connection is closed; reconnect required");
+        }
+        let mut links = self.inner.links.lock().await;
+        links.push(link.clone());
+        drop(links);
+        log::info!(
+            "SSH {}: opened another transport for channel capacity",
+            self.inner.config.label(),
+        );
+        Ok(OpenedSessionChannel {
+            channel,
+            lease,
+            link,
+        })
+    }
+
+    /// Open another interactive shell on the pooled transports. Capacity on an
+    /// existing transport is preferred; when every transport's shell budget is
+    /// full, a new authenticated transport is added automatically.
     pub async fn open_shell(&self, config: &SshConfig) -> anyhow::Result<SshSession> {
         self.open_shell_with_remote_ip(config, None).await
     }
@@ -455,7 +733,7 @@ impl SshControl {
         config: &SshConfig,
         remote_ip: Option<String>,
     ) -> anyhow::Result<SshSession> {
-        let deadline = Instant::now() + CHANNEL_SETUP_TIMEOUT;
+        let deadline = Instant::now() + SHELL_OPEN_TIMEOUT;
         let attempt = self.open_anchored_shell_channel(config, deadline).await?;
         let (channel, channel_lease, anchor, initial_output) = match attempt {
             Some(attempt) => attempt,
@@ -498,7 +776,9 @@ impl SshControl {
             Vec<u8>,
         )>,
     > {
-        let (mut channel, lease) = self.open_session_at(ChannelKind::Shell, deadline).await?;
+        let OpenedSessionChannel {
+            mut channel, lease, ..
+        } = self.open_session_at(ChannelKind::Shell, deadline).await?;
         request_shell_pty(&channel, config, deadline).await?;
 
         let token = Uuid::new_v4().simple().to_string();
@@ -516,7 +796,8 @@ impl SshControl {
         );
         let command = format!("sh -c {}", quote_shell_token(&script, ShellKind::Posix));
         let setup = async {
-            timeout_at(deadline, channel.exec(true, command))
+            let setup_deadline = channel_setup_deadline(deadline);
+            timeout_at(setup_deadline, channel.exec(true, command))
                 .await
                 .map_err(|_| anyhow::anyhow!("server did not answer the anchored shell request"))?
                 .context("server rejected the anchored shell request")?;
@@ -524,7 +805,7 @@ impl SshControl {
                 &mut channel,
                 marker_start.as_bytes(),
                 failure_marker.as_bytes(),
-                deadline,
+                setup_deadline,
             )
             .await
         }
@@ -552,13 +833,17 @@ impl SshControl {
         Option<ShellAnchor>,
         Vec<u8>,
     )> {
-        let deadline = Instant::now() + CHANNEL_SETUP_TIMEOUT;
-        let (channel, lease) = self.open_session_at(ChannelKind::Shell, deadline).await?;
+        let deadline = Instant::now() + SHELL_OPEN_TIMEOUT;
+        let OpenedSessionChannel { channel, lease, .. } =
+            self.open_session_at(ChannelKind::Shell, deadline).await?;
         request_shell_pty(&channel, config, deadline).await?;
-        timeout_at(deadline, channel.request_shell(true))
-            .await
-            .map_err(|_| anyhow::anyhow!("server did not answer the shell request"))?
-            .context("server rejected the shell request")?;
+        timeout_at(
+            channel_setup_deadline(deadline),
+            channel.request_shell(true),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("server did not answer the shell request"))?
+        .context("server rejected the shell request")?;
         Ok((channel, lease, None, Vec::new()))
     }
 
@@ -571,7 +856,8 @@ impl SshControl {
         max_output: usize,
     ) -> anyhow::Result<ExecOutput> {
         let deadline = Instant::now() + timeout;
-        let (mut channel, _lease) = self.open_session_at(ChannelKind::Control, deadline).await?;
+        let OpenedSessionChannel { mut channel, .. } =
+            self.open_session_at(ChannelKind::Control, deadline).await?;
         // Bound the exec request itself. A server that never answers it used
         // to leave callers (agent probes, split-cwd probes) waiting forever.
         timeout_at(deadline, channel.exec(true, command))
@@ -628,7 +914,8 @@ impl SshControl {
         max_output: usize,
     ) -> anyhow::Result<ExecOutput> {
         let deadline = Instant::now() + timeout;
-        let (mut channel, _lease) = self.open_session_at(ChannelKind::Control, deadline).await?;
+        let OpenedSessionChannel { mut channel, .. } =
+            self.open_session_at(ChannelKind::Control, deadline).await?;
         timeout_at(deadline, channel.exec(true, command))
             .await
             .map_err(|_| anyhow::anyhow!("timed out requesting remote exec"))?
@@ -835,17 +1122,30 @@ impl SshControl {
         cwd
     }
 
-    /// Lazily open an SFTP subsystem over the shared connection.
+    /// Lazily open an SFTP subsystem over one of the shared connections.
     ///
     /// The cache lock is held across the open so two concurrent callers cannot
     /// both create a subsystem and leak the loser's channel.
     pub async fn sftp(&self) -> anyhow::Result<Arc<SftpSession>> {
         let mut cached = self.inner.sftp.lock().await;
-        if let Some((sftp, _lease)) = cached.as_ref() {
-            return Ok(sftp.clone());
+        if let Some((_, _, link)) = cached.as_ref() {
+            if link.is_connected().await {
+                return Ok(cached
+                    .as_ref()
+                    .expect("the checked SFTP cache entry still exists")
+                    .0
+                    .clone());
+            }
         }
+        // A cached subsystem belongs to one transport. Replace it as soon as
+        // that link dies instead of handing a dead session to later callers.
+        let _ = cached.take();
         let deadline = Instant::now() + OPEN_TIMEOUT;
-        let (mut channel, lease) = self.open_session_at(ChannelKind::Sftp, deadline).await?;
+        let OpenedSessionChannel {
+            mut channel,
+            lease,
+            link,
+        } = self.open_session_at(ChannelKind::Sftp, deadline).await?;
         timeout_at(deadline, channel.request_subsystem(true, "sftp"))
             .await
             .map_err(|_| anyhow::anyhow!("timed out requesting the SFTP subsystem"))?
@@ -870,24 +1170,45 @@ impl SshControl {
             .context("failed to initialize SFTP")?;
         sftp.set_timeout(30);
         let sftp = Arc::new(sftp);
-        *cached = Some((sftp.clone(), lease));
+        *cached = Some((sftp.clone(), lease, link));
         Ok(sftp)
     }
 
-    /// Disconnect and drop every cached channel, including the SFTP subsystem
-    /// and its reserved lease. Cloning `SshControl` after this opens nothing:
-    /// `open_session_at` reports that the connection is closed.
+    /// Disconnect every pooled transport and drop the cached SFTP subsystem.
+    /// Cloning `SshControl` after this opens nothing: `open_session_at` reports
+    /// that the connection is closed.
     pub async fn shutdown(&self) {
-        // Released before the connection closes so the channel count goes to
-        // zero and the server sees a clean teardown.
+        self.inner.closed.store(true, Ordering::SeqCst);
+        let _lifecycle = self.inner.lifecycle.write().await;
+        // Release the cached channel before closing its transport so the
+        // server observes a clean teardown.
         let _ = self.inner.sftp.lock().await.take();
-        let handle = self.inner.handle.lock().await.take();
-        if let Some(handle) = handle {
-            let _ = handle
-                .disconnect(russh::Disconnect::ByApplication, "", "en")
-                .await;
+        let links = {
+            let mut guard = self.inner.links.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        for link in links {
+            link.shutdown().await;
         }
     }
+}
+
+fn channel_rejection(error: &anyhow::Error) -> Option<ChannelRejection> {
+    error
+        .chain()
+        .find_map(|cause| match cause.downcast_ref::<russh::Error>() {
+            Some(russh::Error::ChannelOpenFailure(
+                russh::ChannelOpenFailure::AdministrativelyProhibited,
+            )) => Some(ChannelRejection::SessionLimit),
+            Some(russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ResourceShortage)) => {
+                Some(ChannelRejection::ResourceShortage)
+            }
+            _ => None,
+        })
+}
+
+fn channel_setup_deadline(overall: Instant) -> Instant {
+    overall.min(Instant::now() + CHANNEL_SETUP_TIMEOUT)
 }
 
 async fn request_shell_pty(
@@ -896,7 +1217,7 @@ async fn request_shell_pty(
     deadline: Instant,
 ) -> anyhow::Result<()> {
     timeout_at(
-        deadline,
+        channel_setup_deadline(deadline),
         channel.request_pty(
             true,
             "xterm-256color",
@@ -1143,6 +1464,25 @@ pub async fn connect(config: SshConfig) -> anyhow::Result<SessionHandle> {
 
 /// Connect and return both the terminal and the shared control channel.
 pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
+    let remote_ip = resolve_remote_ip(&config.host, config.port).await;
+    let (session, warning) = connect_transport(&config).await?;
+    let control = SshControl::new(config.clone(), session);
+    // The shell starts exactly where sshd starts it (the login directory).
+    // Nothing is written to the PTY before the user types: no `cd`, no
+    // startup command, no output parsing.
+    let mut shell = control
+        .open_shell_with_remote_ip(&config, remote_ip)
+        .await?;
+    shell.warning = warning;
+    Ok(shell)
+}
+
+/// Open and authenticate one transport. The first transport is used by
+/// `connect_session`; the control pool calls this again when existing
+/// transports have no shell channel capacity left.
+async fn connect_transport(
+    config: &SshConfig,
+) -> anyhow::Result<(Handle<ClientHandler>, Option<String>)> {
     let home = dirs::home_dir().context("cannot locate home directory")?;
     let known_hosts_paths = match config.known_hosts_path.clone() {
         // An explicit override (tests / portable installs) is authoritative.
@@ -1178,7 +1518,6 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
         nodelay: true,
         ..Default::default()
     });
-    let remote_ip = resolve_remote_ip(&config.host, config.port).await;
 
     let mut session = tokio::time::timeout(
         CONNECT_TIMEOUT,
@@ -1194,7 +1533,7 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
         }
     })?;
 
-    tokio::time::timeout(AUTH_TIMEOUT, authenticate(&mut session, &config))
+    tokio::time::timeout(AUTH_TIMEOUT, authenticate(&mut session, config))
         .await
         .map_err(|_| {
             anyhow::anyhow!(
@@ -1202,16 +1541,8 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
                 AUTH_TIMEOUT.as_secs()
             )
         })??;
-
-    let control = SshControl::new(config.clone(), session);
-    // The shell starts exactly where sshd starts it (the login directory).
-    // Nothing is written to the PTY before the user types: no `cd`, no
-    // startup command, no output parsing.
-    let mut shell = control
-        .open_shell_with_remote_ip(&config, remote_ip)
-        .await?;
-    shell.warning = warning.lock().await.clone();
-    Ok(shell)
+    let warning = warning.lock().await.clone();
+    Ok((session, warning))
 }
 
 /// Best-effort peer address for the UI. The transport still connects with the
@@ -1504,69 +1835,85 @@ mod tests {
         assert!(!output.push_stdout(b"more", 3));
     }
 
-    #[tokio::test]
-    async fn channel_budget_reserves_control_capacity_under_long_lived_load() {
+    #[test]
+    fn channel_budget_reserves_control_capacity_under_long_lived_load() {
         let budget = ChannelBudget::new();
         let mut leases = Vec::new();
         for _ in 0..SHELL_CHANNEL_BUDGET {
-            leases.push(
-                budget
-                    .acquire(
-                        ChannelKind::Shell,
-                        Instant::now() + Duration::from_millis(100),
-                    )
-                    .await
-                    .expect("shell slot"),
-            );
+            leases.push(budget.try_acquire(ChannelKind::Shell).expect("shell slot"));
         }
-        leases.push(
-            budget
-                .acquire(
-                    ChannelKind::Sftp,
-                    Instant::now() + Duration::from_millis(100),
-                )
-                .await
-                .expect("SFTP slot"),
-        );
-        for _ in 0..3 {
+        leases.push(budget.try_acquire(ChannelKind::Sftp).expect("SFTP slot"));
+        for _ in 0..RESERVED_CONTROL_CHANNELS {
             leases.push(
                 budget
-                    .acquire(
-                        ChannelKind::Control,
-                        Instant::now() + Duration::from_millis(100),
-                    )
-                    .await
+                    .try_acquire(ChannelKind::Control)
                     .expect("reserved control slot"),
             );
         }
 
-        let shell_error = budget
-            .acquire(
-                ChannelKind::Shell,
-                Instant::now() + Duration::from_millis(20),
-            )
-            .await
-            .err()
-            .expect("the shell cap must reject a seventh shell");
-        assert!(format!("{shell_error:#}").contains("channel budget exhausted"));
-        let control_error = budget
-            .acquire(
-                ChannelKind::Control,
-                Instant::now() + Duration::from_millis(20),
-            )
-            .await
-            .err()
-            .expect("the total cap must bound control traffic");
-        assert!(format!("{control_error:#}").contains("channel budget exhausted"));
+        assert!(
+            budget.try_acquire(ChannelKind::Shell).is_none(),
+            "the shell cap must reject a shell beyond the available budget"
+        );
+        assert!(
+            budget.try_acquire(ChannelKind::Control).is_none(),
+            "the total cap must bound control traffic"
+        );
 
         leases.pop();
         let _control = budget
-            .acquire(
-                ChannelKind::Control,
-                Instant::now() + Duration::from_millis(100),
-            )
-            .await
+            .try_acquire(ChannelKind::Control)
             .expect("released control capacity becomes available");
+    }
+
+    #[test]
+    fn shell_capacity_requires_both_the_shell_and_total_budget() {
+        let budget = ChannelBudget::new();
+        let mut leases = Vec::new();
+        for _ in 0..SHELL_CHANNEL_BUDGET - 1 {
+            leases.push(budget.try_acquire(ChannelKind::Shell).expect("shell slot"));
+        }
+        leases.push(budget.try_acquire(ChannelKind::Sftp).expect("SFTP slot"));
+        leases.push(
+            budget
+                .try_acquire(ChannelKind::Control)
+                .expect("first control slot"),
+        );
+        leases.push(
+            budget
+                .try_acquire(ChannelKind::Control)
+                .expect("second control slot"),
+        );
+
+        assert!(budget.shells.available_permits() > 0);
+        assert_eq!(budget.total.available_permits(), 0);
+        assert!(!budget.has_capacity(ChannelKind::Shell));
+        assert!(budget.try_acquire(ChannelKind::Shell).is_none());
+
+        leases.pop();
+        assert!(budget.has_capacity(ChannelKind::Shell));
+    }
+
+    #[test]
+    fn server_rejections_distinguish_session_limits_from_shortages() {
+        let capacity = anyhow::Error::new(russh::Error::ChannelOpenFailure(
+            russh::ChannelOpenFailure::AdministrativelyProhibited,
+        ));
+        assert_eq!(
+            channel_rejection(&capacity),
+            Some(ChannelRejection::SessionLimit)
+        );
+
+        let shortage = anyhow::Error::new(russh::Error::ChannelOpenFailure(
+            russh::ChannelOpenFailure::ResourceShortage,
+        ));
+        assert_eq!(
+            channel_rejection(&shortage),
+            Some(ChannelRejection::ResourceShortage)
+        );
+
+        let unrelated = anyhow::anyhow!("SSH connection is closed; reconnect required");
+        assert_eq!(channel_rejection(&unrelated), None);
     }
 
     #[test]

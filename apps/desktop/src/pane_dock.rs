@@ -29,8 +29,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyView, App, Context, Div, DragMoveEvent, Empty, Entity, EventEmitter,
-    FocusHandle, Focusable, IntoElement, MouseButton, MouseDownEvent, SharedString, Stateful,
-    Subscription, WeakEntity, Window, div, px,
+    FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, SharedString,
+    Stateful, Subscription, WeakEntity, Window, div, px,
 };
 
 use crate::app::DeckApp;
@@ -46,6 +46,10 @@ pub(crate) enum PaneDockContent {
     Terminal(Entity<TerminalPane>),
     Editor(Entity<EditorPane>),
     Diff(Entity<DiffPane>),
+    DeferredTerminal {
+        title: SharedString,
+        remote_available: bool,
+    },
     Missing(SharedString),
 }
 
@@ -55,6 +59,16 @@ impl PaneDockContent {
             (Self::Terminal(left), Self::Terminal(right)) => left == right,
             (Self::Editor(left), Self::Editor(right)) => left == right,
             (Self::Diff(left), Self::Diff(right)) => left == right,
+            (
+                Self::DeferredTerminal {
+                    title: left_title,
+                    remote_available: left_available,
+                },
+                Self::DeferredTerminal {
+                    title: right_title,
+                    remote_available: right_available,
+                },
+            ) => left_title == right_title && left_available == right_available,
             (Self::Missing(left), Self::Missing(right)) => left == right,
             _ => false,
         }
@@ -65,6 +79,7 @@ impl PaneDockContent {
             Self::Terminal(pane) => pane.read(cx).title(),
             Self::Editor(pane) => pane.read(cx).title(),
             Self::Diff(pane) => pane.read(cx).title(),
+            Self::DeferredTerminal { title, .. } => title.clone(),
             Self::Missing(title) => title.clone(),
         }
     }
@@ -552,12 +567,13 @@ impl DockPanePanel {
         seed: PaneDockSeed,
         cx: &mut Context<Self>,
     ) -> Self {
-        let focus_handle = cx.focus_handle();
+        let deferred = matches!(seed.content, PaneDockContent::DeferredTerminal { .. });
+        let focus_handle = cx.focus_handle().tab_stop(deferred);
         let observed = match &seed.content {
             PaneDockContent::Terminal(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
             PaneDockContent::Editor(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
             PaneDockContent::Diff(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
-            PaneDockContent::Missing(_) => None,
+            PaneDockContent::DeferredTerminal { .. } | PaneDockContent::Missing(_) => None,
         };
         Self {
             owner,
@@ -578,7 +594,9 @@ impl DockPanePanel {
             return;
         }
         self.fallback_title = seed.fallback_title;
+        let deferred = matches!(seed.content, PaneDockContent::DeferredTerminal { .. });
         self.content = seed.content;
+        self.focus_handle = self.focus_handle.clone().tab_stop(deferred);
         self._observed = self.content.observe(cx);
         cx.notify();
     }
@@ -594,7 +612,7 @@ impl PaneDockContent {
             Self::Terminal(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
             Self::Editor(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
             Self::Diff(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
-            Self::Missing(_) => None,
+            Self::DeferredTerminal { .. } | Self::Missing(_) => None,
         }
     }
 }
@@ -920,6 +938,57 @@ impl Render for DockPanePanel {
                 div().size_full().child(pane.clone()).into_any_element()
             }
             PaneDockContent::Diff(pane) => div().size_full().child(pane.clone()).into_any_element(),
+            PaneDockContent::DeferredTerminal {
+                title,
+                remote_available,
+            } => {
+                let owner = self.owner.clone();
+                let tab_id = self.tab_id.clone();
+                let pane_id = self.pane_id.clone();
+                let focus_handle = self.focus_handle.clone();
+                let mouse_focus_handle = focus_handle.clone();
+                let key_owner = owner.clone();
+                let key_tab_id = tab_id.clone();
+                let key_pane_id = pane_id.clone();
+                v_flex()
+                    .id(SharedString::from(format!(
+                        "dock-pane-restore-{}",
+                        self.pane_id
+                    )))
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .track_focus(&self.focus_handle)
+                    .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                        if !matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        focus_handle.focus(window, cx);
+                        let _ = key_owner.update(cx, |app, cx| {
+                            app.dock_pane_activate(&key_tab_id, &key_pane_id, window, cx);
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        mouse_focus_handle.focus(window, cx);
+                        let _ = owner.update(cx, |app, cx| {
+                            app.dock_pane_activate(&tab_id, &pane_id, window, cx);
+                        });
+                    })
+                    .child(Label::new(title.clone()).text_sm())
+                    .child(
+                        Label::new(if *remote_available {
+                            tr("点击连接")
+                        } else {
+                            tr("连接已断开，点击重连")
+                        })
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground),
+                    )
+                    .into_any_element()
+            }
             PaneDockContent::Missing(title) => v_flex()
                 .size_full()
                 .items_center()
@@ -1705,5 +1774,29 @@ mod tests {
             panic!("expected an incremental close");
         };
         assert_eq!(removed_pane, "p1");
+    }
+
+    #[test]
+    fn deferred_placeholder_repaints_when_its_title_or_connection_state_changes() {
+        let online = PaneDockContent::DeferredTerminal {
+            title: "Pane 1".into(),
+            remote_available: true,
+        };
+        let same = PaneDockContent::DeferredTerminal {
+            title: "Pane 1".into(),
+            remote_available: true,
+        };
+        let offline = PaneDockContent::DeferredTerminal {
+            title: "Pane 1".into(),
+            remote_available: false,
+        };
+        let renamed = PaneDockContent::DeferredTerminal {
+            title: "Build shell".into(),
+            remote_available: true,
+        };
+
+        assert!(online.same_entity(&same));
+        assert!(!online.same_entity(&offline));
+        assert!(!online.same_entity(&renamed));
     }
 }

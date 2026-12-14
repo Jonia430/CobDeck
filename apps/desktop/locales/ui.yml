@@ -1,4 +1,10 @@
 _version: 2
+"点击连接":
+  en: "Click to connect"
+  zh-CN: "点击连接"
+"连接已断开，点击重连":
+  en: "Disconnected - click to reconnect"
+  zh-CN: "连接已断开，点击重连"
 "折叠文件结果":
   en: "Collapse file results"
   zh-CN: "折叠文件结果"

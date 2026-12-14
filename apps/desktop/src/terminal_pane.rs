@@ -428,7 +428,7 @@ impl TerminalPane {
                     return;
                 }
                 result = tokio::time::timeout(
-                    crate::remote::SSH_CONNECT_TIMEOUT,
+                    crate::remote::SSH_SHELL_OPEN_TIMEOUT,
                     control.open_shell(&config),
                 ) => result,
             };
