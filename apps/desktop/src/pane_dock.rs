@@ -37,7 +37,7 @@ use crate::app::DeckApp;
 use crate::diff_pane::DiffPane;
 use crate::editor::EditorPane;
 use crate::file_ops::FileDrag;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 use crate::prefs::{Prefs, TerminalTitleButton};
 use crate::terminal_pane::TerminalPane;
 
@@ -626,6 +626,18 @@ fn deferred_action_text(remote_available: bool) -> SharedString {
     }
 }
 
+/// Append the configured shortcut to a title-bar tooltip, matching the
+/// command palette's `label（shortcut）` convention.
+fn title_button_tooltip(label: String, shortcut: Option<&str>) -> String {
+    match shortcut.map(str::trim).filter(|chord| !chord.is_empty()) {
+        Some(chord) => tr_args(
+            "{label}（{shortcut}）",
+            &[("label", label), ("shortcut", chord.to_string())],
+        ),
+        None => label,
+    }
+}
+
 impl PaneDockContent {
     fn observe(&self, cx: &mut Context<DockPanePanel>) -> Option<Subscription> {
         match self {
@@ -752,6 +764,7 @@ impl Panel for DockPanePanel {
 
     fn toolbar_buttons(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<Vec<Button>> {
         let configured = cx.global::<Prefs>().terminal_title_buttons.clone();
+        let shortcuts = cx.global::<Prefs>().shortcuts.clone();
         let owner = self.owner.clone();
         let tab_id = self.tab_id.clone();
         let pane_id = self.pane_id.clone();
@@ -772,11 +785,14 @@ impl Panel for DockPanePanel {
                         } else {
                             IconName::Maximize2
                         })
-                        .tooltip(if self.zoomed {
-                            tr("还原窗格")
-                        } else {
-                            tr("最大化窗格")
-                        })
+                        .tooltip(title_button_tooltip(
+                            if self.zoomed {
+                                tr("还原窗格")
+                            } else {
+                                tr("最大化窗格")
+                            },
+                            shortcuts.get("toggle_pane_zoom").map(String::as_str),
+                        ))
                         .ghost()
                         .xsmall()
                         .tab_stop(false)
@@ -819,7 +835,10 @@ impl Panel for DockPanePanel {
                             "terminal-title-split-right-{pane_id}"
                         )))
                         .icon(IconName::Columns2)
-                        .tooltip(tr("向右分屏"))
+                        .tooltip(title_button_tooltip(
+                            tr("向右分屏"),
+                            shortcuts.get("split_right").map(String::as_str),
+                        ))
                         .ghost()
                         .xsmall()
                         .tab_stop(false)
@@ -847,7 +866,10 @@ impl Panel for DockPanePanel {
                             "terminal-title-split-down-{pane_id}"
                         )))
                         .icon(IconName::Rows2)
-                        .tooltip(tr("向下分屏"))
+                        .tooltip(title_button_tooltip(
+                            tr("向下分屏"),
+                            shortcuts.get("split_down").map(String::as_str),
+                        ))
                         .ghost()
                         .xsmall()
                         .tab_stop(false)
@@ -874,7 +896,10 @@ impl Panel for DockPanePanel {
                             "terminal-title-workspace-{pane_id}"
                         )))
                         .icon(IconName::FolderOpen)
-                        .tooltip(tr("打开工作区"))
+                        .tooltip(title_button_tooltip(
+                            tr("打开工作区"),
+                            shortcuts.get("open_pane_workspace").map(String::as_str),
+                        ))
                         .ghost()
                         .xsmall()
                         .tab_stop(false)
@@ -894,7 +919,10 @@ impl Panel for DockPanePanel {
                             "terminal-title-close-{pane_id}"
                         )))
                         .icon(IconName::Close)
-                        .tooltip(tr("关闭窗格"))
+                        .tooltip(title_button_tooltip(
+                            tr("关闭窗格"),
+                            shortcuts.get("close_pane").map(String::as_str),
+                        ))
                         .ghost()
                         .xsmall()
                         .tab_stop(false)
@@ -1700,6 +1728,24 @@ mod tests {
 
     fn leaf(pane_id: &str) -> PaneNode {
         PaneNode::leaf(pane_id)
+    }
+
+    #[test]
+    fn title_button_tooltip_appends_configured_shortcut() {
+        let shortcut = "Ctrl+Shift+X".to_string();
+        let with_shortcut = title_button_tooltip(tr("关闭窗格"), Some(shortcut.as_str()));
+        assert!(with_shortcut.contains("Ctrl+Shift+X"));
+        assert!(with_shortcut.starts_with(&tr("关闭窗格")));
+
+        let empty = String::new();
+        assert_eq!(
+            title_button_tooltip(tr("切换行时间"), Some(empty.as_str())),
+            tr("切换行时间")
+        );
+        assert_eq!(
+            title_button_tooltip(tr("切换行时间"), None),
+            tr("切换行时间")
+        );
     }
 
     fn split(
