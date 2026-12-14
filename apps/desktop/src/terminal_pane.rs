@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use cob_agent::{SessionStatus, resolve_registry};
 use cob_session::{ProcessActivity, SessionConfig, SessionHandle, spawn_local};
-use cob_ssh::{SshConfig, SshControl};
+use cob_ssh::{ShellAnchor, SshConfig, SshControl};
 use cob_term_gpui::{
     TerminalCommand, TerminalConfig, TerminalMiddleClickAction, TerminalRightClickAction,
     TerminalSelectionAction, TerminalShortcutResolver, TerminalStyle, TerminalView,
@@ -225,9 +225,10 @@ impl TerminalPane {
             config.port,
         ));
         let control = session.control.clone();
+        let anchor = session.anchor;
         let handle = Arc::new(session.terminal);
         handle.set_palette(palette);
-        Self::spawn_remote_agent_watch(handle.clone(), control.clone());
+        Self::spawn_remote_agent_watch(handle.clone(), control.clone(), anchor);
         let base_title = SharedString::from(handle.label().to_string());
         if let Some(dir) = start_dir.as_deref().filter(|dir| dir.starts_with('/')) {
             handle.write_text(format!("cd -- {}\r", cob_session::posix_quote(dir)));
@@ -494,9 +495,10 @@ impl TerminalPane {
             }
         };
         let control = session.control.clone();
+        let anchor = session.anchor;
         let handle = Arc::new(session.terminal);
         handle.set_palette(palette);
-        Self::spawn_remote_agent_watch(handle.clone(), control);
+        Self::spawn_remote_agent_watch(handle.clone(), control, anchor);
         self.palette = palette;
         self.session = Some(handle.clone());
         self.base_title = SharedString::from(handle.label().to_string());
@@ -517,7 +519,15 @@ impl TerminalPane {
         cx.emit(PaneEvent::Changed);
     }
 
-    fn spawn_remote_agent_watch(session: Arc<SessionHandle>, control: SshControl) {
+    fn spawn_remote_agent_watch(
+        session: Arc<SessionHandle>,
+        control: SshControl,
+        anchor: Option<ShellAnchor>,
+    ) {
+        let Some(anchor) = anchor else {
+            log::debug!("SSH pane: process watcher unavailable without a shell PID anchor");
+            return;
+        };
         let weak = Arc::downgrade(&session);
         drop(session);
         let registry = resolve_registry(&[], &[]);
@@ -525,11 +535,15 @@ impl TerminalPane {
             let mut announced = None;
             let mut versions: HashMap<(String, u32), Option<String>> = HashMap::new();
             loop {
-                if weak.strong_count() == 0 || !control.is_connected().await {
+                let Some(handle) = weak.upgrade() else {
+                    break;
+                };
+                if handle.meta().exit_code.is_some() || !control.is_connected().await {
                     break;
                 }
+                drop(handle);
                 if let Some(observation) = control
-                    .probe_processes(&registry, Duration::from_secs(4), 512 * 1024)
+                    .probe_processes(Some(&anchor), &registry, Duration::from_secs(4), 512 * 1024)
                     .await
                 {
                     let Some(handle) = weak.upgrade() else {

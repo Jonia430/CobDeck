@@ -15,14 +15,35 @@ use russh::server::{Auth, ChannelOpenHandle, Handler as ServerHandler, Msg, Serv
 use russh::{Channel, ChannelId};
 use tokio::net::TcpListener;
 
-/// A `ps` snapshot shaped like the real probe: the `echo $$` line, then rows
-/// of `pid ppid args`. 100 is the connection sshd, 200 the probe shell, 150
-/// the interactive login shell and 300 the agent under it.
+async fn wait_for_terminal_text(
+    handle: &cob_session::SessionHandle,
+    needle: &str,
+    timeout: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if handle
+            .frames()
+            .peek()
+            .is_some_and(|frame| frame.visible_text().contains(needle))
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    false
+}
+
+/// A shared-connection `ps` snapshot shaped like the real probe: the `echo $$`
+/// line, then two login shells with different agents under the same sshd.
 const SYNTHETIC_PS: &str = "200\n\
 100 1 sshd: tester [priv]\n\
 150 100 -bash\n\
+300 150 claude --resume\n\
+160 100 -zsh\n\
+310 160 codex\n\
 200 100 sh -c echo $$\n\
-300 150 claude --resume\n";
+";
 
 struct EchoServer {
     /// Answer `PS_COMMAND` with [`SYNTHETIC_PS`] instead of the exec stub.
@@ -43,12 +64,14 @@ impl russh::server::Server for EchoServer {
     fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> Self::Handler {
         EchoHandler {
             synthetic_ps: self.synthetic_ps,
+            next_shell_pid: 150,
         }
     }
 }
 
 struct EchoHandler {
     synthetic_ps: bool,
+    next_shell_pid: u32,
 }
 
 impl ServerHandler for EchoHandler {
@@ -103,10 +126,22 @@ impl ServerHandler for EchoHandler {
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
+        let command = String::from_utf8_lossy(command);
+        if let Some((_, anchor)) = command.rsplit_once("COBDECK_SHELL_ANCHOR:")
+            && let Some((token, _)) = anchor.split_once(":%s")
+        {
+            let pid = self.next_shell_pid;
+            self.next_shell_pid += 10;
+            let marker = format!(
+                "anchor-before\r\n\x1eCOBDECK_SHELL_ANCHOR:{token}:{pid}\x1fanchor-after\r\n"
+            );
+            session.data(channel, marker.into_bytes())?;
+            return Ok(());
+        }
         // Match the probe by its column list rather than by a specific `ps`
         // flag form, so adding fallbacks to `PS_COMMAND` does not break the
         // synthetic server.
-        let is_probe = String::from_utf8_lossy(command).contains("pid,ppid,args");
+        let is_probe = command.contains("pid,ppid,args");
         let stdout: &[u8] = if self.synthetic_ps && is_probe {
             SYNTHETIC_PS.as_bytes()
         } else {
@@ -231,20 +266,23 @@ async fn control_exec_shares_the_connection() {
     };
     let session = connect_session(config.clone()).await.expect("ssh connect");
 
-    let (first, second, third) = tokio::join!(
+    let (first, second, third, fourth, fifth) = tokio::join!(
+        session.control.open_shell(&config),
+        session.control.open_shell(&config),
         session.control.open_shell(&config),
         session.control.open_shell(&config),
         session.control.open_shell(&config),
     );
-    let first = first.expect("the first additional shell");
-    let second = second.expect("the second additional shell");
-    let third = third.expect("the third additional shell");
-    for shell in [&first, &second, &third] {
+    let shells = [
+        first.expect("the first additional shell"),
+        second.expect("the second additional shell"),
+        third.expect("the third additional shell"),
+        fourth.expect("the fourth additional shell"),
+        fifth.expect("the fifth additional shell"),
+    ];
+    for shell in &shells {
         assert!(shell.control.is_connected().await);
     }
-    first.terminal.kill();
-    second.terminal.kill();
-    third.terminal.kill();
 
     let output = session
         .control
@@ -261,12 +299,16 @@ async fn control_exec_shares_the_connection() {
     let probe = session
         .control
         .probe_agent(
+            session.anchor.as_ref(),
             &cob_agent::resolve_registry(&[], &[]),
             Duration::from_secs(5),
             4096,
         )
         .await;
     assert_eq!(probe, cob_agent::ProcessProbe::Unavailable);
+    for shell in &shells {
+        shell.terminal.kill();
+    }
     let _ = session.terminal;
 }
 
@@ -313,6 +355,7 @@ async fn probe_agent_attributes_a_process_from_the_remote_ps() {
     let probe = session
         .control
         .probe_agent(
+            session.anchor.as_ref(),
             &cob_agent::resolve_registry(&[], &[]),
             Duration::from_secs(5),
             64 * 1024,
@@ -325,4 +368,120 @@ async fn probe_agent_attributes_a_process_from_the_remote_ps() {
     assert_eq!(found.pid, 300, "the agent under the login shell wins");
     assert_eq!(found.kind, cob_agent::ProcessMatchKind::Direct);
     let _ = session.terminal;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_shells_keep_anchors_agents_and_markers_isolated() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let mut rng = UnwrapErr(getrandom::SysRng);
+    let server_config = Arc::new(russh::server::Config {
+        inactivity_timeout: Some(Duration::from_secs(60)),
+        keys: vec![PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()],
+        ..Default::default()
+    });
+    let mut server = EchoServer { synthetic_ps: true };
+    tokio::spawn(async move {
+        let _ = server.run_on_socket(server_config, &listener).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+    let key_path: PathBuf = dir.path().join("id_ed25519");
+    std::fs::write(&key_path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
+    let config = SshConfig {
+        host: "127.0.0.1".to_string(),
+        port,
+        user: "tester".to_string(),
+        auth: SshAuth::Key {
+            path: key_path,
+            passphrase: None,
+        },
+        cols: 80,
+        rows: 24,
+        scrollback: 1000,
+        accept_unknown_host_key: true,
+        known_hosts_path: Some(dir.path().join("known_hosts")),
+        known_hosts_fallback_path: None,
+        inactivity_timeout: None,
+    };
+
+    let first = connect_session(config.clone()).await.expect("ssh connect");
+    let second = first
+        .control
+        .open_shell(&config)
+        .await
+        .expect("second shared shell");
+    let first_anchor = first.anchor.expect("first shell anchor");
+    let second_anchor = second.anchor.expect("second shell anchor");
+    assert_ne!(first_anchor.pid, second_anchor.pid);
+
+    assert!(
+        wait_for_terminal_text(&first.terminal, "anchor-after", Duration::from_secs(5)).await,
+        "surrounding shell output must be preserved"
+    );
+    assert!(
+        wait_for_terminal_text(&second.terminal, "anchor-after", Duration::from_secs(5)).await,
+        "second shell output must be preserved"
+    );
+    for terminal in [&first.terminal, &second.terminal] {
+        if let Some(frame) = terminal.frames().peek() {
+            assert!(
+                !frame.visible_text().contains("COBDECK_SHELL_ANCHOR"),
+                "anchor control bytes leaked into the terminal"
+            );
+        }
+    }
+
+    let registry = cob_agent::resolve_registry(&[], &[]);
+    let first_probe = first
+        .control
+        .probe_processes(
+            Some(&first_anchor),
+            &registry,
+            Duration::from_secs(5),
+            64 * 1024,
+        )
+        .await
+        .expect("first anchored process snapshot");
+    let second_probe = first
+        .control
+        .probe_processes(
+            Some(&second_anchor),
+            &registry,
+            Duration::from_secs(5),
+            64 * 1024,
+        )
+        .await
+        .expect("second anchored process snapshot");
+    assert_eq!(
+        first_probe
+            .agent
+            .as_ref()
+            .map(|found| found.agent.id.as_str()),
+        Some("claude")
+    );
+    assert_eq!(
+        second_probe
+            .agent
+            .as_ref()
+            .map(|found| found.agent.id.as_str()),
+        Some("codex")
+    );
+    assert_eq!(first_probe.running_processes, Some(1));
+    assert_eq!(second_probe.running_processes, Some(1));
+    assert_eq!(first_probe.shell_pid, Some(first_anchor.pid));
+    assert_eq!(second_probe.shell_pid, Some(second_anchor.pid));
+    assert_eq!(
+        first
+            .control
+            .probe_agent(None, &registry, Duration::from_secs(5), 4096)
+            .await,
+        cob_agent::ProcessProbe::Unavailable
+    );
+
+    first.terminal.kill();
+    second.terminal.kill();
+    first.control.shutdown().await;
 }

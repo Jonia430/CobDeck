@@ -146,7 +146,7 @@ async fn idle_wrapped_shell_reports_the_live_directory() {
 
     let cwd = session
         .control
-        .probe_shell_cwd(PROBE_TIMEOUT, PROBE_MAX_OUTPUT)
+        .probe_shell_cwd(session.anchor.as_ref(), PROBE_TIMEOUT, PROBE_MAX_OUTPUT)
         .await;
     eprintln!("probe_shell_cwd -> {cwd:?}");
     assert_eq!(
@@ -168,7 +168,12 @@ async fn idle_wrapped_shell_reports_no_running_programs() {
 
     let observation = session
         .control
-        .probe_processes(&resolve_registry(&[], &[]), PROBE_TIMEOUT, PROBE_MAX_OUTPUT)
+        .probe_processes(
+            session.anchor.as_ref(),
+            &resolve_registry(&[], &[]),
+            PROBE_TIMEOUT,
+            PROBE_MAX_OUTPUT,
+        )
         .await
         .expect("process snapshot");
     eprintln!("running_processes -> {:?}", observation.running_processes);
@@ -198,7 +203,12 @@ async fn foreground_command_keeps_the_live_directory_and_counts_as_running() {
     while Instant::now() < deadline {
         let observation = session
             .control
-            .probe_processes(&resolve_registry(&[], &[]), PROBE_TIMEOUT, PROBE_MAX_OUTPUT)
+            .probe_processes(
+                session.anchor.as_ref(),
+                &resolve_registry(&[], &[]),
+                PROBE_TIMEOUT,
+                PROBE_MAX_OUTPUT,
+            )
             .await;
         if let Some(observation) = observation
             && observation
@@ -214,7 +224,7 @@ async fn foreground_command_keeps_the_live_directory_and_counts_as_running() {
 
     let cwd = session
         .control
-        .probe_shell_cwd(PROBE_TIMEOUT, PROBE_MAX_OUTPUT)
+        .probe_shell_cwd(session.anchor.as_ref(), PROBE_TIMEOUT, PROBE_MAX_OUTPUT)
         .await;
     eprintln!(
         "foreground: cwd={cwd:?} running={:?}",

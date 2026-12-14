@@ -15,7 +15,8 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use cob_agent::{
     PS_COMMAND, ProcessObservation, ProcessProbe, RegistryAgent, ShellKind, extract_agent_version,
-    interactive_shell_pid_from_ps, observe_processes_from_ps, quote_shell_token,
+    interactive_shell_pid_for_anchor_from_ps, observe_processes_for_anchor_from_ps,
+    quote_shell_token,
 };
 use cob_session::{SessionHandle, spawn_stream};
 use russh::client::{self, Handle};
@@ -25,6 +26,8 @@ use russh::{Channel, ChannelMsg};
 use russh_sftp::client::SftpSession;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant, timeout_at};
+use uuid::Uuid;
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Transport setup stages each get their own deadline. TCP/DNS can blackhole,
@@ -34,6 +37,10 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
 const CHANNEL_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+const TOTAL_CHANNEL_BUDGET: usize = 10;
+const SHELL_CHANNEL_BUDGET: usize = 6;
+const SFTP_CHANNEL_BUDGET: usize = 1;
+const ANCHOR_SCAN_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub enum SshAuth {
@@ -301,12 +308,22 @@ impl client::Handler for ClientHandler {
 pub struct SshSession {
     pub terminal: SessionHandle,
     pub control: SshControl,
+    /// Remote PID shared by the interactive shell and its process subtree.
+    /// Shared transports use this instead of the connection-level sshd root.
+    pub anchor: Option<ShellAnchor>,
     /// Peer address resolved for this connection. Used only for display, so
     /// reconnecting to the same account later keeps the `(ip)` suffix stable.
     pub remote_ip: Option<String>,
     /// Non-fatal connection issue worth showing in the UI, such as a trusted
     /// host key that could not be written to known_hosts.
     pub warning: Option<String>,
+}
+
+/// A pane-owned remote shell PID. The PID remains valid while the shell lives;
+/// probe paths validate both existence and shell identity before using it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShellAnchor {
+    pub pid: u32,
 }
 
 #[derive(Clone)]
@@ -319,8 +336,66 @@ struct ControlInner {
     handle: Mutex<Option<Handle<ClientHandler>>>,
     /// Cached SFTP subsystem plus the channel permit that keeps the live-channel
     /// budget reserved while it exists.
-    sftp: Mutex<Option<(Arc<SftpSession>, OwnedSemaphorePermit)>>,
-    channels: Arc<Semaphore>,
+    sftp: Mutex<Option<(Arc<SftpSession>, ChannelLease)>>,
+    budget: ChannelBudget,
+}
+
+#[derive(Clone, Copy)]
+enum ChannelKind {
+    Shell,
+    Sftp,
+    Control,
+}
+
+struct ChannelLease {
+    _category: Option<OwnedSemaphorePermit>,
+    _total: OwnedSemaphorePermit,
+}
+
+struct ChannelBudget {
+    total: Arc<Semaphore>,
+    shells: Arc<Semaphore>,
+    sftp: Arc<Semaphore>,
+}
+
+impl ChannelBudget {
+    fn new() -> Self {
+        Self {
+            total: Arc::new(Semaphore::new(TOTAL_CHANNEL_BUDGET)),
+            shells: Arc::new(Semaphore::new(SHELL_CHANNEL_BUDGET)),
+            sftp: Arc::new(Semaphore::new(SFTP_CHANNEL_BUDGET)),
+        }
+    }
+
+    async fn acquire(&self, kind: ChannelKind, deadline: Instant) -> anyhow::Result<ChannelLease> {
+        // Category permits are acquired before the total so a waiting shell
+        // cannot retain one of the control slots while its shell cap is full.
+        let (category, category_name) = match kind {
+            ChannelKind::Shell => (Some(self.shells.clone()), "shell"),
+            ChannelKind::Sftp => (Some(self.sftp.clone()), "SFTP"),
+            ChannelKind::Control => (None, "control"),
+        };
+        let category = match category {
+            Some(semaphore) => Some(acquire_permit(semaphore, category_name, deadline).await?),
+            None => None,
+        };
+        let total = acquire_permit(self.total.clone(), "total", deadline).await?;
+        Ok(ChannelLease {
+            _category: category,
+            _total: total,
+        })
+    }
+}
+
+async fn acquire_permit(
+    semaphore: Arc<Semaphore>,
+    name: &str,
+    deadline: Instant,
+) -> anyhow::Result<OwnedSemaphorePermit> {
+    timeout_at(deadline, semaphore.acquire_owned())
+        .await
+        .map_err(|_| anyhow::anyhow!("SSH channel budget exhausted while waiting for {name}"))?
+        .context("SSH channel budget closed")
 }
 
 impl SshControl {
@@ -330,7 +405,7 @@ impl SshControl {
                 config,
                 handle: Mutex::new(Some(handle)),
                 sftp: Mutex::new(None),
-                channels: Arc::new(Semaphore::new(6)),
+                budget: ChannelBudget::new(),
             }),
         }
     }
@@ -348,31 +423,21 @@ impl SshControl {
             .is_some_and(|handle| !handle.is_closed())
     }
 
-    /// Open one session channel, bounded by a timeout.
-    ///
-    /// The permit is returned with the channel and must be held for as long as
-    /// the channel is used: the server's `MaxSessions` counts *open* channels,
-    /// while an acquire-and-drop would only limit concurrent opens and let a
-    /// burst exceed the limit.
-    pub async fn open_session(
+    async fn open_session_at(
         &self,
-    ) -> anyhow::Result<(Channel<russh::client::Msg>, OwnedSemaphorePermit)> {
-        let permit = self
-            .inner
-            .channels
-            .clone()
-            .acquire_owned()
-            .await
-            .context("SSH channel limit closed")?;
+        kind: ChannelKind,
+        deadline: Instant,
+    ) -> anyhow::Result<(Channel<russh::client::Msg>, ChannelLease)> {
+        let lease = self.inner.budget.acquire(kind, deadline).await?;
         let guard = self.inner.handle.lock().await;
         let handle = guard
             .as_ref()
             .context("SSH connection is closed; reconnect required")?;
-        let channel = tokio::time::timeout(OPEN_TIMEOUT, handle.channel_open_session())
+        let channel = timeout_at(deadline, handle.channel_open_session())
             .await
-            .context("timed out opening SSH channel")?
+            .map_err(|_| anyhow::anyhow!("timed out opening SSH channel"))?
             .context("server refused an SSH session channel")?;
-        Ok((channel, permit))
+        Ok((channel, lease))
     }
 
     /// Open another interactive shell on this authenticated transport. SSH
@@ -387,42 +452,97 @@ impl SshControl {
         config: &SshConfig,
         remote_ip: Option<String>,
     ) -> anyhow::Result<SshSession> {
-        let (channel, channel_permit) = self.open_session().await?;
-        tokio::time::timeout(
-            CHANNEL_SETUP_TIMEOUT,
-            channel.request_pty(
-                true,
-                "xterm-256color",
-                config.cols.max(2) as u32,
-                config.rows.max(1) as u32,
-                0,
-                0,
-                &[],
-            ),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("server did not answer the PTY request"))?
-        .context("server rejected the PTY request")?;
-        tokio::time::timeout(CHANNEL_SETUP_TIMEOUT, channel.request_shell(true))
-            .await
-            .map_err(|_| anyhow::anyhow!("server did not answer the shell request"))?
-            .context("server rejected the shell request")?;
+        let deadline = Instant::now() + CHANNEL_SETUP_TIMEOUT;
+        let attempt = self.open_anchored_shell_channel(config, deadline).await?;
+        let (channel, channel_lease, anchor, initial_output) = match attempt {
+            Some(attempt) => attempt,
+            None => {
+                log::debug!(
+                    "SSH shell {}: PID anchor unavailable; opening an unanchored shell",
+                    config.label()
+                );
+                self.open_unanchored_shell_channel(config).await?
+            }
+        };
         let (terminal, peer) =
             spawn_stream(config.cols, config.rows, config.scrollback, config.label())?;
         let task_control = self.clone();
         let channel_label = config.label();
         tokio::spawn(async move {
-            // The permit lives with this shell channel, so the connection's
+            // The lease lives with this shell channel, so the connection's
             // channel budget remains reserved until the shell ends.
-            let _channel_permit = channel_permit;
-            run_channel(task_control, channel, peer, channel_label).await;
+            let _channel_lease = channel_lease;
+            run_channel(task_control, channel, peer, channel_label, initial_output).await;
         });
         Ok(SshSession {
             terminal,
             control: self.clone(),
+            anchor,
             remote_ip,
             warning: None,
         })
+    }
+
+    async fn open_anchored_shell_channel(
+        &self,
+        config: &SshConfig,
+        deadline: Instant,
+    ) -> anyhow::Result<
+        Option<(
+            Channel<russh::client::Msg>,
+            ChannelLease,
+            Option<ShellAnchor>,
+            Vec<u8>,
+        )>,
+    > {
+        let (mut channel, lease) = self.open_session_at(ChannelKind::Shell, deadline).await?;
+        request_shell_pty(&channel, config, deadline).await?;
+
+        let token = Uuid::new_v4().simple().to_string();
+        let marker_start = format!("\x1eCOBDECK_SHELL_ANCHOR:{token}:");
+        let command = format!(
+            "sh -c 'printf \"\\036COBDECK_SHELL_ANCHOR:{token}:%s\\037\" \"$$\"; \
+             exec \"${{SHELL:-/bin/sh}}\" -l'"
+        );
+        let setup = async {
+            timeout_at(deadline, channel.exec(true, command))
+                .await
+                .map_err(|_| anyhow::anyhow!("server did not answer the anchored shell request"))?
+                .context("server rejected the anchored shell request")?;
+            read_shell_anchor(&mut channel, marker_start.as_bytes(), deadline).await
+        }
+        .await;
+
+        match setup {
+            Ok((anchor, initial_output)) => {
+                Ok(Some((channel, lease, Some(anchor), initial_output)))
+            }
+            Err(error) => {
+                log::debug!("SSH shell {}: PID anchor failed: {error:#}", config.label());
+                let _ = channel.close().await;
+                drop(lease);
+                Ok(None)
+            }
+        }
+    }
+
+    async fn open_unanchored_shell_channel(
+        &self,
+        config: &SshConfig,
+    ) -> anyhow::Result<(
+        Channel<russh::client::Msg>,
+        ChannelLease,
+        Option<ShellAnchor>,
+        Vec<u8>,
+    )> {
+        let deadline = Instant::now() + CHANNEL_SETUP_TIMEOUT;
+        let (channel, lease) = self.open_session_at(ChannelKind::Shell, deadline).await?;
+        request_shell_pty(&channel, config, deadline).await?;
+        timeout_at(deadline, channel.request_shell(true))
+            .await
+            .map_err(|_| anyhow::anyhow!("server did not answer the shell request"))?
+            .context("server rejected the shell request")?;
+        Ok((channel, lease, None, Vec::new()))
     }
 
     /// Execute a one-shot remote command. Output is capped and the channel is
@@ -433,15 +553,16 @@ impl SshControl {
         timeout: Duration,
         max_output: usize,
     ) -> anyhow::Result<ExecOutput> {
-        let (mut channel, _permit) = self.open_session().await?;
+        let deadline = Instant::now() + timeout;
+        let (mut channel, _lease) = self.open_session_at(ChannelKind::Control, deadline).await?;
         // Bound the exec request itself. A server that never answers it used
         // to leave callers (agent probes, split-cwd probes) waiting forever.
-        tokio::time::timeout(timeout, channel.exec(true, command))
+        timeout_at(deadline, channel.exec(true, command))
             .await
-            .context("timed out requesting remote exec")?
+            .map_err(|_| anyhow::anyhow!("timed out requesting remote exec"))?
             .context("failed to request remote exec")?;
         let mut output = ExecOutput::default();
-        let deadline = tokio::time::sleep(timeout);
+        let deadline = tokio::time::sleep_until(deadline);
         tokio::pin!(deadline);
         loop {
             tokio::select! {
@@ -489,10 +610,11 @@ impl SshControl {
         timeout: Duration,
         max_output: usize,
     ) -> anyhow::Result<ExecOutput> {
-        let (mut channel, _permit) = self.open_session().await?;
-        tokio::time::timeout(timeout, channel.exec(true, command))
+        let deadline = Instant::now() + timeout;
+        let (mut channel, _lease) = self.open_session_at(ChannelKind::Control, deadline).await?;
+        timeout_at(deadline, channel.exec(true, command))
             .await
-            .context("timed out requesting remote exec")?
+            .map_err(|_| anyhow::anyhow!("timed out requesting remote exec"))?
             .context("failed to request remote exec")?;
         // Write stdin concurrently with draining the output. Writing the whole
         // payload first deadlocks when the remote program starts emitting more
@@ -506,7 +628,7 @@ impl SshControl {
         });
         let mut stdin_closed = false;
         let mut output = ExecOutput::default();
-        let deadline = tokio::time::sleep(timeout);
+        let deadline = tokio::time::sleep_until(deadline);
         tokio::pin!(deadline);
         loop {
             tokio::select! {
@@ -553,20 +675,20 @@ impl SshControl {
         Ok(output)
     }
 
-    /// Attribute an agent to the pane from the remote process tree.
+    /// Attribute an agent to the pane from its anchored shell subtree.
     ///
-    /// The probe runs `echo $$; ps …` on an exec channel. That shell is a child
-    /// of the connection's sshd, which also parents the interactive shell, so
-    /// the root's descendants are this pane's processes and no other login
-    /// session can leak in. `Unavailable` (missing `ps`, timeout, truncated or
-    /// unexpected tree) must leave the current badge alone.
+    /// A shared connection has several login shells below one sshd, so the
+    /// connection root cannot identify a pane. `Unavailable` (missing anchor,
+    /// missing `ps`, timeout, truncated or unexpected tree) must leave the
+    /// current badge alone.
     pub async fn probe_agent(
         &self,
+        anchor: Option<&ShellAnchor>,
         registry: &[RegistryAgent],
         timeout: Duration,
         max_output: usize,
     ) -> ProcessProbe {
-        self.probe_processes(registry, timeout, max_output)
+        self.probe_processes(anchor, registry, timeout, max_output)
             .await
             .map(|observation| ProcessProbe::Snapshot(observation.agent))
             .unwrap_or(ProcessProbe::Unavailable)
@@ -603,23 +725,31 @@ impl SshControl {
     /// close-tab guard.
     pub async fn probe_processes(
         &self,
+        anchor: Option<&ShellAnchor>,
         registry: &[RegistryAgent],
         timeout: Duration,
         max_output: usize,
     ) -> Option<ProcessObservation> {
+        let anchor = anchor?;
         let Ok(output) = self.exec(PS_COMMAND, timeout, max_output).await else {
             return None;
         };
         if output.timed_out || output.rejected || output.truncated || output.stdout.is_empty() {
             return None;
         }
-        observe_processes_from_ps(&output.stdout_text(), registry)
+        observe_processes_for_anchor_from_ps(&output.stdout_text(), anchor.pid, registry)
     }
 
     /// Current directory of the pane's interactive shell, used by a split so
     /// the new shell starts where the user is. The probe runs on an exec
     /// channel and never writes to the interactive shell.
-    pub async fn probe_shell_cwd(&self, timeout: Duration, max_output: usize) -> Option<String> {
+    pub async fn probe_shell_cwd(
+        &self,
+        anchor: Option<&ShellAnchor>,
+        timeout: Duration,
+        max_output: usize,
+    ) -> Option<String> {
+        let anchor = anchor?;
         let output = self.exec(PS_COMMAND, timeout, max_output).await.ok()?;
         if output.timed_out || output.rejected || output.truncated || output.stdout.is_empty() {
             log::warn!(
@@ -632,7 +762,9 @@ impl SshControl {
             );
             return None;
         }
-        let Some(shell_pid) = interactive_shell_pid_from_ps(&output.stdout_text()) else {
+        let Some(shell_pid) =
+            interactive_shell_pid_for_anchor_from_ps(&output.stdout_text(), anchor.pid)
+        else {
             log::warn!("remote shell cwd: could not identify the pane's interactive shell");
             return None;
         };
@@ -677,15 +809,16 @@ impl SshControl {
     /// both create a subsystem and leak the loser's channel.
     pub async fn sftp(&self) -> anyhow::Result<Arc<SftpSession>> {
         let mut cached = self.inner.sftp.lock().await;
-        if let Some((sftp, _permit)) = cached.as_ref() {
+        if let Some((sftp, _lease)) = cached.as_ref() {
             return Ok(sftp.clone());
         }
-        let (mut channel, permit) = self.open_session().await?;
-        channel
-            .request_subsystem(true, "sftp")
+        let deadline = Instant::now() + OPEN_TIMEOUT;
+        let (mut channel, lease) = self.open_session_at(ChannelKind::Sftp, deadline).await?;
+        timeout_at(deadline, channel.request_subsystem(true, "sftp"))
             .await
+            .map_err(|_| anyhow::anyhow!("timed out requesting the SFTP subsystem"))?
             .context("failed to request the SFTP subsystem")?;
-        tokio::time::timeout(Duration::from_secs(10), async {
+        timeout_at(deadline, async {
             loop {
                 match channel.wait().await {
                     Some(ChannelMsg::Success) => return Ok::<(), anyhow::Error>(()),
@@ -696,25 +829,22 @@ impl SshControl {
             }
         })
         .await
-        .context("timed out waiting for the SFTP subsystem")??;
+        .map_err(|_| anyhow::anyhow!("timed out waiting for the SFTP subsystem"))??;
         // Timed while the cache lock is held: a server that never answers
         // INIT must not block every later `sftp()` call on this connection.
-        let sftp = tokio::time::timeout(
-            Duration::from_secs(10),
-            SftpSession::new(channel.into_stream()),
-        )
-        .await
-        .context("timed out initializing SFTP")?
-        .context("failed to initialize SFTP")?;
+        let sftp = timeout_at(deadline, SftpSession::new(channel.into_stream()))
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out initializing SFTP"))?
+            .context("failed to initialize SFTP")?;
         sftp.set_timeout(30);
         let sftp = Arc::new(sftp);
-        *cached = Some((sftp.clone(), permit));
+        *cached = Some((sftp.clone(), lease));
         Ok(sftp)
     }
 
     /// Disconnect and drop every cached channel, including the SFTP subsystem
-    /// and its reserved permit. Cloning `SshControl` after this opens nothing:
-    /// `open_session` reports that the connection is closed.
+    /// and its reserved lease. Cloning `SshControl` after this opens nothing:
+    /// `open_session_at` reports that the connection is closed.
     pub async fn shutdown(&self) {
         // Released before the connection closes so the channel count goes to
         // zero and the server sees a clean teardown.
@@ -726,6 +856,91 @@ impl SshControl {
                 .await;
         }
     }
+}
+
+async fn request_shell_pty(
+    channel: &Channel<russh::client::Msg>,
+    config: &SshConfig,
+    deadline: Instant,
+) -> anyhow::Result<()> {
+    timeout_at(
+        deadline,
+        channel.request_pty(
+            true,
+            "xterm-256color",
+            config.cols.max(2) as u32,
+            config.rows.max(1) as u32,
+            0,
+            0,
+            &[],
+        ),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("server did not answer the PTY request"))?
+    .context("server rejected the PTY request")
+}
+
+async fn read_shell_anchor(
+    channel: &mut Channel<russh::client::Msg>,
+    marker_start: &[u8],
+    deadline: Instant,
+) -> anyhow::Result<(ShellAnchor, Vec<u8>)> {
+    let mut output = Vec::new();
+    loop {
+        let message = timeout_at(deadline, channel.wait())
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out waiting for the shell PID anchor"))?;
+        match message {
+            Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                output.extend_from_slice(&data);
+                if let Some((pid, visible)) = take_shell_anchor(&output, marker_start)? {
+                    return Ok((ShellAnchor { pid }, visible));
+                }
+                if output.len() > ANCHOR_SCAN_LIMIT {
+                    bail!("shell output exceeded the PID-anchor scan limit");
+                }
+            }
+            Some(ChannelMsg::Success) => {}
+            Some(ChannelMsg::Failure) => bail!("server rejected the shell PID-anchor command"),
+            Some(ChannelMsg::Close) | None => {
+                bail!("shell channel closed before reporting its PID anchor")
+            }
+            _ => {}
+        }
+    }
+}
+
+fn take_shell_anchor(output: &[u8], marker_start: &[u8]) -> anyhow::Result<Option<(u32, Vec<u8>)>> {
+    let mut search_from = 0;
+    while let Some(relative) = output[search_from..]
+        .windows(marker_start.len())
+        .position(|window| window == marker_start)
+    {
+        let start = search_from + relative;
+        let value_start = start + marker_start.len();
+        let Some(end_offset) = output[value_start..]
+            .iter()
+            .position(|byte| *byte == b'\x1f')
+        else {
+            return Ok(None);
+        };
+        let end = value_start + end_offset;
+        let value = &output[value_start..end];
+        if !value.is_empty() && value.iter().all(u8::is_ascii_digit) {
+            let pid = std::str::from_utf8(value)
+                .context("shell PID anchor was not UTF-8")?
+                .parse::<u32>()
+                .context("shell PID anchor was not a PID")?;
+            let mut visible = Vec::with_capacity(output.len() - (end + 1 - start));
+            visible.extend_from_slice(&output[..start]);
+            visible.extend_from_slice(&output[end + 1..]);
+            return Ok(Some((pid, visible)));
+        }
+        // A PTY can echo the wrapper command before it runs. That echo contains
+        // the same random prefix but no PID; continue to the real marker.
+        search_from = value_start;
+    }
+    Ok(None)
 }
 
 #[derive(Default, Clone, Debug)]
@@ -949,10 +1164,14 @@ async fn run_channel(
     mut channel: Channel<russh::client::Msg>,
     mut peer: cob_session::StreamPeer,
     label: String,
+    initial_output: Vec<u8>,
 ) {
     // A separate feed handle lets the pump await a full queue without blocking
     // a runtime worker; `commands` stays owned by this task.
     let feed = peer.feed_handle();
+    if !initial_output.is_empty() {
+        feed.send(cob_session::Feed::Bytes(initial_output)).await;
+    }
     let mut received_output = false;
     loop {
         tokio::select! {
@@ -1101,6 +1320,85 @@ mod tests {
         assert!(!output.push_stdout(b"hello", 3));
         assert_eq!(output.stdout.len(), 3);
         assert!(!output.push_stdout(b"more", 3));
+    }
+
+    #[tokio::test]
+    async fn channel_budget_reserves_control_capacity_under_long_lived_load() {
+        let budget = ChannelBudget::new();
+        let mut leases = Vec::new();
+        for _ in 0..SHELL_CHANNEL_BUDGET {
+            leases.push(
+                budget
+                    .acquire(
+                        ChannelKind::Shell,
+                        Instant::now() + Duration::from_millis(100),
+                    )
+                    .await
+                    .expect("shell slot"),
+            );
+        }
+        leases.push(
+            budget
+                .acquire(
+                    ChannelKind::Sftp,
+                    Instant::now() + Duration::from_millis(100),
+                )
+                .await
+                .expect("SFTP slot"),
+        );
+        for _ in 0..3 {
+            leases.push(
+                budget
+                    .acquire(
+                        ChannelKind::Control,
+                        Instant::now() + Duration::from_millis(100),
+                    )
+                    .await
+                    .expect("reserved control slot"),
+            );
+        }
+
+        let shell_error = budget
+            .acquire(
+                ChannelKind::Shell,
+                Instant::now() + Duration::from_millis(20),
+            )
+            .await
+            .err()
+            .expect("the shell cap must reject a seventh shell");
+        assert!(format!("{shell_error:#}").contains("channel budget exhausted"));
+        let control_error = budget
+            .acquire(
+                ChannelKind::Control,
+                Instant::now() + Duration::from_millis(20),
+            )
+            .await
+            .err()
+            .expect("the total cap must bound control traffic");
+        assert!(format!("{control_error:#}").contains("channel budget exhausted"));
+
+        leases.pop();
+        let _control = budget
+            .acquire(
+                ChannelKind::Control,
+                Instant::now() + Duration::from_millis(100),
+            )
+            .await
+            .expect("released control capacity becomes available");
+    }
+
+    #[test]
+    fn shell_anchor_marker_is_removed_without_dropping_surrounding_output() {
+        let marker = b"\x1eCOBDECK_SHELL_ANCHOR:token:";
+        let output = b"command COBDECK_SHELL_ANCHOR:token:%s\\037\r\n\
+                       before\r\n\x1eCOBDECK_SHELL_ANCHOR:token:4321\x1fafter\r\n";
+        let (pid, visible) = take_shell_anchor(output, marker)
+            .expect("anchor scan")
+            .expect("anchor marker");
+        assert_eq!(pid, 4321);
+        assert!(visible.starts_with(b"command "));
+        assert!(visible.ends_with(b"before\r\nafter\r\n"));
+        assert!(!visible.windows(marker.len()).any(|window| window == marker));
     }
 
     /// Trusting an unknown host must not fail just because the key cannot be

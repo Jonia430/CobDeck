@@ -99,7 +99,7 @@ async fn probe_reads_the_real_remote_process_tree() {
     // not Unavailable.
     let baseline = session
         .control
-        .probe_agent(&registry, timeout, 512 * 1024)
+        .probe_agent(session.anchor.as_ref(), &registry, timeout, 512 * 1024)
         .await;
     eprintln!("baseline probe: {baseline:?}");
     assert!(
@@ -117,7 +117,7 @@ async fn probe_reads_the_real_remote_process_tree() {
     while Instant::now() < deadline {
         match session
             .control
-            .probe_agent(&registry, timeout, 512 * 1024)
+            .probe_agent(session.anchor.as_ref(), &registry, timeout, 512 * 1024)
             .await
         {
             ProcessProbe::Snapshot(Some(found_agent)) => {
@@ -150,7 +150,7 @@ async fn probe_reads_the_real_remote_process_tree() {
         if matches!(
             session
                 .control
-                .probe_agent(&registry, timeout, 512 * 1024)
+                .probe_agent(session.anchor.as_ref(), &registry, timeout, 512 * 1024)
                 .await,
             ProcessProbe::Snapshot(None)
         ) {

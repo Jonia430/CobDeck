@@ -27,8 +27,10 @@ pub use discover::{
 };
 pub use process::{
     PS_COMMAND, ProcessEntry, ProcessMatch, ProcessMatchKind, ProcessObservation, ProcessProbe,
-    ProcessTerminal, descendant_pids, identify_agent, identify_agent_from_ps,
-    interactive_shell_pid_from_ps, needs_command_line, observe_processes_from_ps,
+    ProcessTerminal, descendant_pids, identify_agent, identify_agent_for_anchor_from_ps,
+    identify_agent_from_ps, interactive_shell_pid_for_anchor_from_ps,
+    interactive_shell_pid_from_ps, needs_command_line, observe_processes_for_anchor_from_ps,
+    observe_processes_from_ps,
 };
 pub use recognition::recognize_command;
 pub use status::{

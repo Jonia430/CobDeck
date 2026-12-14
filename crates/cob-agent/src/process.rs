@@ -277,6 +277,43 @@ pub fn observe_processes_from_ps(
     })
 }
 
+/// Attribute an agent using a pane-owned shell PID captured when the shell was
+/// opened. Shared SSH connections have several login shells below one sshd, so
+/// walking to the connection root would mix panes.
+pub fn identify_agent_for_anchor_from_ps(
+    output: &str,
+    anchor_pid: u32,
+    registry: &[RegistryAgent],
+) -> ProcessProbe {
+    let Some((_, processes)) = anchored_processes(output, anchor_pid) else {
+        return ProcessProbe::Unavailable;
+    };
+    ProcessProbe::Snapshot(identify_agent(anchor_pid, &processes, registry))
+}
+
+/// Read the agent, live process count and interactive-shell cwd for one
+/// anchored pane. A missing or non-shell anchor is unavailable rather than
+/// evidence that the pane is idle.
+pub fn observe_processes_for_anchor_from_ps(
+    output: &str,
+    anchor_pid: u32,
+    registry: &[RegistryAgent],
+) -> Option<ProcessObservation> {
+    let (_, processes) = anchored_processes(output, anchor_pid)?;
+    let interactive_shell = interactive_shell_for_anchor(anchor_pid, &processes)?;
+    Some(ProcessObservation {
+        agent: identify_agent(anchor_pid, &processes, registry),
+        running_processes: Some(descendant_pids(interactive_shell, &processes).len()),
+        shell_pid: Some(interactive_shell),
+    })
+}
+
+/// PID selected for cwd lookup when the caller already knows the pane anchor.
+pub fn interactive_shell_pid_for_anchor_from_ps(output: &str, anchor_pid: u32) -> Option<u32> {
+    let (_, processes) = anchored_processes(output, anchor_pid)?;
+    interactive_shell_for_anchor(anchor_pid, &processes)
+}
+
 /// PID of the pane's interactive shell, read from the same snapshot as
 /// [`identify_agent_from_ps`]. Used to ask the kernel for the shell's current
 /// directory before a split or quick-open.
@@ -308,6 +345,23 @@ pub fn interactive_shell_pid_from_ps(output: &str) -> Option<u32> {
 fn interactive_shell_pid(root: u32, probe_branch: u32, processes: &[ProcessEntry]) -> Option<u32> {
     foreground_interactive_shell(root, probe_branch, processes)
         .or_else(|| legacy_interactive_shell(root, probe_branch, processes))
+}
+
+fn anchored_processes(output: &str, anchor_pid: u32) -> Option<(u32, Vec<ProcessEntry>)> {
+    let (probe_pid, processes) = parse_probe(output)?;
+    let anchor = processes.iter().find(|entry| entry.pid == anchor_pid)?;
+    is_shell_process(anchor).then_some((probe_pid, processes))
+}
+
+fn interactive_shell_for_anchor(anchor_pid: u32, processes: &[ProcessEntry]) -> Option<u32> {
+    let anchor = processes.iter().find(|entry| entry.pid == anchor_pid)?;
+    if !is_shell_process(anchor) {
+        return None;
+    }
+    // The probe shell belongs to another branch, so zero excludes nothing from
+    // the anchored pane. A direct shell can itself be the answer when it has no
+    // terminal child (the idle-prompt case).
+    interactive_shell_pid(anchor_pid, 0, processes).or(Some(anchor_pid))
 }
 
 /// Select the shell from the terminal's foreground process group. `None` when
@@ -1103,6 +1157,61 @@ mod tests {
             "claude",
             "an unreadable process count must not drop agent attribution"
         );
+    }
+
+    #[test]
+    fn anchored_observations_do_not_mix_two_panes_on_one_connection() {
+        let output = format!(
+            "990\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@notty\n\
+             901 900 -bash\n\
+             930 901 /usr/local/bin/claude\n\
+             902 900 -zsh\n\
+             940 902 /usr/local/bin/codex\n\
+             990 900 sh -c echo $$; ps\n"
+        );
+        let first =
+            observe_processes_for_anchor_from_ps(&output, 901, &registry()).expect("first pane");
+        let second =
+            observe_processes_for_anchor_from_ps(&output, 902, &registry()).expect("second pane");
+
+        assert_eq!(
+            first.agent.as_ref().map(|found| found.agent.id.as_str()),
+            Some("claude")
+        );
+        assert_eq!(
+            second.agent.as_ref().map(|found| found.agent.id.as_str()),
+            Some("codex")
+        );
+        assert_eq!(first.running_processes, Some(1));
+        assert_eq!(second.running_processes, Some(1));
+        assert_eq!(first.shell_pid, Some(901));
+        assert_eq!(second.shell_pid, Some(902));
+        assert_eq!(
+            interactive_shell_pid_for_anchor_from_ps(&output, 901),
+            Some(901)
+        );
+        assert_eq!(
+            interactive_shell_pid_for_anchor_from_ps(&output, 902),
+            Some(902)
+        );
+    }
+
+    #[test]
+    fn anchored_observations_require_a_live_shell_anchor() {
+        let output = format!(
+            "990\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@notty\n\
+             901 900 -bash\n\
+             930 901 /usr/local/bin/claude\n\
+             990 900 sh -c echo $$; ps\n"
+        );
+        assert_eq!(
+            identify_agent_for_anchor_from_ps(&output, 999, &registry()),
+            ProcessProbe::Unavailable
+        );
+        assert!(observe_processes_for_anchor_from_ps(&output, 930, &registry()).is_none());
+        assert!(interactive_shell_pid_for_anchor_from_ps(&output, 999).is_none());
     }
 
     fn parse_remote(output: &str) -> Vec<ProcessEntry> {

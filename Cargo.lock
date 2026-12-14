@@ -1297,6 +1297,7 @@ dependencies = [
  "russh-sftp",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 # e904c22 SSH 重连修复评审（2026-12-14）
 
 > 评审对象：`e904c22 fix(remote): restore SSH workspaces after reconnect`
-> 状态：**修复本身已复测通过；下列问题待处理**（多数来自同一次提交把
+> 状态：**P0-1 / P0-2 已修复；P0-3、P1、P2 待处理**（问题来自同一次提交把
 > “每个 pane 一条 SSH 连接”改成“每个远程窗口一条共享连接”）。
 > 关联方案：[SSH-CONNECTION-REUSE.md](SSH-CONNECTION-REUSE.md)。该方案把
 > “共享 transport + PID 锚点探针 + 断线状态机”作为一个整体；本次提交只落地了
@@ -29,7 +29,7 @@
 
 ## 2. 待处理问题
 
-### P0-1 共享连接后，Agent / cwd / 运行进程探针会跨 pane 串号
+### P0-1 共享连接后，Agent / cwd / 运行进程探针会跨 pane 串号（已修复）
 
 提交把每个 pane 的 shell 挂到了同一个 `SshControl` 上
 （`terminal_pane.rs:520` 每 pane 的 `spawn_remote_agent_watch` 使用共享 control），
@@ -59,7 +59,12 @@
 pane 的 shell PID 归属）；在锚点落地前，要么回退为每 pane 独立连接，要么对
 共享连接上的探针返回 `Unavailable`（宁可不显示，也不要串号）。
 
-### P0-2 6 个 channel 的配额被长生命周期 shell/SFTP 占满，控制类操作会被饿死
+修复记录（2026-12-14）：`open_shell` 通过随机 token exec 包装捕获登录 shell PID，
+标记字节在进入终端流前剥离；`SshControl` 的探针接口必须携带 anchor，只扫描该 shell
+子树。marker 失败时回退 `request_shell` 且 anchor 为空，共享连接探针返回
+`Unavailable`。合成 E2E 已覆盖一条连接上两个 shell、两个 Agent、不同 cwd/count 互不串。
+
+### P0-2 6 个 channel 的配额被长生命周期 shell/SFTP 占满，控制类操作会被饿死（已修复）
 
 背景：`SshControl::channels = Semaphore::new(6)`（`crates/cob-ssh/src/lib.rs:333`），
 改动前每个连接各有一份配额；现在所有 pane 共用一份，而且：
@@ -80,6 +85,10 @@ pane 的 shell PID 归属）；在锚点落地前，要么回退为每 pane 独�
 
 建议方向：至少给控制类 channel 预留专用 permit（shell 池用更小的上限）；
 把 `open_session` 的 permit 获取也纳入超时，避免 UI 状态永久挂起。
+
+修复记录（2026-12-14）：通道预算改为总计 10、shell 6、SFTP 1；组合 lease
+同时持有分类和总 permit，始终为 exec/探针保留名额。permit 获取、通道打开和命令
+执行共享调用方 deadline，耗尽返回 `SSH channel budget exhausted ...`，不再无限等待。
 
 ### P0-3 共享 transport 自己断掉后，单 pane 的“重新连接”无法恢复
 
@@ -133,9 +142,9 @@ pane 的 shell PID 归属）；在锚点落地前，要么回退为每 pane 独�
 
 ## 4. 后续处理清单
 
-- [ ] P0-1：实现 PID 锚点探针（或暂时回退 `open_shell` 共享）；补 e2e：
+- [x] P0-1：实现 PID 锚点探针（或暂时回退 `open_shell` 共享）；补 e2e：
       “一条连接两个 pane、两个不同 agent 互不串、cwd 各自正确”。
-- [ ] P0-2：拆 channel 预算（shell / SFTP / 交互 exec / 探针分池或预留），
+- [x] P0-2：拆 channel 预算（shell / SFTP / 交互 exec / 探针分池或预留），
       并给 permit 获取加超时；验证 5–7 个 pane 时 FILES/GIT/徽标仍可用。
 - [ ] P0-3：断线后的主机级重连入口 + `host_connection` 感知
       `control.is_connected()`；真机验证拔网/服务端重启后的恢复。

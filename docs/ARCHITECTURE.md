@@ -155,7 +155,7 @@ UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉�
    - 未知 + `accept_unknown_host_key` → 优先追加到 `~/.ssh/known_hosts`；该文件不可写（只读 profile、杀毒软件/受控文件夹访问、沙箱、文件被占用）时改写 app 状态目录下的 fallback，下次连接直接命中；两个位置都失败时不阻断本次连接，而是记录 warning 并通过 `SshSession::warning` 显示；
    - 未知且未授权 → 拒绝，并给出 SHA256 指纹。
 2. 认证：password 或 private key（支持 passphrase；RSA 自动协商 hash）。OneKey 是应用层的可复用账号凭据；连接前解析成对应 username + password，`cob-ssh` 不感知 OneKey。
-3. `channel_open_session` → `request_pty("xterm-256color", cols, rows)` → `request_shell`。连接完成后不写入启动命令：shell 停在 sshd 给它的登录目录。只有 workspace 根与登录目录不同（恢复已有 workspace、新 tab、分屏目标目录）时，应用才向 PTY 写入一行带引号的 `cd`，让该 shell 进入对应目录；新主机的 `~` 工作区不写任何命令。
+3. `channel_open_session` → `request_pty("xterm-256color", cols, rows)` → 带随机 token 的 exec 包装：先输出 shell PID，再 `exec ${SHELL:-/bin/sh} -l`。`cob-ssh` 读取并剥离 PID 标记，把同一 PID 作为该 pane 的 `ShellAnchor`；exec 包装不可用时回退 `request_shell`，此时 anchor 为空且共享连接上的进程探针保持不可用。连接完成后不写入启动命令：shell 停在 sshd 给它的登录目录。只有 workspace 根与登录目录不同（恢复已有 workspace、新 tab、分屏目标目录）时，应用才向 PTY 写入一行带引号的 `cd`，让该 shell 进入对应目录；新主机的 `~` 工作区不写任何命令。
 4. `spawn_stream` 创建 session actor 和 `StreamPeer`。
 5. Tokio task 循环 `select!`：
    - `StreamCommand::Write` → `channel.data_bytes`；
@@ -171,10 +171,10 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 
 - 工作区根是远程绝对路径，列表和布局存到 `state.json` 同级的 `remote/<user>@<host>-<port>/`；
 - 窗口打开时优先复用该主机上次 active 的 workspace；主机还没有工作区时才用登录 shell 的 `pwd`（`~`）作为第一个 workspace，不自动弹选择器，只有该目录无法通过 SFTP 规范化时才回退到远程文件夹选择器。连接本身放进 `pending_remote_session`，填入该 workspace 保存布局的 active pane（新 workspace 则是第一个 tab），不额外建一条连接；workspace 根与登录目录不同时，这条 shell 会收到一行 `cd` 进入启动目录；
-- 远程 workspace 的 tab/分屏布局在启动或主机重连时重放：保存的 layout 直接安装，初始连接填一个 leaf，其余 leaf 各调用一次 `connect_session`（`RemoteInsert::Restore`）并先显示“连接中…”；tab 标题、分屏比例、active tab/pane 保留，pane 从保存的 cwd（没有则 workspace 根）启动。cwd 由远程 agent 的同一份进程探测顺带读取（`ProcessObservation::shell_pid` + `shell_cwd_for_pid`），写入 `SessionHandle::reported_cwd`，布局快照时存进 `layouts.json`。后台 workspace 保留布局和编辑器，重连时只丢弃旧连接的 pane，切回时由 `start_missing_remote_panes` 逐 leaf 重连；
-- 之后每个 tab/分屏各自调用 `connect_session`（复用窗口的 `SshConfig`，其中包含内存中的认证材料），因此仍然满足“一个连接只有一个登录 shell”，`probe_agent` 的 sshd 进程树不会被同一连接上的其他 shell 污染；
-- 新 tab 建立自己的 SSH 连接后进入 workspace 根；分屏先通过源 pane 的连接探测其交互 shell 的当前目录（`PS_COMMAND` 先取 `pgid,sid,tpgid,tty`，按终端的**前台进程组**向上找到用户正在输入的交互 shell——兼容 `csh -c csh` 这类登录包装壳和前台命令/管道；`ps` 不支持这些列时回退到树形规则；再 `readlink /proc/<pid>/cwd`，或 `lsof`/`pwdx`），探测与新连接并行，新连接随后进入探测目录；探测失败时回退到 workspace 根并提示。窗格标题栏的 **以此目录打开工作区** 复用同一探测和超时预算，并支持 sshd 与非 shell 登录包装进程之间的嵌套 shell；快速打开在探测失败时不回退到 workspace 根，而是显示错误，避免在 pane 已 `cd` 后误开 `~`；
-- `ensure_remote_workspace` 为活动 pane 建立 `RemoteFs` 并同步 FILES/GIT/Agent；窗口级 `control` 只用于远程目录选择器的 `list_remote_dirs` / `canonical_remote_dir`，避免新工作区首个 tab 尚未连上时选择器不可用；
+- 远程 workspace 的 tab/分屏布局在启动或主机重连时重放：保存的 layout 直接安装，初始连接填一个 leaf，其余 leaf 在同一个 `RemoteWindow.control` 上调用 `open_shell`（`RemoteInsert::Restore`）并先显示“连接中…”；tab 标题、分屏比例、active tab/pane 保留，pane 从保存的 cwd（没有则 workspace 根）启动。cwd 由该 pane 的 `ShellAnchor` 进程子树探测顺带读取（`ProcessObservation::shell_pid` + `shell_cwd_for_pid`），写入 `SessionHandle::reported_cwd`，布局快照时存进 `layouts.json`。后台 workspace 保留布局和编辑器，重连时只丢弃旧连接的 pane，切回时由 `start_missing_remote_panes` 逐 leaf 重连；
+- tab、分屏和 workspace 共享同一条认证连接，每个 shell 只占自己的 session channel，并携带独立 PID anchor。探针只扫描 anchor 子树，缺失或失效时返回不可用，不再把连接级 sshd 当成 pane；
+- 新 tab 在共享连接上打开 shell 后进入 workspace 根；分屏先通过源 pane 的 anchor 探测其交互 shell 的当前目录（`PS_COMMAND` 先取 `pgid,sid,tpgid,tty`，按终端的**前台进程组**向上找到用户正在输入的交互 shell——兼容 `csh -c csh` 这类登录包装壳和前台命令/管道；`ps` 不支持这些列时回退到树形规则；再 `readlink /proc/<pid>/cwd`，或 `lsof`/`pwdx`），探测与新 shell channel 并行，新 shell 随后进入探测目录；探测失败时回退到 workspace 根并提示。窗格标题栏的 **以此目录打开工作区** 复用同一探测和超时预算，并支持 sshd 与非 shell 登录包装进程之间的嵌套 shell；快速打开在探测失败时不回退到 workspace 根，而是显示错误，避免在 pane 已 `cd` 后误开 `~`；
+- `ensure_remote_workspace` 为活动 pane 建立 `RemoteFs` 并同步 FILES/GIT/Agent；窗口级 `control`、FILES/GIT/搜索和远程目录选择器共享该连接。通道预算总计 10 个，其中 shell 上限 6、SFTP 上限 1，剩余名额始终可用于 exec/探针；任何 permit 获取都受调用方 deadline 约束并返回明确错误；
 - 本地窗口恢复旧 `layouts.json` 时拒绝 `ssh` pane，防止重新出现本地/远程混用。
 
 **多主机窗口**（2026-11-18，`app/hosts.rs`）：
@@ -186,7 +186,7 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 - 「移到新窗口」不重连：`pop_out_host` 把整个 `HostSlot`（含 `SpaceRuntime`、`Entity<TerminalView>`、`SessionHandle`、编辑器缓冲和 undo）交给 `CobDeckApp::new_handover`。`PaneRuntime.subscription` 保存根实体对视图的订阅；交接时先 drop 旧订阅，新窗口对活动与后台工作区的每个 pane 重新 `subscribe_terminal_events`，再 `sync_pane_visibility` 并把 `next_id` 推到已搬走的 pane/tab/split id 之后。
 - 后台主机在窗口关闭时由 `write_stashed_host_backups` / `flush_stashed_hosts` 各自落盘，主题/字体变化通过 `apply_terminal_style` 同样推到后台主机的 pane。
 
-> 2026-11-16 已记录连接复用与断线重连方案，**尚未落地**：见 [SSH-CONNECTION-REUSE.md](SSH-CONNECTION-REUSE.md)。上面“每个 tab/分屏各自建连接”是当前实现，方案落地后本节要一起改写。
+> 2026-12-14 已落地共享 transport、shell PID anchor 和分池通道预算；断线状态机仍未完整实现，见 [SSH-CONNECTION-REUSE.md](SSH-CONNECTION-REUSE.md) 与 [SSH 重连评审](CODE-REVIEW-2026-12-14-SSH-RECONNECT.md)。
 
 > 2026-11-26 记录了更长期的持久会话方向，**尚未实现**：见
 > [SESSION-SERVER.md](SESSION-SERVER.md)。它把 PTY/VT 权威、固定逻辑尺寸、
