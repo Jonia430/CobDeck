@@ -1415,6 +1415,20 @@ impl TerminalView {
             meta: keystroke.modifiers.platform,
         };
 
+        // Shift+Insert is the classic terminal paste chord and is not
+        // configurable, so it works next to whatever Settings assigns.
+        if keystroke.key == "insert"
+            && mods.shift
+            && !mods.ctrl
+            && !mods.alt
+            && !mods.meta
+            && !(self.search_open && self.search_is_focused(window, cx))
+        {
+            self.paste_clipboard(cx);
+            cx.stop_propagation();
+            return;
+        }
+
         // While the search field has focus it owns editing keys (arrows,
         // Backspace, clipboard) and text input. Only the keys it leaves
         // unhandled reach this point; none of them go to the shell.

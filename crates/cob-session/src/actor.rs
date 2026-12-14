@@ -155,6 +155,8 @@ pub struct SessionHandle {
     /// prompt writes it because `cd` never updates that process's cwd;
     /// cmd.exe and POSIX shells leave it `None` and use the process cwd.
     reported_cwd: Arc<Mutex<Option<PathBuf>>>,
+    /// Interactive shell name learned from a remote process probe (`bash`).
+    shell_name: Mutex<Option<String>>,
     search: Arc<Mutex<SearchSnapshot>>,
     /// Updated by the local process watcher or the SSH process probe. Kept
     /// separate from `SessionMeta` because activity changes every poll while
@@ -252,6 +254,16 @@ impl SessionHandle {
     /// same slot when a shell reports its directory itself.
     pub fn report_cwd(&self, path: PathBuf) {
         *self.reported_cwd.lock() = Some(path);
+    }
+
+    /// Record the interactive shell's executable name learned out of band.
+    pub fn report_shell_name(&self, name: String) {
+        *self.shell_name.lock() = Some(name);
+    }
+
+    /// Shell name reported by [`Self::report_shell_name`], if any.
+    pub fn shell_name(&self) -> Option<String> {
+        self.shell_name.lock().clone()
     }
 
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
@@ -966,6 +978,7 @@ fn spawn_actor(
         events: SessionEvents(events_rx),
         meta,
         reported_cwd,
+        shell_name: Mutex::new(None),
         search,
         process_activity: Arc::new(std::sync::Mutex::new(ProcessActivity::default())),
         cmd: cmd_tx,

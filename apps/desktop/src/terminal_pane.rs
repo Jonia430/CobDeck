@@ -184,7 +184,7 @@ impl TerminalPane {
             start_dir,
             control,
         };
-        let base_title = SharedString::from(config.label());
+        let base_title = SharedString::from("ssh");
         let (task, cancel) = Self::start_remote(&pane_id, &transport, palette, 1, cx);
         Self {
             pane_id,
@@ -234,7 +234,7 @@ impl TerminalPane {
         let handle = Arc::new(session.terminal);
         handle.set_palette(palette);
         Self::spawn_remote_agent_watch(handle.clone(), control.clone(), anchor);
-        let base_title = SharedString::from(handle.label().to_string());
+        let base_title = SharedString::from("ssh");
         if let Some(dir) = start_dir.as_deref().filter(|dir| dir.starts_with('/')) {
             handle.write_text(format!("cd -- {}\r", cob_session::posix_quote(dir)));
         }
@@ -506,7 +506,7 @@ impl TerminalPane {
         Self::spawn_remote_agent_watch(handle.clone(), control, anchor);
         self.palette = palette;
         self.session = Some(handle.clone());
-        self.base_title = SharedString::from(handle.label().to_string());
+        self.base_title = SharedString::from("ssh");
         self.connect_error = None;
         self.exit = None;
         self.remote_reconnect.reset();
@@ -596,12 +596,16 @@ impl TerminalPane {
                         announced = None;
                         handle.set_agent_from_process(None);
                     }
-                    if let Some(shell) = observation.shell_identity.as_ref()
-                        && let Some(cwd) = control
+                    if let Some(shell) = observation.shell_identity.as_ref() {
+                        if !shell.name.is_empty() {
+                            handle.report_shell_name(shell.name.clone());
+                        }
+                        if let Some(cwd) = control
                             .shell_cwd_for_pid(shell, Duration::from_secs(4), 4096)
                             .await
-                    {
-                        handle.report_cwd(PathBuf::from(cwd));
+                        {
+                            handle.report_cwd(PathBuf::from(cwd));
+                        }
                     }
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -610,7 +614,14 @@ impl TerminalPane {
     }
 
     pub fn title(&self) -> SharedString {
-        resolved_title(self.custom_title.as_ref(), &self.base_title)
+        let remote_shell = match (&self.transport, &self.session) {
+            (Transport::Remote { .. }, Some(session)) => session.shell_name(),
+            _ => None,
+        };
+        match remote_shell {
+            Some(name) => resolved_title(self.custom_title.as_ref(), &SharedString::from(name)),
+            None => resolved_title(self.custom_title.as_ref(), &self.base_title),
+        }
     }
 
     pub fn line_timestamps(&self) -> bool {

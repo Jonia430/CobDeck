@@ -116,6 +116,8 @@ pub struct ProcessObservation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellObservation {
     pub pid: u32,
+    /// Executable name without a path or login-shell dash, e.g. `bash`.
+    pub name: String,
     pub started_at: String,
     pub session: u32,
     pub tty: String,
@@ -430,8 +432,16 @@ fn interactive_shell_for_anchor(anchor_pid: u32, processes: &[ProcessEntry]) -> 
 fn shell_observation(pid: u32, processes: &[ProcessEntry]) -> Option<ShellObservation> {
     let entry = processes.iter().find(|entry| entry.pid == pid)?;
     let terminal = entry.terminal.as_ref()?;
+    let name = entry
+        .name
+        .rsplit('/')
+        .next()
+        .unwrap_or(&entry.name)
+        .trim_start_matches('-')
+        .to_string();
     Some(ShellObservation {
         pid,
+        name,
         started_at: entry.started_at.clone()?,
         session: terminal.session,
         tty: terminal.tty.clone(),

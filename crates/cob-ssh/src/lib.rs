@@ -2207,6 +2207,7 @@ mod tests {
     fn shell_cwd_requires_matching_identity_before_and_after_read() {
         let shell = ShellObservation {
             pid: 4321,
+            name: "bash".to_string(),
             started_at: "Sun Dec 14 14:02:17 2026".to_string(),
             session: 4321,
             tty: "pts/1".to_string(),
