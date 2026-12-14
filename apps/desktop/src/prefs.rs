@@ -376,8 +376,8 @@ struct PersistedPrefs {
     #[serde(default)]
     shortcuts: BTreeMap<String, String>,
     /// Whether a working agent's status dot pulses.
-    #[serde(default = "default_true")]
-    status_motion: bool,
+    #[serde(default)]
+    status_motion: StatusMotionMode,
     /// Whether a turn that finishes in a background tab raises a notification.
     #[serde(default = "default_true")]
     agent_notifications: bool,
@@ -459,6 +459,41 @@ fn default_true() -> bool {
     true
 }
 
+/// Whether a working agent's status dot pulses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusMotionMode {
+    /// Pulse unless the system "show animations" setting is off.
+    #[default]
+    System,
+    /// Pulse regardless of the system setting.
+    Always,
+    /// Keep the dot steady.
+    Off,
+}
+
+impl<'de> Deserialize<'de> for StatusMotionMode {
+    /// Accepts the mode names and the 1.0 boolean, where `true` meant
+    /// "follow the system" and `false` meant off.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Flag(bool),
+            Name(String),
+        }
+        Ok(match Raw::deserialize(deserializer)? {
+            Raw::Flag(true) => Self::System,
+            Raw::Flag(false) => Self::Off,
+            Raw::Name(name) => match name.as_str() {
+                "always" => Self::Always,
+                "off" => Self::Off,
+                _ => Self::System,
+            },
+        })
+    }
+}
+
 impl Default for PersistedPrefs {
     fn default() -> Self {
         Self {
@@ -480,7 +515,7 @@ impl Default for PersistedPrefs {
             default_terminal_line_timestamps: false,
             terminal_title_buttons: default_terminal_title_buttons(),
             shortcuts: default_shortcuts(),
-            status_motion: true,
+            status_motion: StatusMotionMode::System,
             agent_notifications: true,
             remember_ssh_sessions: true,
             multi_host_window: true,
@@ -529,7 +564,7 @@ pub struct Prefs {
     /// Configurable terminal chords keyed by the 0.1 action names.
     pub shortcuts: BTreeMap<String, String>,
     /// Whether a working agent's status dot pulses.
-    pub status_motion: bool,
+    pub status_motion: StatusMotionMode,
     /// Whether a turn that finishes in a background tab raises a notification.
     pub agent_notifications: bool,
     /// Whether a successful SSH login is remembered for the next launch.
@@ -572,7 +607,7 @@ impl Default for Prefs {
             default_terminal_line_timestamps: false,
             terminal_title_buttons: default_terminal_title_buttons(),
             shortcuts: default_shortcuts(),
-            status_motion: true,
+            status_motion: StatusMotionMode::System,
             agent_notifications: true,
             remember_ssh_sessions: true,
             multi_host_window: true,
@@ -1064,6 +1099,22 @@ pub fn apply_theme(prefs: &Prefs, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_motion_reads_the_old_boolean_and_round_trips_modes() {
+        let parse = |json: &str| serde_json::from_str::<StatusMotionMode>(json).unwrap();
+        assert_eq!(parse("true"), StatusMotionMode::System);
+        assert_eq!(parse("false"), StatusMotionMode::Off);
+        for mode in [
+            StatusMotionMode::System,
+            StatusMotionMode::Always,
+            StatusMotionMode::Off,
+        ] {
+            assert_eq!(parse(&serde_json::to_string(&mode).unwrap()), mode);
+        }
+        let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(persisted.status_motion, StatusMotionMode::System);
+    }
 
     #[test]
     fn shortcut_reset_groups_leave_the_other_group_customized() {

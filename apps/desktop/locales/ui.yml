@@ -562,9 +562,9 @@ _version: 2
 "工作中":
   en: "Working"
   zh-CN: "工作中"
-"工作中的 Agent 状态点脉动；关闭后保持静止":
-  en: "The working agent's status dot pulses; off keeps it still"
-  zh-CN: "工作中的 Agent 状态点脉动；关闭后保持静止"
+"工作中的 Agent 状态点脉动":
+  en: "The working agent's status dot pulses"
+  zh-CN: "工作中的 Agent 状态点脉动"
 "工作区":
   en: "Workspace"
   zh-CN: "工作区"
@@ -1681,3 +1681,9 @@ _version: 2
 "为 Agent CLI 打造的终端工作台——一个窗口管理多个工作区，支持 Agent 状态跟踪、终端分屏、文件与 Git 管理，并可切换到 SSH 模式连接多台远程主机。":
   en: "A terminal workbench built for Agent CLIs. Manage multiple workspaces in one window, track agent status, split terminals, handle files and Git, and switch to SSH mode to connect to multiple remote hosts."
   zh-CN: "为 Agent CLI 打造的终端工作台——一个窗口管理多个工作区，支持 Agent 状态跟踪、终端分屏、文件与 Git 管理，并可切换到 SSH 模式连接多台远程主机。"
+"跟随系统":
+  en: "Follow system"
+  zh-CN: "跟随系统"
+"始终开启":
+  en: "Always on"
+  zh-CN: "始终开启"

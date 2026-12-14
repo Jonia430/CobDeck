@@ -92,7 +92,7 @@ use crate::tool_panel::{
 use crate::ui::agent_icon::{
     agent_icon as agent_identity_icon, session_icon as session_identity_icon,
 };
-use crate::ui::motion::{StatusMotion, reduced_motion, software_renderer};
+use crate::ui::motion::{StatusMotion, software_renderer, status_motion_permitted};
 use crate::ui::password_toggle::PasswordToggle;
 use crate::ui::status::{self, Flags, Indicator, StatusTone};
 use crate::ui::status_mark::{StatusMarkSpec, StatusMarkView};
@@ -12482,7 +12482,7 @@ impl DeckApp {
     }
 
     fn status_motion_enabled(&self, cx: &App) -> bool {
-        cx.global::<Prefs>().status_motion && !reduced_motion() && !self.motion_degraded
+        status_motion_permitted(cx.global::<Prefs>().status_motion) && !self.motion_degraded
     }
 
     fn indicator_for<'a>(&self, panes: impl Iterator<Item = &'a PaneItem>, cx: &App) -> Flags {
@@ -16332,6 +16332,28 @@ fn terminal_middle_click_id(action: prefs::TerminalMiddleClickAction) -> &'stati
     }
 }
 
+fn status_motion_options() -> Vec<(SharedString, SharedString)> {
+    vec![
+        (
+            SharedString::from("system"),
+            SharedString::from(tr("跟随系统")),
+        ),
+        (
+            SharedString::from("always"),
+            SharedString::from(tr("始终开启")),
+        ),
+        (SharedString::from("off"), SharedString::from(tr("关闭"))),
+    ]
+}
+
+fn status_motion_id(mode: prefs::StatusMotionMode) -> &'static str {
+    match mode {
+        prefs::StatusMotionMode::System => "system",
+        prefs::StatusMotionMode::Always => "always",
+        prefs::StatusMotionMode::Off => "off",
+    }
+}
+
 fn auto_save_id(mode: prefs::AutoSaveMode) -> &'static str {
     match mode {
         prefs::AutoSaveMode::Off => "off",
@@ -16778,14 +16800,24 @@ fn settings_view(
                     SettingGroup::new().items([
                         SettingItem::new(
                             tr("状态动效"),
-                            SettingField::switch(
-                                |cx| cx.global::<Prefs>().status_motion,
+                            SettingField::dropdown(
+                                status_motion_options(),
+                                |cx| {
+                                    SharedString::from(status_motion_id(
+                                        cx.global::<Prefs>().status_motion,
+                                    ))
+                                },
                                 |value, cx| {
-                                    prefs::update(cx, |prefs| prefs.status_motion = value);
+                                    let mode = match value.as_ref() {
+                                        "always" => prefs::StatusMotionMode::Always,
+                                        "off" => prefs::StatusMotionMode::Off,
+                                        _ => prefs::StatusMotionMode::System,
+                                    };
+                                    prefs::update(cx, |prefs| prefs.status_motion = mode);
                                 },
                             ),
                         )
-                        .description(tr("工作中的 Agent 状态点脉动；关闭后保持静止")),
+                        .description(tr("工作中的 Agent 状态点脉动")),
                         SettingItem::new(
                             tr("完成通知"),
                             SettingField::switch(

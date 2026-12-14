@@ -52,7 +52,7 @@ EXE 同目录的 `.cobdeck`；仓库构建默认是 `target\debug\.cobdeck`。
 | 帧预算 | 根渲染构造耗时按 300 帧统计 P95，超过 8 ms 自动关闭状态点脉动（进程级粘滞）；`COBDECK_FRAME_BUDGET=1` + `RUST_LOG=cobdeck=debug` 输出滚动统计，`COBDECK_FRAME_TRACE=1` 每帧一行 |
 | 布局持久化 | `layouts.json` 按工作区保存 tab、分屏、比例、活动 pane、终端 cwd、编辑器路径和 Dock 宽度/可见性；损坏布局回退为空布局，不影响 `workspaces.json` |
 | Agent 状态 | 复用 0.x 的 `cob-agent`/`cob-session` 进程探测与 `finished_unread`；标签状态点（红阻塞 > 绿完成未读 > 黄工作脉动 > 灰安静）、后台完成通知、访问工作区即已读；隐藏 pane 不再构建帧；远程 pane 通过自身 SSH 控制通道探测远端进程、Agent 版本与 shell cwd |
-| 状态动效 | 900 ms/80 ms 脉动；`COBDECK_FORCE_SOFTWARE` 降到 150 ms 采样；`COBDECK_REDUCE_MOTION` 或设置开关完全关闭；状态点是独立实体，脉动只重绘点 |
+| 状态动效 | 900 ms/80 ms 脉动；`COBDECK_FORCE_SOFTWARE` 降到 150 ms 采样；设置分跟随系统 / 始终开启 / 关闭：`COBDECK_REDUCE_MOTION` 总是关闭，Windows“显示动画”只约束“跟随系统”，“始终开启”在关闭系统动画的 Windows Server 上仍脉动；状态点是独立实体，脉动只重绘点 |
 | 标题栏 | ELY 风格：左侧品牌与路径；右侧命令面板、左侧栏开关、右侧栏开关、设置，再往右是系统窗口按钮；主题只在设置中切换；标签行的末尾保留新建终端 `+` |
 | 右键菜单 | 侧栏头部 `+` 下拉与侧栏空白处右键：新建工作区、新建分组、打开本地窗口、连接 SSH；主机行右键还提供打开本地窗口、断开、关闭全部与移动到新窗口；标签栏右键：新建终端、重命名、关闭标签、关闭左侧、关闭右侧、全部关闭、关闭所有文件（保留终端） |
 | 快捷键 | `Ctrl+Shift+P` 命令面板、`Ctrl+Shift+T` 新标签、`Ctrl+Shift+W` 关标签、`Ctrl+Shift+E` 右侧面板、`Ctrl+Shift+B` 侧栏、`Ctrl+,` 设置、`Ctrl+Shift+R` 刷新；`Ctrl+Shift+→/↓` 向右/向下分屏、`Ctrl+Shift+X` 关窗格、`Ctrl+Shift+M` 最大化/还原窗格、`Ctrl+Shift+O` 打开终端目录工作区、`Ctrl+Alt+Tab` 切换窗格 |
@@ -156,7 +156,7 @@ crates/cob-term-gpui
 - **纯规则单测**：`src/ui/status.rs` 覆盖 idle 无未读、完成未读绿色常亮、working 脉动、thinking 常亮、attention 压过 working、完成压过 working、无 agent 全退出为红、工作区无 agent 不显示点；`src/ui/motion.rs` 覆盖脉动采样周期与软件渲染降级。
 - **状态面**：标签栏每个标签一个状态点、侧栏工作区行使用同一实体点（状态点实体只有脉动时重绘自身，缺实体时静态颜色兜底）。
 - **完成未读/通知**：访问工作区对该工作区的终端 `mark_seen`；可见 pane 在 `on_wake` 与可见性同步中确认；后台完成发通知，可见 pane 不发。
-- **降级**：`COBDECK_REDUCE_MOTION`、Windows“显示动画”开关或设置里的“状态动效”关闭脉动；`COBDECK_FORCE_SOFTWARE` 用 150 ms 采样；隐藏 pane 通过 `SessionHandle::set_visible(false)` 停止构建帧。
+- **降级**：`COBDECK_REDUCE_MOTION` 总是关闭脉动；Windows“显示动画”只约束“跟随系统”模式，设置里选“始终开启”则忽略系统开关，“关闭”保持静止；`COBDECK_FORCE_SOFTWARE` 用 150 ms 采样；隐藏 pane 通过 `SessionHandle::set_visible(false)` 停止构建帧。
 - **设置**：新增代码字号、状态动效、完成通知，均写入 `prefs.json`；命令面板新增两个开关命令。
 - **右键菜单**：标签栏右键菜单（新建/关闭标签、向右/向下分屏）。
 

@@ -13,6 +13,8 @@ use std::time::Duration;
 
 use gpui_kit::ease_in_out;
 
+use crate::prefs::StatusMotionMode;
+
 /// How a status dot moves. Independent of what it looks like.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StatusMotion {
@@ -95,18 +97,30 @@ impl StatusPhase {
     pub const SETTLED: Self = Self { opacity: 1.0 };
 }
 
-/// Whether the user or the operating system asked for less motion.
+/// Whether a working dot may pulse under the user's status-motion mode.
 ///
-/// The 1.0 shell reads the shared `COBDECK_REDUCE_MOTION` switch and the
-/// Windows "show animations" setting; its status dots are the only ambient
-/// motion, so there is no theme animation spec to consult. Read once: the OS
-/// switch changes only through the System settings page, and a restart is an
-/// acceptable way to pick it up.
-pub fn reduced_motion() -> bool {
-    static REDUCED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os(cob_brand::REDUCE_MOTION_ENV).is_some() || !os_animations_enabled()
-    });
-    *REDUCED
+/// `COBDECK_REDUCE_MOTION` is an explicit switch and wins over every mode.
+/// The Windows "show animations" setting gates only [`StatusMotionMode::System`]:
+/// Windows Server ships with it off, and `Always` keeps the running-turn
+/// signal there. The status dots are the only ambient motion, so there is no
+/// theme animation spec to consult.
+pub fn status_motion_allowed(mode: StatusMotionMode, env_reduced: bool, os_reduced: bool) -> bool {
+    match mode {
+        StatusMotionMode::Off => false,
+        StatusMotionMode::Always => !env_reduced,
+        StatusMotionMode::System => !env_reduced && !os_reduced,
+    }
+}
+
+/// [`status_motion_allowed`] with this process's environment and OS switch.
+/// Both are read once: the OS switch changes only through the System settings
+/// page, and a restart is an acceptable way to pick it up.
+pub fn status_motion_permitted(mode: StatusMotionMode) -> bool {
+    static ENV_REDUCED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os(cob_brand::REDUCE_MOTION_ENV).is_some());
+    static OS_REDUCED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| !os_animations_enabled());
+    status_motion_allowed(mode, *ENV_REDUCED, *OS_REDUCED)
 }
 
 #[cfg(target_os = "windows")]
@@ -142,7 +156,38 @@ pub fn software_renderer() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{StatusMotion, StatusPhase};
+    use super::{StatusMotion, StatusMotionMode, StatusPhase, status_motion_allowed};
+
+    #[test]
+    fn always_ignores_the_os_switch_but_not_the_env_switch() {
+        assert!(status_motion_allowed(StatusMotionMode::Always, false, true));
+        assert!(!status_motion_allowed(
+            StatusMotionMode::Always,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn system_follows_both_switches_and_off_never_pulses() {
+        assert!(status_motion_allowed(
+            StatusMotionMode::System,
+            false,
+            false
+        ));
+        assert!(!status_motion_allowed(
+            StatusMotionMode::System,
+            false,
+            true
+        ));
+        assert!(!status_motion_allowed(
+            StatusMotionMode::System,
+            true,
+            false
+        ));
+        assert!(!status_motion_allowed(StatusMotionMode::Off, false, false));
+        assert!(!status_motion_allowed(StatusMotionMode::Off, false, true));
+    }
 
     #[test]
     fn a_steady_motion_has_no_timer_and_settles() {
