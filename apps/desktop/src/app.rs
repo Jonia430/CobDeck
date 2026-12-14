@@ -1015,6 +1015,9 @@ fn strip_session_status_glyph(title: &str) -> &str {
                 | '○'
                 | '·'
                 | '*'
+                | '\u{2733}'
+                | '\u{FE0E}'
+                | '\u{FE0F}'
         ) {
             rest = &rest[first.len_utf8()..];
         } else {
@@ -1085,10 +1088,14 @@ mod sidebar_session_tests {
     }
 
     #[test]
-    fn claude_code_identity_mark_is_kept_in_the_session_name() {
+    fn claude_code_idle_identity_mark_is_stripped_from_the_session_name() {
         assert_eq!(
-            sidebar_session_label(Some("Claude Code"), Some("✳ Claude Code"), "pwsh.exe"),
-            "✳ Claude Code"
+            sidebar_session_label(Some("Claude Code"), Some("✳ cobdeck 终端粘贴"), "pwsh.exe"),
+            "cobdeck 终端粘贴"
+        );
+        assert_eq!(
+            sidebar_session_label(Some("Claude Code"), Some("✳️ Claude Code"), "pwsh.exe"),
+            "Claude Code"
         );
     }
 
