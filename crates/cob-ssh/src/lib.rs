@@ -319,11 +319,12 @@ pub struct SshSession {
     pub warning: Option<String>,
 }
 
-/// A pane-owned remote shell PID. The PID remains valid while the shell lives;
-/// probe paths validate both existence and shell identity before using it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A pane-owned remote shell identity. A PID alone can be reused after the
+/// original shell exits, so probes also compare its process start time.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellAnchor {
     pub pid: u32,
+    pub started_at: String,
 }
 
 #[derive(Clone)]
@@ -500,10 +501,13 @@ impl SshControl {
 
         let token = Uuid::new_v4().simple().to_string();
         let marker_start = format!("\x1eCOBDECK_SHELL_ANCHOR:{token}:");
-        let command = format!(
-            "sh -c 'printf \"\\036COBDECK_SHELL_ANCHOR:{token}:%s\\037\" \"$$\"; \
-             exec \"${{SHELL:-/bin/sh}}\" -l'"
+        let started_at = shell_start_time_script("$pid");
+        let script = format!(
+            "pid=$$; start=$({started_at}); \
+             printf \"\\036COBDECK_SHELL_ANCHOR:{token}:%s\\t%s\\037\" \"$pid\" \"$start\"; \
+             exec \"${{SHELL:-/bin/sh}}\" -l"
         );
+        let command = format!("sh -c {}", quote_shell_token(&script, ShellKind::Posix));
         let setup = async {
             timeout_at(deadline, channel.exec(true, command))
                 .await
@@ -737,7 +741,12 @@ impl SshControl {
         if output.timed_out || output.rejected || output.truncated || output.stdout.is_empty() {
             return None;
         }
-        observe_processes_for_anchor_from_ps(&output.stdout_text(), anchor.pid, registry)
+        observe_processes_for_anchor_from_ps(
+            &output.stdout_text(),
+            anchor.pid,
+            &anchor.started_at,
+            registry,
+        )
     }
 
     /// Current directory of the pane's interactive shell, used by a split so
@@ -762,9 +771,11 @@ impl SshControl {
             );
             return None;
         }
-        let Some(shell_pid) =
-            interactive_shell_pid_for_anchor_from_ps(&output.stdout_text(), anchor.pid)
-        else {
+        let Some(shell_pid) = interactive_shell_pid_for_anchor_from_ps(
+            &output.stdout_text(),
+            anchor.pid,
+            &anchor.started_at,
+        ) else {
             log::warn!("remote shell cwd: could not identify the pane's interactive shell");
             return None;
         };
@@ -893,8 +904,8 @@ async fn read_shell_anchor(
         match message {
             Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                 output.extend_from_slice(&data);
-                if let Some((pid, visible)) = take_shell_anchor(&output, marker_start)? {
-                    return Ok((ShellAnchor { pid }, visible));
+                if let Some((anchor, visible)) = take_shell_anchor(&output, marker_start)? {
+                    return Ok((anchor, visible));
                 }
                 if output.len() > ANCHOR_SCAN_LIMIT {
                     bail!("shell output exceeded the PID-anchor scan limit");
@@ -910,7 +921,10 @@ async fn read_shell_anchor(
     }
 }
 
-fn take_shell_anchor(output: &[u8], marker_start: &[u8]) -> anyhow::Result<Option<(u32, Vec<u8>)>> {
+fn take_shell_anchor(
+    output: &[u8],
+    marker_start: &[u8],
+) -> anyhow::Result<Option<(ShellAnchor, Vec<u8>)>> {
     let mut search_from = 0;
     while let Some(relative) = output[search_from..]
         .windows(marker_start.len())
@@ -926,21 +940,37 @@ fn take_shell_anchor(output: &[u8], marker_start: &[u8]) -> anyhow::Result<Optio
         };
         let end = value_start + end_offset;
         let value = &output[value_start..end];
-        if !value.is_empty() && value.iter().all(u8::is_ascii_digit) {
-            let pid = std::str::from_utf8(value)
-                .context("shell PID anchor was not UTF-8")?
+        let value = std::str::from_utf8(value).context("shell PID anchor was not UTF-8")?;
+        if let Some((pid, started_at)) = value.split_once('\t')
+            && !pid.is_empty()
+            && pid.bytes().all(|byte| byte.is_ascii_digit())
+            && let Some(started_at) = normalize_shell_identity(started_at)
+        {
+            let pid = pid
                 .parse::<u32>()
                 .context("shell PID anchor was not a PID")?;
             let mut visible = Vec::with_capacity(output.len() - (end + 1 - start));
             visible.extend_from_slice(&output[..start]);
             visible.extend_from_slice(&output[end + 1..]);
-            return Ok(Some((pid, visible)));
+            return Ok(Some((ShellAnchor { pid, started_at }, visible)));
         }
         // A PTY can echo the wrapper command before it runs. That echo contains
         // the same random prefix but no PID; continue to the real marker.
         search_from = value_start;
     }
     Ok(None)
+}
+
+fn shell_start_time_script(pid: &str) -> String {
+    format!(
+        "LC_ALL=C ps -o lstart= -p {pid} 2>/dev/null || \
+         LC_ALL=C ps -p {pid} -o lstart= 2>/dev/null"
+    )
+}
+
+fn normalize_shell_identity(value: &str) -> Option<String> {
+    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 #[derive(Default, Clone, Debug)]
@@ -1391,11 +1421,12 @@ mod tests {
     fn shell_anchor_marker_is_removed_without_dropping_surrounding_output() {
         let marker = b"\x1eCOBDECK_SHELL_ANCHOR:token:";
         let output = b"command COBDECK_SHELL_ANCHOR:token:%s\\037\r\n\
-                       before\r\n\x1eCOBDECK_SHELL_ANCHOR:token:4321\x1fafter\r\n";
-        let (pid, visible) = take_shell_anchor(output, marker)
+                       before\r\n\x1eCOBDECK_SHELL_ANCHOR:token:4321\t98765\x1fafter\r\n";
+        let (anchor, visible) = take_shell_anchor(output, marker)
             .expect("anchor scan")
             .expect("anchor marker");
-        assert_eq!(pid, 4321);
+        assert_eq!(anchor.pid, 4321);
+        assert_eq!(anchor.started_at, "98765");
         assert!(visible.starts_with(b"command "));
         assert!(visible.ends_with(b"before\r\nafter\r\n"));
         assert!(!visible.windows(marker.len()).any(|window| window == marker));

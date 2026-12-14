@@ -192,8 +192,8 @@ else:
 
 SSH pane：
 
-- `open_shell` 为每个交互 shell 捕获 pane 私有 PID anchor；探针通过独立 exec channel 执行 `ps`，只枚举该 anchor 的子树；
-- 解析进程表后复用本地 Agent 匹配规则；anchor 必须仍存在且仍是 shell，否则返回 `Unavailable`；
+- `open_shell` 为每个交互 shell 捕获 pane 私有的 PID + 进程启动时间 anchor；探针通过独立 exec channel 执行带 `lstart` 的 `ps`，在同一份快照中匹配 anchor 行后只枚举该 PID 的子树；
+- 解析进程表后复用本地 Agent 匹配规则；PID 必须仍存在、同一行的启动时间必须一致且进程仍是 shell，否则返回 `Unavailable`；
 - 返回 `Snapshot(Some)`、`Snapshot(None)` 或 `Unavailable`；
 - `Snapshot(None)` 明确清除归属；`Unavailable` 保留已有归属，并等待下一次成功探测；
 - 共享连接上不得回退到 sshd 兄弟启发式，也不得把其他 pane 或 SSH 会话的 Agent 串到当前 pane。

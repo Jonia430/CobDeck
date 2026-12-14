@@ -69,9 +69,19 @@ const SCRIPT_EXTENSIONS: &[&str] = &[
 /// relies on BusyBox listing every process by default. `-e` is deliberately
 /// not used: on BusyBox it means "show environment", which would append
 /// `KEY=value` tokens to the command line.
+///
+/// `lstart` is placed before the command columns so anchored probes can match
+/// the shell PID and its start time in the same snapshot. If a host rejects
+/// `lstart`, a final legacy form still supports unanchored observation, while
+/// anchored probes fail closed because the start identity is absent.
 pub const PS_COMMAND: &str = "sh -c 'echo $$; \
+LC_ALL=C ps -ww -axo pid,ppid,pgid,sid,tpgid,tty,lstart,args 2>/dev/null || \
+LC_ALL=C ps -ww -axo pid,ppid,pgid,sess,tpgid,tty,lstart,command 2>/dev/null || \
+LC_ALL=C ps -ww -axo pid,ppid,lstart,args 2>/dev/null || \
+LC_ALL=C ps -w -A -o pid,ppid,lstart,args 2>/dev/null || \
+LC_ALL=C ps -w -o pid,ppid,lstart,args 2>/dev/null || \
+LC_ALL=C ps -A -o pid,ppid,lstart,args 2>/dev/null || \
 ps -ww -axo pid,ppid,pgid,sid,tpgid,tty,args 2>/dev/null || \
-ps -ww -axo pid,ppid,pgid,sess,tpgid,tty,command 2>/dev/null || \
 ps -ww -axo pid,ppid,args 2>/dev/null || \
 ps -w -A -o pid,ppid,args 2>/dev/null || ps -w -o pid,ppid,args 2>/dev/null || \
 ps -A -o pid,ppid,args 2>/dev/null'";
@@ -105,6 +115,8 @@ pub struct ProcessObservation {
 pub struct ProcessEntry {
     pub pid: u32,
     pub parent: u32,
+    /// Stable process start identity from the same snapshot row as `pid`.
+    pub started_at: Option<String>,
     /// Executable file name, e.g. `node.exe`.
     pub name: String,
     /// Full command line when the platform could read it.
@@ -283,9 +295,10 @@ pub fn observe_processes_from_ps(
 pub fn identify_agent_for_anchor_from_ps(
     output: &str,
     anchor_pid: u32,
+    started_at: &str,
     registry: &[RegistryAgent],
 ) -> ProcessProbe {
-    let Some((_, processes)) = anchored_processes(output, anchor_pid) else {
+    let Some((_, processes)) = anchored_processes(output, anchor_pid, started_at) else {
         return ProcessProbe::Unavailable;
     };
     ProcessProbe::Snapshot(identify_agent(anchor_pid, &processes, registry))
@@ -297,9 +310,10 @@ pub fn identify_agent_for_anchor_from_ps(
 pub fn observe_processes_for_anchor_from_ps(
     output: &str,
     anchor_pid: u32,
+    started_at: &str,
     registry: &[RegistryAgent],
 ) -> Option<ProcessObservation> {
-    let (_, processes) = anchored_processes(output, anchor_pid)?;
+    let (_, processes) = anchored_processes(output, anchor_pid, started_at)?;
     let interactive_shell = interactive_shell_for_anchor(anchor_pid, &processes)?;
     Some(ProcessObservation {
         agent: identify_agent(anchor_pid, &processes, registry),
@@ -309,8 +323,12 @@ pub fn observe_processes_for_anchor_from_ps(
 }
 
 /// PID selected for cwd lookup when the caller already knows the pane anchor.
-pub fn interactive_shell_pid_for_anchor_from_ps(output: &str, anchor_pid: u32) -> Option<u32> {
-    let (_, processes) = anchored_processes(output, anchor_pid)?;
+pub fn interactive_shell_pid_for_anchor_from_ps(
+    output: &str,
+    anchor_pid: u32,
+    started_at: &str,
+) -> Option<u32> {
+    let (_, processes) = anchored_processes(output, anchor_pid, started_at)?;
     interactive_shell_for_anchor(anchor_pid, &processes)
 }
 
@@ -347,10 +365,15 @@ fn interactive_shell_pid(root: u32, probe_branch: u32, processes: &[ProcessEntry
         .or_else(|| legacy_interactive_shell(root, probe_branch, processes))
 }
 
-fn anchored_processes(output: &str, anchor_pid: u32) -> Option<(u32, Vec<ProcessEntry>)> {
+fn anchored_processes(
+    output: &str,
+    anchor_pid: u32,
+    started_at: &str,
+) -> Option<(u32, Vec<ProcessEntry>)> {
     let (probe_pid, processes) = parse_probe(output)?;
     let anchor = processes.iter().find(|entry| entry.pid == anchor_pid)?;
-    is_shell_process(anchor).then_some((probe_pid, processes))
+    (is_shell_process(anchor) && anchor.started_at.as_deref() == Some(started_at))
+        .then_some((probe_pid, processes))
 }
 
 fn interactive_shell_for_anchor(anchor_pid: u32, processes: &[ProcessEntry]) -> Option<u32> {
@@ -599,10 +622,11 @@ fn parse_ps_line(line: &str) -> Option<ProcessEntry> {
     let fields: Vec<&str> = line.split_whitespace().collect();
     let pid = fields.first()?.parse::<u32>().ok()?;
     let parent = fields.get(1)?.parse::<u32>().ok()?;
-    if let Some((terminal, args)) = parse_terminal_columns(&fields[2..]) {
+    if let Some((terminal, started_at, args)) = parse_extended_process_fields(&fields[2..]) {
         return Some(ProcessEntry {
             pid,
             parent,
+            started_at,
             name: args
                 .first()
                 .map(|arg| last_segment(arg).to_string())
@@ -611,10 +635,11 @@ fn parse_ps_line(line: &str) -> Option<ProcessEntry> {
             terminal: Some(terminal),
         });
     }
-    let args = &fields[2..];
+    let (started_at, args) = parse_legacy_process_fields(&fields[2..]);
     Some(ProcessEntry {
         pid,
         parent,
+        started_at,
         name: args
             .first()
             .map(|arg| last_segment(arg).to_string())
@@ -624,12 +649,12 @@ fn parse_ps_line(line: &str) -> Option<ProcessEntry> {
     })
 }
 
-/// Split `pgid sid tpgid tty args…` from an extended row. The terminal token is
-/// the discriminator: a legacy row puts the executable there, and no executable
-/// name looks like a terminal, while the numeric fields before it cannot be a
-/// command line. Returning `None` keeps the legacy `pid ppid args…` reading, so
-/// a host whose `ps` rejected the wider columns still parses.
-fn parse_terminal_columns<'a>(fields: &'a [&'a str]) -> Option<(ProcessTerminal, &'a [&'a str])> {
+/// Split `pgid sid tpgid tty lstart args…` from an extended row. The terminal
+/// token is the discriminator: a legacy row puts the executable there, and no
+/// executable name looks like a terminal.
+fn parse_extended_process_fields<'a>(
+    fields: &'a [&'a str],
+) -> Option<(ProcessTerminal, Option<String>, &'a [&'a str])> {
     let process_group = fields.first()?.parse::<u32>().ok()?;
     let session = fields.get(1)?.parse::<u32>().ok()?;
     let foreground = fields.get(2)?.parse::<i64>().ok()?;
@@ -637,6 +662,8 @@ fn parse_terminal_columns<'a>(fields: &'a [&'a str]) -> Option<(ProcessTerminal,
     if !looks_like_tty(tty) {
         return None;
     }
+    let rest = &fields[4..];
+    let (started_at, args) = parse_process_start(rest);
     Some((
         ProcessTerminal {
             process_group,
@@ -644,8 +671,67 @@ fn parse_terminal_columns<'a>(fields: &'a [&'a str]) -> Option<(ProcessTerminal,
             foreground_group: u32::try_from(foreground).ok().filter(|pgid| *pgid > 0),
             tty: tty.to_string(),
         },
-        &fields[4..],
+        started_at,
+        args,
     ))
+}
+
+fn parse_legacy_process_fields<'a>(fields: &'a [&'a str]) -> (Option<String>, &'a [&'a str]) {
+    parse_process_start(fields)
+}
+
+fn parse_process_start<'a>(fields: &'a [&'a str]) -> (Option<String>, &'a [&'a str]) {
+    const START_FIELDS: usize = 5;
+    if fields.len() > START_FIELDS && looks_like_process_start(&fields[..START_FIELDS]) {
+        (
+            Some(fields[..START_FIELDS].join(" ")),
+            &fields[START_FIELDS..],
+        )
+    } else {
+        (None, fields)
+    }
+}
+
+fn looks_like_process_start(fields: &[&str]) -> bool {
+    let [weekday, month, day, time, year] = fields else {
+        return false;
+    };
+    matches!(
+        *weekday,
+        "Sun" | "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat"
+    ) && matches!(
+        *month,
+        "Jan"
+            | "Feb"
+            | "Mar"
+            | "Apr"
+            | "May"
+            | "Jun"
+            | "Jul"
+            | "Aug"
+            | "Sep"
+            | "Oct"
+            | "Nov"
+            | "Dec"
+    ) && day.parse::<u8>().is_ok_and(|day| (1..=31).contains(&day))
+        && looks_like_clock_time(time)
+        && year.len() == 4
+        && year.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn looks_like_clock_time(value: &str) -> bool {
+    let mut parts = value.split(':');
+    let [Some(hour), Some(minute), Some(second), None] =
+        [parts.next(), parts.next(), parts.next(), parts.next()]
+    else {
+        return false;
+    };
+    hour.len() == 2
+        && minute.len() == 2
+        && second.len() == 2
+        && hour.bytes().all(|byte| byte.is_ascii_digit())
+        && minute.bytes().all(|byte| byte.is_ascii_digit())
+        && second.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Terminal names printed by procps (`pts/1`, `tty1`, `?`), BSD
@@ -890,6 +976,7 @@ mod tests {
         ProcessEntry {
             pid,
             parent,
+            started_at: None,
             name: name.to_string(),
             command: command.map(str::to_string),
             terminal: None,
@@ -1161,19 +1248,21 @@ mod tests {
 
     #[test]
     fn anchored_observations_do_not_mix_two_panes_on_one_connection() {
+        const FIRST_START: &str = "Sun Dec 14 14:02:17 2026";
+        const SECOND_START: &str = "Sun Dec 14 14:02:18 2026";
         let output = format!(
             "990\n{REMOTE_HEADER}\n\
              900 700 sshd: me@notty\n\
-             901 900 -bash\n\
+             901 900 {FIRST_START} -bash\n\
              930 901 /usr/local/bin/claude\n\
-             902 900 -zsh\n\
+             902 900 {SECOND_START} -zsh\n\
              940 902 /usr/local/bin/codex\n\
              990 900 sh -c echo $$; ps\n"
         );
-        let first =
-            observe_processes_for_anchor_from_ps(&output, 901, &registry()).expect("first pane");
-        let second =
-            observe_processes_for_anchor_from_ps(&output, 902, &registry()).expect("second pane");
+        let first = observe_processes_for_anchor_from_ps(&output, 901, FIRST_START, &registry())
+            .expect("first pane");
+        let second = observe_processes_for_anchor_from_ps(&output, 902, SECOND_START, &registry())
+            .expect("second pane");
 
         assert_eq!(
             first.agent.as_ref().map(|found| found.agent.id.as_str()),
@@ -1188,30 +1277,40 @@ mod tests {
         assert_eq!(first.shell_pid, Some(901));
         assert_eq!(second.shell_pid, Some(902));
         assert_eq!(
-            interactive_shell_pid_for_anchor_from_ps(&output, 901),
+            interactive_shell_pid_for_anchor_from_ps(&output, 901, FIRST_START),
             Some(901)
         );
         assert_eq!(
-            interactive_shell_pid_for_anchor_from_ps(&output, 902),
+            interactive_shell_pid_for_anchor_from_ps(&output, 902, SECOND_START),
             Some(902)
         );
     }
 
     #[test]
     fn anchored_observations_require_a_live_shell_anchor() {
+        const START: &str = "Sun Dec 14 14:02:17 2026";
         let output = format!(
             "990\n{REMOTE_HEADER}\n\
              900 700 sshd: me@notty\n\
-             901 900 -bash\n\
+             901 900 {START} -bash\n\
              930 901 /usr/local/bin/claude\n\
              990 900 sh -c echo $$; ps\n"
         );
         assert_eq!(
-            identify_agent_for_anchor_from_ps(&output, 999, &registry()),
+            identify_agent_for_anchor_from_ps(&output, 999, START, &registry()),
             ProcessProbe::Unavailable
         );
-        assert!(observe_processes_for_anchor_from_ps(&output, 930, &registry()).is_none());
-        assert!(interactive_shell_pid_for_anchor_from_ps(&output, 999).is_none());
+        assert_eq!(
+            identify_agent_for_anchor_from_ps(
+                &output,
+                901,
+                "Sun Dec 14 14:02:18 2026",
+                &registry()
+            ),
+            ProcessProbe::Unavailable
+        );
+        assert!(observe_processes_for_anchor_from_ps(&output, 930, START, &registry()).is_none());
+        assert!(interactive_shell_pid_for_anchor_from_ps(&output, 999, START).is_none());
     }
 
     fn parse_remote(output: &str) -> Vec<ProcessEntry> {
@@ -1289,6 +1388,18 @@ mod tests {
     }
 
     const FOREGROUND_HEADER: &str = "    PID    PPID    PGID     SID   TPGID TT COMMAND";
+
+    #[test]
+    fn extended_ps_row_keeps_start_time_before_the_command() {
+        let entry = parse_ps_line("901 900 901 901 901 pts/1 Sun Dec 14 14:02:17 2026 -bash")
+            .expect("extended process row");
+        assert_eq!(
+            entry.started_at.as_deref(),
+            Some("Sun Dec 14 14:02:17 2026")
+        );
+        assert_eq!(entry.name, "-bash");
+        assert_eq!(entry.terminal.expect("terminal columns").tty, "pts/1");
+    }
 
     /// A csh login wrapper: `901` is the wrapper the sshd spawned (still in the
     /// login directory) and `902` is the shell the user types into. `tpgid` is

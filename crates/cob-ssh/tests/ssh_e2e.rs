@@ -38,12 +38,20 @@ async fn wait_for_terminal_text(
 /// line, then two login shells with different agents under the same sshd.
 const SYNTHETIC_PS: &str = "200\n\
 100 1 sshd: tester [priv]\n\
-150 100 -bash\n\
+150 100 Sun Dec 14 14:02:50 2026 -bash\n\
 300 150 claude --resume\n\
-160 100 -zsh\n\
+160 100 Sun Dec 14 14:02:40 2026 -zsh\n\
 310 160 codex\n\
 200 100 sh -c echo $$\n\
 ";
+
+fn synthetic_start(pid: u32) -> &'static str {
+    if pid == 160 {
+        "Sun Dec 14 14:02:40 2026"
+    } else {
+        "Sun Dec 14 14:02:50 2026"
+    }
+}
 
 struct EchoServer {
     /// Answer `PS_COMMAND` with [`SYNTHETIC_PS`] instead of the exec stub.
@@ -133,7 +141,8 @@ impl ServerHandler for EchoHandler {
             let pid = self.next_shell_pid;
             self.next_shell_pid += 10;
             let marker = format!(
-                "anchor-before\r\n\x1eCOBDECK_SHELL_ANCHOR:{token}:{pid}\x1fanchor-after\r\n"
+                "anchor-before\r\n\x1eCOBDECK_SHELL_ANCHOR:{token}:{pid}\t{}\x1fanchor-after\r\n",
+                synthetic_start(pid)
             );
             session.data(channel, marker.into_bytes())?;
             return Ok(());
@@ -413,8 +422,8 @@ async fn shared_shells_keep_anchors_agents_and_markers_isolated() {
         .open_shell(&config)
         .await
         .expect("second shared shell");
-    let first_anchor = first.anchor.expect("first shell anchor");
-    let second_anchor = second.anchor.expect("second shell anchor");
+    let first_anchor = first.anchor.clone().expect("first shell anchor");
+    let second_anchor = second.anchor.clone().expect("second shell anchor");
     assert_ne!(first_anchor.pid, second_anchor.pid);
 
     assert!(

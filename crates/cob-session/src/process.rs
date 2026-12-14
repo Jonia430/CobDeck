@@ -472,6 +472,7 @@ mod platform {
                         processes.push(ProcessEntry {
                             pid: raw.th32ProcessID,
                             parent: raw.th32ParentProcessID,
+                            started_at: None,
                             name,
                             command: None,
                             terminal: None,
@@ -680,6 +681,7 @@ mod platform {
             processes.push(ProcessEntry {
                 pid,
                 parent,
+                started_at: None,
                 name,
                 command: None,
                 terminal: None,
@@ -749,6 +751,7 @@ mod tests {
         let entry = |pid: u32, parent: u32| ProcessEntry {
             pid,
             parent,
+            started_at: None,
             name: format!("p{pid}"),
             command: None,
             terminal: None,
@@ -779,6 +782,7 @@ mod tests {
         let mut processes = vec![ProcessEntry {
             pid: 1,
             parent: 0,
+            started_at: None,
             name: "bash".to_string(),
             command: None,
             terminal: None,
@@ -787,6 +791,7 @@ mod tests {
             processes.push(ProcessEntry {
                 pid,
                 parent: pid - 1,
+                started_at: None,
                 name: "node".to_string(),
                 command: None,
                 terminal: None,

@@ -225,7 +225,7 @@ impl TerminalPane {
             config.port,
         ));
         let control = session.control.clone();
-        let anchor = session.anchor;
+        let anchor = session.anchor.clone();
         let handle = Arc::new(session.terminal);
         handle.set_palette(palette);
         Self::spawn_remote_agent_watch(handle.clone(), control.clone(), anchor);
@@ -495,7 +495,7 @@ impl TerminalPane {
             }
         };
         let control = session.control.clone();
-        let anchor = session.anchor;
+        let anchor = session.anchor.clone();
         let handle = Arc::new(session.terminal);
         handle.set_palette(palette);
         Self::spawn_remote_agent_watch(handle.clone(), control, anchor);
