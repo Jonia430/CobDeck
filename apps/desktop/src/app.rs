@@ -2216,6 +2216,10 @@ const SIDEBAR_GROUP_HEADER_HEIGHT: f32 = 32.0;
 /// strip), so it is one pixel taller to end on the same line.
 const TOOL_HEADER_HEIGHT: f32 = TAB_STRIP_HEIGHT + 1.0;
 const GIT_LOG_LIMIT: usize = 15;
+/// Quiet time after a workspace switch before its Git status is reloaded.
+const WORKSPACE_GIT_REFRESH_DELAY: Duration = Duration::from_millis(150);
+/// Quiet time after a workspace switch before `workspaces.json` is written.
+const WORKSPACE_SAVE_DELAY: Duration = Duration::from_millis(400);
 /// Wait for a quiet filesystem window before invalidating the UI. A build or
 /// checkout that keeps writing therefore produces one refresh after it settles,
 /// rather than one refresh per event burst.
@@ -3677,6 +3681,11 @@ impl DeckApp {
     /// The process can otherwise remain alive without a window and keep every
     /// Codex/OpenConsole tree running.
     fn kill_all_sessions(&mut self, cx: &mut Context<Self>) {
+        // Every close and quit path passes here; a debounced workspace switch
+        // must still reach `workspaces.json`.
+        if self.workspace_save_pending {
+            self.save_workspaces();
+        }
         let terminals: Vec<Entity<TerminalPane>> = self
             .spaces
             .values()
@@ -3866,6 +3875,13 @@ pub struct DeckApp {
     /// The reconnect is started from the first paint, once the entity exists.
     startup_started: bool,
     git_generation: u64,
+    /// Debounces the Git refresh a workspace switch schedules, so clicking
+    /// through workspaces does not queue one `git status` per click.
+    workspace_git_ticket: u64,
+    /// Debounces the `workspaces.json` write a workspace switch schedules.
+    workspace_save_ticket: u64,
+    /// A debounced workspace save has not been written yet.
+    workspace_save_pending: bool,
     /// An editor save started by the close dialog; the tab closes when the
     /// save lands, and stays open when it fails.
     pending_close: Option<Entity<EditorPane>>,
@@ -5438,6 +5454,9 @@ impl DeckApp {
             startup_generation: 0,
             startup_started: false,
             git_generation: 0,
+            workspace_git_ticket: 0,
+            workspace_save_ticket: 0,
+            workspace_save_pending: false,
             pending_close: None,
             pending_window_close: false,
             pending_install: None,
@@ -5660,6 +5679,7 @@ impl DeckApp {
     /// its own workspaces and groups because only the difference from
     /// `workspaces_baseline` is applied.
     fn save_workspaces(&mut self) {
+        self.workspace_save_pending = false;
         if self.workspaces_path.as_os_str().is_empty() {
             return;
         }
@@ -5702,7 +5722,9 @@ impl DeckApp {
         }
         self.stop_files_watcher();
         self.active_ws = id.to_string();
-        self.save_workspaces();
+        // Clicking through workspaces must not fsync `workspaces.json` per
+        // click; only the workspace the user settles on is written.
+        self.schedule_workspace_save(cx);
         self.ensure_space(id, window, cx);
         let files_unloaded = self
             .current_space()
@@ -5743,7 +5765,7 @@ impl DeckApp {
             terminal.read(cx).mark_seen();
         }
         if self.tool_visible {
-            self.refresh_git(cx);
+            self.schedule_workspace_git_refresh(cx);
         }
         self.reconcile_marks(cx);
         self.sync_pane_visibility(cx);
@@ -5754,6 +5776,42 @@ impl DeckApp {
             self.run_search(cx);
         }
         cx.notify();
+    }
+
+    /// Persist the active workspace once switching has settled. Any other
+    /// save in between already wrote the same state, so a late one is a
+    /// harmless rewrite.
+    fn schedule_workspace_save(&mut self, cx: &mut Context<Self>) {
+        self.workspace_save_ticket = self.workspace_save_ticket.wrapping_add(1);
+        self.workspace_save_pending = true;
+        let ticket = self.workspace_save_ticket;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WORKSPACE_SAVE_DELAY).await;
+            let _ = this.update(cx, |this, _cx| {
+                if this.workspace_save_ticket == ticket && this.workspace_save_pending {
+                    this.save_workspaces();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Refresh Git for the workspace just opened once the user has stopped
+    /// switching. The cached status stays visible meanwhile.
+    fn schedule_workspace_git_refresh(&mut self, cx: &mut Context<Self>) {
+        self.workspace_git_ticket = self.workspace_git_ticket.wrapping_add(1);
+        let ticket = self.workspace_git_ticket;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(WORKSPACE_GIT_REFRESH_DELAY)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.workspace_git_ticket == ticket && this.tool_visible {
+                    this.refresh_git(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Every terminal pane in the active workspace, across all its tabs.
@@ -10155,12 +10213,10 @@ impl DeckApp {
             self.refresh_remote_git(cx);
             return;
         }
-        let Some(space) = self.current_space_mut() else {
-            return;
-        };
-        space.git = load_git(&space.root);
-        self.refresh_tool_panels(cx);
-        cx.notify();
+        // One `load_git` spawns several Git processes; on a slow machine that
+        // is hundreds of milliseconds, so it never runs on the UI thread. The
+        // workspace keeps its previous status until the new one lands.
+        self.load_local_git(false, cx);
     }
 
     /// Watcher refreshes run `git status` and `git log` on the blocking pool.
@@ -10174,6 +10230,12 @@ impl DeckApp {
             self.refresh_remote_git(cx);
             return;
         }
+        self.load_local_git(true, cx);
+    }
+
+    /// Load the active local workspace's Git status on the blocking pool.
+    /// `require_visible` drops the result when the dock was hidden meanwhile.
+    fn load_local_git(&mut self, require_visible: bool, cx: &mut Context<Self>) {
         let Some((ws_id, root)) = self
             .current_space()
             .filter(|space| !space.is_remote())
@@ -10193,7 +10255,7 @@ impl DeckApp {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if !this.tool_visible
+                if (require_visible && !this.tool_visible)
                     || this.host_generation != host_generation
                     || this.active_ws != ws_id
                     || this.git_generation != generation
@@ -10343,16 +10405,24 @@ impl DeckApp {
             self.remote_git_command(|root| Ok(cob_gitcmd::stage_all(root)), cx);
             return;
         }
-        let Some(space) = self.current_space() else {
+        let Some(done) = self.spawn_local_git_op(|repo| repo.stage_all()) else {
             return;
         };
-        let Ok(repo) = GitRepo::new(&space.root) else {
-            return;
-        };
-        if let Err(error) = repo.stage_all() {
-            log::warn!("1.0 git: stage all failed: {error}");
-        }
-        self.refresh_git(cx);
+        let host_generation = self.host_generation;
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = done.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(Err(error)) = result {
+                    log::warn!("1.0 git: stage all failed: {error}");
+                }
+                if this.host_generation == host_generation {
+                    this.refresh_git(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn unstage_all(&mut self, cx: &mut Context<Self>) {
@@ -10363,16 +10433,24 @@ impl DeckApp {
             );
             return;
         }
-        let Some(space) = self.current_space() else {
+        let Some(done) = self.spawn_local_git_op(|repo| repo.unstage_all()) else {
             return;
         };
-        let Ok(repo) = GitRepo::new(&space.root) else {
-            return;
-        };
-        if let Err(error) = repo.unstage_all() {
-            log::warn!("1.0 git: unstage all failed: {error}");
-        }
-        self.refresh_git(cx);
+        let host_generation = self.host_generation;
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = done.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(Err(error)) = result {
+                    log::warn!("1.0 git: unstage all failed: {error}");
+                }
+                if this.host_generation == host_generation {
+                    this.refresh_git(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_git_file(
@@ -10406,28 +10484,61 @@ impl DeckApp {
             );
             return;
         }
-        let Some(space) = self.spaces.get(ws) else {
+        let Some(done) = self.spawn_local_git_op(move |repo| {
+            if staged {
+                repo.unstage(&paths)
+            } else {
+                repo.stage(&paths)
+            }
+        }) else {
             return;
         };
-        let Ok(repo) = GitRepo::new(&space.root) else {
-            return;
-        };
-        let result = if staged {
-            repo.unstage(&paths)
-        } else {
-            repo.stage(&paths)
-        };
-        if let Err(error) = result {
-            log::warn!("1.0 git: file stage toggle failed: {error}");
-            window.push_notification(
-                Notification::error(tr_args(
-                    "操作失败：{error}",
-                    &[("error", error.to_string())],
-                )),
-                cx,
-            );
-        }
-        self.refresh_git(cx);
+        let host_generation = self.host_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = done.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                if let Some(Err(error)) = result {
+                    log::warn!("1.0 git: file stage toggle failed: {error}");
+                    window.push_notification(
+                        Notification::error(tr_args(
+                            "操作失败：{error}",
+                            &[("error", error.to_string())],
+                        )),
+                        cx,
+                    );
+                }
+                this.refresh_git(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Run one local Git mutation for the active workspace on the blocking
+    /// pool. Mutations are serialized so two quick clicks do not race for
+    /// `index.lock`. The reply is `None` when the root is not a work tree.
+    fn spawn_local_git_op<F>(
+        &self,
+        op: F,
+    ) -> Option<async_channel::Receiver<Option<Result<(), cob_git::GitError>>>>
+    where
+        F: FnOnce(&GitRepo) -> Result<(), cob_git::GitError> + Send + 'static,
+    {
+        static LOCAL_GIT_OPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let root = self.current_space()?.root.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = crate::runtime::runtime().spawn_blocking(move || {
+            let _guard = LOCAL_GIT_OPS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let result = GitRepo::new(&root).ok().map(|repo| op(&repo));
+            let _ = tx.send_blocking(result);
+        });
+        Some(rx)
     }
 
     /// Run one fire-and-forget Git mutation on the remote and reload status.

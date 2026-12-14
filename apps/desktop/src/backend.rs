@@ -6,7 +6,8 @@
 //! delivers the remote one later. This keeps one copy of the file logic in the
 //! shell instead of a local and a remote branch at every call site.
 //!
-//! Remote reads/writes always run off the UI thread. A local read stays
+//! Remote reads/writes always run off the UI thread. A local directory
+//! listing also runs on the blocking pool; a local file read stays
 //! synchronous because opening a file is short, while a local save is only
 //! worth moving to a worker once the editor flow is ready for it.
 
@@ -114,9 +115,16 @@ impl Backend {
         }
     }
 
+    /// List one directory. Even a local listing runs on the blocking pool:
+    /// a large or cold directory on a slow disk would otherwise stall the UI
+    /// thread while the FILES tree loads.
     pub(crate) fn list(&self, path: &str, show_hidden: bool) -> FsReply<Listing> {
         match self {
-            Self::Local(fs) => FsReply::Ready(fs.list(path, show_hidden)),
+            Self::Local(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                blocking(move || fs.list(&path, show_hidden))
+            }
             Self::Remote(fs) => {
                 let fs = fs.clone();
                 let path = path.to_string();
@@ -432,6 +440,19 @@ impl Backend {
             }
         }
     }
+}
+
+/// Run one synchronous local operation on the blocking pool.
+fn blocking<T, F>(work: F) -> FsReply<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, FsError> + Send + 'static,
+{
+    let (tx, rx) = async_channel::bounded(1);
+    let _ = runtime::runtime().spawn_blocking(move || {
+        let _ = tx.send_blocking(work());
+    });
+    FsReply::Pending(rx)
 }
 
 /// Run one remote future on the SSH runtime and return its channel.

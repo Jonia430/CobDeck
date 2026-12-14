@@ -91,8 +91,10 @@ pub struct DiffPane {
     /// change is only a mode bit).
     empty: bool,
     error: Option<SharedString>,
-    /// Guards an older asynchronous remote read from replacing a newer load.
+    /// Guards an older asynchronous read from replacing a newer load.
     load_generation: u64,
+    /// `focus` ran before the viewer existed; focus it once it is built.
+    focus_on_load: bool,
     /// The exact patch is retained so find can locate lines without relying on
     /// KIT's private document internals.
     patch_text: String,
@@ -147,6 +149,7 @@ impl DiffPane {
             empty: false,
             error: None,
             load_generation: 0,
+            focus_on_load: false,
             patch_text: String::new(),
             mode: kit_diff_mode(cx.global::<Prefs>().diff_mode),
             find,
@@ -277,16 +280,68 @@ impl DiffPane {
     /// the window's root focus instead.
     pub(crate) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(state) = &self.state else {
+            // The patch is still loading; take focus when the viewer appears.
+            self.focus_on_load = true;
             return false;
         };
+        self.focus_on_load = false;
         let handle = state.read(cx).focus_handle(cx);
         handle.focus(window, cx);
         true
     }
 
-    /// Reload the patch from disk. Cheap enough to run on the UI thread for
-    /// the local backend: it is one `git diff` plus parsing.
+    /// Reload the patch. Both backends read off the UI thread: a local
+    /// `git diff` is several process spawns, which is slow on a VM. The current
+    /// viewer stays on screen until the new patch lands, and an unchanged
+    /// patch keeps it (scroll, selection, highlighting) untouched.
     pub(crate) fn load(&mut self, cx: &mut Context<Self>) {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let generation = self.load_generation;
+        let path = self.path.clone();
+        let orig_path = self.orig_path.clone();
+        let staged = self.staged;
+        let (tx, rx) = async_channel::bounded(1);
+        match &self.backend {
+            Backend::Local(fs) => {
+                let root = fs.root().to_path_buf();
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = tx
+                            .send(load_local_diff(&root, &path, orig_path.as_deref(), staged))
+                            .await;
+                    })
+                    .detach();
+            }
+            Backend::Remote(_) => {
+                let backend = self.backend.clone();
+                runtime::runtime().spawn(async move {
+                    let result = load_remote_diff(backend, path, orig_path, staged).await;
+                    let _ = tx.send(result).await;
+                });
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.load_generation == generation {
+                    this.finish_load(result, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_load(&mut self, result: Result<Option<FileDiff>, String>, cx: &mut Context<Self>) {
+        if self.state.is_some()
+            && let Ok(Some(diff)) = &result
+            && !diff.binary
+            && !diff.truncated
+            && cob_git::unified_patch(diff).is_some_and(|patch| patch == self.patch_text)
+        {
+            return;
+        }
         self.stop_selection_auto_scroll();
         self.error = None;
         self.empty = false;
@@ -294,69 +349,13 @@ impl DiffPane {
         self.patch_text.clear();
         self.find_matches.clear();
         self.find_index = 0;
-        self.load_generation = self.load_generation.wrapping_add(1);
-
-        match &self.backend {
-            Backend::Local(fs) => {
-                let repo = match GitRepo::new(fs.root()) {
-                    Ok(repo) => repo,
-                    Err(error) => {
-                        self.error = Some(
-                            tr_args(
-                                "无法打开 Git 仓库：{error}",
-                                &[("error", error.to_string())],
-                            )
-                            .into(),
-                        );
-                        cx.notify();
-                        return;
-                    }
-                };
-                match repo.file_diff(&self.path, self.orig_path.as_deref(), self.staged) {
-                    Ok(diff) => self.apply_diff(Some(diff), cx),
-                    Err(error) => {
-                        self.error = Some(
-                            tr_args("无法读取改动：{error}", &[("error", error.to_string())])
-                                .into(),
-                        );
-                        cx.notify();
-                    }
-                }
+        match result {
+            Ok(diff) => self.apply_diff(diff, cx),
+            Err(error) => {
+                self.error = Some(error.into());
+                cx.notify();
             }
-            Backend::Remote(_) => self.load_remote(cx),
         }
-    }
-
-    fn load_remote(&mut self, cx: &mut Context<Self>) {
-        let generation = self.load_generation;
-        let backend = self.backend.clone();
-        let path = self.path.clone();
-        let orig_path = self.orig_path.clone();
-        let staged = self.staged;
-        let (tx, rx) = async_channel::bounded(1);
-        runtime::runtime().spawn(async move {
-            let result = load_remote_diff(backend, path, orig_path, staged).await;
-            let _ = tx.send(result).await;
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.load_generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(diff) => this.apply_diff(diff, cx),
-                    Err(error) => {
-                        this.error = Some(error.into());
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
-        cx.notify();
     }
 
     fn begin_selection_drag(
@@ -656,6 +655,24 @@ impl DiffPane {
     }
 }
 
+/// One local file diff. Runs on a worker: it spawns several Git processes.
+fn load_local_diff(
+    root: &std::path::Path,
+    path: &str,
+    orig_path: Option<&str>,
+    staged: bool,
+) -> Result<Option<FileDiff>, String> {
+    let repo = GitRepo::new(root).map_err(|error| {
+        tr_args(
+            "无法打开 Git 仓库：{error}",
+            &[("error", error.to_string())],
+        )
+    })?;
+    repo.file_diff(path, orig_path, staged)
+        .map(Some)
+        .map_err(|error| tr_args("无法读取改动：{error}", &[("error", error.to_string())]))
+}
+
 async fn load_remote_diff(
     backend: Backend,
     path: String,
@@ -888,7 +905,10 @@ fn horizontal_selection_autoscroll_delta(
 }
 
 impl Render for DiffPane {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_on_load && self.state.is_some() {
+            self.focus(window, cx);
+        }
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
         let danger = cx.theme().danger;
