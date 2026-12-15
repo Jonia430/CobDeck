@@ -2020,41 +2020,29 @@ impl ToolPanel {
                         .text_xs()
                         .text_color(muted),
                     )
-                    .child(
-                        h_flex()
-                            .gap_0p5()
-                            .items_center()
-                            .child({
-                                let button = Button::new("v1-git-view-tree")
-                                    .xsmall()
-                                    .icon(Icon::new(gpui_kit::assets::IconName::ListTree))
-                                    .tooltip(tr("树形视图"));
-                                let button = if view_mode == GitViewMode::Tree {
-                                    button.primary()
-                                } else {
-                                    button.ghost()
-                                };
-                                button.on_click(cx.listener(|this, _, _, cx| {
-                                    this.git_view_mode = GitViewMode::Tree;
-                                    cx.notify();
-                                }))
-                            })
-                            .child({
-                                let button = Button::new("v1-git-view-list")
-                                    .xsmall()
-                                    .icon(Icon::new(gpui_kit::assets::IconName::List))
-                                    .tooltip(tr("列表视图"));
-                                let button = if view_mode == GitViewMode::List {
-                                    button.primary()
-                                } else {
-                                    button.ghost()
-                                };
-                                button.on_click(cx.listener(|this, _, _, cx| {
-                                    this.git_view_mode = GitViewMode::List;
-                                    cx.notify();
-                                }))
-                            }),
-                    ),
+                    .child({
+                        let (icon, tooltip, next_mode) = match view_mode {
+                            GitViewMode::Tree => (
+                                gpui_kit::assets::IconName::ListTree,
+                                tr("切换到列表视图"),
+                                GitViewMode::List,
+                            ),
+                            GitViewMode::List => (
+                                gpui_kit::assets::IconName::List,
+                                tr("切换到树形视图"),
+                                GitViewMode::Tree,
+                            ),
+                        };
+                        Button::new("v1-git-view-toggle")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(icon))
+                            .tooltip(tooltip)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.git_view_mode = next_mode;
+                                cx.notify();
+                            }))
+                    }),
             )
             .children(data.error.as_ref().map(|error| {
                 div()

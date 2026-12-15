@@ -1726,9 +1726,9 @@ _version: 2
 "取消暂存目录":
   en: "Unstage directory"
   zh-CN: "取消暂存目录"
-"树形视图":
-  en: "Tree view"
-  zh-CN: "树形视图"
-"列表视图":
-  en: "List view"
-  zh-CN: "列表视图"
+"切换到树形视图":
+  en: "Switch to tree view"
+  zh-CN: "切换到树形视图"
+"切换到列表视图":
+  en: "Switch to list view"
+  zh-CN: "切换到列表视图"
