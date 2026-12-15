@@ -192,7 +192,16 @@ pub(crate) struct GitToolFile {
     pub staged: bool,
 }
 
-/// One visible row of the GIT panel's per-section file tree.
+/// How the GIT panel paints one section: nested directories or one flat row
+/// per changed file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum GitViewMode {
+    #[default]
+    Tree,
+    List,
+}
+
+/// One visible row of the GIT panel's per-section file list.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum GitTreeRow {
     Directory {
@@ -288,6 +297,25 @@ fn build_git_tree(
     let mut rows = Vec::new();
     flatten_git_tree(&root, 0, staged, collapsed, &mut rows);
     rows
+}
+
+fn build_git_rows(
+    files: &[&GitToolFile],
+    staged: bool,
+    collapsed: &HashSet<(bool, String)>,
+    mode: GitViewMode,
+) -> Vec<GitTreeRow> {
+    match mode {
+        GitViewMode::Tree => build_git_tree(files, staged, collapsed),
+        GitViewMode::List => files
+            .iter()
+            .map(|file| GitTreeRow::File {
+                name: file.path.clone(),
+                depth: 0,
+                file: (*file).clone(),
+            })
+            .collect(),
+    }
 }
 
 fn sort_git_tree(dir: &mut GitTreeDir) {
@@ -911,6 +939,7 @@ pub struct ToolPanel {
     git_changes_collapsed: bool,
     /// Collapsed directory rows, keyed by section and directory path.
     git_collapsed_dirs: HashSet<(bool, String)>,
+    git_view_mode: GitViewMode,
     git_selected_file: Option<GitFileSelection>,
     search_collapsed_files: HashSet<String>,
     search_context: Option<(String, SearchMode, String)>,
@@ -937,6 +966,7 @@ impl ToolPanel {
             git_staged_collapsed: false,
             git_changes_collapsed: false,
             git_collapsed_dirs: HashSet::new(),
+            git_view_mode: GitViewMode::default(),
             git_selected_file: None,
             search_collapsed_files: HashSet::new(),
             search_context: None,
@@ -1549,10 +1579,11 @@ impl ToolPanel {
         let staged: Vec<&GitToolFile> = data.files.iter().filter(|file| file.staged).collect();
         let changes: Vec<&GitToolFile> = data.files.iter().filter(|file| !file.staged).collect();
         let collapsed_dirs = &self.git_collapsed_dirs;
+        let view_mode = self.git_view_mode;
 
         let rows = |files: &[&GitToolFile], section_staged: bool| {
             let section_key = if section_staged { "staged" } else { "changes" };
-            build_git_tree(files, section_staged, collapsed_dirs)
+            build_git_rows(files, section_staged, collapsed_dirs, view_mode)
                 .into_iter()
                 .enumerate()
                 .map(|(ix, row)| {
@@ -1988,6 +2019,41 @@ impl ToolPanel {
                         ))
                         .text_xs()
                         .text_color(muted),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .items_center()
+                            .child({
+                                let button = Button::new("v1-git-view-tree")
+                                    .xsmall()
+                                    .icon(Icon::new(gpui_kit::assets::IconName::ListTree))
+                                    .tooltip(tr("树形视图"));
+                                let button = if view_mode == GitViewMode::Tree {
+                                    button.primary()
+                                } else {
+                                    button.ghost()
+                                };
+                                button.on_click(cx.listener(|this, _, _, cx| {
+                                    this.git_view_mode = GitViewMode::Tree;
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let button = Button::new("v1-git-view-list")
+                                    .xsmall()
+                                    .icon(Icon::new(gpui_kit::assets::IconName::List))
+                                    .tooltip(tr("列表视图"));
+                                let button = if view_mode == GitViewMode::List {
+                                    button.primary()
+                                } else {
+                                    button.ghost()
+                                };
+                                button.on_click(cx.listener(|this, _, _, cx| {
+                                    this.git_view_mode = GitViewMode::List;
+                                    cx.notify();
+                                }))
+                            }),
                     ),
             )
             .children(data.error.as_ref().map(|error| {
@@ -2494,6 +2560,33 @@ mod tests {
             rows.iter()
                 .any(|row| matches!(row, GitTreeRow::File { file, .. } if file.code == 'D'))
         );
+    }
+
+    #[test]
+    fn git_view_mode_switches_between_tree_and_flat_list() {
+        let files = vec![
+            tree_file("src/ui/mod.rs", 'D', false),
+            tree_file("README.md", 'M', false),
+        ];
+        let refs: Vec<&GitToolFile> = files.iter().collect();
+        let collapsed = HashSet::new();
+
+        let tree = build_git_rows(&refs, false, &collapsed, GitViewMode::Tree);
+        assert!(matches!(tree[0], GitTreeRow::Directory { .. }));
+
+        let list = build_git_rows(&refs, false, &collapsed, GitViewMode::List);
+        assert_eq!(list.len(), 2);
+        assert!(matches!(
+            &list[0],
+            GitTreeRow::File { name, depth: 0, file }
+                if name == "src/ui/mod.rs" && file.code == 'D'
+        ));
+        assert!(matches!(
+            &list[1],
+            GitTreeRow::File { name, depth: 0, file }
+                if name == "README.md" && file.code == 'M'
+        ));
+        assert_eq!(GitViewMode::default(), GitViewMode::Tree);
     }
 
     #[test]
