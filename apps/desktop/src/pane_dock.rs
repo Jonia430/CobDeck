@@ -1139,9 +1139,27 @@ impl PaneDockLab {
         view
     }
 
-    /// Clear a zoom left on a cached tab/workspace Dock before the shell
-    /// switches back to it from somewhere else.
-    pub(crate) fn clear_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn pane_is_zoomed(&self, pane_id: &str, cx: &App) -> bool {
+        let Some(zoomed_group) = self.area.read(cx).zoomed_group() else {
+            return false;
+        };
+        self.panels
+            .get(pane_id)
+            .and_then(|panel| panel.read(cx).source)
+            == Some(zoomed_group)
+    }
+
+    /// Clear a zoom left on a cached tab/workspace Dock unless it already
+    /// shows the pane the user asked for.
+    pub(crate) fn clear_zoom_unless_pane(
+        &mut self,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pane_is_zoomed(pane_id, cx) {
+            return;
+        }
         self.area.update(cx, |area, cx| {
             if area.is_zoomed() {
                 area.set_zoomed_out(window, cx);
@@ -1221,14 +1239,16 @@ impl PaneDockLab {
         }
 
         if active != self.source_active
-            && let Some(panel) = active.as_ref().and_then(|pane_id| self.panels.get(pane_id))
+            && let Some(pane_id) = active.as_deref()
+            && let Some(panel) = self.panels.get(pane_id)
         {
             let panel_id = gpui_kit::component::dock::PanelId::from(panel.entity_id());
+            let keep_zoom = self.pane_is_zoomed(pane_id, cx);
             self.area.update(cx, |area, cx| {
                 // Activating another pane from outside the Dock (for example a
                 // session row in the sidebar) must reveal the split layout.
-                // Selecting the panel alone keeps a zoomed group covering it.
-                if area.is_zoomed() {
+                // Activating the zoomed pane itself keeps that zoom.
+                if area.is_zoomed() && !keep_zoom {
                     area.set_zoomed_out(window, cx);
                 }
                 area.select_panel(panel_id, window, cx);
@@ -1763,7 +1783,7 @@ fn build_node_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
     use std::{cell::RefCell, rc::Rc};
 
     fn leaf(pane_id: &str) -> PaneNode {
@@ -1795,10 +1815,12 @@ mod tests {
         }
     }
 
-    #[gpui_kit::test]
-    fn activating_another_pane_clears_dock_zoom(cx: &mut TestAppContext) {
+    fn open_dock<'a>(
+        cx: &'a mut TestAppContext,
+        snapshot: PaneDockSnapshot,
+    ) -> (Entity<PaneDockLab>, &'a mut VisualTestContext) {
         cx.update(|cx| gpui_kit::init(cx));
-        let slot = Rc::new(RefCell::new(None));
+        let slot: Rc<RefCell<Option<Entity<PaneDockLab>>>> = Rc::new(RefCell::new(None));
         let slot_for_view = slot.clone();
         let (_, cx) = cx.add_window_view(move |window, cx| {
             let lab = cx.new(|cx| {
@@ -1806,7 +1828,7 @@ mod tests {
                     WeakEntity::new_invalid(),
                     "test-pane-dock".into(),
                     "t1".to_string(),
-                    snapshot("p1"),
+                    snapshot,
                     window,
                     cx,
                 )
@@ -1816,28 +1838,46 @@ mod tests {
         });
         let lab = slot.borrow_mut().take().expect("pane dock");
         cx.run_until_parked();
+        (lab, cx)
+    }
 
-        let (area, first_pane_node) = cx.update(|_, cx| {
-            let lab = lab.read(cx);
-            let area = lab.area.clone();
-            let node = lab.panels["p1"].read(cx).source.expect("p1 source node");
-            (area, node)
-        });
+    #[gpui_kit::test]
+    fn activating_another_pane_clears_dock_zoom(cx: &mut TestAppContext) {
+        let (lab, cx) = open_dock(cx, snapshot("p1"));
         cx.update(|window, cx| {
-            area.update(cx, |area, cx| {
-                area.set_zoomed_in(first_pane_node, window, cx);
+            lab.update(cx, |lab, cx| {
+                lab.zoom_pane_for_test("p1", window, cx);
             });
         });
-        cx.run_until_parked();
-        assert!(cx.read(|cx| area.read(cx).is_zoomed()));
+        assert!(cx.read(|cx| lab.read(cx).is_zoomed(cx)));
 
         cx.update(|window, cx| {
             lab.update(cx, |lab, cx| lab.sync(snapshot("p2"), window, cx));
         });
 
         assert!(
-            !cx.read(|cx| area.read(cx).is_zoomed()),
+            !cx.read(|cx| lab.read(cx).is_zoomed(cx)),
             "activating another pane must reveal the split instead of leaving the first pane zoomed"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn activating_the_zoomed_pane_keeps_dock_zoom(cx: &mut TestAppContext) {
+        let (lab, cx) = open_dock(cx, snapshot("p1"));
+        cx.update(|window, cx| {
+            lab.update(cx, |lab, cx| {
+                lab.zoom_pane_for_test("p2", window, cx);
+            });
+        });
+        assert!(cx.read(|cx| lab.read(cx).is_zoomed(cx)));
+
+        cx.update(|window, cx| {
+            lab.update(cx, |lab, cx| lab.sync(snapshot("p2"), window, cx));
+        });
+
+        assert!(
+            cx.read(|cx| lab.read(cx).is_zoomed(cx)),
+            "activating the pane that is already zoomed must keep the zoom"
         );
     }
 

@@ -8289,19 +8289,22 @@ impl DeckApp {
     }
 
     /// A cached tab/workspace Dock can still be zoomed while it is not the
-    /// active tab being painted. Clear that state before activating a session
-    /// row that points back to it.
+    /// active tab being painted. Clear that state before activating a different
+    /// session pane; clicking the zoomed pane itself keeps the zoom.
     fn clear_pane_dock_zoom(
         &mut self,
         workspace_id: &str,
         tab_id: &str,
+        pane_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
         let key = pane_dock_key(&host_id, workspace_id, tab_id);
         if let Some(area) = self.pane_docks.get(&key).cloned() {
-            area.update(cx, |area, cx| area.clear_zoom(window, cx));
+            area.update(cx, |area, cx| {
+                area.clear_zoom_unless_pane(pane_id, window, cx);
+            });
         }
     }
 
@@ -8313,7 +8316,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.clear_pane_dock_zoom(workspace_id, tab_id, window, cx);
+        self.clear_pane_dock_zoom(workspace_id, tab_id, pane_id, window, cx);
         if self.active_ws != workspace_id {
             self.activate_workspace(workspace_id, window, cx);
         }
@@ -14579,6 +14582,95 @@ mod session_pane_zoom_tests {
                 assert_eq!(
                     layout.tab("tab1").unwrap().active_pane.as_deref(),
                     Some("a")
+                );
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn clicking_the_zoomed_session_keeps_its_zoom(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_a = shell.workspace_a.clone();
+        let workspace_b = shell.workspace_b.clone();
+        let mut layout_a = three_pane_layout();
+        layout_a.add_tab(TabLayout::new("tab2", "Tab 2", "d"));
+        assert_eq!(layout_a.active_tab.as_deref(), Some("tab2"));
+        set_layout(&mut shell, &workspace_a, layout_a.clone());
+
+        let mut layout_b = Layout::new();
+        layout_b.add_tab(TabLayout::new("tab-b", "Tab B", "x"));
+        set_layout(&mut shell, &workspace_b, layout_b);
+
+        let key = install_zoomed_dock(
+            &mut shell,
+            &workspace_a,
+            "tab1",
+            snapshot_for(&layout_a, "tab1", "a"),
+            "c",
+        );
+
+        // Cross-tab: clicking c's session row keeps c zoomed and also survives
+        // the subsequent render sync that reports c as the active pane.
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.activate_session_pane(&workspace_a, "tab1", "c", window, cx);
+            });
+        });
+        let synced = snapshot_for(&layout_a, "tab1", "c");
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.pane_docks[&key].update(cx, |dock, cx| dock.sync(synced, window, cx));
+                assert!(app.pane_docks[&key].read(cx).is_zoomed(cx));
+                let layout = &app.spaces[&workspace_a].layout;
+                assert_eq!(layout.active_tab.as_deref(), Some("tab1"));
+                assert_eq!(
+                    layout.tab("tab1").unwrap().active_pane.as_deref(),
+                    Some("c")
+                );
+            });
+        });
+
+        // Same-tab: the layout's active pane can remain a while c is zoomed.
+        // Clicking c must still keep the zoom.
+        shell.cx.update(|_, cx| {
+            shell.app.update(cx, |app, _| {
+                assert!(
+                    app.spaces
+                        .get_mut(&workspace_a)
+                        .unwrap()
+                        .layout
+                        .set_active_pane("tab1", "a")
+                );
+            });
+        });
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.activate_session_pane(&workspace_a, "tab1", "c", window, cx);
+                assert!(app.pane_docks[&key].read(cx).is_zoomed(cx));
+            });
+        });
+
+        // Cross-workspace: switching back to c from another workspace also
+        // preserves the zoom on c.
+        shell.cx.update(|_, cx| {
+            shell.app.update(cx, |app, _| {
+                app.active_ws = workspace_b.clone();
+                assert!(app.workspaces.activate(&workspace_b));
+            });
+        });
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.activate_session_pane(&workspace_a, "tab1", "c", window, cx);
+                assert_eq!(app.active_ws, workspace_a);
+                assert!(
+                    app.pane_docks[&key].read(cx).is_zoomed(cx),
+                    "clicking the zoomed session itself must keep its zoom in every scenario"
+                );
+                let layout = &app.spaces[&workspace_a].layout;
+                assert_eq!(layout.active_tab.as_deref(), Some("tab1"));
+                assert_eq!(
+                    layout.tab("tab1").unwrap().active_pane.as_deref(),
+                    Some("c")
                 );
             });
         });
