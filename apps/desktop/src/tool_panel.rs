@@ -5,6 +5,8 @@
 //! keeps DockArea's child rendering outside the root entity's active update.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use cob_fs::FindHit;
 use gpui_kit::component::{
@@ -16,20 +18,20 @@ use gpui_kit::component::{
     input::{Input, InputState},
     label::Label,
     list::{List, ListDelegate, ListItem, ListState},
-    menu::{ContextMenuExt as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
-    tree::{Tree, TreeEntry, TreeState},
     v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, Render,
-    SharedString, WeakEntity, Window, div, px,
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    MouseButton, Render, SharedString, UniformListScrollHandle, WeakEntity, Window, div, px,
+    uniform_list,
 };
 
 use crate::app::{
-    CopySelectedFile, CutSelectedFile, DeckApp, DeleteSelectedFile, PasteSelectedFile, RefreshGit,
-    ToolKind,
+    CopySelectedFile, CutSelectedFile, DeckApp, DeleteSelectedFile, FileTreeRow, PasteSelectedFile,
+    RefreshGit, ToolKind,
 };
 use crate::file_ops::{FileClipboard, FileDrag, FileDragGhost, clipboard_path, parent_of};
 use crate::i18n::{tr, tr_args};
@@ -42,8 +44,11 @@ const GIT_GRAPH_HEIGHT: f32 = 180.0;
 pub(crate) struct FilesToolData {
     pub ws_id: String,
     pub root: String,
-    pub tree: Entity<TreeState>,
-    pub dirs: HashSet<String>,
+    pub rows: Arc<Vec<FileTreeRow>>,
+    /// Visible non-root paths in tree order, for batch operations and drags.
+    pub selected_paths: Arc<Vec<String>>,
+    pub scroll_handle: UniformListScrollHandle,
+    pub focus_handle: FocusHandle,
     /// The window's file clipboard, so Paste is disabled when it holds a path
     /// from another backend.
     pub clipboard: Option<FileClipboard>,
@@ -325,6 +330,298 @@ impl ListDelegate for GitCommitList {
     }
 }
 
+struct FilesMenuContext {
+    weak: WeakEntity<DeckApp>,
+    ws_id: String,
+    workspace_root: String,
+    remote: bool,
+    clipboard: Option<FileClipboard>,
+    show_hidden: bool,
+}
+
+impl FilesMenuContext {
+    fn can_paste(&self) -> bool {
+        self.clipboard.as_ref().is_some_and(|clipboard| {
+            clipboard.remote == self.remote
+                && clipboard.ws == self.ws_id
+                && !clipboard.paths.is_empty()
+        })
+    }
+
+    fn new_entry_items(&self, mut menu: PopupMenu, target_dir: &str) -> PopupMenu {
+        for (label, is_new_dir, icon) in [
+            (tr("新建文件"), false, gpui_kit::assets::IconName::FilePlus),
+            (tr("新建目录"), true, gpui_kit::assets::IconName::FolderPlus),
+        ] {
+            let weak = self.weak.clone();
+            let ws = self.ws_id.clone();
+            let dir = target_dir.to_string();
+            menu = menu.item(PopupMenuItem::new(label).icon(Icon::new(icon)).on_click(
+                move |_, window, cx| {
+                    let weak = weak.clone();
+                    let ws = ws.clone();
+                    let dir = dir.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.begin_new_path(&ws, &dir, is_new_dir, window, cx);
+                        });
+                    });
+                },
+            ));
+        }
+        menu
+    }
+
+    fn paste_item(&self, menu: PopupMenu, target_dir: &str) -> PopupMenu {
+        let weak = self.weak.clone();
+        let ws = self.ws_id.clone();
+        let dir = target_dir.to_string();
+        menu.item(
+            PopupMenuItem::new(tr("粘贴"))
+                .disabled(!self.can_paste())
+                .action(Box::new(PasteSelectedFile))
+                .on_click(move |_, window, cx| {
+                    let weak = weak.clone();
+                    let ws = ws.clone();
+                    let dir = dir.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.paste_clipboard(&ws, &dir, window, cx);
+                        });
+                    });
+                }),
+        )
+    }
+
+    fn refresh_item(&self, menu: PopupMenu, dir: Option<&str>) -> PopupMenu {
+        let weak = self.weak.clone();
+        let ws = self.ws_id.clone();
+        let dir = dir.map(str::to_string);
+        menu.item(
+            PopupMenuItem::new(tr("刷新"))
+                .icon(Icon::new(gpui_kit::assets::IconName::RefreshCw))
+                .on_click(move |_, window, cx| {
+                    let weak = weak.clone();
+                    let ws = ws.clone();
+                    let dir = dir.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if let Some(dir) = &dir {
+                                this.reload_dir(&ws, dir, window, cx);
+                            } else {
+                                this.reload_files(window, cx);
+                            }
+                        });
+                    });
+                }),
+        )
+    }
+
+    fn hidden_files_item(&self, menu: PopupMenu) -> PopupMenu {
+        let weak = self.weak.clone();
+        let ws = self.ws_id.clone();
+        let label = if self.show_hidden {
+            format!("✓ {}", tr("显示隐藏文件"))
+        } else {
+            tr("显示隐藏文件")
+        };
+        menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            let weak = weak.clone();
+            let ws = ws.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.toggle_hidden_files(&ws, window, cx);
+                });
+            });
+        }))
+    }
+
+    /// Menu for the workspace root / blank area. These actions never depend
+    /// on a selected file row.
+    fn workspace_menu(&self, mut menu: PopupMenu) -> PopupMenu {
+        let root = self.workspace_root.clone();
+        let remote = self.remote;
+        let root_path = clipboard_path(&root, remote, "", false);
+
+        menu = self.new_entry_items(menu, "");
+        menu = menu.item(PopupMenuItem::separator());
+        menu = self.paste_item(menu, "");
+        menu = menu.item(PopupMenuItem::separator());
+        menu = menu.item(
+            PopupMenuItem::new(tr("复制工作区路径"))
+                .icon(Icon::new(gpui_kit::assets::IconName::Copy))
+                .on_click(move |_, _window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(root_path.clone()));
+                }),
+        );
+        menu = menu.item(PopupMenuItem::separator());
+        menu = self.refresh_item(menu, None);
+        self.hidden_files_item(menu)
+    }
+
+    fn row_menu(
+        &self,
+        menu: PopupMenu,
+        path: &str,
+        is_dir: bool,
+        selected_paths: &[String],
+        row_selected: bool,
+    ) -> PopupMenu {
+        if path.is_empty() {
+            return self.workspace_menu(menu);
+        }
+        let targets: Vec<String> = if row_selected && !selected_paths.is_empty() {
+            selected_paths.to_vec()
+        } else {
+            vec![path.to_string()]
+        };
+        let count = targets.len();
+        let suffix = if count > 1 {
+            format!(" ({count})")
+        } else {
+            String::new()
+        };
+        let target_dir = if is_dir {
+            path.to_string()
+        } else {
+            parent_of(path).to_string()
+        };
+
+        let mut menu = self.new_entry_items(menu, &target_dir);
+        menu = menu.item(PopupMenuItem::separator());
+
+        for cut in [false, true] {
+            let weak = self.weak.clone();
+            let ws = self.ws_id.clone();
+            let paths = targets.clone();
+            let verb = if cut { tr("剪切") } else { tr("复制") };
+            menu = menu.item(
+                PopupMenuItem::new(format!("{verb}{suffix}"))
+                    .disabled(count == 0)
+                    .action(if cut {
+                        Box::new(CutSelectedFile)
+                    } else {
+                        Box::new(CopySelectedFile)
+                    })
+                    .on_click(move |_, window, cx| {
+                        let weak = weak.clone();
+                        let ws = ws.clone();
+                        let paths = paths.clone();
+                        window.defer(cx, move |_window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.set_file_clipboard(&ws, paths, cut, cx);
+                            });
+                        });
+                    }),
+            );
+        }
+
+        menu = self.paste_item(menu, &target_dir);
+        menu = menu.item(PopupMenuItem::separator());
+
+        {
+            let weak = self.weak.clone();
+            let ws = self.ws_id.clone();
+            let path = targets.first().cloned().unwrap_or_default();
+            menu = menu.item(
+                PopupMenuItem::new(tr("重命名…"))
+                    .icon(Icon::new(gpui_kit::assets::IconName::Pencil))
+                    .disabled(count != 1)
+                    .on_click(move |_, window, cx| {
+                        let weak = weak.clone();
+                        let ws = ws.clone();
+                        let path = path.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.begin_rename_path(&ws, &path, window, cx);
+                            });
+                        });
+                    }),
+            );
+        }
+
+        for (label, relative) in [(tr("复制路径"), false), (tr("复制相对路径"), true)] {
+            let root = self.workspace_root.clone();
+            let remote = self.remote;
+            let targets = targets.clone();
+            let text = targets
+                .iter()
+                .map(|path| clipboard_path(&root, remote, path, relative))
+                .collect::<Vec<_>>()
+                .join("\n");
+            menu = menu.item(
+                PopupMenuItem::new(format!("{label}{suffix}"))
+                    .icon(Icon::new(gpui_kit::assets::IconName::Copy))
+                    .disabled(targets.is_empty())
+                    .on_click(move |_, _window, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    }),
+            );
+        }
+
+        if !self.remote {
+            let weak = self.weak.clone();
+            let ws = self.ws_id.clone();
+            let path = targets.first().cloned().unwrap_or_default();
+            menu = menu.item(
+                PopupMenuItem::new(tr("打开文件位置"))
+                    .icon(Icon::new(gpui_kit::assets::IconName::FolderOpen))
+                    .disabled(count != 1)
+                    .on_click(move |_, window, cx| {
+                        let weak = weak.clone();
+                        let ws = ws.clone();
+                        let path = path.clone();
+                        window.defer(cx, move |_window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.open_file_location(&ws, &path, is_dir);
+                                cx.notify();
+                            });
+                        });
+                    }),
+            );
+        }
+
+        {
+            let weak = self.weak.clone();
+            let ws = self.ws_id.clone();
+            let paths = targets.clone();
+            let delete_label = format!("{}{suffix}", tr("删除…"));
+            menu = menu.item(
+                PopupMenuItem::element(move |_, cx| {
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .child(delete_label.clone())
+                        .child(
+                            Label::new("Del")
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                })
+                .icon(Icon::new(gpui_kit::assets::IconName::Trash))
+                .disabled(paths.is_empty())
+                .action(Box::new(DeleteSelectedFile))
+                .on_click(move |_, window, cx| {
+                    let weak = weak.clone();
+                    let ws = ws.clone();
+                    let paths = paths.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.request_delete_paths(&ws, paths, window, cx);
+                        });
+                    });
+                }),
+            );
+        }
+
+        menu = menu.item(PopupMenuItem::separator());
+        menu = self.refresh_item(menu, Some(&target_dir));
+        self.hidden_files_item(menu)
+    }
+}
+
 pub struct ToolPanel {
     owner: WeakEntity<DeckApp>,
     kind: ToolKind,
@@ -419,366 +716,254 @@ impl ToolPanel {
             return div().size_full().into_any_element();
         };
         let weak = self.owner.clone();
-        let dirs = data.dirs.clone();
         let ws_id = data.ws_id.clone();
-        let workspace_root = data.root.clone();
-        let tree = data.tree.clone();
+        let rows = data.rows.clone();
+        let selected_paths = data.selected_paths.clone();
+        let selected_set: Arc<HashSet<String>> = Arc::new(selected_paths.iter().cloned().collect());
+        let scroll_handle = data.scroll_handle.clone();
+        let focus_handle = data.focus_handle.clone();
         let remote = data.remote;
-        let clipboard = data.clipboard.clone();
-        let show_hidden = data.show_hidden;
         let git = FilesGitIndex::new(&data.git);
-
-        // The two closures below both need the row data; clone before moving
-        // each into its closure.
-        let row_dirs = dirs.clone();
-        let row_weak = weak.clone();
-        let row_ws = ws_id.clone();
-        let menu_weak = weak.clone();
-        let menu_ws = ws_id.clone();
-
-        let tree_element = Tree::new(
-            &tree,
-            move |_ix, entry: &TreeEntry, selected, _window, cx| {
-                let path = entry.item().id.to_string();
-                // The tree's root row has the empty id; it is a directory even
-                // though only its children are listed in `dirs`.
-                let is_dir = path.is_empty() || row_dirs.contains(&path);
-                let ignored = git.is_ignored(&path);
-                let marker = git.marker(&path, is_dir);
-                let icon = if is_dir {
-                    if entry.is_expanded() {
-                        gpui_kit::assets::IconName::FolderOpen
-                    } else {
-                        gpui_kit::assets::IconName::Folder
-                    }
-                } else if has_code_extension(&entry.item().label) {
-                    gpui_kit::assets::IconName::FileCode
-                } else {
-                    gpui_kit::assets::IconName::FileText
-                };
-                let muted = cx.theme().muted_foreground;
-                let icon_color = cx.global::<Prefs>().theme_package().icon_color(cx.theme());
-                let color = if ignored {
-                    muted
-                } else if is_dir {
-                    icon_color
-                } else {
-                    muted
-                };
-                let text_color = if ignored {
-                    muted
-                } else {
-                    cx.theme().foreground
-                };
-                let marker_color = match marker {
-                    Some('A' | 'U') => cx.theme().success,
-                    Some('D' | '!') => cx.theme().danger,
-                    Some('M' | 'T') => cx.theme().warning,
-                    Some('R' | 'C') => cx.theme().accent,
-                    _ => muted,
-                };
-                let weak = row_weak.clone();
-                let ws_id = row_ws.clone();
-                let path_for_click = path.clone();
-                let drag = FileDrag {
-                    ws: ws_id.clone(),
-                    path: path.clone(),
-                    label: entry.item().label.clone(),
-                    is_dir,
-                    remote,
-                };
-                let drop_target = if is_dir {
-                    path.clone()
-                } else {
-                    parent_of(&path).to_string()
-                };
-                let drop_weak = row_weak.clone();
-                let drop_ws = row_ws.clone();
-                ListItem::new(entry.item().id.clone())
-                    .selected(selected)
-                    .h(px(26.0))
-                    .pl(px(10.0 + entry.depth() as f32 * 14.0))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(Icon::new(icon).xsmall().text_color(color))
-                            .child(
-                                Label::new(entry.item().label.clone())
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_xs()
-                                    .text_color(text_color),
-                            )
-                            .when_some(marker, |this, marker| {
-                                this.child(
-                                    Label::new(marker.to_string())
-                                        .flex_shrink_0()
-                                        .w(px(12.0))
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(marker_color),
-                                )
-                            }),
-                    )
-                    .on_drag(drag, |drag, _, _, cx| {
-                        cx.new(|_| FileDragGhost {
-                            label: drag.label.clone(),
-                        })
-                    })
-                    .on_drop::<FileDrag>(move |drag, window, cx| {
-                        let copy = window.modifiers().control || window.modifiers().platform;
-                        let weak = drop_weak.clone();
-                        let ws = drop_ws.clone();
-                        let target = drop_target.clone();
-                        let drag = drag.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.drop_file(&ws, &drag, &target, copy, window, cx);
-                            });
-                        });
-                    })
-                    .on_click(move |_, window, cx| {
-                        let ws_id = ws_id.clone();
-                        let path = path_for_click.clone();
-                        let weak = weak.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.activate_path(&ws_id, &path, is_dir, window, cx);
-                            });
-                        });
-                    })
-            },
-        )
-        .context_menu(move |_ix, entry: &TreeEntry, menu, window, cx| {
-            let path = entry.item().id.to_string();
-            let is_dir = path.is_empty() || dirs.contains(&path);
-            let target_dir = if is_dir {
-                path.clone()
-            } else {
-                parent_of(&path).to_string()
-            };
-            let root = path.is_empty();
-            let can_paste = clipboard.as_ref().is_some_and(|clipboard| {
-                clipboard.remote == remote && clipboard.ws == menu_ws && !clipboard.paths.is_empty()
-            });
-
-            let mut menu = menu;
-
-            // New file / new directory land in the clicked directory, or in
-            // the parent of a clicked file.
-            for (label, is_new_dir, icon) in [
-                (tr("新建文件"), false, gpui_kit::assets::IconName::FilePlus),
-                (tr("新建目录"), true, gpui_kit::assets::IconName::FolderPlus),
-            ] {
-                let weak = menu_weak.clone();
-                let ws = menu_ws.clone();
-                let dir = target_dir.clone();
-                menu = menu.item(PopupMenuItem::new(label).icon(Icon::new(icon)).on_click(
-                    move |_, window, cx| {
-                        let weak = weak.clone();
-                        let ws = ws.clone();
-                        let dir = dir.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.begin_new_path(&ws, &dir, is_new_dir, window, cx);
-                            });
-                        });
-                    },
-                ));
-            }
-
-            menu = menu.item(PopupMenuItem::separator());
-
-            for (label, cut) in [(tr("复制"), false), (tr("剪切"), true)] {
-                let weak = menu_weak.clone();
-                let ws = menu_ws.clone();
-                let path = path.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(label)
-                        .disabled(root)
-                        .action(if cut {
-                            Box::new(CutSelectedFile)
-                        } else {
-                            Box::new(CopySelectedFile)
-                        })
-                        .on_click(move |_, window, cx| {
-                            let weak = weak.clone();
-                            let ws = ws.clone();
-                            let path = path.clone();
-                            window.defer(cx, move |_window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.set_file_clipboard(&ws, &path, cut, cx);
-                                });
-                            });
-                        }),
-                );
-            }
-
-            {
-                let weak = menu_weak.clone();
-                let ws = menu_ws.clone();
-                let dir = target_dir.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(tr("粘贴"))
-                        .disabled(!can_paste)
-                        .action(Box::new(PasteSelectedFile))
-                        .on_click(move |_, window, cx| {
-                            let weak = weak.clone();
-                            let ws = ws.clone();
-                            let dir = dir.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.paste_clipboard(&ws, &dir, window, cx);
-                                });
-                            });
-                        }),
-                );
-            }
-
-            menu = menu.item(PopupMenuItem::separator());
-
-            {
-                let weak = menu_weak.clone();
-                let ws = menu_ws.clone();
-                let path = path.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(tr("重命名…"))
-                        .icon(Icon::new(gpui_kit::assets::IconName::Pencil))
-                        .disabled(root)
-                        .on_click(move |_, window, cx| {
-                            let weak = weak.clone();
-                            let ws = ws.clone();
-                            let path = path.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.begin_rename_path(&ws, &path, window, cx);
-                                });
-                            });
-                        }),
-                );
-            }
-            for (label, relative) in [(tr("复制路径"), false), (tr("复制相对路径"), true)]
-            {
-                let root_entry = path.is_empty();
-                let root = workspace_root.clone();
-                let path = path.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(label)
-                        .icon(Icon::new(gpui_kit::assets::IconName::Copy))
-                        .disabled(root_entry && relative)
-                        .on_click(move |_, _window, cx| {
-                            let text = clipboard_path(&root, remote, &path, relative);
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        }),
-                );
-            }
-            if !remote {
-                let weak = menu_weak.clone();
-                let ws = menu_ws.clone();
-                let path = path.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(tr("打开文件位置"))
-                        .icon(Icon::new(gpui_kit::assets::IconName::FolderOpen))
-                        .on_click(move |_, window, cx| {
-                            let weak = weak.clone();
-                            let ws = ws.clone();
-                            let path = path.clone();
-                            window.defer(cx, move |_window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.open_file_location(&ws, &path, is_dir);
-                                    cx.notify();
-                                });
-                            });
-                        }),
-                );
-            }
-            {
-                let weak = menu_weak.clone();
-                let ws = menu_ws.clone();
-                let path = path.clone();
-                menu = menu.item(
-                    PopupMenuItem::element(move |_, cx| {
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .justify_between()
-                            .child(tr("删除…"))
-                            .child(
-                                Label::new("Del")
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground),
-                            )
-                    })
-                    .icon(Icon::new(gpui_kit::assets::IconName::Trash))
-                    .disabled(root)
-                    .action(Box::new(DeleteSelectedFile))
-                    .on_click(move |_, window, cx| {
-                        let weak = weak.clone();
-                        let ws = ws.clone();
-                        let path = path.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.request_delete_path(&ws, &path, window, cx);
-                            });
-                        });
-                    }),
-                );
-            }
-
-            menu = menu.item(PopupMenuItem::separator());
-
-            {
-                let weak = menu_weak.clone();
-                let ws = menu_ws.clone();
-                let dir = target_dir.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(tr("刷新"))
-                        .icon(Icon::new(gpui_kit::assets::IconName::RefreshCw))
-                        .on_click(move |_, window, cx| {
-                            let weak = weak.clone();
-                            let ws = ws.clone();
-                            let dir = dir.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.reload_dir(&ws, &dir, window, cx);
-                                });
-                            });
-                        }),
-                );
-            }
-
-            {
-                let weak = menu_weak.clone();
-                let ws = menu_ws.clone();
-                let label = if show_hidden {
-                    format!("✓ {}", tr("显示隐藏文件"))
-                } else {
-                    tr("显示隐藏文件")
-                };
-                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                    let weak = weak.clone();
-                    let ws = ws.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.toggle_hidden_files(&ws, window, cx);
-                        });
-                    });
-                }));
-            }
-
-            let _ = (window, cx);
-            menu
+        let menu_context = Rc::new(FilesMenuContext {
+            weak: weak.clone(),
+            ws_id: ws_id.clone(),
+            workspace_root: data.root.clone(),
+            remote,
+            clipboard: data.clipboard.clone(),
+            show_hidden: data.show_hidden,
         });
 
+        let list_rows = rows.clone();
+        let row_weak = weak.clone();
+        let row_ws = ws_id.clone();
+        let row_selected_paths = selected_paths.clone();
+        let row_selected_set = selected_set.clone();
+        let row_focus_handle = focus_handle.clone();
+        let row_menu_context = menu_context.clone();
+        let list = uniform_list("v1-files-list", rows.len(), move |range, _window, cx| {
+            range
+                .map(|ix| {
+                    let row = list_rows[ix].clone();
+                    let path = row.path.clone();
+                    let is_dir = row.is_dir;
+                    let selected = row_selected_set.contains(&path);
+                    let ignored = git.is_ignored(&path);
+                    let marker = git.marker(&path, is_dir);
+                    let icon = if is_dir {
+                        if row.expanded {
+                            gpui_kit::assets::IconName::FolderOpen
+                        } else {
+                            gpui_kit::assets::IconName::Folder
+                        }
+                    } else if has_code_extension(&row.label) {
+                        gpui_kit::assets::IconName::FileCode
+                    } else {
+                        gpui_kit::assets::IconName::FileText
+                    };
+                    let muted = cx.theme().muted_foreground;
+                    let icon_color = cx.global::<Prefs>().theme_package().icon_color(cx.theme());
+                    let color = if ignored {
+                        muted
+                    } else if is_dir {
+                        icon_color
+                    } else {
+                        muted
+                    };
+                    let text_color = if ignored {
+                        muted
+                    } else {
+                        cx.theme().foreground
+                    };
+                    let marker_color = match marker {
+                        Some('A' | 'U') => cx.theme().success,
+                        Some('D' | '!') => cx.theme().danger,
+                        Some('M' | 'T') => cx.theme().warning,
+                        Some('R' | 'C') => cx.theme().accent,
+                        _ => muted,
+                    };
+                    let drag_paths = if selected && row_selected_paths.len() > 1 {
+                        row_selected_paths.as_ref().clone()
+                    } else {
+                        vec![path.clone()]
+                    };
+                    let drag = FileDrag {
+                        ws: row_ws.clone(),
+                        paths: drag_paths,
+                        label: row.label.clone(),
+                        remote,
+                    };
+                    let drop_target = if is_dir {
+                        path.clone()
+                    } else {
+                        parent_of(&path).to_string()
+                    };
+                    let drop_weak = row_weak.clone();
+                    let drop_ws = row_ws.clone();
+                    let click_weak = row_weak.clone();
+                    let click_ws = row_ws.clone();
+                    let click_path = path.clone();
+
+                    let mut item =
+                        ListItem::new(SharedString::from(format!("v1-files-row:{path}")))
+                            .selected(selected)
+                            .w_full()
+                            .h(px(26.0))
+                            .pl(px(10.0 + row.depth as f32 * 14.0))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(Icon::new(icon).xsmall().text_color(color))
+                                    .child(
+                                        Label::new(row.label.clone())
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_xs()
+                                            .text_color(text_color),
+                                    )
+                                    .when_some(marker, |this, marker| {
+                                        this.child(
+                                            Label::new(marker.to_string())
+                                                .flex_shrink_0()
+                                                .w(px(12.0))
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(marker_color),
+                                        )
+                                    }),
+                            )
+                            .on_drag(drag, |drag, _, _, cx| {
+                                let label = if drag.paths.len() > 1 {
+                                    SharedString::from(format!(
+                                        "{} (+{})",
+                                        drag.label,
+                                        drag.paths.len() - 1
+                                    ))
+                                } else {
+                                    drag.label.clone()
+                                };
+                                cx.new(|_| FileDragGhost { label })
+                            })
+                            .on_drop::<FileDrag>(move |drag, window, cx| {
+                                let copy =
+                                    window.modifiers().control || window.modifiers().platform;
+                                let weak = drop_weak.clone();
+                                let ws = drop_ws.clone();
+                                let target = drop_target.clone();
+                                let drag = drag.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.drop_file(&ws, &drag, &target, copy, window, cx);
+                                    });
+                                });
+                            })
+                            .on_click(move |event, window, cx| {
+                                let modifiers = event.modifiers();
+                                let control = modifiers.control || modifiers.platform;
+                                let shift = modifiers.shift;
+                                let click_count = event.click_count();
+                                cx.stop_propagation();
+                                let weak = click_weak.clone();
+                                let ws = click_ws.clone();
+                                let path = click_path.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.click_file_row(
+                                            &ws,
+                                            &path,
+                                            is_dir,
+                                            control,
+                                            shift,
+                                            click_count,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                });
+                            });
+
+                    let context_weak = row_weak.clone();
+                    let context_ws = row_ws.clone();
+                    let context_path = path.clone();
+                    let context_focus = row_focus_handle.clone();
+                    let context_selects = !path.is_empty() && !selected;
+                    item = item.on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                        context_focus.focus(window, cx);
+                        if context_selects {
+                            let weak = context_weak.clone();
+                            let ws = context_ws.clone();
+                            let path = context_path.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.select_file_row_for_context(&ws, &path, window, cx);
+                                });
+                            });
+                        }
+                    });
+
+                    let menu_ctx = row_menu_context.clone();
+                    let menu_path = path.clone();
+                    let menu_selected_paths = row_selected_paths.clone();
+                    div()
+                        .id(SharedString::from(format!("v1-files-row-wrap:{path}")))
+                        .w_full()
+                        .child(item)
+                        .context_menu(move |menu, window, cx| {
+                            if !menu_path.is_empty() && !selected {
+                                let weak = menu_ctx.weak.clone();
+                                let ws = menu_ctx.ws_id.clone();
+                                let path = menu_path.clone();
+                                window.defer(cx, move |window, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.select_file_row_for_context(&ws, &path, window, cx);
+                                    });
+                                });
+                            }
+                            menu_ctx.row_menu(
+                                menu,
+                                &menu_path,
+                                is_dir,
+                                menu_selected_paths.as_slice(),
+                                selected,
+                            )
+                        })
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>()
+        })
+        .size_full()
+        .track_scroll(&scroll_handle);
+
+        let blank_weak = weak.clone();
+        let blank_ws = ws_id.clone();
+        let blank_menu = menu_context.clone();
         v_flex()
+            .id("v1-files-tree")
             .size_full()
-            .child(div().flex_1().min_h_0().py_2().child(tree_element))
+            .track_focus(&focus_handle)
+            .key_context("Tree")
+            .on_click(move |_, window, cx| {
+                let weak = blank_weak.clone();
+                let ws = blank_ws.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.clear_file_selection(&ws, window, cx);
+                    });
+                });
+            })
+            .context_menu(move |menu, _window, _cx| blank_menu.workspace_menu(menu))
+            .child(
+                div().flex_1().min_h_0().py_2().child(
+                    div()
+                        .size_full()
+                        .child(list)
+                        .vertical_scrollbar(&scroll_handle),
+                ),
+            )
             .into_any_element()
     }
 

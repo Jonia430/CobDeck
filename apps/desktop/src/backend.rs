@@ -250,7 +250,7 @@ impl Backend {
                         timeout_ms,
                         ..SearchOptions::default()
                     };
-                    let plan = SearchPlan::new(options, SearchMode::Matches { limit });
+                    let plan = SearchPlan::new(options, SearchMode::Names { limit });
                     let command =
                         plan.remote_command(remote.root(), &query, cob_session::posix_quote);
                     let output = remote
@@ -259,7 +259,14 @@ impl Backend {
                         .await
                         .map_err(|error| FsError::Io(format!("{error:#}")))?;
                     let parsed = plan
-                        .parse_remote(&output.stdout_text(), &query, ParseCaps::default())
+                        .parse_remote(
+                            &output.stdout_text(),
+                            &query,
+                            ParseCaps {
+                                file_hits: limit,
+                                ..ParseCaps::default()
+                            },
+                        )
                         .ok_or_else(|| {
                             let stderr = output.stderr_text();
                             FsError::Io(if stderr.trim().is_empty() {

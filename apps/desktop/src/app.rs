@@ -55,7 +55,6 @@ use gpui_kit::component::{
     switch::Switch,
     tab::{Tab, TabBar},
     tooltip::Tooltip,
-    tree::{TreeEvent, TreeItem, TreeState},
     v_flex,
 };
 use gpui_kit::prelude::*;
@@ -124,6 +123,12 @@ gpui_kit::actions!(
         PasteSelectedFile,
         UndoSelectedFile,
         DeleteSelectedFile,
+        MoveFileSelectionUp,
+        MoveFileSelectionDown,
+        ExpandFileSelection,
+        CollapseFileSelection,
+        ActivateSelectedFile,
+        SelectAllFiles,
         ToggleDock,
         ToggleSidebar,
         RefreshGit,
@@ -149,6 +154,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-v", PasteSelectedFile, Some("Tree")),
         KeyBinding::new("ctrl-z", UndoSelectedFile, Some("Tree")),
         KeyBinding::new("delete", DeleteSelectedFile, Some("Tree")),
+        KeyBinding::new("up", MoveFileSelectionUp, Some("Tree")),
+        KeyBinding::new("down", MoveFileSelectionDown, Some("Tree")),
+        KeyBinding::new("left", CollapseFileSelection, Some("Tree")),
+        KeyBinding::new("right", ExpandFileSelection, Some("Tree")),
+        KeyBinding::new("enter", ActivateSelectedFile, Some("Tree")),
+        KeyBinding::new("ctrl-a", SelectAllFiles, Some("Tree")),
         KeyBinding::new("ctrl-f", OpenFind, Some("Diff")),
     ]);
     cob_term_gpui::bind_terminal_keys(cx);
@@ -2648,6 +2659,26 @@ fn file_paste_dir(path: &str, is_dir: bool) -> String {
     }
 }
 
+/// Collapse a selection before a batch file operation: drop the workspace
+/// root and duplicate entries, and skip descendants of selected directories
+/// because deleting or moving the parent already moves them.
+fn normalized_file_paths(paths: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut paths: Vec<String> = paths.into_iter().filter(|path| !path.is_empty()).collect();
+    paths.sort_by(|a, b| {
+        a.matches('/')
+            .count()
+            .cmp(&b.matches('/').count())
+            .then_with(|| a.cmp(b))
+    });
+    let mut result: Vec<String> = Vec::new();
+    for path in paths {
+        if !result.iter().any(|ancestor| is_within(&path, ancestor)) {
+            result.push(path);
+        }
+    }
+    result
+}
+
 fn file_location_directory(root: &Path, path: &str, is_dir: bool) -> PathBuf {
     root.join(file_paste_dir(path, is_dir))
 }
@@ -2655,8 +2686,24 @@ fn file_location_directory(root: &Path, path: &str, is_dir: bool) -> PathBuf {
 #[cfg(test)]
 mod file_shortcut_tests {
     use std::path::Path;
+    use std::sync::Arc;
 
-    use super::{file_location_directory, file_paste_dir};
+    use gpui_kit::TestAppContext;
+
+    use super::{
+        FileRowActivation, FileSelection, FileTree, FileTreeRow, file_location_directory,
+        file_paste_dir, normalized_file_paths,
+    };
+
+    fn row(path: &str, is_dir: bool) -> FileTreeRow {
+        FileTreeRow {
+            path: path.to_string(),
+            label: path.rsplit('/').next().unwrap_or("root").into(),
+            depth: path.matches('/').count(),
+            is_dir,
+            expanded: is_dir,
+        }
+    }
 
     #[test]
     fn paste_uses_a_directory_or_the_parent_of_a_file() {
@@ -2674,6 +2721,110 @@ mod file_shortcut_tests {
             root.join("src")
         );
         assert_eq!(file_location_directory(root, "src", true), root.join("src"));
+    }
+
+    #[test]
+    fn batch_paths_drop_duplicates_and_descendants_of_selected_directories() {
+        let paths = normalized_file_paths(vec![
+            "src/a.rs".to_string(),
+            "src".to_string(),
+            "src/deep".to_string(),
+            String::new(),
+            "README.md".to_string(),
+            "src/a.rs".to_string(),
+            "src2".to_string(),
+        ]);
+        assert_eq!(
+            paths,
+            vec![
+                "README.md".to_string(),
+                "src".to_string(),
+                "src2".to_string()
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn file_clicks_select_toggle_ranges_and_only_double_click_opens(cx: &mut TestAppContext) {
+        let mut tree = cx.update(|cx| {
+            gpui_kit::init(cx);
+            FileTree::new(cx, "root".into())
+        });
+        tree.rows = Arc::new(vec![
+            row("", true),
+            row("a.txt", false),
+            row("b.txt", false),
+            row("dir", true),
+            row("dir/c.txt", false),
+        ]);
+
+        assert_eq!(
+            tree.apply_click("a.txt", false, false, false, 1),
+            FileRowActivation::SelectOnly
+        );
+        assert_eq!(tree.selected_paths(), vec!["a.txt".to_string()]);
+
+        tree.apply_click("b.txt", false, true, false, 1);
+        assert_eq!(
+            tree.selected_paths(),
+            vec!["a.txt".to_string(), "b.txt".to_string()]
+        );
+
+        tree.apply_click("a.txt", false, true, false, 1);
+        assert_eq!(tree.selected_paths(), vec!["b.txt".to_string()]);
+
+        tree.apply_click("dir/c.txt", false, false, true, 1);
+        assert_eq!(
+            tree.selected_paths(),
+            vec![
+                "a.txt".to_string(),
+                "b.txt".to_string(),
+                "dir".to_string(),
+                "dir/c.txt".to_string()
+            ]
+        );
+
+        assert_eq!(
+            tree.apply_click("dir", true, false, false, 1),
+            FileRowActivation::ToggleDirectory
+        );
+        assert_eq!(tree.selected_paths(), vec!["dir".to_string()]);
+
+        assert_eq!(
+            tree.apply_click("b.txt", false, false, false, 2),
+            FileRowActivation::OpenFile
+        );
+        assert_eq!(tree.selected_paths(), vec!["b.txt".to_string()]);
+
+        assert_eq!(
+            tree.apply_click("dir", true, false, false, 2),
+            FileRowActivation::SelectOnly
+        );
+    }
+
+    #[test]
+    fn file_selection_follows_renames_and_forgets_deleted_subtrees() {
+        let mut selection = FileSelection::default();
+        selection.paths.insert("src".to_string());
+        selection.paths.insert("src/a.rs".to_string());
+        selection.anchor = Some("src".to_string());
+        selection.active = Some("src/a.rs".to_string());
+
+        selection.remap("src", "lib");
+        assert!(selection.paths.contains("lib"));
+        assert!(selection.paths.contains("lib/a.rs"));
+        assert_eq!(selection.anchor.as_deref(), Some("lib"));
+        assert_eq!(selection.active.as_deref(), Some("lib/a.rs"));
+
+        selection.retain_visible(&[row("", true), row("lib", true)]);
+        assert_eq!(selection.paths.len(), 1);
+        assert!(selection.paths.contains("lib"));
+        assert_eq!(selection.anchor.as_deref(), Some("lib"));
+        assert!(selection.active.is_none());
+
+        selection.forget_subtree("lib");
+        assert!(selection.paths.is_empty());
+        assert!(selection.anchor.is_none());
     }
 }
 
@@ -2849,56 +3000,296 @@ mod command_palette_path_tests {
     }
 }
 
+/// One visible row in the FILES tree. The shell owns selection and expansion
+/// state so clicks can distinguish selection from activation and support
+/// Ctrl/Shift multi-selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileTreeRow {
+    pub path: String,
+    pub label: SharedString,
+    pub depth: usize,
+    pub is_dir: bool,
+    pub expanded: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileRowActivation {
+    SelectOnly,
+    ToggleDirectory,
+    OpenFile,
+}
+
+#[derive(Default)]
+struct FileSelection {
+    paths: HashSet<String>,
+    anchor: Option<String>,
+    active: Option<String>,
+}
+
+impl FileSelection {
+    fn clear(&mut self) {
+        self.paths.clear();
+        self.anchor = None;
+        self.active = None;
+    }
+
+    fn select_only(&mut self, path: &str) {
+        self.paths.clear();
+        if !path.is_empty() {
+            self.paths.insert(path.to_string());
+        }
+        self.anchor = (!path.is_empty()).then(|| path.to_string());
+        self.active = self.anchor.clone();
+    }
+
+    fn toggle(&mut self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        if !self.paths.remove(path) {
+            self.paths.insert(path.to_string());
+        }
+        self.anchor = Some(path.to_string());
+        self.active = Some(path.to_string());
+    }
+
+    fn select_range(&mut self, rows: &[FileTreeRow], anchor: &str, target: &str, extend: bool) {
+        let Some(anchor_ix) = rows.iter().position(|row| row.path == anchor) else {
+            return;
+        };
+        let Some(target_ix) = rows.iter().position(|row| row.path == target) else {
+            return;
+        };
+        let (start, end) = if anchor_ix <= target_ix {
+            (anchor_ix, target_ix)
+        } else {
+            (target_ix, anchor_ix)
+        };
+        if !extend {
+            self.paths.clear();
+        }
+        for row in &rows[start..=end] {
+            if !row.path.is_empty() {
+                self.paths.insert(row.path.clone());
+            }
+        }
+        self.active = Some(target.to_string());
+    }
+
+    fn retain_visible(&mut self, rows: &[FileTreeRow]) {
+        let visible: HashSet<&str> = rows
+            .iter()
+            .filter(|row| !row.path.is_empty())
+            .map(|row| row.path.as_str())
+            .collect();
+        self.paths.retain(|path| visible.contains(path.as_str()));
+        if self
+            .anchor
+            .as_deref()
+            .is_some_and(|anchor| !visible.contains(anchor))
+        {
+            self.anchor = None;
+        }
+        if self
+            .active
+            .as_deref()
+            .is_some_and(|active| !visible.contains(active))
+        {
+            self.active = None;
+        }
+    }
+
+    fn remap(&mut self, from: &str, to: &str) {
+        fn remap_path(path: &str, from: &str, to: &str) -> String {
+            if path == from {
+                return to.to_string();
+            }
+            match path
+                .strip_prefix(from)
+                .and_then(|rest| rest.strip_prefix('/'))
+            {
+                Some(rest) => format!("{to}/{rest}"),
+                None => path.to_string(),
+            }
+        }
+        let paths = std::mem::take(&mut self.paths);
+        self.paths = paths
+            .into_iter()
+            .map(|path| remap_path(&path, from, to))
+            .collect();
+        self.anchor = self.anchor.take().map(|path| remap_path(&path, from, to));
+        self.active = self.active.take().map(|path| remap_path(&path, from, to));
+    }
+
+    fn forget_subtree(&mut self, path: &str) {
+        self.paths.retain(|selected| !is_within(selected, path));
+        if self
+            .anchor
+            .as_deref()
+            .is_some_and(|anchor| is_within(anchor, path))
+        {
+            self.anchor = None;
+        }
+        if self
+            .active
+            .as_deref()
+            .is_some_and(|active| is_within(active, path))
+        {
+            self.active = None;
+        }
+    }
+}
+
 struct FileTree {
-    tree: Entity<TreeState>,
     children: HashMap<String, Vec<Entry>>,
     dirs: HashSet<String>,
     expanded: HashSet<String>,
     root_label: SharedString,
-    _sub: Option<Subscription>,
+    rows: Arc<Vec<FileTreeRow>>,
+    selection: FileSelection,
+    scroll_handle: UniformListScrollHandle,
+    focus_handle: FocusHandle,
 }
 
 impl FileTree {
-    fn build_items(&self) -> Vec<TreeItem> {
-        vec![self.build_dir("", &self.root_label)]
+    fn new(cx: &mut App, root_label: SharedString) -> Self {
+        let mut tree = Self {
+            children: HashMap::new(),
+            dirs: HashSet::new(),
+            expanded: HashSet::new(),
+            root_label,
+            rows: Arc::new(Vec::new()),
+            selection: FileSelection::default(),
+            scroll_handle: UniformListScrollHandle::new(),
+            focus_handle: cx.focus_handle(),
+        };
+        tree.rebuild_rows();
+        tree
     }
 
-    fn build_dir(&self, path: &str, label: &str) -> TreeItem {
-        let mut item = TreeItem::new(path.to_string(), label.to_string());
-        if let Some(entries) = self.children.get(path) {
-            let children: Vec<TreeItem> = entries
-                .iter()
-                .map(|entry| self.build_entry(entry))
-                .collect();
-            item = item
-                .expanded(path.is_empty() || self.expanded.contains(path))
-                .children(children);
-        }
-        item
-    }
-
-    fn build_entry(&self, entry: &Entry) -> TreeItem {
-        if entry.kind == EntryKind::Dir {
-            self.build_dir(&entry.path, &entry.name)
-        } else {
-            TreeItem::new(entry.path.clone(), entry.name.clone())
-        }
-    }
-
-    fn rebuild(&mut self, cx: &mut App) {
-        let selected = self
-            .tree
-            .read(cx)
-            .selected_item()
-            .map(|item| item.id.clone());
-        let items = self.build_items();
-        self.tree.update(cx, |state, cx| {
-            state.set_items(items, cx);
-            if let Some(selected) = selected {
-                let index = state.index_of(&selected);
-                state.set_selected_index(index, cx);
+    fn push_rows(&self, dir: &str, depth: usize, rows: &mut Vec<FileTreeRow>) {
+        let Some(entries) = self.children.get(dir) else {
+            return;
+        };
+        for entry in entries {
+            let is_dir = entry.kind == EntryKind::Dir;
+            let expanded = is_dir && self.expanded.contains(&entry.path);
+            rows.push(FileTreeRow {
+                path: entry.path.clone(),
+                label: entry.name.clone().into(),
+                depth,
+                is_dir,
+                expanded,
+            });
+            if expanded {
+                self.push_rows(&entry.path, depth + 1, rows);
             }
+        }
+    }
+
+    fn rebuild_rows(&mut self) {
+        let mut rows = Vec::new();
+        rows.push(FileTreeRow {
+            path: String::new(),
+            label: self.root_label.clone(),
+            depth: 0,
+            is_dir: true,
+            expanded: true,
         });
+        self.push_rows("", 1, &mut rows);
+        self.selection.retain_visible(&rows);
+        self.rows = Arc::new(rows);
+    }
+
+    fn rebuild(&mut self, _cx: &mut App) {
+        self.rebuild_rows();
+    }
+
+    fn row_index(&self, path: &str) -> Option<usize> {
+        self.rows.iter().position(|row| row.path == path)
+    }
+
+    fn selected_paths(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|row| !row.path.is_empty() && self.selection.paths.contains(&row.path))
+            .map(|row| row.path.clone())
+            .collect()
+    }
+
+    fn active_path(&self) -> Option<&str> {
+        self.selection
+            .active
+            .as_deref()
+            .filter(|path| self.selection.paths.contains(*path))
+            .or_else(|| {
+                self.rows
+                    .iter()
+                    .find(|row| !row.path.is_empty() && self.selection.paths.contains(&row.path))
+                    .map(|row| row.path.as_str())
+            })
+    }
+
+    /// Apply a click to the selection. Plain clicks select one row, Ctrl/Cmd
+    /// toggles it, and Shift selects the visible range from the anchor.
+    /// Double-clicking a file activates it; a single click never steals focus
+    /// from the tree.
+    fn apply_click(
+        &mut self,
+        path: &str,
+        is_dir: bool,
+        control: bool,
+        shift: bool,
+        click_count: usize,
+    ) -> FileRowActivation {
+        if path.is_empty() {
+            self.selection.clear();
+            return FileRowActivation::SelectOnly;
+        }
+        if self.row_index(path).is_none() {
+            return FileRowActivation::SelectOnly;
+        }
+        if click_count >= 2 && (control || shift) {
+            return FileRowActivation::SelectOnly;
+        }
+        if shift {
+            if self
+                .selection
+                .anchor
+                .as_deref()
+                .and_then(|anchor| self.row_index(anchor))
+                .is_none()
+            {
+                self.selection.anchor = Some(path.to_string());
+            }
+            let anchor = self
+                .selection
+                .anchor
+                .clone()
+                .unwrap_or_else(|| path.to_string());
+            self.selection
+                .select_range(&self.rows, &anchor, path, control);
+        } else if control {
+            self.selection.toggle(path);
+        } else {
+            self.selection.select_only(path);
+        }
+
+        if control || shift {
+            return FileRowActivation::SelectOnly;
+        }
+        if click_count >= 2 {
+            return if is_dir {
+                FileRowActivation::SelectOnly
+            } else {
+                FileRowActivation::OpenFile
+            };
+        }
+        if is_dir {
+            FileRowActivation::ToggleDirectory
+        } else {
+            FileRowActivation::SelectOnly
+        }
     }
 
     fn insert_children(&mut self, path: &str, entries: Vec<Entry>) {
@@ -2959,7 +3350,12 @@ impl FileTree {
         let children = std::mem::take(&mut self.children);
         self.children = children
             .into_iter()
-            .map(|(path, entries)| (remap(&path, from, to), entries))
+            .map(|(path, mut entries)| {
+                for entry in &mut entries {
+                    entry.path = remap(&entry.path, from, to);
+                }
+                (remap(&path, from, to), entries)
+            })
             .collect();
         let dirs = std::mem::take(&mut self.dirs);
         self.dirs = dirs
@@ -2971,6 +3367,7 @@ impl FileTree {
             .into_iter()
             .map(|path| remap(&path, from, to))
             .collect();
+        self.selection.remap(from, to);
     }
 
     fn forget_subtree(&mut self, path: &str) {
@@ -2986,6 +3383,7 @@ impl FileTree {
             .retain(|dir| dir != path && !dir.starts_with(&prefix));
         self.expanded
             .retain(|dir| dir != path && !dir.starts_with(&prefix));
+        self.selection.forget_subtree(path);
     }
 }
 
@@ -3031,7 +3429,19 @@ fn content_search_options() -> SearchOptions {
     SearchOptions {
         limit: CONTENT_SEARCH_LIMIT,
         timeout_ms: 3000,
+        // `.gitignore` belongs to FILES/Git; SEARCH walks the actual tree.
+        use_gitignore: false,
         ..SearchOptions::default()
+    }
+}
+
+#[cfg(test)]
+mod search_options_tests {
+    use super::content_search_options;
+
+    #[test]
+    fn content_search_does_not_read_gitignore() {
+        assert!(!content_search_options().use_gitignore);
     }
 }
 
@@ -3195,9 +3605,9 @@ struct Space {
 
 impl Space {
     fn new_local(
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<DeckApp>,
-        id: String,
+        _id: String,
         root: PathBuf,
     ) -> Option<Self> {
         let backend = Backend::local(&root).ok()?;
@@ -3208,27 +3618,7 @@ impl Space {
             .to_string()
             .into();
 
-        let mut files = FileTree {
-            tree: cx.new(|cx| TreeState::new(cx)),
-            children: HashMap::new(),
-            dirs: HashSet::new(),
-            expanded: HashSet::new(),
-            root_label,
-            _sub: None,
-        };
-        let items = files.build_items();
-        files
-            .tree
-            .update(cx, |state, cx| state.set_items(items, cx));
-        let event_id = id.clone();
-        let sub = cx.subscribe_in(
-            &files.tree,
-            window,
-            move |this, _tree, event: &TreeEvent, window, cx| {
-                this.on_tree_event(&event_id, event, window, cx);
-            },
-        );
-        files._sub = Some(sub);
+        let files = FileTree::new(cx, root_label);
 
         Some(Self {
             root,
@@ -3253,9 +3643,9 @@ impl Space {
     /// A remote workspace starts without a file backend; the window resolves
     /// one SFTP handle and installs it, then loads the root listing.
     fn new_remote(
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<DeckApp>,
-        id: String,
+        _id: String,
         root: String,
     ) -> Self {
         let root_label: SharedString = root
@@ -3266,26 +3656,7 @@ impl Space {
             .unwrap_or("workspace")
             .to_string()
             .into();
-        let mut files = FileTree {
-            tree: cx.new(|cx| TreeState::new(cx)),
-            children: HashMap::new(),
-            dirs: HashSet::new(),
-            expanded: HashSet::new(),
-            root_label,
-            _sub: None,
-        };
-        files.tree.update(cx, |state, cx| {
-            state.set_items(vec![TreeItem::new("", files.root_label.to_string())], cx)
-        });
-        let event_id = id.clone();
-        let sub = cx.subscribe_in(
-            &files.tree,
-            window,
-            move |this, _tree, event: &TreeEvent, window, cx| {
-                this.on_tree_event(&event_id, event, window, cx);
-            },
-        );
-        files._sub = Some(sub);
+        let files = FileTree::new(cx, root_label);
         Self {
             root: PathBuf::from(&root),
             remote_root: Some(root),
@@ -6778,19 +7149,10 @@ impl DeckApp {
     /// the old window's context. The entities themselves are untouched.
     fn resubscribe_space(
         space: &mut Space,
-        ws_id: &str,
+        _ws_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = ws_id.to_string();
-        let sub = cx.subscribe_in(
-            &space.files.tree,
-            window,
-            move |this, _tree, event: &TreeEvent, window, cx| {
-                this.on_tree_event(&id, event, window, cx);
-            },
-        );
-        space.files._sub = Some(sub);
         let terminals: Vec<(String, Entity<TerminalPane>)> = space
             .panes
             .iter()
@@ -8013,7 +8375,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if drag.path.is_empty() {
+        if drag.paths.is_empty() || drag.paths.iter().all(|path| path.is_empty()) {
             return;
         }
         let terminal = self
@@ -8040,12 +8402,7 @@ impl DeckApp {
         else {
             return;
         };
-        let line = dropped_path_line(
-            std::slice::from_ref(&drag.path),
-            &root,
-            drag.remote,
-            shell_kind_for(remote_pane),
-        );
+        let line = dropped_path_line(&drag.paths, &root, drag.remote, shell_kind_for(remote_pane));
         if line.is_empty() {
             return;
         }
@@ -8559,7 +8916,7 @@ impl DeckApp {
         cx.notify();
     }
 
-    fn reload_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn reload_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tool_visible {
             return;
         }
@@ -8633,40 +8990,6 @@ impl DeckApp {
             });
         })
         .detach();
-    }
-
-    fn on_tree_event(
-        &mut self,
-        ws_id: &str,
-        event: &TreeEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let path = match event {
-            TreeEvent::Expanded(id) => {
-                if let Some(space) = self.spaces.get_mut(ws_id) {
-                    space.files.expanded.insert(id.to_string());
-                    if space.files.children.contains_key(id.as_ref()) {
-                        None
-                    } else {
-                        Some(id.to_string())
-                    }
-                } else {
-                    None
-                }
-            }
-            TreeEvent::Collapsed(id) => {
-                if let Some(space) = self.spaces.get_mut(ws_id) {
-                    space.files.expanded.remove(id.as_ref());
-                }
-                None
-            }
-        };
-        if let Some(path) = path {
-            self.load_children(ws_id.to_string(), path, window, cx);
-        }
-        self.refresh_tool_panels(cx);
-        cx.notify();
     }
 
     /// List one directory into the FILES tree. Both backends resolve through
@@ -8936,19 +9259,261 @@ impl DeckApp {
         cx.notify();
     }
 
-    pub(crate) fn activate_path(
+    /// Apply a FILES row click. Single clicks only select; double-clicking a
+    /// file (or pressing Enter) opens it. Directories toggle on a plain click
+    /// while Ctrl/Cmd and Shift stay selection-only.
+    pub(crate) fn click_file_row(
         &mut self,
         ws_id: &str,
         path: &str,
         is_dir: bool,
+        control: bool,
+        shift: bool,
+        click_count: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if is_dir {
-            self.load_dir(ws_id, path, window, cx);
-        } else {
-            self.open_file(ws_id, path, window, cx);
+        let activation = {
+            let Some(space) = self.spaces.get_mut(ws_id) else {
+                return;
+            };
+            space
+                .files
+                .apply_click(path, is_dir, control, shift, click_count)
+        };
+        match activation {
+            FileRowActivation::OpenFile => self.open_file(ws_id, path, window, cx),
+            FileRowActivation::ToggleDirectory => {
+                self.toggle_file_directory(ws_id, path, window, cx);
+                self.focus_file_tree(ws_id, window, cx);
+            }
+            FileRowActivation::SelectOnly => {
+                self.focus_file_tree(ws_id, window, cx);
+                self.refresh_files_panel(cx);
+                cx.notify();
+            }
         }
+    }
+
+    /// Right-clicking a row outside the current selection selects that row
+    /// first, matching the usual Explorer behavior.
+    pub(crate) fn select_file_row_for_context(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if path.is_empty() {
+            return;
+        }
+        let changed = {
+            let Some(space) = self.spaces.get_mut(ws_id) else {
+                return;
+            };
+            if space.files.selection.paths.contains(path) {
+                false
+            } else {
+                space.files.selection.select_only(path);
+                true
+            }
+        };
+        self.focus_file_tree(ws_id, window, cx);
+        if changed {
+            self.refresh_files_panel(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_file_selection(
+        &mut self,
+        ws_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let had_selection = {
+            let Some(space) = self.spaces.get_mut(ws_id) else {
+                return;
+            };
+            let had_selection = !space.files.selection.paths.is_empty();
+            space.files.selection.clear();
+            had_selection
+        };
+        self.focus_file_tree(ws_id, window, cx);
+        if had_selection {
+            self.refresh_files_panel(cx);
+            cx.notify();
+        }
+    }
+
+    fn focus_file_tree(&mut self, ws_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(space) = self.spaces.get(ws_id) {
+            space.files.focus_handle.focus(window, cx);
+        }
+    }
+
+    fn toggle_file_directory(
+        &mut self,
+        ws_id: &str,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let expanded = {
+            let Some(space) = self.spaces.get_mut(ws_id) else {
+                return;
+            };
+            if path.is_empty() || !space.files.dirs.contains(path) {
+                return;
+            }
+            let expanded = if space.files.expanded.remove(path) {
+                false
+            } else {
+                space.files.expanded.insert(path.to_string());
+                true
+            };
+            space.files.rebuild_rows();
+            expanded
+        };
+        if expanded {
+            self.load_dir(ws_id, path, window, cx);
+        }
+        self.refresh_files_panel(cx);
+        cx.notify();
+    }
+
+    /// Enter on the active FILES row: files open, directories toggle.
+    fn activate_selected_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ws_id = self.active_ws.clone();
+        let Some((path, is_dir)) = self.current_space().and_then(|space| {
+            let path = space.files.active_path()?.to_string();
+            let is_dir = space.files.dirs.contains(path.as_str());
+            Some((path, is_dir))
+        }) else {
+            return;
+        };
+        if is_dir {
+            self.toggle_file_directory(&ws_id, &path, window, cx);
+            self.focus_file_tree(&ws_id, window, cx);
+        } else {
+            self.open_file(&ws_id, &path, window, cx);
+        }
+    }
+
+    fn move_file_selection(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let ws_id = self.active_ws.clone();
+        let Some(space) = self.spaces.get_mut(&ws_id) else {
+            return;
+        };
+        if space.files.rows.len() <= 1 {
+            return;
+        }
+        let current = space
+            .files
+            .active_path()
+            .and_then(|path| space.files.row_index(path));
+        let next = match current {
+            Some(ix) if forward => (ix + 1..space.files.rows.len())
+                .find(|candidate| !space.files.rows[*candidate].path.is_empty()),
+            Some(ix) => (0..ix)
+                .rev()
+                .find(|candidate| !space.files.rows[*candidate].path.is_empty()),
+            None if forward => (0..space.files.rows.len())
+                .find(|candidate| !space.files.rows[*candidate].path.is_empty()),
+            None => (0..space.files.rows.len())
+                .rev()
+                .find(|candidate| !space.files.rows[*candidate].path.is_empty()),
+        };
+        let Some(next) = next.or(current) else {
+            return;
+        };
+        let path = space.files.rows[next].path.clone();
+        space.files.selection.select_only(&path);
+        space
+            .files
+            .scroll_handle
+            .scroll_to_item(next, gpui_kit::ScrollStrategy::Nearest);
+        space.files.focus_handle.focus(window, cx);
+        self.refresh_files_panel(cx);
+        cx.notify();
+    }
+
+    fn expand_file_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ws_id = self.active_ws.clone();
+        let Some((path, expanded)) = self.current_space().and_then(|space| {
+            let path = space.files.active_path()?.to_string();
+            if !space.files.dirs.contains(path.as_str()) {
+                return None;
+            }
+            let expanded = space.files.expanded.contains(path.as_str());
+            Some((path, expanded))
+        }) else {
+            return;
+        };
+        if !expanded {
+            self.toggle_file_directory(&ws_id, &path, window, cx);
+        }
+        self.focus_file_tree(&ws_id, window, cx);
+    }
+
+    fn collapse_file_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ws_id = self.active_ws.clone();
+        let Some((path, is_dir, expanded)) = self.current_space().and_then(|space| {
+            let path = space.files.active_path()?.to_string();
+            let is_dir = space.files.dirs.contains(path.as_str());
+            let expanded = space.files.expanded.contains(path.as_str());
+            Some((path, is_dir, expanded))
+        }) else {
+            return;
+        };
+        if is_dir && expanded {
+            self.toggle_file_directory(&ws_id, &path, window, cx);
+            self.focus_file_tree(&ws_id, window, cx);
+            return;
+        }
+        let parent = parent_of(&path).to_string();
+        let Some(space) = self.spaces.get_mut(&ws_id) else {
+            return;
+        };
+        if space.files.row_index(&parent).is_some() {
+            if parent.is_empty() {
+                space.files.selection.clear();
+            } else {
+                space.files.selection.select_only(&parent);
+                if let Some(ix) = space.files.row_index(&parent) {
+                    space
+                        .files
+                        .scroll_handle
+                        .scroll_to_item(ix, gpui_kit::ScrollStrategy::Nearest);
+                }
+            }
+        }
+        space.files.focus_handle.focus(window, cx);
+        self.refresh_files_panel(cx);
+        cx.notify();
+    }
+
+    fn select_all_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ws_id = self.active_ws.clone();
+        let Some(space) = self.spaces.get_mut(&ws_id) else {
+            return;
+        };
+        space.files.selection.clear();
+        for row in space.files.rows.iter() {
+            if !row.path.is_empty() {
+                space.files.selection.paths.insert(row.path.clone());
+            }
+        }
+        let selected = space.files.selected_paths();
+        if let Some(first) = selected.first() {
+            space.files.selection.anchor = Some(first.clone());
+        }
+        if let Some(last) = selected.last() {
+            space.files.selection.active = Some(last.clone());
+        }
+        space.files.focus_handle.focus(window, cx);
+        self.refresh_files_panel(cx);
+        cx.notify();
     }
 
     /// Open (or focus) the diff tab for one side of a changed file. Reusing an
@@ -9306,39 +9871,45 @@ impl DeckApp {
         }
     }
 
-    fn selected_file_action(&self, cx: &App) -> Option<(String, bool)> {
-        let space = self.current_space()?;
-        let path = space.files.tree.read(cx).selected_item()?.id.to_string();
-        let is_dir = path.is_empty() || space.files.dirs.contains(path.as_str());
-        Some((path, is_dir))
+    fn selected_file_paths(&self) -> Vec<String> {
+        self.current_space()
+            .map(|space| space.files.selected_paths())
+            .unwrap_or_default()
     }
 
     fn copy_selected_file(&mut self, cut: bool, cx: &mut Context<Self>) {
-        let Some((path, _)) = self.selected_file_action(cx) else {
-            return;
-        };
-        if path.is_empty() {
+        let paths = self.selected_file_paths();
+        if paths.is_empty() {
             return;
         }
         let ws_id = self.active_ws.clone();
-        self.set_file_clipboard(&ws_id, &path, cut, cx);
+        self.set_file_clipboard(&ws_id, paths, cut, cx);
     }
 
     fn paste_selected_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ws_id = self.active_ws.clone();
         let dir = self
-            .selected_file_action(cx)
-            .map(|(path, is_dir)| file_paste_dir(&path, is_dir))
+            .current_space()
+            .map(|space| {
+                let selected = space.files.selected_paths();
+                if selected.len() == 1 {
+                    let path = &selected[0];
+                    file_paste_dir(path, space.files.dirs.contains(path.as_str()))
+                } else {
+                    String::new()
+                }
+            })
             .unwrap_or_default();
         self.paste_clipboard(&ws_id, &dir, window, cx);
     }
 
     fn delete_selected_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, _)) = self.selected_file_action(cx) else {
+        let paths = self.selected_file_paths();
+        if paths.is_empty() {
             return;
-        };
+        }
         let ws_id = self.active_ws.clone();
-        self.request_delete_path(&ws_id, &path, window, cx);
+        self.request_delete_paths(&ws_id, paths, window, cx);
     }
 
     pub(crate) fn open_file_location(&mut self, ws_id: &str, path: &str, is_dir: bool) {
@@ -9357,18 +9928,22 @@ impl DeckApp {
     pub(crate) fn set_file_clipboard(
         &mut self,
         ws_id: &str,
-        path: &str,
+        paths: Vec<String>,
         cut: bool,
         cx: &mut Context<Self>,
     ) {
+        let paths = normalized_file_paths(paths);
+        if paths.is_empty() {
+            return;
+        }
         let remote = self.workspace_is_remote(ws_id);
         self.file_clipboard = Some(FileClipboard {
             ws: ws_id.to_string(),
-            paths: vec![path.to_string()],
+            paths,
             cut,
             remote,
         });
-        self.refresh_tool_panels(cx);
+        self.refresh_files_panel(cx);
         cx.notify();
     }
 
@@ -9422,7 +9997,7 @@ impl DeckApp {
     fn confirm_delete_dialog(
         &mut self,
         ws_id: &str,
-        path: &str,
+        paths: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -9430,34 +10005,47 @@ impl DeckApp {
             window.push_notification(Notification::error(tr("工作区还没有文件后端")), cx);
             return;
         };
+        if paths.is_empty() {
+            return;
+        }
         let remote = backend.is_remote();
         let can_recycle = backend.can_recycle();
-        let name = base_name(path).to_string();
         let this = cx.entity().downgrade();
         let ws_owned = ws_id.to_string();
-        let path_owned = path.to_string();
-        let (message, destructive) = if remote {
-            (
+        let count = paths.len();
+        let message = if count == 1 {
+            let name = base_name(&paths[0]).to_string();
+            if remote {
                 tr_args(
                     "永久删除「{name}」？远程文件没有回收站，此操作不可撤销。",
-                    &[("name", name.clone())],
-                ),
-                tr("永久删除"),
-            )
-        } else if can_recycle {
-            (
-                tr_args("将「{name}」移到回收站？", &[("name", name.clone())]),
-                tr("永久删除"),
-            )
-        } else {
-            (
+                    &[("name", name)],
+                )
+            } else if can_recycle {
+                tr_args("将「{name}」移到回收站？", &[("name", name)])
+            } else {
                 tr_args(
                     "系统回收站不可用，将永久删除「{name}」。此操作不可撤销。",
-                    &[("name", name.clone())],
-                ),
-                tr("永久删除"),
+                    &[("name", name)],
+                )
+            }
+        } else if remote {
+            tr_args(
+                "永久删除选中的 {count} 项？远程文件没有回收站，此操作不可撤销。",
+                &[("count", count.to_string())],
+            )
+        } else if can_recycle {
+            tr_args(
+                "将选中的 {count} 项移到回收站？",
+                &[("count", count.to_string())],
+            )
+        } else {
+            tr_args(
+                "系统回收站不可用，将永久删除选中的 {count} 项。此操作不可撤销。",
+                &[("count", count.to_string())],
             )
         };
+        let destructive = tr("永久删除");
+        let paths = Arc::new(paths);
         window.open_dialog(cx, move |dialog, _window, _cx| {
             let mut footer = DialogFooter::new().child(
                 Button::new("v1-delete-cancel")
@@ -9469,7 +10057,7 @@ impl DeckApp {
             if !remote && can_recycle {
                 let weak = this.clone();
                 let ws = ws_owned.clone();
-                let path = path_owned.clone();
+                let paths = paths.clone();
                 footer = footer.child(
                     Button::new("v1-delete-trash")
                         .primary()
@@ -9478,10 +10066,10 @@ impl DeckApp {
                             window.close_dialog(cx);
                             let weak = weak.clone();
                             let ws = ws.clone();
-                            let path = path.clone();
+                            let paths = paths.clone();
                             window.defer(cx, move |window, cx| {
                                 let _ = weak.update(cx, |this, cx| {
-                                    this.delete_path_now(&ws, &path, true, window, cx);
+                                    this.delete_paths_now(&ws, &paths, true, window, cx);
                                 });
                             });
                         }),
@@ -9489,7 +10077,7 @@ impl DeckApp {
             }
             let weak = this.clone();
             let ws = ws_owned.clone();
-            let path = path_owned.clone();
+            let paths = paths.clone();
             footer = footer.child(
                 Button::new("v1-delete-permanent")
                     .danger()
@@ -9498,10 +10086,10 @@ impl DeckApp {
                         window.close_dialog(cx);
                         let weak = weak.clone();
                         let ws = ws.clone();
-                        let path = path.clone();
+                        let paths = paths.clone();
                         window.defer(cx, move |window, cx| {
                             let _ = weak.update(cx, |this, cx| {
-                                this.delete_path_now(&ws, &path, false, window, cx);
+                                this.delete_paths_now(&ws, &paths, false, window, cx);
                             });
                         });
                     }),
@@ -9514,17 +10102,25 @@ impl DeckApp {
         });
     }
 
-    pub(crate) fn request_delete_path(
+    pub(crate) fn request_delete_paths(
         &mut self,
         ws_id: &str,
-        path: &str,
+        paths: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if path.is_empty() {
+        let paths = normalized_file_paths(paths);
+        if paths.is_empty() {
             return;
         }
-        let dirty = self.dirty_paths_under(ws_id, path, cx);
+        let mut dirty = Vec::new();
+        for path in &paths {
+            for file in self.dirty_paths_under(ws_id, path, cx) {
+                if !dirty.contains(&file) {
+                    dirty.push(file);
+                }
+            }
+        }
         if !dirty.is_empty() {
             window.push_notification(
                 Notification::error(tr_args(
@@ -9538,13 +10134,13 @@ impl DeckApp {
         if window.has_active_dialog(cx) {
             return;
         }
-        self.confirm_delete_dialog(ws_id, path, window, cx);
+        self.confirm_delete_dialog(ws_id, paths, window, cx);
     }
 
-    fn delete_path_now(
+    fn delete_paths_now(
         &mut self,
         ws_id: &str,
-        path: &str,
+        paths: &[String],
         trash: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -9553,50 +10149,76 @@ impl DeckApp {
             return;
         };
         let ws = ws_id.to_string();
-        let path = path.to_string();
-        let parent = parent_of(&path).to_string();
-        let label = base_name(&path).to_string();
+        let paths = paths.to_vec();
         let host_generation = self.host_generation;
         cx.spawn_in(window, async move |this, cx| {
-            let result = backend.delete(&path, true, trash).resolve().await;
+            let mut deleted = Vec::new();
+            let mut failures = Vec::new();
+            for path in paths {
+                match backend.delete(&path, true, trash).resolve().await {
+                    Ok(outcome) => deleted.push((path, outcome)),
+                    Err(error) => failures.push((path, error)),
+                }
+            }
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.host_generation != host_generation {
                     return;
                 }
-                match result {
-                    Ok(outcome) => {
-                        if let Some(space) = this.spaces.get_mut(&ws) {
-                            space.files.forget_subtree(&path);
-                        }
-                        if matches!(outcome, DeleteOutcome::Recycled) {
-                            this.push_undo(
-                                &ws,
-                                FileUndo {
-                                    kind: FileUndoKind::Trashed { path: path.clone() },
-                                    label: tr_args("删除 {label}", &[("label", label.to_string())]),
-                                },
-                            );
-                        } else {
-                            window.push_notification(
-                                Notification::info(tr_args(
-                                    "已永久删除 {label}",
-                                    &[("label", label.to_string())],
-                                )),
-                                cx,
-                            );
-                        }
-                        this.reload_dir(&ws, &parent, window, cx);
-                        this.refresh_git(cx);
-                        cx.notify();
+                let mut reloads = Vec::new();
+                let mut permanently_deleted = Vec::new();
+                for (path, outcome) in deleted {
+                    if let Some(space) = this.spaces.get_mut(&ws) {
+                        space.files.forget_subtree(&path);
                     }
-                    Err(error) => window.push_notification(
+                    if matches!(outcome, DeleteOutcome::Recycled) {
+                        this.push_undo(
+                            &ws,
+                            FileUndo {
+                                kind: FileUndoKind::Trashed { path: path.clone() },
+                                label: tr_args(
+                                    "删除 {label}",
+                                    &[("label", base_name(&path).to_string())],
+                                ),
+                            },
+                        );
+                    } else {
+                        permanently_deleted.push(base_name(&path).to_string());
+                    }
+                    reloads.push(parent_of(&path).to_string());
+                }
+                for (path, error) in failures {
+                    window.push_notification(
                         Notification::error(tr_args(
                             "删除失败：{error}",
-                            &[("error", error.to_string())],
+                            &[("error", format!("{}: {error}", base_name(&path)))],
                         )),
                         cx,
-                    ),
+                    );
                 }
+                if permanently_deleted.len() == 1 {
+                    window.push_notification(
+                        Notification::info(tr_args(
+                            "已永久删除 {label}",
+                            &[("label", permanently_deleted[0].clone())],
+                        )),
+                        cx,
+                    );
+                } else if permanently_deleted.len() > 1 {
+                    window.push_notification(
+                        Notification::info(tr_args(
+                            "已永久删除 {count} 项",
+                            &[("count", permanently_deleted.len().to_string())],
+                        )),
+                        cx,
+                    );
+                }
+                reloads.sort();
+                reloads.dedup();
+                for dir in reloads {
+                    this.reload_dir(&ws, &dir, window, cx);
+                }
+                this.refresh_git(cx);
+                cx.notify();
             });
         })
         .detach();
@@ -9627,6 +10249,14 @@ impl DeckApp {
             );
             return;
         }
+        if self.spaces.get(ws_id).is_some_and(|space| {
+            clipboard.paths.iter().any(|source| {
+                (source.is_empty() || space.files.dirs.contains(source)) && is_within(dir, source)
+            })
+        }) {
+            window.push_notification(Notification::error(tr("不能把目录移动到自身内部")), cx);
+            return;
+        }
         self.spawn_transfer(ws_id, clipboard.paths, dir, clipboard.cut, window, cx);
     }
 
@@ -9650,18 +10280,17 @@ impl DeckApp {
             );
             return;
         }
-        if drag.is_dir && is_within(target_dir, &drag.path) {
+        let moving_into_self = self.spaces.get(ws_id).is_some_and(|space| {
+            drag.paths.iter().any(|source| {
+                (source.is_empty() || space.files.dirs.contains(source))
+                    && is_within(target_dir, source)
+            })
+        });
+        if moving_into_self {
             window.push_notification(Notification::error(tr("不能把目录移动到自身内部")), cx);
             return;
         }
-        self.spawn_transfer(
-            ws_id,
-            vec![drag.path.clone()],
-            target_dir,
-            !copy,
-            window,
-            cx,
-        );
+        self.spawn_transfer(ws_id, drag.paths.clone(), target_dir, !copy, window, cx);
     }
 
     /// Move or copy `sources` into `target_dir`; used by both Paste and a
@@ -9676,6 +10305,10 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let sources = normalized_file_paths(sources);
+        if sources.is_empty() {
+            return;
+        }
         let Some(backend) = self.workspace_backend(ws_id) else {
             window.push_notification(Notification::error(tr("工作区还没有文件后端")), cx);
             return;
@@ -13498,6 +14131,24 @@ impl Render for DeckApp {
             .on_action(cx.listener(|this, _: &DeleteSelectedFile, window, cx| {
                 this.delete_selected_file(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &MoveFileSelectionUp, window, cx| {
+                this.move_file_selection(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MoveFileSelectionDown, window, cx| {
+                this.move_file_selection(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ExpandFileSelection, window, cx| {
+                this.expand_file_selection(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CollapseFileSelection, window, cx| {
+                this.collapse_file_selection(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ActivateSelectedFile, window, cx| {
+                this.activate_selected_file(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectAllFiles, window, cx| {
+                this.select_all_files(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 let index = this
                     .current_space()
@@ -15371,20 +16022,14 @@ impl DeckApp {
             .into_any_element()
     }
 
-    fn refresh_tool_panels(&mut self, cx: &mut Context<Self>) {
-        let Some(space) = self.current_space() else {
-            // A disconnected host has no live workspace; an old host's rows
-            // must not stay clickable with this host's state behind them.
-            for panel in &self.tool_panels {
-                panel.update(cx, |panel, cx| panel.clear(cx));
-            }
-            return;
-        };
-        let files = FilesToolData {
+    fn files_tool_data(&self, space: &Space, cx: &mut Context<Self>) -> FilesToolData {
+        FilesToolData {
             ws_id: self.active_ws.clone(),
             root: space.root_display(),
-            tree: space.files.tree.clone(),
-            dirs: space.files.dirs.clone(),
+            rows: space.files.rows.clone(),
+            selected_paths: Arc::new(space.files.selected_paths()),
+            scroll_handle: space.files.scroll_handle.clone(),
+            focus_handle: space.files.focus_handle.clone(),
             clipboard: self.file_clipboard.clone(),
             remote: space.is_remote(),
             git: FilesGitData {
@@ -15401,7 +16046,34 @@ impl DeckApp {
                 ignored: space.git.ignored.clone(),
             },
             show_hidden: cx.global::<Prefs>().show_hidden_files,
+        }
+    }
+
+    /// Selection changes only affect the FILES snapshot. Avoid rebuilding and
+    /// repainting the SEARCH / GIT panels for every Ctrl/Shift click.
+    fn refresh_files_panel(&mut self, cx: &mut Context<Self>) {
+        let files = self
+            .current_space()
+            .map(|space| self.files_tool_data(space, cx));
+        let Some(panel) = self.tool_panels.first() else {
+            return;
         };
+        match files {
+            Some(files) => panel.update(cx, |panel, cx| panel.set_files(files, cx)),
+            None => panel.update(cx, |panel, cx| panel.clear(cx)),
+        }
+    }
+
+    fn refresh_tool_panels(&mut self, cx: &mut Context<Self>) {
+        let Some(space) = self.current_space() else {
+            // A disconnected host has no live workspace; an old host's rows
+            // must not stay clickable with this host's state behind them.
+            for panel in &self.tool_panels {
+                panel.update(cx, |panel, cx| panel.clear(cx));
+            }
+            return;
+        };
+        let files = self.files_tool_data(space, cx);
         let search = SearchToolData {
             ws_id: self.active_ws.clone(),
             input: self.search.clone(),

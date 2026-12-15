@@ -316,9 +316,9 @@ impl LocalFs {
         builder
             .hidden(hidden)
             .ignore(false)
-            .git_ignore(true)
+            .git_ignore(false)
             .git_global(false)
-            .git_exclude(true)
+            .git_exclude(false)
             .parents(false)
             .require_git(false)
             .ignore_case_insensitive(cfg!(windows))
@@ -340,8 +340,8 @@ impl LocalFs {
     /// The tree mirrors the disk: `.gitignore`, `.git/info/exclude` and the
     /// built-in dependency directories are deliberately **not** applied here,
     /// matching an IDE explorer. Only VCS metadata, invalid names, hidden
-    /// entries (unless `show_hidden`) and the entry cap are filtered. The
-    /// search/Quick Open walk (`find`) still honors the ignore files.
+    /// entries (unless `show_hidden`) and the entry cap are filtered. File-name
+    /// search (`find`) is independent of `.gitignore` as well.
     pub fn list(&self, relative: &str, show_hidden: bool) -> Result<Listing, FsError> {
         let (path, abs) = self.resolve_read(relative)?;
         if !abs.is_dir() {
@@ -1479,9 +1479,12 @@ fn restore_windows_trash(target: &Path, relative: &str) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Score a filename against a case-insensitive fuzzy query. Exact names win
-/// over prefixes, then substrings, then subsequences such as `mnrs` for
-/// `main.rs`. Lower scores sort first; `None` means no match.
+/// Score a path against a case-insensitive contiguous query.
+///
+/// Exact filenames win over prefixes, then filename substrings, then path
+/// matches. Characters must appear contiguously somewhere in the filename or
+/// relative path; arbitrary subsequences such as `mnrs` for `main.rs` are not
+/// matches. Lower scores sort first; `None` means no match.
 pub fn fuzzy_file_score(query: &str, name: &str, path: &str) -> Option<i32> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
@@ -1495,36 +1498,14 @@ pub fn fuzzy_file_score(query: &str, name: &str, path: &str) -> Option<i32> {
         1
     } else if name.contains(&query) {
         2
-    } else if let Some(penalty) = subsequence_penalty(&name, &query) {
-        3 + penalty.min(40) as i32
+    } else if path == query {
+        3
     } else if path.contains(&query) {
         100
-    } else if let Some(penalty) = subsequence_penalty(&path, &query) {
-        200 + penalty.min(80) as i32
     } else {
         return None;
     };
     Some(rank * 1000 + (path.len() as i32).min(999))
-}
-
-fn subsequence_penalty(haystack: &str, needle: &str) -> Option<usize> {
-    let mut chars = haystack.chars().enumerate();
-    let mut previous = None;
-    let mut penalty = 0;
-    for wanted in needle.chars() {
-        loop {
-            let (index, candidate) = chars.next()?;
-            if candidate != wanted {
-                continue;
-            }
-            if let Some(previous) = previous {
-                penalty += index.saturating_sub(previous + 1);
-            }
-            previous = Some(index);
-            break;
-        }
-    }
-    Some(penalty)
 }
 
 /// Remove the read-only flag so a file this process created can be deleted.
@@ -1961,7 +1942,7 @@ mod tests {
     }
 
     #[test]
-    fn the_listing_shows_ignored_entries_but_find_does_not() {
+    fn listing_and_name_search_include_gitignored_entries() {
         let root = temp_dir("gitignore");
         fs::create_dir_all(root.join("src")).unwrap();
         fs::create_dir_all(root.join("ignored_dir")).unwrap();
@@ -1993,9 +1974,19 @@ mod tests {
         assert!(src_names.iter().any(|name| name == "debug.log"));
         assert!(src_names.iter().any(|name| name == "secret.txt"));
 
-        // Quick Open still honors the ignore files.
-        assert!(fs.find("inside", 10).unwrap().is_empty());
-        assert!(fs.find("secret", 10).unwrap().is_empty());
+        // Name search is independent of `.gitignore` too.
+        assert!(
+            fs.find("inside", 10)
+                .unwrap()
+                .iter()
+                .any(|hit| hit.path == "ignored_dir/inside.txt")
+        );
+        assert!(
+            fs.find("secret", 10)
+                .unwrap()
+                .iter()
+                .any(|hit| hit.path == "src/secret.txt")
+        );
         assert!(fs.find("keep", 10).unwrap().len() == 2);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -2295,22 +2286,52 @@ mod tests {
     }
 
     #[test]
-    fn find_supports_fuzzy_subsequences() {
-        let root = temp_dir("find-fuzzy");
+    fn find_requires_a_contiguous_match() {
+        let root = temp_dir("find-contiguous");
         fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tmp/xtest_pending")).unwrap();
+        fs::create_dir_all(root.join("lib/utils/hvg_scripts/xtest/web")).unwrap();
         fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
-        fs::write(root.join("README.md"), "").unwrap();
+        fs::write(
+            root.join("tmp/xtest_pending/xtest_pending_20261209.jsonl.replay.20261209_190659.sent"),
+            "",
+        )
+        .unwrap();
+        fs::write(
+            root.join("lib/utils/hvg_scripts/xtest/web/xtest_net.py"),
+            "",
+        )
+        .unwrap();
+        fs::write(root.join(".gitignore"), "lib/\n").unwrap();
         let fs = LocalFs::new(&root).unwrap();
 
-        // "mnrs" is not a substring of "main.rs", but its characters appear in
-        // order. The extension is part of the fuzzy match, like VS Code's quick
-        // open.
-        let hits = fs.find("mnrs", 10).unwrap();
-        assert_eq!(hits[0].name, "main.rs");
+        // A subsequence is not a filename match.
+        assert!(fs.find("mnrs", 10).unwrap().is_empty());
 
-        // A full filename still ranks above a path-only match.
-        let hits = fs.find("README.md", 10).unwrap();
-        assert_eq!(hits[0].path, "README.md");
+        // A full filename matches only the actual file, not a path whose
+        // characters can be picked out as a fuzzy subsequence.
+        let hits = fs.find("xtest_net.py", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "lib/utils/hvg_scripts/xtest/web/xtest_net.py");
+
+        // Prefix matching still supports partial filename queries.
+        let hits = fs.find("xtest_net", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "lib/utils/hvg_scripts/xtest/web/xtest_net.py");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn find_includes_gitignored_filenames() {
+        let root = temp_dir("find-gitignore");
+        fs::create_dir_all(root.join("tmp")).unwrap();
+        fs::write(root.join(".gitignore"), "tmp/\n").unwrap();
+        fs::write(root.join("tmp/xtest_net.py"), "").unwrap();
+        let fs = LocalFs::new(&root).unwrap();
+
+        let hits = fs.find("xtest_net", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits.iter().any(|hit| hit.path == "tmp/xtest_net.py"));
         let _ = std::fs::remove_dir_all(root);
     }
 }

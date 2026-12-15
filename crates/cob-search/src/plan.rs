@@ -22,6 +22,8 @@ pub const DEFAULT_EXCLUDE_DIRS: &[&str] = crate::IGNORE_DIRS;
 /// What the remote command should return.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchMode {
+    /// Matching file paths only (SEARCH panel's filename mode).
+    Names { limit: usize },
     /// File names plus `grep -n` matches (the SEARCH panel).
     Matches { limit: usize },
     /// `grep -n` matches only (the command palette).
@@ -105,20 +107,6 @@ impl SearchPlan {
         format!(" {flags}")
     }
 
-    /// The `find | grep -v` filter that mirrors [`Self::exclude_dir_flags`].
-    fn exclude_dir_regex(&self) -> Option<String> {
-        let dirs = self.effective_exclude_dirs();
-        if dirs.is_empty() {
-            return None;
-        }
-        let alternation = dirs
-            .iter()
-            .map(|name| regex::escape(name))
-            .collect::<Vec<_>>()
-            .join("|");
-        Some(format!("(^|/)({alternation})(/|$)"))
-    }
-
     /// POSIX shell command for `root`. `quote` is the app's single quoting
     /// rule (`cob_session::posix_quote`).
     pub fn remote_command(
@@ -127,27 +115,58 @@ impl SearchPlan {
         query: &str,
         quote: impl Fn(&str) -> String,
     ) -> String {
-        let grep = self.grep_command(query, &quote);
         match self.mode {
+            SearchMode::Names { .. } => {
+                let find = self.name_find_command(query, &quote);
+                format!(
+                    "cd {} || exit 1; {find} | head -{NAME_LINE_LIMIT}; printf '\\n{MARKER}\\n'",
+                    quote(root),
+                )
+            }
             SearchMode::Matches { .. } => {
+                let grep = self.grep_command(query, &quote);
                 // Errors are not redirected: the caller reads stderr and shows
                 // it, so a missing `find`/`grep` or an unreadable directory is
                 // visible instead of looking like an empty result.
-                let find = match self.exclude_dir_regex() {
-                    Some(regex) => {
-                        format!("find . -type f | grep -vE {}", quote(&regex))
-                    }
-                    None => "find . -type f".to_string(),
-                };
+                let find = self.name_find_command(query, &quote);
                 format!(
                     "cd {} || exit 1; {find} | head -{NAME_LINE_LIMIT}; printf '\\n{MARKER}\\n'; {grep}",
                     quote(root),
                 )
             }
             SearchMode::Content { .. } | SearchMode::Files { .. } => {
+                let grep = self.grep_command(query, &quote);
                 format!("cd {} || exit 1; {grep}", quote(root))
             }
         }
+    }
+
+    /// Server-side filename pipeline. The query is filtered before the line
+    /// cap so a large repository cannot fill the first 1500 rows with unrelated
+    /// paths. Matching is fixed-string and case-insensitive, mirroring
+    /// [`cob_fs::fuzzy_file_score`].
+    fn name_find_command(&self, query: &str, quote: &impl Fn(&str) -> String) -> String {
+        let query = query.trim();
+        let mut pruned = Vec::new();
+        if !self.options.hidden {
+            pruned.push(format!("-path {}", quote("*/.*")));
+        }
+        for name in self.effective_exclude_dirs() {
+            pruned.push(format!("-name {}", quote(&name)));
+        }
+        let find = if pruned.is_empty() {
+            "find . -type f".to_string()
+        } else {
+            format!(
+                "find . {} {} {} -prune -o -type f -print",
+                quote("("),
+                pruned.join(" -o "),
+                quote(")")
+            )
+        };
+        let mut command = find;
+        command.push_str(&format!(" | grep -Fi -e {}", quote(query)));
+        command
     }
 
     fn grep_command(&self, query: &str, quote: &impl Fn(&str) -> String) -> String {
@@ -157,7 +176,9 @@ impl SearchPlan {
         let mut flags: Vec<String> = vec!["-r".into(), "-I".into()];
         match self.mode {
             SearchMode::Files { .. } => flags.push("-l".into()),
-            SearchMode::Matches { .. } | SearchMode::Content { .. } => flags.push("-n".into()),
+            SearchMode::Names { .. } | SearchMode::Matches { .. } | SearchMode::Content { .. } => {
+                flags.push("-n".into())
+            }
         }
         // Smart case is applied here, not left to the caller: a query with an
         // uppercase character is case-sensitive on both backends.
@@ -187,7 +208,8 @@ impl SearchPlan {
             format!(" --exclude={}", quote(".*"))
         };
         let limit = match self.mode {
-            SearchMode::Matches { limit }
+            SearchMode::Names { limit }
+            | SearchMode::Matches { limit }
             | SearchMode::Content { limit }
             | SearchMode::Files { limit } => limit,
         };
@@ -460,8 +482,7 @@ mod tests {
             .parse_remote(output, "main", ParseCaps::default())
             .unwrap();
         assert!(!parsed.truncated);
-        // One fuzzy name hit (`README.md` has no "main" subsequence) plus one
-        // content hit, matching the panel's two rows.
+        // One filename hit plus one content hit, matching the panel's two rows.
         assert_eq!(parsed.files.len(), 1);
         assert_eq!(parsed.files[0].path, "src/main.rs");
         assert_eq!(parsed.files[0].name, "main.rs");
@@ -474,6 +495,33 @@ mod tests {
             plan(SearchOptions::default(), SearchMode::Matches { limit: 100 })
                 .parse_remote("find: not found", "main", ParseCaps::default())
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn remote_name_search_filters_before_head_and_skips_content_grep() {
+        let command = plan(SearchOptions::default(), SearchMode::Names { limit: 80 })
+            .remote_command("/srv/app", "xtest_net.py", quote);
+        assert!(command.contains("grep -Fi -e 'xtest_net.py'"), "{command}");
+        assert!(command.contains("-path '*/.*'"), "{command}");
+        assert!(command.contains("-name 'node_modules'"), "{command}");
+        assert!(command.contains(MARKER), "{command}");
+        assert!(!command.contains("grep -r -I"), "{command}");
+        assert!(
+            command.find("grep -Fi").unwrap() < command.find("head -").unwrap(),
+            "the query must be filtered before the line cap: {command}"
+        );
+
+        let output = "./tmp/xtest_pending/xtest_pending_20261209.jsonl.replay.sent\n\
+                      ./lib/utils/hvg_scripts/xtest/web/xtest_net.py\n\
+                      __COBDECK_FILE_SEARCH__\n";
+        let parsed = plan(SearchOptions::default(), SearchMode::Names { limit: 80 })
+            .parse_remote(output, "xtest_net.py", ParseCaps::default())
+            .unwrap();
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(
+            parsed.files[0].path,
+            "lib/utils/hvg_scripts/xtest/web/xtest_net.py"
         );
     }
 
@@ -616,6 +664,7 @@ mod tests {
     #[test]
     fn remote_commands_do_not_redirect_stderr() {
         for mode in [
+            SearchMode::Names { limit: 10 },
             SearchMode::Matches { limit: 10 },
             SearchMode::Content { limit: 10 },
             SearchMode::Files { limit: 10 },
@@ -651,9 +700,13 @@ mod tests {
             .with_exclude_dirs(Vec::new())
             .remote_command("/srv/app", "x", quote);
         assert!(!command.contains("--exclude-dir"), "{command}");
-        // With no excludes the find step does not need the filter at all.
-        assert!(command.contains("find . -type f |"), "{command}");
-        assert!(!command.contains("grep -vE"), "{command}");
+        assert!(!command.contains("node_modules"), "{command}");
+        // With no excludes, only the hidden-path prune remains in `find`.
+        assert!(
+            command.contains("find . '(' -path '*/.*' ')' -prune"),
+            "{command}"
+        );
+        assert!(command.contains("grep -Fi -e 'x'"), "{command}");
     }
 
     #[test]
@@ -683,8 +736,7 @@ mod tests {
         };
         let command =
             plan(options, SearchMode::Matches { limit: 5 }).remote_command("/srv/app", "x", quote);
-        assert!(command.contains("grep -vE"), "{command}");
-        assert!(command.contains("vendor"), "{command}");
+        assert!(command.contains("-name 'vendor'"), "{command}");
     }
 
     #[test]

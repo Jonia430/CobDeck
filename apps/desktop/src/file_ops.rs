@@ -53,9 +53,10 @@ pub(crate) struct FileDrag {
     /// The workspace the row belongs to; a drop into another workspace must be
     /// refused because the relative path would address a different file.
     pub ws: String,
-    pub path: String,
+    /// One path for a plain drag, or the whole visible selection when the
+    /// dragged row is part of a multi-selection.
+    pub paths: Vec<String>,
     pub label: SharedString,
-    pub is_dir: bool,
     pub remote: bool,
 }
 

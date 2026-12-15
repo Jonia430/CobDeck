@@ -1193,6 +1193,12 @@ impl PaneDockLab {
         {
             let panel_id = gpui_kit::component::dock::PanelId::from(panel.entity_id());
             self.area.update(cx, |area, cx| {
+                // Activating another pane from outside the Dock (for example a
+                // session row in the sidebar) must reveal the split layout.
+                // Selecting the panel alone keeps a zoomed group covering it.
+                if area.is_zoomed() {
+                    area.set_zoomed_out(window, cx);
+                }
                 area.select_panel(panel_id, window, cx);
             });
             self.source_active = active;
@@ -1725,9 +1731,82 @@ fn build_node_layout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::TestAppContext;
+    use std::{cell::RefCell, rc::Rc};
 
     fn leaf(pane_id: &str) -> PaneNode {
         PaneNode::leaf(pane_id)
+    }
+
+    fn snapshot(active: &str) -> PaneDockSnapshot {
+        PaneDockSnapshot {
+            root: Some(split(
+                "s1",
+                SplitDirection::Row,
+                0.5,
+                leaf("p1"),
+                leaf("p2"),
+            )),
+            active: Some(active.to_string()),
+            seeds: vec![
+                PaneDockSeed::new(
+                    "p1".to_string(),
+                    "Terminal 1".into(),
+                    PaneDockContent::Missing("Terminal 1".into()),
+                ),
+                PaneDockSeed::new(
+                    "p2".to_string(),
+                    "Terminal 2".into(),
+                    PaneDockContent::Missing("Terminal 2".into()),
+                ),
+            ],
+        }
+    }
+
+    #[gpui_kit::test]
+    fn activating_another_pane_clears_dock_zoom(cx: &mut TestAppContext) {
+        cx.update(|cx| gpui_kit::init(cx));
+        let slot = Rc::new(RefCell::new(None));
+        let slot_for_view = slot.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let lab = cx.new(|cx| {
+                PaneDockLab::new(
+                    WeakEntity::new_invalid(),
+                    "test-pane-dock".into(),
+                    "t1".to_string(),
+                    snapshot("p1"),
+                    window,
+                    cx,
+                )
+            });
+            *slot_for_view.borrow_mut() = Some(lab.clone());
+            gpui_kit::base::Root::new(lab, window, cx)
+        });
+        let lab = slot.borrow_mut().take().expect("pane dock");
+        cx.run_until_parked();
+
+        let (area, first_pane_node) = cx.update(|_, cx| {
+            let lab = lab.read(cx);
+            let area = lab.area.clone();
+            let node = lab.panels["p1"].read(cx).source.expect("p1 source node");
+            (area, node)
+        });
+        cx.update(|window, cx| {
+            area.update(cx, |area, cx| {
+                area.set_zoomed_in(first_pane_node, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.read(|cx| area.read(cx).is_zoomed()));
+
+        cx.update(|window, cx| {
+            lab.update(cx, |lab, cx| lab.sync(snapshot("p2"), window, cx));
+        });
+
+        assert!(
+            !cx.read(|cx| area.read(cx).is_zoomed()),
+            "activating another pane must reveal the split instead of leaving the first pane zoomed"
+        );
     }
 
     #[test]

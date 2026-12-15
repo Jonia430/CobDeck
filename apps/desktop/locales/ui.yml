@@ -511,6 +511,9 @@ _version: 2
 "复制路径":
   en: "Copy path"
   zh-CN: "复制路径"
+"复制工作区路径":
+  en: "Copy workspace path"
+  zh-CN: "复制工作区路径"
 "复制相对路径":
   en: "Copy relative path"
   zh-CN: "复制相对路径"
@@ -559,6 +562,9 @@ _version: 2
 "将「{name}」移到回收站？":
   en: "Move “{name}” to the trash?"
   zh-CN: "将「{name}」移到回收站？"
+"将选中的 {count} 项移到回收站？":
+  en: "Move the {count} selected items to the trash?"
+  zh-CN: "将选中的 {count} 项移到回收站？"
 "工作中":
   en: "Working"
   zh-CN: "工作中"
@@ -616,6 +622,9 @@ _version: 2
 "已永久删除 {label}":
   en: "Deleted {label} permanently"
   zh-CN: "已永久删除 {label}"
+"已永久删除 {count} 项":
+  en: "Deleted {count} items permanently"
+  zh-CN: "已永久删除 {count} 项"
 "已连接":
   en: "Connected"
   zh-CN: "已连接"
@@ -925,6 +934,9 @@ _version: 2
 "永久删除「{name}」？远程文件没有回收站，此操作不可撤销。":
   en: "Delete “{name}” permanently? Remote files have no trash; this cannot be undone."
   zh-CN: "永久删除「{name}」？远程文件没有回收站，此操作不可撤销。"
+"永久删除选中的 {count} 项？远程文件没有回收站，此操作不可撤销。":
+  en: "Delete the {count} selected items permanently? Remote files have no trash; this cannot be undone."
+  zh-CN: "永久删除选中的 {count} 项？远程文件没有回收站，此操作不可撤销。"
 "没有可撤销的文件操作":
   en: "No file operation to undo"
   zh-CN: "没有可撤销的文件操作"
@@ -1033,6 +1045,9 @@ _version: 2
 "系统回收站不可用，将永久删除「{name}」。此操作不可撤销。":
   en: "The system trash is unavailable; “{name}” will be deleted permanently. This cannot be undone."
   zh-CN: "系统回收站不可用，将永久删除「{name}」。此操作不可撤销。"
+"系统回收站不可用，将永久删除选中的 {count} 项。此操作不可撤销。":
+  en: "The system trash is unavailable; the {count} selected items will be deleted permanently. This cannot be undone."
+  zh-CN: "系统回收站不可用，将永久删除选中的 {count} 项。此操作不可撤销。"
 "系统默认":
   en: "System default"
   zh-CN: "系统默认"
