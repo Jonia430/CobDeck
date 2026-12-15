@@ -2,7 +2,9 @@
 
 > 目的：记录本轮排查到的现象、日志证据、已修复问题，以及在 Windows 上继续分析 `crash.dmp` 所需的步骤。
 >
-> 相关提交：`34d5442 fix(ssh): harden pooled shell recovery and unify Beijing timestamps`
+> 相关提交：
+> - 崩溃版本：`6d9b9f5`（tag `v0.2.0`）
+> - 修复提交：`34d5442 fix(ssh): harden pooled shell recovery and unify Beijing timestamps`
 >
 > 说明：Linux 开发机只做静态修改，未在 Linux 上编译；所有构建/测试需在 Windows 上完成。
 
@@ -111,13 +113,37 @@ anchor 是每个 pane 的**远端 shell 进程身份标识**（PID + 启动时�
 - `grow` 锁等待没有受调用方 deadline 约束；
 - 日志统一使用 `env_logger` 默认 UTC 时间，不符合北京时间要求。
 
-### 3.7 尚未定位的崩溃
+### 3.7 崩溃现场（由 3.8 的 dump 分析继续收敛）
 
 8 个终端 + split 时的卡死/崩溃目前没有 `panic.log`：
 
 - 可能停在 `open_overflow_channel` 的扩容认证 / `grow` 锁等待；
-- 也可能是原生崩溃、栈溢出或 UI 进程被外部终止；
-- 需要根据 Windows `crash.dmp`、事件查看器以及重建后的阶段日志确认。
+- 也可能是原生崩溃、栈溢出或 UI 进程被外部终止。
+
+Win10 上实际生成的 `cobdeck.exe.284372.dmp` 已把故障缩小到 GPUI 的绘制路径，见 3.8。
+
+### 3.8 Win10 v0.2.0 崩溃 dump 定位（2026-12-15 补充）
+
+本次崩溃的 exe 是本机安装的 v0.2.0 包 `D:\NiceTools\CobDeck\cobdeck.exe`（61,841,920 字节，SHA-256 `053BD6C3433D26E545E2C3DCBE4B8C3CA3CE9F42DB370A766F32269A2DCD98D2`），对应提交 `6d9b9f5`，**不包含** `34d5442` 的 SSH 修复。因此新版本的日志不能直接解释这次崩溃，`34d5442` 的 SSH 连接池修改也没有覆盖下面这条 UI 绘制路径。
+
+用户提供的 Win10 崩溃分析截图包含以下关键事实：
+
+- `cobdeck.exe.284372.dmp`（64 位）：异常码 `0xC000041D STATUS_FATAL_USER_CALLBACK_EXCEPTION`；崩溃线程 15016；RIP 为 `cobdeck.exe+0x9227C7`，该指令调用 `cobdeck.exe+0xa5a1a0`。
+- 用安装包 exe 的 PE 映像按 RVA 反汇编，并与 `6d9b9f5` 同源构建的符号表对照，得到：
+  - `+0x922760`：`<SmallVec<[gpui::element::GlobalElementId; 2]> as FromIterator<GlobalElementId>>::from_iter<Cloned<Iter<GlobalElementId>>>`；
+  - `+0xa5a1a0`：上述 `SmallVec` 的 `try_grow`，最终调用 Windows 进程堆（`HeapAlloc`/`HeapReAlloc`）；
+  - 4 个调用点为 `gpui::elements::div::Interactivity::paint_mouse_listeners`（2 处）、`paint_scroll_listener`、`paint_hover_group_handler`。
+- 这 4 个调用点都来自 `gpui-fast/src/fast/retained.rs` 的 `enclosing_retained_subtrees(window)`：绘制 `Div` 时为了注册 hover / scroll / group-hover 监听器，克隆 `Window.retained_state.subtree_stack`（`Vec<GlobalElementId>`）。
+- 因而这次崩溃发生在 **UI 绘制阶段**（Win32 窗口回调中执行 `Div` 绘制与事件监听器注册），不是 SSH transport 扩容、Tokio 认证或 `grow` 锁等待。`0xC000041D` 表示异常从用户回调边界逃逸；结合 v0.2.0 已安装 `panic.log` hook 但没有生成 `panic.log`，证据更符合原生异常/堆分配失败，而不是普通可 unwind 的 Rust panic。
+
+截图中的两处判断需要修正：
+
+- **`cobdeck.exe` 不是搜狗输入法进程。** 它是 Rust/GPUI 应用；中文 Windows 上 GUI/文本输入进程加载 `SogouPY.ime`、`SogouTSF.ime`、`PicFace64.dll` 等 IME DLL 是正常注入/输入法组件行为，不能据此把崩溃归因于输入法或把 `cobdeck.exe` 的代码称为“C++ 模板辅助方法”。
+- **`crashrpt.exe.221960.dmp` 与 CobDeck 无关。** 这是 32 位搜狗 CrashRpt 上报进程自身的 `0xC0000409`（`FAST_FAIL_STACK_COOKIE_CHECK_FAILURE`），栈在 `wininet.dll` 的网络下载路径；CobDeck 不导入 `wininet.dll`/`urlmon.dll`/`winhttp.dll`，也没有链接 CrashRpt。两份 dump 间隔约 6 秒不表示 CobDeck 连续发生两次同类崩溃。
+
+当前只能确认到 `gpui-fast 0.1.19` 的 retained-subtree 绘制路径与 Windows 堆分配失败/原生异常；要区分“堆已被更早的 native 代码破坏”“`subtree_stack` 异常增长/损坏”还是渲染/终端 native 依赖越界，仍需要该 dump 的完整异常上下文与调用栈（`!analyze -v`、`.ecxr; kv`、`~*k`、`lm`）或同构建 PDB。注意：解析模块 RVA 不需要全内存 dump，匹配的 exe/PDB 即可；全内存 dump 只在需要检查堆内容和损坏痕迹时才有必要。
+
+可用于隔离验证（不是最终修复）的环境变量是 `GPUI_VIEW_RETENTION=0`：v0.2.0 的 `gpui-fast` 会关闭 view retention，`subtree_stack` 保持为空，`enclosing_retained_subtrees` 不再走 `SmallVec::try_grow` 的堆分配路径。若设置后不再崩溃，可确认问题由 retained-subtree 绘制路径触发；若仍崩溃，说明在进入该路径之前已有更底层的内存破坏。
 
 ## 4. 已完成的修复（提交 `34d5442`）
 
@@ -265,7 +291,7 @@ $env:_NT_SYMBOL_PATH = "srv*C:\symbols*https://msdl.microsoft.com/download/symbo
 
 ### 5.4 仍需关注/后续项
 
-- 8 终端 + split 的崩溃根因尚未由 `crash.dmp` 证实；若新版本仍复现，请按 5.2/5.3 收集日志和 dump。
+- 8 终端 + split 的崩溃在 v0.2.0（`6d9b9f5`）上已由 dump 将故障缩小到 `gpui-fast` 的 `Div` 绘制 / `enclosing_retained_subtrees` 堆分配路径，但原生异常的根本诱因仍需完整异常上下文/调用栈或同版本 PDB 才能确认；`34d5442` 只修复 SSH 池与日志问题，不能视为已修复该崩溃。先用 `GPUI_VIEW_RETENTION=0` 做隔离验证，再按 5.2/5.3 收集完整 `kv`/`lm` 输出。
 - `ChannelOpenFailure::Other { code }` 等未知服务端错误目前仍作为普通错误返回，没有统一重试策略。
 - 强制取消超过 5 秒后 drop 正在 `channel_open_session()` 的 future，理论上仍存在极小的确认回包竞态；如果 dump/日志显示服务端 session 仍泄漏，需要进一步处理。
 - `split_pane` 当前远端取的是 `cwd_display()`（保存的 `start_dir`），不是实时 `working_dir()`；源 pane `cd` 后再 split 会回到旧目录，需要单独决定是否改为实时路径（会依赖 anchor 上报的 CWD）。
