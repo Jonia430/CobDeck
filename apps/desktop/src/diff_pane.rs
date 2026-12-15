@@ -1082,8 +1082,9 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::current_dir()
-            .unwrap()
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
             .join("target")
             .join("tmp")
             .join(format!(
