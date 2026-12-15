@@ -1171,12 +1171,12 @@ impl SessionSidebarItem {
         item: SidebarMenuItem,
         workspace_id: String,
         pane_id: String,
-        indicator: Indicator,
+        indicator: Option<Indicator>,
         mark: Option<(Entity<StatusMarkView>, StatusMarkSpec, bool)>,
     ) -> Self {
         Self {
             item,
-            status_lamp: Some(SidebarStatusLamp { indicator, mark }),
+            status_lamp: indicator.map(|indicator| SidebarStatusLamp { indicator, mark }),
             workspace_id: Some(workspace_id),
             pane_id: Some(pane_id),
             collapsed: false,
@@ -12503,7 +12503,6 @@ impl DeckApp {
                 has_agent,
                 status.status,
                 status.finished_unread && !status.visible,
-                status.exited,
             );
         }
         flags
@@ -14287,7 +14286,8 @@ impl DeckApp {
                     };
                     has_terminal_panes = true;
                     let pane_status = terminal.read(cx).status();
-                    if !sidebar_session_visible(show_terminals, pane_status.agent.is_some()) {
+                    let has_agent = pane_status.agent.is_some();
+                    if !sidebar_session_visible(show_terminals, has_agent) {
                         continue;
                     }
                     let title = sidebar_session_label(
@@ -14301,6 +14301,7 @@ impl DeckApp {
                         SharedString::from(title.clone())
                     };
                     let indicator = status::session_indicator(
+                        has_agent,
                         pane_status.status,
                         pane_status.finished_unread && !pane_status.visible,
                     );
@@ -14322,19 +14323,33 @@ impl DeckApp {
                             }
                             this.activate_pane(&tab_id, &activate_pane, window, cx);
                         }));
-                    let mark = self.mark_parts(&self.session_marks, &owned_pane_id, indicator, cx);
-                    if let Some((mark, spec, animate)) = mark.clone() {
-                        let position = SharedString::from((tab_index + 1).to_string());
-                        let muted = cx.theme().muted_foreground;
-                        item = item.suffix(move |_, cx| {
-                            mark.update(cx, |view, cx| view.set(spec, animate, cx));
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .child(Label::new(position.clone()).text_xs().text_color(muted))
-                                .child(mark.clone())
-                                .into_any_element()
-                        });
+                    let mark = indicator.and_then(|indicator| {
+                        self.mark_parts(&self.session_marks, &owned_pane_id, indicator, cx)
+                    });
+                    match mark.clone() {
+                        Some((mark, spec, animate)) => {
+                            let position = SharedString::from((tab_index + 1).to_string());
+                            let muted = cx.theme().muted_foreground;
+                            item = item.suffix(move |_, cx| {
+                                mark.update(cx, |view, cx| view.set(spec, animate, cx));
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(Label::new(position.clone()).text_xs().text_color(muted))
+                                    .child(mark.clone())
+                                    .into_any_element()
+                            });
+                        }
+                        None => {
+                            let position = SharedString::from((tab_index + 1).to_string());
+                            let muted = cx.theme().muted_foreground;
+                            item = item.suffix(move |_, _| {
+                                h_flex()
+                                    .items_center()
+                                    .child(Label::new(position.clone()).text_xs().text_color(muted))
+                                    .into_any_element()
+                            });
+                        }
                     }
                     if active_workspace {
                         let close_weak = cx.entity().downgrade();
@@ -14736,8 +14751,9 @@ impl DeckApp {
                             .pane_in_tab(tab)
                             .map(PaneItem::icon)
                             .unwrap_or(IconName::SquareTerminal);
-                        // Terminal tabs get one dot: attention > finished >
-                        // working > quiet, the same precedence as 0.x.
+                        // Only tabs with an Agent get one dot: attention >
+                        // finished > working > quiet, the same precedence as
+                        // 0.x.
                         let dot = self
                             .tab_indicator_for(space, tab, cx)
                             .and_then(|indicator| {

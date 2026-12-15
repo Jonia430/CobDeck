@@ -57,7 +57,6 @@ pub struct PaneStatus {
     pub agent_id: Option<SharedString>,
     pub agent: Option<SharedString>,
     pub finished_unread: bool,
-    pub exited: bool,
     pub visible: bool,
 }
 
@@ -797,7 +796,6 @@ impl TerminalPane {
                 agent_id: None,
                 agent: None,
                 finished_unread: false,
-                exited: self.exit.is_some(),
                 visible: self.visible,
             };
         };
@@ -813,7 +811,6 @@ impl TerminalPane {
                 .as_ref()
                 .map(|agent| SharedString::from(agent.name.clone())),
             finished_unread: meta.finished_unread,
-            exited: self.exit.is_some() || meta.status.is_terminal(),
             visible: self.visible,
         }
     }

@@ -8,10 +8,11 @@
 //! 2. a finished-and-unread turn is green and steady (it outranks a working
 //!    sibling because it is waiting to be read);
 //! 3. an agent working is yellow and pulses; thinking is yellow but steady;
-//! 4. a quiet pane is grey;
-//! 5. a tab whose shells all exited is red, even without an agent.
+//! 4. a quiet agent is grey.
 //!
 //! The first row that applies wins; a green finished mark never pulses.
+//! Indicators are strictly Agent status surfaces: tabs, workspace rows and
+//! session rows without an Agent produce no indicator.
 
 use cob_agent::SessionStatus;
 
@@ -42,22 +43,10 @@ pub struct Flags {
     pub working: bool,
     pub blinking: bool,
     pub finished: bool,
-    pub panes: usize,
-    pub exited: usize,
 }
 
 impl Flags {
-    pub fn add(
-        &mut self,
-        has_agent: bool,
-        status: SessionStatus,
-        finished_unread: bool,
-        exited: bool,
-    ) {
-        self.panes += 1;
-        if exited {
-            self.exited += 1;
-        }
+    pub fn add(&mut self, has_agent: bool, status: SessionStatus, finished_unread: bool) {
         if !has_agent {
             return;
         }
@@ -79,18 +68,10 @@ impl Flags {
     }
 }
 
-/// A tab's indicator. Only tabs that contain at least one terminal get a dot:
-/// editor and diff-only tabs have no session state to report. A terminal tab
-/// with no agent still gets a muted dot, and an all-exited tab gets red.
+/// A tab's indicator. Only tabs that contain an Agent get a dot; plain
+/// terminal, editor and diff-only tabs have no Agent status to report.
 pub fn tab_indicator(flags: Flags) -> Option<Indicator> {
-    if flags.panes == 0 {
-        return None;
-    }
-    let mut indicator = agent_indicator(flags);
-    if indicator.tone == StatusTone::Muted && flags.exited == flags.panes {
-        indicator.tone = StatusTone::Danger;
-    }
-    Some(indicator)
+    flags.has_agent.then(|| agent_indicator(flags))
 }
 
 fn agent_indicator(flags: Flags) -> Indicator {
@@ -113,9 +94,17 @@ fn agent_indicator(flags: Flags) -> Indicator {
     Indicator { tone, motion }
 }
 
-/// One session row. This mirrors 0.1's status mapping: working/thinking amber,
-/// attention red, finished-unread green, and idle/starting/exited grey.
-pub fn session_indicator(status: SessionStatus, finished_unread: bool) -> Indicator {
+/// One Agent session row. This mirrors 0.1's status mapping: working/thinking
+/// amber, attention red, finished-unread green, and idle/starting/exited grey.
+/// A plain terminal row has no Agent status and produces no indicator.
+pub fn session_indicator(
+    has_agent: bool,
+    status: SessionStatus,
+    finished_unread: bool,
+) -> Option<Indicator> {
+    if !has_agent {
+        return None;
+    }
     let tone = match status {
         SessionStatus::Starting | SessionStatus::Unknown => StatusTone::Muted,
         SessionStatus::Working | SessionStatus::Thinking => StatusTone::Warning,
@@ -130,12 +119,11 @@ pub fn session_indicator(status: SessionStatus, finished_unread: bool) -> Indica
     } else {
         StatusMotion::Steady
     };
-    Indicator { tone, motion }
+    Some(Indicator { tone, motion })
 }
 
 /// A workspace row's indicator. A workspace with no agent at all has no dot;
-/// one with an agent shows its aggregate state. Unlike a tab, an all-exited
-/// workspace remains grey, matching 0.1's session-oriented workspace summary.
+/// one with an agent shows its aggregate state.
 pub fn workspace_indicator(flags: Flags) -> Option<Indicator> {
     flags.has_agent.then(|| agent_indicator(flags))
 }
@@ -149,16 +137,16 @@ mod tests {
     };
     use crate::ui::motion::StatusMotion;
 
-    fn flags(has_agent: bool, status: SessionStatus, finished: bool, exited: bool) -> Flags {
+    fn flags(has_agent: bool, status: SessionStatus, finished: bool) -> Flags {
         let mut flags = Flags::default();
-        flags.add(has_agent, status, finished, exited);
+        flags.add(has_agent, status, finished);
         flags
     }
 
     #[test]
     fn an_idle_agent_with_nothing_unread_is_muted() {
         assert_eq!(
-            tab_indicator(flags(true, SessionStatus::Idle, false, false))
+            tab_indicator(flags(true, SessionStatus::Idle, false))
                 .unwrap()
                 .tone,
             StatusTone::Muted
@@ -167,25 +155,25 @@ mod tests {
 
     #[test]
     fn a_finished_unread_turn_is_green_and_steady() {
-        let indicator = tab_indicator(flags(true, SessionStatus::Idle, true, false)).unwrap();
+        let indicator = tab_indicator(flags(true, SessionStatus::Idle, true)).unwrap();
         assert_eq!(indicator.tone, StatusTone::Success);
         assert_eq!(indicator.motion, StatusMotion::Steady);
     }
 
     #[test]
     fn work_pulses_and_thinking_stays_steady() {
-        let working = tab_indicator(flags(true, SessionStatus::Working, false, false)).unwrap();
+        let working = tab_indicator(flags(true, SessionStatus::Working, false)).unwrap();
         assert_eq!(working.tone, StatusTone::Warning);
         assert_eq!(working.motion, StatusMotion::WORKING);
-        let thinking = tab_indicator(flags(true, SessionStatus::Thinking, false, false)).unwrap();
+        let thinking = tab_indicator(flags(true, SessionStatus::Thinking, false)).unwrap();
         assert_eq!(thinking.tone, StatusTone::Warning);
         assert_eq!(thinking.motion, StatusMotion::Steady);
     }
 
     #[test]
     fn attention_outranks_a_working_sibling() {
-        let mut flags = flags(true, SessionStatus::Working, false, false);
-        flags.add(true, SessionStatus::Blocked, false, false);
+        let mut flags = flags(true, SessionStatus::Working, false);
+        flags.add(true, SessionStatus::Blocked, false);
         let indicator = tab_indicator(flags).unwrap();
         assert_eq!(indicator.tone, StatusTone::Danger);
         assert_eq!(indicator.motion, StatusMotion::Steady);
@@ -193,19 +181,27 @@ mod tests {
 
     #[test]
     fn a_finished_turn_outranks_a_working_sibling() {
-        let mut flags = flags(true, SessionStatus::Working, false, false);
-        flags.add(true, SessionStatus::Idle, true, false);
+        let mut flags = flags(true, SessionStatus::Working, false);
+        flags.add(true, SessionStatus::Idle, true);
         let indicator = tab_indicator(flags).unwrap();
         assert_eq!(indicator.tone, StatusTone::Success);
         assert_eq!(indicator.motion, StatusMotion::Steady);
     }
 
     #[test]
-    fn a_tab_without_an_agent_is_muted_unless_every_shell_exited() {
-        let quiet = tab_indicator(flags(false, SessionStatus::Idle, false, false)).unwrap();
-        assert_eq!(quiet.tone, StatusTone::Muted);
-        let exited = tab_indicator(flags(false, SessionStatus::Exited, false, true)).unwrap();
-        assert_eq!(exited.tone, StatusTone::Danger);
+    fn a_tab_without_an_agent_has_no_indicator() {
+        assert_eq!(
+            tab_indicator(flags(false, SessionStatus::Idle, false)),
+            None
+        );
+        assert_eq!(
+            tab_indicator(flags(false, SessionStatus::Working, false)),
+            None
+        );
+        assert_eq!(
+            tab_indicator(flags(false, SessionStatus::Exited, false)),
+            None
+        );
     }
 
     #[test]
@@ -216,42 +212,66 @@ mod tests {
     #[test]
     fn a_session_uses_the_same_status_colours_as_0_1() {
         assert_eq!(
-            session_indicator(SessionStatus::Working, false).tone,
+            session_indicator(true, SessionStatus::Working, false)
+                .unwrap()
+                .tone,
             StatusTone::Warning
         );
         assert_eq!(
-            session_indicator(SessionStatus::Thinking, false).tone,
+            session_indicator(true, SessionStatus::Thinking, false)
+                .unwrap()
+                .tone,
             StatusTone::Warning
         );
         assert_eq!(
-            session_indicator(SessionStatus::Blocked, false).tone,
+            session_indicator(true, SessionStatus::Blocked, false)
+                .unwrap()
+                .tone,
             StatusTone::Danger
         );
         assert_eq!(
-            session_indicator(SessionStatus::Idle, true).tone,
+            session_indicator(true, SessionStatus::Idle, true)
+                .unwrap()
+                .tone,
             StatusTone::Success
         );
         assert_eq!(
-            session_indicator(SessionStatus::Idle, false).tone,
+            session_indicator(true, SessionStatus::Idle, false)
+                .unwrap()
+                .tone,
             StatusTone::Muted
         );
         assert_eq!(
-            session_indicator(SessionStatus::Starting, false).tone,
+            session_indicator(true, SessionStatus::Starting, false)
+                .unwrap()
+                .tone,
             StatusTone::Muted
         );
         assert_eq!(
-            session_indicator(SessionStatus::Exited, false).tone,
+            session_indicator(true, SessionStatus::Exited, false)
+                .unwrap()
+                .tone,
             StatusTone::Muted
         );
     }
 
     #[test]
-    fn a_workspace_shows_no_dot_without_an_agent() {
+    fn a_plain_terminal_session_has_no_indicator() {
+        assert_eq!(session_indicator(false, SessionStatus::Idle, false), None);
         assert_eq!(
-            workspace_indicator(flags(false, SessionStatus::Idle, false, false)),
+            session_indicator(false, SessionStatus::Working, false),
             None
         );
-        let indicator = workspace_indicator(flags(true, SessionStatus::Working, false, false));
+        assert_eq!(session_indicator(false, SessionStatus::Exited, false), None);
+    }
+
+    #[test]
+    fn a_workspace_shows_no_dot_without_an_agent() {
+        assert_eq!(
+            workspace_indicator(flags(false, SessionStatus::Idle, false)),
+            None
+        );
+        let indicator = workspace_indicator(flags(true, SessionStatus::Working, false));
         assert_eq!(
             indicator,
             Some(Indicator {
@@ -262,9 +282,9 @@ mod tests {
     }
 
     #[test]
-    fn an_all_exited_workspace_stays_grey() {
+    fn an_exited_agent_workspace_stays_grey() {
         assert_eq!(
-            workspace_indicator(flags(true, SessionStatus::Exited, false, true)),
+            workspace_indicator(flags(true, SessionStatus::Exited, false)),
             Some(Indicator {
                 tone: StatusTone::Muted,
                 motion: StatusMotion::Steady,
