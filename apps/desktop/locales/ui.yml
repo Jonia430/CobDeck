@@ -1699,3 +1699,30 @@ _version: 2
 "始终开启":
   en: "Always on"
   zh-CN: "始终开启"
+"对比选中":
+  en: "Compare Selected"
+  zh-CN: "对比选中"
+"两个文件内容一致":
+  en: "The two files are identical"
+  zh-CN: "两个文件内容一致"
+"选中的两个文件没有差异":
+  en: "The selected files have no differences"
+  zh-CN: "选中的两个文件没有差异"
+"无法读取要对比的文件：{path}：{error}":
+  en: "Could not read file for comparison: {path}: {error}"
+  zh-CN: "无法读取要对比的文件：{path}：{error}"
+"丢弃更改":
+  en: "Discard changes"
+  zh-CN: "丢弃更改"
+"丢弃「{name}」的更改？此操作不可撤销。":
+  en: "Discard changes to “{name}”? This cannot be undone."
+  zh-CN: "丢弃「{name}」的更改？此操作不可撤销。"
+"丢弃选中的 {count} 个文件的更改？此操作不可撤销。":
+  en: "Discard changes to the selected {count} files? This cannot be undone."
+  zh-CN: "丢弃选中的 {count} 个文件的更改？此操作不可撤销。"
+"暂存目录":
+  en: "Stage directory"
+  zh-CN: "暂存目录"
+"取消暂存目录":
+  en: "Unstage directory"
+  zh-CN: "取消暂存目录"

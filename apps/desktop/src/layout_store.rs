@@ -43,6 +43,10 @@ pub struct PaneRecord {
     /// Diff tabs for renames: the path on the other side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orig_path: Option<String>,
+    /// Diff tabs that compare two selected files instead of reading a Git
+    /// diff. `orig_path` is the left side and `path` is the right side.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub comparison: bool,
     /// A local file opened outside the workspace. Its backend is restored at
     /// the file's parent instead of the workspace root.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -62,6 +66,7 @@ impl PaneRecord {
             cwd: Some(cwd.into()),
             staged: None,
             orig_path: None,
+            comparison: false,
             external: false,
             show_line_timestamps: false,
         }
@@ -80,6 +85,7 @@ impl PaneRecord {
             cwd: None,
             staged: None,
             orig_path: None,
+            comparison: false,
             external: false,
             show_line_timestamps: false,
         }
@@ -93,6 +99,7 @@ impl PaneRecord {
             cwd: None,
             staged: None,
             orig_path: None,
+            comparison: false,
             external: true,
             show_line_timestamps: false,
         }
@@ -111,6 +118,25 @@ impl PaneRecord {
             cwd: None,
             staged: Some(staged),
             orig_path,
+            comparison: false,
+            external: false,
+            show_line_timestamps: false,
+        }
+    }
+
+    pub fn comparison(
+        title: impl Into<String>,
+        left_path: impl Into<String>,
+        right_path: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: PaneKind::Diff,
+            title: title.into(),
+            path: Some(right_path.into()),
+            cwd: None,
+            staged: None,
+            orig_path: Some(left_path.into()),
+            comparison: true,
             external: false,
             show_line_timestamps: false,
         }
@@ -392,6 +418,18 @@ mod tests {
         let restored: PaneRecord = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(restored, record);
         assert!(restored.external);
+    }
+
+    #[test]
+    fn file_comparison_records_round_trip_with_both_sides() {
+        let record = PaneRecord::comparison("a.txt ↔ b.txt", "src/a.txt", "src/b.txt");
+        let bytes = serde_json::to_vec(&record).unwrap();
+        let restored: PaneRecord = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(restored, record);
+        assert!(restored.comparison);
+        assert_eq!(restored.orig_path.as_deref(), Some("src/a.txt"));
+        assert_eq!(restored.path.as_deref(), Some("src/b.txt"));
     }
 
     #[test]

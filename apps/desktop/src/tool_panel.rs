@@ -47,6 +47,8 @@ pub(crate) struct FilesToolData {
     pub rows: Arc<Vec<FileTreeRow>>,
     /// Visible non-root paths in tree order, for batch operations and drags.
     pub selected_paths: Arc<Vec<String>>,
+    /// Left/right selected files when exactly two file rows are selected.
+    pub comparison_paths: Option<(String, String)>,
     pub scroll_handle: UniformListScrollHandle,
     pub focus_handle: FocusHandle,
     /// The window's file clipboard, so Paste is disabled when it holds a path
@@ -158,7 +160,7 @@ fn git_label_rank(label: char) -> u8 {
         'R' => 4,
         'C' => 5,
         'A' => 6,
-        'U' => 7,
+        'U' | '?' => 7,
         'I' => 8,
         _ => 9,
     }
@@ -180,7 +182,7 @@ pub(crate) struct SearchToolData {
     pub files: Vec<ContentFileRow>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GitToolFile {
     pub path: String,
     pub code: char,
@@ -188,6 +190,187 @@ pub(crate) struct GitToolFile {
     /// The row belongs to the staged section; clicking opens the HEAD → index
     /// diff instead of the index → working-tree one.
     pub staged: bool,
+}
+
+/// One visible row of the GIT panel's per-section file tree.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum GitTreeRow {
+    Directory {
+        path: String,
+        name: String,
+        depth: usize,
+        collapsed: bool,
+        /// Highest-priority status code among the files below this directory.
+        code: char,
+        /// Every file below the directory is deleted, so the directory name is
+        /// struck through like its files.
+        all_deleted: bool,
+    },
+    File {
+        name: String,
+        depth: usize,
+        file: GitToolFile,
+    },
+}
+
+struct GitTreeDir {
+    path: String,
+    dirs: std::collections::BTreeMap<String, GitTreeDir>,
+    files: Vec<GitToolFile>,
+}
+
+impl GitTreeDir {
+    fn new(path: String) -> Self {
+        Self {
+            path,
+            dirs: std::collections::BTreeMap::new(),
+            files: Vec::new(),
+        }
+    }
+}
+
+struct GitTreeSummary {
+    code: Option<char>,
+    all_deleted: bool,
+}
+
+impl GitTreeSummary {
+    fn visit(&mut self, dir: &GitTreeDir) {
+        for child in dir.dirs.values() {
+            self.visit(child);
+        }
+        for file in &dir.files {
+            if file.code != 'D' {
+                self.all_deleted = false;
+            }
+            self.code = Some(match self.code {
+                Some(current) if git_label_rank(current) <= git_label_rank(file.code) => current,
+                _ => file.code,
+            });
+        }
+    }
+}
+
+/// Flatten one section's changed files into visible tree rows. Directories sort
+/// before files at each level; a collapsed directory keeps its own row and
+/// hides its descendants.
+fn build_git_tree(
+    files: &[&GitToolFile],
+    staged: bool,
+    collapsed: &HashSet<(bool, String)>,
+) -> Vec<GitTreeRow> {
+    let mut root = GitTreeDir::new(String::new());
+    for file in files {
+        let parts: Vec<&str> = file
+            .path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect();
+        let Some((_, dir_parts)) = parts.split_last() else {
+            continue;
+        };
+        let mut node = &mut root;
+        let mut prefix = String::new();
+        for part in dir_parts {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            let child_prefix = prefix.clone();
+            node = node
+                .dirs
+                .entry((*part).to_string())
+                .or_insert_with(|| GitTreeDir::new(child_prefix));
+        }
+        node.files.push((*file).clone());
+    }
+    sort_git_tree(&mut root);
+    let mut rows = Vec::new();
+    flatten_git_tree(&root, 0, staged, collapsed, &mut rows);
+    rows
+}
+
+fn sort_git_tree(dir: &mut GitTreeDir) {
+    dir.files.sort_by(|a, b| {
+        let a_name = a.path.rsplit('/').next().unwrap_or(&a.path);
+        let b_name = b.path.rsplit('/').next().unwrap_or(&b.path);
+        a_name
+            .to_lowercase()
+            .cmp(&b_name.to_lowercase())
+            .then_with(|| a_name.cmp(b_name))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    for child in dir.dirs.values_mut() {
+        sort_git_tree(child);
+    }
+}
+
+fn flatten_git_tree(
+    dir: &GitTreeDir,
+    depth: usize,
+    staged: bool,
+    collapsed: &HashSet<(bool, String)>,
+    rows: &mut Vec<GitTreeRow>,
+) {
+    for (name, child) in &dir.dirs {
+        let is_collapsed = collapsed.contains(&(staged, child.path.clone()));
+        let mut summary = GitTreeSummary {
+            code: None,
+            all_deleted: !child.dirs.is_empty() || !child.files.is_empty(),
+        };
+        summary.visit(child);
+        rows.push(GitTreeRow::Directory {
+            path: child.path.clone(),
+            name: name.clone(),
+            depth,
+            collapsed: is_collapsed,
+            code: summary.code.unwrap_or('M'),
+            all_deleted: summary.all_deleted,
+        });
+        if !is_collapsed {
+            flatten_git_tree(child, depth + 1, staged, collapsed, rows);
+        }
+    }
+    for file in &dir.files {
+        let name = file
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or(file.path.as_str())
+            .to_string();
+        rows.push(GitTreeRow::File {
+            name,
+            depth,
+            file: file.clone(),
+        });
+    }
+}
+
+fn git_code_color(
+    code: char,
+    success: gpui_kit::Hsla,
+    danger: gpui_kit::Hsla,
+    warning: gpui_kit::Hsla,
+) -> gpui_kit::Hsla {
+    match code {
+        'A' | 'U' | '?' => success,
+        'D' | '!' => danger,
+        _ => warning,
+    }
+}
+
+fn git_action_button(
+    id: SharedString,
+    icon: gpui_kit::assets::IconName,
+    tooltip: String,
+    handler: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .icon(Icon::new(icon))
+        .tooltip(tooltip)
+        .on_click(handler)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,8 +514,12 @@ impl ListDelegate for GitCommitList {
 }
 
 struct FilesMenuTarget {
-    /// `None` is blank tree area; `Some("")` is the workspace root row.
+    /// Backend-relative target: `None` is blank tree area, `Some("")` is the
+    /// workspace root row, and `Some("src")` is a child row.
     path: Option<String>,
+    /// Actual local or remote path for display and path-copy actions. `None`
+    /// is the blank tree area, which falls back to the workspace root.
+    display_path: Option<String>,
     is_dir: bool,
     selected_paths: Vec<String>,
     row_selected: bool,
@@ -342,15 +529,23 @@ impl FilesMenuTarget {
     fn workspace() -> Self {
         Self {
             path: None,
+            display_path: None,
             is_dir: true,
             selected_paths: Vec::new(),
             row_selected: false,
         }
     }
 
-    fn row(path: &str, is_dir: bool, selected_paths: &[String], row_selected: bool) -> Self {
+    fn row(
+        path: &str,
+        display_path: &str,
+        is_dir: bool,
+        selected_paths: &[String],
+        row_selected: bool,
+    ) -> Self {
         Self {
             path: Some(path.to_string()),
+            display_path: Some(display_path.to_string()),
             is_dir,
             selected_paths: selected_paths.to_vec(),
             row_selected,
@@ -366,6 +561,40 @@ fn file_path_copy_enabled(is_workspace_target: bool, count: usize, relative: boo
     }
 }
 
+fn copied_file_path(
+    workspace_root: &str,
+    remote: bool,
+    target: &FilesMenuTarget,
+    relative: bool,
+) -> String {
+    if relative {
+        clipboard_path(
+            workspace_root,
+            remote,
+            target.path.as_deref().unwrap_or(""),
+            true,
+        )
+    } else {
+        target
+            .display_path
+            .clone()
+            .unwrap_or_else(|| workspace_root.to_string())
+    }
+}
+
+/// Compare Selected follows the current selection. Right-clicking a row
+/// outside that selection first selects only that row, so it must not expose
+/// the previous two-file comparison.
+fn comparison_paths_for_target(
+    target: &FilesMenuTarget,
+    selected: Option<&(String, String)>,
+) -> Option<(String, String)> {
+    if target.path.as_deref().is_some_and(|path| !path.is_empty()) && !target.row_selected {
+        return None;
+    }
+    selected.cloned()
+}
+
 struct FilesMenuContext {
     weak: WeakEntity<DeckApp>,
     ws_id: String,
@@ -373,6 +602,7 @@ struct FilesMenuContext {
     remote: bool,
     clipboard: Option<FileClipboard>,
     show_hidden: bool,
+    comparison_paths: Option<(String, String)>,
 }
 
 impl FilesMenuContext {
@@ -501,6 +731,7 @@ impl FilesMenuContext {
         let can_rename = !is_workspace_target && count == 1;
         let can_open_location = !self.remote && (is_workspace_target || count == 1);
         let can_delete = has_targets;
+        let comparison_paths = comparison_paths_for_target(&target, self.comparison_paths.as_ref());
 
         let mut menu = self.new_entry_items(menu, &target_dir);
         menu = menu.item(PopupMenuItem::separator());
@@ -532,6 +763,28 @@ impl FilesMenuContext {
         }
 
         menu = self.paste_item(menu, &target_dir);
+        {
+            let weak = self.weak.clone();
+            let ws = self.ws_id.clone();
+            let paths = comparison_paths.clone();
+            menu = menu.item(
+                PopupMenuItem::new(tr("对比选中"))
+                    .icon(Icon::new(gpui_kit::assets::IconName::GitCompareArrows))
+                    .disabled(paths.is_none())
+                    .on_click(move |_, window, cx| {
+                        let Some((left, right)) = paths.clone() else {
+                            return;
+                        };
+                        let weak = weak.clone();
+                        let ws = ws.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.open_file_comparison(&ws, &left, &right, window, cx);
+                            });
+                        });
+                    }),
+            );
+        }
         menu = menu.item(PopupMenuItem::separator());
 
         {
@@ -561,13 +814,8 @@ impl FilesMenuContext {
             let root = self.workspace_root.clone();
             let remote = self.remote;
             let enabled = file_path_copy_enabled(is_workspace_target, count, relative);
-            let target = if is_workspace_target {
-                ""
-            } else {
-                targets.first().map(String::as_str).unwrap_or("")
-            };
             let text = if enabled {
-                clipboard_path(&root, remote, target, relative)
+                copied_file_path(&root, remote, &target, relative)
             } else {
                 String::new()
             };
@@ -661,6 +909,8 @@ pub struct ToolPanel {
     git_graph_open: bool,
     git_staged_collapsed: bool,
     git_changes_collapsed: bool,
+    /// Collapsed directory rows, keyed by section and directory path.
+    git_collapsed_dirs: HashSet<(bool, String)>,
     git_selected_file: Option<GitFileSelection>,
     search_collapsed_files: HashSet<String>,
     search_context: Option<(String, SearchMode, String)>,
@@ -686,6 +936,7 @@ impl ToolPanel {
             git_graph_open: false,
             git_staged_collapsed: false,
             git_changes_collapsed: false,
+            git_collapsed_dirs: HashSet::new(),
             git_selected_file: None,
             search_collapsed_files: HashSet::new(),
             search_context: None,
@@ -727,6 +978,7 @@ impl ToolPanel {
         self.files = None;
         self.search = None;
         self.git = None;
+        self.git_collapsed_dirs.clear();
         self.git_selected_file = None;
         self.search_collapsed_files.clear();
         self.search_context = None;
@@ -759,6 +1011,7 @@ impl ToolPanel {
             remote,
             clipboard: data.clipboard.clone(),
             show_hidden: data.show_hidden,
+            comparison_paths: data.comparison_paths.clone(),
         });
 
         let list_rows = rows.clone();
@@ -772,11 +1025,12 @@ impl ToolPanel {
             range
                 .map(|ix| {
                     let row = list_rows[ix].clone();
+                    let relative_path = row.relative_path.clone();
                     let path = row.path.clone();
                     let is_dir = row.is_dir;
-                    let selected = row_selected_set.contains(&path);
-                    let ignored = git.is_ignored(&path);
-                    let marker = git.marker(&path, is_dir);
+                    let selected = row_selected_set.contains(&relative_path);
+                    let ignored = git.is_ignored(&relative_path);
+                    let marker = git.marker(&relative_path, is_dir);
                     let icon = if is_dir {
                         if row.expanded {
                             gpui_kit::assets::IconName::FolderOpen
@@ -812,7 +1066,7 @@ impl ToolPanel {
                     let drag_paths = if selected && row_selected_paths.len() > 1 {
                         row_selected_paths.as_ref().clone()
                     } else {
-                        vec![path.clone()]
+                        vec![relative_path.clone()]
                     };
                     let drag = FileDrag {
                         ws: row_ws.clone(),
@@ -821,18 +1075,18 @@ impl ToolPanel {
                         remote,
                     };
                     let drop_target = if is_dir {
-                        path.clone()
+                        relative_path.clone()
                     } else {
-                        parent_of(&path).to_string()
+                        parent_of(&relative_path).to_string()
                     };
                     let drop_weak = row_weak.clone();
                     let drop_ws = row_ws.clone();
                     let click_weak = row_weak.clone();
                     let click_ws = row_ws.clone();
-                    let click_path = path.clone();
+                    let click_path = relative_path.clone();
 
                     let mut item =
-                        ListItem::new(SharedString::from(format!("v1-files-row:{path}")))
+                        ListItem::new(SharedString::from(format!("v1-files-row:{relative_path}")))
                             .selected(selected)
                             .w_full()
                             .h(px(26.0))
@@ -916,9 +1170,9 @@ impl ToolPanel {
 
                     let context_weak = row_weak.clone();
                     let context_ws = row_ws.clone();
-                    let context_path = path.clone();
+                    let context_path = relative_path.clone();
                     let context_focus = row_focus_handle.clone();
-                    let context_selects = !path.is_empty() && !selected;
+                    let context_selects = !relative_path.is_empty() && !selected;
                     item = item.on_mouse_down(MouseButton::Right, move |_, window, cx| {
                         context_focus.focus(window, cx);
                         if context_selects {
@@ -934,10 +1188,13 @@ impl ToolPanel {
                     });
 
                     let menu_ctx = row_menu_context.clone();
-                    let menu_path = path.clone();
+                    let menu_path = relative_path.clone();
+                    let menu_display_path = path;
                     let menu_selected_paths = row_selected_paths.clone();
                     div()
-                        .id(SharedString::from(format!("v1-files-row-wrap:{path}")))
+                        .id(SharedString::from(format!(
+                            "v1-files-row-wrap:{relative_path}"
+                        )))
                         .w_full()
                         .child(item)
                         .context_menu(move |menu, window, cx| {
@@ -955,6 +1212,7 @@ impl ToolPanel {
                                 menu,
                                 FilesMenuTarget::row(
                                     &menu_path,
+                                    &menu_display_path,
                                     is_dir,
                                     menu_selected_paths.as_slice(),
                                     selected,
@@ -1290,98 +1548,233 @@ impl ToolPanel {
 
         let staged: Vec<&GitToolFile> = data.files.iter().filter(|file| file.staged).collect();
         let changes: Vec<&GitToolFile> = data.files.iter().filter(|file| !file.staged).collect();
+        let collapsed_dirs = &self.git_collapsed_dirs;
 
-        let rows =
-            |files: &[&GitToolFile], section_staged: bool| {
-                files
-                    .iter()
-                    .enumerate()
-                    .map(|(ix, file)| {
-                        let color = match file.code {
-                            'A' | 'U' | '?' => success,
-                            'D' => danger,
-                            '!' => danger,
-                            _ => warning,
-                        };
-                        let weak = weak.clone();
-                        let ws_id = ws_id.clone();
-                        let path = file.path.clone();
-                        let orig_path = file.orig_path.clone();
-                        let action_weak = weak.clone();
-                        let action_ws = ws_id.clone();
-                        let action_path = path.clone();
-                        let action_orig_path = orig_path.clone();
-                        let panel_weak = panel.clone();
-                        let selection = GitFileSelection {
-                            path: path.clone(),
-                            staged: section_staged,
-                        };
-                        let selected = selected_file.as_ref() == Some(&selection);
-                        let stage_panel = panel.clone();
-                        let stage_selection = selection.clone();
-                        ListItem::new(SharedString::from(format!(
-                            "v1-git-row-{}-{ix}",
-                            if section_staged { "staged" } else { "changes" }
-                        )))
-                        .selected(selected)
-                        .h(px(30.0))
-                        .px_3()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .items_center()
+        let rows = |files: &[&GitToolFile], section_staged: bool| {
+            let section_key = if section_staged { "staged" } else { "changes" };
+            build_git_tree(files, section_staged, collapsed_dirs)
+                .into_iter()
+                .enumerate()
+                .map(|(ix, row)| {
+                    let row_id = SharedString::from(format!("v1-git-row-{section_key}-{ix}"));
+                    let stage_id = SharedString::from(format!("v1-git-stage-{section_key}-{ix}"));
+                    let discard_id =
+                        SharedString::from(format!("v1-git-discard-{section_key}-{ix}"));
+                    match row {
+                        GitTreeRow::Directory {
+                            path: dir_path,
+                            name,
+                            depth,
+                            collapsed,
+                            code,
+                            all_deleted,
+                        } => {
+                            let color = git_code_color(code, success, danger, warning);
+                            let prefix = format!("{dir_path}/");
+                            let paths: Vec<String> = files
+                                .iter()
+                                .filter(|file| file.path.starts_with(&prefix))
+                                .map(|file| file.path.clone())
+                                .collect();
+                            let toggle_panel = panel.clone();
+                            let toggle_key = (section_staged, dir_path.clone());
+                            let stage_weak = weak.clone();
+                            let stage_ws = ws_id.clone();
+                            let stage_paths = paths.clone();
+                            let discard_weak = weak.clone();
+                            let discard_ws = ws_id.clone();
+                            let discard_paths = paths;
+                            let name_label = Label::new(name)
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis();
+                            let name_label = if all_deleted {
+                                name_label.line_through()
+                            } else {
+                                name_label
+                            };
+                            let icon = if collapsed {
+                                gpui_kit::assets::IconName::Folder
+                            } else {
+                                gpui_kit::assets::IconName::FolderOpen
+                            };
+                            ListItem::new(row_id)
+                                .selected(false)
+                                .h(px(30.0))
+                                .pl(px(12.0 + depth as f32 * 14.0))
+                                .pr(px(12.0))
                                 .child(
-                                    Label::new(file.code.to_string())
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(color),
-                                )
-                                .child(
-                                    Icon::new(gpui_kit::assets::IconName::FileText)
-                                        .xsmall()
-                                        .text_color(muted),
-                                )
-                                .child(
-                                    Label::new(file.path.clone())
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis(),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(24.0))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .justify_end()
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_center()
                                         .child(
-                                            Button::new(SharedString::from(format!(
-                                                "v1-git-stage-{}-{ix}",
-                                                if section_staged { "staged" } else { "changes" }
-                                            )))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(if section_staged {
+                                            Label::new(if collapsed { "▸" } else { "▾" })
+                                                .text_xs()
+                                                .text_color(muted),
+                                        )
+                                        .child(Icon::new(icon).xsmall().text_color(muted))
+                                        .child(name_label)
+                                        .child(
+                                            Label::new(code.to_string())
+                                                .flex_shrink_0()
+                                                .w(px(10.0))
+                                                .text_xs()
+                                                .text_color(color),
+                                        )
+                                        .child(git_action_button(
+                                            stage_id,
+                                            if section_staged {
                                                 gpui_kit::assets::IconName::Undo2
                                             } else {
                                                 gpui_kit::assets::IconName::Plus
-                                            }))
-                                            .tooltip(if section_staged {
+                                            },
+                                            if section_staged {
+                                                tr("取消暂存目录")
+                                            } else {
+                                                tr("暂存目录")
+                                            },
+                                            move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                let Some(weak) = stage_weak.upgrade() else {
+                                                    return;
+                                                };
+                                                let ws = stage_ws.clone();
+                                                let paths = stage_paths.clone();
+                                                window.defer(cx, move |window, cx| {
+                                                    let paths = paths.clone();
+                                                    let _ = weak.update(cx, |this, cx| {
+                                                        this.toggle_git_files(
+                                                            &ws,
+                                                            paths,
+                                                            section_staged,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                });
+                                            },
+                                        ))
+                                        .child(git_action_button(
+                                            discard_id,
+                                            gpui_kit::assets::IconName::RotateCcw,
+                                            tr("丢弃更改"),
+                                            move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                let Some(weak) = discard_weak.upgrade() else {
+                                                    return;
+                                                };
+                                                let ws = discard_ws.clone();
+                                                let paths = discard_paths.clone();
+                                                window.defer(cx, move |window, cx| {
+                                                    let paths = paths.clone();
+                                                    let _ = weak.update(cx, |this, cx| {
+                                                        this.request_discard_git(
+                                                            &ws,
+                                                            paths,
+                                                            section_staged,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                });
+                                            },
+                                        )),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    let panel = toggle_panel.clone();
+                                    let key = toggle_key.clone();
+                                    window.defer(cx, move |_window, cx| {
+                                        let _ = panel.update(cx, |panel, cx| {
+                                            if !panel.git_collapsed_dirs.remove(&key) {
+                                                panel.git_collapsed_dirs.insert(key.clone());
+                                            }
+                                            cx.notify();
+                                        });
+                                    });
+                                })
+                        }
+                        GitTreeRow::File { name, depth, file } => {
+                            let path = file.path.clone();
+                            let orig_path = file.orig_path.clone();
+                            let code = file.code;
+                            let color = git_code_color(code, success, danger, warning);
+                            let click_weak = weak.clone();
+                            let click_ws = ws_id.clone();
+                            let click_path = path.clone();
+                            let click_orig_path = orig_path.clone();
+                            let click_panel = panel.clone();
+                            let stage_weak = weak.clone();
+                            let stage_ws = ws_id.clone();
+                            let stage_paths = vec![path.clone()];
+                            let stage_panel = panel.clone();
+                            let discard_weak = weak.clone();
+                            let discard_ws = ws_id.clone();
+                            let discard_paths = vec![path.clone()];
+                            let selection = GitFileSelection {
+                                path: path.clone(),
+                                staged: section_staged,
+                            };
+                            let selected = selected_file.as_ref() == Some(&selection);
+                            let stage_selection = selection.clone();
+                            let name_label = Label::new(name)
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis();
+                            let name_label = if code == 'D' {
+                                name_label.line_through()
+                            } else {
+                                name_label
+                            };
+                            ListItem::new(row_id)
+                                .selected(selected)
+                                .h(px(30.0))
+                                .pl(px(12.0 + depth as f32 * 14.0))
+                                .pr(px(12.0))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            Label::new(code.to_string())
+                                                .flex_shrink_0()
+                                                .w(px(10.0))
+                                                .text_xs()
+                                                .text_color(color),
+                                        )
+                                        .child(
+                                            Icon::new(gpui_kit::assets::IconName::FileText)
+                                                .xsmall()
+                                                .text_color(muted),
+                                        )
+                                        .child(name_label)
+                                        .child(git_action_button(
+                                            stage_id,
+                                            if section_staged {
+                                                gpui_kit::assets::IconName::Undo2
+                                            } else {
+                                                gpui_kit::assets::IconName::Plus
+                                            },
+                                            if section_staged {
                                                 tr("取消暂存文件")
                                             } else {
                                                 tr("暂存文件")
-                                            })
-                                            .on_click(move |_, window, cx| {
+                                            },
+                                            move |_, window, cx| {
                                                 cx.stop_propagation();
-                                                let Some(weak) = action_weak.upgrade() else {
+                                                let Some(weak) = stage_weak.upgrade() else {
                                                     return;
                                                 };
-                                                let ws = action_ws.clone();
-                                                let path = action_path.clone();
-                                                let orig_path = action_orig_path.clone();
+                                                let ws = stage_ws.clone();
+                                                let paths = stage_paths.clone();
                                                 let panel = stage_panel.clone();
                                                 let selection = stage_selection.clone();
                                                 window.defer(cx, move |window, cx| {
@@ -1390,50 +1783,76 @@ impl ToolPanel {
                                                             Some(selection.clone());
                                                         cx.notify();
                                                     });
-                                                    weak.update(cx, |this, cx| {
-                                                        this.toggle_git_file(
+                                                    let paths = paths.clone();
+                                                    let _ = weak.update(cx, |this, cx| {
+                                                        this.toggle_git_files(
                                                             &ws,
-                                                            &path,
-                                                            orig_path.as_deref(),
+                                                            paths,
                                                             section_staged,
                                                             window,
                                                             cx,
                                                         );
                                                     });
                                                 });
-                                            }),
-                                        ),
-                                ),
-                        )
-                        .on_click(move |_, window, cx| {
-                            let Some(weak) = weak.upgrade() else {
-                                return;
-                            };
-                            let ws_id = ws_id.clone();
-                            let path = path.clone();
-                            let orig_path = orig_path.clone();
-                            let panel_weak = panel_weak.clone();
-                            let selection = selection.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = panel_weak.update(cx, |panel, cx| {
-                                    panel.git_selected_file = Some(selection.clone());
-                                    cx.notify();
-                                });
-                                weak.update(cx, |this, cx| {
-                                    this.open_diff(
-                                        &ws_id,
-                                        &path,
-                                        orig_path.as_deref(),
-                                        section_staged,
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            });
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            };
+                                            },
+                                        ))
+                                        .child(git_action_button(
+                                            discard_id,
+                                            gpui_kit::assets::IconName::RotateCcw,
+                                            tr("丢弃更改"),
+                                            move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                let Some(weak) = discard_weak.upgrade() else {
+                                                    return;
+                                                };
+                                                let ws = discard_ws.clone();
+                                                let paths = discard_paths.clone();
+                                                window.defer(cx, move |window, cx| {
+                                                    let paths = paths.clone();
+                                                    let _ = weak.update(cx, |this, cx| {
+                                                        this.request_discard_git(
+                                                            &ws,
+                                                            paths,
+                                                            section_staged,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                });
+                                            },
+                                        )),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    let Some(weak) = click_weak.upgrade() else {
+                                        return;
+                                    };
+                                    let ws_id = click_ws.clone();
+                                    let path = click_path.clone();
+                                    let orig_path = click_orig_path.clone();
+                                    let panel_weak = click_panel.clone();
+                                    let selection = selection.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = panel_weak.update(cx, |panel, cx| {
+                                            panel.git_selected_file = Some(selection.clone());
+                                            cx.notify();
+                                        });
+                                        weak.update(cx, |this, cx| {
+                                            this.open_diff(
+                                                &ws_id,
+                                                &path,
+                                                orig_path.as_deref(),
+                                                section_staged,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    });
+                                })
+                        }
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
 
         let section = |title: SharedString,
                        count: usize,
@@ -1909,6 +2328,58 @@ mod tests {
     }
 
     #[test]
+    fn copying_a_root_row_uses_its_real_workspace_path() {
+        let root_row = FilesMenuTarget::row("", "/workspace/project", true, &[], false);
+        assert_eq!(
+            copied_file_path("/fallback", false, &root_row, false),
+            "/workspace/project"
+        );
+
+        let child_row = FilesMenuTarget::row(
+            "src/main.rs",
+            "/workspace/project/src/main.rs",
+            false,
+            &[],
+            true,
+        );
+        assert_eq!(
+            copied_file_path("/workspace/project", false, &child_row, false),
+            "/workspace/project/src/main.rs"
+        );
+        assert_eq!(
+            copied_file_path("/workspace/project", false, &child_row, true),
+            "src/main.rs"
+        );
+
+        let blank = FilesMenuTarget::workspace();
+        assert_eq!(
+            copied_file_path("/workspace/project", false, &blank, false),
+            "/workspace/project"
+        );
+    }
+
+    #[test]
+    fn compare_selected_is_disabled_for_an_unselected_row_target() {
+        let selected = ("a.txt".to_string(), "b.txt".to_string());
+        let selected_row = FilesMenuTarget::row("a.txt", "/workspace/a.txt", false, &[], true);
+        let unselected_row = FilesMenuTarget::row("c.txt", "/workspace/c.txt", false, &[], false);
+
+        assert_eq!(
+            comparison_paths_for_target(&selected_row, Some(&selected)),
+            Some(selected.clone())
+        );
+        assert_eq!(
+            comparison_paths_for_target(&FilesMenuTarget::workspace(), Some(&selected)),
+            Some(selected.clone())
+        );
+        assert_eq!(
+            comparison_paths_for_target(&unselected_row, Some(&selected)),
+            None
+        );
+        assert_eq!(comparison_paths_for_target(&selected_row, None), None);
+    }
+
+    #[test]
     fn a_non_repository_never_paints_git_state() {
         let mut data = git_data(&[("src/main.rs", 'M')], &["target/"]);
         data.repository = false;
@@ -1917,5 +2388,129 @@ mod tests {
         assert_eq!(index.marker("src/main.rs", false), None);
         assert_eq!(index.marker("src", true), None);
         assert!(!index.is_ignored("target"));
+    }
+
+    fn tree_file(path: &str, code: char, staged: bool) -> GitToolFile {
+        GitToolFile {
+            path: path.to_string(),
+            code,
+            orig_path: None,
+            staged,
+        }
+    }
+
+    fn tree_rows(
+        files: &[GitToolFile],
+        staged: bool,
+        collapsed: &HashSet<(bool, String)>,
+    ) -> Vec<GitTreeRow> {
+        let refs: Vec<&GitToolFile> = files.iter().collect();
+        build_git_tree(&refs, staged, collapsed)
+    }
+
+    #[test]
+    fn git_tree_groups_paths_by_directory_and_collapses_sections_independently() {
+        let files = vec![
+            tree_file("README.md", 'M', false),
+            tree_file("src/main.rs", 'M', false),
+            tree_file("src/ui/mod.rs", 'M', false),
+        ];
+        let rows = tree_rows(&files, false, &HashSet::new());
+        assert_eq!(
+            rows.iter()
+                .map(|row| match row {
+                    GitTreeRow::Directory {
+                        path, depth, name, ..
+                    } => (format!("dir:{name}"), *depth, path.as_str()),
+                    GitTreeRow::File { name, depth, .. } => {
+                        (format!("file:{name}"), *depth, "")
+                    }
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                ("dir:src".to_string(), 0, "src"),
+                ("dir:ui".to_string(), 1, "src/ui"),
+                ("file:mod.rs".to_string(), 2, ""),
+                ("file:main.rs".to_string(), 1, ""),
+                ("file:README.md".to_string(), 0, ""),
+            ]
+        );
+
+        let mut collapsed = HashSet::new();
+        collapsed.insert((false, "src/ui".to_string()));
+        let rows = tree_rows(&files, false, &collapsed);
+        assert!(matches!(rows[0], GitTreeRow::Directory { .. }));
+        assert!(matches!(
+            &rows[1],
+            GitTreeRow::Directory {
+                path,
+                collapsed: true,
+                ..
+            } if path == "src/ui"
+        ));
+        assert!(matches!(&rows[2], GitTreeRow::File { name, .. } if name == "main.rs"));
+        assert_eq!(rows.len(), 4);
+
+        // Collapse state is per section: the staged list stays expanded.
+        let rows = tree_rows(&files, true, &collapsed);
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row, GitTreeRow::File { name, .. } if name == "mod.rs"))
+        );
+    }
+
+    #[test]
+    fn git_tree_marks_deleted_files_and_fully_deleted_directories() {
+        let files = vec![
+            tree_file("gone/a.txt", 'D', false),
+            tree_file("gone/b.txt", 'D', false),
+            tree_file("mixed/c.txt", 'D', false),
+            tree_file("mixed/d.txt", 'M', false),
+        ];
+        let rows = tree_rows(&files, false, &HashSet::new());
+        let gone = rows
+            .iter()
+            .find(|row| matches!(row, GitTreeRow::Directory { name, .. } if name == "gone"));
+        let mixed = rows
+            .iter()
+            .find(|row| matches!(row, GitTreeRow::Directory { name, .. } if name == "mixed"));
+        assert!(matches!(
+            gone,
+            Some(GitTreeRow::Directory {
+                code: 'D',
+                all_deleted: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            mixed,
+            Some(GitTreeRow::Directory {
+                code: 'D',
+                all_deleted: false,
+                ..
+            })
+        ));
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row, GitTreeRow::File { file, .. } if file.code == 'D'))
+        );
+    }
+
+    #[test]
+    fn git_tree_keeps_root_files_at_depth_zero() {
+        let files = vec![
+            tree_file("b.txt", 'A', false),
+            tree_file("a.txt", 'M', false),
+        ];
+        let rows = tree_rows(&files, false, &HashSet::new());
+        assert_eq!(
+            rows.iter()
+                .map(|row| match row {
+                    GitTreeRow::File { name, depth, .. } => (name.as_str(), *depth),
+                    GitTreeRow::Directory { .. } => unreachable!(),
+                })
+                .collect::<Vec<_>>(),
+            vec![("a.txt", 0), ("b.txt", 0)]
+        );
     }
 }

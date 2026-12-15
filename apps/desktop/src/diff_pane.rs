@@ -12,6 +12,7 @@
 
 use std::{cell::Cell, ops::Range, rc::Rc, time::Duration};
 
+use cob_fs::{FsError, LocalFs};
 use cob_git::{FileDiff, GitRepo};
 use cob_gitcmd::{PathPlatform, show_file};
 use cob_remote::{RemoteFs, RemoteFsError};
@@ -61,6 +62,14 @@ fn kit_diff_mode(mode: DiffViewMode) -> DiffMode {
     }
 }
 
+fn file_display_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn comparison_title(left: &str, right: &str) -> SharedString {
+    format!("{} ↔ {}", file_display_name(left), file_display_name(right)).into()
+}
+
 fn preference_diff_mode(mode: DiffMode) -> DiffViewMode {
     match mode {
         DiffMode::Split => DiffViewMode::Split,
@@ -85,6 +94,8 @@ pub struct DiffPane {
     orig_path: Option<String>,
     /// Whether the tab shows HEAD → index (staged) or index → working tree.
     staged: bool,
+    /// `Some(left)` marks a two-file comparison; `path` is the right side.
+    comparison_left: Option<String>,
     title: SharedString,
     state: Option<Entity<DiffState>>,
     /// The file has no textual change (the shown side is unchanged, or the
@@ -123,12 +134,42 @@ impl DiffPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let title = path
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(&path)
-            .to_string()
-            .into();
+        Self::create(backend, path, orig_path, staged, None, window, cx)
+    }
+
+    /// Open a read-only comparison between two files. `left_path` is the
+    /// left side and `right_path` is the right side.
+    pub fn new_comparison(
+        backend: Backend,
+        left_path: String,
+        right_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::create(
+            backend,
+            right_path,
+            None,
+            false,
+            Some(left_path),
+            window,
+            cx,
+        )
+    }
+
+    fn create(
+        backend: Backend,
+        path: String,
+        orig_path: Option<String>,
+        staged: bool,
+        comparison_left: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let title = match comparison_left.as_deref() {
+            Some(left) => comparison_title(left, &path),
+            None => file_display_name(&path).into(),
+        };
         let find = cx.new(|cx| InputState::new(window, cx).placeholder(tr("在 diff 中查找…")));
         let find_sub = cx.subscribe_in(
             &find,
@@ -144,6 +185,7 @@ impl DiffPane {
             path,
             orig_path,
             staged,
+            comparison_left,
             title,
             state: None,
             empty: false,
@@ -179,6 +221,17 @@ impl DiffPane {
 
     pub fn orig_path(&self) -> Option<&str> {
         self.orig_path.as_deref()
+    }
+
+    pub fn is_comparison(&self) -> bool {
+        self.comparison_left.is_some()
+    }
+
+    /// Left and right paths for a two-file comparison, in that order.
+    pub fn comparison(&self) -> Option<(&str, &str)> {
+        self.comparison_left
+            .as_deref()
+            .map(|left| (left, self.path.as_str()))
     }
 
     fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
@@ -300,22 +353,31 @@ impl DiffPane {
         let path = self.path.clone();
         let orig_path = self.orig_path.clone();
         let staged = self.staged;
+        let comparison_left = self.comparison_left.clone();
         let (tx, rx) = async_channel::bounded(1);
         match &self.backend {
             Backend::Local(fs) => {
-                let root = fs.root().to_path_buf();
+                let fs = fs.clone();
+                let path = path.clone();
+                let orig_path = orig_path.clone();
+                let comparison_left = comparison_left.clone();
                 cx.background_executor()
                     .spawn(async move {
-                        let _ = tx
-                            .send(load_local_diff(&root, &path, orig_path.as_deref(), staged))
-                            .await;
+                        let result = match comparison_left {
+                            Some(left) => load_local_comparison(fs, &left, &path),
+                            None => load_local_diff(fs.root(), &path, orig_path.as_deref(), staged),
+                        };
+                        let _ = tx.send(result).await;
                     })
                     .detach();
             }
             Backend::Remote(_) => {
                 let backend = self.backend.clone();
                 runtime::runtime().spawn(async move {
-                    let result = load_remote_diff(backend, path, orig_path, staged).await;
+                    let result = match comparison_left {
+                        Some(left) => load_remote_comparison(backend, left, path).await,
+                        None => load_remote_diff(backend, path, orig_path, staged).await,
+                    };
                     let _ = tx.send(result).await;
                 });
             }
@@ -673,6 +735,39 @@ fn load_local_diff(
         .map_err(|error| tr_args("无法读取改动：{error}", &[("error", error.to_string())]))
 }
 
+fn comparison_read_error(path: &str, error: impl std::fmt::Display) -> String {
+    tr_args(
+        "无法读取要对比的文件：{path}：{error}",
+        &[("path", path.to_string()), ("error", error.to_string())],
+    )
+}
+
+fn read_local_comparison_file(fs: &LocalFs, path: &str) -> Result<(Option<Vec<u8>>, bool), String> {
+    match fs.read_bytes(path) {
+        Ok(bytes) => Ok((Some(bytes), false)),
+        Err(FsError::TooLarge(_)) => Ok((None, true)),
+        Err(error) => Err(comparison_read_error(path, error)),
+    }
+}
+
+/// Read both local files as raw bytes so the same FileDiff model and kit Diff
+/// viewer used by Git changes handle encoding, binary detection and layout.
+fn load_local_comparison(
+    fs: LocalFs,
+    left_path: &str,
+    right_path: &str,
+) -> Result<Option<FileDiff>, String> {
+    let (left, left_truncated) = read_local_comparison_file(&fs, left_path)?;
+    let (right, right_truncated) = read_local_comparison_file(&fs, right_path)?;
+    Ok(Some(FileDiff::compare(
+        right_path,
+        left_path,
+        left.as_deref(),
+        right.as_deref(),
+        left_truncated || right_truncated,
+    )))
+}
+
 async fn load_remote_diff(
     backend: Backend,
     path: String,
@@ -703,6 +798,37 @@ async fn load_remote_diff(
         old.as_deref(),
         new.as_deref(),
         old_truncated || new_truncated,
+    )))
+}
+
+async fn read_remote_comparison_file(
+    remote: &RemoteFs,
+    path: &str,
+) -> Result<(Option<Vec<u8>>, bool), String> {
+    match remote.read_file(path).await {
+        Ok(file) => Ok((Some(file.bytes), false)),
+        Err(RemoteFsError::TooLarge(_)) => Ok((None, true)),
+        Err(error) => Err(comparison_read_error(path, error)),
+    }
+}
+
+async fn load_remote_comparison(
+    backend: Backend,
+    left_path: String,
+    right_path: String,
+) -> Result<Option<FileDiff>, String> {
+    let remote = backend
+        .remote()
+        .cloned()
+        .ok_or_else(|| tr("远程 diff 缺少 SFTP 后端").to_string())?;
+    let (left, left_truncated) = read_remote_comparison_file(&remote, &left_path).await?;
+    let (right, right_truncated) = read_remote_comparison_file(&remote, &right_path).await?;
+    Ok(Some(FileDiff::compare(
+        &right_path,
+        &left_path,
+        left.as_deref(),
+        right.as_deref(),
+        left_truncated || right_truncated,
     )))
 }
 
@@ -949,14 +1075,20 @@ impl Render for DiffPane {
                 .size_full()
                 .into_any_element()
         } else if self.empty {
+            let (title, description) = if self.is_comparison() {
+                (tr("两个文件内容一致"), tr("选中的两个文件没有差异"))
+            } else {
+                (
+                    tr("这个文件没有可显示的改动"),
+                    tr("工作区与暂存区的这一侧内容一致"),
+                )
+            };
             Empty::new()
                 .size_full()
                 .header(
                     EmptyHeader::new()
-                        .title(EmptyTitle::new().child(tr("这个文件没有可显示的改动")))
-                        .description(
-                            EmptyDescription::new().child(tr("工作区与暂存区的这一侧内容一致")),
-                        ),
+                        .title(EmptyTitle::new().child(title))
+                        .description(EmptyDescription::new().child(description)),
                 )
                 .into_any_element()
         } else if self.error.is_none() {
@@ -1131,6 +1263,31 @@ mod tests {
             DiffViewMode::Unified
         );
         assert_eq!(preference_diff_mode(DiffMode::Split), DiffViewMode::Split);
+    }
+
+    #[test]
+    fn local_file_comparison_reuses_the_diff_model_in_selection_order() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("left.rs"), "left\n").unwrap();
+        fs::write(root.path().join("right.rs"), "right\n").unwrap();
+        let fs = LocalFs::new(root.path()).unwrap();
+
+        let diff = load_local_comparison(fs, "left.rs", "right.rs")
+            .unwrap()
+            .unwrap();
+
+        assert!(diff.is_comparison);
+        assert_eq!(diff.old_path, "left.rs");
+        assert_eq!(diff.path, "right.rs");
+        let patch = cob_git::unified_patch(&diff).unwrap();
+        assert!(
+            patch.starts_with("--- a/left.rs\n+++ b/right.rs\n"),
+            "{patch}"
+        );
+        assert_eq!(
+            comparison_title("src/a.rs", "tests/b.rs").as_ref(),
+            "a.rs ↔ b.rs"
+        );
     }
 
     #[test]

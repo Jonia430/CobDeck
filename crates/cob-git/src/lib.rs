@@ -1045,6 +1045,22 @@ mod unified_patch_tests {
         assert!(patch(Some(b"same\n"), Some(b"same\n")).is_none());
         assert!(patch(Some(&[0xff, 0x00, 0xfe]), Some(&[0xff, 0x00, 0xfe])).is_none());
     }
+
+    #[test]
+    fn a_file_comparison_patch_names_the_left_and_right_sides() {
+        let diff = FileDiff::compare(
+            "src/right.rs",
+            "src/left.rs",
+            Some(b"left\n"),
+            Some(b"right\n"),
+            false,
+        );
+        let patch = unified_patch(&diff).unwrap();
+        assert!(
+            patch.starts_with("--- a/src/left.rs\n+++ b/src/right.rs\n"),
+            "{patch}"
+        );
+    }
 }
 
 #[derive(Default)]

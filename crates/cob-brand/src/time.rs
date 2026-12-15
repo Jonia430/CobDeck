@@ -85,20 +85,14 @@ mod tests {
     #[test]
     fn known_utc_timestamp_crosses_the_beijing_day_boundary() {
         let time = UNIX_EPOCH + Duration::from_secs(1_797_366_241);
-        assert_eq!(
-            beijing_log_timestamp(time),
-            "2026-12-16T04:24:01+08:00"
-        );
+        assert_eq!(beijing_log_timestamp(time), "2026-12-16T04:24:01+08:00");
         assert_eq!(beijing_clock_time(time), "04:24:01.000");
     }
 
     #[test]
     fn clock_time_keeps_milliseconds() {
         let time = UNIX_EPOCH + Duration::from_millis(1_700_000_000_789);
-        assert_eq!(
-            beijing_log_timestamp(time),
-            "2023-11-15T06:13:20+08:00"
-        );
+        assert_eq!(beijing_log_timestamp(time), "2023-11-15T06:13:20+08:00");
         assert_eq!(beijing_clock_time(time), "06:13:20.789");
     }
 
@@ -106,9 +100,6 @@ mod tests {
     fn leap_day_is_preserved() {
         // 2024-02-29T23:30:00+08:00 == 2024-02-29T15:30:00Z
         let time = UNIX_EPOCH + Duration::from_secs(1_709_220_600);
-        assert_eq!(
-            beijing_log_timestamp(time),
-            "2024-02-29T23:30:00+08:00"
-        );
+        assert_eq!(beijing_log_timestamp(time), "2024-02-29T23:30:00+08:00");
     }
 }

@@ -10,10 +10,6 @@ CobDeck is a native Rust terminal workspace. The production desktop shell is
 2026-12-13; its final source remains on the `cobdeck-v0.1` branch. Do not add a
 second desktop application.
 
-`apps/kit-demo` is a visual component demo only. It has mock data and is not a
-shipping application. Product behavior belongs in `apps/desktop`; reusable,
-testable behavior belongs in the relevant `cob-*` crate.
-
 There is no Node, browser, or WebView runtime in the application.
 
 ## Commands
@@ -26,7 +22,6 @@ Run these from the repository root on Windows:
 .\scripts\build.ps1                       # debug build
 .\scripts\build.ps1 -Release              # release build
 .\scripts\build.ps1 -Release -Package     # portable directory and zip
-.\scripts\kit-dev.ps1                     # gpui-kit demo
 .\scripts\test.ps1                        # workspace tests + layer checks
 .\scripts\test.ps1 -Package cobdeck       # one package
 ```

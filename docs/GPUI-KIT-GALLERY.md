@@ -3,7 +3,7 @@
 gpui-kit 的官方组件示例是一个原生桌面应用，入口是上游仓库的 `crates/story`。
 运行后会直接打开标题为 **GPUI Component** 的窗口，不提供 localhost 或网页地址。
 
-本仓库的 `apps/kit-demo` 是 CobDeck 自己拼的视觉 demo，不是上游官方 gallery。
+本仓库曾包含 CobDeck 自己拼的视觉 demo `apps/kit-demo`，它已于 2026-12-15 删除；下文仅说明如何运行上游官方 gallery。
 
 ## 推荐方式：Windows MSVC
 

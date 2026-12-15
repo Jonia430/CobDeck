@@ -111,7 +111,7 @@
 
 ### KIT-5-demo 主界面原型（已完成，2026-12-02）
 
-- **状态**：已完成。分支 `feat/1.0-gpui-kit` 新增独立 crate `apps/kit-demo`（二进制 `cobdeck-kit-demo`），不修改 `apps/desktop`。
+- **状态**：已完成，随后随原型清理删除。分支 `feat/1.0-gpui-kit` 曾新增独立 crate `apps/kit-demo`（二进制 `cobdeck-kit-demo`），不修改 `apps/desktop`；该 crate 已于 2026-12-15 删除，以下保留历史评估结论。
 - **范围**：标题栏 + 工作区侧栏 + 标签栏 + 模拟终端 + 右侧 FILES/SEARCH/GIT + 状态栏 + 命令面板/设置浮层 + 明暗主题切换；数据全部 mock，用于视觉与交互评估。
 - **组件**：`Sidebar`、`TabBar`/`Tab`、`Tree`、虚拟化 `List`/`ListDelegate`、`Input`、`StatusBar`、`Settings`/`SettingField`、`Button`、`Notification`，全部来自 `gpui-kit 0.11`。
 - **实测结论**：
@@ -122,11 +122,11 @@
   5. `Settings` 只暴露整页入口，`SettingPage`/`SettingGroup` 的 render 是 crate 内部；数据用 `SettingField` + `Global`，且必须放在 Dialog/浮层/页面里。
   6. `Tab` 设置 `.icon()` 后 `label` 不渲染（0.11 实现二选一），图标 + 文字需用 `.prefix(Icon)`。
 - **未覆盖**：真实 PTY/SSH、编辑器与 diff、Dock 拖拽布局、毛玻璃材质、IME、帧预算。
-- **运行**：`.\scripts\kit-dev.ps1`（增量编译并启动）；`-BuildOnly` 只编译，另支持 `-Release` / `-NoBuild` / `-Watch`。说明见 `apps/kit-demo/README.md`。
+- **运行**：原型当时通过 `scripts/kit-dev.ps1` 启动；该脚本已随 `apps/kit-demo` 一并删除。
 
 ### KIT-5-v1 第一版 CobDeck（已完成，2026-12-02）
 
-- **状态**：已完成第一版。分支 `feat/1.0-gpui-kit` 新增 `apps/desktop`（二进制 `cobdeck`），是一个**真实可用**的本地终端工作区，不再是 mock demo；`apps/kit-demo` 保留作纯视觉对照。
+- **状态**：已完成第一版。分支 `feat/1.0-gpui-kit` 新增 `apps/desktop`（二进制 `cobdeck`），是一个**真实可用**的本地终端工作区，不再是 mock demo；`apps/kit-demo` 曾用于纯视觉对照，现已删除。
 - **复用**：`cob-term-core` / `cob-session` 提供真实 PTY 与不可变帧；`cob-fs` 提供文件树与文件名搜索；`cob-git` 提供状态；`cob-workspace` 提供工作区列表与持久化；`cob-persist` 负责原子写。
 - **共享渲染器**：把 `apps/desktop/src/ui/terminal.rs` 提取为独立渲染模块，现由 `crates/cob-term-gpui` 持有（依赖 `cob-term-core` + `gpui-fast`，不含 0.x 的 app 状态）。0.x 的 `ui::terminal` 改为重导出，1.0 的 `TerminalPane` 直接使用同一个 `TerminalElement`；终端绘制只有一份实现。
 - **第一版覆盖**：真实本地终端标签、IME 提交与 Ctrl+Shift+V 粘贴、窗口缩放 reflow；本地工作区新建/切换；FILES 懒加载树；SEARCH 文件名模糊查找（后台线程 + 代际取消）；GIT 状态与“暂存全部”；基于 gpui-kit `Editor` 的只读文件标签；命令面板；设置（深浅主题、终端/界面字号）；状态栏；七组快捷键。

@@ -67,8 +67,9 @@ use crate::connections::{SavedLogin, SavedLoginAuth};
 use crate::diff_pane::{DiffPane, OpenFind};
 use crate::editor::{EditorEvent, EditorPane, SaveOutcome};
 use crate::file_ops::{
-    FileClipboard, FileDrag, FileUndo, FileUndoKind, base_name, copy_name, dropped_path_line,
-    is_within, join_rel, parent_of, shell_kind_for, validate_component, validate_rel_path,
+    FileClipboard, FileDrag, FileUndo, FileUndoKind, base_name, clipboard_path, copy_name,
+    dropped_path_line, is_within, join_rel, parent_of, shell_kind_for, validate_component,
+    validate_rel_path,
 };
 use crate::frame_budget::{FrameBudget, collects_stats, should_degrade, traces_frames};
 use crate::i18n::{tr, tr_args};
@@ -2653,6 +2654,136 @@ impl GitInfo {
     }
 }
 
+/// Expand one section's requested paths with their rename source, so staging,
+/// unstaging and discarding a renamed file act on both sides of the entry.
+fn expand_git_section_paths(files: &[GitFileRow], paths: &[String], staged: bool) -> Vec<String> {
+    let mut expanded = Vec::new();
+    let mut seen = HashSet::new();
+    for path in paths {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        expanded.push(path.clone());
+        if let Some(file) = files
+            .iter()
+            .find(|file| file.staged == staged && &file.path == path)
+            && let Some(orig) = &file.orig_path
+            && orig != path
+            && seen.insert(orig.clone())
+        {
+            expanded.push(orig.clone());
+        }
+    }
+    expanded
+}
+
+/// Build the remote shell commands that discard one section's changes.
+///
+/// A staged entry is unstaged first, then the working tree is restored for
+/// tracked paths or cleaned for paths that become untracked (added, renamed
+/// and copied files). An unstaged discard skips the reset step.
+fn remote_discard_commands(
+    root: &str,
+    targets: &[(String, Option<String>, char)],
+    staged: bool,
+) -> Result<Vec<cob_gitcmd::GitCommand>, cob_gitcmd::GitCommandError> {
+    let platform = cob_gitcmd::PathPlatform::Posix;
+    let mut commands = Vec::new();
+    if staged {
+        let mut unstage = Vec::new();
+        let mut seen = HashSet::new();
+        for (path, orig, _) in targets {
+            if seen.insert(path.clone()) {
+                unstage.push(path.clone());
+            }
+            if let Some(orig) = orig.as_ref().filter(|orig| *orig != path)
+                && seen.insert(orig.clone())
+            {
+                unstage.push(orig.clone());
+            }
+        }
+        if !unstage.is_empty() {
+            commands.push(cob_gitcmd::unstage_paths(root, &unstage, platform)?);
+        }
+    }
+    for (path, orig, code) in targets {
+        if matches!(code, '?' | 'A' | 'R' | 'C') {
+            commands.push(cob_gitcmd::clean(root, path, platform)?);
+        } else {
+            commands.push(cob_gitcmd::restore_worktree(root, path, platform)?);
+        }
+        if let Some(orig) = orig.as_ref().filter(|orig| *orig != path) {
+            commands.push(cob_gitcmd::restore_worktree(root, orig, platform)?);
+        }
+    }
+    Ok(commands)
+}
+
+#[cfg(test)]
+mod git_discard_tests {
+    use super::{GitFileRow, expand_git_section_paths, remote_discard_commands};
+
+    fn row(path: &str, staged: bool) -> GitFileRow {
+        GitFileRow {
+            path: path.to_string(),
+            code: 'M',
+            label: 'M',
+            orig_path: None,
+            staged,
+        }
+    }
+
+    fn command_lines(commands: &[cob_gitcmd::GitCommand]) -> Vec<String> {
+        commands
+            .iter()
+            .map(|command| command.shell(cob_session::posix_quote))
+            .collect()
+    }
+
+    #[test]
+    fn expand_git_section_paths_adds_a_rename_source_only_in_its_section() {
+        let mut renamed = row("src/new.rs", false);
+        renamed.orig_path = Some("src/old.rs".to_string());
+        let files = vec![renamed, row("src/main.rs", true)];
+        assert_eq!(
+            expand_git_section_paths(&files, &["src/new.rs".to_string()], false),
+            vec!["src/new.rs".to_string(), "src/old.rs".to_string()]
+        );
+        // The same path requested in the staged section has no rename source.
+        assert_eq!(
+            expand_git_section_paths(&files, &["src/new.rs".to_string()], true),
+            vec!["src/new.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn remote_discard_restores_tracked_files_and_cleans_untracked_ones() {
+        let unstaged = remote_discard_commands(
+            "/repo",
+            &[
+                ("tracked.rs".to_string(), None, 'M'),
+                ("new.rs".to_string(), None, '?'),
+            ],
+            false,
+        )
+        .unwrap();
+        let lines = command_lines(&unstaged);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("restore --worktree --"), "{lines:?}");
+        assert!(lines[1].contains("clean -f --"), "{lines:?}");
+    }
+
+    #[test]
+    fn remote_discard_of_a_staged_add_unstages_then_cleans() {
+        let staged =
+            remote_discard_commands("/repo", &[("added.rs".to_string(), None, 'A')], true).unwrap();
+        let lines = command_lines(&staged);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("reset --"), "{lines:?}");
+        assert!(lines[1].contains("clean -f --"), "{lines:?}");
+    }
+}
+
 /// Destination for pasting next to the current FILES selection. Directories
 /// receive the paste inside themselves; a selected file's parent receives it.
 fn file_paste_dir(path: &str, is_dir: bool) -> String {
@@ -2689,9 +2820,10 @@ fn file_location_directory(root: &Path, path: &str, is_dir: bool) -> PathBuf {
 
 #[cfg(test)]
 mod file_shortcut_tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
+    use cob_fs::{Entry, EntryKind};
     use gpui_kit::TestAppContext;
 
     use super::{
@@ -2700,13 +2832,64 @@ mod file_shortcut_tests {
     };
 
     fn row(path: &str, is_dir: bool) -> FileTreeRow {
+        let actual_path = if path.is_empty() {
+            "/workspace".to_string()
+        } else {
+            format!("/workspace/{path}")
+        };
         FileTreeRow {
-            path: path.to_string(),
+            path: actual_path,
+            relative_path: path.to_string(),
             label: path.rsplit('/').next().unwrap_or("root").into(),
             depth: path.matches('/').count(),
             is_dir,
             expanded: is_dir,
         }
+    }
+
+    fn dir_entry(path: &str) -> Entry {
+        Entry {
+            name: path.to_string(),
+            path: path.to_string(),
+            abs_path: PathBuf::from(path),
+            kind: EntryKind::Dir,
+            size: None,
+            mtime: None,
+            has_children: true,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn root_click_collapses_and_reopens_the_tree(cx: &mut TestAppContext) {
+        let mut tree = cx.update(|cx| {
+            gpui_kit::init(cx);
+            FileTree::new(cx, "root".into(), "/workspace", false)
+        });
+        tree.insert_children("", vec![dir_entry("src")]);
+        tree.rebuild_rows();
+
+        assert_eq!(tree.rows.len(), 2);
+        assert_eq!(tree.rows[0].path, "/workspace");
+        assert!(tree.rows[0].relative_path.is_empty());
+        assert!(tree.rows[0].expanded);
+        assert_eq!(
+            tree.apply_click("", true, false, false, 1),
+            FileRowActivation::ToggleDirectory
+        );
+        assert_eq!(tree.toggle_directory(""), Some(false));
+        assert_eq!(tree.rows.len(), 1);
+        assert!(!tree.rows[0].expanded);
+
+        tree.rebuild_rows();
+        assert_eq!(tree.rows.len(), 1);
+
+        assert_eq!(
+            tree.apply_click("", true, false, false, 1),
+            FileRowActivation::ToggleDirectory
+        );
+        assert_eq!(tree.toggle_directory(""), Some(true));
+        assert_eq!(tree.rows.len(), 2);
+        assert!(tree.rows[0].expanded);
     }
 
     #[test]
@@ -2752,7 +2935,7 @@ mod file_shortcut_tests {
     fn file_clicks_select_toggle_ranges_and_only_double_click_opens(cx: &mut TestAppContext) {
         let mut tree = cx.update(|cx| {
             gpui_kit::init(cx);
-            FileTree::new(cx, "root".into())
+            FileTree::new(cx, "root".into(), "/workspace", false)
         });
         tree.rows = Arc::new(vec![
             row("", true),
@@ -2804,6 +2987,45 @@ mod file_shortcut_tests {
             tree.apply_click("dir", true, false, false, 2),
             FileRowActivation::SelectOnly
         );
+    }
+
+    #[gpui_kit::test]
+    fn comparison_paths_keep_selection_order_and_require_two_files(cx: &mut TestAppContext) {
+        let mut tree = cx.update(|cx| {
+            gpui_kit::init(cx);
+            FileTree::new(cx, "root".into(), "/workspace", false)
+        });
+        tree.rows = Arc::new(vec![
+            row("", true),
+            row("a.txt", false),
+            row("b.txt", false),
+            row("dir", true),
+            row("c.txt", false),
+        ]);
+
+        assert_eq!(tree.comparison_paths(), None);
+
+        tree.apply_click("b.txt", false, false, false, 1);
+        tree.apply_click("a.txt", false, true, false, 1);
+        assert_eq!(
+            tree.comparison_paths(),
+            Some(("b.txt".to_string(), "a.txt".to_string()))
+        );
+
+        tree.apply_click("b.txt", false, false, false, 1);
+        tree.apply_click("a.txt", false, false, true, 1);
+        assert_eq!(
+            tree.comparison_paths(),
+            Some(("b.txt".to_string(), "a.txt".to_string()))
+        );
+
+        tree.apply_click("dir", true, true, false, 1);
+        assert_eq!(tree.comparison_paths(), None);
+
+        tree.apply_click("c.txt", false, false, false, 1);
+        tree.apply_click("a.txt", false, true, false, 1);
+        tree.apply_click("b.txt", false, true, false, 1);
+        assert_eq!(tree.comparison_paths(), None);
     }
 
     #[test]
@@ -3009,7 +3231,10 @@ mod command_palette_path_tests {
 /// Ctrl/Shift multi-selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileTreeRow {
+    /// The path shown to the user and copied from the context menu.
     pub path: String,
+    /// Backend-relative path. The workspace root is the empty relative path.
+    pub relative_path: String,
     pub label: SharedString,
     pub depth: usize,
     pub is_dir: bool,
@@ -3026,6 +3251,9 @@ enum FileRowActivation {
 #[derive(Default)]
 struct FileSelection {
     paths: HashSet<String>,
+    /// Selection order for actions whose left/right sides should follow the
+    /// user's intent instead of tree order.
+    order: Vec<String>,
     anchor: Option<String>,
     active: Option<String>,
 }
@@ -3033,14 +3261,17 @@ struct FileSelection {
 impl FileSelection {
     fn clear(&mut self) {
         self.paths.clear();
+        self.order.clear();
         self.anchor = None;
         self.active = None;
     }
 
     fn select_only(&mut self, path: &str) {
         self.paths.clear();
+        self.order.clear();
         if !path.is_empty() {
             self.paths.insert(path.to_string());
+            self.order.push(path.to_string());
         }
         self.anchor = (!path.is_empty()).then(|| path.to_string());
         self.active = self.anchor.clone();
@@ -3052,16 +3283,19 @@ impl FileSelection {
         }
         if !self.paths.remove(path) {
             self.paths.insert(path.to_string());
+            self.order.push(path.to_string());
+        } else {
+            self.order.retain(|selected| selected != path);
         }
         self.anchor = Some(path.to_string());
         self.active = Some(path.to_string());
     }
 
     fn select_range(&mut self, rows: &[FileTreeRow], anchor: &str, target: &str, extend: bool) {
-        let Some(anchor_ix) = rows.iter().position(|row| row.path == anchor) else {
+        let Some(anchor_ix) = rows.iter().position(|row| row.relative_path == anchor) else {
             return;
         };
-        let Some(target_ix) = rows.iter().position(|row| row.path == target) else {
+        let Some(target_ix) = rows.iter().position(|row| row.relative_path == target) else {
             return;
         };
         let (start, end) = if anchor_ix <= target_ix {
@@ -3071,22 +3305,46 @@ impl FileSelection {
         };
         if !extend {
             self.paths.clear();
+            self.order.clear();
         }
         for row in &rows[start..=end] {
-            if !row.path.is_empty() {
-                self.paths.insert(row.path.clone());
+            if !row.relative_path.is_empty() {
+                if self.paths.insert(row.relative_path.clone()) {
+                    self.order.push(row.relative_path.clone());
+                }
+            }
+        }
+        if !extend && self.order.len() == 2 {
+            // A two-row Shift selection still has a meaningful first entry:
+            // the row the user was on before Shift-clicking.
+            if let Some(ix) = self.order.iter().position(|path| path == anchor) {
+                let anchor = self.order.remove(ix);
+                self.order.insert(0, anchor);
             }
         }
         self.active = Some(target.to_string());
     }
 
+    fn select_all(&mut self, rows: &[FileTreeRow]) {
+        self.clear();
+        for row in rows {
+            if !row.relative_path.is_empty() && self.paths.insert(row.relative_path.clone()) {
+                self.order.push(row.relative_path.clone());
+            }
+        }
+        self.anchor = self.order.first().cloned();
+        self.active = self.order.last().cloned();
+    }
+
     fn retain_visible(&mut self, rows: &[FileTreeRow]) {
         let visible: HashSet<&str> = rows
             .iter()
-            .filter(|row| !row.path.is_empty())
-            .map(|row| row.path.as_str())
+            .filter(|row| !row.relative_path.is_empty())
+            .map(|row| row.relative_path.as_str())
             .collect();
         self.paths.retain(|path| visible.contains(path.as_str()));
+        self.order
+            .retain(|path| self.paths.contains(path) && visible.contains(path.as_str()));
         if self
             .anchor
             .as_deref()
@@ -3121,12 +3379,20 @@ impl FileSelection {
             .into_iter()
             .map(|path| remap_path(&path, from, to))
             .collect();
+        let mut seen = HashSet::new();
+        self.order = self
+            .order
+            .drain(..)
+            .map(|path| remap_path(&path, from, to))
+            .filter(|path| seen.insert(path.clone()))
+            .collect();
         self.anchor = self.anchor.take().map(|path| remap_path(&path, from, to));
         self.active = self.active.take().map(|path| remap_path(&path, from, to));
     }
 
     fn forget_subtree(&mut self, path: &str) {
         self.paths.retain(|selected| !is_within(selected, path));
+        self.order.retain(|selected| !is_within(selected, path));
         if self
             .anchor
             .as_deref()
@@ -3149,6 +3415,8 @@ struct FileTree {
     dirs: HashSet<String>,
     expanded: HashSet<String>,
     root_label: SharedString,
+    workspace_root: String,
+    remote: bool,
     rows: Arc<Vec<FileTreeRow>>,
     selection: FileSelection,
     scroll_handle: UniformListScrollHandle,
@@ -3156,12 +3424,19 @@ struct FileTree {
 }
 
 impl FileTree {
-    fn new(cx: &mut App, root_label: SharedString) -> Self {
+    fn new(
+        cx: &mut App,
+        root_label: SharedString,
+        workspace_root: impl Into<String>,
+        remote: bool,
+    ) -> Self {
         let mut tree = Self {
             children: HashMap::new(),
             dirs: HashSet::new(),
-            expanded: HashSet::new(),
+            expanded: HashSet::from([String::new()]),
             root_label,
+            workspace_root: workspace_root.into(),
+            remote,
             rows: Arc::new(Vec::new()),
             selection: FileSelection::default(),
             scroll_handle: UniformListScrollHandle::new(),
@@ -3179,7 +3454,8 @@ impl FileTree {
             let is_dir = entry.kind == EntryKind::Dir;
             let expanded = is_dir && self.expanded.contains(&entry.path);
             rows.push(FileTreeRow {
-                path: entry.path.clone(),
+                path: clipboard_path(&self.workspace_root, self.remote, &entry.path, false),
+                relative_path: entry.path.clone(),
                 label: entry.name.clone().into(),
                 depth,
                 is_dir,
@@ -3193,14 +3469,18 @@ impl FileTree {
 
     fn rebuild_rows(&mut self) {
         let mut rows = Vec::new();
+        let root_expanded = self.expanded.contains("");
         rows.push(FileTreeRow {
-            path: String::new(),
+            path: self.workspace_root.clone(),
+            relative_path: String::new(),
             label: self.root_label.clone(),
             depth: 0,
             is_dir: true,
-            expanded: true,
+            expanded: root_expanded,
         });
-        self.push_rows("", 1, &mut rows);
+        if root_expanded {
+            self.push_rows("", 1, &mut rows);
+        }
         self.selection.retain_visible(&rows);
         self.rows = Arc::new(rows);
     }
@@ -3209,16 +3489,55 @@ impl FileTree {
         self.rebuild_rows();
     }
 
+    fn toggle_directory(&mut self, path: &str) -> Option<bool> {
+        if !path.is_empty() && !self.dirs.contains(path) {
+            return None;
+        }
+        let expanded = if self.expanded.remove(path) {
+            false
+        } else {
+            self.expanded.insert(path.to_string());
+            true
+        };
+        self.rebuild_rows();
+        Some(expanded)
+    }
+
     fn row_index(&self, path: &str) -> Option<usize> {
-        self.rows.iter().position(|row| row.path == path)
+        self.rows.iter().position(|row| row.relative_path == path)
     }
 
     fn selected_paths(&self) -> Vec<String> {
         self.rows
             .iter()
-            .filter(|row| !row.path.is_empty() && self.selection.paths.contains(&row.path))
-            .map(|row| row.path.clone())
+            .filter(|row| {
+                !row.relative_path.is_empty() && self.selection.paths.contains(&row.relative_path)
+            })
+            .map(|row| row.relative_path.clone())
             .collect()
+    }
+
+    fn selected_paths_in_selection_order(&self) -> Vec<String> {
+        self.selection
+            .order
+            .iter()
+            .filter(|path| !path.is_empty() && self.selection.paths.contains(*path))
+            .cloned()
+            .collect()
+    }
+
+    /// The selected left/right files for Compare Selected. Only exactly two
+    /// selected file rows qualify; directories and larger selections disable
+    /// the action.
+    fn comparison_paths(&self) -> Option<(String, String)> {
+        let selected = self.selected_paths_in_selection_order();
+        let [left, right] = selected.as_slice() else {
+            return None;
+        };
+        let both_files = [left, right]
+            .into_iter()
+            .all(|path| self.row_index(path).is_some_and(|ix| !self.rows[ix].is_dir));
+        both_files.then(|| (left.clone(), right.clone()))
     }
 
     fn active_path(&self) -> Option<&str> {
@@ -3229,8 +3548,11 @@ impl FileTree {
             .or_else(|| {
                 self.rows
                     .iter()
-                    .find(|row| !row.path.is_empty() && self.selection.paths.contains(&row.path))
-                    .map(|row| row.path.as_str())
+                    .find(|row| {
+                        !row.relative_path.is_empty()
+                            && self.selection.paths.contains(&row.relative_path)
+                    })
+                    .map(|row| row.relative_path.as_str())
             })
     }
 
@@ -3247,8 +3569,11 @@ impl FileTree {
         click_count: usize,
     ) -> FileRowActivation {
         if path.is_empty() {
-            self.selection.clear();
-            return FileRowActivation::SelectOnly;
+            if control || shift || click_count >= 2 {
+                self.selection.clear();
+                return FileRowActivation::SelectOnly;
+            }
+            return FileRowActivation::ToggleDirectory;
         }
         if self.row_index(path).is_none() {
             return FileRowActivation::SelectOnly;
@@ -3570,6 +3895,10 @@ enum PendingRemotePane {
         orig_path: Option<String>,
         staged: bool,
     },
+    Comparison {
+        left_path: String,
+        right_path: String,
+    },
 }
 
 struct Space {
@@ -3621,8 +3950,9 @@ impl Space {
             .unwrap_or("workspace")
             .to_string()
             .into();
+        let workspace_root = root.to_string_lossy().into_owned();
 
-        let files = FileTree::new(cx, root_label);
+        let files = FileTree::new(cx, root_label, workspace_root, false);
 
         Some(Self {
             root,
@@ -3660,7 +3990,7 @@ impl Space {
             .unwrap_or("workspace")
             .to_string()
             .into();
-        let files = FileTree::new(cx, root_label);
+        let files = FileTree::new(cx, root_label, root.clone(), true);
         Self {
             root: PathBuf::from(&root),
             remote_root: Some(root),
@@ -6374,6 +6704,20 @@ impl DeckApp {
                     }
                     Self::install_diff(space, pane_id, diff, window, cx);
                 }
+                PendingRemotePane::Comparison {
+                    left_path,
+                    right_path,
+                } => {
+                    let diff = cx.new(|cx| {
+                        DiffPane::new_comparison(backend.clone(), left_path, right_path, window, cx)
+                    });
+                    let title = diff.read(cx).title();
+                    if let Some(tab_id) = space.layout.pane_tab(&pane_id).map(|tab| tab.id.clone())
+                    {
+                        space.layout.rename_tab(&tab_id, title.as_ref());
+                    }
+                    Self::install_diff(space, pane_id, diff, window, cx);
+                }
                 PendingRemotePane::Editor { path } => {
                     persist_now = false;
                     let reply = backend.read_file(&path);
@@ -7732,12 +8076,16 @@ impl DeckApp {
                             }
                             PaneKind::Diff(diff) => {
                                 let diff = diff.read(cx);
-                                PaneRecord::diff(
-                                    diff.title().to_string(),
-                                    diff.path(),
-                                    diff.staged(),
-                                    diff.orig_path().map(str::to_string),
-                                )
+                                if let Some((left, right)) = diff.comparison() {
+                                    PaneRecord::comparison(diff.title().to_string(), left, right)
+                                } else {
+                                    PaneRecord::diff(
+                                        diff.title().to_string(),
+                                        diff.path(),
+                                        diff.staged(),
+                                        diff.orig_path().map(str::to_string),
+                                    )
+                                }
                             }
                         }
                     } else if let Some(record) = space.deferred_remote_terminals.get(pane_id) {
@@ -8961,7 +9309,15 @@ impl DeckApp {
         }
         let mut expanded = self
             .current_space()
-            .map(|space| space.files.expanded.iter().cloned().collect::<Vec<_>>())
+            .map(|space| {
+                space
+                    .files
+                    .expanded
+                    .iter()
+                    .filter(|path| !path.is_empty())
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         expanded.sort();
         let Some(backend) = self.current_space().and_then(Space::backend).cloned() else {
@@ -9402,16 +9758,9 @@ impl DeckApp {
             let Some(space) = self.spaces.get_mut(ws_id) else {
                 return;
             };
-            if path.is_empty() || !space.files.dirs.contains(path) {
+            let Some(expanded) = space.files.toggle_directory(path) else {
                 return;
-            }
-            let expanded = if space.files.expanded.remove(path) {
-                false
-            } else {
-                space.files.expanded.insert(path.to_string());
-                true
             };
-            space.files.rebuild_rows();
             expanded
         };
         if expanded {
@@ -9453,20 +9802,20 @@ impl DeckApp {
             .and_then(|path| space.files.row_index(path));
         let next = match current {
             Some(ix) if forward => (ix + 1..space.files.rows.len())
-                .find(|candidate| !space.files.rows[*candidate].path.is_empty()),
+                .find(|candidate| !space.files.rows[*candidate].relative_path.is_empty()),
             Some(ix) => (0..ix)
                 .rev()
-                .find(|candidate| !space.files.rows[*candidate].path.is_empty()),
+                .find(|candidate| !space.files.rows[*candidate].relative_path.is_empty()),
             None if forward => (0..space.files.rows.len())
-                .find(|candidate| !space.files.rows[*candidate].path.is_empty()),
+                .find(|candidate| !space.files.rows[*candidate].relative_path.is_empty()),
             None => (0..space.files.rows.len())
                 .rev()
-                .find(|candidate| !space.files.rows[*candidate].path.is_empty()),
+                .find(|candidate| !space.files.rows[*candidate].relative_path.is_empty()),
         };
         let Some(next) = next.or(current) else {
             return;
         };
-        let path = space.files.rows[next].path.clone();
+        let path = space.files.rows[next].relative_path.clone();
         space.files.selection.select_only(&path);
         space
             .files
@@ -9537,19 +9886,8 @@ impl DeckApp {
         let Some(space) = self.spaces.get_mut(&ws_id) else {
             return;
         };
-        space.files.selection.clear();
-        for row in space.files.rows.iter() {
-            if !row.path.is_empty() {
-                space.files.selection.paths.insert(row.path.clone());
-            }
-        }
-        let selected = space.files.selected_paths();
-        if let Some(first) = selected.first() {
-            space.files.selection.anchor = Some(first.clone());
-        }
-        if let Some(last) = selected.last() {
-            space.files.selection.active = Some(last.clone());
-        }
+        let rows = space.files.rows.clone();
+        space.files.selection.select_all(&rows);
         space.files.focus_handle.focus(window, cx);
         self.refresh_files_panel(cx);
         cx.notify();
@@ -9576,7 +9914,8 @@ impl DeckApp {
                 pane.diff()
                     .filter(|diff| {
                         let diff = diff.read(cx);
-                        diff.path() == path
+                        !diff.is_comparison()
+                            && diff.path() == path
                             && diff.staged() == staged
                             && diff.orig_path() == orig_path
                     })
@@ -9618,6 +9957,85 @@ impl DeckApp {
                 path.to_string(),
                 orig_path.map(str::to_string),
                 staged,
+                window,
+                cx,
+            )
+        });
+        let title = diff.read(cx).title().to_string();
+        let pane_id = self.fresh_id('p');
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return;
+        };
+        Self::install_diff(space, pane_id.clone(), diff, window, cx);
+        if !self.place_file_tab(&ws_id, title, pane_id.clone(), PaneKindTag::Diff, cx) {
+            if let Some(space) = self.spaces.get_mut(ws_id) {
+                space.panes.remove(&pane_id);
+            }
+            return;
+        }
+        if self.active_ws == ws_id {
+            self.focus_active_tab(window, cx);
+        }
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    /// Open (or focus) a two-file comparison in the same diff viewer used by
+    /// Git changes. The first selected path is the left side and the second is
+    /// the right side.
+    pub(crate) fn open_file_comparison(
+        &mut self,
+        ws_id: &str,
+        left_path: &str,
+        right_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return;
+        };
+        space.preview_open_generation = space.preview_open_generation.wrapping_add(1);
+        let existing = self.spaces.get(ws_id).and_then(|space| {
+            space.panes.iter().find_map(|(pane_id, pane)| {
+                pane.diff()
+                    .filter(|diff| diff.read(cx).comparison() == Some((left_path, right_path)))
+                    .map(|diff| (pane_id.clone(), diff.clone()))
+            })
+        });
+        if let Some((pane_id, diff)) = existing {
+            let tab_id = self
+                .spaces
+                .get(ws_id)
+                .and_then(|space| space.layout.pane_tab(&pane_id))
+                .map(|tab| tab.id.clone());
+            if let Some(tab_id) = tab_id {
+                if self.active_ws == ws_id {
+                    self.activate_pane(&tab_id, &pane_id, window, cx);
+                } else if let Some(space) = self.spaces.get_mut(ws_id) {
+                    space.layout.activate_tab(&tab_id);
+                    space.layout.set_active_pane(&tab_id, &pane_id);
+                    self.persist_layouts(cx);
+                }
+            }
+            diff.update(cx, |pane, cx| pane.load(cx));
+            return;
+        }
+
+        let Some(space) = self.spaces.get(ws_id) else {
+            return;
+        };
+        let Some(backend) = space.backend.clone() else {
+            window.push_notification(
+                Notification::info(tr("文件后端仍在连接，请稍后再打开 diff")),
+                cx,
+            );
+            return;
+        };
+        let diff = cx.new(|cx| {
+            DiffPane::new_comparison(
+                backend,
+                left_path.to_string(),
+                right_path.to_string(),
                 window,
                 cx,
             )
@@ -11080,7 +11498,7 @@ impl DeckApp {
 
     pub(crate) fn stage_all(&mut self, cx: &mut Context<Self>) {
         if self.is_remote() {
-            self.remote_git_command(|root| Ok(cob_gitcmd::stage_all(root)), cx);
+            self.remote_git_commands(|root| Ok(vec![cob_gitcmd::stage_all(root)]), cx);
             return;
         }
         let Some(done) = self.spawn_local_git_op(|repo| repo.stage_all()) else {
@@ -11105,8 +11523,8 @@ impl DeckApp {
 
     pub(crate) fn unstage_all(&mut self, cx: &mut Context<Self>) {
         if self.is_remote() {
-            self.remote_git_command(
-                |root| Ok(cob_gitcmd::GitCommand::new(root).literal("reset")),
+            self.remote_git_commands(
+                |root| Ok(vec![cob_gitcmd::GitCommand::new(root).literal("reset")]),
                 cx,
             );
             return;
@@ -11131,11 +11549,10 @@ impl DeckApp {
         .detach();
     }
 
-    pub(crate) fn toggle_git_file(
+    pub(crate) fn toggle_git_files(
         &mut self,
         ws: &str,
-        path: &str,
-        orig_path: Option<&str>,
+        paths: Vec<String>,
         staged: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -11143,20 +11560,22 @@ impl DeckApp {
         if self.active_ws != ws {
             return;
         }
-        let mut paths = vec![path.to_string()];
-        if let Some(orig_path) = orig_path
-            && orig_path != path
-        {
-            paths.push(orig_path.to_string());
+        let Some(space) = self.spaces.get(ws) else {
+            return;
+        };
+        let paths = expand_git_section_paths(&space.git.files, &paths, staged);
+        if paths.is_empty() {
+            return;
         }
-        if self.is_remote() {
-            self.remote_git_command(
+        if space.is_remote() {
+            self.remote_git_commands(
                 move |root| {
-                    if staged {
-                        cob_gitcmd::unstage_paths(root, &paths, cob_gitcmd::PathPlatform::Posix)
+                    let command = if staged {
+                        cob_gitcmd::unstage_paths(root, &paths, cob_gitcmd::PathPlatform::Posix)?
                     } else {
-                        cob_gitcmd::stage_paths(root, &paths, cob_gitcmd::PathPlatform::Posix)
-                    }
+                        cob_gitcmd::stage_paths(root, &paths, cob_gitcmd::PathPlatform::Posix)?
+                    };
+                    Ok(vec![command])
                 },
                 cx,
             );
@@ -11196,6 +11615,155 @@ impl DeckApp {
         .detach();
     }
 
+    /// Ask before throwing away working-tree/staged changes. Confirming is
+    /// required because a discard cannot be undone.
+    pub(crate) fn request_discard_git(
+        &mut self,
+        ws: &str,
+        paths: Vec<String>,
+        staged: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_ws != ws || paths.is_empty() {
+            return;
+        }
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let count = paths.len();
+        let message = if count == 1 {
+            tr_args(
+                "丢弃「{name}」的更改？此操作不可撤销。",
+                &[("name", base_name(&paths[0]).to_string())],
+            )
+        } else {
+            tr_args(
+                "丢弃选中的 {count} 个文件的更改？此操作不可撤销。",
+                &[("count", count.to_string())],
+            )
+        };
+        let weak = cx.entity().downgrade();
+        let ws = ws.to_string();
+        let paths = Arc::new(paths);
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let weak = weak.clone();
+            let ws = ws.clone();
+            let paths = paths.clone();
+            dialog
+                .title(tr("丢弃更改"))
+                .w(px(480.0))
+                .child(Label::new(message.clone()).text_sm())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("v1-git-discard-cancel")
+                                .label(tr("取消"))
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("v1-git-discard-confirm")
+                                .danger()
+                                .label(tr("丢弃更改"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let weak = weak.clone();
+                                    let ws = ws.clone();
+                                    let paths = paths.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.discard_git_now(&ws, &paths, staged, window, cx);
+                                        });
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn discard_git_now(
+        &mut self,
+        ws: &str,
+        paths: &[String],
+        staged: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_ws != ws {
+            return;
+        }
+        let Some(space) = self.spaces.get(ws) else {
+            return;
+        };
+        let requested: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let mut targets = Vec::new();
+        let mut seen = HashSet::new();
+        for file in &space.git.files {
+            if file.staged == staged
+                && requested.contains(file.path.as_str())
+                && seen.insert(file.path.clone())
+            {
+                targets.push((file.path.clone(), file.orig_path.clone(), file.code));
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        if space.is_remote() {
+            self.remote_git_commands(
+                move |root| remote_discard_commands(root, &targets, staged),
+                cx,
+            );
+            return;
+        }
+        let mut op_paths = Vec::new();
+        let mut seen_paths = HashSet::new();
+        for (path, orig, _) in &targets {
+            if seen_paths.insert(path.clone()) {
+                op_paths.push(path.clone());
+            }
+            if let Some(orig) = orig.as_ref().filter(|orig| *orig != path)
+                && seen_paths.insert(orig.clone())
+            {
+                op_paths.push(orig.clone());
+            }
+        }
+        let Some(done) = self.spawn_local_git_op(move |repo| {
+            if staged {
+                repo.discard_staged(&op_paths)
+            } else {
+                repo.discard(&op_paths)
+            }
+        }) else {
+            return;
+        };
+        let host_generation = self.host_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = done.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                if let Some(Err(error)) = result {
+                    log::warn!("1.0 git: discard failed: {error}");
+                    window.push_notification(
+                        Notification::error(tr_args(
+                            "操作失败：{error}",
+                            &[("error", error.to_string())],
+                        )),
+                        cx,
+                    );
+                }
+                this.refresh_git(cx);
+            });
+        })
+        .detach();
+    }
+
     /// Run one local Git mutation for the active workspace on the blocking
     /// pool. Mutations are serialized so two quick clicks do not race for
     /// `index.lock`. The reply is `None` when the root is not a work tree.
@@ -11219,10 +11787,10 @@ impl DeckApp {
         Some(rx)
     }
 
-    /// Run one fire-and-forget Git mutation on the remote and reload status.
-    fn remote_git_command(
+    /// Run one fire-and-forget Git mutation batch on the remote and reload status.
+    fn remote_git_commands(
         &mut self,
-        build: impl FnOnce(&str) -> Result<cob_gitcmd::GitCommand, cob_gitcmd::GitCommandError>,
+        build: impl FnOnce(&str) -> Result<Vec<cob_gitcmd::GitCommand>, cob_gitcmd::GitCommandError>,
         cx: &mut Context<Self>,
     ) {
         let Some(remote) = self
@@ -11235,13 +11803,17 @@ impl DeckApp {
         };
         let root = remote.root().to_string();
         let control = remote.control().clone();
-        let command = match build(&root) {
-            Ok(command) => command.shell(cob_session::posix_quote),
+        let commands = match build(&root) {
+            Ok(commands) => commands,
             Err(error) => {
                 log::warn!("1.0 remote git: invalid command: {error}");
                 return;
             }
         };
+        if commands.is_empty() {
+            return;
+        }
+        let command = cob_gitcmd::shell_and(&commands, cob_session::posix_quote);
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
             let output = control
@@ -13879,6 +14451,18 @@ fn master_record_restore(
                 );
                 return;
             }
+            PersistedPaneKind::Diff
+                if record.comparison && record.path.is_some() && record.orig_path.is_some() =>
+            {
+                space.pending_remote_panes.insert(
+                    pane_id.to_string(),
+                    PendingRemotePane::Comparison {
+                        left_path: record.orig_path.unwrap_or_default(),
+                        right_path: record.path.unwrap_or_default(),
+                    },
+                );
+                return;
+            }
             PersistedPaneKind::Diff if record.path.is_some() => {
                 space.pending_remote_panes.insert(
                     pane_id.to_string(),
@@ -13913,6 +14497,17 @@ fn master_record_restore(
         if !title.is_empty() {
             pane.update(cx, |pane, cx| pane.rename(title, cx));
         }
+        return;
+    }
+
+    if record.kind == PersistedPaneKind::Diff
+        && record.comparison
+        && let (Some(left_path), Some(right_path)) = (record.orig_path.clone(), record.path.clone())
+        && let Some(backend) = space.backend.clone()
+    {
+        let diff =
+            cx.new(|cx| DiffPane::new_comparison(backend, left_path, right_path, window, cx));
+        DeckApp::install_diff(space, pane_id.to_string(), diff, window, cx);
         return;
     }
 
@@ -16404,6 +16999,7 @@ impl DeckApp {
             root: space.root_display(),
             rows: space.files.rows.clone(),
             selected_paths: Arc::new(space.files.selected_paths()),
+            comparison_paths: space.files.comparison_paths(),
             scroll_handle: space.files.scroll_handle.clone(),
             focus_handle: space.files.focus_handle.clone(),
             clipboard: self.file_clipboard.clone(),
