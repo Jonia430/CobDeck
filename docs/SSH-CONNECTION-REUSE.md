@@ -133,15 +133,14 @@ pub struct ShellSession {
 这是共享连接的前置条件。开 shell 时拿到该 pane 交互 shell 的远端 PID：
 
 - 主路径（anchored）：`request_pty` 后用 **exec** 而不是 `request_shell`：
-  `sh -c 'echo $$ > <run-dir>/cobdeck-<uuid>.pid; exec "${SHELL:-/bin/sh}" -l'`。
-  `exec` 不换 PID，所以 PID 文件里就是该 pane 交互 shell 的 PID。随后用一次 exec 读回文件并删除（读失败就降级）。`<run-dir>` 用每用户私有目录（`$XDG_RUNTIME_DIR` 或 `~/.cache/cobdeck`，`umask 077`），不裸放 `/tmp` 抢注；pane 关闭与重连时都要清理残留 PID 文件。
-- 降级路径：`ForceCommand`、禁 exec、run-dir 不可写、`$SHELL` 未设置或不可执行时回退 `request_shell`。此时只有“该连接上确实只有一个交互 shell”（旧模式 / `COBDECK_SSH_SHARED=0`）才允许用现有 sshd 启发式；共享连接上有多个 shell 时直接判 `Unavailable`，绝不猜。
+  当前实现由 `open_anchored_shell_channel` 输出随机 marker（PID + `lstart` + SID + TTY），剥离标记后直接原地 `exec` 登录 shell。
+- 降级路径：`ForceCommand`、禁 PTY+exec、登录包装器把 PTY 通道当成交互登录时回退 `request_shell`。随后在同一 `SshControl` 上串行执行“打开前/打开后”无 PTY `ps` 快照差分，只接受该 shell 所在 transport 的 `sshd` 根下唯一新增的终端分支，并把它转换为 `ShellAnchor`。失败一次后缓存 PTY+exec 包装不可用，后续 shell 直接走快照恢复；仍无法确认唯一分支时返回 `Unavailable`，绝不跨 pane 猜。
 - `probe_agent(anchor)`：`PS_COMMAND` 快照 + `identify_agent(root = shell_pid)`（这个函数已存在，`cob-agent/src/process.rs:140`），不再走 `probe_root` 的 sshd 兄弟判断；`Unavailable` 语义不变。
 - `probe_shell_cwd(anchor)`：直接对 `shell_pid` 做 `readlink /proc/<pid>/cwd` / `lsof` / `pwdx`，不再先跑 `ps` 找 shell。
 - 锚点有效性：每次探测前确认 PID 仍是 shell 进程（名字匹配），PID 复用时判 `Unavailable`，不清徽标。
 - 没有锚点的 pane 不得在共享连接上用“sshd 兄弟”启发式去猜（必然猜错）；应返回 `Unavailable`，保留旧徽标。旧启发式只保留给“一连接一 shell”的兼容模式。
 
-备选方案（已否决）：打开 shell 前后各跑一次 `ps`，把“新出现的 shell 子进程”当锚点。并发建 tab、重连批量建 shell 时不确定，需要串行化 + 重试，可靠性不如 PID 文件。
+快照差分方案早期因并发建 tab 的不确定性被否决；公司服务器确认存在“PTY+exec 被忽略、无 PTY exec 正常”的环境后重新采用，并通过每个 `SshControl` 的 `anchor_discovery` 串行锁、同 transport 的 after 快照和唯一新增分支约束消除歧义。
 
 风险：`exec` 包装与 `request_shell` 在登录 shell 语义上可能有细微差异（`-l` vs sshd 的 argv0 约定、各 shell 对 `-l` 的支持）。必须先用 `ssh_e2e` 的进程内服务器 + 一台真实主机验证 bash/zsh/fish/dash，再决定是否把 anchored 作为默认。
 

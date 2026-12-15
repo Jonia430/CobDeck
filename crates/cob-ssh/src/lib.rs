@@ -18,7 +18,7 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use cob_agent::{
     PS_COMMAND, ProcessObservation, ProcessProbe, RegistryAgent, ShellKind, ShellObservation,
-    extract_agent_version, interactive_shell_for_anchor_from_ps,
+    discover_new_shell_from_ps, extract_agent_version, interactive_shell_for_anchor_from_ps,
     observe_processes_for_anchor_from_ps, quote_shell_token,
 };
 use cob_session::{SessionHandle, spawn_stream};
@@ -45,6 +45,13 @@ const CHANNEL_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// quickly instead of making every new tab/split wait the full channel setup
 /// timeout.
 const ANCHOR_SETUP_TIMEOUT: Duration = Duration::from_secs(3);
+/// When PTY+exec anchor bootstrap is unavailable, recover the pane identity by
+/// diffing no-PTY process snapshots before and after opening a plain shell.
+/// Keep this short: a successful shell appears well within one second.
+const ANCHOR_RECOVERY_TIMEOUT: Duration = Duration::from_secs(1);
+const ANCHOR_RECOVERY_POLLS: usize = 5;
+const ANCHOR_RECOVERY_POLL_DELAY: Duration = Duration::from_millis(120);
+const PROCESS_SNAPSHOT_MAX_OUTPUT: usize = 512 * 1024;
 /// Opening a large restored layout can require several serialized overflow
 /// authentications before all pane shells have a channel. Keep that bounded,
 /// but separate it from the short per-channel setup deadline.
@@ -375,6 +382,17 @@ pub struct ShellAnchor {
     pub tty: String,
 }
 
+impl From<ShellObservation> for ShellAnchor {
+    fn from(shell: ShellObservation) -> Self {
+        Self {
+            pid: shell.pid,
+            started_at: shell.started_at,
+            session: shell.session,
+            tty: shell.tty,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SshControl {
     inner: Arc<ControlInner>,
@@ -383,11 +401,14 @@ pub struct SshControl {
 struct ControlInner {
     config: SshConfig,
     closed: AtomicBool,
-    /// Set after the PID-anchor wrapper fails once on this connection. Later
-    /// shells skip the optional anchor probe and open a plain shell directly
-    /// instead of paying the fallback timeout for every tab or split. A host
-    /// reconnect creates a new `SshControl` and retries the anchor.
-    anchor_unavailable: AtomicBool,
+    /// Set after the PTY+exec anchor bootstrap fails once on this connection.
+    /// Later shells skip that bootstrap and recover their anchor from no-PTY
+    /// process snapshots instead of paying its timeout for every tab or split.
+    /// A host reconnect creates a new `SshControl` and retries the bootstrap.
+    anchor_bootstrap_unavailable: AtomicBool,
+    /// Serializes fallback shell opens so their before/after process snapshots
+    /// identify one new pane branch at a time.
+    anchor_discovery: Mutex<()>,
     /// Keeps channel-open work and shutdown from crossing. Readers may open
     /// concurrently; shutdown takes the write side before closing transports,
     /// so no channel can be returned after shutdown completes.
@@ -705,7 +726,8 @@ impl SshControl {
         let inner = Arc::new(ControlInner {
             config,
             closed: AtomicBool::new(false),
-            anchor_unavailable: AtomicBool::new(false),
+            anchor_bootstrap_unavailable: AtomicBool::new(false),
+            anchor_discovery: Mutex::new(()),
             lifecycle: RwLock::new(()),
             links: std::sync::Mutex::new(vec![Arc::new(SshLink::new(handle))]),
             grow: Mutex::new(()),
@@ -1183,8 +1205,11 @@ impl SshControl {
     ) -> anyhow::Result<SshSession> {
         let deadline = Instant::now() + SHELL_OPEN_TIMEOUT;
         let started = Instant::now();
-        let anchor_disabled = self.inner.anchor_unavailable.load(Ordering::SeqCst);
-        let attempt = if anchor_disabled {
+        let bootstrap_disabled = self
+            .inner
+            .anchor_bootstrap_unavailable
+            .load(Ordering::SeqCst);
+        let attempt = if bootstrap_disabled {
             None
         } else {
             let attempt = self.open_anchored_shell_channel(config, deadline).await?;
@@ -1195,9 +1220,11 @@ impl SshControl {
                 attempt.is_some(),
             );
             if attempt.is_none() {
-                self.inner.anchor_unavailable.store(true, Ordering::SeqCst);
+                self.inner
+                    .anchor_bootstrap_unavailable
+                    .store(true, Ordering::SeqCst);
                 log::info!(
-                    "SSH shell {}: PID anchor disabled for this connection; later shells open directly",
+                    "SSH shell {}: PTY+exec anchor bootstrap unavailable; later shells use process-snapshot recovery",
                     config.label(),
                 );
             }
@@ -1207,17 +1234,19 @@ impl SshControl {
             Some(attempt) => attempt,
             None => {
                 log::debug!(
-                    "SSH shell {}: opening an unanchored shell (anchor skipped={})",
+                    "SSH shell {}: opening plain shell with process-snapshot anchor recovery (bootstrap skipped={})",
                     config.label(),
-                    anchor_disabled,
+                    bootstrap_disabled,
                 );
-                self.open_unanchored_shell_channel(config).await?
+                self.open_shell_with_snapshot_anchor(config, deadline)
+                    .await?
             }
         };
         log::debug!(
-            "SSH shell {}: shell channel ready after {:?}",
+            "SSH shell {}: shell channel ready after {:?} (anchor={})",
             config.label(),
             started.elapsed(),
+            anchor.is_some(),
         );
         let (terminal, peer) =
             spawn_stream(config.cols, config.rows, config.scrollback, config.label())?;
@@ -1326,15 +1355,13 @@ impl SshControl {
     async fn open_unanchored_shell_channel(
         &self,
         config: &SshConfig,
-    ) -> anyhow::Result<(
-        Channel<russh::client::Msg>,
-        ChannelLease,
-        Option<ShellAnchor>,
-        Vec<u8>,
-    )> {
-        let deadline = Instant::now() + SHELL_OPEN_TIMEOUT;
-        let OpenedSessionChannel { channel, lease, .. } =
-            self.open_session_at(ChannelKind::Shell, deadline).await?;
+        deadline: Instant,
+    ) -> anyhow::Result<OpenedSessionChannel> {
+        let OpenedSessionChannel {
+            channel,
+            lease,
+            link,
+        } = self.open_session_at(ChannelKind::Shell, deadline).await?;
         let mut channel = PendingShellChannel::new(channel);
         request_shell_pty(channel.channel_mut(), config, deadline).await?;
         timeout_at(
@@ -1344,7 +1371,99 @@ impl SshControl {
         .await
         .map_err(|_| anyhow::anyhow!("server did not answer the shell request"))?
         .context("server rejected the shell request")?;
-        Ok((channel.into_channel(), lease, None, Vec::new()))
+        Ok(OpenedSessionChannel {
+            channel: channel.into_channel(),
+            lease,
+            link,
+        })
+    }
+
+    /// Open a plain interactive shell and recover its pane identity from
+    /// no-PTY process snapshots. This handles gateways and login wrappers that
+    /// ignore an exec command whenever a PTY is attached.
+    async fn open_shell_with_snapshot_anchor(
+        &self,
+        config: &SshConfig,
+        deadline: Instant,
+    ) -> anyhow::Result<(
+        Channel<russh::client::Msg>,
+        ChannelLease,
+        Option<ShellAnchor>,
+        Vec<u8>,
+    )> {
+        let _discovery = timeout_at(deadline, self.inner.anchor_discovery.lock())
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out waiting for shell anchor recovery"))?;
+
+        // One OS-wide snapshot is enough for every transport: after opening the
+        // shell, the follow-up probe runs on that shell's exact transport so
+        // its connection root can be selected without mixing other panes.
+        let before = if Instant::now() < deadline {
+            self.process_snapshot(ANCHOR_RECOVERY_TIMEOUT).await
+        } else {
+            None
+        };
+        let opened = self.open_unanchored_shell_channel(config, deadline).await?;
+        let anchor = if let Some(before) = before.as_deref() {
+            self.recover_snapshot_anchor(&opened.link, before).await
+        } else {
+            None
+        };
+        Ok((opened.channel, opened.lease, anchor, Vec::new()))
+    }
+
+    async fn process_snapshot(&self, timeout: Duration) -> Option<String> {
+        let output = self
+            .exec(PS_COMMAND, timeout, PROCESS_SNAPSHOT_MAX_OUTPUT)
+            .await
+            .ok()?;
+        usable_process_snapshot(output)
+    }
+
+    async fn process_snapshot_on_link(
+        &self,
+        link: &Arc<SshLink>,
+        timeout: Duration,
+    ) -> Option<String> {
+        let output = self
+            .exec_on_link(link, PS_COMMAND, timeout, PROCESS_SNAPSHOT_MAX_OUTPUT)
+            .await
+            .ok()?;
+        usable_process_snapshot(output)
+    }
+
+    async fn recover_snapshot_anchor(
+        &self,
+        link: &Arc<SshLink>,
+        before: &str,
+    ) -> Option<ShellAnchor> {
+        let deadline = Instant::now() + ANCHOR_RECOVERY_TIMEOUT;
+        for attempt in 0..ANCHOR_RECOVERY_POLLS {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let timeout = deadline - now;
+            if let Some(after) = self.process_snapshot_on_link(link, timeout).await
+                && let Some(shell) = discover_new_shell_from_ps(before, &after)
+            {
+                let anchor = ShellAnchor::from(shell);
+                log::info!(
+                    "SSH shell {}: recovered PID anchor from process snapshot (pid {})",
+                    self.inner.config.label(),
+                    anchor.pid,
+                );
+                return Some(anchor);
+            }
+            if attempt + 1 < ANCHOR_RECOVERY_POLLS {
+                sleep(ANCHOR_RECOVERY_POLL_DELAY).await;
+            }
+        }
+        log::debug!(
+            "SSH shell {}: process-snapshot anchor recovery did not find a unique new pane",
+            self.inner.config.label(),
+        );
+        None
     }
 
     /// Execute a one-shot remote command. Output is capped and the channel is
@@ -1356,9 +1475,62 @@ impl SshControl {
         max_output: usize,
     ) -> anyhow::Result<ExecOutput> {
         let deadline = Instant::now() + timeout;
-        let OpenedSessionChannel {
-            mut channel, lease, ..
-        } = self.open_session_at(ChannelKind::Control, deadline).await?;
+        let OpenedSessionChannel { channel, lease, .. } =
+            self.open_session_at(ChannelKind::Control, deadline).await?;
+        Self::run_exec(channel, lease, command, deadline, max_output).await
+    }
+
+    /// Run a no-PTY exec probe on a specific transport. Shell anchor recovery
+    /// needs the follow-up process snapshot to contain that shell's exact
+    /// connection root, so its `sshd` branch can be diffed without mixing
+    /// another pooled transport.
+    async fn exec_on_link(
+        &self,
+        link: &Arc<SshLink>,
+        command: &str,
+        timeout: Duration,
+        max_output: usize,
+    ) -> anyhow::Result<ExecOutput> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if link.is_unhealthy() || link.at_session_limit() || link.is_retiring() {
+                bail!("shell transport is no longer available for process probes");
+            }
+            let Some(lease) = link.try_acquire(ChannelKind::Control) else {
+                if Instant::now() >= deadline {
+                    bail!("timed out reserving a control channel on the shell transport");
+                }
+                sleep(Duration::from_millis(10)).await;
+                continue;
+            };
+            match link.open_channel(deadline).await {
+                Ok(channel) => {
+                    return Self::run_exec(channel, lease, command, deadline, max_output).await;
+                }
+                Err(error) => {
+                    drop(lease);
+                    match channel_rejection(&error) {
+                        Some(ChannelRejection::SessionLimit) => {
+                            link.reach_session_limit();
+                            return Err(error);
+                        }
+                        Some(ChannelRejection::ResourceShortage) if Instant::now() < deadline => {
+                            sleep(TRANSIENT_CHANNEL_RETRY_DELAY).await;
+                        }
+                        _ => return Err(error),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_exec(
+        mut channel: Channel<russh::client::Msg>,
+        lease: ChannelLease,
+        command: &str,
+        deadline: Instant,
+        max_output: usize,
+    ) -> anyhow::Result<ExecOutput> {
         // Keep the permit until the command and its channel are finished so
         // the idle reaper never closes a transport with a live exec on it.
         let _lease = lease;
@@ -2090,6 +2262,13 @@ impl ExecOutput {
         self.stderr.extend_from_slice(&data[..take]);
         take == data.len()
     }
+}
+
+fn usable_process_snapshot(output: ExecOutput) -> Option<String> {
+    if output.timed_out || output.rejected || output.truncated || output.stdout.is_empty() {
+        return None;
+    }
+    Some(output.stdout_text())
 }
 
 /// Connect and start a shell. This keeps the old convenience signature; the

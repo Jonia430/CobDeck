@@ -64,11 +64,29 @@ fn synthetic_tty(pid: u32) -> &'static str {
     if pid == 160 { "pts/2" } else { "pts/1" }
 }
 
+const DYNAMIC_PS_HEADER: &str = "    PID    PPID    PGID     SID   TPGID TT COMMAND";
+
+#[derive(Clone)]
+struct SyntheticShell {
+    outer_pid: u32,
+    inner_pid: u32,
+    started_at: String,
+    tty: String,
+    agent_pid: u32,
+    agent: &'static str,
+}
+
 struct EchoServer {
     /// Answer `PS_COMMAND` with [`SYNTHETIC_PS`] instead of the exec stub.
     synthetic_ps: bool,
     /// Return the anchor failure record instead of a valid shell identity.
     fail_anchor: bool,
+    /// Emit a fresh csh-wrapper terminal branch for every shell_request and
+    /// report those branches through PS_COMMAND.
+    dynamic_shells: bool,
+    /// Accept a PTY+exec anchor request but never answer it, matching a
+    /// gateway that treats every PTY channel as an interactive login.
+    ignore_pty_anchor: bool,
     /// Per-connection session limit, matching OpenSSH's `MaxSessions`.
     max_sessions: usize,
     connections: Option<Arc<AtomicUsize>>,
@@ -89,6 +107,8 @@ impl EchoServer {
         Self {
             synthetic_ps: false,
             fail_anchor: false,
+            dynamic_shells: false,
+            ignore_pty_anchor: false,
             max_sessions: usize::MAX,
             connections: None,
             active_connections: None,
@@ -124,6 +144,8 @@ impl russh::server::Server for EchoServer {
         EchoHandler {
             synthetic_ps: self.synthetic_ps,
             fail_anchor: self.fail_anchor,
+            dynamic_shells: self.dynamic_shells,
+            ignore_pty_anchor: self.ignore_pty_anchor,
             max_sessions: self.max_sessions,
             active_connections: self.active_connections.clone(),
             peak_channels: self.peak_channels.clone(),
@@ -136,6 +158,7 @@ impl russh::server::Server for EchoServer {
             next_shell_pid: 150,
             last_anchor_pid: None,
             cwd_probes: 0,
+            shells: Vec::new(),
         }
     }
 }
@@ -143,6 +166,8 @@ impl russh::server::Server for EchoServer {
 struct EchoHandler {
     synthetic_ps: bool,
     fail_anchor: bool,
+    dynamic_shells: bool,
+    ignore_pty_anchor: bool,
     max_sessions: usize,
     active_connections: Option<Arc<AtomicUsize>>,
     peak_channels: Option<Arc<AtomicUsize>>,
@@ -155,6 +180,7 @@ struct EchoHandler {
     next_shell_pid: u32,
     last_anchor_pid: Option<u32>,
     cwd_probes: u32,
+    shells: Vec<SyntheticShell>,
 }
 
 impl Drop for EchoHandler {
@@ -261,6 +287,20 @@ impl ServerHandler for EchoHandler {
         channel: ChannelId,
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        if self.dynamic_shells {
+            let outer_pid = self.next_shell_pid;
+            let inner_pid = outer_pid + 1;
+            self.next_shell_pid += 10;
+            let index = self.shells.len() as u32;
+            self.shells.push(SyntheticShell {
+                outer_pid,
+                inner_pid,
+                started_at: format!("Sun Dec 14 14:02:{:02} 2026", 50 + index),
+                tty: format!("pts/{}", index + 1),
+                agent_pid: 500 + index * 10,
+                agent: if index % 2 == 0 { "claude" } else { "codex" },
+            });
+        }
         session.channel_success(channel)?;
         Ok(())
     }
@@ -273,6 +313,11 @@ impl ServerHandler for EchoHandler {
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
         let command = String::from_utf8_lossy(command);
+        if self.ignore_pty_anchor && command.contains("COBDECK_SHELL_ANCHOR:") {
+            // Keep the channel open without output. The client times out and
+            // falls back to a plain shell plus snapshot-based recovery.
+            return Ok(());
+        }
         if let Some((_, anchor)) = command.rsplit_once("COBDECK_SHELL_ANCHOR:")
             && let Some((token, _)) = anchor.split_once(":%s")
         {
@@ -332,7 +377,14 @@ impl ServerHandler for EchoHandler {
         // flag form, so adding fallbacks to `PS_COMMAND` does not break the
         // synthetic server.
         let is_probe = command.contains("pid,ppid,args");
-        let stdout: &[u8] = if self.synthetic_ps && is_probe {
+        let dynamic = if self.dynamic_shells && is_probe {
+            Some(self.dynamic_ps())
+        } else {
+            None
+        };
+        let stdout: &[u8] = if let Some(dynamic) = dynamic.as_deref() {
+            dynamic.as_bytes()
+        } else if self.synthetic_ps && is_probe {
             SYNTHETIC_PS.as_bytes()
         } else {
             b"exec-ok\n"
@@ -357,6 +409,42 @@ impl ServerHandler for EchoHandler {
         let reply = format!("ECHO:{}\r\n", text.trim_end());
         session.data(channel, reply.into_bytes())?;
         Ok(())
+    }
+}
+
+impl EchoHandler {
+    fn dynamic_ps(&self) -> String {
+        let mut output = format!(
+            "700\n{DYNAMIC_PS_HEADER}\n\
+             100 1 100 100 -1 ? sshd: tester@notty\n"
+        );
+        for shell in &self.shells {
+            output.push_str(&format!(
+                "{} 100 {} {} {} {} {} /usr/bin/csh -c csh\n",
+                shell.outer_pid,
+                shell.outer_pid,
+                shell.outer_pid,
+                shell.inner_pid,
+                shell.tty,
+                shell.started_at,
+            ));
+            output.push_str(&format!(
+                "{} {} {} {} {} {} {} -sh\n",
+                shell.inner_pid,
+                shell.outer_pid,
+                shell.inner_pid,
+                shell.outer_pid,
+                shell.inner_pid,
+                shell.tty,
+                shell.started_at,
+            ));
+            output.push_str(&format!(
+                "{} {} /usr/local/bin/{}\n",
+                shell.agent_pid, shell.inner_pid, shell.agent,
+            ));
+        }
+        output.push_str("700 100 700 100 -1 ? sh -c echo $$; ps\n");
+        output
     }
 }
 
@@ -1150,6 +1238,78 @@ async fn shared_shells_keep_anchors_agents_and_markers_isolated() {
 
     first.terminal.kill();
     second.terminal.kill();
+    first.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pty_exec_anchor_failure_recovers_from_snapshot_diff() {
+    let (first, config, _dir) = spawn_and_connect(
+        EchoServer {
+            dynamic_shells: true,
+            ignore_pty_anchor: true,
+            ..EchoServer::new()
+        },
+        |_| {},
+    )
+    .await;
+    let first_anchor = first.anchor.clone().expect("first recovered anchor");
+    assert_eq!(first_anchor.pid, 151);
+    assert_eq!(first_anchor.tty, "pts/1");
+
+    let started = std::time::Instant::now();
+    let second = first
+        .control
+        .open_shell(&config)
+        .await
+        .expect("second recovered shell");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the cached PTY+exec fallback must not wait for another 3s anchor timeout"
+    );
+    let second_anchor = second.anchor.clone().expect("second recovered anchor");
+    assert_eq!(second_anchor.pid, 161);
+    assert_eq!(second_anchor.tty, "pts/2");
+
+    let registry = cob_agent::resolve_registry(&[], &[]);
+    let first_probe = first
+        .control
+        .probe_processes(
+            Some(&first_anchor),
+            &registry,
+            Duration::from_secs(5),
+            64 * 1024,
+        )
+        .await
+        .expect("first recovered process snapshot");
+    let second_probe = first
+        .control
+        .probe_processes(
+            Some(&second_anchor),
+            &registry,
+            Duration::from_secs(5),
+            64 * 1024,
+        )
+        .await
+        .expect("second recovered process snapshot");
+    assert_eq!(
+        first_probe
+            .agent
+            .as_ref()
+            .map(|found| found.agent.id.as_str()),
+        Some("claude")
+    );
+    assert_eq!(
+        second_probe
+            .agent
+            .as_ref()
+            .map(|found| found.agent.id.as_str()),
+        Some("codex")
+    );
+    assert_eq!(first_probe.shell_pid, Some(first_anchor.pid));
+    assert_eq!(second_probe.shell_pid, Some(second_anchor.pid));
+
+    second.terminal.kill();
+    first.terminal.kill();
     first.control.shutdown().await;
 }
 

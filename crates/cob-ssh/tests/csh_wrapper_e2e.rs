@@ -244,3 +244,99 @@ async fn foreground_command_keeps_the_live_directory_and_counts_as_running() {
 
     session.control.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the PTY+exec-ignored cobcsh fixture and COBDECK_TEST_SSH_*"]
+async fn anchor_is_recovered_after_pty_exec_is_ignored() {
+    let Some((first, _target, _known_hosts)) = fixture().await else {
+        return;
+    };
+    let first_anchor = first
+        .anchor
+        .clone()
+        .expect("the first shell anchor must be recovered from process snapshots");
+    let config = first.control.config().clone();
+
+    let started = Instant::now();
+    let second = first
+        .control
+        .open_shell(&config)
+        .await
+        .expect("second shell through cached snapshot recovery");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the cached fallback must not wait for another anchor-bootstrap timeout"
+    );
+    let second_anchor = second
+        .anchor
+        .clone()
+        .expect("the second shell anchor must also be recovered");
+    assert_ne!(first_anchor.pid, second_anchor.pid);
+    // Let the interactive shell finish its csh -> sh startup before taking a
+    // one-shot validation snapshot.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Exercise agent attribution through the recovered anchor. The fake
+    // process exits on its own even if the test is interrupted.
+    second
+        .terminal
+        .write(b"bash -c 'exec -a claude sleep 5' &\r");
+    let registry = resolve_registry(&[], &[]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let second_observation = loop {
+        if let Some(observation) = first
+            .control
+            .probe_processes(
+                Some(&second_anchor),
+                &registry,
+                PROBE_TIMEOUT,
+                PROBE_MAX_OUTPUT,
+            )
+            .await
+            && observation
+                .agent
+                .as_ref()
+                .is_some_and(|found| found.agent.id == "claude")
+        {
+            break observation;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the recovered second anchor never attributed its claude process"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    };
+    let first_observation = first
+        .control
+        .probe_processes(
+            Some(&first_anchor),
+            &registry,
+            PROBE_TIMEOUT,
+            PROBE_MAX_OUTPUT,
+        )
+        .await
+        .expect("first recovered anchor must validate against a real ps snapshot");
+    let first_identity = first_observation
+        .shell_identity
+        .as_ref()
+        .expect("first interactive shell identity");
+    let second_identity = second_observation
+        .shell_identity
+        .as_ref()
+        .expect("second interactive shell identity");
+    assert_eq!(
+        second_observation
+            .agent
+            .as_ref()
+            .map(|found| found.agent.id.as_str()),
+        Some("claude")
+    );
+    assert_eq!(first_identity.tty, first_anchor.tty);
+    assert_eq!(first_identity.session, first_anchor.session);
+    assert_eq!(second_identity.tty, second_anchor.tty);
+    assert_eq!(second_identity.session, second_anchor.session);
+
+    second.terminal.kill();
+    first.terminal.kill();
+    first.control.shutdown().await;
+}

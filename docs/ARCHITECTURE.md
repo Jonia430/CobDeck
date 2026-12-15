@@ -155,7 +155,7 @@ UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉�
    - 未知 + `accept_unknown_host_key` → 优先追加到 `~/.ssh/known_hosts`；该文件不可写（只读 profile、杀毒软件/受控文件夹访问、沙箱、文件被占用）时改写 app 状态目录下的 fallback，下次连接直接命中；两个位置都失败时不阻断本次连接，而是记录 warning 并通过 `SshSession::warning` 显示；
    - 未知且未授权 → 拒绝，并给出 SHA256 指纹。
 2. 认证：password 或 private key（支持 passphrase；RSA 自动协商 hash）。OneKey 是应用层的可复用账号凭据；连接前解析成对应 username + password，`cob-ssh` 不感知 OneKey。
-3. `channel_open_session` → `request_pty("xterm-256color", cols, rows)` → 带随机 token 的 exec 包装：先输出 shell PID、进程启动时间、SID 和 TTY，再 `exec ${SHELL:-/bin/sh} -l`。`cob-ssh` 读取并剥离标记，把 PID + 启动时间 + SID/TTY 作为该 pane 的 `ShellAnchor`；每次进程探测都在**同一份 `ps` 快照**中匹配 anchor 行，再从该行枚举子树，避免 shell 退出后 PID 复用造成跨 pane 误归属。exec 包装不可用时回退 `request_shell`，此时 anchor 为空且共享连接上的进程探针保持不可用。连接完成后不写入启动命令：shell 停在 sshd 给它的登录目录。只有 workspace 根与登录目录不同（恢复已有 workspace、新 tab、分屏目标目录）时，应用才向 PTY 写入一行带引号的 `cd`，让该 shell 进入对应目录；新主机的 `~` 工作区不写任何命令。
+3. `channel_open_session` → `request_pty("xterm-256color", cols, rows)` → 带随机 token 的 exec 包装：先输出 shell PID、进程启动时间、SID 和 TTY，再 `exec ${SHELL:-/bin/sh} -l`。`cob-ssh` 读取并剥离标记，把 PID + 启动时间 + SID/TTY 作为该 pane 的 `ShellAnchor`；每次进程探测都在**同一份 `ps` 快照**中匹配 anchor 行，再从该行枚举子树，避免 shell 退出后 PID 复用造成跨 pane 误归属。若堡垒机、`ForceCommand` 或登录包装器把 PTY 通道当成交互登录而忽略 exec 命令，则改为正常 `request_shell`，在打开前后各执行一次无 PTY `ps`，用快照差分只认同一 SSH transport 的 `sshd` 根下**唯一新增的终端分支**作为该 pane 的 anchor；同一 `SshControl` 上串行执行该恢复流程，并在首次失败后缓存 exec 包装不可用，后续 tab/分屏不再等待 anchor 超时。若仍找不到唯一分支，anchor 保持为空，进程探针返回不可用，绝不跨 pane 猜。连接完成后不写入启动命令：shell 停在 sshd 给它的登录目录。只有 workspace 根与登录目录不同（恢复已有 workspace、新 tab、分屏目标目录）时，应用才向 PTY 写入一行带引号的 `cd`，让该 shell 进入对应目录；新主机的 `~` 工作区不写任何命令。
 4. `spawn_stream` 创建 session actor 和 `StreamPeer`。
 5. Tokio task 循环 `select!`：
    - `StreamCommand::Write` → `channel.data_bytes`；

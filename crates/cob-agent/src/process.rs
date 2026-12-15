@@ -345,6 +345,47 @@ pub fn observe_processes_for_anchor_from_ps(
     })
 }
 
+/// Discover a newly opened pane shell by comparing two remote process
+/// snapshots taken immediately before and after opening a plain shell channel.
+///
+/// Some gateways and login wrappers treat every PTY channel as an interactive
+/// login and ignore an exec command on that channel, so the PTY+exec anchor
+/// bootstrap never runs. A no-PTY exec probe still works on those hosts. The
+/// new shell is the single terminal-bearing branch that appeared below the
+/// same SSH connection root between the two snapshots.
+///
+/// Returns `None` when the new branch is absent, ambiguous, or cannot be
+/// identified without guessing. A subshell or foreground command inside an
+/// already-known branch is deliberately not treated as a new pane.
+pub fn discover_new_shell_from_ps(before: &str, after: &str) -> Option<ShellObservation> {
+    let (_, before_processes) = parse_probe(before)?;
+    let (after_probe_pid, after_processes) = parse_probe(after)?;
+    if after_processes.is_empty()
+        || !after_processes
+            .iter()
+            .any(|entry| entry.pid == after_probe_pid)
+    {
+        return None;
+    }
+    let (root, probe_branch) = probe_root(after_probe_pid, &after_processes)?;
+    let mut new_branches = terminal_shell_branches(root, probe_branch, &after_processes)
+        .into_iter()
+        .filter(|pid| {
+            let Some(branch) = after_processes.iter().find(|entry| entry.pid == *pid) else {
+                return false;
+            };
+            !before_processes
+                .iter()
+                .any(|old| same_process_identity(old, branch))
+        });
+    let branch = new_branches.next()?;
+    if new_branches.next().is_some() {
+        return None;
+    }
+    let interactive = interactive_shell_pid(branch, 0, &after_processes).unwrap_or(branch);
+    shell_observation(interactive, &after_processes)
+}
+
 /// PID selected for cwd lookup when the caller already knows the pane anchor.
 pub fn interactive_shell_pid_for_anchor_from_ps(
     output: &str,
@@ -367,6 +408,55 @@ pub fn interactive_shell_for_anchor_from_ps(
     let (_, processes) = anchored_processes(output, anchor_pid, started_at, session, tty)?;
     let interactive_shell = interactive_shell_for_anchor(anchor_pid, &processes)?;
     shell_observation(interactive_shell, &processes)
+}
+
+/// Complete direct-child branches below `root` that own a terminal and contain
+/// at least one shell. Exec/SFTP probe branches have no terminal and are
+/// excluded; `probe_branch` is also excluded explicitly so its descendants can
+/// never be mistaken for a pane.
+fn terminal_shell_branches(root: u32, probe_branch: u32, processes: &[ProcessEntry]) -> Vec<u32> {
+    let probe_descendants: HashSet<u32> = descendant_pids(probe_branch, processes)
+        .into_iter()
+        .chain([probe_branch])
+        .collect();
+    let shell_pids: HashSet<u32> = processes
+        .iter()
+        .filter(|entry| is_shell_process(entry))
+        .map(|entry| entry.pid)
+        .collect();
+    let has_terminal_columns = processes.iter().any(|entry| entry.terminal.is_some());
+
+    let mut branches = Vec::new();
+    for entry in processes.iter().filter(|entry| {
+        entry.parent == root && entry.pid != probe_branch && !probe_descendants.contains(&entry.pid)
+    }) {
+        if has_terminal_columns
+            && !entry
+                .terminal
+                .as_ref()
+                .is_some_and(|terminal| !terminal.tty.is_empty() && terminal.tty != "?")
+        {
+            continue;
+        }
+        let mut branch_pids = descendant_pids(entry.pid, processes);
+        branch_pids.push(entry.pid);
+        if branch_pids.iter().any(|pid| shell_pids.contains(&pid)) {
+            branches.push(entry.pid);
+        }
+    }
+    branches
+}
+
+fn same_process_identity(left: &ProcessEntry, right: &ProcessEntry) -> bool {
+    if left.pid != right.pid {
+        return false;
+    }
+    match (&left.started_at, &right.started_at) {
+        (Some(left), Some(right)) => left == right,
+        // A legacy `ps` without `lstart` cannot distinguish PID reuse. Treat an
+        // unchanged PID as pre-existing rather than claiming a guessed pane.
+        _ => true,
+    }
 }
 
 /// PID of the pane's interactive shell, read from the same snapshot as
@@ -1404,6 +1494,90 @@ mod tests {
         assert!(
             interactive_shell_pid_for_anchor_from_ps(&output, 999, START, 901, "pts/1").is_none()
         );
+    }
+
+    #[test]
+    fn snapshot_diff_discovers_a_new_csh_wrapper_shell() {
+        const START: &str = "Tue Dec 15 14:30:01 2026";
+        let before = format!(
+            "990\n{FOREGROUND_HEADER}\n\
+             900 700 900 900 -1 ? sshd: cobcsh@notty\n\
+             990 900 990 900 -1 ? sh -c echo $$; ps\n"
+        );
+        let after = format!(
+            "991\n{FOREGROUND_HEADER}\n\
+             900 700 900 900 -1 ? sshd: cobcsh@notty\n\
+             901 900 901 901 902 pts/1 {START} /usr/bin/csh -c csh\n\
+             902 901 902 901 902 pts/1 {START} -sh\n\
+             991 900 991 900 -1 ? sh -c echo $$; ps\n"
+        );
+        let found = discover_new_shell_from_ps(&before, &after).expect("new pane shell");
+        assert_eq!(found.pid, 902);
+        assert_eq!(found.name, "sh");
+        assert_eq!(found.started_at, START);
+        assert_eq!(found.session, 901);
+        assert_eq!(found.tty, "pts/1");
+    }
+
+    #[test]
+    fn snapshot_diff_ignores_existing_branches_and_picks_the_new_one() {
+        const OLD: &str = "Tue Dec 15 14:30:01 2026";
+        const NEW: &str = "Tue Dec 15 14:30:02 2026";
+        let before = format!(
+            "990\n{FOREGROUND_HEADER}\n\
+             900 700 900 900 -1 ? sshd: cobcsh@notty\n\
+             901 900 901 901 901 pts/1 {OLD} -bash\n\
+             991 900 991 900 -1 ? sh -c echo $$; ps\n"
+        );
+        let after = format!(
+            "992\n{FOREGROUND_HEADER}\n\
+             900 700 900 900 -1 ? sshd: cobcsh@notty\n\
+             901 900 901 901 901 pts/1 {OLD} -bash\n\
+             903 900 903 903 904 pts/2 {NEW} /usr/bin/csh -c csh\n\
+             904 903 904 903 904 pts/2 {NEW} -sh\n\
+             992 900 992 900 -1 ? sh -c echo $$; ps\n"
+        );
+        let found = discover_new_shell_from_ps(&before, &after).expect("new pane shell");
+        assert_eq!(found.pid, 904);
+        assert_eq!(found.session, 903);
+        assert_eq!(found.tty, "pts/2");
+    }
+
+    #[test]
+    fn snapshot_diff_rejects_ambiguous_new_branches() {
+        const START: &str = "Tue Dec 15 14:30:02 2026";
+        let before = format!(
+            "990\n{FOREGROUND_HEADER}\n\
+             900 700 900 900 -1 ? sshd: cobcsh@notty\n\
+             990 900 990 900 -1 ? sh -c echo $$; ps\n"
+        );
+        let after = format!(
+            "992\n{FOREGROUND_HEADER}\n\
+             900 700 900 900 -1 ? sshd: cobcsh@notty\n\
+             901 900 901 901 901 pts/1 {START} -bash\n\
+             902 900 902 902 902 pts/2 {START} -zsh\n\
+             992 900 992 900 -1 ? sh -c echo $$; ps\n"
+        );
+        assert!(discover_new_shell_from_ps(&before, &after).is_none());
+    }
+
+    #[test]
+    fn snapshot_diff_does_not_treat_a_subshell_in_an_existing_pane_as_new() {
+        const START: &str = "Tue Dec 15 14:30:01 2026";
+        let before = format!(
+            "990\n{FOREGROUND_HEADER}\n\
+             900 700 900 900 -1 ? sshd: cobcsh@notty\n\
+             901 900 901 901 901 pts/1 {START} -bash\n\
+             990 900 990 900 -1 ? sh -c echo $$; ps\n"
+        );
+        let after = format!(
+            "991\n{FOREGROUND_HEADER}\n\
+             900 700 900 900 -1 ? sshd: cobcsh@notty\n\
+             901 900 901 901 905 pts/1 {START} -bash\n\
+             905 901 905 901 905 pts/1 {START} bash\n\
+             991 900 991 900 -1 ? sh -c echo $$; ps\n"
+        );
+        assert!(discover_new_shell_from_ps(&before, &after).is_none());
     }
 
     fn parse_remote(output: &str) -> Vec<ProcessEntry> {

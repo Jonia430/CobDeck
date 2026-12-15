@@ -192,7 +192,7 @@ else:
 
 SSH pane：
 
-- `open_shell` 为每个交互 shell 捕获 pane 私有的 PID + 进程启动时间 + SID/TTY anchor；探针通过独立 exec channel 执行带 `lstart` 的 `ps`，在同一份快照中匹配 anchor 行后只枚举该 PID 的子树；
+- `open_shell` 为每个交互 shell 捕获 pane 私有的 PID + 进程启动时间 + SID/TTY anchor；优先用 PTY+exec 包装原地输出身份，若网关把 PTY 通道当成交互登录而忽略命令，则打开普通 shell 后比较同一 transport 的无 PTY `ps` 前后快照，只接受唯一新增终端分支。探针通过独立 exec channel 执行带 `lstart` 的 `ps`，在同一份快照中匹配 anchor 行后只枚举该 PID 的子树；
 - 解析进程表后复用本地 Agent 匹配规则；PID 必须仍存在、同一行的启动时间与 SID/TTY 必须一致且进程仍是 shell，否则返回 `Unavailable`；
 - 返回 `Snapshot(Some)`、`Snapshot(None)` 或 `Unavailable`；
 - `Snapshot(None)` 明确清除归属；`Unavailable` 保留已有归属，并等待下一次成功探测；

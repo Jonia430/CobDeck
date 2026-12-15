@@ -246,14 +246,14 @@ of a normal user account.
    chown cobcsh:cobcsh /home/cobcsh/project
    ```
 
-2. Create a login-shell wrapper. Its non-interactive form must pass the SSH
-   exec command through to csh; only the interactive form creates the nested
-   shell:
+2. Create a login-shell wrapper. No-PTY exec probes must pass through to csh;
+   PTY sessions are treated as interactive logins and ignore `-c`, matching the
+   company gateway where the PTY+exec anchor bootstrap does not run:
 
    ```bash
    sudo tee /usr/local/bin/cobdeck-csh-wrapper >/dev/null <<'EOF'
    #!/bin/sh
-   if [ "$1" = "-c" ]; then
+   if [ "$1" = "-c" ] && [ ! -t 0 ]; then
        shift
        exec /usr/bin/csh -c "$*"
    fi
@@ -356,7 +356,10 @@ Environment:
   `/home/cobcsh/.cshrc` execs `/bin/sh -l` at the prompt (a login `sh`, matching
   the affected host's `-sh`), and `/home/cobcsh/.profile` sets
   `PS1='\u@\h:\w\$ '` so the interactive prompt reads
-  `cobcsh@host:~/project$` like the office servers.
+  `cobcsh@host:~/project$` like the office servers. The wrapper passes only
+  no-PTY exec through to csh; a PTY session ignores the supplied `-c` command
+  and starts the interactive login, reproducing the confirmed company
+  PTY+exec anchor failure.
 
 Observed tree from one connection with the interactive shell in the target
 directory:

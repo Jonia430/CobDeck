@@ -295,6 +295,6 @@ $env:_NT_SYMBOL_PATH = "srv*C:\symbols*https://msdl.microsoft.com/download/symbo
 - `ChannelOpenFailure::Other { code }` 等未知服务端错误目前仍作为普通错误返回，没有统一重试策略。
 - 强制取消超过 5 秒后 drop 正在 `channel_open_session()` 的 future，理论上仍存在极小的确认回包竞态；如果 dump/日志显示服务端 session 仍泄漏，需要进一步处理。
 - `split_pane` 当前远端取的是 `cwd_display()`（保存的 `start_dir`），不是实时 `working_dir()`；源 pane `cd` 后再 split 会回到旧目录，需要单独决定是否改为实时路径（会依赖 anchor 上报的 CWD）。
-- anchor 不可用的主机仍会失去远端 agent 状态、实时 CWD、关闭运行中程序判断和 shell 名称标题；`anchor_unavailable` 目前只缓存在当前进程/连接内，重连后重试一次。
+- 后续修复：PTY+exec anchor 被网关忽略时，会打开普通 shell 并用同一 transport 的无 PTY `ps` 前后快照差分恢复 anchor，因此正常的堡垒机/登录包装环境仍可获得远端 agent 状态、实时 CWD、关闭运行中程序判断和 shell 名称标题；只有无法确认唯一新增终端分支时才保持不可用。
 - SFTP 缓存 subsystem 在所属 link 故障时不会主动标 unhealthy，需要下一次 channel 操作触发。
 - 隐藏 pane 有 agent/前台进程时仍按 2 秒探测，保证完成通知及时；大量后台 agent 同时运行时仍有 `ps` 开销，后续如需进一步优化可考虑按连接批量探测或共享 `PS_COMMAND` 快照。
