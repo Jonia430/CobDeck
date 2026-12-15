@@ -1100,9 +1100,17 @@ fn pane_dock_key(host_id: &str, workspace_id: &str, tab_id: &str) -> String {
 #[cfg(test)]
 mod sidebar_session_tests {
     use super::{
-        SIDEBAR_GROUP_INDENT, SIDEBAR_HOST_INDENT, sidebar_session_label, sidebar_session_visible,
-        sidebar_shows_terminals, sidebar_tree_indent,
+        IconName, SIDEBAR_GROUP_INDENT, SIDEBAR_HOST_INDENT, sidebar_session_label,
+        sidebar_session_visible, sidebar_shows_terminals, sidebar_tree_indent,
+        workspace_sidebar_icon,
     };
+
+    #[test]
+    fn workspace_rows_use_the_project_folder_not_a_terminal() {
+        assert_eq!(workspace_sidebar_icon(false), IconName::Folder);
+        assert_eq!(workspace_sidebar_icon(true), IconName::FolderOpen);
+        assert_ne!(workspace_sidebar_icon(false), IconName::SquareTerminal);
+    }
 
     #[test]
     fn agent_topic_replaces_the_shell_name() {
@@ -1655,15 +1663,38 @@ fn workspace_sidebar_header(
         )
 }
 
-fn style_workspace_sidebar_item(mut item: SidebarMenuItem, collapsed: bool) -> SidebarMenuItem {
+/// Workspace rows show the project folder in both the expanded list and the
+/// collapsed icon rail, open while active, so they stay distinct from the
+/// terminal/agent glyphs in the session list below.
+fn workspace_sidebar_icon(active: bool) -> IconName {
+    if active {
+        IconName::FolderOpen
+    } else {
+        IconName::Folder
+    }
+}
+
+/// A group collects several workspaces, so it uses the stacked-folders glyph
+/// rather than the single folder that represents one workspace. In the rail it
+/// matches the smaller workspace and session icons.
+fn group_sidebar_icon(collapsed: bool) -> Icon {
+    let icon = Icon::new(IconName::Folders);
+    if collapsed { icon.xsmall() } else { icon }
+}
+
+fn style_workspace_sidebar_item(
+    item: SidebarMenuItem,
+    collapsed: bool,
+    active: bool,
+) -> SidebarMenuItem {
+    let item = item.icon(Icon::new(workspace_sidebar_icon(active)).xsmall());
     if collapsed {
         // The kit's text branch fixes its row at h_7. Give the icon branch the
         // same fixed height so switching labels for icons cannot move the row.
-        item = item
-            .icon(Icon::new(IconName::SquareTerminal).xsmall())
-            .h(px(TAB_HOVER_HEIGHT));
+        item.h(px(TAB_HOVER_HEIGHT))
+    } else {
+        item
     }
-    item
 }
 
 fn render_sidebar_item(
@@ -15671,11 +15702,7 @@ impl DeckApp {
                     let toggle_id = id.clone();
                     let toggle_host = host.clone();
                     let item = SidebarMenuItem::new(name)
-                        .icon(if collapsed {
-                            IconName::Folder
-                        } else {
-                            IconName::FolderOpen
-                        })
+                        .icon(group_sidebar_icon(self.sidebar_collapsed))
                         .when(nested_under_host, |item| {
                             item.pl(px(sidebar_tree_indent(nested_under_host, false)))
                         })
@@ -15811,6 +15838,7 @@ impl DeckApp {
                     if !enabled {
                         item = item.disable(true);
                     }
+                    item = style_workspace_sidebar_item(item, self.sidebar_collapsed, false);
                     let item = item.on_click(cx.listener(move |this, _, window, cx| {
                         if !enabled {
                             return;
@@ -15852,11 +15880,7 @@ impl DeckApp {
                     let toggle_host = host_id.to_string();
                     let toggle_id = id.clone();
                     let item = SidebarMenuItem::new(group.name.clone())
-                        .icon(if collapsed {
-                            IconName::Folder
-                        } else {
-                            IconName::FolderOpen
-                        })
+                        .icon(group_sidebar_icon(self.sidebar_collapsed))
                         .pl(px(sidebar_tree_indent(true, false)))
                         .suffix(move |_, _| {
                             h_flex()
@@ -15901,6 +15925,8 @@ impl DeckApp {
                             if !enabled {
                                 item = item.disable(true);
                             }
+                            item =
+                                style_workspace_sidebar_item(item, self.sidebar_collapsed, false);
                             let item = item.on_click(cx.listener(move |this, _, window, cx| {
                                 if !enabled {
                                     return;
@@ -16214,7 +16240,7 @@ impl DeckApp {
             }
             this.activate_workspace(&activate_id, window, cx);
         }));
-        item = style_workspace_sidebar_item(item, self.sidebar_collapsed);
+        item = style_workspace_sidebar_item(item, self.sidebar_collapsed, active);
         if let Some(indicator) = indicator {
             let fallback = indicator_color(cx, indicator.tone);
             match mark.clone() {
