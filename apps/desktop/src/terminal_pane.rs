@@ -124,6 +124,10 @@ pub struct TerminalPane {
     history: Arc<CommandHistoryStore>,
     shortcut: TerminalShortcutResolver,
     visible: bool,
+    /// Tells the remote process watcher whether this pane is on screen. Hidden
+    /// panes stop their 2-second probe loop; a known background agent keeps a
+    /// slow 15-second check so completion can still be noticed.
+    remote_visibility: Option<tokio::sync::watch::Sender<bool>>,
     exit: Option<Option<i32>>,
     connecting: bool,
     connect_error: Option<SharedString>,
@@ -185,6 +189,7 @@ impl TerminalPane {
             control,
         };
         let base_title = SharedString::from("ssh");
+        let (visibility_tx, _) = tokio::sync::watch::channel(false);
         let (task, cancel) = Self::start_remote(&pane_id, &transport, palette, 1, cx);
         Self {
             pane_id,
@@ -201,6 +206,7 @@ impl TerminalPane {
             history,
             shortcut: shortcut_resolver(cx),
             visible: false,
+            remote_visibility: Some(visibility_tx),
             exit: None,
             connecting: true,
             connect_error: None,
@@ -233,12 +239,18 @@ impl TerminalPane {
         let anchor = session.anchor.clone();
         let handle = Arc::new(session.terminal);
         handle.set_palette(palette);
-        Self::spawn_remote_agent_watch(handle.clone(), control.clone(), anchor);
+        let (visibility_tx, visibility_rx) = tokio::sync::watch::channel(false);
+        Self::spawn_remote_agent_watch(
+            handle.clone(),
+            control.clone(),
+            anchor,
+            Some(visibility_rx),
+        );
         let base_title = SharedString::from("ssh");
         if let Some(dir) = start_dir.as_deref().filter(|dir| dir.starts_with('/')) {
             handle.write_text(format!("cd -- {}\r", cob_session::posix_quote(dir)));
         }
-        Self::with_session(
+        let mut pane = Self::with_session(
             pane_id,
             Transport::Remote {
                 config,
@@ -252,7 +264,9 @@ impl TerminalPane {
             palette,
             line_timestamps,
             cx,
-        )
+        );
+        pane.remote_visibility = Some(visibility_tx);
+        pane
     }
 
     fn with_session(
@@ -281,6 +295,7 @@ impl TerminalPane {
             history,
             shortcut: shortcut_resolver(cx),
             visible: false,
+            remote_visibility: None,
             exit: None,
             connecting: false,
             connect_error: None,
@@ -427,15 +442,45 @@ impl TerminalPane {
         let (tx, rx) = async_channel::bounded(1);
         let (cancel_tx, cancel_rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
-            let result = tokio::select! {
+            let open = control.open_shell(&config);
+            tokio::pin!(open);
+            // Do not drop a half-open shell future on cancellation: the SSH
+            // channel may already exist on the pool, and the server would only
+            // learn about it through CHANNEL_CLOSE. Let the open settle briefly
+            // and close the resulting shell instead of leaking a session slot.
+            let open_result = tokio::select! {
                 _ = cancel_rx.recv() => {
                     log::info!("1.0 SSH pane {log_pane_id} {label}: shell open cancelled");
-                    return;
+                    None
                 }
                 result = tokio::time::timeout(
                     crate::remote::SSH_SHELL_OPEN_TIMEOUT,
-                    control.open_shell(&config),
-                ) => result,
+                    open.as_mut(),
+                ) => Some(result),
+            };
+            let result = match open_result {
+                Some(result) => result,
+                None => {
+                    match tokio::time::timeout(Duration::from_secs(5), open.as_mut()).await {
+                        Ok(Ok(session)) => {
+                            session.terminal.kill();
+                            log::info!(
+                                "1.0 SSH pane {log_pane_id} {label}: cancelled shell closed"
+                            );
+                        }
+                        Ok(Err(error)) => {
+                            log::debug!(
+                                "1.0 SSH pane {log_pane_id} {label}: cancelled shell open ended: {error:#}"
+                            );
+                        }
+                        Err(_) => {
+                            log::warn!(
+                                "1.0 SSH pane {log_pane_id} {label}: cancelled shell open did not settle within 5s"
+                            );
+                        }
+                    }
+                    return;
+                }
             };
             let _ = tx.send(result).await;
         });
@@ -503,7 +548,14 @@ impl TerminalPane {
         let anchor = session.anchor.clone();
         let handle = Arc::new(session.terminal);
         handle.set_palette(palette);
-        Self::spawn_remote_agent_watch(handle.clone(), control, anchor);
+        Self::spawn_remote_agent_watch(
+            handle.clone(),
+            control,
+            anchor,
+            self.remote_visibility
+                .as_ref()
+                .map(|sender| sender.subscribe()),
+        );
         self.palette = palette;
         self.session = Some(handle.clone());
         self.base_title = SharedString::from("ssh");
@@ -528,6 +580,7 @@ impl TerminalPane {
         session: Arc<SessionHandle>,
         control: SshControl,
         anchor: Option<ShellAnchor>,
+        mut visibility: Option<tokio::sync::watch::Receiver<bool>>,
     ) {
         let Some(anchor) = anchor else {
             log::debug!("SSH pane: process watcher unavailable without a shell PID anchor");
@@ -540,6 +593,9 @@ impl TerminalPane {
             let mut announced = None;
             let mut versions: HashMap<(String, u32, Option<String>), Option<String>> =
                 HashMap::new();
+            let mut visible = visibility.as_ref().is_none_or(|rx| *rx.borrow());
+            let mut busy = false;
+            let mut force_probe = false;
             loop {
                 let Some(handle) = weak.upgrade() else {
                     break;
@@ -548,6 +604,23 @@ impl TerminalPane {
                     break;
                 }
                 drop(handle);
+                if !visible && !busy && !force_probe {
+                    match visibility.as_mut() {
+                        Some(rx) => match rx.changed().await {
+                            Ok(()) => {
+                                visible = *rx.borrow();
+                                force_probe = true;
+                                continue;
+                            }
+                            Err(_) => break,
+                        },
+                        None => {
+                            visible = true;
+                            force_probe = true;
+                            continue;
+                        }
+                    }
+                }
                 if let Some(observation) = control
                     .probe_processes(Some(&anchor), &registry, Duration::from_secs(4), 512 * 1024)
                     .await
@@ -558,6 +631,8 @@ impl TerminalPane {
                     if let Some(processes) = observation.running_processes {
                         handle.observe_process_activity(ProcessActivity::observed(processes));
                     }
+                    busy = observation.agent.is_some()
+                        || observation.running_processes.is_some_and(|count| count > 0);
                     if let Some(mut found) = observation.agent {
                         if announced.as_deref() != Some(found.agent.id.as_str()) {
                             log::debug!(
@@ -600,15 +675,50 @@ impl TerminalPane {
                         if !shell.name.is_empty() {
                             handle.report_shell_name(shell.name.clone());
                         }
-                        if let Some(cwd) = control
-                            .shell_cwd_for_pid(shell, Duration::from_secs(4), 4096)
-                            .await
+                        // Current-directory probes only matter while the pane
+                        // is on screen; hidden panes refresh on next activation.
+                        if visible
+                            && let Some(cwd) = control
+                                .shell_cwd_for_pid(shell, Duration::from_secs(4), 4096)
+                                .await
                         {
                             handle.report_cwd(PathBuf::from(cwd));
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                force_probe = false;
+                // Keep the 2-second cadence whenever the pane is visible or
+                // has a live agent/foreground process, so hidden agents notify
+                // promptly. Idle hidden panes stop probing until shown again.
+                let interval = if visible || busy {
+                    Some(Duration::from_secs(2))
+                } else {
+                    None
+                };
+                match (visibility.as_mut(), interval) {
+                    (Some(rx), Some(interval)) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(interval) => {}
+                            changed = rx.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                                visible = *rx.borrow();
+                                force_probe = true;
+                            }
+                        }
+                    }
+                    (None, Some(interval)) => {
+                        tokio::time::sleep(interval).await;
+                    }
+                    (Some(_), None) => {
+                        // The next iteration blocks on `visibility.changed()`.
+                    }
+                    (None, None) => {
+                        visible = true;
+                        force_probe = true;
+                    }
+                }
             }
         });
     }
@@ -735,6 +845,9 @@ impl TerminalPane {
         }
         log::info!("1.0 SSH pane {}: visible={visible}", self.pane_id);
         self.visible = visible;
+        if let Some(visibility) = &self.remote_visibility {
+            visibility.send_replace(visible);
+        }
         if let Some(session) = &self.session {
             session.set_visible(visible);
         }

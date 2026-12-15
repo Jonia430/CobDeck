@@ -1206,6 +1206,37 @@ async fn kill_and_shutdown(control: &cob_ssh::SshControl, shells: Vec<SshSession
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_open_grows_a_transport_after_connect_failed_rejection() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(Mutex::new(HashSet::new()));
+    let server = EchoServer {
+        connections: Some(connections.clone()),
+        fail_channel_connections: Some(failed.clone()),
+        ..EchoServer::new()
+    };
+    let (initial, config, _dir) = spawn_and_connect(server, |_| {}).await;
+    let control = initial.control.clone();
+    failed
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(0);
+
+    let second = tokio::time::timeout(Duration::from_secs(5), control.open_shell(&config))
+        .await
+        .expect("shell open timed out")
+        .expect("a ConnectFailed rejection must fall back to a fresh transport");
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "the rejected transport must not be reused for the shell"
+    );
+
+    second.terminal.kill();
+    initial.terminal.kill();
+    control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn falls_back_to_a_healthy_transport_after_the_first_link_refuses_a_channel() {
     let connections = Arc::new(AtomicUsize::new(0));
     let failed = Arc::new(Mutex::new(HashSet::new()));

@@ -10,6 +10,7 @@
 //! [`SLUG`] at runtime instead of spelling the name out again.
 
 mod theme_id;
+pub mod time;
 
 pub use theme_id::{DEFAULT_THEME, ThemeId};
 

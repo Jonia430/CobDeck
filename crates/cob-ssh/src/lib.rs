@@ -40,6 +40,11 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
 const CHANNEL_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// The PID-anchor wrapper is an optional attribution aid. If the server or
+/// login-shell wrapper does not run it promptly, fall back to a plain shell
+/// quickly instead of making every new tab/split wait the full channel setup
+/// timeout.
+const ANCHOR_SETUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Opening a large restored layout can require several serialized overflow
 /// authentications before all pane shells have a channel. Keep that bounded,
 /// but separate it from the short per-channel setup deadline.
@@ -378,6 +383,11 @@ pub struct SshControl {
 struct ControlInner {
     config: SshConfig,
     closed: AtomicBool,
+    /// Set after the PID-anchor wrapper fails once on this connection. Later
+    /// shells skip the optional anchor probe and open a plain shell directly
+    /// instead of paying the fallback timeout for every tab or split. A host
+    /// reconnect creates a new `SshControl` and retries the anchor.
+    anchor_unavailable: AtomicBool,
     /// Keeps channel-open work and shutdown from crossing. Readers may open
     /// concurrently; shutdown takes the write side before closing transports,
     /// so no channel can be returned after shutdown completes.
@@ -410,6 +420,53 @@ struct AuthBackoff {
 struct LinkState {
     retiring: bool,
     idle_since: Option<std::time::Instant>,
+}
+
+/// A shell channel that sends CHANNEL_CLOSE if the open future is dropped or
+/// returns early. A plain `russh::Channel` has no `Drop` that tells the server
+/// to release the session, so cancelling a pending pane open would otherwise
+/// leak a server-side session slot on the shared transport.
+struct PendingShellChannel {
+    channel: Option<Channel<russh::client::Msg>>,
+}
+
+impl PendingShellChannel {
+    fn new(channel: Channel<russh::client::Msg>) -> Self {
+        Self {
+            channel: Some(channel),
+        }
+    }
+
+    fn channel_mut(&mut self) -> &mut Channel<russh::client::Msg> {
+        self.channel
+            .as_mut()
+            .expect("pending shell channel must be present")
+    }
+
+    fn into_channel(mut self) -> Channel<russh::client::Msg> {
+        self.channel
+            .take()
+            .expect("pending shell channel must be present")
+    }
+
+    async fn close(mut self) {
+        if let Some(channel) = self.channel.as_ref() {
+            let _ = channel.close().await;
+        }
+        self.channel.take();
+    }
+}
+
+impl Drop for PendingShellChannel {
+    fn drop(&mut self) {
+        if let Some(channel) = self.channel.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = channel.close().await;
+            });
+        }
+    }
 }
 
 struct SshLink {
@@ -483,12 +540,15 @@ impl ChannelBudget {
     }
 
     fn has_capacity(&self, kind: ChannelKind) -> bool {
-        let category_available = match kind {
+        self.has_category_capacity(kind) && self.total.available_permits() > 0
+    }
+
+    fn has_category_capacity(&self, kind: ChannelKind) -> bool {
+        match kind {
             ChannelKind::Shell => self.shells.available_permits() > 0,
             ChannelKind::Sftp => self.sftp.available_permits() > 0,
             ChannelKind::Control => true,
-        };
-        category_available && self.total.available_permits() > 0
+        }
     }
 }
 
@@ -533,6 +593,19 @@ impl SshLink {
             && !self.session_limit_reached.load(Ordering::SeqCst)
             && !self.unhealthy.load(Ordering::SeqCst)
             && self.budget.has_capacity(kind)
+    }
+
+    /// The link still has room in this channel's category; only the shared
+    /// total budget is temporarily held (usually by a short control exec).
+    fn has_category_capacity(&self, kind: ChannelKind) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !state.retiring
+            && !self.session_limit_reached.load(Ordering::SeqCst)
+            && !self.unhealthy.load(Ordering::SeqCst)
+            && self.budget.has_category_capacity(kind)
     }
 
     fn reach_session_limit(&self) {
@@ -590,7 +663,12 @@ impl SshLink {
         match timeout_at(attempt_deadline, handle.channel_open_session()).await {
             Ok(Ok(channel)) => Ok(channel),
             Ok(Err(error)) => {
-                if handle.is_closed() {
+                // Ordinary channel-open failures (session limit, resource
+                // shortage) are decisions about this link's capacity. Any
+                // other russh error means the transport/session loop itself
+                // failed, so stop using this link for later panes as well.
+                let channel_decision = matches!(&error, russh::Error::ChannelOpenFailure(_));
+                if handle.is_closed() || !channel_decision {
                     self.mark_unhealthy();
                 }
                 Err(anyhow::Error::new(error).context("server refused an SSH session channel"))
@@ -627,6 +705,7 @@ impl SshControl {
         let inner = Arc::new(ControlInner {
             config,
             closed: AtomicBool::new(false),
+            anchor_unavailable: AtomicBool::new(false),
             lifecycle: RwLock::new(()),
             links: std::sync::Mutex::new(vec![Arc::new(SshLink::new(handle))]),
             grow: Mutex::new(()),
@@ -758,6 +837,7 @@ impl SshControl {
             }
 
             let mut any_local_capacity = false;
+            let mut waiting_for_total_budget = false;
             let mut saw_session_limit = false;
             let mut saw_unhealthy = false;
             let mut saw_resource_shortage = false;
@@ -776,6 +856,9 @@ impl SshControl {
                     continue;
                 }
                 if !link.has_capacity(kind) {
+                    if link.has_category_capacity(kind) {
+                        waiting_for_total_budget = true;
+                    }
                     continue;
                 }
                 any_local_capacity = true;
@@ -797,6 +880,10 @@ impl SshControl {
                         }
                         match channel_rejection(&error) {
                             Some(ChannelRejection::SessionLimit) => {
+                                log::warn!(
+                                    "SSH {}: transport refused another session channel; rotating to another transport",
+                                    self.inner.config.label()
+                                );
                                 link.reach_session_limit();
                                 saw_session_limit = true;
                             }
@@ -824,7 +911,9 @@ impl SshControl {
             }
             if saw_session_limit
                 || saw_unhealthy
-                || (matches!(kind, ChannelKind::Shell) && !any_local_capacity)
+                || (matches!(kind, ChannelKind::Shell)
+                    && !any_local_capacity
+                    && !waiting_for_total_budget)
             {
                 match self.open_overflow_channel(kind, deadline).await {
                     Ok(opened) => return Ok(opened),
@@ -866,7 +955,22 @@ impl SshControl {
         kind: ChannelKind,
         deadline: Instant,
     ) -> anyhow::Result<OpenedSessionChannel> {
-        let _grow = self.inner.grow.lock().await;
+        let kind_name = match kind {
+            ChannelKind::Shell => "shell",
+            ChannelKind::Sftp => "SFTP",
+            ChannelKind::Control => "control",
+        };
+        log::debug!(
+            "SSH {}: waiting for transport grow lock ({kind_name})",
+            self.inner.config.label()
+        );
+        let _grow = timeout_at(deadline, self.inner.grow.lock())
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out waiting for another SSH transport to open"))?;
+        log::debug!(
+            "SSH {}: acquired transport grow lock ({kind_name})",
+            self.inner.config.label()
+        );
         if self.inner.closed.load(Ordering::SeqCst) {
             bail!("SSH connection is closed; reconnect required");
         }
@@ -905,6 +1009,10 @@ impl SshControl {
                     drop(lease);
                     match channel_rejection(&error) {
                         Some(ChannelRejection::SessionLimit) => {
+                            log::warn!(
+                                "SSH {}: transport refused another session channel while rescanning; rotating",
+                                self.inner.config.label()
+                            );
                             link.reach_session_limit();
                         }
                         Some(ChannelRejection::ResourceShortage) => {
@@ -940,21 +1048,41 @@ impl SshControl {
             );
         }
         self.wait_for_auth_slot().await?;
+        log::info!(
+            "SSH {}: opening another transport for {kind_name} capacity",
+            self.inner.config.label(),
+        );
+        let connect_started = Instant::now();
 
         let (handle, warning) =
             match timeout_at(deadline, connect_transport(&self.inner.config)).await {
                 Ok(Ok((handle, warning))) => {
                     self.record_auth_success();
+                    log::debug!(
+                        "SSH {}: overflow transport authenticated after {:?}",
+                        self.inner.config.label(),
+                        connect_started.elapsed(),
+                    );
                     (handle, warning)
                 }
                 Ok(Err(error)) => {
                     // The server actually rejected the connect/auth attempt.
                     self.record_auth_failure();
+                    log::warn!(
+                        "SSH {}: overflow transport failed after {:?}: {error:#}",
+                        self.inner.config.label(),
+                        connect_started.elapsed(),
+                    );
                     return Err(error);
                 }
                 Err(_) => {
                     // Caller deadline elapsed while connecting; that is not an
                     // authentication failure and must not back off the pool.
+                    log::warn!(
+                        "SSH {}: overflow transport timed out after {:?}",
+                        self.inner.config.label(),
+                        connect_started.elapsed(),
+                    );
                     bail!("timed out opening another SSH connection for a new shell");
                 }
             };
@@ -995,8 +1123,9 @@ impl SshControl {
         links.push(link.clone());
         drop(links);
         log::info!(
-            "SSH {}: opened another transport for channel capacity",
+            "SSH {}: opened another transport for {kind_name} capacity after {:?}",
             self.inner.config.label(),
+            connect_started.elapsed(),
         );
         Ok(OpenedSessionChannel {
             channel,
@@ -1053,17 +1182,43 @@ impl SshControl {
         remote_ip: Option<String>,
     ) -> anyhow::Result<SshSession> {
         let deadline = Instant::now() + SHELL_OPEN_TIMEOUT;
-        let attempt = self.open_anchored_shell_channel(config, deadline).await?;
+        let started = Instant::now();
+        let anchor_disabled = self.inner.anchor_unavailable.load(Ordering::SeqCst);
+        let attempt = if anchor_disabled {
+            None
+        } else {
+            let attempt = self.open_anchored_shell_channel(config, deadline).await?;
+            log::debug!(
+                "SSH shell {}: anchored attempt finished after {:?} (anchor={})",
+                config.label(),
+                started.elapsed(),
+                attempt.is_some(),
+            );
+            if attempt.is_none() {
+                self.inner.anchor_unavailable.store(true, Ordering::SeqCst);
+                log::info!(
+                    "SSH shell {}: PID anchor disabled for this connection; later shells open directly",
+                    config.label(),
+                );
+            }
+            attempt
+        };
         let (channel, channel_lease, anchor, initial_output) = match attempt {
             Some(attempt) => attempt,
             None => {
                 log::debug!(
-                    "SSH shell {}: PID anchor unavailable; opening an unanchored shell",
-                    config.label()
+                    "SSH shell {}: opening an unanchored shell (anchor skipped={})",
+                    config.label(),
+                    anchor_disabled,
                 );
                 self.open_unanchored_shell_channel(config).await?
             }
         };
+        log::debug!(
+            "SSH shell {}: shell channel ready after {:?}",
+            config.label(),
+            started.elapsed(),
+        );
         let (terminal, peer) =
             spawn_stream(config.cols, config.rows, config.scrollback, config.label())?;
         let task_control = self.clone();
@@ -1095,10 +1250,21 @@ impl SshControl {
             Vec<u8>,
         )>,
     > {
-        let OpenedSessionChannel {
-            mut channel, lease, ..
-        } = self.open_session_at(ChannelKind::Shell, deadline).await?;
-        request_shell_pty(&channel, config, deadline).await?;
+        let channel_started = Instant::now();
+        let OpenedSessionChannel { channel, lease, .. } =
+            self.open_session_at(ChannelKind::Shell, deadline).await?;
+        let mut channel = PendingShellChannel::new(channel);
+        log::debug!(
+            "SSH shell {}: session channel opened after {:?}",
+            config.label(),
+            channel_started.elapsed(),
+        );
+        request_shell_pty(channel.channel_mut(), config, deadline).await?;
+        log::debug!(
+            "SSH shell {}: PTY requested after {:?}",
+            config.label(),
+            channel_started.elapsed(),
+        );
 
         let token = Uuid::new_v4().simple().to_string();
         let marker_start = format!("\x1eCOBDECK_SHELL_ANCHOR:{token}:");
@@ -1115,13 +1281,13 @@ impl SshControl {
         );
         let command = format!("sh -c {}", quote_shell_token(&script, ShellKind::Posix));
         let setup = async {
-            let setup_deadline = channel_setup_deadline(deadline);
-            timeout_at(setup_deadline, channel.exec(true, command))
+            let setup_deadline = deadline.min(Instant::now() + ANCHOR_SETUP_TIMEOUT);
+            timeout_at(setup_deadline, channel.channel_mut().exec(true, command))
                 .await
                 .map_err(|_| anyhow::anyhow!("server did not answer the anchored shell request"))?
                 .context("server rejected the anchored shell request")?;
             read_shell_anchor(
-                &mut channel,
+                channel.channel_mut(),
                 marker_start.as_bytes(),
                 failure_marker.as_bytes(),
                 setup_deadline,
@@ -1132,11 +1298,25 @@ impl SshControl {
 
         match setup {
             Ok((anchor, initial_output)) => {
-                Ok(Some((channel, lease, Some(anchor), initial_output)))
+                log::debug!(
+                    "SSH shell {}: PID anchor received after {:?}",
+                    config.label(),
+                    channel_started.elapsed(),
+                );
+                Ok(Some((
+                    channel.into_channel(),
+                    lease,
+                    Some(anchor),
+                    initial_output,
+                )))
             }
             Err(error) => {
-                log::debug!("SSH shell {}: PID anchor failed: {error:#}", config.label());
-                let _ = channel.close().await;
+                log::warn!(
+                    "SSH shell {}: PID anchor failed after {:?}: {error:#}",
+                    config.label(),
+                    channel_started.elapsed(),
+                );
+                channel.close().await;
                 drop(lease);
                 Ok(None)
             }
@@ -1155,15 +1335,16 @@ impl SshControl {
         let deadline = Instant::now() + SHELL_OPEN_TIMEOUT;
         let OpenedSessionChannel { channel, lease, .. } =
             self.open_session_at(ChannelKind::Shell, deadline).await?;
-        request_shell_pty(&channel, config, deadline).await?;
+        let mut channel = PendingShellChannel::new(channel);
+        request_shell_pty(channel.channel_mut(), config, deadline).await?;
         timeout_at(
             channel_setup_deadline(deadline),
-            channel.request_shell(true),
+            channel.channel_mut().request_shell(true),
         )
         .await
         .map_err(|_| anyhow::anyhow!("server did not answer the shell request"))?
         .context("server rejected the shell request")?;
-        Ok((channel, lease, None, Vec::new()))
+        Ok((channel.into_channel(), lease, None, Vec::new()))
     }
 
     /// Execute a one-shot remote command. Output is capped and the channel is
@@ -1627,7 +1808,8 @@ fn channel_rejection(error: &anyhow::Error) -> Option<ChannelRejection> {
         .chain()
         .find_map(|cause| match cause.downcast_ref::<russh::Error>() {
             Some(russh::Error::ChannelOpenFailure(
-                russh::ChannelOpenFailure::AdministrativelyProhibited,
+                russh::ChannelOpenFailure::AdministrativelyProhibited
+                | russh::ChannelOpenFailure::ConnectFailed,
             )) => Some(ChannelRejection::SessionLimit),
             Some(russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ResourceShortage)) => {
                 Some(ChannelRejection::ResourceShortage)
@@ -1670,9 +1852,14 @@ async fn read_shell_anchor(
 ) -> anyhow::Result<(ShellAnchor, Vec<u8>)> {
     let mut output = Vec::new();
     loop {
-        let message = timeout_at(deadline, channel.wait())
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out waiting for the shell PID anchor"))?;
+        let message = match timeout_at(deadline, channel.wait()).await {
+            Ok(message) => message,
+            Err(_) => bail!(
+                "timed out waiting for the shell PID anchor (received {} bytes: {})",
+                output.len(),
+                anchor_output_preview(&output),
+            ),
+        };
         match message {
             Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                 output.extend_from_slice(&data);
@@ -1692,11 +1879,31 @@ async fn read_shell_anchor(
             Some(ChannelMsg::Success) => {}
             Some(ChannelMsg::Failure) => bail!("server rejected the shell PID-anchor command"),
             Some(ChannelMsg::Close) | None => {
-                bail!("shell channel closed before reporting its PID anchor")
+                bail!(
+                    "shell channel closed before reporting its PID anchor (received {} bytes: {})",
+                    output.len(),
+                    anchor_output_preview(&output),
+                )
             }
             _ => {}
         }
     }
+}
+
+fn anchor_output_preview(output: &[u8]) -> String {
+    const LIMIT: usize = 160;
+    let mut preview = String::new();
+    for &byte in output.iter().take(LIMIT) {
+        match byte {
+            b'\n' | b'\r' | b'\t' => preview.push(' '),
+            0x20..=0x7e => preview.push(byte as char),
+            _ => preview.push('.'),
+        }
+    }
+    if output.len() > LIMIT {
+        preview.push_str("...");
+    }
+    preview
 }
 
 fn take_shell_anchor(
@@ -2320,6 +2527,7 @@ mod tests {
         assert!(budget.shells.available_permits() > 0);
         assert_eq!(budget.total.available_permits(), 0);
         assert!(!budget.has_capacity(ChannelKind::Shell));
+        assert!(budget.has_category_capacity(ChannelKind::Shell));
         assert!(budget.try_acquire(ChannelKind::Shell).is_none());
 
         leases.pop();
@@ -2333,6 +2541,17 @@ mod tests {
         ));
         assert_eq!(
             channel_rejection(&capacity),
+            Some(ChannelRejection::SessionLimit)
+        );
+
+        // Some servers report a per-connection session limit as ConnectFailed
+        // instead of AdministrativelyProhibited. Treat it the same way so the
+        // pool can fall back to another healthy transport or grow a new one.
+        let refused = anyhow::Error::new(russh::Error::ChannelOpenFailure(
+            russh::ChannelOpenFailure::ConnectFailed,
+        ));
+        assert_eq!(
+            channel_rejection(&refused),
             Some(ChannelRejection::SessionLimit)
         );
 

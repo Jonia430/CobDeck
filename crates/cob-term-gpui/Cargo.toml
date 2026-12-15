@@ -8,7 +8,6 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 cob-agent.workspace = true
 cob-brand.workspace = true
 cob-history.workspace = true

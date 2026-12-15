@@ -1311,7 +1311,6 @@ dependencies = [
 name = "cob-term-gpui"
 version = "0.2.0"
 dependencies = [
- "chrono",
  "cob-agent",
  "cob-brand",
  "cob-history",

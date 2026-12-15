@@ -59,13 +59,10 @@ fn install_panic_hook() {
             .append(true)
             .open(&path)
         {
-            let seconds = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_secs())
-                .unwrap_or(0);
+            let timestamp = cob_brand::time::beijing_log_timestamp(std::time::SystemTime::now());
             let _ = writeln!(
                 file,
-                "=== panic at unix {seconds} ===\n{message}\n{backtrace}\n"
+                "=== panic at {timestamp} ===\n{message}\n{backtrace}\n"
             );
         }
     }));
@@ -82,6 +79,16 @@ fn init_logging() {
     let mut builder = env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,gpui_windows=warn"),
     );
+    builder.format(|buf, record| {
+        writeln!(
+            buf,
+            "[{} {:<5} {}] {}",
+            cob_brand::time::beijing_log_timestamp(std::time::SystemTime::now()),
+            record.level(),
+            record.target(),
+            record.args(),
+        )
+    });
     if let Some(file) = file {
         builder.target(env_logger::Target::Pipe(
             Box::new(file) as Box<dyn Write + Send>

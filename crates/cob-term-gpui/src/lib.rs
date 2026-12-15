@@ -10,7 +10,6 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Local};
 use cob_agent::{AgentRef, SessionMeta, SessionStatus};
 use cob_history::CommandSuggestion;
 use cob_session::{ProcessActivity, SessionEvent, SessionHandle};
@@ -3087,8 +3086,7 @@ impl Render for TerminalView {
 }
 
 fn format_line_timestamp(timestamp: std::time::SystemTime) -> SharedString {
-    let local: DateTime<Local> = timestamp.into();
-    SharedString::from(local.format("%H:%M:%S%.3f").to_string())
+    SharedString::from(cob_brand::time::beijing_clock_time(timestamp))
 }
 
 fn translate_mouse_button(button: gpui::MouseButton) -> Option<cob_term_core::MouseButton> {

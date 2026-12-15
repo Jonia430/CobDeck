@@ -61,7 +61,7 @@ EXE 同目录的 `.cobdeck`；仓库构建默认是 `target\debug\.cobdeck`。
 
 标题栏 `TitleBar`；侧栏 `Sidebar` / `SidebarHeader` / `SidebarMenu` / `SidebarMenuItem` / `SidebarToggleButton`；标签栏与右侧面板入口 `TabBar` / `Tab`（`segmented`）；文件树 `Tree` / `TreeState` / `TreeItem`；列表行 `ListItem`；输入框 `Input` / `InputState`；编辑器 `Editor` / `EditorState`；命令面板 `command::Command` / `CommandState` / `CommandItem`；确认框 `WindowExt::open_dialog` + `DialogFooter`；按钮 `Button`；设置 `Settings` / `SettingPage` / `SettingGroup` / `SettingItem` / `SettingField`；图标 `gpui_kit::assets::AllAssets`。
 
-日志写到 1.0 状态目录的 `cobdeck.log`（默认 `info` 级别，可用 `RUST_LOG` 覆盖），从不写 0.x 的日志。
+日志写到 1.0 状态目录的 `cobdeck.log`（默认 `info` 级别，可用 `RUST_LOG` 覆盖），从不写 0.x 的日志。日志与 `panic.log` 的时间戳固定为北京时间（UTC+08:00），不依赖系统时区。
 
 ## 结构
 
