@@ -5720,6 +5720,7 @@ impl DeckApp {
         if !self.workspaces.activate(id) {
             return;
         }
+        let previous_ws = self.active_ws.clone();
         self.stop_files_watcher();
         self.active_ws = id.to_string();
         // Clicking through workspaces must not fsync `workspaces.json` per
@@ -5754,7 +5755,12 @@ impl DeckApp {
         if self.tool_visible {
             self.restart_files_watcher(window, cx);
         }
-        if self.tool_visible && files_unloaded {
+        // The watcher only reports changes from this point on, so a tree that
+        // was loaded before this workspace went to the background can be stale
+        // from the time it was inactive. Re-list the root and loaded expansions
+        // after registering the watcher so changes during the switch are still
+        // observed.
+        if self.tool_visible && (files_unloaded || previous_ws != self.active_ws) {
             self.reload_files(window, cx);
         }
         // Visiting a workspace acknowledges every finished turn in it, the way
