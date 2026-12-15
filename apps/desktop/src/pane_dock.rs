@@ -1139,6 +1139,38 @@ impl PaneDockLab {
         view
     }
 
+    /// Clear a zoom left on a cached tab/workspace Dock before the shell
+    /// switches back to it from somewhere else.
+    pub(crate) fn clear_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.area.update(cx, |area, cx| {
+            if area.is_zoomed() {
+                area.set_zoomed_out(window, cx);
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn zoom_pane_for_test(
+        &mut self,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let node = self
+            .panels
+            .get(pane_id)
+            .and_then(|panel| panel.read(cx).source)
+            .expect("pane source node");
+        self.area.update(cx, |area, cx| {
+            area.set_zoomed_in(node, window, cx);
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_zoomed(&self, cx: &App) -> bool {
+        self.area.read(cx).is_zoomed()
+    }
+
     pub(crate) fn sync(
         &mut self,
         snapshot: PaneDockSnapshot,

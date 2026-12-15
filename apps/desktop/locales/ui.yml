@@ -511,9 +511,6 @@ _version: 2
 "复制路径":
   en: "Copy path"
   zh-CN: "复制路径"
-"复制工作区路径":
-  en: "Copy workspace path"
-  zh-CN: "复制工作区路径"
 "复制相对路径":
   en: "Copy relative path"
   zh-CN: "复制相对路径"

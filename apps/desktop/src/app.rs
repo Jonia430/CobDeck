@@ -1067,6 +1067,10 @@ fn sidebar_shows_terminals(session_show_terminals: bool, workspace_show_terminal
     session_show_terminals || workspace_show_terminals
 }
 
+fn pane_dock_key(host_id: &str, workspace_id: &str, tab_id: &str) -> String {
+    format!("{host_id}:{workspace_id}:{tab_id}")
+}
+
 #[cfg(test)]
 mod sidebar_session_tests {
     use super::{
@@ -8284,6 +8288,38 @@ impl DeckApp {
         cx.notify();
     }
 
+    /// A cached tab/workspace Dock can still be zoomed while it is not the
+    /// active tab being painted. Clear that state before activating a session
+    /// row that points back to it.
+    fn clear_pane_dock_zoom(
+        &mut self,
+        workspace_id: &str,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
+        let key = pane_dock_key(&host_id, workspace_id, tab_id);
+        if let Some(area) = self.pane_docks.get(&key).cloned() {
+            area.update(cx, |area, cx| area.clear_zoom(window, cx));
+        }
+    }
+
+    fn activate_session_pane(
+        &mut self,
+        workspace_id: &str,
+        tab_id: &str,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_pane_dock_zoom(workspace_id, tab_id, window, cx);
+        if self.active_ws != workspace_id {
+            self.activate_workspace(workspace_id, window, cx);
+        }
+        self.activate_pane(tab_id, pane_id, window, cx);
+    }
+
     fn activate_pane(
         &mut self,
         tab_id: &str,
@@ -14305,6 +14341,251 @@ impl Overlay {
 }
 
 #[cfg(test)]
+mod session_pane_zoom_tests {
+    use super::{
+        DeckApp, Layout, LayoutStore, PaneDockContent, PaneDockLab, PaneDockSeed, PaneDockSnapshot,
+        Prefs, SharedString, Space, SplitDirection, TabLayout, WorkspaceSet, pane_dock_key, prefs,
+    };
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use std::{cell::RefCell, rc::Rc};
+    use tempfile::TempDir;
+
+    struct TestShell<'a> {
+        app: Entity<DeckApp>,
+        workspace_a: String,
+        workspace_b: String,
+        cx: &'a mut VisualTestContext,
+        _dirs: [TempDir; 3],
+    }
+
+    fn open_shell<'a>(cx: &'a mut TestAppContext) -> TestShell<'a> {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            prefs::install(cx);
+            let mut prefs = cx.global::<Prefs>().clone();
+            prefs.auto_check_updates = false;
+            prefs.remember_ssh_sessions = false;
+            cx.set_global(prefs);
+        });
+
+        let root_a_dir = tempfile::tempdir().expect("workspace a");
+        let root_b_dir = tempfile::tempdir().expect("workspace b");
+        let state_dir = tempfile::tempdir().expect("state");
+        let mut workspaces = WorkspaceSet::new_default(root_a_dir.path().to_path_buf()).unwrap();
+        let workspace_a = workspaces.active_id().unwrap().to_string();
+        let workspace_b = workspaces
+            .add_local(root_b_dir.path().to_path_buf())
+            .unwrap()
+            .id;
+        workspaces.activate(&workspace_a);
+
+        let root_a = workspaces
+            .get(&workspace_a)
+            .unwrap()
+            .local_root()
+            .unwrap()
+            .to_path_buf();
+        let root_b = workspaces
+            .get(&workspace_b)
+            .unwrap()
+            .local_root()
+            .unwrap()
+            .to_path_buf();
+        let workspaces_path = state_dir.path().join("workspaces.json");
+        let layouts_path = state_dir.path().join("layouts.json");
+        let workspace_a_for_app = workspace_a.clone();
+        let workspace_b_for_app = workspace_b.clone();
+        let slot = Rc::new(RefCell::new(None));
+        let slot_for_view = slot.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let app = cx.new(|cx| {
+                let mut app = DeckApp::assemble(
+                    window,
+                    cx,
+                    workspaces,
+                    LayoutStore::default(),
+                    workspaces_path,
+                    layouts_path,
+                    None,
+                );
+                app.tool_visible = false;
+                for (id, root) in [
+                    (workspace_a_for_app.clone(), root_a.clone()),
+                    (workspace_b_for_app.clone(), root_b.clone()),
+                ] {
+                    let space = Space::new_local(window, cx, id.clone(), root).unwrap();
+                    app.spaces.insert(id, space);
+                }
+                app
+            });
+            *slot_for_view.borrow_mut() = Some(app.clone());
+            gpui_kit::base::Root::new(app, window, cx)
+        });
+        let app = slot.borrow_mut().take().expect("DeckApp entity");
+        TestShell {
+            app,
+            workspace_a,
+            workspace_b,
+            cx,
+            _dirs: [root_a_dir, root_b_dir, state_dir],
+        }
+    }
+
+    fn three_pane_layout() -> Layout {
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("tab1", "Tab 1", "a"));
+        assert!(layout.split_pane("tab1", "a", SplitDirection::Row, "s1", "b", 0.5));
+        assert!(layout.split_pane("tab1", "b", SplitDirection::Row, "s2", "c", 0.5));
+        assert!(layout.set_active_pane("tab1", "a"));
+        layout
+    }
+
+    fn snapshot_for(layout: &Layout, tab_id: &str, active: &str) -> PaneDockSnapshot {
+        let tab = layout.tab(tab_id).expect("tab layout");
+        let seeds = tab
+            .leaves()
+            .into_iter()
+            .map(|pane_id| {
+                let label = SharedString::from(pane_id.to_string());
+                PaneDockSeed::new(
+                    pane_id.to_string(),
+                    label.clone(),
+                    PaneDockContent::Missing(label),
+                )
+            })
+            .collect();
+        PaneDockSnapshot {
+            root: tab.root.clone(),
+            active: Some(active.to_string()),
+            seeds,
+        }
+    }
+
+    fn set_layout(shell: &mut TestShell<'_>, workspace_id: &str, layout: Layout) {
+        shell.cx.update(|_, cx| {
+            shell.app.update(cx, |app, _| {
+                app.spaces.get_mut(workspace_id).unwrap().layout = layout;
+            });
+        });
+    }
+
+    fn install_zoomed_dock(
+        shell: &mut TestShell<'_>,
+        workspace_id: &str,
+        tab_id: &str,
+        snapshot: PaneDockSnapshot,
+        zoomed_pane: &str,
+    ) -> String {
+        let key = pane_dock_key("local", workspace_id, tab_id);
+        let dock_key = key.clone();
+        let tab_id = tab_id.to_string();
+        let zoomed_pane = zoomed_pane.to_string();
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                let owner = cx.entity().downgrade();
+                let dock = cx.new(|cx| {
+                    PaneDockLab::new(owner, dock_key.clone().into(), tab_id, snapshot, window, cx)
+                });
+                dock.update(cx, |dock, cx| {
+                    dock.zoom_pane_for_test(&zoomed_pane, window, cx);
+                });
+                assert!(dock.read(cx).is_zoomed(cx));
+                app.pane_docks.insert(dock_key, dock);
+            });
+        });
+        key
+    }
+
+    #[gpui_kit::test]
+    fn session_jump_to_another_tab_clears_that_tabs_zoom(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_id = shell.workspace_a.clone();
+        let mut layout = three_pane_layout();
+        layout.add_tab(TabLayout::new("tab2", "Tab 2", "d"));
+        assert_eq!(layout.active_tab.as_deref(), Some("tab2"));
+        set_layout(&mut shell, &workspace_id, layout.clone());
+
+        let key = install_zoomed_dock(
+            &mut shell,
+            &workspace_id,
+            "tab1",
+            snapshot_for(&layout, "tab1", "a"),
+            "c",
+        );
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.activate_session_pane(&workspace_id, "tab1", "a", window, cx);
+            });
+        });
+
+        shell.cx.update(|_, cx| {
+            shell.app.update(cx, |app, cx| {
+                assert!(
+                    !app.pane_docks[&key].read(cx).is_zoomed(cx),
+                    "clicking a session in another tab must clear that tab's cached Dock zoom"
+                );
+                let layout = &app.spaces[&workspace_id].layout;
+                assert_eq!(layout.active_tab.as_deref(), Some("tab1"));
+                assert_eq!(
+                    layout.tab("tab1").unwrap().active_pane.as_deref(),
+                    Some("a")
+                );
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn session_jump_to_another_workspace_clears_that_tabs_zoom(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_a = shell.workspace_a.clone();
+        let workspace_b = shell.workspace_b.clone();
+        let layout_a = three_pane_layout();
+        set_layout(&mut shell, &workspace_a, layout_a.clone());
+
+        let mut layout_b = Layout::new();
+        layout_b.add_tab(TabLayout::new("tab-b", "Tab B", "x"));
+        set_layout(&mut shell, &workspace_b, layout_b);
+        shell.cx.update(|_, cx| {
+            shell.app.update(cx, |app, _| {
+                app.active_ws = workspace_b.clone();
+                assert!(app.workspaces.activate(&workspace_b));
+            });
+        });
+
+        let key = install_zoomed_dock(
+            &mut shell,
+            &workspace_a,
+            "tab1",
+            snapshot_for(&layout_a, "tab1", "a"),
+            "c",
+        );
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.activate_session_pane(&workspace_a, "tab1", "a", window, cx);
+            });
+        });
+
+        shell.cx.update(|_, cx| {
+            shell.app.update(cx, |app, cx| {
+                assert_eq!(app.active_ws, workspace_a);
+                assert!(
+                    !app.pane_docks[&key].read(cx).is_zoomed(cx),
+                    "clicking a session in another workspace must clear that tab's cached Dock zoom"
+                );
+                let layout = &app.spaces[&workspace_a].layout;
+                assert_eq!(layout.active_tab.as_deref(), Some("tab1"));
+                assert_eq!(
+                    layout.tab("tab1").unwrap().active_pane.as_deref(),
+                    Some("a")
+                );
+            });
+        });
+    }
+}
+
+#[cfg(test)]
 mod overlay_tests {
     use super::Overlay;
 
@@ -14969,10 +15250,13 @@ impl DeckApp {
                         .active(active)
                         .icon(session_identity.clone().xsmall())
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.active_ws != click_workspace {
-                                this.activate_workspace(&click_workspace, window, cx);
-                            }
-                            this.activate_pane(&tab_id, &activate_pane, window, cx);
+                            this.activate_session_pane(
+                                &click_workspace,
+                                &tab_id,
+                                &activate_pane,
+                                window,
+                                cx,
+                            );
                         }));
                     let mark = indicator.and_then(|indicator| {
                         self.mark_parts(&self.session_marks, &owned_pane_id, indicator, cx)
@@ -15712,7 +15996,7 @@ impl DeckApp {
             active,
             seeds,
         };
-        let key = format!("{host_id}:{active_ws}:{tab_id}");
+        let key = pane_dock_key(&host_id, &active_ws, &tab_id);
         let owner = cx.entity().downgrade();
         let area = if let Some(area) = self.pane_docks.get(&key).cloned() {
             area

@@ -330,6 +330,42 @@ impl ListDelegate for GitCommitList {
     }
 }
 
+struct FilesMenuTarget {
+    /// `None` is blank tree area; `Some("")` is the workspace root row.
+    path: Option<String>,
+    is_dir: bool,
+    selected_paths: Vec<String>,
+    row_selected: bool,
+}
+
+impl FilesMenuTarget {
+    fn workspace() -> Self {
+        Self {
+            path: None,
+            is_dir: true,
+            selected_paths: Vec::new(),
+            row_selected: false,
+        }
+    }
+
+    fn row(path: &str, is_dir: bool, selected_paths: &[String], row_selected: bool) -> Self {
+        Self {
+            path: Some(path.to_string()),
+            is_dir,
+            selected_paths: selected_paths.to_vec(),
+            row_selected,
+        }
+    }
+}
+
+fn file_path_copy_enabled(is_workspace_target: bool, count: usize, relative: bool) -> bool {
+    if relative {
+        !is_workspace_target && count == 1
+    } else {
+        is_workspace_target || count == 1
+    }
+}
+
 struct FilesMenuContext {
     weak: WeakEntity<DeckApp>,
     ws_id: String,
@@ -436,44 +472,19 @@ impl FilesMenuContext {
         }))
     }
 
-    /// Menu for the workspace root / blank area. These actions never depend
-    /// on a selected file row.
-    fn workspace_menu(&self, mut menu: PopupMenu) -> PopupMenu {
-        let root = self.workspace_root.clone();
-        let remote = self.remote;
-        let root_path = clipboard_path(&root, remote, "", false);
-
-        menu = self.new_entry_items(menu, "");
-        menu = menu.item(PopupMenuItem::separator());
-        menu = self.paste_item(menu, "");
-        menu = menu.item(PopupMenuItem::separator());
-        menu = menu.item(
-            PopupMenuItem::new(tr("复制工作区路径"))
-                .icon(Icon::new(gpui_kit::assets::IconName::Copy))
-                .on_click(move |_, _window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(root_path.clone()));
-                }),
-        );
-        menu = menu.item(PopupMenuItem::separator());
-        menu = self.refresh_item(menu, None);
-        self.hidden_files_item(menu)
-    }
-
-    fn row_menu(
-        &self,
-        menu: PopupMenu,
-        path: &str,
-        is_dir: bool,
-        selected_paths: &[String],
-        row_selected: bool,
-    ) -> PopupMenu {
-        if path.is_empty() {
-            return self.workspace_menu(menu);
-        }
-        let targets: Vec<String> = if row_selected && !selected_paths.is_empty() {
-            selected_paths.to_vec()
-        } else {
-            vec![path.to_string()]
+    /// The one FILES context menu. Blank area, workspace root and file rows
+    /// all render the same items; only target availability changes.
+    fn menu(&self, menu: PopupMenu, target: FilesMenuTarget) -> PopupMenu {
+        let clicked_path = target.path.as_deref();
+        let is_workspace_target = clicked_path.is_none_or(str::is_empty);
+        let targets: Vec<String> = match clicked_path {
+            Some(path)
+                if !path.is_empty() && target.row_selected && !target.selected_paths.is_empty() =>
+            {
+                target.selected_paths.clone()
+            }
+            Some(path) if !path.is_empty() => vec![path.to_string()],
+            _ => Vec::new(),
         };
         let count = targets.len();
         let suffix = if count > 1 {
@@ -481,11 +492,15 @@ impl FilesMenuContext {
         } else {
             String::new()
         };
-        let target_dir = if is_dir {
-            path.to_string()
-        } else {
-            parent_of(path).to_string()
+        let target_dir = match clicked_path {
+            Some(path) if !path.is_empty() && target.is_dir => path.to_string(),
+            Some(path) if !path.is_empty() => parent_of(path).to_string(),
+            _ => String::new(),
         };
+        let has_targets = count > 0;
+        let can_rename = !is_workspace_target && count == 1;
+        let can_open_location = !self.remote && (is_workspace_target || count == 1);
+        let can_delete = has_targets;
 
         let mut menu = self.new_entry_items(menu, &target_dir);
         menu = menu.item(PopupMenuItem::separator());
@@ -497,7 +512,7 @@ impl FilesMenuContext {
             let verb = if cut { tr("剪切") } else { tr("复制") };
             menu = menu.item(
                 PopupMenuItem::new(format!("{verb}{suffix}"))
-                    .disabled(count == 0)
+                    .disabled(!has_targets)
                     .action(if cut {
                         Box::new(CutSelectedFile)
                     } else {
@@ -526,7 +541,7 @@ impl FilesMenuContext {
             menu = menu.item(
                 PopupMenuItem::new(tr("重命名…"))
                     .icon(Icon::new(gpui_kit::assets::IconName::Pencil))
-                    .disabled(count != 1)
+                    .disabled(!can_rename)
                     .on_click(move |_, window, cx| {
                         let weak = weak.clone();
                         let ws = ws.clone();
@@ -540,33 +555,45 @@ impl FilesMenuContext {
             );
         }
 
+        // Path copying is only for the workspace root or one selected row;
+        // batch path copying is intentionally not offered.
         for (label, relative) in [(tr("复制路径"), false), (tr("复制相对路径"), true)] {
             let root = self.workspace_root.clone();
             let remote = self.remote;
-            let targets = targets.clone();
-            let text = targets
-                .iter()
-                .map(|path| clipboard_path(&root, remote, path, relative))
-                .collect::<Vec<_>>()
-                .join("\n");
+            let enabled = file_path_copy_enabled(is_workspace_target, count, relative);
+            let target = if is_workspace_target {
+                ""
+            } else {
+                targets.first().map(String::as_str).unwrap_or("")
+            };
+            let text = if enabled {
+                clipboard_path(&root, remote, target, relative)
+            } else {
+                String::new()
+            };
             menu = menu.item(
                 PopupMenuItem::new(format!("{label}{suffix}"))
                     .icon(Icon::new(gpui_kit::assets::IconName::Copy))
-                    .disabled(targets.is_empty())
+                    .disabled(!enabled)
                     .on_click(move |_, _window, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                     }),
             );
         }
 
-        if !self.remote {
+        {
             let weak = self.weak.clone();
             let ws = self.ws_id.clone();
-            let path = targets.first().cloned().unwrap_or_default();
+            let path = if is_workspace_target {
+                String::new()
+            } else {
+                targets.first().cloned().unwrap_or_default()
+            };
+            let is_dir = is_workspace_target || target.is_dir;
             menu = menu.item(
                 PopupMenuItem::new(tr("打开文件位置"))
                     .icon(Icon::new(gpui_kit::assets::IconName::FolderOpen))
-                    .disabled(count != 1)
+                    .disabled(!can_open_location)
                     .on_click(move |_, window, cx| {
                         let weak = weak.clone();
                         let ws = ws.clone();
@@ -601,7 +628,7 @@ impl FilesMenuContext {
                         )
                 })
                 .icon(Icon::new(gpui_kit::assets::IconName::Trash))
-                .disabled(paths.is_empty())
+                .disabled(!can_delete)
                 .action(Box::new(DeleteSelectedFile))
                 .on_click(move |_, window, cx| {
                     let weak = weak.clone();
@@ -617,7 +644,8 @@ impl FilesMenuContext {
         }
 
         menu = menu.item(PopupMenuItem::separator());
-        menu = self.refresh_item(menu, Some(&target_dir));
+        let refresh_dir = (!is_workspace_target).then_some(target_dir.as_str());
+        menu = self.refresh_item(menu, refresh_dir);
         self.hidden_files_item(menu)
     }
 }
@@ -923,12 +951,14 @@ impl ToolPanel {
                                     });
                                 });
                             }
-                            menu_ctx.row_menu(
+                            menu_ctx.menu(
                                 menu,
-                                &menu_path,
-                                is_dir,
-                                menu_selected_paths.as_slice(),
-                                selected,
+                                FilesMenuTarget::row(
+                                    &menu_path,
+                                    is_dir,
+                                    menu_selected_paths.as_slice(),
+                                    selected,
+                                ),
                             )
                         })
                         .into_any_element()
@@ -955,7 +985,9 @@ impl ToolPanel {
                     });
                 });
             })
-            .context_menu(move |menu, _window, _cx| blank_menu.workspace_menu(menu))
+            .context_menu(move |menu, _window, _cx| {
+                blank_menu.menu(menu, FilesMenuTarget::workspace())
+            })
             .child(
                 div().flex_1().min_h_0().py_2().child(
                     div()
@@ -1864,6 +1896,16 @@ mod tests {
         assert!(index.is_ignored("packages/generated/api.rs"));
         assert!(!index.is_ignored("targets"));
         assert!(!index.is_ignored("packages/source.rs"));
+    }
+
+    #[test]
+    fn path_copy_actions_only_allow_one_file_or_the_workspace_root() {
+        assert!(file_path_copy_enabled(true, 0, false));
+        assert!(!file_path_copy_enabled(true, 0, true));
+        assert!(file_path_copy_enabled(false, 1, false));
+        assert!(file_path_copy_enabled(false, 1, true));
+        assert!(!file_path_copy_enabled(false, 2, false));
+        assert!(!file_path_copy_enabled(false, 2, true));
     }
 
     #[test]
