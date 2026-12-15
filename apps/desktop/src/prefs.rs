@@ -354,7 +354,7 @@ struct PersistedPrefs {
     /// When dirty editor buffers are written automatically.
     #[serde(default)]
     auto_save: AutoSaveMode,
-    /// Whether opening a file or diff reuses one preview tab until it is
+    /// Whether opening files and diffs each reuse their own preview tab until
     /// pinned with Save.
     #[serde(default = "default_true")]
     preview_tabs: bool,
@@ -550,7 +550,7 @@ pub struct Prefs {
     pub diff_mode: DiffViewMode,
     /// When dirty editor buffers are written automatically.
     pub auto_save: AutoSaveMode,
-    /// Whether opening a file or diff reuses one preview tab until it is
+    /// Whether opening files and diffs each reuse their own preview tab until
     /// pinned with Save.
     pub preview_tabs: bool,
     pub terminal_selection: TerminalSelectionAction,

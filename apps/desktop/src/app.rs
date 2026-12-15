@@ -522,6 +522,31 @@ enum PaneKindTag {
     Diff,
 }
 
+/// Preview slots are tracked per kind so switching among files does not
+/// replace an open diff preview and vice versa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewKind {
+    File,
+    Diff,
+}
+
+impl PreviewKind {
+    fn for_tag(tag: PaneKindTag) -> Option<Self> {
+        match tag {
+            PaneKindTag::Editor => Some(Self::File),
+            PaneKindTag::Diff => Some(Self::Diff),
+            PaneKindTag::Terminal => None,
+        }
+    }
+
+    fn pane_tag(self) -> PaneKindTag {
+        match self {
+            Self::File => PaneKindTag::Editor,
+            Self::Diff => PaneKindTag::Diff,
+        }
+    }
+}
+
 struct PaneItem {
     kind: PaneKind,
     _sub: Option<Subscription>,
@@ -1988,8 +2013,8 @@ impl ToolDockAnimationState {
 #[cfg(test)]
 mod tool_dock_animation_tests {
     use super::{
-        Layout, PaneKindTag, SidebarDropTarget, SidebarRowTarget, SplitDirection, TabLayout,
-        ToolDockAnimationState, WorkspaceAction, insertion_after_last, move_id_order,
+        Layout, PaneKindTag, PreviewKind, SidebarDropTarget, SidebarRowTarget, SplitDirection,
+        TabLayout, ToolDockAnimationState, WorkspaceAction, insertion_after_last, move_id_order,
         next_numbered_title, reusable_preview_tab_id, sidebar_drag_prefers_after,
         sidebar_row_preview, tab_drop_after_target, workspace_action,
     };
@@ -2157,6 +2182,21 @@ mod tool_dock_animation_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn preview_kinds_map_to_matching_pane_tags() {
+        assert_eq!(PreviewKind::for_tag(PaneKindTag::Terminal), None);
+        assert_eq!(
+            PreviewKind::for_tag(PaneKindTag::Editor),
+            Some(PreviewKind::File)
+        );
+        assert_eq!(
+            PreviewKind::for_tag(PaneKindTag::Diff),
+            Some(PreviewKind::Diff)
+        );
+        assert_eq!(PreviewKind::File.pane_tag(), PaneKindTag::Editor);
+        assert_eq!(PreviewKind::Diff.pane_tag(), PaneKindTag::Diff);
     }
 
     #[test]
@@ -3913,11 +3953,14 @@ struct Space {
     backend_connecting: bool,
     layout: Layout,
     panes: HashMap<String, PaneItem>,
-    /// The single, replaceable file/diff tab for this workspace. Runtime-only:
-    /// a restored layout starts with regular tabs.
-    preview_tab_id: Option<String>,
-    /// Invalidates an earlier async file read when the user opens something
-    /// else before it finishes.
+    /// The single, replaceable file preview tab for this workspace.
+    /// Runtime-only: a restored layout starts with regular tabs.
+    preview_file_tab_id: Option<String>,
+    /// The single, replaceable diff/comparison preview tab for this workspace.
+    /// Runtime-only: a restored layout starts with regular tabs.
+    preview_diff_tab_id: Option<String>,
+    /// Invalidates an earlier async file read when the user opens another file
+    /// before it finishes.
     preview_open_generation: u64,
     /// Editor and diff panes waiting for the workspace's SFTP backend before
     /// their remote content can be read.
@@ -3961,7 +4004,8 @@ impl Space {
             backend_connecting: false,
             layout: Layout::new(),
             panes: HashMap::new(),
-            preview_tab_id: None,
+            preview_file_tab_id: None,
+            preview_diff_tab_id: None,
             preview_open_generation: 0,
             pending_remote_panes: HashMap::new(),
             deferred_remote_terminals: HashMap::new(),
@@ -3998,7 +4042,8 @@ impl Space {
             backend_connecting: false,
             layout: Layout::new(),
             panes: HashMap::new(),
-            preview_tab_id: None,
+            preview_file_tab_id: None,
+            preview_diff_tab_id: None,
             preview_open_generation: 0,
             pending_remote_panes: HashMap::new(),
             deferred_remote_terminals: HashMap::new(),
@@ -4041,16 +4086,45 @@ impl Space {
         tab.active_pane.as_deref().and_then(|id| self.panes.get(id))
     }
 
-    fn reusable_preview_tab_id(&self, cx: &App) -> Option<String> {
-        reusable_preview_tab_id(self.preview_tab_id.as_deref(), &self.layout, |pane_id| {
+    fn preview_tab_id(&self, kind: PreviewKind) -> Option<&str> {
+        match kind {
+            PreviewKind::File => self.preview_file_tab_id.as_deref(),
+            PreviewKind::Diff => self.preview_diff_tab_id.as_deref(),
+        }
+    }
+
+    fn set_preview_tab_id(&mut self, kind: PreviewKind, tab_id: Option<String>) {
+        match kind {
+            PreviewKind::File => self.preview_file_tab_id = tab_id,
+            PreviewKind::Diff => self.preview_diff_tab_id = tab_id,
+        }
+    }
+
+    fn clear_preview_tab(&mut self, tab_id: &str) {
+        if self.preview_file_tab_id.as_deref() == Some(tab_id) {
+            self.preview_file_tab_id = None;
+        }
+        if self.preview_diff_tab_id.as_deref() == Some(tab_id) {
+            self.preview_diff_tab_id = None;
+        }
+    }
+
+    fn is_preview_tab(&self, tab_id: &str) -> bool {
+        self.preview_file_tab_id.as_deref() == Some(tab_id)
+            || self.preview_diff_tab_id.as_deref() == Some(tab_id)
+    }
+
+    fn reusable_preview_tab_id(&self, kind: PreviewKind, cx: &App) -> Option<String> {
+        let expected = kind.pane_tag();
+        reusable_preview_tab_id(self.preview_tab_id(kind), &self.layout, |pane_id| {
             self.panes
                 .get(pane_id)
-                .is_some_and(|pane| pane.is_file() && !pane.is_dirty(cx))
+                .is_some_and(|pane| pane.kind_tag() == expected && !pane.is_dirty(cx))
         })
         .map(str::to_string)
     }
 
-    /// Keep the preview tab in place, but replace its one file pane.
+    /// Keep the preview tab in place, but replace its one pane.
     fn replace_preview_file_pane(&mut self, tab_id: &str, pane_id: &str, title: &str) -> bool {
         let old_pane_id = {
             let Some(tab) = self.layout.tab(tab_id) else {
@@ -7610,8 +7684,9 @@ impl DeckApp {
         cx.notify();
     }
 
-    /// Put a newly installed file pane in the workspace's preview tab, or in a
-    /// new pin-able tab when preview tabs are disabled or unavailable.
+    /// Put a newly installed file pane in the workspace's preview tab for its
+    /// kind, or in a new pin-able tab when preview tabs are disabled or
+    /// unavailable.
     fn place_file_tab(
         &mut self,
         ws_id: &str,
@@ -7620,11 +7695,12 @@ impl DeckApp {
         kind: PaneKindTag,
         cx: &App,
     ) -> bool {
-        let preview_enabled = cx.global::<Prefs>().preview_tabs;
+        let preview_kind = PreviewKind::for_tag(kind);
+        let preview_enabled = cx.global::<Prefs>().preview_tabs && preview_kind.is_some();
         let preview_tab_id = self.spaces.get(ws_id).and_then(|space| {
-            preview_enabled
-                .then(|| space.reusable_preview_tab_id(cx))
-                .flatten()
+            preview_kind
+                .filter(|_| preview_enabled)
+                .and_then(|preview_kind| space.reusable_preview_tab_id(preview_kind, cx))
         });
         if let Some(tab_id) = preview_tab_id {
             if let Some(space) = self.spaces.get_mut(ws_id) {
@@ -7638,14 +7714,14 @@ impl DeckApp {
         let Some(space) = self.spaces.get_mut(ws_id) else {
             return false;
         };
-        if !preview_enabled {
-            space.preview_tab_id = None;
+        if let Some(preview_kind) = preview_kind {
+            space.set_preview_tab_id(preview_kind, None);
         }
         if !space.insert_tab_after_same_kind(TabLayout::new(tab_id.clone(), title, pane_id), kind) {
             return false;
         }
-        if preview_enabled {
-            space.preview_tab_id = Some(tab_id);
+        if preview_enabled && let Some(preview_kind) = preview_kind {
+            space.set_preview_tab_id(preview_kind, Some(tab_id));
         }
         true
     }
@@ -8353,9 +8429,7 @@ impl DeckApp {
         };
         let mut removed_any = false;
         for tab_id in tab_ids {
-            if space.preview_tab_id.as_deref() == Some(tab_id.as_str()) {
-                space.preview_tab_id = None;
-            }
+            space.clear_preview_tab(tab_id);
             let Some(removed) = space.layout.remove_tab(tab_id) else {
                 continue;
             };
@@ -8436,9 +8510,7 @@ impl DeckApp {
         space.deferred_remote_terminals.remove(pane_id);
         if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
             space.layout.remove_tab(&tab_id);
-            if space.preview_tab_id.as_deref() == Some(tab_id.as_str()) {
-                space.preview_tab_id = None;
-            }
+            space.clear_preview_tab(&tab_id);
         }
         self.focus_active_tab(window, cx);
         self.reconcile_marks(cx);
@@ -8552,6 +8624,7 @@ impl DeckApp {
             }
             if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
                 space.layout.remove_tab(&tab_id);
+                space.clear_preview_tab(&tab_id);
             }
         }
         self.focus_active_tab(window, cx);
@@ -8992,9 +9065,7 @@ impl DeckApp {
             return false;
         };
         if let Some(space) = self.current_space_mut() {
-            if space.preview_tab_id.as_deref() == Some(tab_id.as_str()) {
-                space.preview_tab_id = None;
-            }
+            space.clear_preview_tab(&tab_id);
         }
         let Some(editor) = editor else {
             return false;
@@ -9905,10 +9976,9 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(space) = self.spaces.get_mut(ws_id) else {
+        if !self.spaces.contains_key(ws_id) {
             return;
-        };
-        space.preview_open_generation = space.preview_open_generation.wrapping_add(1);
+        }
         let existing = self.spaces.get(ws_id).and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
                 pane.diff()
@@ -9991,10 +10061,9 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(space) = self.spaces.get_mut(ws_id) else {
+        if !self.spaces.contains_key(ws_id) {
             return;
-        };
-        space.preview_open_generation = space.preview_open_generation.wrapping_add(1);
+        }
         let existing = self.spaces.get(ws_id).and_then(|space| {
             space.panes.iter().find_map(|(pane_id, pane)| {
                 pane.diff()
@@ -12045,7 +12114,8 @@ impl DeckApp {
         let diff_mode = cx.global::<Prefs>().diff_mode;
         for space in self.spaces.values_mut() {
             if !preview_tabs {
-                space.preview_tab_id = None;
+                space.preview_file_tab_id = None;
+                space.preview_diff_tab_id = None;
             }
             for pane in space.panes.values().filter_map(PaneItem::terminal) {
                 pane.update(cx, |pane, cx| {
@@ -16363,7 +16433,7 @@ impl DeckApp {
                                 .get(pane_id)
                                 .is_some_and(|pane| pane.is_dirty(cx))
                         });
-                        let preview = space.preview_tab_id.as_deref() == Some(tab.id.as_str());
+                        let preview = space.is_preview_tab(&tab.id);
                         let title = if dirty {
                             SharedString::from(format!("{} ●", tab.title))
                         } else {
