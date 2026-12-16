@@ -1675,6 +1675,18 @@ pub struct GitCommit {
     pub subject: String,
 }
 
+/// Metadata and unified patch for one commit, parsed from `git show`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitDetail {
+    pub hash: String,
+    pub author: String,
+    pub date: String,
+    /// Full commit message: subject, blank line, body.
+    pub message: String,
+    /// Unified patch for the commit, empty for an empty commit.
+    pub patch: String,
+}
+
 /// Extra arguments for a commit, mirroring the `CommitOptions` the VS Code Git
 /// extension passes to `git commit`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2523,6 +2535,15 @@ impl GitRepo {
         ])
     }
 
+    /// Metadata and patch for one revision, for the GIT panel's commit view.
+    pub fn commit_detail(&self, revision: &str) -> Result<CommitDetail, GitError> {
+        let root = self.root.to_string_lossy();
+        let command = cob_gitcmd::show_commit(&root, revision)
+            .map_err(|error| GitError::new(error.to_string()))?;
+        let output = self.run_command(&command)?;
+        Ok(parse_commit_detail(&output))
+    }
+
     /// Run a command built by the shared `cob-gitcmd` layer. The same value
     /// renders the remote shell form, so local and SSH stay in step.
     fn run_command(&self, command: &GitCommand) -> Result<String, GitError> {
@@ -3130,6 +3151,54 @@ pub fn parse_log(output: &str) -> Vec<GitCommit> {
             })
         })
         .collect()
+}
+
+/// Parse `git show --format=fuller --patch` into commit metadata and its
+/// patch. The patch starts at the first `diff --git ` line, so a commit with
+/// no changes keeps an empty patch instead of failing.
+pub fn parse_commit_detail(output: &str) -> CommitDetail {
+    let mut patch_start = output.len();
+    let mut offset = 0;
+    for line in output.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            patch_start = offset;
+            break;
+        }
+        offset += line.len();
+    }
+    let header = &output[..patch_start];
+    let patch = output[patch_start..].to_string();
+
+    let mut lines = header.lines();
+    let hash = lines
+        .next()
+        .and_then(|line| line.strip_prefix("commit "))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut author = String::new();
+    let mut date = String::new();
+    let mut in_message = false;
+    let mut message_lines = Vec::new();
+    for line in lines {
+        if in_message {
+            message_lines.push(line.strip_prefix("    ").unwrap_or(line));
+        } else if let Some(value) = line.strip_prefix("Author:") {
+            author = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("AuthorDate:") {
+            date = value.trim().to_string();
+        } else if line.is_empty() {
+            in_message = true;
+        }
+    }
+    let message = message_lines.join("\n").trim_end().to_string();
+    CommitDetail {
+        hash,
+        author,
+        date,
+        message,
+        patch,
+    }
 }
 
 fn parse_file_bytes(xy: &[u8], path: &[u8], orig_path: Option<&[u8]>) -> Option<GitFile> {
@@ -3758,6 +3827,57 @@ mod tests {
                 .iter()
                 .any(|file| file.path == "中文.txt" && file.staged)
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn commit_detail_splits_metadata_message_and_patch() {
+        let output = concat!(
+            "commit abc1234567890\n",
+            "Merge: 1111111 2222222\n",
+            "Author:     Test <test@example.com>\n",
+            "AuthorDate: Wed Dec 16 23:06:04 2026 +0800\n",
+            "Commit:     Test <test@example.com>\n",
+            "CommitDate: Wed Dec 16 23:06:04 2026 +0800\n",
+            "\n",
+            "    subject line\n",
+            "\n",
+            "    body line\n",
+            "\n",
+            "diff --git a/a.txt b/a.txt\n",
+            "--- a/a.txt\n",
+            "+++ b/a.txt\n",
+            "@@ -1 +1 @@\n",
+            "-one\n",
+            "+two\n",
+        );
+        let detail = parse_commit_detail(output);
+        assert_eq!(detail.hash, "abc1234567890");
+        assert_eq!(detail.author, "Test <test@example.com>");
+        assert_eq!(detail.date, "Wed Dec 16 23:06:04 2026 +0800");
+        assert_eq!(detail.message, "subject line\n\nbody line");
+        assert!(detail.patch.starts_with("diff --git a/a.txt b/a.txt\n"));
+
+        let empty =
+            parse_commit_detail("commit abc\nAuthor: A\nAuthorDate: D\n\n    empty commit\n");
+        assert_eq!(empty.message, "empty commit");
+        assert!(empty.patch.is_empty());
+    }
+
+    #[test]
+    fn commit_detail_returns_metadata_and_patch() {
+        let Some((dir, repo)) = temp_repo("commit-detail") else {
+            return;
+        };
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("change a\n\nmore detail").unwrap();
+        let detail = repo.commit_detail("HEAD").unwrap();
+        assert_eq!(detail.author, "Test <test@example.com>");
+        assert!(!detail.date.is_empty());
+        assert_eq!(detail.message, "change a\n\nmore detail");
+        assert!(detail.patch.contains("diff --git a/a.txt b/a.txt"));
+        assert!(detail.patch.contains("+two"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

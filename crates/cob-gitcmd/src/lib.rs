@@ -517,15 +517,20 @@ pub fn show_file_bytes(
     Ok(GitCommand::new(root).literal("show").raw_data(spec))
 }
 
-/// Full commit view: message, stat and patch for one revision.
+/// Full commit view: metadata and patch for one revision.
+///
+/// `-m --first-parent` makes a merge commit show one unified patch against
+/// its first parent instead of Git's combined diff, so every commit's patch
+/// has the same file structure the diff viewer parses.
 pub fn show_commit(root: &str, revision: &str) -> Result<GitCommand, GitCommandError> {
     check_revision(revision)?;
     Ok(GitCommand::new(root)
         .literal("show")
+        .literal("-m")
+        .literal("--first-parent")
         .literal("--no-color")
         .literal("--no-ext-diff")
         .literal("--format=fuller")
-        .literal("--stat")
         .literal("--patch")
         .data(revision))
 }
@@ -1051,6 +1056,24 @@ mod tests {
             vec!["show", ":./src/a.rs"]
         );
         assert!(show_file("/srv/app", Some("-x"), "src/a.rs", PathPlatform::Posix).is_err());
+    }
+
+    #[test]
+    fn a_commit_view_asks_for_metadata_and_a_first_parent_patch() {
+        assert_eq!(
+            show_commit("/srv/app", "abc1234").unwrap().args(),
+            vec![
+                "show",
+                "-m",
+                "--first-parent",
+                "--no-color",
+                "--no-ext-diff",
+                "--format=fuller",
+                "--patch",
+                "abc1234"
+            ]
+        );
+        assert!(show_commit("/srv/app", "--evil").is_err());
     }
 
     #[test]

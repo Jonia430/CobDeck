@@ -15,7 +15,7 @@
 use std::{cell::Cell, ops::Range, rc::Rc, time::Duration};
 
 use cob_fs::{FsError, LocalFs};
-use cob_git::{FileDiff, GitRepo};
+use cob_git::{CommitDetail, FileDiff, GitRepo};
 use cob_gitcmd::{GitCommand, PathPlatform, diff_paths, ls_files};
 use cob_remote::{RemoteFs, RemoteFsError};
 use cob_ssh::{ExecOutput, SshControl};
@@ -24,7 +24,7 @@ use gpui_kit::component::diff::{
     Diff, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _,
+    ActiveTheme as _, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     h_flex,
@@ -93,11 +93,36 @@ struct DiffMatch {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct CommitHeader {
+    hash: String,
+    author: String,
+    date: String,
+    message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum DiffDocument {
     Empty,
     Patch(String),
     Binary,
     Truncated,
+    Commit { header: CommitHeader, patch: String },
+}
+
+impl DiffDocument {
+    fn patch_text(&self) -> Option<&str> {
+        match self {
+            Self::Patch(patch) | Self::Commit { patch, .. } => Some(patch),
+            _ => None,
+        }
+    }
+
+    fn commit_header(&self) -> Option<&CommitHeader> {
+        match self {
+            Self::Commit { header, .. } => Some(header),
+            _ => None,
+        }
+    }
 }
 
 fn diff_document(diff: Option<FileDiff>) -> DiffDocument {
@@ -113,6 +138,18 @@ fn diff_document(diff: Option<FileDiff>) -> DiffDocument {
     cob_git::unified_patch(&diff)
         .map(DiffDocument::Patch)
         .unwrap_or(DiffDocument::Empty)
+}
+
+fn commit_document(detail: CommitDetail) -> DiffDocument {
+    DiffDocument::Commit {
+        header: CommitHeader {
+            hash: detail.hash,
+            author: detail.author,
+            date: detail.date,
+            message: detail.message,
+        },
+        patch: detail.patch,
+    }
 }
 
 fn patch_is_binary(patch: &str) -> bool {
@@ -144,6 +181,10 @@ pub struct DiffPane {
     staged: bool,
     /// `Some(left)` marks a two-file comparison; `path` is the right side.
     comparison_left: Option<String>,
+    /// `Some(revision)` marks a commit view loaded with `git show`.
+    commit: Option<String>,
+    /// Metadata for the shown commit; `None` for file and comparison diffs.
+    commit_header: Option<CommitHeader>,
     title: SharedString,
     state: Option<Entity<DiffState>>,
     /// The file has no textual change (the shown side is unchanged, or the
@@ -182,7 +223,7 @@ impl DiffPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::create(backend, path, orig_path, staged, None, window, cx)
+        Self::create(backend, path, orig_path, staged, None, None, window, cx)
     }
 
     /// Open a read-only comparison between two files. `left_path` is the
@@ -200,6 +241,26 @@ impl DiffPane {
             None,
             false,
             Some(left_path),
+            None,
+            window,
+            cx,
+        )
+    }
+
+    /// Open a read-only view of one commit: metadata and its unified patch.
+    pub fn new_commit(
+        backend: Backend,
+        revision: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::create(
+            backend,
+            String::new(),
+            None,
+            false,
+            None,
+            Some(revision),
             window,
             cx,
         )
@@ -211,12 +272,14 @@ impl DiffPane {
         orig_path: Option<String>,
         staged: bool,
         comparison_left: Option<String>,
+        commit: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let title = match comparison_left.as_deref() {
-            Some(left) => comparison_title(left, &path),
-            None => file_display_name(&path).into(),
+        let title = match (&commit, comparison_left.as_deref()) {
+            (Some(revision), _) => tr_args("提交 {hash}", &[("hash", revision.clone())]).into(),
+            (None, Some(left)) => comparison_title(left, &path),
+            (None, None) => file_display_name(&path).into(),
         };
         let find = cx.new(|cx| InputState::new(window, cx).placeholder(tr("在 diff 中查找…")));
         let find_sub = cx.subscribe_in(
@@ -234,6 +297,8 @@ impl DiffPane {
             orig_path,
             staged,
             comparison_left,
+            commit,
+            commit_header: None,
             title,
             state: None,
             empty: false,
@@ -273,6 +338,14 @@ impl DiffPane {
 
     pub fn is_comparison(&self) -> bool {
         self.comparison_left.is_some()
+    }
+
+    pub fn commit_hash(&self) -> Option<&str> {
+        self.commit.as_deref()
+    }
+
+    pub fn is_commit(&self) -> bool {
+        self.commit.is_some()
     }
 
     /// Left and right paths for a two-file comparison, in that order.
@@ -402,6 +475,7 @@ impl DiffPane {
         let orig_path = self.orig_path.clone();
         let staged = self.staged;
         let comparison_left = self.comparison_left.clone();
+        let commit = self.commit.clone();
         let (tx, rx) = async_channel::bounded(1);
         match &self.backend {
             Backend::Local(fs) => {
@@ -409,14 +483,21 @@ impl DiffPane {
                 let path = path.clone();
                 let orig_path = orig_path.clone();
                 let comparison_left = comparison_left.clone();
+                let commit = commit.clone();
                 cx.background_executor()
                     .spawn(async move {
-                        let result = match comparison_left {
-                            Some(left) => {
-                                load_local_comparison(fs, &left, &path).map(diff_document)
+                        let result = if let Some(revision) = commit {
+                            load_local_commit(fs.root(), &revision).map(commit_document)
+                        } else {
+                            match comparison_left {
+                                Some(left) => {
+                                    load_local_comparison(fs, &left, &path).map(diff_document)
+                                }
+                                None => {
+                                    load_local_diff(fs.root(), &path, orig_path.as_deref(), staged)
+                                        .map(diff_document)
+                                }
                             }
-                            None => load_local_diff(fs.root(), &path, orig_path.as_deref(), staged)
-                                .map(diff_document),
                         };
                         let _ = tx.send(result).await;
                     })
@@ -425,11 +506,15 @@ impl DiffPane {
             Backend::Remote(_) => {
                 let backend = self.backend.clone();
                 runtime::runtime().spawn(async move {
-                    let result = match comparison_left {
-                        Some(left) => load_remote_comparison(backend, left, path)
-                            .await
-                            .map(diff_document),
-                        None => load_remote_diff(backend, path, orig_path, staged).await,
+                    let result = if let Some(revision) = commit {
+                        load_remote_commit(backend, revision).await
+                    } else {
+                        match comparison_left {
+                            Some(left) => load_remote_comparison(backend, left, path)
+                                .await
+                                .map(diff_document),
+                            None => load_remote_diff(backend, path, orig_path, staged).await,
+                        }
                     };
                     let _ = tx.send(result).await;
                 });
@@ -450,8 +535,10 @@ impl DiffPane {
 
     fn finish_load(&mut self, result: Result<DiffDocument, String>, cx: &mut Context<Self>) {
         if self.state.is_some()
-            && let Ok(DiffDocument::Patch(patch)) = &result
+            && let Ok(document) = &result
+            && let Some(patch) = document.patch_text()
             && patch == &self.patch_text
+            && document.commit_header() == self.commit_header.as_ref()
         {
             return;
         }
@@ -460,6 +547,7 @@ impl DiffPane {
         self.empty = false;
         self.state = None;
         self.patch_text.clear();
+        self.commit_header = None;
         self.find_matches.clear();
         self.find_index = 0;
         match result {
@@ -572,6 +660,7 @@ impl DiffPane {
     }
 
     fn apply_diff(&mut self, document: DiffDocument, cx: &mut Context<Self>) {
+        self.commit_header = document.commit_header().cloned();
         let patch = match document {
             DiffDocument::Empty => {
                 self.empty = true;
@@ -584,17 +673,29 @@ impl DiffPane {
                 return;
             }
             DiffDocument::Truncated => {
-                self.error = Some(tr("文件过大，已跳过 diff 显示").into());
+                self.error = Some(if self.is_commit() {
+                    tr("提交内容过大，已跳过 diff 显示").into()
+                } else {
+                    tr("文件过大，已跳过 diff 显示").into()
+                });
                 cx.notify();
                 return;
             }
-            DiffDocument::Patch(patch) => patch,
+            DiffDocument::Commit { patch, .. } if patch.trim().is_empty() => {
+                self.empty = true;
+                cx.notify();
+                return;
+            }
+            DiffDocument::Patch(patch) | DiffDocument::Commit { patch, .. } => patch,
         };
-        let language = self
-            .path
-            .rsplit_once('.')
-            .map(|(_, extension)| extension.to_string())
-            .unwrap_or_default();
+        let language = if self.is_commit() {
+            String::new()
+        } else {
+            self.path
+                .rsplit_once('.')
+                .map(|(_, extension)| extension.to_string())
+                .unwrap_or_default()
+        };
         let files = match DiffFile::parse(&patch) {
             Ok(files) => files,
             Err(error) => {
@@ -604,10 +705,14 @@ impl DiffPane {
                 return;
             }
         };
-        let files: Vec<DiffFile> = files
-            .into_iter()
-            .map(|file| file.with_language(language.clone()))
-            .collect();
+        let files: Vec<DiffFile> = if self.is_commit() {
+            files
+        } else {
+            files
+                .into_iter()
+                .map(|file| file.with_language(language.clone()))
+                .collect()
+        };
         self.patch_text = patch;
         self.state = Some(cx.new(|cx| DiffState::new(files, cx).with_mode(self.mode)));
         self.refresh_find(cx);
@@ -764,6 +869,84 @@ impl DiffPane {
             })
             .collect()
     }
+
+    fn commit_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let header = self.commit_header.as_ref()?;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let hash: String = header.hash.chars().take(7).collect();
+        let mut lines = header.message.lines();
+        let subject = lines.next().unwrap_or("").to_string();
+        let body = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+        let mut banner = v_flex()
+            .id("v1-commit-detail-header")
+            .w_full()
+            .flex_shrink_0()
+            .px_3()
+            .py_2()
+            .gap_1()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Label::new(hash)
+                            .id("v1-commit-detail-hash")
+                            .text_xs()
+                            .font_semibold(),
+                    )
+                    .child(
+                        Label::new(header.author.clone())
+                            .id("v1-commit-detail-author")
+                            .min_w_0()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(muted)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis(),
+                    )
+                    .child(
+                        Label::new(header.date.clone())
+                            .id("v1-commit-detail-date")
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(muted),
+                    ),
+            );
+        if !subject.is_empty() {
+            banner = banner.child(
+                Label::new(subject)
+                    .id("v1-commit-detail-subject")
+                    .w_full()
+                    .text_xs()
+                    .font_semibold()
+                    .whitespace_normal(),
+            );
+        }
+        if !body.is_empty() {
+            banner = banner.child(
+                v_flex()
+                    .id("v1-commit-detail-body")
+                    .w_full()
+                    .max_h(px(120.0))
+                    .overflow_y_scroll()
+                    .gap_0p5()
+                    .children(body.lines().enumerate().map(|(ix, line)| {
+                        Label::new(line.to_string())
+                            .id(("v1-commit-detail-body-line", ix))
+                            .w_full()
+                            .text_xs()
+                            .text_color(muted)
+                            .whitespace_normal()
+                    })),
+            );
+        }
+        Some(banner.into_any_element())
+    }
 }
 
 /// One local file diff. Runs on a worker: it spawns several Git processes.
@@ -782,6 +965,18 @@ fn load_local_diff(
     repo.file_diff(path, orig_path, staged)
         .map(Some)
         .map_err(|error| tr_args("无法读取改动：{error}", &[("error", error.to_string())]))
+}
+
+/// One local commit's metadata and patch. Runs on a worker for the same reason.
+fn load_local_commit(root: &std::path::Path, revision: &str) -> Result<CommitDetail, String> {
+    let repo = GitRepo::new(root).map_err(|error| {
+        tr_args(
+            "无法打开 Git 仓库：{error}",
+            &[("error", error.to_string())],
+        )
+    })?;
+    repo.commit_detail(revision)
+        .map_err(|error| tr_args("无法读取提交：{error}", &[("error", error.to_string())]))
 }
 
 fn comparison_read_error(path: &str, error: impl std::fmt::Display) -> String {
@@ -814,6 +1009,32 @@ fn load_local_comparison(
         left.as_deref(),
         right.as_deref(),
         left_truncated || right_truncated,
+    )))
+}
+
+async fn load_remote_commit(backend: Backend, revision: String) -> Result<DiffDocument, String> {
+    let remote = backend
+        .remote()
+        .cloned()
+        .ok_or_else(|| tr("远程 diff 缺少 SFTP 后端").to_string())?;
+    let command =
+        cob_gitcmd::show_commit(remote.root(), &revision).map_err(|error| error.to_string())?;
+    let command = remote_git_shell(&command);
+    let output = exec_remote_git(
+        remote.control(),
+        &command,
+        REMOTE_GIT_TIMEOUT,
+        REMOTE_DIFF_LIMIT,
+    )
+    .await?;
+    if output.exit_status != Some(0) {
+        return Err(remote_git_failure(&output));
+    }
+    if output.truncated || output.stdout.len() >= REMOTE_DIFF_LIMIT {
+        return Ok(DiffDocument::Truncated);
+    }
+    Ok(commit_document(cob_git::parse_commit_detail(
+        &output.stdout_text(),
     )))
 }
 
@@ -1157,6 +1378,9 @@ impl Render for DiffPane {
                 this.open_find(window, cx);
             }));
 
+        if let Some(banner) = self.commit_banner(cx) {
+            body = body.child(banner);
+        }
         body = body.child(self.mode_toolbar(cx));
         if self.find_open {
             body = body.child(self.find_bar(cx));
@@ -1184,32 +1408,33 @@ impl Render for DiffPane {
                 .size_full()
                 .into_any_element()
         } else if self.empty {
-            let (title, description) = if self.is_comparison() {
-                (tr("两个文件内容一致"), tr("选中的两个文件没有差异"))
+            let header = if self.is_commit() {
+                EmptyHeader::new().title(EmptyTitle::new().child(tr("这个提交没有可显示的改动")))
             } else {
-                (
-                    tr("这个文件没有可显示的改动"),
-                    tr("工作区与暂存区的这一侧内容一致"),
-                )
+                let (title, description) = if self.is_comparison() {
+                    (tr("两个文件内容一致"), tr("选中的两个文件没有差异"))
+                } else {
+                    (
+                        tr("这个文件没有可显示的改动"),
+                        tr("工作区与暂存区的这一侧内容一致"),
+                    )
+                };
+                EmptyHeader::new()
+                    .title(EmptyTitle::new().child(title))
+                    .description(EmptyDescription::new().child(description))
             };
-            Empty::new()
-                .size_full()
-                .header(
-                    EmptyHeader::new()
-                        .title(EmptyTitle::new().child(title))
-                        .description(EmptyDescription::new().child(description)),
-                )
-                .into_any_element()
+            Empty::new().size_full().header(header).into_any_element()
         } else if self.error.is_none() {
+            let loading = if self.is_commit() {
+                tr("正在读取提交…")
+            } else {
+                tr("正在读取 diff…")
+            };
             v_flex()
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .child(
-                    Label::new(tr("正在读取 diff…"))
-                        .text_sm()
-                        .text_color(warning),
-                )
+                .child(Label::new(loading).text_sm().text_color(warning))
                 .into_any_element()
         } else {
             div().flex_1().into_any_element()
@@ -1599,5 +1824,46 @@ mod tests {
         assert!(matches!(diff_document(Some(added)), DiffDocument::Patch(_)));
         let binary = FileDiff::build("a.bin", "a.bin", false, Some(b"a\0b"), Some(b"a\0c"), false);
         assert_eq!(diff_document(Some(binary)), DiffDocument::Binary);
+    }
+
+    #[test]
+    fn local_commit_document_carries_header_and_multi_file_patch() {
+        let root = tempfile::tempdir().unwrap();
+        git(root.path(), &["init", "--quiet"]);
+        git(root.path(), &["config", "user.name", "CobDeck Test"]);
+        git(
+            root.path(),
+            &["config", "user.email", "test@cobdeck.invalid"],
+        );
+        fs::write(root.path().join("a.txt"), "one\n").unwrap();
+        git(root.path(), &["add", "."]);
+        git(root.path(), &["commit", "--quiet", "-m", "baseline"]);
+
+        fs::write(root.path().join("a.txt"), "two\n").unwrap();
+        fs::write(root.path().join("a.bin"), b"\x00\x01").unwrap();
+        git(root.path(), &["add", "."]);
+        git(
+            root.path(),
+            &["commit", "--quiet", "-m", "change both\n\nbody line"],
+        );
+
+        let detail = load_local_commit(root.path(), "HEAD").unwrap();
+        assert_eq!(detail.message, "change both\n\nbody line");
+        let document = commit_document(detail);
+        let DiffDocument::Commit { header, patch } = &document else {
+            panic!("commit loads as a commit document");
+        };
+        assert_eq!(header.author, "CobDeck Test <test@cobdeck.invalid>");
+        assert!(!header.date.is_empty());
+        let files = DiffFile::parse(patch).unwrap();
+        assert!(files.iter().any(|file| file.path().as_ref() == "a.txt"));
+        assert!(files.iter().any(|file| file.path().as_ref() == "a.bin"));
+
+        git(
+            root.path(),
+            &["commit", "--quiet", "--allow-empty", "-m", "empty"],
+        );
+        let empty = commit_document(load_local_commit(root.path(), "HEAD").unwrap());
+        assert!(matches!(empty, DiffDocument::Commit { patch, .. } if patch.is_empty()));
     }
 }

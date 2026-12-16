@@ -53,6 +53,21 @@ _version: 2
 "没有提交":
   en: "No commits"
   zh-CN: "没有提交"
+"提交 {hash}":
+  en: "Commit {hash}"
+  zh-CN: "提交 {hash}"
+"正在读取提交…":
+  en: "Reading commit…"
+  zh-CN: "正在读取提交…"
+"无法读取提交：{error}":
+  en: "Cannot read commit: {error}"
+  zh-CN: "无法读取提交：{error}"
+"提交内容过大，已跳过 diff 显示":
+  en: "Commit is too large; diff display skipped"
+  zh-CN: "提交内容过大，已跳过 diff 显示"
+"这个提交没有可显示的改动":
+  en: "This commit has no changes to show"
+  zh-CN: "这个提交没有可显示的改动"
 "暂存文件":
   en: "Stage file"
   zh-CN: "暂存文件"

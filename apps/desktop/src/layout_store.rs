@@ -47,6 +47,9 @@ pub struct PaneRecord {
     /// diff. `orig_path` is the left side and `path` is the right side.
     #[serde(default, skip_serializing_if = "is_false")]
     pub comparison: bool,
+    /// Diff tabs that show one commit (`git show`) instead of a file diff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     /// A local file opened outside the workspace. Its backend is restored at
     /// the file's parent instead of the workspace root.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -67,6 +70,7 @@ impl PaneRecord {
             staged: None,
             orig_path: None,
             comparison: false,
+            commit: None,
             external: false,
             show_line_timestamps: false,
         }
@@ -86,6 +90,7 @@ impl PaneRecord {
             staged: None,
             orig_path: None,
             comparison: false,
+            commit: None,
             external: false,
             show_line_timestamps: false,
         }
@@ -100,6 +105,7 @@ impl PaneRecord {
             staged: None,
             orig_path: None,
             comparison: false,
+            commit: None,
             external: true,
             show_line_timestamps: false,
         }
@@ -119,6 +125,7 @@ impl PaneRecord {
             staged: Some(staged),
             orig_path,
             comparison: false,
+            commit: None,
             external: false,
             show_line_timestamps: false,
         }
@@ -137,6 +144,22 @@ impl PaneRecord {
             staged: None,
             orig_path: Some(left_path.into()),
             comparison: true,
+            commit: None,
+            external: false,
+            show_line_timestamps: false,
+        }
+    }
+
+    pub fn commit(title: impl Into<String>, revision: impl Into<String>) -> Self {
+        Self {
+            kind: PaneKind::Diff,
+            title: title.into(),
+            path: None,
+            cwd: None,
+            staged: None,
+            orig_path: None,
+            comparison: false,
+            commit: Some(revision.into()),
             external: false,
             show_line_timestamps: false,
         }
@@ -418,6 +441,16 @@ mod tests {
         let restored: PaneRecord = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(restored, record);
         assert!(restored.external);
+    }
+
+    #[test]
+    fn commit_records_round_trip() {
+        let record = PaneRecord::commit("提交 abc1234", "abc1234");
+        let bytes = serde_json::to_vec(&record).unwrap();
+        let restored: PaneRecord = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(restored, record);
+        assert_eq!(restored.commit.as_deref(), Some("abc1234"));
     }
 
     #[test]

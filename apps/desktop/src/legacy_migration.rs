@@ -225,6 +225,7 @@ fn map_legacy_layouts(legacy: LegacyLayoutStore) -> LayoutStore {
                     staged: None,
                     orig_path: None,
                     comparison: false,
+                    commit: None,
                     external: false,
                     show_line_timestamps: false,
                 },

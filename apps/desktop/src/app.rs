@@ -7628,12 +7628,16 @@ impl DeckApp {
             }
             match pending {
                 PendingRemotePane::Diff(record) => {
-                    let path = record.path.clone().unwrap_or_default();
-                    let orig_path = record.orig_path.clone();
-                    let staged = record.staged.unwrap_or(false);
-                    let diff = cx.new(|cx| {
-                        DiffPane::new(backend.clone(), path, orig_path, staged, window, cx)
-                    });
+                    let diff = if let Some(revision) = record.commit.clone() {
+                        cx.new(|cx| DiffPane::new_commit(backend.clone(), revision, window, cx))
+                    } else {
+                        let path = record.path.clone().unwrap_or_default();
+                        let orig_path = record.orig_path.clone();
+                        let staged = record.staged.unwrap_or(false);
+                        cx.new(|cx| {
+                            DiffPane::new(backend.clone(), path, orig_path, staged, window, cx)
+                        })
+                    };
                     let title = diff.read(cx).title();
                     if let Some(tab_id) = space.layout.pane_tab(&pane_id).map(|tab| tab.id.clone())
                     {
@@ -9123,7 +9127,9 @@ impl DeckApp {
                             }
                             PaneKind::Diff(diff) => {
                                 let diff = diff.read(cx);
-                                if let Some((left, right)) = diff.comparison() {
+                                if let Some(revision) = diff.commit_hash() {
+                                    PaneRecord::commit(diff.title().to_string(), revision)
+                                } else if let Some((left, right)) = diff.comparison() {
                                     PaneRecord::comparison(diff.title().to_string(), left, right)
                                 } else {
                                     PaneRecord::diff(
@@ -11163,6 +11169,74 @@ impl DeckApp {
                 cx,
             )
         });
+        let title = diff.read(cx).title().to_string();
+        let pane_id = self.fresh_id('p');
+        let Some(space) = self.spaces.get_mut(ws_id) else {
+            return;
+        };
+        Self::install_diff(space, pane_id.clone(), diff, window, cx);
+        if !self.place_file_tab(&ws_id, title, pane_id.clone(), PaneKindTag::Diff, cx) {
+            if let Some(space) = self.spaces.get_mut(ws_id) {
+                space.panes.remove(&pane_id);
+            }
+            return;
+        }
+        if self.active_ws == ws_id {
+            self.focus_active_tab(window, cx);
+        }
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    /// Open (or focus) the read-only detail view for one commit from the GIT
+    /// panel's commit graph.
+    pub(crate) fn open_commit(
+        &mut self,
+        ws_id: &str,
+        revision: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.spaces.contains_key(ws_id) {
+            return;
+        }
+        let existing = self.spaces.get(ws_id).and_then(|space| {
+            space.panes.iter().find_map(|(pane_id, pane)| {
+                pane.diff()
+                    .filter(|diff| diff.read(cx).commit_hash() == Some(revision))
+                    .map(|diff| (pane_id.clone(), diff.clone()))
+            })
+        });
+        if let Some((pane_id, diff)) = existing {
+            let tab_id = self
+                .spaces
+                .get(ws_id)
+                .and_then(|space| space.layout.pane_tab(&pane_id))
+                .map(|tab| tab.id.clone());
+            if let Some(tab_id) = tab_id {
+                if self.active_ws == ws_id {
+                    self.activate_pane(&tab_id, &pane_id, window, cx);
+                } else if let Some(space) = self.spaces.get_mut(ws_id) {
+                    space.layout.activate_tab(&tab_id);
+                    space.layout.set_active_pane(&tab_id, &pane_id);
+                    self.persist_layouts(cx);
+                }
+            }
+            diff.update(cx, |pane, cx| pane.load(cx));
+            return;
+        }
+
+        let Some(space) = self.spaces.get(ws_id) else {
+            return;
+        };
+        let Some(backend) = space.backend.clone() else {
+            window.push_notification(
+                Notification::info(tr("文件后端仍在连接，请稍后再打开 diff")),
+                cx,
+            );
+            return;
+        };
+        let diff = cx.new(|cx| DiffPane::new_commit(backend, revision.to_string(), window, cx));
         let title = diff.read(cx).title().to_string();
         let pane_id = self.fresh_id('p');
         let Some(space) = self.spaces.get_mut(ws_id) else {
@@ -15842,6 +15916,12 @@ fn master_record_restore(
                     .insert(pane_id.to_string(), PendingRemotePane::Comparison(record));
                 return;
             }
+            PersistedPaneKind::Diff if record.commit.is_some() => {
+                space
+                    .pending_remote_panes
+                    .insert(pane_id.to_string(), PendingRemotePane::Diff(record));
+                return;
+            }
             PersistedPaneKind::Diff if record.path.is_some() => {
                 space
                     .pending_remote_panes
@@ -15881,6 +15961,15 @@ fn master_record_restore(
     {
         let diff =
             cx.new(|cx| DiffPane::new_comparison(backend, left_path, right_path, window, cx));
+        DeckApp::install_diff(space, pane_id.to_string(), diff, window, cx);
+        return;
+    }
+
+    if record.kind == PersistedPaneKind::Diff
+        && let Some(revision) = record.commit.clone()
+        && let Some(backend) = space.backend.clone()
+    {
+        let diff = cx.new(|cx| DiffPane::new_commit(backend, revision, window, cx));
         DeckApp::install_diff(space, pane_id.to_string(), diff, window, cx);
         return;
     }

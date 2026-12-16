@@ -455,6 +455,8 @@ fn reconcile_git_selection(
 struct GitCommitList {
     commits: Vec<GitToolCommit>,
     selected: Option<IndexPath>,
+    owner: Option<WeakEntity<DeckApp>>,
+    ws_id: String,
 }
 
 impl GitCommitList {
@@ -483,6 +485,7 @@ impl ListDelegate for GitCommitList {
             ListItem::new(ix)
                 .h(px(30.0))
                 .px_3()
+                .cursor_pointer()
                 .child(
                     h_flex()
                         .w_full()
@@ -526,6 +529,29 @@ impl ListDelegate for GitCommitList {
     ) {
         self.selected = ix;
         cx.notify();
+    }
+
+    fn confirm(
+        &mut self,
+        _secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) {
+        let Some(ix) = self.selected else {
+            return;
+        };
+        let Some(commit) = self.commits.get(ix.row).cloned() else {
+            return;
+        };
+        let Some(owner) = self.owner.clone() else {
+            return;
+        };
+        let ws_id = self.ws_id.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = owner.update(cx, |this, cx| {
+                this.open_commit(&ws_id, &commit.hash, window, cx);
+            });
+        });
     }
 
     fn render_empty(
@@ -953,8 +979,18 @@ impl ToolPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let git_commits = matches!(kind, ToolKind::Git)
-            .then(|| cx.new(|cx| ListState::new(GitCommitList::default(), window, cx)));
+        let git_commits = matches!(kind, ToolKind::Git).then(|| {
+            cx.new(|cx| {
+                ListState::new(
+                    GitCommitList {
+                        owner: Some(owner.clone()),
+                        ..GitCommitList::default()
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
         Self {
             owner,
             kind,
@@ -992,8 +1028,11 @@ impl ToolPanel {
     pub fn set_git(&mut self, data: GitToolData, cx: &mut Context<Self>) {
         if let Some(list) = &self.git_commits {
             let commits = data.commits.clone();
+            let ws_id = data.ws_id.clone();
             list.update(cx, |list, cx| {
-                list.delegate_mut().set_commits(commits);
+                let delegate = list.delegate_mut();
+                delegate.set_commits(commits);
+                delegate.ws_id = ws_id;
                 cx.notify();
             });
         }
@@ -1015,7 +1054,9 @@ impl ToolPanel {
         self.search_context = None;
         if let Some(list) = &self.git_commits {
             list.update(cx, |list, cx| {
-                list.delegate_mut().set_commits(Vec::new());
+                let delegate = list.delegate_mut();
+                delegate.set_commits(Vec::new());
+                delegate.ws_id.clear();
                 cx.notify();
             });
         }
