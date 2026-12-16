@@ -1259,8 +1259,8 @@ fn pane_dock_key(host_id: &str, workspace_id: &str, tab_id: &str) -> String {
 #[cfg(test)]
 mod sidebar_session_tests {
     use super::{
-        HostConnection, IconName, SIDEBAR_GROUP_INDENT, SIDEBAR_HOST_INDENT,
-        host_children_visible, host_sidebar_collapsible, sidebar_session_label,
+        HostConnection, IconName, SIDEBAR_GROUP_INDENT, SIDEBAR_HOST_INDENT, host_children_visible,
+        host_sidebar_collapsible, sidebar_row_indent, sidebar_session_label,
         sidebar_session_visible, sidebar_shows_terminals, sidebar_tree_indent,
         workspace_sidebar_icon,
     };
@@ -1366,6 +1366,19 @@ mod sidebar_session_tests {
         assert_eq!(sidebar_tree_indent(true, false), SIDEBAR_HOST_INDENT);
         assert_eq!(
             sidebar_tree_indent(true, true),
+            SIDEBAR_HOST_INDENT + SIDEBAR_GROUP_INDENT
+        );
+    }
+
+    #[test]
+    fn collapse_drops_tree_indentation_so_every_rail_icon_centers() {
+        assert_eq!(sidebar_row_indent(true, false, false), 0.0);
+        assert_eq!(sidebar_row_indent(true, true, false), 0.0);
+        assert_eq!(sidebar_row_indent(true, true, true), 0.0);
+        assert_eq!(sidebar_row_indent(false, false, true), SIDEBAR_GROUP_INDENT);
+        assert_eq!(sidebar_row_indent(false, true, false), SIDEBAR_HOST_INDENT);
+        assert_eq!(
+            sidebar_row_indent(false, true, true),
             SIDEBAR_HOST_INDENT + SIDEBAR_GROUP_INDENT
         );
     }
@@ -2180,6 +2193,16 @@ fn sidebar_tree_indent(nested_under_host: bool, in_group: bool) -> f32 {
     };
     let group_indent = if in_group { SIDEBAR_GROUP_INDENT } else { 0.0 };
     host_indent + group_indent
+}
+
+/// Left padding for a workspace or group row. The icon rail centers every icon
+/// like the session rows, so tree nesting applies only in the expanded list.
+fn sidebar_row_indent(collapsed: bool, nested_under_host: bool, in_group: bool) -> f32 {
+    if collapsed {
+        0.0
+    } else {
+        sidebar_tree_indent(nested_under_host, in_group)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -16535,11 +16558,11 @@ impl DeckApp {
                     let toggle_weak = weak.clone();
                     let toggle_id = id.clone();
                     let toggle_host = host.clone();
+                    let group_indent =
+                        sidebar_row_indent(self.sidebar_collapsed, nested_under_host, false);
                     let item = SidebarMenuItem::new(name)
                         .icon(group_sidebar_icon(self.sidebar_collapsed))
-                        .when(nested_under_host, |item| {
-                            item.pl(px(sidebar_tree_indent(nested_under_host, false)))
-                        })
+                        .when(group_indent > 0.0, |item| item.pl(px(group_indent)))
                         .suffix(move |_, _| {
                             h_flex()
                                 .gap_1()
@@ -16668,8 +16691,9 @@ impl DeckApp {
                     let click_id = ws_id.clone();
                     let click_host = host_id.to_string();
                     let indicator = self.background_workspace_indicator(host_id, &ws_id, cx);
+                    let indent = sidebar_row_indent(self.sidebar_collapsed, true, false);
                     let mut item = SidebarMenuItem::new(workspace.name.clone())
-                        .pl(px(sidebar_tree_indent(true, false)));
+                        .when(indent > 0.0, |item| item.pl(px(indent)));
                     if !enabled {
                         item = item.disable(true);
                     }
@@ -16725,9 +16749,10 @@ impl DeckApp {
                     let drag_label = group.name.clone();
                     let toggle_host = host_id.to_string();
                     let toggle_id = id.clone();
+                    let indent = sidebar_row_indent(self.sidebar_collapsed, true, false);
                     let item = SidebarMenuItem::new(group.name.clone())
                         .icon(group_sidebar_icon(self.sidebar_collapsed))
-                        .pl(px(sidebar_tree_indent(true, false)))
+                        .when(indent > 0.0, |item| item.pl(px(indent)))
                         .suffix(move |_, _| {
                             h_flex()
                                 .gap_1()
@@ -16768,8 +16793,9 @@ impl DeckApp {
                             let click_host = host_id.to_string();
                             let indicator =
                                 self.background_workspace_indicator(host_id, &ws_id, cx);
+                            let indent = sidebar_row_indent(self.sidebar_collapsed, true, true);
                             let mut item = SidebarMenuItem::new(workspace.name.clone())
-                                .pl(px(sidebar_tree_indent(true, true)));
+                                .when(indent > 0.0, |item| item.pl(px(indent)));
                             if !enabled {
                                 item = item.disable(true);
                             }
@@ -17085,11 +17111,10 @@ impl DeckApp {
             .and_then(|indicator| self.mark_parts(&self.workspace_marks, &id, indicator, cx));
         let weak = cx.entity().downgrade();
         let activate_id = id.clone();
+        let indent = sidebar_row_indent(self.sidebar_collapsed, nested_under_host, in_group);
         let mut item = SidebarMenuItem::new(name)
             .active(active)
-            .when(in_group || nested_under_host, |item| {
-                item.pl(px(sidebar_tree_indent(nested_under_host, in_group)))
-            });
+            .when(indent > 0.0, |item| item.pl(px(indent)));
         if !enabled {
             item = item.disable(true);
         }
