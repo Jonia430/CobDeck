@@ -270,21 +270,29 @@ impl Backend {
     pub(crate) fn find_names(
         &self,
         query: &str,
-        limit: usize,
+        options: SearchOptions,
         timeout: Duration,
     ) -> FsReply<Vec<FindHit>> {
         match self {
-            Self::Local(fs) => FsReply::Ready(fs.find_with_timeout(query, limit, timeout)),
+            Self::Local(fs) => {
+                let root = fs.root().to_path_buf();
+                let mut options = options;
+                options.timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                FsReply::Ready(
+                    cob_search::find_files_cancellable(&root, query, &options, None)
+                        .map_err(|error| FsError::Io(error.to_string())),
+                )
+            }
             Self::Remote(fs) => {
                 let remote = fs.clone();
                 let query = query.to_string();
                 let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
                 pending(async move {
-                    let options = SearchOptions {
-                        limit: 0,
-                        timeout_ms,
-                        ..SearchOptions::default()
-                    };
+                    cob_search::validate_query(&query, &options)
+                        .map_err(|error| FsError::Io(error.to_string()))?;
+                    let mut options = options;
+                    options.timeout_ms = timeout_ms;
+                    let limit = options.limit.clamp(1, 200);
                     let plan = SearchPlan::new(options, SearchMode::Names { limit });
                     let command =
                         plan.remote_command(remote.root(), &query, cob_session::posix_quote);
@@ -438,7 +446,7 @@ impl Backend {
     pub(crate) fn search_content(
         &self,
         query: &str,
-        limit: usize,
+        options: SearchOptions,
         timeout: Duration,
     ) -> FsReply<Vec<ContentFileRow>> {
         match self {
@@ -448,13 +456,10 @@ impl Backend {
             Self::Remote(fs) => {
                 let remote = fs.clone();
                 let query = query.to_string();
-                let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
                 pending(async move {
-                    let options = SearchOptions {
-                        limit,
-                        timeout_ms,
-                        ..SearchOptions::default()
-                    };
+                    cob_search::validate_query(&query, &options)
+                        .map_err(|error| FsError::Io(error.to_string()))?;
+                    let limit = options.limit.clamp(1, 20_000);
                     let plan = SearchPlan::new(options, SearchMode::Content { limit });
                     let command =
                         plan.remote_command(remote.root(), &query, cob_session::posix_quote);

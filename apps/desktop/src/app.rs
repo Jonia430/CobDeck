@@ -82,7 +82,9 @@ use crate::palette::terminal_palette;
 use crate::pane_dock::{PaneDockContent, PaneDockLab, PaneDockSeed, PaneDockSnapshot};
 use crate::prefs::{self, Prefs};
 use crate::remote::{RemoteWindow, SshFormAuth, SshFormData, expand_remote_tilde};
-use crate::search_model::{ContentFileRow, SearchMode, group_search_hits, hit_count};
+use crate::search_model::{
+    ContentFileRow, SearchMode, SearchQueryOptions, SearchToggle, group_search_hits, hit_count,
+};
 use crate::terminal_pane::{PaneEvent, TerminalPane};
 use crate::terminal_title_buttons::TerminalTitleButtonEditor;
 use crate::tool_panel::{
@@ -4144,6 +4146,20 @@ struct SearchState {
 }
 
 impl SearchState {
+    /// Start a new query with a clean result set. The panel paints this state
+    /// while the worker runs, so carrying over the previous mode's rows made a
+    /// new query briefly (or indefinitely after a failed run) show stale
+    /// results under the new query.
+    fn begin(&mut self, mode: SearchMode, query: String) {
+        self.mode = Some(mode);
+        self.query = query;
+        self.names.clear();
+        self.content.clear();
+        self.truncated = false;
+        self.timed_out = false;
+        self.error = None;
+    }
+
     fn clear(&mut self) {
         self.mode = None;
         self.query.clear();
@@ -4166,9 +4182,13 @@ enum SearchOutcome {
 /// A content search returns at most this many lines; the same cap compiles
 /// into the local walk and the remote `grep | head`.
 const CONTENT_SEARCH_LIMIT: usize = 200;
+const NAME_SEARCH_LIMIT: usize = 80;
 
-fn content_search_options() -> SearchOptions {
+fn content_search_options(toggles: SearchQueryOptions) -> SearchOptions {
     SearchOptions {
+        case_sensitive: toggles.case_sensitive,
+        whole_word: toggles.whole_word,
+        regex: toggles.regex,
         limit: CONTENT_SEARCH_LIMIT,
         timeout_ms: 3000,
         // `.gitignore` belongs to FILES/Git; SEARCH walks the actual tree.
@@ -4177,13 +4197,66 @@ fn content_search_options() -> SearchOptions {
     }
 }
 
+fn name_search_options(toggles: SearchQueryOptions) -> SearchOptions {
+    SearchOptions {
+        case_sensitive: toggles.case_sensitive,
+        whole_word: toggles.whole_word,
+        regex: toggles.regex,
+        limit: NAME_SEARCH_LIMIT,
+        timeout_ms: 800,
+        use_gitignore: false,
+        ..SearchOptions::default()
+    }
+}
+
 #[cfg(test)]
 mod search_options_tests {
-    use super::content_search_options;
+    use super::{SearchState, content_search_options, name_search_options};
+    use crate::search_model::{SearchMode, SearchQueryOptions};
 
     #[test]
     fn content_search_does_not_read_gitignore() {
-        assert!(!content_search_options().use_gitignore);
+        assert!(!content_search_options(SearchQueryOptions::default()).use_gitignore);
+        assert!(!name_search_options(SearchQueryOptions::default()).use_gitignore);
+    }
+
+    #[test]
+    fn search_box_toggles_reach_both_search_modes() {
+        let toggles = SearchQueryOptions {
+            case_sensitive: true,
+            whole_word: true,
+            regex: true,
+        };
+        for options in [
+            content_search_options(toggles),
+            name_search_options(toggles),
+        ] {
+            assert!(options.case_sensitive);
+            assert!(options.whole_word);
+            assert!(options.regex);
+        }
+    }
+
+    #[test]
+    fn beginning_a_search_drops_the_previous_result_set() {
+        let mut state = SearchState::default();
+        state.mode = Some(SearchMode::Names);
+        state.query = "old".into();
+        state.names.push(cob_fs::FindHit {
+            path: "old.txt".into(),
+            name: "old.txt".into(),
+            kind: cob_fs::EntryKind::File,
+            score: 0,
+        });
+        state.error = Some("old error".into());
+
+        state.begin(SearchMode::Content, "pvuser".into());
+
+        assert_eq!(state.mode, Some(SearchMode::Content));
+        assert_eq!(state.query, "pvuser");
+        assert!(state.names.is_empty());
+        assert!(state.content.is_empty());
+        assert!(state.error.is_none());
     }
 }
 
@@ -4995,6 +5068,7 @@ pub struct DeckApp {
     search: Entity<InputState>,
     search_generation: u64,
     search_mode: SearchMode,
+    search_options: SearchQueryOptions,
     /// Cooperative cancellation for the running local walk.
     search_cancel: Option<Cancellation>,
     /// Files copied or cut in the FILES panel.
@@ -6680,6 +6754,7 @@ impl DeckApp {
             search,
             search_generation: 0,
             search_mode: SearchMode::Names,
+            search_options: SearchQueryOptions::default(),
             search_cancel: None,
             file_clipboard: None,
             prompt: None,
@@ -10812,15 +10887,14 @@ impl DeckApp {
             return;
         };
         let mode = self.search_mode;
+        let toggles = self.search_options;
         let generation = self.next_id;
         self.next_id += 1;
         self.search_generation = generation;
         let cancel = Cancellation::new();
         self.search_cancel = Some(cancel.clone());
         if let Some(space) = self.spaces.get_mut(&ws_id) {
-            space.search.mode = Some(mode);
-            space.search.query = query.clone();
-            space.search.error = None;
+            space.search.begin(mode, query.clone());
         }
         self.refresh_tool_panels(cx);
         cx.notify();
@@ -10828,22 +10902,23 @@ impl DeckApp {
         match &backend {
             Backend::Local(fs) => {
                 let root = fs.root().to_path_buf();
-                let fs = fs.clone();
                 let query_for_task = query.clone();
                 let cancel_for_task = cancel;
+                let options = if mode == SearchMode::Names {
+                    name_search_options(toggles)
+                } else {
+                    content_search_options(toggles)
+                };
                 cx.spawn(async move |this, cx| {
                     let outcome = if mode == SearchMode::Names {
-                        let query = query_for_task.clone();
-                        let cancel = cancel_for_task.clone();
-                        let fs = fs.clone();
                         match cx
                             .background_executor()
                             .spawn(async move {
-                                fs.find_with_timeout_cancelled(
-                                    &query,
-                                    80,
-                                    Duration::from_millis(800),
-                                    &cancel,
+                                cob_search::find_files_cancellable(
+                                    &root,
+                                    &query_for_task,
+                                    &options,
+                                    Some(&cancel_for_task),
                                 )
                             })
                             .await
@@ -10852,17 +10927,14 @@ impl DeckApp {
                             Err(error) => SearchOutcome::Failed(error.to_string()),
                         }
                     } else {
-                        let query = query_for_task;
-                        let cancel = cancel_for_task;
-                        let options = content_search_options();
                         match cx
                             .background_executor()
                             .spawn(async move {
                                 cob_search::search_cancellable(
                                     &root,
-                                    &query,
+                                    &query_for_task,
                                     &options,
-                                    Some(&cancel),
+                                    Some(&cancel_for_task),
                                 )
                             })
                             .await
@@ -10883,21 +10955,24 @@ impl DeckApp {
             }
             Backend::Remote(_) => {
                 let query_for_task = query.clone();
+                let options = if mode == SearchMode::Names {
+                    name_search_options(toggles)
+                } else {
+                    content_search_options(toggles)
+                };
                 cx.spawn(async move |this, cx| {
                     let outcome = if mode == SearchMode::Names {
-                        let hits = backend
-                            .find_names(&query_for_task, 80, Duration::from_millis(800))
+                        match backend
+                            .find_names(&query_for_task, options, Duration::from_millis(800))
                             .resolve()
                             .await
-                            .unwrap_or_default();
-                        SearchOutcome::Names(hits)
+                        {
+                            Ok(hits) => SearchOutcome::Names(hits),
+                            Err(error) => SearchOutcome::Failed(error.to_string()),
+                        }
                     } else {
                         match backend
-                            .search_content(
-                                &query_for_task,
-                                CONTENT_SEARCH_LIMIT,
-                                Duration::from_secs(4),
-                            )
+                            .search_content(&query_for_task, options, Duration::from_secs(4))
                             .resolve()
                             .await
                         {
@@ -10968,6 +11043,12 @@ impl DeckApp {
         self.search.update(cx, |state, cx| {
             state.set_placeholder(placeholder, window, cx);
         });
+        self.run_search(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_search_option(&mut self, option: SearchToggle, cx: &mut Context<Self>) {
+        self.search_options.toggle(option);
         self.run_search(cx);
         cx.notify();
     }
@@ -18048,6 +18129,7 @@ impl DeckApp {
             input: self.search.clone(),
             query: space.search.query.clone(),
             mode: self.search_mode,
+            options: self.search_options,
             status: search_status(space, self.search_mode),
             error: space.search.error.clone(),
             hits: space.search.names.clone(),

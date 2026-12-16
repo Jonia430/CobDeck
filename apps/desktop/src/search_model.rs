@@ -10,11 +10,35 @@ use cob_search::SearchHit;
 use cob_search::plan::RemoteContentHit;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SearchQueryOptions {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SearchToggle {
+    CaseSensitive,
+    WholeWord,
+    Regex,
+}
+
+impl SearchQueryOptions {
+    pub(crate) fn toggle(&mut self, option: SearchToggle) {
+        match option {
+            SearchToggle::CaseSensitive => self.case_sensitive = !self.case_sensitive,
+            SearchToggle::WholeWord => self.whole_word = !self.whole_word,
+            SearchToggle::Regex => self.regex = !self.regex,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SearchMode {
-    /// Fuzzy file-name matching (`find` / the local walker).
+    /// File-name matching (`find` / the local walker).
     #[default]
     Names,
-    /// Literal content matching (`cob-search` / remote `grep`).
+    /// Content matching (`cob-search` / remote `grep`).
     Content,
 }
 
@@ -155,5 +179,30 @@ mod tests {
         assert_eq!(files[0].name(), "a.txt");
         assert_eq!(files[0].folder(), "notes");
         assert_eq!(files[0].hits[1].line, 4);
+    }
+
+    #[test]
+    fn search_box_toggles_flip_independently() {
+        let mut options = SearchQueryOptions::default();
+        options.toggle(SearchToggle::CaseSensitive);
+        options.toggle(SearchToggle::WholeWord);
+        assert_eq!(
+            options,
+            SearchQueryOptions {
+                case_sensitive: true,
+                whole_word: true,
+                regex: false,
+            }
+        );
+        options.toggle(SearchToggle::WholeWord);
+        options.toggle(SearchToggle::Regex);
+        assert_eq!(
+            options,
+            SearchQueryOptions {
+                case_sensitive: true,
+                whole_word: false,
+                regex: true,
+            }
+        );
     }
 }

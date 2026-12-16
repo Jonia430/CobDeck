@@ -154,6 +154,69 @@ pub fn search(
     search_cancellable(root, query, options, None)
 }
 
+/// Search workspace file names with the same literal/regex, case and
+/// whole-word rules as content search.
+///
+/// The local SEARCH panel uses this instead of the old case-insensitive-only
+/// walker so the three search-box toggles behave identically for file names
+/// and content. Results rank an exact filename first, then a filename prefix,
+/// a filename substring, an exact path, and finally a path substring.
+pub fn find_files_cancellable(
+    root: impl AsRef<Path>,
+    query: &str,
+    options: &SearchOptions,
+    cancel: Option<&cob_fs::Cancellation>,
+) -> Result<Vec<cob_fs::FindHit>, SearchError> {
+    let started = Instant::now();
+    let query = query.trim();
+    if query.is_empty() || cancel.is_some_and(cob_fs::Cancellation::is_cancelled) {
+        return Ok(Vec::new());
+    }
+    let root =
+        fs::canonicalize(root.as_ref()).map_err(|error| SearchError::BadRoot(error.to_string()))?;
+    let matcher = build_matcher(query, options)?;
+    let limit = if options.limit == 0 {
+        200
+    } else {
+        options.limit.min(200)
+    };
+    let timeout = std::time::Duration::from_millis(options.timeout_ms.clamp(100, 60_000));
+    let mut hits = Vec::new();
+    for entry in build_walker(&root, options).build().flatten() {
+        if cancel.is_some_and(cob_fs::Cancellation::is_cancelled) {
+            break;
+        }
+        if started.elapsed() >= timeout {
+            break;
+        }
+        let Some(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let relative = path
+            .strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(score) = file_match_score(&matcher, &name, &relative) else {
+            continue;
+        };
+        hits.push(cob_fs::FindHit {
+            path: relative,
+            name,
+            kind: cob_fs::EntryKind::File,
+            score,
+        });
+    }
+    hits.sort_by_key(|hit| hit.score);
+    hits.truncate(limit);
+    Ok(hits)
+}
+
 /// [`search`] with cooperative cancellation.
 ///
 /// The SEARCH panel flips the flag as soon as the query changes; the walker
@@ -590,6 +653,17 @@ pub fn replace_all_in_text(
     Ok(replace_with_options(text, &matcher, replacement, options))
 }
 
+/// Validate a query without running a search. Remote hosts execute `grep`
+/// via a pipeline whose final status belongs to `head`; validating locally
+/// ensures an invalid regex is reported instead of looking like zero hits.
+pub fn validate_query(query: &str, options: &SearchOptions) -> Result<(), SearchError> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(());
+    }
+    build_matcher(query, options).map(|_| ())
+}
+
 fn replace_with_options(
     text: &str,
     matcher: &Regex,
@@ -724,6 +798,29 @@ fn build_matcher(query: &str, options: &SearchOptions) -> Result<Regex, SearchEr
         .map_err(|error| SearchError::BadRegex(error.to_string()))
 }
 
+/// Rank one file path against a compiled query matcher. Matching is performed
+/// against the workspace-relative slash path, matching the remote `find` +
+/// `grep` pipeline; a hit in the final component ranks first.
+pub(crate) fn file_match_score(matcher: &Regex, name: &str, path: &str) -> Option<i32> {
+    let path_match = matcher.find(path)?;
+    let rank = if let Some(matched) = matcher.find(name) {
+        if matched.start() == 0 && matched.end() == name.len() {
+            0
+        } else if matched.start() == 0 {
+            1
+        } else {
+            2
+        }
+    } else {
+        if path_match.start() == 0 && path_match.end() == path.len() {
+            3
+        } else {
+            100
+        }
+    };
+    Some(rank * 1000 + path.len().min(999) as i32)
+}
+
 fn preview_window(line: &str, start: usize, len: usize) -> (String, usize, usize) {
     let chars: Vec<char> = line.chars().collect();
     let start_char = line[..start].chars().count();
@@ -811,6 +908,86 @@ mod tests {
         options.regex = true;
         let response = search(&root, r"h\w+", &options).unwrap();
         assert_eq!(response.hits.len(), 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn content_search_never_matches_file_names_or_unrelated_paths() {
+        let root = temp_dir("content-only");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/pvuser.py"), "unrelated\n").unwrap();
+        fs::write(
+            root.join("src/HVGPV-regressionTest-basic-precommit"),
+            "unrelated\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/notes.txt"), "let user = pvuser;\n").unwrap();
+        let options = SearchOptions {
+            use_gitignore: false,
+            ..SearchOptions::default()
+        };
+
+        let response = search(&root, "pvuser", &options).unwrap();
+
+        assert_eq!(response.hits.len(), 1);
+        assert_eq!(response.hits[0].path, "src/notes.txt");
+        assert_eq!(response.hits[0].preview, "let user = pvuser;");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn file_name_search_honors_case_whole_word_and_regex() {
+        let root = temp_dir("name-options");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/pvuser.py"), "").unwrap();
+        fs::write(root.join("src/my_pvuser_notes.txt"), "").unwrap();
+        fs::write(root.join("src/PVUSER.md"), "").unwrap();
+        fs::write(root.join("src/HVGPV-regressionTest-basic-precommit"), "").unwrap();
+
+        let options = SearchOptions {
+            limit: 20,
+            timeout_ms: 5000,
+            ..SearchOptions::default()
+        };
+        let names = |options: &SearchOptions, query: &str| {
+            find_files_cancellable(&root, query, options, None)
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.path)
+                .collect::<Vec<_>>()
+        };
+
+        let hits = names(&options, "pvuser");
+        assert!(hits.iter().any(|path| path == "src/pvuser.py"));
+        assert!(hits.iter().any(|path| path == "src/my_pvuser_notes.txt"));
+        assert!(hits.iter().any(|path| path == "src/PVUSER.md"));
+        assert!(
+            hits.iter()
+                .all(|path| !path.contains("HVGPV-regressionTest-basic-precommit"))
+        );
+
+        let options = SearchOptions {
+            whole_word: true,
+            ..options
+        };
+        let mut hits = names(&options, "pvuser");
+        hits.sort();
+        assert_eq!(hits, vec!["src/PVUSER.md", "src/pvuser.py"]);
+
+        let options = SearchOptions {
+            whole_word: false,
+            case_sensitive: true,
+            ..options
+        };
+        assert_eq!(names(&options, "PVUSER"), vec!["src/PVUSER.md"]);
+
+        let options = SearchOptions {
+            case_sensitive: false,
+            regex: true,
+            ..options
+        };
+        assert_eq!(names(&options, r"^src/pvuser\.py$"), vec!["src/pvuser.py"]);
+        assert!(validate_query("(", &options).is_err());
         let _ = fs::remove_dir_all(root);
     }
 

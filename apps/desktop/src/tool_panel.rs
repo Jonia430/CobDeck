@@ -36,7 +36,7 @@ use crate::app::{
 use crate::file_ops::{FileClipboard, FileDrag, FileDragGhost, clipboard_path, parent_of};
 use crate::i18n::{tr, tr_args};
 use crate::prefs::Prefs;
-use crate::search_model::{ContentFileRow, SearchMode};
+use crate::search_model::{ContentFileRow, SearchMode, SearchQueryOptions, SearchToggle};
 
 const GIT_GRAPH_HEIGHT: f32 = 180.0;
 
@@ -174,6 +174,7 @@ pub(crate) struct SearchToolData {
     /// a new query or mode replaces the previous result set.
     pub query: String,
     pub mode: SearchMode,
+    pub options: SearchQueryOptions,
     pub status: SharedString,
     pub error: Option<SharedString>,
     /// File-name matches, painted when `mode == Names`.
@@ -1298,6 +1299,7 @@ impl ToolPanel {
         let ws_id = data.ws_id.clone();
         let input = data.input.clone();
         let mode = data.mode;
+        let options = data.options;
 
         let mode_button = |label: SharedString, target: SearchMode, id: &'static str| {
             let weak = weak.clone();
@@ -1317,6 +1319,31 @@ impl ToolPanel {
             } else {
                 button.ghost()
             }
+        };
+
+        let option_button = |id: &'static str,
+                             icon: gpui_kit::assets::IconName,
+                             label: SharedString,
+                             active: bool,
+                             toggle: SearchToggle| {
+            let weak = weak.clone();
+            let button = Button::new(id)
+                .xsmall()
+                .icon(Icon::new(icon))
+                .tooltip(label.clone())
+                .accessibility_label(label)
+                .toggled(active);
+            let button = if active {
+                button.primary()
+            } else {
+                button.ghost()
+            };
+            button.on_click(move |_, window, cx| {
+                let weak = weak.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = weak.update(cx, |this, cx| this.toggle_search_option(toggle, cx));
+                });
+            })
         };
 
         let mut results = v_flex()
@@ -1531,18 +1558,51 @@ impl ToolPanel {
             .child(Input::new(&input))
             .child(
                 h_flex()
+                    .w_full()
                     .gap_1()
                     .items_center()
-                    .child(mode_button(
-                        SearchMode::Names.label().into(),
-                        SearchMode::Names,
-                        "v1-search-mode-names",
-                    ))
-                    .child(mode_button(
-                        SearchMode::Content.label().into(),
-                        SearchMode::Content,
-                        "v1-search-mode-content",
-                    )),
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(mode_button(
+                                SearchMode::Names.label().into(),
+                                SearchMode::Names,
+                                "v1-search-mode-names",
+                            ))
+                            .child(mode_button(
+                                SearchMode::Content.label().into(),
+                                SearchMode::Content,
+                                "v1-search-mode-content",
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .items_center()
+                            .child(option_button(
+                                "v1-search-option-case",
+                                gpui_kit::assets::IconName::CaseSensitive,
+                                tr("区分大小写").into(),
+                                options.case_sensitive,
+                                SearchToggle::CaseSensitive,
+                            ))
+                            .child(option_button(
+                                "v1-search-option-word",
+                                gpui_kit::assets::IconName::WholeWord,
+                                tr("全字匹配").into(),
+                                options.whole_word,
+                                SearchToggle::WholeWord,
+                            ))
+                            .child(option_button(
+                                "v1-search-option-regex",
+                                gpui_kit::assets::IconName::Regex,
+                                tr("使用正则表达式").into(),
+                                options.regex,
+                                SearchToggle::Regex,
+                            )),
+                    ),
             )
             .child(Label::new(data.status.clone()).text_xs().text_color(muted))
             .children(

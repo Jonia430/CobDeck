@@ -1732,3 +1732,12 @@ _version: 2
 "切换到列表视图":
   en: "Switch to list view"
   zh-CN: "切换到列表视图"
+"区分大小写":
+  en: "Match case"
+  zh-CN: "区分大小写"
+"全字匹配":
+  en: "Match whole word"
+  zh-CN: "全字匹配"
+"使用正则表达式":
+  en: "Use regular expression"
+  zh-CN: "使用正则表达式"

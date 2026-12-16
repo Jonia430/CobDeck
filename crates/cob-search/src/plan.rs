@@ -6,7 +6,6 @@
 //! disagree about what a grep line means.
 
 use crate::SearchOptions;
-use cob_fs::fuzzy_file_score;
 
 /// Separates the file-name list from the content matches in remote output.
 pub const MARKER: &str = cob_brand::FILE_SEARCH_MARKER;
@@ -143,8 +142,8 @@ impl SearchPlan {
 
     /// Server-side filename pipeline. The query is filtered before the line
     /// cap so a large repository cannot fill the first 1500 rows with unrelated
-    /// paths. Matching is fixed-string and case-insensitive, mirroring
-    /// [`cob_fs::fuzzy_file_score`].
+    /// paths. The same case, whole-word and regex toggles used by content
+    /// search also apply here.
     fn name_find_command(&self, query: &str, quote: &impl Fn(&str) -> String) -> String {
         let query = query.trim();
         let mut pruned = Vec::new();
@@ -164,8 +163,18 @@ impl SearchPlan {
                 quote(")")
             )
         };
-        let mut command = find;
-        command.push_str(&format!(" | grep -Fi -e {}", quote(query)));
+        let mut flags = if self.options.regex { "-E" } else { "-F" }.to_string();
+        if !self.options.effective_case_sensitive(query) {
+            flags.push('i');
+        }
+        if self.options.whole_word {
+            flags.push('w');
+        }
+        // `find -print` prefixes every path with `./`. Strip that prefix before
+        // matching so an anchored regex such as `^src/lib\.rs$` behaves the
+        // same locally and remotely.
+        let mut command = format!("{find} | sed 's#^\\./##'");
+        command.push_str(&format!(" | grep {flags} -e {}", quote(query)));
         command
     }
 
@@ -239,16 +248,18 @@ impl SearchPlan {
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .collect();
+        let matcher = crate::build_matcher(query.trim(), &self.options).ok()?;
         let mut ranked = Vec::new();
         for line in names.iter().take(caps.name_lines) {
-            let Some(path) = line.strip_prefix("./") else {
+            let path = line.strip_prefix("./").unwrap_or(line);
+            if path.is_empty() {
                 continue;
-            };
+            }
             if path_is_hidden(path) {
                 continue;
             }
             let name = path.rsplit('/').next().unwrap_or(path);
-            if let Some(score) = fuzzy_file_score(query, name, path) {
+            if let Some(score) = crate::file_match_score(&matcher, name, path) {
                 ranked.push((score, path.to_string(), name.to_string()));
             }
         }
@@ -523,6 +534,53 @@ mod tests {
             parsed.files[0].path,
             "lib/utils/hvg_scripts/xtest/web/xtest_net.py"
         );
+    }
+
+    #[test]
+    fn remote_name_search_uses_the_search_box_options() {
+        let options = SearchOptions {
+            case_sensitive: true,
+            whole_word: true,
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let command = plan(options.clone(), SearchMode::Names { limit: 80 }).remote_command(
+            "/srv/app",
+            r"^src/pvuser\.py$",
+            quote,
+        );
+        assert!(command.contains("sed 's#^\\./##'"), "{command}");
+        assert!(
+            command.contains(r"grep -Ew -e '^src/pvuser\.py$'"),
+            "{command}"
+        );
+        assert!(!command.contains("grep -Eiw"), "{command}");
+
+        let output = "./src/PVUSER.py\n./src/pvuser.py\n./src/my_pvuser.py\n\
+                      __COBDECK_FILE_SEARCH__\n";
+        let parsed = plan(
+            SearchOptions {
+                regex: false,
+                whole_word: true,
+                case_sensitive: true,
+                ..SearchOptions::default()
+            },
+            SearchMode::Names { limit: 80 },
+        )
+        .parse_remote(output, "pvuser", ParseCaps::default())
+        .unwrap();
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].path, "src/pvuser.py");
+
+        let parsed = plan(options, SearchMode::Names { limit: 80 })
+            .parse_remote(
+                "./src/pvuser.py\n./other/pvuser.py\n__COBDECK_FILE_SEARCH__\n",
+                r"^src/pvuser\.py$",
+                ParseCaps::default(),
+            )
+            .unwrap();
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].path, "src/pvuser.py");
     }
 
     #[test]
