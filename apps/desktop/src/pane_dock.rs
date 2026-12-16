@@ -16,8 +16,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
     AnyDrag, BasePanel, DockArea, DockAreaRenderer, DockEvent, DockLayout, DockPlacement,
     DropIndicator, DropPlaceholderBounds, InsertTarget, NodeId, PaneRef, Panel, PanelControl,
-    PanelEvent, PanelHandle, PanelId, TabGroup, TabGroupContext, TabGroupRenderer, TitleStyle,
-    panel_handle,
+    PanelEvent, PanelHandle, PanelId, TabGroupContext, TabGroupRenderer, TitleStyle, panel_handle,
 };
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{
@@ -128,6 +127,9 @@ impl PaneDockSeed {
 pub(crate) struct PaneDockSnapshot {
     pub root: Option<PaneNode>,
     pub active: Option<String>,
+    /// The layout-owned zoom target. The Dock mirrors this state; it never
+    /// keeps an independent zoom that keyboard shortcuts cannot see.
+    pub zoomed: Option<String>,
     pub seeds: Vec<PaneDockSeed>,
 }
 
@@ -139,7 +141,6 @@ struct DockPanePanel {
     content: PaneDockContent,
     focus_handle: FocusHandle,
     source: Option<NodeId>,
-    group: Option<WeakEntity<TabGroup>>,
     zoomed: bool,
     _observed: Option<Subscription>,
 }
@@ -157,7 +158,6 @@ struct PaneDockDrag {
 #[derive(Clone)]
 struct PaneMenuActions {
     owner: WeakEntity<DeckApp>,
-    group: Option<WeakEntity<TabGroup>>,
     tab_id: String,
     pane_id: String,
     title: SharedString,
@@ -168,7 +168,6 @@ impl PaneMenuActions {
     fn new(panel: &DockPanePanel, cx: &App) -> Self {
         Self {
             owner: panel.owner.clone(),
-            group: panel.group.clone(),
             tab_id: panel.tab_id.clone(),
             pane_id: panel.pane_id.clone(),
             title: panel.display_title(cx),
@@ -278,13 +277,13 @@ impl PaneMenuActions {
                 PopupMenuItem::new(tr("切换窗格缩放"))
                     .icon(IconName::Maximize2)
                     .on_click({
-                        let group = self.group.clone();
-                        move |_, window, cx| {
-                            if let Some(group) = group.as_ref() {
-                                let _ = group.update(cx, |group, cx| {
-                                    group.toggle_zoom(window, cx);
-                                });
-                            }
+                        let owner = self.owner.clone();
+                        let tab_id = self.tab_id.clone();
+                        let pane_id = self.pane_id.clone();
+                        move |_, _, cx| {
+                            let _ = owner.update(cx, |app, cx| {
+                                app.dock_pane_toggle_zoom(&tab_id, &pane_id, cx);
+                            });
                         }
                     }),
             )
@@ -591,7 +590,6 @@ impl DockPanePanel {
             content: seed.content,
             focus_handle,
             source: None,
-            group: None,
             zoomed: false,
             _observed: observed,
         }
@@ -689,10 +687,6 @@ impl BasePanel for DockPanePanel {
         self.zoomed = zoomed;
         cx.notify();
     }
-
-    fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, _: &mut Context<Self>) {
-        self.group = Some(group);
-    }
 }
 
 impl Panel for DockPanePanel {
@@ -774,7 +768,9 @@ impl Panel for DockPanePanel {
         for button in configured {
             match button {
                 TerminalTitleButton::Zoom => {
-                    let group = self.group.clone();
+                    let owner = owner.clone();
+                    let tab_id = tab_id.clone();
+                    let pane_id = pane_id.clone();
                     buttons.push(
                         Button::new(SharedString::from(format!(
                             "terminal-title-zoom-{}",
@@ -796,13 +792,11 @@ impl Panel for DockPanePanel {
                         .ghost()
                         .xsmall()
                         .tab_stop(false)
-                        .on_click(move |_, window, cx| {
+                        .on_click(move |_, _, cx| {
                             cx.stop_propagation();
-                            if let Some(group) = group.as_ref() {
-                                let _ = group.update(cx, |group, cx| {
-                                    group.toggle_zoom(window, cx);
-                                });
-                            }
+                            let _ = owner.update(cx, |app, cx| {
+                                app.dock_pane_toggle_zoom(&tab_id, &pane_id, cx);
+                            });
                         }),
                     );
                 }
@@ -1068,11 +1062,16 @@ impl PaneDockLab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let PaneDockSnapshot {
+            root,
+            active,
+            zoomed,
+            seeds,
+        } = snapshot;
         let area = cx.new(|cx| {
             DockArea::new(key, Some(1), window, cx).with_renderer(Rc::new(CobDeckDockRenderer))
         });
-        let panels = snapshot
-            .seeds
+        let panels = seeds
             .into_iter()
             .map(|seed| {
                 let pane_id = seed.pane_id.clone();
@@ -1081,7 +1080,7 @@ impl PaneDockLab {
                 (pane_id, panel)
             })
             .collect::<HashMap<_, _>>();
-        let layout = build_layout(snapshot.root.as_ref(), &panels, cx);
+        let layout = build_layout(root.as_ref(), &panels, cx);
         area.update(cx, |area, cx| area.set_center(layout, window, cx));
         let signatures = panel_signatures(&panels, cx);
         let dock_sub =
@@ -1129,13 +1128,14 @@ impl PaneDockLab {
             tab_id,
             area,
             panels,
-            source_root: snapshot.root,
-            source_active: snapshot.active,
+            source_root: root,
+            source_active: active,
             signatures,
             syncing_root: false,
             _dock_sub: dock_sub,
         };
         view.refresh_dock_state(window, cx);
+        view.sync_zoom(zoomed.as_deref(), window, cx);
         view
     }
 
@@ -1168,25 +1168,22 @@ impl PaneDockLab {
     }
 
     #[cfg(test)]
-    pub(crate) fn zoom_pane_for_test(
-        &mut self,
-        pane_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let node = self
-            .panels
-            .get(pane_id)
-            .and_then(|panel| panel.read(cx).source)
-            .expect("pane source node");
-        self.area.update(cx, |area, cx| {
-            area.set_zoomed_in(node, window, cx);
-        });
-    }
-
-    #[cfg(test)]
     pub(crate) fn is_zoomed(&self, cx: &App) -> bool {
         self.area.read(cx).is_zoomed()
+    }
+
+    /// Apply the layout-owned zoom to the Dock. `DockArea` makes repeated
+    /// requests for the same target a no-op, so every sync can reconcile
+    /// unconditionally without tracking a second zoom flag here.
+    fn sync_zoom(&mut self, zoomed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let target = zoomed
+            .and_then(|pane_id| self.panels.get(pane_id))
+            .and_then(|panel| panel.read(cx).source);
+        self.area.update(cx, |area, cx| match target {
+            Some(node) => area.set_zoomed_in(node, window, cx),
+            None if area.is_zoomed() => area.set_zoomed_out(window, cx),
+            None => {}
+        });
     }
 
     pub(crate) fn sync(
@@ -1198,8 +1195,10 @@ impl PaneDockLab {
         let PaneDockSnapshot {
             root,
             active,
+            zoomed,
             seeds,
         } = snapshot;
+        let zoomed = zoomed.as_deref();
         let live: std::collections::HashSet<&str> =
             seeds.iter().map(|seed| seed.pane_id.as_str()).collect();
         let removed_panels = self
@@ -1235,6 +1234,7 @@ impl PaneDockLab {
             self.source_root = root;
             self.source_active = active;
             self.signatures = panel_signatures(&self.panels, cx);
+            self.sync_zoom(zoomed, window, cx);
             return;
         }
 
@@ -1261,6 +1261,7 @@ impl PaneDockLab {
             self.signatures = signatures;
             self.area.update(cx, |_, cx| cx.notify());
         }
+        self.sync_zoom(zoomed, window, cx);
     }
 
     fn apply_incremental_layout_change(
@@ -1800,6 +1801,7 @@ mod tests {
                 leaf("p2"),
             )),
             active: Some(active.to_string()),
+            zoomed: None,
             seeds: vec![
                 PaneDockSeed::new(
                     "p1".to_string(),
@@ -1813,6 +1815,12 @@ mod tests {
                 ),
             ],
         }
+    }
+
+    fn zoomed_snapshot(active: &str, zoomed: &str) -> PaneDockSnapshot {
+        let mut snapshot = snapshot(active);
+        snapshot.zoomed = Some(zoomed.to_string());
+        snapshot
     }
 
     fn open_dock<'a>(
@@ -1843,12 +1851,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn activating_another_pane_clears_dock_zoom(cx: &mut TestAppContext) {
-        let (lab, cx) = open_dock(cx, snapshot("p1"));
-        cx.update(|window, cx| {
-            lab.update(cx, |lab, cx| {
-                lab.zoom_pane_for_test("p1", window, cx);
-            });
-        });
+        let (lab, cx) = open_dock(cx, zoomed_snapshot("p1", "p1"));
         assert!(cx.read(|cx| lab.read(cx).is_zoomed(cx)));
 
         cx.update(|window, cx| {
@@ -1863,22 +1866,53 @@ mod tests {
 
     #[gpui_kit::test]
     fn activating_the_zoomed_pane_keeps_dock_zoom(cx: &mut TestAppContext) {
-        let (lab, cx) = open_dock(cx, snapshot("p1"));
-        cx.update(|window, cx| {
-            lab.update(cx, |lab, cx| {
-                lab.zoom_pane_for_test("p2", window, cx);
-            });
-        });
+        let (lab, cx) = open_dock(cx, zoomed_snapshot("p1", "p2"));
         assert!(cx.read(|cx| lab.read(cx).is_zoomed(cx)));
 
         cx.update(|window, cx| {
-            lab.update(cx, |lab, cx| lab.sync(snapshot("p2"), window, cx));
+            lab.update(cx, |lab, cx| {
+                lab.sync(zoomed_snapshot("p2", "p2"), window, cx)
+            });
         });
 
         assert!(
             cx.read(|cx| lab.read(cx).is_zoomed(cx)),
             "activating the pane that is already zoomed must keep the zoom"
         );
+    }
+
+    #[gpui_kit::test]
+    fn layout_zoom_snapshot_reconciles_dock_zoom_in_both_directions(cx: &mut TestAppContext) {
+        let (lab, cx) = open_dock(cx, snapshot("p1"));
+        assert!(!cx.read(|cx| lab.read(cx).is_zoomed(cx)));
+
+        cx.update(|window, cx| {
+            lab.update(cx, |lab, cx| {
+                lab.sync(zoomed_snapshot("p1", "p1"), window, cx)
+            });
+        });
+        assert!(cx.read(|cx| lab.read(cx).is_zoomed(cx)));
+
+        cx.update(|window, cx| {
+            lab.update(cx, |lab, cx| {
+                lab.sync(zoomed_snapshot("p2", "p2"), window, cx)
+            });
+        });
+        assert!(cx.read(|cx| {
+            let area = lab.read(cx).area.read(cx);
+            area.zoomed_group().is_some_and(|group| {
+                lab.read(cx)
+                    .panels
+                    .get("p2")
+                    .and_then(|panel| panel.read(cx).source)
+                    == Some(group)
+            })
+        }));
+
+        cx.update(|window, cx| {
+            lab.update(cx, |lab, cx| lab.sync(snapshot("p2"), window, cx));
+        });
+        assert!(!cx.read(|cx| lab.read(cx).is_zoomed(cx)));
     }
 
     #[test]

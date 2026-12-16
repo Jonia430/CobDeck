@@ -15907,6 +15907,7 @@ mod session_pane_zoom_tests {
         PaneDockSnapshot {
             root: tab.root.clone(),
             active: Some(active.to_string()),
+            zoomed: tab.zoomed_pane().map(str::to_string),
             seeds,
         }
     }
@@ -15919,31 +15920,110 @@ mod session_pane_zoom_tests {
         });
     }
 
-    fn install_zoomed_dock(
+    fn install_dock(
         shell: &mut TestShell<'_>,
         workspace_id: &str,
         tab_id: &str,
         snapshot: PaneDockSnapshot,
-        zoomed_pane: &str,
     ) -> String {
         let key = pane_dock_key("local", workspace_id, tab_id);
         let dock_key = key.clone();
         let tab_id = tab_id.to_string();
-        let zoomed_pane = zoomed_pane.to_string();
         shell.cx.update(|window, cx| {
             shell.app.update(cx, |app, cx| {
                 let owner = cx.entity().downgrade();
                 let dock = cx.new(|cx| {
                     PaneDockLab::new(owner, dock_key.clone().into(), tab_id, snapshot, window, cx)
                 });
-                dock.update(cx, |dock, cx| {
-                    dock.zoom_pane_for_test(&zoomed_pane, window, cx);
-                });
-                assert!(dock.read(cx).is_zoomed(cx));
                 app.pane_docks.insert(dock_key, dock);
             });
         });
         key
+    }
+
+    fn install_zoomed_dock(
+        shell: &mut TestShell<'_>,
+        workspace_id: &str,
+        tab_id: &str,
+        mut snapshot: PaneDockSnapshot,
+        zoomed_pane: &str,
+    ) -> String {
+        snapshot.zoomed = Some(zoomed_pane.to_string());
+        let key = install_dock(shell, workspace_id, tab_id, snapshot);
+        shell.cx.update(|_, cx| {
+            assert!(shell.app.read(cx).pane_docks[&key].read(cx).is_zoomed(cx));
+        });
+        key
+    }
+
+    fn ctrl_key(key: &str) -> gpui_kit::Keystroke {
+        gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            key: key.to_string(),
+            key_char: None,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn pane_zoom_shortcut_reconciles_the_dock(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_id = shell.workspace_a.clone();
+        set_layout(&mut shell, &workspace_id, three_pane_layout());
+
+        // Exercise the same profile-selected binding the shell uses, including
+        // a user override of the default chord.
+        shell.cx.update(|_, cx| {
+            let mut prefs = cx.global::<Prefs>().clone();
+            prefs
+                .shortcuts
+                .insert("toggle_pane_zoom".to_string(), "Ctrl+M".to_string());
+            cx.set_global(prefs);
+        });
+
+        let key = pane_dock_key("local", &workspace_id, "tab1");
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                let _ = app.pane_dock_area(window, cx);
+            });
+        });
+        shell.cx.update(|_, cx| {
+            assert!(!shell.app.read(cx).pane_docks[&key].read(cx).is_zoomed(cx));
+        });
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                assert!(app.intercept_shortcut(&ctrl_key("m"), window, cx));
+                let _ = app.pane_dock_area(window, cx);
+                assert!(app.pane_docks[&key].read(cx).is_zoomed(cx));
+                assert_eq!(
+                    app.spaces[&workspace_id]
+                        .layout
+                        .tab("tab1")
+                        .unwrap()
+                        .zoomed_pane(),
+                    Some("a")
+                );
+            });
+        });
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                assert!(app.intercept_shortcut(&ctrl_key("m"), window, cx));
+                let _ = app.pane_dock_area(window, cx);
+                assert!(!app.pane_docks[&key].read(cx).is_zoomed(cx));
+                assert!(
+                    app.spaces[&workspace_id]
+                        .layout
+                        .tab("tab1")
+                        .unwrap()
+                        .zoomed_pane()
+                        .is_none()
+                );
+            });
+        });
     }
 
     #[gpui_kit::test]
@@ -16040,6 +16120,7 @@ mod session_pane_zoom_tests {
         let workspace_a = shell.workspace_a.clone();
         let workspace_b = shell.workspace_b.clone();
         let mut layout_a = three_pane_layout();
+        assert!(layout_a.toggle_zoom("tab1", "c"));
         layout_a.add_tab(TabLayout::new("tab2", "Tab 2", "d"));
         assert_eq!(layout_a.active_tab.as_deref(), Some("tab2"));
         set_layout(&mut shell, &workspace_a, layout_a.clone());
@@ -16081,13 +16162,15 @@ mod session_pane_zoom_tests {
         // Clicking c must still keep the zoom.
         shell.cx.update(|_, cx| {
             shell.app.update(cx, |app, _| {
-                assert!(
-                    app.spaces
-                        .get_mut(&workspace_a)
-                        .unwrap()
-                        .layout
-                        .set_active_pane("tab1", "a")
-                );
+                let tab = app
+                    .spaces
+                    .get_mut(&workspace_a)
+                    .unwrap()
+                    .layout
+                    .tab_mut("tab1")
+                    .unwrap();
+                tab.active_pane = Some("a".to_string());
+                assert_eq!(tab.zoomed_pane(), Some("c"));
             });
         });
         shell.cx.update(|window, cx| {
@@ -17527,6 +17610,7 @@ impl DeckApp {
         let tab_id = tab.id.clone();
         let root = tab.root.clone();
         let active = tab.active_pane.clone();
+        let zoomed = tab.zoomed_pane().map(str::to_string);
         let seeds = tab
             .leaves()
             .into_iter()
@@ -17559,6 +17643,7 @@ impl DeckApp {
         let snapshot = PaneDockSnapshot {
             root,
             active,
+            zoomed,
             seeds,
         };
         let key = pane_dock_key(&host_id, &active_ws, &tab_id);
@@ -17626,6 +17711,15 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         self.split_pane(tab_id, pane_id, direction, new_first, window, cx);
+    }
+
+    pub(crate) fn dock_pane_toggle_zoom(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_pane_zoom(tab_id, pane_id, cx);
     }
 
     pub(crate) fn dock_pane_layout_changed(
