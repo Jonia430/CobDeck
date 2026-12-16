@@ -808,6 +808,18 @@ _version: 2
 "显示主机全部会话":
   en: "Show all sessions on this host"
   zh-CN: "显示主机全部会话"
+"默认顺序":
+  en: "Default order"
+  zh-CN: "默认顺序"
+"优先级":
+  en: "Priority"
+  zh-CN: "优先级"
+"排序方式：默认顺序（可拖动调整），点击切换为优先级":
+  en: "Sort: Default order (drag to reorder); click to switch to Priority"
+  zh-CN: "排序方式：默认顺序（可拖动调整），点击切换为优先级"
+"排序方式：优先级（按指示灯处理优先级），点击切换为默认顺序":
+  en: "Sort: Priority (by status indicator handling priority); click to switch to Default order"
+  zh-CN: "排序方式：优先级（按指示灯处理优先级），点击切换为默认顺序"
 "标签名称":
   en: "Tab name"
   zh-CN: "标签名称"

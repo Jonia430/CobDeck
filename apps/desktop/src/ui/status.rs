@@ -1,14 +1,15 @@
 //! Pure status precedence for the sidebar and tab bar.
 //!
 //! The colour and motion of a status indicator are decided here, without a
-//! window, so the rules can be tested and every surface (workspace row and
-//! tab) speaks the same order:
+//! window, so the rules can be tested and every surface (workspace row, tab
+//! and priority-sorted session list) speaks the same order:
 //!
 //! 1. an agent waiting for approval / blocked / errored is red and steady;
 //! 2. a finished-and-unread turn is green and steady (it outranks a working
 //!    sibling because it is waiting to be read);
 //! 3. an agent working is yellow and pulses; thinking is yellow but steady;
 //! 4. a quiet agent is grey.
+//! 5. plain terminals have no indicator and sort after every Agent session.
 //!
 //! The first row that applies wins; a green finished mark never pulses.
 //! Indicators are strictly Agent status surfaces: tabs, workspace rows and
@@ -122,6 +123,37 @@ pub fn session_indicator(
     Some(Indicator { tone, motion })
 }
 
+/// Paint order for the session list's priority sort. Lower numbers come
+/// first. Working outranks thinking within the yellow band because its
+/// pulsing indicator means a turn is actively executing. Rows without an
+/// indicator (plain terminals) come last; ties keep the list's default/manual
+/// order because callers use a stable sort.
+pub fn session_priority_rank(indicator: Option<Indicator>) -> u8 {
+    match indicator {
+        Some(Indicator {
+            tone: StatusTone::Danger,
+            ..
+        }) => 0,
+        Some(Indicator {
+            tone: StatusTone::Success,
+            ..
+        }) => 1,
+        Some(Indicator {
+            tone: StatusTone::Warning,
+            motion,
+        }) if motion != StatusMotion::Steady => 2,
+        Some(Indicator {
+            tone: StatusTone::Warning,
+            ..
+        }) => 3,
+        Some(Indicator {
+            tone: StatusTone::Muted,
+            ..
+        }) => 4,
+        None => 5,
+    }
+}
+
 /// A workspace row's indicator. A workspace with no agent at all has no dot;
 /// one with an agent shows its aggregate state.
 pub fn workspace_indicator(flags: Flags) -> Option<Indicator> {
@@ -133,7 +165,8 @@ mod tests {
     use cob_agent::SessionStatus;
 
     use super::{
-        Flags, Indicator, StatusTone, session_indicator, tab_indicator, workspace_indicator,
+        Flags, Indicator, StatusTone, session_indicator, session_priority_rank, tab_indicator,
+        workspace_indicator,
     };
     use crate::ui::motion::StatusMotion;
 
@@ -263,6 +296,25 @@ mod tests {
             None
         );
         assert_eq!(session_indicator(false, SessionStatus::Exited, false), None);
+    }
+
+    #[test]
+    fn session_priority_sort_follows_the_indicator_precedence() {
+        let ranks = [
+            session_indicator(true, SessionStatus::Blocked, false),
+            session_indicator(true, SessionStatus::Idle, true),
+            session_indicator(true, SessionStatus::Working, false),
+            session_indicator(true, SessionStatus::Thinking, false),
+            session_indicator(true, SessionStatus::Idle, false),
+            None,
+        ]
+        .map(session_priority_rank);
+
+        assert_eq!(ranks, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            session_priority_rank(session_indicator(true, SessionStatus::Waiting, false)),
+            session_priority_rank(session_indicator(true, SessionStatus::Error, false))
+        );
     }
 
     #[test]

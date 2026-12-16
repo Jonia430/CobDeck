@@ -892,6 +892,33 @@ impl SidebarRowDrag {
     }
 }
 
+/// A session row is identified by both ids because pane ids are local to a
+/// workspace and can repeat on another workspace or host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionKey {
+    workspace_id: String,
+    pane_id: String,
+}
+
+impl SessionKey {
+    fn new(workspace_id: impl Into<String>, pane_id: impl Into<String>) -> Self {
+        Self {
+            workspace_id: workspace_id.into(),
+            pane_id: pane_id.into(),
+        }
+    }
+}
+
+/// How the session section orders its rows. Default keeps the stable
+/// sidebar/manual order; Priority sorts live by the status-indicator
+/// precedence, using the default order to break ties.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SessionSortMode {
+    #[default]
+    Default,
+    Priority,
+}
+
 /// A compact copy of the dragged workspace/group that follows the pointer.
 /// The insertion edge stays on the target row; this preview answers "what is
 /// moving" while the line answers "where will it land".
@@ -1107,6 +1134,98 @@ fn move_id_order(ids: &mut Vec<String>, id: &str, target_id: &str, after_target:
     let moved = ids.remove(source_index);
     ids.insert(insertion_index.min(ids.len()), moved);
     !unchanged
+}
+
+/// The workspace order for the session section. Wide scope deliberately uses
+/// the sidebar order as-is: the active workspace must not jump to the front
+/// when a session from another workspace is clicked.
+fn session_workspace_ids(
+    show_all: bool,
+    active_workspace: &str,
+    ordered_workspaces: impl IntoIterator<Item = String>,
+    hidden_workspaces: &HashSet<String>,
+) -> Vec<String> {
+    if show_all {
+        ordered_workspaces
+            .into_iter()
+            .filter(|workspace_id| !hidden_workspaces.contains(workspace_id))
+            .collect()
+    } else {
+        vec![active_workspace.to_string()]
+    }
+}
+
+/// Apply the current session sort. A manual order is applied first so it is
+/// also the stable tie-breaker for Priority mode and for rows not yet present
+/// in that order.
+fn sort_session_rows<T>(
+    rows: &mut [T],
+    mode: SessionSortMode,
+    manual_order: &[SessionKey],
+    key: impl Fn(&T) -> Option<SessionKey>,
+    priority_rank: impl Fn(&T) -> u8,
+) {
+    if !manual_order.is_empty() {
+        rows.sort_by_key(|row| {
+            key(row)
+                .and_then(|key| manual_order.iter().position(|ordered| ordered == &key))
+                .unwrap_or(usize::MAX)
+        });
+    }
+    if mode == SessionSortMode::Priority {
+        rows.sort_by_key(|row| priority_rank(row));
+    }
+}
+
+/// Move one combined session key before or after another. This is the wide
+/// session list's equivalent of [`move_id_order`].
+fn move_session_key_order(
+    keys: &mut Vec<SessionKey>,
+    source: &SessionKey,
+    target: &SessionKey,
+    after_target: bool,
+) -> bool {
+    let Some(source_index) = keys.iter().position(|candidate| candidate == source) else {
+        return false;
+    };
+    let Some(target_index) = keys.iter().position(|candidate| candidate == target) else {
+        return false;
+    };
+    if source_index == target_index {
+        return false;
+    }
+    let mut insertion_index = target_index + usize::from(after_target);
+    if source_index < insertion_index {
+        insertion_index -= 1;
+    }
+    let unchanged = insertion_index == source_index;
+    let moved = keys.remove(source_index);
+    keys.insert(insertion_index.min(keys.len()), moved);
+    !unchanged
+}
+
+/// Replace one workspace's relative positions inside the combined manual
+/// order without moving rows that belong to other workspaces.
+fn replace_workspace_session_order(
+    order: &mut Vec<SessionKey>,
+    workspace_id: &str,
+    pane_ids: &[String],
+) {
+    let mut replacements = pane_ids
+        .iter()
+        .map(|pane_id| SessionKey::new(workspace_id, pane_id));
+    let mut rebuilt = Vec::with_capacity(order.len().max(pane_ids.len()));
+    for key in order.iter() {
+        if key.workspace_id == workspace_id {
+            if let Some(replacement) = replacements.next() {
+                rebuilt.push(replacement);
+            }
+        } else {
+            rebuilt.push(key.clone());
+        }
+    }
+    rebuilt.extend(replacements);
+    *order = rebuilt;
 }
 
 /// Dragging rightwards lands after the target; dragging leftwards lands before
@@ -1410,6 +1529,7 @@ struct SidebarSections {
     collapsed: bool,
     sessions_show_all: bool,
     sessions_show_terminals: bool,
+    session_sort_mode: SessionSortMode,
     app: WeakEntity<DeckApp>,
 }
 
@@ -1473,6 +1593,17 @@ impl SessionSidebarItem {
         self.preview = preview;
         self.drag_app = Some(app);
         self
+    }
+
+    fn key(&self) -> Option<SessionKey> {
+        Some(SessionKey::new(
+            self.workspace_id.as_deref()?,
+            self.pane_id.as_deref()?,
+        ))
+    }
+
+    fn priority_rank(&self) -> u8 {
+        status::session_priority_rank(self.status_lamp.as_ref().map(|lamp| lamp.indicator))
     }
 }
 
@@ -1549,7 +1680,7 @@ impl SidebarItem for SessionSidebarItem {
                                 workspace_id: row_workspace,
                                 pane_id: row_pane,
                             },
-                        ) if workspace_id == row_workspace && pane_id != row_pane => {
+                        ) if workspace_id != row_workspace || pane_id != row_pane => {
                             Some(SidebarDropTarget::Session {
                                 workspace_id: row_workspace.clone(),
                                 pane_id: row_pane.clone(),
@@ -1603,10 +1734,11 @@ impl SidebarItem for SidebarSections {
         let collapsed = self.collapsed;
         let show_all = self.sessions_show_all;
         let show_terminals = self.sessions_show_terminals;
+        let session_sort_mode = self.session_sort_mode;
         let split_app = self.app.clone();
         let session_weak = self.app.clone();
-        let new_session_weak = self.app.clone();
-        let collapsed_session_weak = self.app.clone();
+        let sort_weak = self.app.clone();
+        let collapsed_sort_weak = self.app.clone();
         let row_app = self.app.clone();
         let blank_drop_app = self.app.clone();
         let workspace_menu = v_flex()
@@ -1632,17 +1764,12 @@ impl SidebarItem for SidebarSections {
         let session_group = SidebarGroup::<SessionSidebarItem>::new(tr("会话"))
             .collapsed(collapsed)
             .suffix(move |_, _| {
-                let weak = new_session_weak.clone();
-                Button::new("v1-add-session")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Plus)
-                    .tooltip(tr("新建终端"))
-                    .on_click(move |_, window, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.new_tab(window, cx);
-                        });
-                    })
+                session_sort_button(
+                    "v1-session-sort",
+                    session_sort_mode,
+                    false,
+                    sort_weak.clone(),
+                )
             })
             .children(self.session_rows)
             .render("v1-sidebar-sessions", window, cx)
@@ -1778,10 +1905,10 @@ impl SidebarItem for SidebarSections {
                                     v_flex()
                                         .w_full()
                                         .when(collapsed, |panel| {
-                                            let weak = collapsed_session_weak.clone();
+                                            let weak = collapsed_sort_weak.clone();
                                             panel.child(
                                                 h_flex()
-                                                    .id("v1-sidebar-collapsed-session-add")
+                                                    .id("v1-sidebar-collapsed-session-sort")
                                                     .w_full()
                                                     // Match `SidebarGroup`'s 32px
                                                     // header so the first session
@@ -1789,19 +1916,12 @@ impl SidebarItem for SidebarSections {
                                                     .h(px(SIDEBAR_GROUP_HEADER_HEIGHT))
                                                     .flex_shrink_0()
                                                     .justify_center()
-                                                    .child(
-                                                        Button::new("v1-add-session-collapsed")
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .icon(IconName::Plus)
-                                                            .tooltip(tr("新建终端"))
-                                                            .on_click(move |_, window, cx| {
-                                                                let _ =
-                                                                    weak.update(cx, |this, cx| {
-                                                                        this.new_tab(window, cx);
-                                                                    });
-                                                            }),
-                                                    ),
+                                                    .child(session_sort_button(
+                                                        "v1-session-sort-collapsed",
+                                                        session_sort_mode,
+                                                        true,
+                                                        weak,
+                                                    )),
                                             )
                                         })
                                         .child(session_group),
@@ -1809,6 +1929,48 @@ impl SidebarItem for SidebarSections {
                         ),
                     ),
             )
+    }
+}
+
+fn session_sort_button(
+    id: &'static str,
+    mode: SessionSortMode,
+    icon_only: bool,
+    app: WeakEntity<DeckApp>,
+) -> Button {
+    let priority = mode == SessionSortMode::Priority;
+    let (label, tooltip, icon) = if priority {
+        (
+            tr("优先级"),
+            tr("排序方式：优先级（按指示灯处理优先级），点击切换为默认顺序"),
+            IconName::ListSortAscending,
+        )
+    } else {
+        (
+            tr("默认顺序"),
+            tr("排序方式：默认顺序（可拖动调整），点击切换为优先级"),
+            IconName::ArrowUpDown,
+        )
+    };
+    let accessibility = tooltip.clone();
+    let button = Button::new(id)
+        .xsmall()
+        .icon(icon)
+        .tooltip(tooltip)
+        .accessibility_label(accessibility)
+        .toggled(priority)
+        .on_click(move |_, _, cx| {
+            let _ = app.update(cx, |this, cx| this.toggle_session_sort_mode(cx));
+        });
+    let button = if icon_only {
+        button
+    } else {
+        button.label(label)
+    };
+    if priority {
+        button.primary()
+    } else {
+        button.ghost()
     }
 }
 
@@ -2287,10 +2449,12 @@ impl ToolDockAnimationState {
 #[cfg(test)]
 mod tool_dock_animation_tests {
     use super::{
-        Layout, PaneKindTag, PreviewKind, SidebarDropTarget, SidebarRowTarget, SplitDirection,
-        TabLayout, ToolDockAnimationState, WorkspaceAction, insertion_after_last, move_id_order,
-        next_numbered_title, persisted_layout_without_preview_tabs, reusable_preview_tab_id,
-        sidebar_drag_prefers_after, sidebar_row_preview, tab_drop_after_target, workspace_action,
+        Layout, PaneKindTag, PreviewKind, SessionKey, SessionSortMode, SidebarDropTarget,
+        SidebarRowTarget, SplitDirection, TabLayout, ToolDockAnimationState, WorkspaceAction,
+        insertion_after_last, move_id_order, move_session_key_order, next_numbered_title,
+        persisted_layout_without_preview_tabs, replace_workspace_session_order,
+        reusable_preview_tab_id, session_workspace_ids, sidebar_drag_prefers_after,
+        sidebar_row_preview, sort_session_rows, tab_drop_after_target, workspace_action,
     };
 
     #[test]
@@ -2369,6 +2533,112 @@ mod tool_dock_animation_tests {
         assert_eq!(order, ["p1", "p2", "p3"]);
         assert!(!move_id_order(&mut order, "p1", "p2", false));
         assert!(!move_id_order(&mut order, "missing", "p2", false));
+    }
+
+    #[test]
+    fn host_wide_session_order_keeps_the_sidebar_workspace_order() {
+        let hidden = std::collections::HashSet::from(["w3".to_string()]);
+        assert_eq!(
+            session_workspace_ids(
+                true,
+                "w2",
+                ["w1", "w2", "w3"].into_iter().map(str::to_string),
+                &hidden,
+            ),
+            ["w1", "w2"]
+        );
+        assert_eq!(
+            session_workspace_ids(
+                false,
+                "w2",
+                ["w1", "w2", "w3"].into_iter().map(str::to_string),
+                &hidden,
+            ),
+            ["w2"]
+        );
+    }
+
+    #[test]
+    fn session_sort_is_stable_for_manual_and_priority_modes() {
+        #[derive(Clone)]
+        struct Row {
+            key: SessionKey,
+            priority: u8,
+        }
+        let row = |workspace_id: &str, pane_id: &str, priority: u8| Row {
+            key: SessionKey::new(workspace_id, pane_id),
+            priority,
+        };
+        let a1 = row("w1", "a1", 4);
+        let a2 = row("w1", "a2", 0);
+        let b1 = row("w2", "b1", 0);
+        let manual = vec![a2.key.clone(), a1.key.clone(), b1.key.clone()];
+        let mut rows = vec![a1.clone(), a2.clone(), b1.clone()];
+
+        sort_session_rows(
+            &mut rows,
+            SessionSortMode::Default,
+            &manual,
+            |row| Some(row.key.clone()),
+            |row| row.priority,
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.key.workspace_id.as_str(), row.key.pane_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("w1", "a2"), ("w1", "a1"), ("w2", "b1")]
+        );
+
+        sort_session_rows(
+            &mut rows,
+            SessionSortMode::Priority,
+            &manual,
+            |row| Some(row.key.clone()),
+            |row| row.priority,
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.key.workspace_id.as_str(), row.key.pane_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("w1", "a2"), ("w2", "b1"), ("w1", "a1")]
+        );
+    }
+
+    #[test]
+    fn combined_session_order_moves_keys_across_workspaces() {
+        let key = SessionKey::new;
+        let mut order = vec![
+            key("w1", "a"),
+            key("w2", "b"),
+            key("w1", "c"),
+            key("w2", "d"),
+        ];
+        assert!(move_session_key_order(
+            &mut order,
+            &key("w1", "a"),
+            &key("w2", "b"),
+            true
+        ));
+        assert_eq!(
+            order,
+            [
+                key("w2", "b"),
+                key("w1", "a"),
+                key("w1", "c"),
+                key("w2", "d")
+            ]
+        );
+
+        replace_workspace_session_order(&mut order, "w1", &["c".into(), "a".into()]);
+        assert_eq!(
+            order,
+            [
+                key("w2", "b"),
+                key("w1", "c"),
+                key("w1", "a"),
+                key("w2", "d")
+            ]
+        );
     }
 
     #[test]
@@ -4849,6 +5119,9 @@ struct HostState {
     layouts_path: PathBuf,
     workspaces_baseline: WorkspaceSet,
     hidden_workspaces: HashSet<String>,
+    /// Combined default-view order after a manual drag in the host-wide
+    /// session list. Runtime-only, but follows the host across host switches.
+    session_manual_order: Vec<SessionKey>,
     removed_layouts: Vec<String>,
     /// A connection that opened this host but has not filled its first pane.
     pending_session: Option<SshSession>,
@@ -4875,6 +5148,7 @@ impl HostState {
             workspaces_path,
             layouts_path,
             hidden_workspaces: HashSet::new(),
+            session_manual_order: Vec::new(),
             removed_layouts: Vec::new(),
             pending_session: None,
         }
@@ -4893,6 +5167,7 @@ impl HostState {
             layouts_path: std::mem::take(&mut app.layouts_path),
             workspaces_baseline: std::mem::take(&mut app.workspaces_baseline),
             hidden_workspaces: std::mem::take(&mut app.hidden_workspaces),
+            session_manual_order: std::mem::take(&mut app.session_manual_order),
             removed_layouts: std::mem::take(&mut app.removed_layouts),
             pending_session: app.pending_session.take(),
         }
@@ -4911,6 +5186,7 @@ impl HostState {
         app.layouts_path = self.layouts_path;
         app.workspaces_baseline = self.workspaces_baseline;
         app.hidden_workspaces = self.hidden_workspaces;
+        app.session_manual_order = self.session_manual_order;
         app.removed_layouts = self.removed_layouts;
         app.pending_session = self.pending_session;
     }
@@ -5062,6 +5338,12 @@ pub struct DeckApp {
     /// Runtime-only type filter for the session section. It is independent of
     /// the workspace scope above, so the host-wide view can include terminals.
     sessions_show_terminals: bool,
+    /// Current session-section ordering. Default keeps a stable, manually
+    /// adjustable order; Priority sorts by indicator precedence.
+    session_sort_mode: SessionSortMode,
+    /// Combined manual order for this host, populated only after a drag in the
+    /// host-wide session list.
+    session_manual_order: Vec<SessionKey>,
     sidebar_collapsed: bool,
     sidebar_drop_target: Option<SidebarDropTarget>,
     sidebar_width: f32,
@@ -6589,6 +6871,7 @@ impl DeckApp {
             layouts_path,
             workspaces_baseline: _,
             hidden_workspaces,
+            session_manual_order,
             removed_layouts,
             pending_session,
         } = state;
@@ -6609,6 +6892,7 @@ impl DeckApp {
         app.active_ws = active_ws.clone();
         app.spaces = spaces;
         app.hidden_workspaces = hidden_workspaces;
+        app.session_manual_order = session_manual_order;
         app.removed_layouts = removed_layouts;
         app.pending_session = pending_session;
         for (id, space) in app.spaces.iter_mut() {
@@ -6748,6 +7032,8 @@ impl DeckApp {
             session_marks: HashMap::new(),
             sessions_show_all: false,
             sessions_show_terminals: false,
+            session_sort_mode: SessionSortMode::Default,
+            session_manual_order: Vec::new(),
             sidebar_collapsed: false,
             sidebar_drop_target: None,
             sidebar_width: layouts.sidebar.width,
@@ -7686,31 +7972,119 @@ impl DeckApp {
         )
     }
 
-    /// Reorder one workspace's session rows without moving panes in the
-    /// terminal split layout. The pane ids are persisted on the workspace, so
-    /// the order survives workspace switches and restarts.
+    fn toggle_session_sort_mode(&mut self, cx: &mut Context<Self>) {
+        self.session_sort_mode = match self.session_sort_mode {
+            SessionSortMode::Default => SessionSortMode::Priority,
+            SessionSortMode::Priority => SessionSortMode::Default,
+        };
+        self.sidebar_drop_target = None;
+        cx.notify();
+    }
+
+    /// Keep each workspace's persisted relative order in step with a manual
+    /// drag across the combined host-wide list.
+    fn sync_workspace_session_orders(&mut self, keys: &[SessionKey]) -> bool {
+        let workspace_ids: Vec<String> = self
+            .workspaces
+            .workspaces()
+            .iter()
+            .map(|workspace| workspace.id.clone())
+            .collect();
+        let mut changed = false;
+        for workspace_id in workspace_ids {
+            let Some(old_order) = self
+                .workspaces
+                .get(&workspace_id)
+                .map(|workspace| workspace.session_order().to_vec())
+            else {
+                continue;
+            };
+            let mut next: Vec<String> = keys
+                .iter()
+                .filter(|key| key.workspace_id == workspace_id)
+                .map(|key| key.pane_id.clone())
+                .collect();
+            for pane_id in &old_order {
+                if !next.contains(pane_id) {
+                    next.push(pane_id.clone());
+                }
+            }
+            if next != old_order {
+                self.workspaces.set_session_order(&workspace_id, next);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Reorder session rows without moving panes in the terminal split layout.
+    /// In the host-wide view rows from different workspaces share one stable
+    /// manual order; in the single-workspace view the workspace's persisted
+    /// order is updated as before.
     fn move_sidebar_session(
         &mut self,
         workspace_id: &str,
         pane_id: &str,
+        target_workspace_id: &str,
         target_pane_id: &str,
         after_target: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mut ids: Vec<String> = self
-            .session_sidebar_rows(cx)
-            .into_iter()
-            .filter(|item| item.workspace_id.as_deref() == Some(workspace_id))
-            .filter_map(|item| item.pane_id)
-            .collect();
-        if !move_id_order(&mut ids, pane_id, target_pane_id, after_target) {
+        if self.session_sort_mode == SessionSortMode::Priority {
             return false;
         }
-        self.update_workspaces_on_host(
+        let rows = self.session_sidebar_rows_for_mode(SessionSortMode::Default, cx);
+        let mut keys: Vec<SessionKey> = rows.iter().filter_map(SessionSidebarItem::key).collect();
+        let source = SessionKey::new(workspace_id, pane_id);
+        let target = SessionKey::new(target_workspace_id, target_pane_id);
+        if !move_session_key_order(&mut keys, &source, &target, after_target) {
+            return false;
+        }
+
+        if self.sessions_show_all {
+            let mut manual = keys.clone();
+            for previous in &self.session_manual_order {
+                if !manual.contains(previous) {
+                    manual.push(previous.clone());
+                }
+            }
+            let changed = self.sync_workspace_session_orders(&keys);
+            self.session_manual_order = manual;
+            if changed {
+                self.save_workspaces();
+            }
+            cx.notify();
+            return true;
+        }
+
+        let Some(old_order) = self
+            .workspaces
+            .get(workspace_id)
+            .map(|workspace| workspace.session_order().to_vec())
+        else {
+            return false;
+        };
+        let mut next: Vec<String> = keys
+            .iter()
+            .filter(|key| key.workspace_id == workspace_id)
+            .map(|key| key.pane_id.clone())
+            .collect();
+        for pane_id in old_order {
+            if !next.contains(&pane_id) {
+                next.push(pane_id);
+            }
+        }
+        let next_for_workspace = next.clone();
+        let changed = self.update_workspaces_on_host(
             None,
-            |workspaces| workspaces.set_session_order(workspace_id, ids),
+            |workspaces| workspaces.set_session_order(workspace_id, next_for_workspace),
             cx,
-        )
+        );
+        if changed && !self.session_manual_order.is_empty() {
+            replace_workspace_session_order(&mut self.session_manual_order, workspace_id, &next);
+            cx.notify();
+        }
+        changed
     }
 
     fn move_group_on_host(
@@ -7813,8 +8187,8 @@ impl DeckApp {
                     workspace_id: target_workspace,
                     pane_id: target_pane,
                 },
-            ) if workspace_id == target_workspace => {
-                let sessions = self.session_sidebar_rows(cx);
+            ) => {
+                let sessions = self.session_sidebar_rows_for_mode(SessionSortMode::Default, cx);
                 let source = sessions.iter().position(|item| {
                     item.workspace_id.as_ref() == Some(workspace_id)
                         && item.pane_id.as_ref() == Some(pane_id)
@@ -7890,18 +8264,27 @@ impl DeckApp {
                     workspace_id: target_workspace,
                     pane_id: target_pane,
                 },
-            ) if workspace_id == target_workspace => {
+            ) => {
                 let after_target = match preview {
                     Some(SidebarDropTarget::Session {
                         workspace_id: preview_workspace,
                         pane_id: preview_pane,
                         after_target,
-                    }) if &preview_workspace == workspace_id && &preview_pane == target_pane => {
+                    }) if &preview_workspace == target_workspace
+                        && &preview_pane == target_pane =>
+                    {
                         after_target
                     }
                     _ => self.fallback_sidebar_drop_after(drag, target, cx),
                 };
-                self.move_sidebar_session(workspace_id, pane_id, target_pane, after_target, cx);
+                self.move_sidebar_session(
+                    workspace_id,
+                    pane_id,
+                    target_workspace,
+                    target_pane,
+                    after_target,
+                    cx,
+                );
             }
             _ => {}
         }
@@ -16926,22 +17309,23 @@ impl DeckApp {
     /// workspace on this host when the session-area menu widens the scope.
     /// Plain terminals stay hidden until their workspace opts in, matching 0.1.
     fn session_sidebar_rows(&self, cx: &mut Context<Self>) -> Vec<SessionSidebarItem> {
-        let workspace_ids: Vec<String> = if self.sessions_show_all {
-            let mut ids = vec![self.active_ws.clone()];
-            ids.extend(
-                self.workspaces
-                    .workspaces()
-                    .iter()
-                    .filter(|workspace| {
-                        workspace.id != self.active_ws
-                            && !self.hidden_workspaces.contains(&workspace.id)
-                    })
-                    .map(|workspace| workspace.id.clone()),
-            );
-            ids
-        } else {
-            vec![self.active_ws.clone()]
-        };
+        self.session_sidebar_rows_for_mode(self.session_sort_mode, cx)
+    }
+
+    fn session_sidebar_rows_for_mode(
+        &self,
+        sort_mode: SessionSortMode,
+        cx: &mut Context<Self>,
+    ) -> Vec<SessionSidebarItem> {
+        let workspace_ids = session_workspace_ids(
+            self.sessions_show_all,
+            &self.active_ws,
+            self.workspaces
+                .workspaces()
+                .iter()
+                .map(|workspace| workspace.id.clone()),
+            &self.hidden_workspaces,
+        );
         let mut rows = Vec::new();
         let mut has_terminal_panes = false;
         for workspace_id in workspace_ids {
@@ -16955,6 +17339,7 @@ impl DeckApp {
                 continue;
             };
             let active_tab = space.layout.active_tab.as_deref();
+            let workspace_row_start = rows.len();
             for (tab_index, tab) in space.layout.tabs.iter().enumerate() {
                 for pane_id in tab.leaves() {
                     let Some(terminal) = space
@@ -17059,7 +17444,7 @@ impl DeckApp {
                         indicator,
                         mark,
                     );
-                    if !self.sessions_show_all && active_workspace {
+                    if sort_mode == SessionSortMode::Default {
                         let target = SidebarRowTarget::Session {
                             workspace_id: workspace_id.clone(),
                             pane_id: owned_pane_id.clone(),
@@ -17079,21 +17464,28 @@ impl DeckApp {
                     rows.push(session_item);
                 }
             }
+
+            let session_order = workspace.session_order();
+            if !session_order.is_empty() {
+                rows[workspace_row_start..].sort_by_key(|item| {
+                    item.pane_id
+                        .as_ref()
+                        .and_then(|pane_id| session_order.iter().position(|id| id == pane_id))
+                        .unwrap_or(usize::MAX)
+                });
+            }
         }
+        sort_session_rows(
+            &mut rows,
+            sort_mode,
+            &self.session_manual_order,
+            SessionSidebarItem::key,
+            SessionSidebarItem::priority_rank,
+        );
         if rows.is_empty() && !has_terminal_panes {
             rows.push(SessionSidebarItem::placeholder(
                 SidebarMenuItem::new(tr("暂无会话")).disable(true),
             ));
-        } else if !self.sessions_show_all
-            && let Some(workspace) = self.workspaces.get(&self.active_ws)
-        {
-            let session_order = workspace.session_order();
-            rows.sort_by_key(|item| {
-                item.pane_id
-                    .as_ref()
-                    .and_then(|pane_id| session_order.iter().position(|id| id == pane_id))
-                    .unwrap_or(usize::MAX)
-            });
         }
         rows
     }
@@ -17164,6 +17556,7 @@ impl DeckApp {
                         collapsed: self.sidebar_collapsed,
                         sessions_show_all: self.sessions_show_all,
                         sessions_show_terminals: self.sessions_show_terminals,
+                        session_sort_mode: self.session_sort_mode,
                         app: section_app,
                     }),
             )
