@@ -1697,6 +1697,28 @@ fn style_workspace_sidebar_item(
     }
 }
 
+/// Append a steady status dot to a background host's workspace row. The
+/// shared `workspace_marks` entities are keyed only within the active host, so
+/// background rows paint the same indicator directly.
+fn with_background_status_dot(
+    item: SidebarMenuItem,
+    indicator: Indicator,
+    cx: &mut App,
+) -> SidebarMenuItem {
+    let color = indicator_color(cx, indicator.tone);
+    let outline = cx.theme().background;
+    item.suffix(move |_, _| {
+        div()
+            .size(px(STATUS_MARK_DIAMETER))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(color)
+            .border_1()
+            .border_color(outline)
+            .into_any_element()
+    })
+}
+
 fn render_sidebar_item(
     item: SidebarMenuItem,
     id: ElementId,
@@ -13857,6 +13879,18 @@ impl DeckApp {
         status::workspace_indicator(self.indicator_for(space.panes.values(), cx))
     }
 
+    /// The indicator of one workspace on a background host. Its live panes
+    /// live in the host's slot rather than the flat active-host `spaces`.
+    fn background_workspace_indicator(
+        &self,
+        host_id: &str,
+        workspace_id: &str,
+        cx: &App,
+    ) -> Option<Indicator> {
+        let space = self.hosts.get(host_id)?.state.spaces.get(workspace_id)?;
+        self.space_indicator(space, cx)
+    }
+
     fn tab_indicator_for(&self, space: &Space, tab: &TabLayout, cx: &App) -> Option<Indicator> {
         status::tab_indicator(
             self.indicator_for(
@@ -15833,12 +15867,16 @@ impl DeckApp {
                     let drag_label = workspace.name.clone();
                     let click_id = ws_id.clone();
                     let click_host = host_id.to_string();
+                    let indicator = self.background_workspace_indicator(host_id, &ws_id, cx);
                     let mut item = SidebarMenuItem::new(workspace.name.clone())
                         .pl(px(sidebar_tree_indent(true, false)));
                     if !enabled {
                         item = item.disable(true);
                     }
                     item = style_workspace_sidebar_item(item, self.sidebar_collapsed, false);
+                    if let Some(indicator) = indicator {
+                        item = with_background_status_dot(item, indicator, cx);
+                    }
                     let item = item.on_click(cx.listener(move |this, _, window, cx| {
                         if !enabled {
                             return;
@@ -15850,16 +15888,24 @@ impl DeckApp {
                         id: ws_id.clone(),
                     };
                     let preview = self.sidebar_row_preview_for(&target, cx);
-                    rows.push(SidebarRow::draggable(
-                        item,
-                        SidebarRowDrag::Workspace {
-                            host: host.clone(),
-                            id: ws_id,
-                            label: drag_label,
-                        },
-                        target,
-                        preview,
-                    ));
+                    rows.push(
+                        SidebarRow::draggable(
+                            item,
+                            SidebarRowDrag::Workspace {
+                                host: host.clone(),
+                                id: ws_id,
+                                label: drag_label,
+                            },
+                            target,
+                            preview,
+                        )
+                        .with_status_lamp(indicator.map(|indicator| {
+                            SidebarStatusLamp {
+                                indicator,
+                                mark: None,
+                            }
+                        })),
+                    );
                 }
                 SidebarNode::Group { id } => {
                     let Some(group) = workspaces.group(&id) else {
@@ -15920,6 +15966,8 @@ impl DeckApp {
                             let drag_label = workspace.name.clone();
                             let click_id = ws_id.clone();
                             let click_host = host_id.to_string();
+                            let indicator =
+                                self.background_workspace_indicator(host_id, &ws_id, cx);
                             let mut item = SidebarMenuItem::new(workspace.name.clone())
                                 .pl(px(sidebar_tree_indent(true, true)));
                             if !enabled {
@@ -15927,6 +15975,9 @@ impl DeckApp {
                             }
                             item =
                                 style_workspace_sidebar_item(item, self.sidebar_collapsed, false);
+                            if let Some(indicator) = indicator {
+                                item = with_background_status_dot(item, indicator, cx);
+                            }
                             let item = item.on_click(cx.listener(move |this, _, window, cx| {
                                 if !enabled {
                                     return;
@@ -15938,16 +15989,24 @@ impl DeckApp {
                                 id: ws_id.clone(),
                             };
                             let preview = self.sidebar_row_preview_for(&target, cx);
-                            rows.push(SidebarRow::draggable(
-                                item,
-                                SidebarRowDrag::Workspace {
-                                    host: host.clone(),
-                                    id: ws_id,
-                                    label: drag_label,
-                                },
-                                target,
-                                preview,
-                            ));
+                            rows.push(
+                                SidebarRow::draggable(
+                                    item,
+                                    SidebarRowDrag::Workspace {
+                                        host: host.clone(),
+                                        id: ws_id,
+                                        label: drag_label,
+                                    },
+                                    target,
+                                    preview,
+                                )
+                                .with_status_lamp(indicator.map(
+                                    |indicator| SidebarStatusLamp {
+                                        indicator,
+                                        mark: None,
+                                    },
+                                )),
+                            );
                         }
                     }
                 }
