@@ -478,9 +478,6 @@ _version: 2
 "命令面板":
   en: "Command palette"
   zh-CN: "命令面板"
-"命令面板中的文件路径目前仅支持本地窗口":
-  en: "File paths in the command palette currently work only in local windows"
-  zh-CN: "命令面板中的文件路径目前仅支持本地窗口"
 "建议":
   en: "Suggestions"
   zh-CN: "建议"

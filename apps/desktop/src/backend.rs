@@ -101,6 +101,41 @@ impl Backend {
         RemoteFs::connect(control, root).await.map(Self::Remote)
     }
 
+    /// Check whether an absolute remote path names a readable file. This runs
+    /// on the SSH runtime so the command palette can probe a path outside the
+    /// active workspace without blocking the render thread.
+    pub(crate) async fn remote_absolute_file_exists(control: SshControl, absolute: &str) -> bool {
+        let Ok((parent, name)) = split_remote_absolute(absolute) else {
+            return false;
+        };
+        let Ok(fs) = RemoteFs::connect(control, parent).await else {
+            return false;
+        };
+        matches!(fs.stat(&name).await, Ok(stat) if stat.kind == RemoteKind::File)
+    }
+
+    /// Open one explicit remote file outside the active workspace. The
+    /// returned backend is rooted at the file's parent, mirroring
+    /// [`Self::external_local_file`], so reload and save keep the usual
+    /// containment checks.
+    pub(crate) async fn external_remote_file(
+        control: SshControl,
+        absolute: &str,
+    ) -> Result<(Self, String, FileContent), FsError> {
+        let (parent, name) = split_remote_absolute(absolute)?;
+        let fs = RemoteFs::connect(control, parent)
+            .await
+            .map_err(|error| FsError::Io(format!("{error:#}")))?;
+        let root = fs.root().to_string();
+        let file = fs.read_file(&name).await.map_err(map_remote_error)?;
+        let mut content = content_from_remote(&root, file);
+        let canonical = remote_abs_path(&root, &name);
+        content.path = canonical.clone();
+        content.abs_path = PathBuf::from(canonical);
+        content.root = None;
+        Ok((Self::Remote(fs), name, content))
+    }
+
     pub(crate) fn is_remote(&self) -> bool {
         matches!(self, Self::Remote(_))
     }
@@ -518,6 +553,30 @@ pub(crate) fn remote_abs_path(root: &str, relative: &str) -> String {
     }
 }
 
+/// Split a normalized absolute remote file path into its parent directory and
+/// final name.
+fn split_remote_absolute(path: &str) -> Result<(String, String), FsError> {
+    if !path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\0')
+        || path.chars().any(char::is_control)
+    {
+        return Err(FsError::BadPath(path.to_string()));
+    }
+    let (parent, name) = path
+        .rsplit_once('/')
+        .ok_or_else(|| FsError::BadPath(path.to_string()))?;
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(FsError::BadPath(path.to_string()));
+    }
+    let parent = if parent.is_empty() {
+        "/".to_string()
+    } else {
+        parent.to_string()
+    };
+    Ok((parent, name.to_string()))
+}
+
 fn listing_from_remote(root: &str, listing: RemoteListing) -> Listing {
     Listing {
         path: listing.path,
@@ -637,5 +696,19 @@ mod tests {
 
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn absolute_remote_paths_split_into_parent_and_name() {
+        assert_eq!(
+            split_remote_absolute("/srv/app/main.rs").unwrap(),
+            ("/srv/app".to_string(), "main.rs".to_string())
+        );
+        assert_eq!(
+            split_remote_absolute("/main.rs").unwrap(),
+            ("/".to_string(), "main.rs".to_string())
+        );
+        assert!(split_remote_absolute("relative.txt").is_err());
+        assert!(split_remote_absolute("/srv/app/").is_err());
     }
 }

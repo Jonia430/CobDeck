@@ -419,6 +419,128 @@ fn workspace_file_path(root: &Path, path: &Path) -> Option<String> {
     (!relative.is_empty()).then_some(relative)
 }
 
+/// A remote file addressed by the command palette. Workspace-relative paths
+/// go through the workspace backend; absolute paths outside it get a backend
+/// rooted at their parent, like an external local file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RemotePalettePath {
+    Workspace { relative: String, absolute: String },
+    External { absolute: String },
+}
+
+impl RemotePalettePath {
+    fn into_target(self, ws_id: String) -> PaletteFileTarget {
+        match self {
+            Self::Workspace { relative, absolute } => PaletteFileTarget::RemoteWorkspace {
+                ws_id,
+                relative,
+                absolute,
+            },
+            Self::External { absolute } => PaletteFileTarget::RemoteExternal { ws_id, absolute },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PaletteFileTarget {
+    Local(PathBuf),
+    RemoteWorkspace {
+        ws_id: String,
+        relative: String,
+        absolute: String,
+    },
+    RemoteExternal {
+        ws_id: String,
+        absolute: String,
+    },
+}
+
+impl PaletteFileTarget {
+    fn label_path(&self) -> String {
+        match self {
+            Self::Local(path) => path.to_string_lossy().into_owned(),
+            Self::RemoteWorkspace { absolute, .. } | Self::RemoteExternal { absolute, .. } => {
+                absolute.clone()
+            }
+        }
+    }
+}
+
+/// The asynchronous remote path probe behind the command palette.
+#[derive(Default)]
+struct RemotePaletteLookup {
+    /// The query whose probe is stored in `resolved`.
+    query: String,
+    /// Bumped per query/close; a late SFTP probe for an older query is dropped.
+    generation: u64,
+    resolved: Option<RemotePalettePath>,
+}
+
+/// Canonicalize a POSIX absolute path lexically. Remote paths are POSIX, so a
+/// backslash is a legal file-name byte rather than a separator.
+fn normalize_posix_absolute(path: &str) -> Option<String> {
+    if !path.starts_with('/') || path.contains('\0') || path.chars().any(char::is_control) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+fn posix_relative_to(root: &str, path: &str) -> Option<String> {
+    if root == "/" {
+        let rest = path.strip_prefix('/')?;
+        return (!rest.is_empty()).then(|| rest.to_string());
+    }
+    let rest = path.strip_prefix(root)?.strip_prefix('/')?;
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+/// Interpret a command-palette query as a remote file path. Relative paths
+/// and `~/` are resolved against the active workspace root and the remote
+/// login directory; absolute paths outside the workspace stay absolute.
+fn palette_remote_path(query: &str, workspace_root: &str, home: &str) -> Option<RemotePalettePath> {
+    let text = palette_path_text(query)?;
+    if text.contains('\0') || text.chars().any(char::is_control) {
+        return None;
+    }
+    let expanded = if text == "~" || text.starts_with("~/") {
+        crate::remote::expand_remote_tilde(text, home)
+    } else {
+        text.to_string()
+    };
+    if expanded.contains('\0') || expanded.chars().any(char::is_control) {
+        return None;
+    }
+    let root = normalize_posix_absolute(workspace_root.trim())?;
+    let raw = if expanded.starts_with('/') {
+        expanded
+    } else if expanded.starts_with('~') {
+        // `~user` is left to the server, as in a remote shell.
+        return None;
+    } else if root == "/" {
+        format!("/{expanded}")
+    } else {
+        format!("{root}/{expanded}")
+    };
+    let absolute = normalize_posix_absolute(&raw)?;
+    if absolute == root || absolute == "/" {
+        return None;
+    }
+    match posix_relative_to(&root, &absolute) {
+        Some(relative) => Some(RemotePalettePath::Workspace { relative, absolute }),
+        None => Some(RemotePalettePath::External { absolute }),
+    }
+}
+
 fn shortcut_can_record(keystroke: &gpui_kit::Keystroke) -> bool {
     if keystroke.modifiers.control || keystroke.modifiers.alt || keystroke.modifiers.platform {
         return true;
@@ -3352,7 +3474,10 @@ mod app_shortcut_tests {
 
 #[cfg(test)]
 mod command_palette_path_tests {
-    use super::{palette_file_path, palette_path_text, workspace_file_path};
+    use super::{
+        RemotePalettePath, normalize_posix_absolute, palette_file_path, palette_path_text,
+        palette_remote_path, workspace_file_path,
+    };
     use std::path::PathBuf;
 
     fn temp_root(name: &str) -> PathBuf {
@@ -3417,6 +3542,77 @@ mod command_palette_path_tests {
         std::fs::remove_dir(root).unwrap();
         std::fs::remove_file(outside_file).unwrap();
         std::fs::remove_dir(outside_dir).unwrap();
+    }
+
+    #[test]
+    fn posix_paths_normalize_lexically() {
+        assert_eq!(
+            normalize_posix_absolute("/srv//app/./src/../main.rs"),
+            Some("/srv/app/main.rs".to_string())
+        );
+        assert_eq!(normalize_posix_absolute("/.."), Some("/".to_string()));
+        assert_eq!(normalize_posix_absolute("relative/path"), None);
+        assert_eq!(normalize_posix_absolute("/srv/app\n"), None);
+    }
+
+    #[test]
+    fn remote_palette_paths_resolve_inside_and_outside_the_workspace() {
+        assert_eq!(
+            palette_remote_path("src/main.rs", "/srv/app", "/home/dev"),
+            Some(RemotePalettePath::Workspace {
+                relative: "src/main.rs".to_string(),
+                absolute: "/srv/app/src/main.rs".to_string(),
+            })
+        );
+        assert_eq!(
+            palette_remote_path("\"/srv/app/README.md\"", "/srv/app/", "/home/dev"),
+            Some(RemotePalettePath::Workspace {
+                relative: "README.md".to_string(),
+                absolute: "/srv/app/README.md".to_string(),
+            })
+        );
+        assert_eq!(
+            palette_remote_path("~/app/src/lib.rs", "/home/dev", "/home/dev"),
+            Some(RemotePalettePath::Workspace {
+                relative: "app/src/lib.rs".to_string(),
+                absolute: "/home/dev/app/src/lib.rs".to_string(),
+            })
+        );
+        assert_eq!(
+            palette_remote_path("/srv/app/./a/../b.txt", "/srv/app", "/home/dev"),
+            Some(RemotePalettePath::Workspace {
+                relative: "b.txt".to_string(),
+                absolute: "/srv/app/b.txt".to_string(),
+            })
+        );
+        assert_eq!(
+            palette_remote_path("/etc/hosts", "/srv/app", "/home/dev"),
+            Some(RemotePalettePath::External {
+                absolute: "/etc/hosts".to_string(),
+            })
+        );
+        assert_eq!(
+            palette_remote_path("../other/log.txt", "/srv/app", "/home/dev"),
+            Some(RemotePalettePath::External {
+                absolute: "/srv/other/log.txt".to_string(),
+            })
+        );
+        assert_eq!(
+            palette_remote_path("rootfile.txt", "/", "/home/dev"),
+            Some(RemotePalettePath::Workspace {
+                relative: "rootfile.txt".to_string(),
+                absolute: "/rootfile.txt".to_string(),
+            })
+        );
+        assert_eq!(
+            palette_remote_path("/srv/app", "/srv/app", "/home/dev"),
+            None
+        );
+        assert_eq!(
+            palette_remote_path("~other/x", "/srv/app", "/home/dev"),
+            None
+        );
+        assert_eq!(palette_remote_path("   ", "/srv/app", "/home/dev"), None);
     }
 }
 
@@ -4799,6 +4995,10 @@ pub struct DeckApp {
     /// The gpui-kit command palette. `Some` while the overlay is open; the
     /// entity owns the query, filtering and keyboard navigation.
     palette: Option<Entity<CommandState>>,
+    /// Remote command-palette path probing. Remote I/O cannot run
+    /// synchronously from `render`, so the query callback resolves the
+    /// candidate asynchronously and stores it here.
+    palette_remote_path: RemotePaletteLookup,
     settings_open: bool,
     /// Resolved agent catalog and the PATH probe result shown in Settings.
     agent_views: Vec<AgentView>,
@@ -6467,6 +6667,7 @@ impl DeckApp {
             hidden_workspaces: HashSet::new(),
             removed_layouts: Vec::new(),
             palette: None,
+            palette_remote_path: RemotePaletteLookup::default(),
             settings_open: false,
             agent_views: Vec::new(),
             agents_scanning: false,
@@ -9915,17 +10116,36 @@ impl DeckApp {
     }
 
     /// Open a path entered in the command palette. Files inside the active
-    /// workspace keep the normal workspace backend; any other local file gets
-    /// a backend rooted at its parent so reload and save still work.
-    fn open_palette_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// workspace keep the normal workspace backend; any other file gets a
+    /// backend rooted at its parent so reload and save still work.
+    fn open_palette_file(
+        &mut self,
+        target: PaletteFileTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_overlays(window, cx);
-        if self.is_remote() {
-            window.push_notification(
-                Notification::info(tr("命令面板中的文件路径目前仅支持本地窗口")),
-                cx,
-            );
-            return;
+        match target {
+            PaletteFileTarget::Local(path) => {
+                self.open_palette_local_file(path, window, cx);
+            }
+            PaletteFileTarget::RemoteWorkspace {
+                ws_id, relative, ..
+            } => {
+                self.open_file_at(&ws_id, &relative, None, window, cx);
+            }
+            PaletteFileTarget::RemoteExternal { ws_id, absolute } => {
+                self.open_external_remote_file(&ws_id, &absolute, window, cx);
+            }
         }
+    }
+
+    fn open_palette_local_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let root = self.current_space().map(|space| space.root.clone());
         if let Some(root) = root
             && let Some(relative) = workspace_file_path(&root, &path)
@@ -9935,6 +10155,144 @@ impl DeckApp {
             return;
         }
         self.open_external_file(path, window, cx);
+    }
+
+    /// Open an absolute remote file that is outside the active workspace by
+    /// rooting a standalone SFTP backend at its parent directory.
+    fn open_external_remote_file(
+        &mut self,
+        ws_id: &str,
+        absolute: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path_label = absolute.to_string();
+        let existing = self.spaces.get(ws_id).and_then(|space| {
+            space.panes.iter().find_map(|(pane_id, pane)| {
+                let editor = pane.editor()?;
+                let is_match = {
+                    let editor = editor.read(cx);
+                    editor.is_external() && editor.path().as_ref() == path_label
+                };
+                is_match.then(|| (pane_id.clone(), editor.clone()))
+            })
+        });
+        if let Some((pane_id, editor)) = existing {
+            if let Some(tab_id) = self
+                .spaces
+                .get(ws_id)
+                .and_then(|space| space.layout.pane_tab(&pane_id))
+                .map(|tab| tab.id.clone())
+            {
+                if self.active_ws == ws_id {
+                    self.activate_pane(&tab_id, &pane_id, window, cx);
+                } else if let Some(space) = self.spaces.get_mut(ws_id) {
+                    space.layout.activate_tab(&tab_id);
+                    space.layout.set_active_pane(&tab_id, &pane_id);
+                    self.persist_layouts(cx);
+                }
+            }
+            editor.update(cx, |editor, cx| editor.check_external(window, cx));
+            return;
+        }
+
+        let backend = self.spaces.get(ws_id).and_then(Space::backend);
+        let control = backend
+            .and_then(|backend| backend.remote())
+            .map(|remote| remote.control().clone())
+            .or_else(|| self.remote.as_ref().map(|remote| remote.control.clone()));
+        let Some(control) = control else {
+            if backend.is_none() {
+                window.push_notification(
+                    Notification::info(tr("工作区正在连接远程文件系统，请稍候…")),
+                    cx,
+                );
+            } else {
+                window.push_notification(
+                    Notification::error(tr_args(
+                        "无法打开文件 {path}：{error}",
+                        &[
+                            ("path", path_label),
+                            ("error", tr("没有活动的 SSH 连接").to_string()),
+                        ],
+                    )),
+                    cx,
+                );
+            }
+            return;
+        };
+
+        let path = absolute.to_string();
+        let ws_id = ws_id.to_string();
+        let host_generation = self.host_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            let (tx, rx) = async_channel::bounded(1);
+            let task_path = path.clone();
+            crate::runtime::runtime().spawn(async move {
+                let opened =
+                    crate::backend::Backend::external_remote_file(control, &task_path).await;
+                let _ = tx.send(opened).await;
+            });
+            let opened = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err(FsError::Io(tr("读取结束但没有结果").to_string())));
+            let result = match opened {
+                Ok((backend, backend_path, mut content)) => {
+                    cache_remote_image(&backend, &backend_path, &mut content).await;
+                    Ok((backend, backend_path, content))
+                }
+                Err(error) => Err(error),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                if !this.spaces.contains_key(&ws_id) {
+                    return;
+                }
+                match result {
+                    Ok((backend, backend_path, content)) => {
+                        let editor = cx.new(|cx| {
+                            EditorPane::new_external(window, cx, &content, backend, backend_path)
+                        });
+                        let title = editor.read(cx).title().to_string();
+                        let pane_id = this.fresh_id('p');
+                        let Some(space) = this.spaces.get_mut(&ws_id) else {
+                            return;
+                        };
+                        Self::install_editor(space, pane_id.clone(), editor, window, cx);
+                        if !this.place_file_tab(
+                            &ws_id,
+                            title,
+                            pane_id.clone(),
+                            PaneKindTag::Editor,
+                            cx,
+                        ) {
+                            if let Some(space) = this.spaces.get_mut(&ws_id) {
+                                space.panes.remove(&pane_id);
+                            }
+                            return;
+                        }
+                        if this.active_ws == ws_id {
+                            this.focus_active_tab(window, cx);
+                        }
+                        this.persist_layouts(cx);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        window.push_notification(
+                            Notification::error(tr_args(
+                                "无法打开文件 {path}：{error}",
+                                &[("path", path.to_string()), ("error", error.to_string())],
+                            )),
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_external_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -12423,6 +12781,7 @@ impl DeckApp {
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = cx.new(|cx| CommandState::new(window, cx));
         self.palette = Some(state.clone());
+        self.reset_remote_palette_path();
         self.settings_open = false;
         self.add_ws_open = false;
         self.add_ws_input = None;
@@ -12432,6 +12791,130 @@ impl DeckApp {
             state.update(cx, |state, cx| state.focus(window, cx));
         });
         cx.notify();
+    }
+
+    fn reset_remote_palette_path(&mut self) {
+        let generation = self.palette_remote_path.generation.wrapping_add(1);
+        self.palette_remote_path = RemotePaletteLookup {
+            generation,
+            ..RemotePaletteLookup::default()
+        };
+    }
+
+    /// Called from the palette query callback. Local path candidates are
+    /// resolved in `palette_card`; remote candidates need an SFTP probe.
+    fn palette_query_changed(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_none() {
+            return;
+        }
+        if self.is_remote() {
+            self.resolve_remote_palette_path(query, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn resolve_remote_palette_path(
+        &mut self,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.palette_remote_path.generation.wrapping_add(1);
+        self.palette_remote_path = RemotePaletteLookup {
+            query: query.to_string(),
+            generation,
+            resolved: None,
+        };
+        let Some(space) = self.current_space() else {
+            return;
+        };
+        let ws_id = self.active_ws.clone();
+        let backend = space.backend().cloned();
+        let root = backend
+            .as_ref()
+            .and_then(|backend| backend.remote())
+            .map(|remote| remote.root().to_string())
+            .or_else(|| space.remote_root.clone());
+        let Some(root) = root else {
+            return;
+        };
+        let home = self
+            .remote
+            .as_ref()
+            .map(|remote| remote.home.clone())
+            .unwrap_or_default();
+        let Some(target) = palette_remote_path(query, &root, &home) else {
+            return;
+        };
+        let control = backend
+            .as_ref()
+            .and_then(|backend| backend.remote())
+            .map(|remote| remote.control().clone())
+            .or_else(|| self.remote.as_ref().map(|remote| remote.control.clone()));
+        match &target {
+            RemotePalettePath::Workspace { .. } if backend.is_none() => return,
+            RemotePalettePath::External { .. } if control.is_none() => return,
+            _ => {}
+        }
+        let host_generation = self.host_generation;
+        cx.spawn_in(window, async move |this, cx| {
+            // Typing a path must not cost one SFTP round trip per keystroke.
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let Ok(still_current) = this.update(cx, |this, _| {
+                this.palette.is_some()
+                    && this.host_generation == host_generation
+                    && this.active_ws == ws_id
+                    && this.palette_remote_path.generation == generation
+            }) else {
+                return;
+            };
+            if !still_current {
+                return;
+            }
+            let exists = match &target {
+                RemotePalettePath::Workspace { relative, .. } => {
+                    let Some(backend) = backend.as_ref() else {
+                        return;
+                    };
+                    matches!(
+                        backend.stat(relative).resolve().await,
+                        Ok(entry) if entry.kind == EntryKind::File
+                    )
+                }
+                RemotePalettePath::External { absolute } => {
+                    let Some(control) = control else {
+                        return;
+                    };
+                    let absolute = absolute.clone();
+                    let (tx, rx) = async_channel::bounded(1);
+                    crate::runtime::runtime().spawn(async move {
+                        let exists = crate::backend::Backend::remote_absolute_file_exists(
+                            control, &absolute,
+                        )
+                        .await;
+                        let _ = tx.send(exists).await;
+                    });
+                    rx.recv().await.unwrap_or(false)
+                }
+            };
+            if !exists {
+                return;
+            }
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.palette.is_none()
+                    || this.host_generation != host_generation
+                    || this.active_ws != ws_id
+                    || this.palette_remote_path.generation != generation
+                {
+                    return;
+                }
+                this.palette_remote_path.resolved = Some(target);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Probe the resolved agent registry for the active host. The settings
@@ -13619,6 +14102,7 @@ impl DeckApp {
         self.settings_open = false;
         self.recording_shortcut = None;
         self.palette = None;
+        self.reset_remote_palette_path();
         self.add_ws_open = false;
         self.add_ws_input = None;
         self.remote_picker = RemotePicker::default();
@@ -17570,7 +18054,10 @@ impl DeckApp {
                 self.settings_open = false;
                 self.recording_shortcut = None;
             }
-            Overlay::Palette => self.palette = None,
+            Overlay::Palette => {
+                self.palette = None;
+                self.reset_remote_palette_path();
+            }
             Overlay::AddWorkspace => {
                 self.add_ws_open = false;
                 self.add_ws_input = None;
@@ -17672,17 +18159,25 @@ impl DeckApp {
         };
         let weak = cx.entity().downgrade();
         let cancel = weak.clone();
+        let query_app = weak.clone();
         let prefs = cx.global::<Prefs>().clone();
         let query = state.read(cx).query(cx);
         let workspace_root = self.current_space().map(|space| space.root.as_path());
-        let path_candidate = (!self.is_remote())
-            .then(|| palette_file_path(&query, workspace_root))
-            .flatten();
+        let path_candidate = if self.is_remote() {
+            let lookup = &self.palette_remote_path;
+            let query_text: &str = query.as_ref();
+            (lookup.query.as_str() == query_text)
+                .then(|| lookup.resolved.clone())
+                .flatten()
+                .map(|path| path.into_target(self.active_ws.clone()))
+        } else {
+            palette_file_path(&query, workspace_root).map(PaletteFileTarget::Local)
+        };
         let mut items = Vec::with_capacity(COMMANDS.len() + usize::from(path_candidate.is_some()));
         let mut command = Command::new(state);
         let mut has_previous_group = false;
         if let Some(path) = path_candidate.as_ref() {
-            let path_text = path.to_string_lossy().into_owned();
+            let path_text = path.label_path();
             items.push(
                 CommandItem::new()
                     .label(tr_args("打开文件：{path}", &[("path", path_text.clone())]))
@@ -17721,6 +18216,11 @@ impl DeckApp {
                     .bordered(true)
                     .max_h(px(420.0))
                     .placeholder(tr("搜索命令，或输入文件路径…"))
+                    .on_query(move |query, window, cx| {
+                        let _ = query_app.update(cx, |this, cx| {
+                            this.palette_query_changed(query, window, cx);
+                        });
+                    })
                     .on_confirm(move |path, window, cx| {
                         if path_offset == 1 && path.section == 0 && path.row == 0 {
                             if let Some(path) = palette_path.clone() {
