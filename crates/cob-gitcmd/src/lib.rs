@@ -363,6 +363,39 @@ pub fn diff(
     Ok(command.literal("--").data(path))
 }
 
+/// One workspace-relative file's unified patch. Renames pass both endpoints to
+/// the same `git diff`, so Git compares the original and destination objects in
+/// one invocation instead of producing an unrelated delete and add.
+pub fn diff_paths(
+    root: &str,
+    path: &str,
+    orig_path: Option<&str>,
+    staged: bool,
+    platform: PathPlatform,
+) -> Result<GitCommand, GitCommandError> {
+    check_path(path, platform)?;
+    let orig_path = orig_path.filter(|orig| *orig != path);
+    if let Some(orig_path) = orig_path {
+        check_path(orig_path, platform)?;
+    }
+    let mut command = GitCommand::new(root)
+        .literal("diff")
+        .literal("--no-color")
+        .literal("--no-ext-diff")
+        .literal("--no-textconv")
+        .literal("--find-renames")
+        .literal("--unified=3")
+        .literal("--relative");
+    if staged {
+        command = command.literal("--cached");
+    }
+    command = command.literal("--").data(path);
+    if let Some(orig_path) = orig_path {
+        command = command.data(orig_path);
+    }
+    Ok(command)
+}
+
 /// Byte form of [`diff`] for a repository path that may not be valid UTF-8.
 pub fn diff_bytes(
     root: &str,
@@ -381,6 +414,21 @@ pub fn diff_bytes(
         command = command.literal("--cached");
     }
     Ok(command.literal("--").raw_data(path.to_vec()))
+}
+
+/// Check whether a path is in Git's index. `--error-unmatch` exits 1 for an
+/// untracked path, which gives the remote backend a locale-independent test.
+pub fn ls_files(
+    root: &str,
+    path: &str,
+    platform: PathPlatform,
+) -> Result<GitCommand, GitCommandError> {
+    check_path(path, platform)?;
+    Ok(GitCommand::new(root)
+        .literal("ls-files")
+        .literal("--error-unmatch")
+        .literal("--")
+        .data(path))
 }
 
 /// `git diff --raw -z` for one path. The caller reads the two file modes from
@@ -951,6 +999,40 @@ mod tests {
                 "--",
                 "src/a.rs"
             ]
+        );
+    }
+
+    #[test]
+    fn a_remote_diff_requests_a_text_patch_for_both_rename_paths() {
+        let command = diff_paths(
+            "/srv/app",
+            "src/new.rs",
+            Some("src/old.rs"),
+            true,
+            PathPlatform::Posix,
+        )
+        .unwrap();
+        assert_eq!(
+            command.args(),
+            vec![
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--find-renames",
+                "--unified=3",
+                "--relative",
+                "--cached",
+                "--",
+                "src/new.rs",
+                "src/old.rs"
+            ]
+        );
+        assert_eq!(
+            ls_files("/srv/app", "src/new.rs", PathPlatform::Posix)
+                .unwrap()
+                .args(),
+            vec!["ls-files", "--error-unmatch", "--", "src/new.rs"]
         );
     }
 

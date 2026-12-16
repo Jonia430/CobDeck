@@ -1213,6 +1213,21 @@ _version: 2
 "读取远程 Git blob 超时或被拒绝":
   en: "Reading the remote Git blob timed out or was refused"
   zh-CN: "读取远程 Git blob 超时或被拒绝"
+"无法执行远程 Git 命令：{error}":
+  en: "Could not run the remote Git command: {error}"
+  zh-CN: "无法执行远程 Git 命令：{error}"
+"远程 Git 命令超时（{seconds} 秒）":
+  en: "The remote Git command timed out after {seconds} seconds"
+  zh-CN: "远程 Git 命令超时（{seconds} 秒）"
+"SSH 服务端拒绝了远程 Git 请求":
+  en: "The SSH server refused the remote Git request"
+  zh-CN: "SSH 服务端拒绝了远程 Git 请求"
+"远程 Git 命令失败：{error}":
+  en: "The remote Git command failed: {error}"
+  zh-CN: "远程 Git 命令失败：{error}"
+"远程 Git 命令失败（退出码 {code}）":
+  en: "The remote Git command failed with exit code {code}"
+  zh-CN: "远程 Git 命令失败（退出码 {code}）"
 "读取远程目录超时":
   en: "Reading the remote folder timed out"
   zh-CN: "读取远程目录超时"

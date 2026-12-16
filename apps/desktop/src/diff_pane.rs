@@ -1,10 +1,12 @@
 //! A read-only Git diff tab rendered by gpui-kit's `Diff`.
 //!
 //! 1.0 uses the kit component directly and keeps no diff actions of its own:
-//! `cob-git::FileDiff` produces the unified patch, `DiffFile::parse` turns it
-//! into the kit's document model, and the component owns the whole
-//! presentation — native file header, syntax highlighting, line selection and
-//! copy, unchanged-context expansion, file collapse and keyboard scrolling.
+//! Local and two-file diffs use `cob-git::FileDiff`; remote Git diffs use one
+//! server-side `git diff`. Either path produces a unified patch,
+//! `DiffFile::parse` turns it into the kit's document model, and the component
+//! owns the whole presentation — native file header, syntax highlighting, line
+//! selection and copy, unchanged-context expansion, file collapse and keyboard
+//! scrolling.
 //!
 //! Hunk stage / unstage / discard and the discard undo from 0.x are
 //! deliberately not reproduced here (see `docs/1.0-REFACTOR.md`, P5). If the
@@ -14,9 +16,9 @@ use std::{cell::Cell, ops::Range, rc::Rc, time::Duration};
 
 use cob_fs::{FsError, LocalFs};
 use cob_git::{FileDiff, GitRepo};
-use cob_gitcmd::{PathPlatform, show_file};
+use cob_gitcmd::{GitCommand, PathPlatform, diff_paths, ls_files};
 use cob_remote::{RemoteFs, RemoteFsError};
-use cob_ssh::SshControl;
+use cob_ssh::{ExecOutput, SshControl};
 use gpui_kit::base::AutoScroll;
 use gpui_kit::component::diff::{
     Diff, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
@@ -43,6 +45,8 @@ use crate::prefs::{self, DiffViewMode, Prefs};
 use crate::runtime;
 
 const REMOTE_DIFF_LIMIT: usize = 2 * 1024 * 1024;
+const REMOTE_GIT_STATUS_LIMIT: usize = 64 * 1024;
+const REMOTE_GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const SELECTION_SCROLL_EDGE: Pixels = px(16.0);
 const SELECTION_SCROLL_RAMP: Pixels = px(80.0);
 const SELECTION_SCROLL_MIN_STEP: Pixels = px(12.0);
@@ -86,6 +90,50 @@ struct DiffMatch {
     /// one navigable match.
     counterpart: Option<DiffLinePosition>,
     span: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DiffDocument {
+    Empty,
+    Patch(String),
+    Binary,
+    Truncated,
+}
+
+fn diff_document(diff: Option<FileDiff>) -> DiffDocument {
+    let Some(diff) = diff else {
+        return DiffDocument::Empty;
+    };
+    if diff.binary {
+        return DiffDocument::Binary;
+    }
+    if diff.truncated {
+        return DiffDocument::Truncated;
+    }
+    cob_git::unified_patch(&diff)
+        .map(DiffDocument::Patch)
+        .unwrap_or(DiffDocument::Empty)
+}
+
+fn patch_is_binary(patch: &str) -> bool {
+    patch
+        .lines()
+        .any(|line| line.starts_with("Binary files ") || line == "GIT binary patch")
+}
+
+fn remote_patch_document(bytes: &[u8], truncated: bool) -> DiffDocument {
+    if truncated || bytes.len() >= REMOTE_DIFF_LIMIT {
+        return DiffDocument::Truncated;
+    }
+    if bytes.is_empty() {
+        return DiffDocument::Empty;
+    }
+    let patch = String::from_utf8_lossy(bytes).into_owned();
+    if patch_is_binary(&patch) {
+        DiffDocument::Binary
+    } else {
+        DiffDocument::Patch(patch)
+    }
 }
 
 pub struct DiffPane {
@@ -364,8 +412,11 @@ impl DiffPane {
                 cx.background_executor()
                     .spawn(async move {
                         let result = match comparison_left {
-                            Some(left) => load_local_comparison(fs, &left, &path),
-                            None => load_local_diff(fs.root(), &path, orig_path.as_deref(), staged),
+                            Some(left) => {
+                                load_local_comparison(fs, &left, &path).map(diff_document)
+                            }
+                            None => load_local_diff(fs.root(), &path, orig_path.as_deref(), staged)
+                                .map(diff_document),
                         };
                         let _ = tx.send(result).await;
                     })
@@ -375,7 +426,9 @@ impl DiffPane {
                 let backend = self.backend.clone();
                 runtime::runtime().spawn(async move {
                     let result = match comparison_left {
-                        Some(left) => load_remote_comparison(backend, left, path).await,
+                        Some(left) => load_remote_comparison(backend, left, path)
+                            .await
+                            .map(diff_document),
                         None => load_remote_diff(backend, path, orig_path, staged).await,
                     };
                     let _ = tx.send(result).await;
@@ -395,12 +448,10 @@ impl DiffPane {
         .detach();
     }
 
-    fn finish_load(&mut self, result: Result<Option<FileDiff>, String>, cx: &mut Context<Self>) {
+    fn finish_load(&mut self, result: Result<DiffDocument, String>, cx: &mut Context<Self>) {
         if self.state.is_some()
-            && let Ok(Some(diff)) = &result
-            && !diff.binary
-            && !diff.truncated
-            && cob_git::unified_patch(diff).is_some_and(|patch| patch == self.patch_text)
+            && let Ok(DiffDocument::Patch(patch)) = &result
+            && patch == &self.patch_text
         {
             return;
         }
@@ -412,7 +463,7 @@ impl DiffPane {
         self.find_matches.clear();
         self.find_index = 0;
         match result {
-            Ok(diff) => self.apply_diff(diff, cx),
+            Ok(document) => self.apply_diff(document, cx),
             Err(error) => {
                 self.error = Some(error.into());
                 cx.notify();
@@ -520,26 +571,24 @@ impl DiffPane {
         self.selection_drag = None;
     }
 
-    fn apply_diff(&mut self, diff: Option<FileDiff>, cx: &mut Context<Self>) {
-        let Some(diff) = diff else {
-            self.empty = true;
-            cx.notify();
-            return;
-        };
-        if diff.binary {
-            self.error = Some(tr("二进制文件，无法显示文本 diff").into());
-            cx.notify();
-            return;
-        }
-        if diff.truncated {
-            self.error = Some(tr("文件过大，已跳过 diff 显示").into());
-            cx.notify();
-            return;
-        }
-        let Some(patch) = cob_git::unified_patch(&diff) else {
-            self.empty = true;
-            cx.notify();
-            return;
+    fn apply_diff(&mut self, document: DiffDocument, cx: &mut Context<Self>) {
+        let patch = match document {
+            DiffDocument::Empty => {
+                self.empty = true;
+                cx.notify();
+                return;
+            }
+            DiffDocument::Binary => {
+                self.error = Some(tr("二进制文件，无法显示文本 diff").into());
+                cx.notify();
+                return;
+            }
+            DiffDocument::Truncated => {
+                self.error = Some(tr("文件过大，已跳过 diff 显示").into());
+                cx.notify();
+                return;
+            }
+            DiffDocument::Patch(patch) => patch,
         };
         let language = self
             .path
@@ -773,32 +822,52 @@ async fn load_remote_diff(
     path: String,
     orig_path: Option<String>,
     staged: bool,
-) -> Result<Option<FileDiff>, String> {
+) -> Result<DiffDocument, String> {
     let remote = backend
         .remote()
         .cloned()
         .ok_or_else(|| tr("远程 diff 缺少 SFTP 后端").to_string())?;
-    let old_path = orig_path.as_deref().unwrap_or(&path);
-    let (old, old_truncated) = remote_show(
-        remote.control(),
+    let command = diff_paths(
         remote.root(),
-        staged.then_some("HEAD"),
-        old_path,
+        &path,
+        orig_path.as_deref(),
+        staged,
+        PathPlatform::Posix,
+    )
+    .map_err(|error| error.to_string())?;
+    let command = remote_git_shell(&command);
+    let output = exec_remote_git(
+        remote.control(),
+        &command,
+        REMOTE_GIT_TIMEOUT,
+        REMOTE_DIFF_LIMIT,
     )
     .await?;
-    let (new, new_truncated) = if staged {
-        remote_show(remote.control(), remote.root(), None, &path).await?
-    } else {
-        read_remote_working(&remote, &path).await?
-    };
-    Ok(Some(FileDiff::build(
+    if output.exit_status != Some(0) {
+        return Err(remote_git_failure(&output));
+    }
+    if output.truncated || output.stdout.len() >= REMOTE_DIFF_LIMIT {
+        return Ok(DiffDocument::Truncated);
+    }
+    if !output.stdout.is_empty() {
+        return Ok(remote_patch_document(&output.stdout, false));
+    }
+    if staged || remote_file_is_tracked(remote.control(), remote.root(), &path).await? {
+        return Ok(DiffDocument::Empty);
+    }
+
+    // `git diff` intentionally omits untracked files. They have no index side,
+    // so read the working copy through SFTP and synthesize the added-file
+    // patch with the same FileDiff model used by local comparisons.
+    let (new, truncated) = read_remote_working(&remote, &path).await?;
+    Ok(diff_document(Some(FileDiff::build(
         &path,
-        orig_path.as_deref().unwrap_or(&path),
-        staged,
-        old.as_deref(),
+        &path,
+        false,
+        None,
         new.as_deref(),
-        old_truncated || new_truncated,
-    )))
+        truncated,
+    ))))
 }
 
 async fn read_remote_comparison_file(
@@ -832,30 +901,77 @@ async fn load_remote_comparison(
     )))
 }
 
-async fn remote_show(
+fn remote_git_shell(command: &GitCommand) -> String {
+    // A diff click must never wait on a pager, credential prompt or a promisor
+    // lazy fetch; failures should return promptly with Git's own error text.
+    format!(
+        "env GIT_PAGER=cat GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 {}",
+        command.shell(cob_session::posix_quote)
+    )
+}
+
+async fn exec_remote_git(
+    control: &SshControl,
+    command: &str,
+    timeout: Duration,
+    max_output: usize,
+) -> Result<ExecOutput, String> {
+    let output = control
+        .exec(command, timeout, max_output)
+        .await
+        .map_err(|error| {
+            tr_args(
+                "无法执行远程 Git 命令：{error}",
+                &[("error", format!("{error:#}"))],
+            )
+        })?;
+    if output.timed_out {
+        return Err(tr_args(
+            "远程 Git 命令超时（{seconds} 秒）",
+            &[("seconds", timeout.as_secs().to_string())],
+        ));
+    }
+    if output.rejected {
+        return Err(tr("SSH 服务端拒绝了远程 Git 请求").to_string());
+    }
+    Ok(output)
+}
+
+fn remote_git_failure(output: &ExecOutput) -> String {
+    let stderr = output.stderr_text();
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        let code = output
+            .exit_status
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        tr_args("远程 Git 命令失败（退出码 {code}）", &[("code", code)])
+    } else {
+        tr_args(
+            "远程 Git 命令失败：{error}",
+            &[("error", stderr.to_string())],
+        )
+    }
+}
+
+async fn remote_file_is_tracked(
     control: &SshControl,
     root: &str,
-    revision: Option<&str>,
     path: &str,
-) -> Result<(Option<Vec<u8>>, bool), String> {
-    let command = show_file(root, revision, path, PathPlatform::Posix)
-        .map_err(|error| error.to_string())?
-        .shell(cob_session::posix_quote);
-    let output = control
-        .exec(&command, Duration::from_secs(15), REMOTE_DIFF_LIMIT)
-        .await
-        .map_err(|error| format!("{error:#}"))?;
-    if output.timed_out || output.rejected {
-        return Err(tr("读取远程 Git blob 超时或被拒绝").to_string());
-    }
-    let stderr = output.stderr_text();
-    if stderr.is_empty() {
-        let truncated = output.truncated || output.stdout.len() >= REMOTE_DIFF_LIMIT;
-        Ok((Some(output.stdout), truncated))
-    } else if remote_show_missing(&stderr) {
-        Ok((None, output.truncated))
-    } else {
-        Err(stderr)
+) -> Result<bool, String> {
+    let command = ls_files(root, path, PathPlatform::Posix).map_err(|error| error.to_string())?;
+    let command = remote_git_shell(&command);
+    let output = exec_remote_git(
+        control,
+        &command,
+        REMOTE_GIT_TIMEOUT,
+        REMOTE_GIT_STATUS_LIMIT,
+    )
+    .await?;
+    match output.exit_status {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(remote_git_failure(&output)),
     }
 }
 
@@ -872,13 +988,6 @@ async fn read_remote_working(
         Err(RemoteFsError::TooLarge(_)) => Ok((None, true)),
         Err(error) => Err(format!("{error:?}")),
     }
-}
-
-fn remote_show_missing(stderr: &str) -> bool {
-    stderr.contains("does not exist")
-        || stderr.contains("exists on disk, but not in")
-        || stderr.contains("unknown revision")
-        || stderr.contains("not in the working tree")
 }
 
 fn diff_find_matches(patch: &str, files: &[DiffFile], query: &str) -> Vec<DiffMatch> {
@@ -1463,15 +1572,32 @@ mod tests {
     }
 
     #[test]
-    fn git_show_missing_paths_are_treated_as_absent_sides() {
-        for stderr in [
-            "fatal: path 'new.rs' does not exist in 'HEAD'",
-            "fatal: path 'old.rs' exists on disk, but not in 'HEAD'",
-            "fatal: ambiguous argument 'HEAD:missing.rs': unknown revision",
-            "fatal: path 'deleted.rs' is not in the working tree",
-        ] {
-            assert!(remote_show_missing(stderr), "{stderr}");
-        }
-        assert!(!remote_show_missing("fatal: unable to read repository"));
+    fn remote_patch_documents_classify_empty_text_binary_and_truncation() {
+        assert_eq!(remote_patch_document(b"", false), DiffDocument::Empty);
+
+        let patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(
+            remote_patch_document(patch.as_bytes(), false),
+            DiffDocument::Patch(patch.to_string())
+        );
+
+        let binary = "diff --git a/a.bin b/a.bin\nBinary files a/a.bin and b/a.bin differ\n";
+        assert_eq!(
+            remote_patch_document(binary.as_bytes(), false),
+            DiffDocument::Binary
+        );
+        assert_eq!(
+            remote_patch_document(&vec![b'x'; REMOTE_DIFF_LIMIT], false),
+            DiffDocument::Truncated
+        );
+    }
+
+    #[test]
+    fn file_diff_documents_keep_the_existing_local_empty_and_binary_rules() {
+        assert_eq!(diff_document(None), DiffDocument::Empty);
+        let added = FileDiff::build("new.txt", "new.txt", false, None, Some(b"new\n"), false);
+        assert!(matches!(diff_document(Some(added)), DiffDocument::Patch(_)));
+        let binary = FileDiff::build("a.bin", "a.bin", false, Some(b"a\0b"), Some(b"a\0c"), false);
+        assert_eq!(diff_document(Some(binary)), DiffDocument::Binary);
     }
 }
