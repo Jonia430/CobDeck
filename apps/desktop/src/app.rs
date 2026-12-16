@@ -999,6 +999,43 @@ fn relative_tab_index(current: usize, len: usize, forward: bool) -> usize {
     }
 }
 
+/// Layout written to disk excludes runtime preview tabs. Only pinned tabs and
+/// regular terminal tabs are restored on the next launch; an unpinned preview
+/// tab is ephemeral and must not come back as a regular tab.
+fn persisted_layout_without_preview_tabs(
+    layout: &Layout,
+    is_preview: impl Fn(&str) -> bool,
+) -> Layout {
+    let tabs: Vec<TabLayout> = layout
+        .tabs
+        .iter()
+        .filter(|tab| !is_preview(&tab.id))
+        .cloned()
+        .collect();
+    if tabs.is_empty() {
+        return Layout::new();
+    }
+    let active_tab = layout
+        .active_tab
+        .as_deref()
+        .filter(|id| tabs.iter().any(|tab| tab.id == *id))
+        .map(str::to_string)
+        .or_else(|| {
+            let active_index = layout
+                .active_tab
+                .as_deref()
+                .and_then(|id| layout.tabs.iter().position(|tab| tab.id == id))
+                .unwrap_or(0);
+            layout.tabs[..active_index]
+                .iter()
+                .rev()
+                .chain(layout.tabs[active_index..].iter())
+                .find(|tab| !is_preview(&tab.id))
+                .map(|tab| tab.id.clone())
+        });
+    Layout { tabs, active_tab }
+}
+
 /// Default tab titles are the lowest free positive number ("1", "2", ...),
 /// matching the 0.x app. User-renamed titles occupy their name.
 fn next_numbered_title<'a>(titles: impl Iterator<Item = &'a str>) -> String {
@@ -2105,8 +2142,8 @@ mod tool_dock_animation_tests {
     use super::{
         Layout, PaneKindTag, PreviewKind, SidebarDropTarget, SidebarRowTarget, SplitDirection,
         TabLayout, ToolDockAnimationState, WorkspaceAction, insertion_after_last, move_id_order,
-        next_numbered_title, reusable_preview_tab_id, sidebar_drag_prefers_after,
-        sidebar_row_preview, tab_drop_after_target, workspace_action,
+        next_numbered_title, persisted_layout_without_preview_tabs, reusable_preview_tab_id,
+        sidebar_drag_prefers_after, sidebar_row_preview, tab_drop_after_target, workspace_action,
     };
 
     #[test]
@@ -2316,6 +2353,33 @@ mod tool_dock_animation_tests {
             reusable_preview_tab_id(Some("file"), &layout, |_| true),
             None
         );
+    }
+
+    #[test]
+    fn persisted_layout_drops_unpinned_preview_tabs() {
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "1", "p1"));
+        layout.add_tab(TabLayout::new("f1", "main.rs", "p2"));
+        layout.add_tab(TabLayout::new("f2", "lib.rs", "p3"));
+        layout.add_tab(TabLayout::new("d1", "diff", "p4"));
+        layout.activate_tab("f2");
+
+        let saved = persisted_layout_without_preview_tabs(&layout, |id| id == "f1" || id == "d1");
+        let ids: Vec<&str> = saved.tabs.iter().map(|tab| tab.id.as_str()).collect();
+        assert_eq!(ids, vec!["t1", "f2"]);
+        assert_eq!(saved.active_tab.as_deref(), Some("f2"));
+
+        layout.activate_tab("f1");
+        let saved = persisted_layout_without_preview_tabs(&layout, |id| id == "f1" || id == "d1");
+        assert_eq!(saved.active_tab.as_deref(), Some("t1"));
+
+        let preview_only = Layout {
+            tabs: vec![TabLayout::new("f1", "main.rs", "p2")],
+            active_tab: Some("f1".to_string()),
+        };
+        let saved = persisted_layout_without_preview_tabs(&preview_only, |_| true);
+        assert!(saved.tabs.is_empty());
+        assert_eq!(saved.active_tab, None);
     }
 
     #[test]
@@ -4016,19 +4080,29 @@ async fn unique_copy_destination(
     Err(FsError::Exists(join_rel(dir, name)))
 }
 
+/// A restored remote editor or diff waiting for the workspace's SFTP backend
+/// (and, for editors, its asynchronous file read). The full [`PaneRecord`] is
+/// kept so a layout write while the pane is still pending cannot drop its kind
+/// or path and turn the tab into a terminal on the next restore.
 enum PendingRemotePane {
-    Editor {
-        path: String,
-    },
-    Diff {
-        path: String,
-        orig_path: Option<String>,
-        staged: bool,
-    },
-    Comparison {
-        left_path: String,
-        right_path: String,
-    },
+    Editor(PaneRecord),
+    Diff(PaneRecord),
+    Comparison(PaneRecord),
+}
+
+impl PendingRemotePane {
+    fn record(&self) -> &PaneRecord {
+        match self {
+            Self::Editor(record) | Self::Diff(record) | Self::Comparison(record) => record,
+        }
+    }
+
+    fn icon(&self) -> IconName {
+        match self {
+            Self::Editor(_) => IconName::FileText,
+            Self::Diff(_) | Self::Comparison(_) => IconName::GitBranch,
+        }
+    }
 }
 
 struct Space {
@@ -4044,10 +4118,10 @@ struct Space {
     layout: Layout,
     panes: HashMap<String, PaneItem>,
     /// The single, replaceable file preview tab for this workspace.
-    /// Runtime-only: a restored layout starts with regular tabs.
+    /// Runtime-only: unpinned preview tabs are not written to `layouts.json`.
     preview_file_tab_id: Option<String>,
     /// The single, replaceable diff/comparison preview tab for this workspace.
-    /// Runtime-only: a restored layout starts with regular tabs.
+    /// Runtime-only: unpinned preview tabs are not written to `layouts.json`.
     preview_diff_tab_id: Option<String>,
     /// Invalidates an earlier async file read when the user opens another file
     /// before it finishes.
@@ -6945,11 +7019,10 @@ impl DeckApp {
                 continue;
             }
             match pending {
-                PendingRemotePane::Diff {
-                    path,
-                    orig_path,
-                    staged,
-                } => {
+                PendingRemotePane::Diff(record) => {
+                    let path = record.path.clone().unwrap_or_default();
+                    let orig_path = record.orig_path.clone();
+                    let staged = record.staged.unwrap_or(false);
                     let diff = cx.new(|cx| {
                         DiffPane::new(backend.clone(), path, orig_path, staged, window, cx)
                     });
@@ -6960,10 +7033,9 @@ impl DeckApp {
                     }
                     Self::install_diff(space, pane_id, diff, window, cx);
                 }
-                PendingRemotePane::Comparison {
-                    left_path,
-                    right_path,
-                } => {
+                PendingRemotePane::Comparison(record) => {
+                    let left_path = record.orig_path.clone().unwrap_or_default();
+                    let right_path = record.path.clone().unwrap_or_default();
                     let diff = cx.new(|cx| {
                         DiffPane::new_comparison(backend.clone(), left_path, right_path, window, cx)
                     });
@@ -6974,8 +7046,15 @@ impl DeckApp {
                     }
                     Self::install_diff(space, pane_id, diff, window, cx);
                 }
-                PendingRemotePane::Editor { path } => {
+                PendingRemotePane::Editor(record) => {
                     persist_now = false;
+                    let path = record.path.clone().unwrap_or_default();
+                    // Keep the record pending until the read settles: another
+                    // layout write while the SFTP read is in flight must still
+                    // describe this tab as a file, not a terminal.
+                    space
+                        .pending_remote_panes
+                        .insert(pane_id.clone(), PendingRemotePane::Editor(record));
                     let reply = backend.read_file(&path);
                     let ws_id = ws_id.to_string();
                     let pane_id_for_task = pane_id.clone();
@@ -6999,6 +7078,7 @@ impl DeckApp {
                             }
                             match result {
                                 Ok(content) => {
+                                    space.pending_remote_panes.remove(&pane_id_for_task);
                                     let editor = cx.new(|cx| {
                                         EditorPane::new(window, cx, &content, backend_for_task)
                                     });
@@ -7035,6 +7115,7 @@ impl DeckApp {
                                     if let Some((config, control)) =
                                         remote.map(|remote| (remote.config, remote.control))
                                     {
+                                        space.pending_remote_panes.remove(&pane_id_for_task);
                                         let start = space.remote_root.clone();
                                         Self::install_remote_terminal(
                                             space,
@@ -8305,8 +8386,11 @@ impl DeckApp {
         }
         let mut workspaces = std::collections::BTreeMap::new();
         for (id, space) in &self.spaces {
+            let layout = persisted_layout_without_preview_tabs(&space.layout, |tab_id| {
+                space.is_preview_tab(tab_id)
+            });
             let mut panes = std::collections::BTreeMap::new();
-            for tab in &space.layout.tabs {
+            for tab in &layout.tabs {
                 for pane_id in tab.leaves() {
                     let record = if let Some(pane) = space.panes.get(pane_id) {
                         match &pane.kind {
@@ -8346,6 +8430,8 @@ impl DeckApp {
                                 }
                             }
                         }
+                    } else if let Some(pending) = space.pending_remote_panes.get(pane_id) {
+                        pending.record().clone()
                     } else if let Some(record) = space.deferred_remote_terminals.get(pane_id) {
                         record.clone()
                     } else {
@@ -8354,13 +8440,7 @@ impl DeckApp {
                     panes.insert(pane_id.to_string(), record);
                 }
             }
-            workspaces.insert(
-                id.clone(),
-                WorkspaceLayout {
-                    layout: space.layout.clone(),
-                    panes,
-                },
-            );
+            workspaces.insert(id.clone(), WorkspaceLayout { layout, panes });
         }
         self.layouts.update_open_workspaces(workspaces.clone());
         self.layouts.sidebar.width = self.sidebar_width;
@@ -9246,8 +9326,16 @@ impl DeckApp {
         }) else {
             return false;
         };
+        let was_preview = self
+            .current_space()
+            .is_some_and(|space| space.is_preview_tab(&tab_id));
         if let Some(space) = self.current_space_mut() {
             space.clear_preview_tab(&tab_id);
+        }
+        // Preview tabs are not written to layouts.json until pinned; persist
+        // now so the newly pinned file or diff tab survives a restart.
+        if was_preview {
+            self.persist_layouts(cx);
         }
         let Some(editor) = editor else {
             return false;
@@ -12294,10 +12382,11 @@ impl DeckApp {
         let font_size = px(prefs::terminal_size(cx));
         let preview_tabs = cx.global::<Prefs>().preview_tabs;
         let diff_mode = cx.global::<Prefs>().diff_mode;
+        let mut unpinned_preview = false;
         for space in self.spaces.values_mut() {
             if !preview_tabs {
-                space.preview_file_tab_id = None;
-                space.preview_diff_tab_id = None;
+                unpinned_preview |= space.preview_file_tab_id.take().is_some();
+                unpinned_preview |= space.preview_diff_tab_id.take().is_some();
             }
             for pane in space.panes.values().filter_map(PaneItem::terminal) {
                 pane.update(cx, |pane, cx| {
@@ -12312,12 +12401,19 @@ impl DeckApp {
         }
         for slot in self.hosts.values_mut() {
             for space in slot.state.spaces.values_mut() {
+                if !preview_tabs {
+                    space.preview_file_tab_id = None;
+                    space.preview_diff_tab_id = None;
+                }
                 for pane in space.panes.values().filter_map(PaneItem::diff) {
                     pane.update(cx, |pane, cx| {
                         pane.sync_preference_mode(diff_mode, cx);
                     });
                 }
             }
+        }
+        if unpinned_preview {
+            self.persist_layouts(cx);
         }
         cx.notify();
     }
@@ -14238,6 +14334,26 @@ mod deferred_restore_tests {
     }
 
     #[test]
+    fn pending_remote_file_panes_keep_their_record_and_icon() {
+        use super::{IconName, PendingRemotePane};
+
+        let editor = PaneRecord::editor("main.rs", "src/main.rs");
+        let pending = PendingRemotePane::Editor(editor.clone());
+        assert_eq!(pending.record(), &editor);
+        assert_eq!(pending.icon(), IconName::FileText);
+
+        let diff = PaneRecord::diff("main.rs", "src/main.rs", true, None);
+        let pending = PendingRemotePane::Diff(diff.clone());
+        assert_eq!(pending.record(), &diff);
+        assert_eq!(pending.icon(), IconName::GitBranch);
+
+        let comparison = PaneRecord::comparison("a ↔ b", "a", "b");
+        let pending = PendingRemotePane::Comparison(comparison.clone());
+        assert_eq!(pending.record(), &comparison);
+        assert_eq!(pending.icon(), IconName::GitBranch);
+    }
+
+    #[test]
     fn deferred_placeholder_prefers_the_saved_title() {
         let saved = PaneRecord::terminal("Build shell", "/srv/app");
         assert_eq!(
@@ -14707,35 +14823,23 @@ fn master_record_restore(
     if let Some((config, control)) = remote {
         match record.kind {
             PersistedPaneKind::Editor if record.path.is_some() => {
-                space.pending_remote_panes.insert(
-                    pane_id.to_string(),
-                    PendingRemotePane::Editor {
-                        path: record.path.unwrap_or_default(),
-                    },
-                );
+                space
+                    .pending_remote_panes
+                    .insert(pane_id.to_string(), PendingRemotePane::Editor(record));
                 return;
             }
             PersistedPaneKind::Diff
                 if record.comparison && record.path.is_some() && record.orig_path.is_some() =>
             {
-                space.pending_remote_panes.insert(
-                    pane_id.to_string(),
-                    PendingRemotePane::Comparison {
-                        left_path: record.orig_path.unwrap_or_default(),
-                        right_path: record.path.unwrap_or_default(),
-                    },
-                );
+                space
+                    .pending_remote_panes
+                    .insert(pane_id.to_string(), PendingRemotePane::Comparison(record));
                 return;
             }
             PersistedPaneKind::Diff if record.path.is_some() => {
-                space.pending_remote_panes.insert(
-                    pane_id.to_string(),
-                    PendingRemotePane::Diff {
-                        path: record.path.unwrap_or_default(),
-                        orig_path: record.orig_path,
-                        staged: record.staged.unwrap_or(false),
-                    },
-                );
+                space
+                    .pending_remote_panes
+                    .insert(pane_id.to_string(), PendingRemotePane::Diff(record));
                 return;
             }
             _ => {}
@@ -16656,6 +16760,12 @@ impl DeckApp {
                         let icon = space
                             .pane_in_tab(tab)
                             .map(PaneItem::icon)
+                            .or_else(|| {
+                                tab.active_pane
+                                    .as_deref()
+                                    .and_then(|pane_id| space.pending_remote_panes.get(pane_id))
+                                    .map(PendingRemotePane::icon)
+                            })
                             .unwrap_or(IconName::SquareTerminal);
                         // Only tabs with an Agent get one dot: attention >
                         // finished > working > quiet, the same precedence as
