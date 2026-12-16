@@ -1100,7 +1100,8 @@ fn pane_dock_key(host_id: &str, workspace_id: &str, tab_id: &str) -> String {
 #[cfg(test)]
 mod sidebar_session_tests {
     use super::{
-        IconName, SIDEBAR_GROUP_INDENT, SIDEBAR_HOST_INDENT, sidebar_session_label,
+        HostConnection, IconName, SIDEBAR_GROUP_INDENT, SIDEBAR_HOST_INDENT,
+        host_children_visible, host_sidebar_collapsible, sidebar_session_label,
         sidebar_session_visible, sidebar_shows_terminals, sidebar_tree_indent,
         workspace_sidebar_icon,
     };
@@ -1110,6 +1111,42 @@ mod sidebar_session_tests {
         assert_eq!(workspace_sidebar_icon(false), IconName::Folder);
         assert_eq!(workspace_sidebar_icon(true), IconName::FolderOpen);
         assert_ne!(workspace_sidebar_icon(false), IconName::SquareTerminal);
+    }
+
+    #[test]
+    fn a_collapsed_host_hides_every_workspace_row_until_expanded() {
+        assert!(host_sidebar_collapsible(HostConnection::Connected, false));
+        assert!(host_sidebar_collapsible(HostConnection::Disconnected, true));
+        assert!(!host_sidebar_collapsible(
+            HostConnection::Disconnected,
+            false
+        ));
+
+        assert!(host_children_visible(
+            HostConnection::Connected,
+            true,
+            false
+        ));
+        assert!(!host_children_visible(
+            HostConnection::Connected,
+            true,
+            true
+        ));
+        assert!(host_children_visible(
+            HostConnection::Disconnected,
+            true,
+            false
+        ));
+        assert!(!host_children_visible(
+            HostConnection::Disconnected,
+            true,
+            true
+        ));
+        assert!(!host_children_visible(
+            HostConnection::Disconnected,
+            false,
+            false
+        ));
     }
 
     #[test]
@@ -4412,6 +4449,23 @@ fn host_connection_from_state(state: ConnectionState) -> HostConnection {
     }
 }
 
+/// Whether a host row lists workspace children and can be collapsed. A host
+/// that never connected in this window is only a reconnect entry.
+fn host_sidebar_collapsible(connection: HostConnection, ever_connected: bool) -> bool {
+    ever_connected || connection.is_connected()
+}
+
+/// Whether the workspace rows beneath one host are painted. Collapsing a host
+/// hides every workspace and group row under it without touching the host or
+/// its sessions.
+fn host_children_visible(
+    connection: HostConnection,
+    ever_connected: bool,
+    collapsed: bool,
+) -> bool {
+    host_sidebar_collapsible(connection, ever_connected) && !collapsed
+}
+
 /// Everything a window remembers for one host that is not the active host.
 /// The active host's copies live in the flat `DeckApp` fields, exactly as in a
 /// single-host window; switching takes this struct out and installs the next
@@ -4595,6 +4649,9 @@ pub struct DeckApp {
     host_reconnecting: HashSet<String>,
     /// Paint order of all hosts, the active one included.
     host_order: Vec<String>,
+    /// Hosts whose workspace rows are folded away in the multi-host sidebar.
+    /// Runtime-only: connecting or reconnecting a host expands it again.
+    collapsed_hosts: HashSet<String>,
     /// True for the life of a remote window, even while the active host is
     /// disconnected. Never derive this from `remote.is_some()`.
     remote_window: bool,
@@ -5002,6 +5059,19 @@ impl DeckApp {
         cx.notify();
     }
 
+    /// Fold or unfold every workspace and group row under one host in the
+    /// multi-host sidebar. Only the sidebar list changes; sessions keep
+    /// running, and the flag is not persisted across launches.
+    fn toggle_host_collapsed(&mut self, host_id: &str, cx: &mut Context<Self>) {
+        if !self.host_order.iter().any(|id| id == host_id) {
+            return;
+        }
+        if !self.collapsed_hosts.remove(host_id) {
+            self.collapsed_hosts.insert(host_id.to_string());
+        }
+        cx.notify();
+    }
+
     /// Open a host row: switch when it has a live connection, otherwise ask
     /// for the password again and reconnect into this window.
     fn open_host(&mut self, host_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -5185,6 +5255,8 @@ impl DeckApp {
             start.config.port,
         );
         let host_id = identity.id();
+        // A successful connection or reconnect always starts expanded.
+        self.collapsed_hosts.remove(&host_id);
         let remote = RemoteWindow {
             user: start.config.user.clone(),
             host: start.config.host.clone(),
@@ -5482,6 +5554,7 @@ impl DeckApp {
                 .save_merged(&slot.state.layouts_path, &live, &ids);
         }
         self.host_order.retain(|id| id != host_id);
+        self.collapsed_hosts.remove(host_id);
         self.hosts.remove(host_id);
         if is_active {
             match self.host_order.first().cloned() {
@@ -5532,6 +5605,7 @@ impl DeckApp {
             self.active_host_error = None;
         }
         self.host_order.retain(|id| id != host_id);
+        let was_collapsed = self.collapsed_hosts.remove(host_id);
         self.hosts.remove(host_id);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -5573,6 +5647,9 @@ impl DeckApp {
             Err(error) => {
                 log::warn!("1.0 remote: host handover failed: {error}");
                 if let Some(state) = handover.borrow_mut().take() {
+                    if was_collapsed {
+                        self.collapsed_hosts.insert(host_id.to_string());
+                    }
                     let connected = state
                         .remote
                         .as_ref()
@@ -5740,19 +5817,30 @@ impl DeckApp {
                     .get(host_id)
                     .is_some_and(|slot| slot.ever_connected);
             let workspaces_enabled = connection.is_connected();
+            let collapsible = host_sidebar_collapsible(connection, ever_connected);
+            let collapsed = collapsible && self.collapsed_hosts.contains(host_id);
+            let hidden = if is_active {
+                Some(&self.hidden_workspaces)
+            } else {
+                self.hosts
+                    .get(host_id)
+                    .map(|slot| &slot.state.hidden_workspaces)
+            };
+            let workspace_count = workspaces
+                .workspaces()
+                .iter()
+                .filter(|workspace| !hidden.is_some_and(|hidden| hidden.contains(&workspace.id)))
+                .count();
             // The active host keeps its full grouped rows and menus; a
             // background host lists its workspaces for navigation only, and
-            // a never-connected host shows no children.
-            let children = if is_active && (ever_connected || connection.is_connected()) {
-                self.workspace_rows(true, workspaces_enabled, cx)
-            } else if ever_connected || connection.is_connected() {
-                let hidden = self
-                    .hosts
-                    .get(host_id)
-                    .map(|slot| &slot.state.hidden_workspaces);
-                self.background_workspace_rows(host_id, workspaces, hidden, workspaces_enabled, cx)
-            } else {
+            // a never-connected host shows no children. Collapsing a host
+            // hides every workspace and group row beneath it.
+            let children = if !host_children_visible(connection, ever_connected, collapsed) {
                 Vec::new()
+            } else if is_active {
+                self.workspace_rows(true, workspaces_enabled, cx)
+            } else {
+                self.background_workspace_rows(host_id, workspaces, hidden, workspaces_enabled, cx)
             };
             let detail = match connection {
                 HostConnection::Connected => tr("已连接"),
@@ -5776,6 +5864,12 @@ impl DeckApp {
                 })
                 .flatten();
             let background_tone = background_indicator.map(|indicator| indicator.tone);
+            let collapsed_label = SharedString::from(tr_args(
+                "{count} 个工作区",
+                &[("count", workspace_count.to_string())],
+            ));
+            let collapse_weak = cx.entity().downgrade();
+            let collapse_host = host_id.clone();
             let host_for_click = host_id.clone();
             let mut item = SidebarMenuItem::new(identity.label())
                 .icon(IconName::Globe)
@@ -5785,7 +5879,7 @@ impl DeckApp {
                         let color = background_tone
                             .map(|tone| indicator_color(cx, tone))
                             .unwrap_or(muted);
-                        h_flex()
+                        let mut row = h_flex()
                             .items_center()
                             .gap_1()
                             .when(background_tone.is_some(), |row| {
@@ -5797,8 +5891,42 @@ impl DeckApp {
                                         .border_1()
                                         .border_color(cx.theme().background),
                                 )
-                            })
-                            .child(Label::new(detail.clone()).text_xs().text_color(color))
+                            });
+                        if collapsed {
+                            row = row.child(
+                                Label::new(collapsed_label.clone())
+                                    .text_xs()
+                                    .text_color(muted),
+                            );
+                        } else {
+                            row = row.child(Label::new(detail.clone()).text_xs().text_color(color));
+                        }
+                        if collapsible {
+                            let button_weak = collapse_weak.clone();
+                            let button_host = collapse_host.clone();
+                            let button_id_host = collapse_host.clone();
+                            row = row.child(
+                                Button::new(SharedString::from(format!(
+                                    "v1-host-collapse-{button_id_host}"
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .tab_stop(false)
+                                .icon(if collapsed {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let host = button_host.clone();
+                                    let _ = button_weak.update(cx, |this, cx| {
+                                        this.toggle_host_collapsed(&host, cx);
+                                    });
+                                }),
+                            );
+                        }
+                        row
                     }
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -6228,6 +6356,7 @@ impl DeckApp {
             hosts: HashMap::new(),
             host_reconnecting: HashSet::new(),
             host_order,
+            collapsed_hosts: HashSet::new(),
             remote_window,
             active_host_error: None,
             host_generation: 0,

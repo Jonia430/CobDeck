@@ -175,6 +175,9 @@ _version: 2
 "{count} 个标签":
   en: "Tabs: {count}"
   zh-CN: "{count} 个标签"
+"{count} 个工作区":
+  en: "Workspaces: {count}"
+  zh-CN: "{count} 个工作区"
 "{files} 个文件 · {matches} 个匹配":
   en: "Files: {files} · Matches: {matches}"
   zh-CN: "{files} 个文件 · {matches} 个匹配"
