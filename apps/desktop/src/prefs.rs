@@ -388,6 +388,9 @@ struct PersistedPrefs {
     /// Whether a connection made from a remote window joins that window.
     #[serde(default = "default_true")]
     multi_host_window: bool,
+    /// Long-lived SSH shells multiplexed onto one authenticated transport.
+    #[serde(default = "default_ssh_shells_per_transport")]
+    ssh_shells_per_transport: usize,
     /// Whether the FILES tree lists dotfiles and dot-directories.
     #[serde(default = "default_true")]
     show_hidden_files: bool,
@@ -459,6 +462,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ssh_shells_per_transport() -> usize {
+    cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT
+}
+
 /// Whether a working agent's status dot pulses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -519,6 +526,7 @@ impl Default for PersistedPrefs {
             agent_notifications: true,
             remember_ssh_sessions: true,
             multi_host_window: true,
+            ssh_shells_per_transport: default_ssh_shells_per_transport(),
             show_hidden_files: true,
             language: default_language(),
             sidebar_workspaces_ratio: default_sidebar_workspaces_ratio(),
@@ -571,6 +579,9 @@ pub struct Prefs {
     pub remember_ssh_sessions: bool,
     /// Whether a connection made from a remote window joins that window.
     pub multi_host_window: bool,
+    /// Long-lived SSH shells multiplexed onto one authenticated transport.
+    /// Changes take effect on the next established SSH connection.
+    pub ssh_shells_per_transport: usize,
     /// Whether the FILES tree lists dotfiles and dot-directories.
     pub show_hidden_files: bool,
     /// UI locale: `zh-CN` or `en`.
@@ -611,6 +622,7 @@ impl Default for Prefs {
             agent_notifications: true,
             remember_ssh_sessions: true,
             multi_host_window: true,
+            ssh_shells_per_transport: default_ssh_shells_per_transport(),
             show_hidden_files: true,
             language: default_language(),
             sidebar_workspaces_ratio: default_sidebar_workspaces_ratio(),
@@ -953,6 +965,9 @@ fn load() -> Prefs {
         agent_notifications: persisted.agent_notifications,
         remember_ssh_sessions: persisted.remember_ssh_sessions,
         multi_host_window: persisted.multi_host_window,
+        ssh_shells_per_transport: cob_ssh::normalize_shells_per_transport(
+            persisted.ssh_shells_per_transport,
+        ),
         show_hidden_files: persisted.show_hidden_files,
         language: crate::i18n::normalize(&persisted.language).to_string(),
         sidebar_workspaces_ratio: persisted
@@ -1004,6 +1019,7 @@ fn save(prefs: &Prefs) {
         agent_notifications: prefs.agent_notifications,
         remember_ssh_sessions: prefs.remember_ssh_sessions,
         multi_host_window: prefs.multi_host_window,
+        ssh_shells_per_transport: prefs.ssh_shells_per_transport,
         show_hidden_files: prefs.show_hidden_files,
         language: prefs.language.clone(),
         sidebar_workspaces_ratio: prefs.sidebar_workspaces_ratio,
@@ -1220,6 +1236,28 @@ mod tests {
         let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
         assert!(persisted.show_hidden_files);
         assert!(Prefs::default().show_hidden_files);
+    }
+
+    #[test]
+    fn ssh_shells_per_transport_defaults_and_clamps_to_the_supported_range() {
+        let persisted: PersistedPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            persisted.ssh_shells_per_transport,
+            cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT
+        );
+        assert_eq!(
+            Prefs::default().ssh_shells_per_transport,
+            cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT
+        );
+
+        let one: PersistedPrefs =
+            serde_json::from_str(r#"{"ssh_shells_per_transport":1}"#).unwrap();
+        assert_eq!(one.ssh_shells_per_transport, 1);
+        assert_eq!(cob_ssh::normalize_shells_per_transport(0), 1);
+        assert_eq!(
+            cob_ssh::normalize_shells_per_transport(usize::MAX),
+            cob_ssh::MAX_SHELLS_PER_TRANSPORT
+        );
     }
 
     #[test]

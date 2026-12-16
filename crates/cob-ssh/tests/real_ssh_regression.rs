@@ -126,6 +126,7 @@ async fn real_server_four_workspaces_with_100_terminals_reconnect() {
             inactivity_timeout: None,
             max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
             idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
+            shells_per_transport: cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT,
         };
 
         let first = connect_session(config.clone())

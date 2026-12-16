@@ -267,6 +267,7 @@ impl TestSshServer {
             inactivity_timeout: None,
             max_transports: DEFAULT_MAX_TRANSPORTS,
             idle_transport_timeout: DEFAULT_IDLE_TRANSPORT_TIMEOUT,
+            shells_per_transport: crate::DEFAULT_SHELLS_PER_TRANSPORT,
         };
         Ok(Self {
             config,

@@ -12,7 +12,7 @@ pub mod test_support;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -25,10 +25,10 @@ use cob_session::{SessionHandle, spawn_stream};
 use russh::client::{self, Handle};
 use russh::keys::known_hosts;
 use russh::keys::{PrivateKeyWithHashAlg, load_secret_key, ssh_key};
-use russh::{Channel, ChannelMsg};
+use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use russh_sftp::client::SftpSession;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore, mpsc, watch};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use uuid::Uuid;
 
@@ -62,15 +62,42 @@ const SHELL_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const TOTAL_CHANNEL_BUDGET: usize = 10;
 const SFTP_CHANNEL_BUDGET: usize = 1;
 const RESERVED_CONTROL_CHANNELS: usize = 1;
-const SHELL_CHANNEL_BUDGET: usize =
-    TOTAL_CHANNEL_BUDGET - SFTP_CHANNEL_BUDGET - RESERVED_CONTROL_CHANNELS;
+/// Bounds memory held by one terminal whose consumer falls behind. The SSH
+/// transport must keep draining the channel; if the backlog reaches this cap
+/// only that terminal is failed instead of stalling every sibling channel.
+const SHELL_OUTPUT_BACKLOG_LIMIT: usize = 8 * 1024 * 1024;
+/// Bound channel teardown so an unhealthy transport cannot keep a failed
+/// channel alive while it drains.
+const CHANNEL_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Bound the final drain after a shell closes its channel. A terminal that
+/// stops consuming output must not pin a transport slot forever.
+const SHELL_FEED_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSIENT_CHANNEL_RETRY_DELAY: Duration = Duration::from_millis(50);
 const ANCHOR_SCAN_LIMIT: usize = 64 * 1024;
 /// One pooled transport must not consume a caller's whole deadline while a
 /// healthy transport is waiting behind it.
 const LINK_CHANNEL_TIMEOUT: Duration = Duration::from_secs(3);
-/// Default upper bound on authenticated transports in one pool.
-pub const DEFAULT_MAX_TRANSPORTS: usize = 16;
+/// Lower bound on long-lived shells kept on one authenticated transport.
+pub const MIN_SHELLS_PER_TRANSPORT: usize = 1;
+/// Upper bound that still leaves SFTP and reserved control capacity on a
+/// default OpenSSH `MaxSessions=10` transport.
+pub const MAX_SHELLS_PER_TRANSPORT: usize = 8;
+const _: () = assert!(
+    MAX_SHELLS_PER_TRANSPORT + SFTP_CHANNEL_BUDGET + RESERVED_CONTROL_CHANNELS
+        <= TOTAL_CHANNEL_BUDGET
+);
+/// Default shells per transport. One gives each terminal an isolated SSH link;
+/// higher configured values reduce authentication overhead by sharing a link.
+pub const DEFAULT_SHELLS_PER_TRANSPORT: usize = 1;
+/// Normalize a user-configured shells-per-transport value into the supported
+/// range.
+pub fn normalize_shells_per_transport(value: usize) -> usize {
+    value.clamp(MIN_SHELLS_PER_TRANSPORT, MAX_SHELLS_PER_TRANSPORT)
+}
+/// Default upper bound on authenticated transports in one pool. This keeps
+/// the old 16 × 8 = 128 terminal capacity when the user selects one shell per
+/// transport; transports are still opened only on demand.
+pub const DEFAULT_MAX_TRANSPORTS: usize = 128;
 /// Default time an idle transport beyond the first is kept before closing.
 pub const DEFAULT_IDLE_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTH_BACKOFF_BASE: Duration = Duration::from_millis(500);
@@ -142,6 +169,11 @@ pub struct SshConfig {
     pub max_transports: usize,
     /// Idle transports beyond the first are closed after this much time.
     pub idle_transport_timeout: Duration,
+    /// Maximum long-lived shell channels multiplexed onto one authenticated
+    /// transport. One gives each terminal its own connection; larger values
+    /// reduce authentication and TCP overhead. Normalized when the pool is
+    /// created.
+    pub shells_per_transport: usize,
 }
 
 impl fmt::Debug for SshConfig {
@@ -160,6 +192,7 @@ impl fmt::Debug for SshConfig {
             .field("inactivity_timeout", &self.inactivity_timeout)
             .field("max_transports", &self.max_transports)
             .field("idle_transport_timeout", &self.idle_transport_timeout)
+            .field("shells_per_transport", &self.shells_per_transport)
             .finish()
     }
 }
@@ -503,6 +536,10 @@ struct SshLink {
     /// A timed-out or otherwise broken transport. It is skipped by new
     /// channel opens and reported as unavailable.
     unhealthy: AtomicBool,
+    /// Broadcast when the link can no longer serve channels. Every channel
+    /// lease holds a receiver so a failed transport fails its existing
+    /// channels immediately instead of leaving them waiting on dead I/O.
+    failed: watch::Sender<bool>,
     state: std::sync::Mutex<LinkState>,
 }
 
@@ -516,6 +553,7 @@ enum ChannelKind {
 struct ChannelLease {
     _category: Option<OwnedSemaphorePermit>,
     _total: OwnedSemaphorePermit,
+    link_failed: watch::Receiver<bool>,
 }
 
 struct OpenedSessionChannel {
@@ -537,15 +575,21 @@ struct ChannelBudget {
 }
 
 impl ChannelBudget {
-    fn new() -> Self {
+    fn new(shells_per_transport: usize) -> Self {
         Self {
             total: Arc::new(Semaphore::new(TOTAL_CHANNEL_BUDGET)),
-            shells: Arc::new(Semaphore::new(SHELL_CHANNEL_BUDGET)),
+            shells: Arc::new(Semaphore::new(normalize_shells_per_transport(
+                shells_per_transport,
+            ))),
             sftp: Arc::new(Semaphore::new(SFTP_CHANNEL_BUDGET)),
         }
     }
 
-    fn try_acquire(&self, kind: ChannelKind) -> Option<ChannelLease> {
+    fn try_acquire(
+        &self,
+        kind: ChannelKind,
+        link_failed: watch::Receiver<bool>,
+    ) -> Option<ChannelLease> {
         // Category permits are acquired before the total so a waiting shell
         // cannot retain one of the control slots while its shell cap is full.
         let category = match kind {
@@ -557,6 +601,7 @@ impl ChannelBudget {
         Some(ChannelLease {
             _category: category,
             _total: total,
+            link_failed,
         })
     }
 
@@ -574,12 +619,14 @@ impl ChannelBudget {
 }
 
 impl SshLink {
-    fn new(handle: Handle<ClientHandler>) -> Self {
+    fn new(handle: Handle<ClientHandler>, shells_per_transport: usize) -> Self {
+        let (failed, _) = watch::channel(false);
         Self {
             handle: std::sync::Mutex::new(Some(Arc::new(handle))),
-            budget: ChannelBudget::new(),
+            budget: ChannelBudget::new(shells_per_transport),
             session_limit_reached: AtomicBool::new(false),
             unhealthy: AtomicBool::new(false),
+            failed,
             state: std::sync::Mutex::new(LinkState::default()),
         }
     }
@@ -602,7 +649,13 @@ impl SshLink {
         {
             return None;
         }
-        self.budget.try_acquire(kind)
+        self.budget.try_acquire(kind, self.failed.subscribe())
+    }
+
+    /// Reserve a channel on a newly authenticated link before it is published
+    /// into the pool. The link is fresh, so health checks are not needed.
+    fn acquire_on_new_link(&self, kind: ChannelKind) -> Option<ChannelLease> {
+        self.budget.try_acquire(kind, self.failed.subscribe())
     }
 
     fn has_capacity(&self, kind: ChannelKind) -> bool {
@@ -638,7 +691,10 @@ impl SshLink {
     }
 
     fn mark_unhealthy(&self) {
-        self.unhealthy.store(true, Ordering::SeqCst);
+        if self.unhealthy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.failed.send_replace(true);
     }
 
     fn is_unhealthy(&self) -> bool {
@@ -681,7 +737,16 @@ impl SshLink {
         // a link that simply did not get enough time.
         let caller_bound = deadline <= now + LINK_CHANNEL_TIMEOUT;
         let attempt_deadline = channel_setup_deadline(deadline).min(now + LINK_CHANNEL_TIMEOUT);
-        match timeout_at(attempt_deadline, handle.channel_open_session()).await {
+        let mut link_failed = self.failed.subscribe();
+        let attempt = timeout_at(attempt_deadline, handle.channel_open_session());
+        let opened = tokio::select! {
+            biased;
+            _ = wait_link_failed(&mut link_failed) => {
+                bail!("SSH transport became unavailable");
+            }
+            result = attempt => result,
+        };
+        match opened {
             Ok(Ok(channel)) => Ok(channel),
             Ok(Err(error)) => {
                 // Ordinary channel-open failures (session limit, resource
@@ -705,6 +770,7 @@ impl SshLink {
     }
 
     async fn shutdown(&self) {
+        self.failed.send_replace(true);
         let handle = self
             .handle
             .lock()
@@ -721,15 +787,20 @@ impl SshLink {
 }
 
 impl SshControl {
-    fn new(config: SshConfig, handle: Handle<ClientHandler>) -> Self {
+    fn new(mut config: SshConfig, handle: Handle<ClientHandler>) -> Self {
+        config.shells_per_transport = normalize_shells_per_transport(config.shells_per_transport);
         let idle_timeout = config.idle_transport_timeout;
+        let shells_per_transport = config.shells_per_transport;
         let inner = Arc::new(ControlInner {
             config,
             closed: AtomicBool::new(false),
             anchor_bootstrap_unavailable: AtomicBool::new(false),
             anchor_discovery: Mutex::new(()),
             lifecycle: RwLock::new(()),
-            links: std::sync::Mutex::new(vec![Arc::new(SshLink::new(handle))]),
+            links: std::sync::Mutex::new(vec![Arc::new(SshLink::new(
+                handle,
+                shells_per_transport,
+            ))]),
             grow: Mutex::new(()),
             sftp: Mutex::new(None),
             sftp_open: Mutex::new(()),
@@ -1114,14 +1185,13 @@ impl SshControl {
                 self.inner.config.label()
             );
         }
-        let link = Arc::new(SshLink::new(handle));
+        let link = Arc::new(SshLink::new(handle, self.inner.config.shells_per_transport));
         if self.inner.closed.load(Ordering::SeqCst) {
             link.shutdown().await;
             bail!("SSH connection is closed; reconnect required");
         }
         let lease = link
-            .budget
-            .try_acquire(kind)
+            .acquire_on_new_link(kind)
             .context("new SSH connection did not provide a channel slot")?;
         let channel = match link.open_channel(deadline).await {
             Ok(channel) => channel,
@@ -1255,8 +1325,15 @@ impl SshControl {
         tokio::spawn(async move {
             // The lease lives with this shell channel, so the connection's
             // channel budget remains reserved until the shell ends.
-            let _channel_lease = channel_lease;
-            run_channel(task_control, channel, peer, channel_label, initial_output).await;
+            run_channel(
+                task_control,
+                channel_lease,
+                channel,
+                peer,
+                channel_label,
+                initial_output,
+            )
+            .await;
         });
         Ok(SshSession {
             terminal,
@@ -1526,25 +1603,39 @@ impl SshControl {
 
     async fn run_exec(
         mut channel: Channel<russh::client::Msg>,
-        lease: ChannelLease,
+        mut lease: ChannelLease,
         command: &str,
         deadline: Instant,
         max_output: usize,
     ) -> anyhow::Result<ExecOutput> {
         // Keep the permit until the command and its channel are finished so
         // the idle reaper never closes a transport with a live exec on it.
-        let _lease = lease;
         // Bound the exec request itself. A server that never answers it used
         // to leave callers (agent probes, split-cwd probes) waiting forever.
-        timeout_at(deadline, channel.exec(true, command))
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out requesting remote exec"))?
-            .context("failed to request remote exec")?;
+        let request = timeout_at(deadline, channel.exec(true, command));
+        tokio::select! {
+            biased;
+            _ = wait_link_failed(&mut lease.link_failed) => {
+                let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+                bail!("SSH transport became unavailable");
+            }
+            result = request => {
+                result
+                    .map_err(|_| anyhow::anyhow!("timed out requesting remote exec"))?
+                    .context("failed to request remote exec")?;
+            }
+        }
         let mut output = ExecOutput::default();
+        let mut link_failed = false;
         let deadline = tokio::time::sleep_until(deadline);
         tokio::pin!(deadline);
         loop {
             tokio::select! {
+                biased;
+                _ = wait_link_failed(&mut lease.link_failed) => {
+                    link_failed = true;
+                    break;
+                }
                 _ = &mut deadline => {
                     output.timed_out = true;
                     break;
@@ -1576,7 +1667,10 @@ impl SshControl {
                 }
             }
         }
-        let _ = channel.close().await;
+        let _ = timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+        if link_failed {
+            bail!("SSH transport became unavailable");
+        }
         Ok(output)
     }
 
@@ -1591,13 +1685,23 @@ impl SshControl {
     ) -> anyhow::Result<ExecOutput> {
         let deadline = Instant::now() + timeout;
         let OpenedSessionChannel {
-            mut channel, lease, ..
+            mut channel,
+            mut lease,
+            ..
         } = self.open_session_at(ChannelKind::Control, deadline).await?;
-        let _lease = lease;
-        timeout_at(deadline, channel.exec(true, command))
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out requesting remote exec"))?
-            .context("failed to request remote exec")?;
+        let request = timeout_at(deadline, channel.exec(true, command));
+        tokio::select! {
+            biased;
+            _ = wait_link_failed(&mut lease.link_failed) => {
+                let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+                bail!("SSH transport became unavailable");
+            }
+            result = request => {
+                result
+                    .map_err(|_| anyhow::anyhow!("timed out requesting remote exec"))?
+                    .context("failed to request remote exec")?;
+            }
+        }
         // Write stdin concurrently with draining the output. Writing the whole
         // payload first deadlocks when the remote program starts emitting more
         // than one channel window before consuming its input.
@@ -1609,17 +1713,25 @@ impl SshControl {
             let _ = write_tx.send(result);
         });
         let mut stdin_closed = false;
+        let mut link_failed = false;
         let mut output = ExecOutput::default();
         let deadline = tokio::time::sleep_until(deadline);
         tokio::pin!(deadline);
         loop {
             tokio::select! {
+                biased;
+                _ = wait_link_failed(&mut lease.link_failed) => {
+                    link_failed = true;
+                    break;
+                }
                 _ = &mut deadline => {
                     output.timed_out = true;
                     break;
                 }
                 result = &mut write_rx, if !stdin_closed => {
                     if let Ok(Err(error)) = result {
+                        write_task.abort();
+                        let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
                         return Err(anyhow::Error::new(error)).context("failed to write remote stdin");
                     }
                     channel
@@ -1653,7 +1765,10 @@ impl SshControl {
             }
         }
         write_task.abort();
-        let _ = channel.close().await;
+        let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+        if link_failed {
+            bail!("SSH transport became unavailable");
+        }
         Ok(output)
     }
 
@@ -1862,6 +1977,14 @@ impl SshControl {
         if !link.is_usable() {
             bail!("SSH transport became unhealthy while opening SFTP");
         }
+        // Fail the subsystem promptly when its transport is marked unhealthy;
+        // the next `sftp()` call will build a new one on a healthy link.
+        let mut link_failed = lease.link_failed.clone();
+        let watched_sftp = sftp.clone();
+        tokio::spawn(async move {
+            wait_link_failed(&mut link_failed).await;
+            let _ = watched_sftp.close().await;
+        });
         // Lock order here is lifecycle(read) -> sftp, matching shutdown's
         // lifecycle(write) -> sftp.
         let mut cached = self.inner.sftp.lock().await;
@@ -2459,91 +2582,267 @@ async fn keyboard_interactive(
     Ok(false)
 }
 
+async fn wait_link_failed(failed: &mut watch::Receiver<bool>) {
+    loop {
+        if *failed.borrow() {
+            return;
+        }
+        if failed.changed().await.is_err() {
+            // The link was dropped (for example, retired by the idle reaper).
+            return;
+        }
+    }
+}
+
+enum ShellReadEvent {
+    Data(Vec<u8>),
+    ExitStatus(u32),
+    ExitSignal,
+    Closed,
+}
+
+enum ShellReaderEnd {
+    Terminal,
+    Overflow,
+}
+
+enum ShellFeederEnd {
+    Delivered,
+    InputClosed,
+}
+
+/// Drain one shell channel without ever waiting on its consumer. russh's
+/// transport loop blocks on a bounded per-channel queue, so a terminal that
+/// stops consuming output must not stop this reader from calling `wait()`.
+async fn relay_shell_read(
+    mut read_half: ChannelReadHalf,
+    events: mpsc::UnboundedSender<ShellReadEvent>,
+    backlog: Arc<AtomicUsize>,
+) -> ShellReaderEnd {
+    loop {
+        match read_half.wait().await {
+            Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                let len = data.len();
+                if len == 0 {
+                    continue;
+                }
+                let previous = backlog.fetch_add(len, Ordering::SeqCst);
+                if previous.saturating_add(len) > SHELL_OUTPUT_BACKLOG_LIMIT {
+                    backlog.fetch_sub(len, Ordering::SeqCst);
+                    return ShellReaderEnd::Overflow;
+                }
+                if events.send(ShellReadEvent::Data(data.to_vec())).is_err() {
+                    return ShellReaderEnd::Terminal;
+                }
+            }
+            Some(ChannelMsg::ExitStatus { exit_status }) => {
+                let _ = events.send(ShellReadEvent::ExitStatus(exit_status));
+                return ShellReaderEnd::Terminal;
+            }
+            Some(ChannelMsg::ExitSignal { .. }) => {
+                let _ = events.send(ShellReadEvent::ExitSignal);
+                return ShellReaderEnd::Terminal;
+            }
+            Some(ChannelMsg::Close) | None => {
+                let _ = events.send(ShellReadEvent::Closed);
+                return ShellReaderEnd::Terminal;
+            }
+            Some(ChannelMsg::Eof) => {}
+            _ => {}
+        }
+    }
+}
+
+async fn feed_shell_events(
+    mut events: mpsc::UnboundedReceiver<ShellReadEvent>,
+    feed: cob_session::FeedSender,
+    initial_output: Vec<u8>,
+    label: String,
+    backlog: Arc<AtomicUsize>,
+) -> ShellFeederEnd {
+    let mut received_output = false;
+    if !initial_output.is_empty() {
+        feed.send(cob_session::Feed::Bytes(initial_output)).await;
+    }
+    while let Some(event) = events.recv().await {
+        match event {
+            ShellReadEvent::Data(data) => {
+                let len = data.len();
+                if !received_output {
+                    received_output = true;
+                    log::info!("SSH shell {label}: first output arrived ({} bytes)", len);
+                }
+                feed.send(cob_session::Feed::Bytes(data)).await;
+                backlog.fetch_sub(len, Ordering::SeqCst);
+            }
+            ShellReadEvent::ExitStatus(exit_status) => {
+                log::info!("SSH shell {label}: exit status {exit_status}");
+                feed.send(cob_session::Feed::Exit(Some(exit_status as i32)))
+                    .await;
+                // The actor holds the exit until EOF so any data already
+                // queued behind it is parsed into the final frame instead of
+                // being dropped.
+                feed.send(cob_session::Feed::Eof).await;
+                return ShellFeederEnd::Delivered;
+            }
+            ShellReadEvent::ExitSignal => {
+                log::warn!("SSH shell {label}: exit signal received");
+                feed.send(cob_session::Feed::Exit(None)).await;
+                feed.send(cob_session::Feed::Eof).await;
+                return ShellFeederEnd::Delivered;
+            }
+            ShellReadEvent::Closed => {
+                log::warn!("SSH shell {label}: channel closed");
+                feed.send(cob_session::Feed::Exit(None)).await;
+                feed.send(cob_session::Feed::Eof).await;
+                return ShellFeederEnd::Delivered;
+            }
+        }
+    }
+    // The reader ended without a terminal event. Link failure and backlog
+    // overflow are reported by the owner after it aborts this feeder.
+    ShellFeederEnd::InputClosed
+}
+
 async fn run_channel(
     _control: SshControl,
-    mut channel: Channel<russh::client::Msg>,
+    mut lease: ChannelLease,
+    channel: Channel<russh::client::Msg>,
     mut peer: cob_session::StreamPeer,
     label: String,
     initial_output: Vec<u8>,
 ) {
-    // A separate feed handle lets the pump await a full queue without blocking
-    // a runtime worker; `commands` stays owned by this task.
     let feed = peer.feed_handle();
-    if !initial_output.is_empty() {
-        feed.send(cob_session::Feed::Bytes(initial_output)).await;
-    }
-    let mut received_output = false;
+    let (read_half, write_half): (ChannelReadHalf, ChannelWriteHalf<russh::client::Msg>) =
+        channel.split();
+    let backlog = Arc::new(AtomicUsize::new(0));
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let mut reader = tokio::spawn(relay_shell_read(read_half, event_tx, backlog.clone()));
+    let mut feeder = tokio::spawn(feed_shell_events(
+        event_rx,
+        feed.clone(),
+        initial_output,
+        label.clone(),
+        backlog,
+    ));
+    let mut failure = None;
+
     loop {
         tokio::select! {
+            biased;
+            _ = wait_link_failed(&mut lease.link_failed) => {
+                log::warn!("SSH shell {label}: transport became unhealthy; failing channel");
+                failure = Some("SSH connection became unavailable".to_string());
+                break;
+            }
             command = peer.commands.recv() => {
                 let Some(command) = command else {
-                    let _ = channel.close().await;
                     break;
                 };
                 match command {
                     cob_session::StreamCommand::Write(bytes) => {
-                        if let Err(error) = channel.data_bytes(bytes).await {
-                            feed.send(cob_session::Feed::Error(format!("ssh write failed: {error}"))).await;
-                            break;
+                        let result = tokio::select! {
+                            biased;
+                            _ = wait_link_failed(&mut lease.link_failed) => None,
+                            result = write_half.data_bytes(bytes) => Some(result),
+                        };
+                        match result {
+                            Some(Ok(())) => {}
+                            Some(Err(error)) => {
+                                log::warn!("SSH shell {label}: write failed: {error}");
+                                failure = Some(format!("ssh write failed: {error}"));
+                                break;
+                            }
+                            None => {
+                                failure = Some("SSH connection became unavailable".to_string());
+                                break;
+                            }
                         }
                     }
                     cob_session::StreamCommand::Resize(cols, rows) => {
-                        if let Err(error) = channel
-                            .window_change(cols.max(2) as u32, rows.max(1) as u32, 0, 0)
-                            .await
-                        {
-                            feed.send(cob_session::Feed::Error(format!("ssh resize failed: {error}"))).await;
+                        let result = tokio::select! {
+                            biased;
+                            _ = wait_link_failed(&mut lease.link_failed) => None,
+                            result = write_half.window_change(
+                                cols.max(2) as u32,
+                                rows.max(1) as u32,
+                                0,
+                                0,
+                            ) => Some(result),
+                        };
+                        match result {
+                            Some(Ok(())) => {}
+                            Some(Err(error)) => {
+                                log::warn!("SSH shell {label}: resize failed: {error}");
+                                failure = Some(format!("ssh resize failed: {error}"));
+                                break;
+                            }
+                            None => {
+                                failure = Some("SSH connection became unavailable".to_string());
+                                break;
+                            }
                         }
                     }
-                    cob_session::StreamCommand::Close => {
-                        let _ = channel.close().await;
+                    cob_session::StreamCommand::Close => break,
+                }
+            }
+            result = &mut reader => {
+                match result {
+                    Ok(ShellReaderEnd::Terminal) => {
+                        let drain = timeout(SHELL_FEED_DRAIN_TIMEOUT, &mut feeder);
+                        tokio::pin!(drain);
+                        tokio::select! {
+                            biased;
+                            _ = wait_link_failed(&mut lease.link_failed) => {
+                                failure = Some("SSH connection became unavailable".to_string());
+                            }
+                            result = &mut drain => {
+                                if !matches!(result, Ok(Ok(ShellFeederEnd::Delivered))) {
+                                    log::warn!(
+                                        "SSH shell {label}: output drain ended before the terminal received its exit"
+                                    );
+                                    failure = Some(
+                                        "SSH terminal output could not be delivered".to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    Ok(ShellReaderEnd::Overflow) => {
+                        log::warn!(
+                            "SSH shell {label}: output backlog exceeded {} bytes; failing stalled channel",
+                            SHELL_OUTPUT_BACKLOG_LIMIT
+                        );
+                        failure =
+                            Some("SSH output backlog exceeded; closing stalled terminal".to_string());
+                        break;
+                    }
+                    Err(error) => {
+                        log::warn!("SSH shell {label}: channel relay failed: {error}");
+                        failure = Some("SSH channel relay failed".to_string());
                         break;
                     }
                 }
             }
-            message = channel.wait() => {
-                match message {
-                    Some(ChannelMsg::Data { data }) => {
-                        if !received_output {
-                            received_output = true;
-                            log::info!(
-                                "SSH shell {label}: first output arrived ({} bytes)",
-                                data.len()
-                            );
-                        }
-                        feed.send(cob_session::Feed::Bytes(data.to_vec())).await
-                    }
-                    Some(ChannelMsg::ExtendedData { data, .. }) => feed.send(cob_session::Feed::Bytes(data.to_vec())).await,
-                    Some(ChannelMsg::ExitStatus { exit_status }) => {
-                        log::info!(
-                            "SSH shell {label}: exit status {exit_status}"
-                        );
-                        feed.send(cob_session::Feed::Exit(Some(exit_status as i32))).await;
-                        // The actor holds the exit until EOF so any data
-                        // already queued behind it is parsed into the final
-                        // frame instead of being dropped.
-                        feed.send(cob_session::Feed::Eof).await;
-                        break;
-                    }
-                    Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
-                        log::warn!(
-                            "SSH shell {label}: exit signal {signal_name:?}"
-                        );
-                        feed.send(cob_session::Feed::Exit(None)).await;
-                        feed.send(cob_session::Feed::Eof).await;
-                        break;
-                    }
-                    Some(ChannelMsg::Close) | None => {
-                        log::warn!("SSH shell {label}: channel closed");
-                        feed.send(cob_session::Feed::Exit(None)).await;
-                        feed.send(cob_session::Feed::Eof).await;
-                        break;
-                    }
-                    Some(ChannelMsg::Eof) => {}
-                    _ => {}
+            result = &mut feeder => {
+                if !matches!(result, Ok(ShellFeederEnd::Delivered)) {
+                    log::warn!("SSH shell {label}: output feeder ended unexpectedly");
+                    failure = Some("SSH channel relay failed".to_string());
                 }
+                break;
             }
         }
+    }
+
+    reader.abort();
+    feeder.abort();
+    let _ = timeout(CHANNEL_CLOSE_TIMEOUT, write_half.close()).await;
+    if let Some(message) = failure {
+        tokio::spawn(async move {
+            feed.send(cob_session::Feed::Error(message)).await;
+            feed.send(cob_session::Feed::Eof).await;
+        });
     }
 }
 
@@ -2634,6 +2933,7 @@ mod tests {
             inactivity_timeout: None,
             max_transports: DEFAULT_MAX_TRANSPORTS,
             idle_transport_timeout: DEFAULT_IDLE_TRANSPORT_TIMEOUT,
+            shells_per_transport: DEFAULT_SHELLS_PER_TRANSPORT,
         };
         assert_eq!(config.label(), "dev@example.com");
         let debug = format!("{config:?}");
@@ -2654,60 +2954,138 @@ mod tests {
     }
 
     #[test]
-    fn channel_budget_reserves_control_capacity_under_long_lived_load() {
-        let budget = ChannelBudget::new();
+    fn shells_per_transport_is_normalized_to_the_supported_range() {
+        assert_eq!(DEFAULT_SHELLS_PER_TRANSPORT, 1);
+        assert_eq!(normalize_shells_per_transport(0), MIN_SHELLS_PER_TRANSPORT);
+        assert_eq!(normalize_shells_per_transport(1), 1);
+        assert_eq!(normalize_shells_per_transport(2), 2);
+        assert_eq!(
+            normalize_shells_per_transport(MAX_SHELLS_PER_TRANSPORT),
+            MAX_SHELLS_PER_TRANSPORT
+        );
+        assert_eq!(
+            normalize_shells_per_transport(usize::MAX),
+            MAX_SHELLS_PER_TRANSPORT
+        );
+    }
+
+    fn lease_watch() -> watch::Receiver<bool> {
+        watch::channel(false).1
+    }
+
+    #[test]
+    fn channel_budget_caps_shells_per_transport() {
+        let budget = ChannelBudget::new(DEFAULT_SHELLS_PER_TRANSPORT);
         let mut leases = Vec::new();
-        for _ in 0..SHELL_CHANNEL_BUDGET {
-            leases.push(budget.try_acquire(ChannelKind::Shell).expect("shell slot"));
+        for _ in 0..DEFAULT_SHELLS_PER_TRANSPORT {
+            leases.push(
+                budget
+                    .try_acquire(ChannelKind::Shell, lease_watch())
+                    .expect("shell slot"),
+            );
         }
-        leases.push(budget.try_acquire(ChannelKind::Sftp).expect("SFTP slot"));
+
+        assert!(
+            budget
+                .try_acquire(ChannelKind::Shell, lease_watch())
+                .is_none(),
+            "the shell cap must reject a shell beyond the configured fan-out"
+        );
+        assert!(
+            budget
+                .try_acquire(ChannelKind::Control, lease_watch())
+                .is_some(),
+            "capping shells must leave control capacity available"
+        );
+        drop(leases);
+    }
+
+    #[test]
+    fn channel_budget_reserves_control_capacity_under_long_lived_load() {
+        let shell_slots = 2;
+        let budget = ChannelBudget::new(shell_slots);
+        let mut leases = Vec::new();
+        for _ in 0..shell_slots {
+            leases.push(
+                budget
+                    .try_acquire(ChannelKind::Shell, lease_watch())
+                    .expect("shell slot"),
+            );
+        }
+        leases.push(
+            budget
+                .try_acquire(ChannelKind::Sftp, lease_watch())
+                .expect("SFTP slot"),
+        );
         for _ in 0..RESERVED_CONTROL_CHANNELS {
             leases.push(
                 budget
-                    .try_acquire(ChannelKind::Control)
+                    .try_acquire(ChannelKind::Control, lease_watch())
                     .expect("reserved control slot"),
             );
         }
 
         assert!(
-            budget.try_acquire(ChannelKind::Shell).is_none(),
+            budget
+                .try_acquire(ChannelKind::Shell, lease_watch())
+                .is_none(),
             "the shell cap must reject a shell beyond the available budget"
         );
+        for _ in 0..(TOTAL_CHANNEL_BUDGET - shell_slots - SFTP_CHANNEL_BUDGET - 1) {
+            leases.push(
+                budget
+                    .try_acquire(ChannelKind::Control, lease_watch())
+                    .expect("remaining control capacity"),
+            );
+        }
+        assert_eq!(budget.total.available_permits(), 0);
         assert!(
-            budget.try_acquire(ChannelKind::Control).is_none(),
+            budget
+                .try_acquire(ChannelKind::Control, lease_watch())
+                .is_none(),
             "the total cap must bound control traffic"
         );
 
         leases.pop();
         let _control = budget
-            .try_acquire(ChannelKind::Control)
+            .try_acquire(ChannelKind::Control, lease_watch())
             .expect("released control capacity becomes available");
     }
 
     #[test]
     fn shell_capacity_requires_both_the_shell_and_total_budget() {
-        let budget = ChannelBudget::new();
+        let shell_slots = 2;
+        let budget = ChannelBudget::new(shell_slots);
         let mut leases = Vec::new();
-        for _ in 0..SHELL_CHANNEL_BUDGET - 1 {
-            leases.push(budget.try_acquire(ChannelKind::Shell).expect("shell slot"));
+        for _ in 0..shell_slots - 1 {
+            leases.push(
+                budget
+                    .try_acquire(ChannelKind::Shell, lease_watch())
+                    .expect("shell slot"),
+            );
         }
-        leases.push(budget.try_acquire(ChannelKind::Sftp).expect("SFTP slot"));
         leases.push(
             budget
-                .try_acquire(ChannelKind::Control)
-                .expect("first control slot"),
+                .try_acquire(ChannelKind::Sftp, lease_watch())
+                .expect("SFTP slot"),
         );
-        leases.push(
-            budget
-                .try_acquire(ChannelKind::Control)
-                .expect("second control slot"),
-        );
+        for _ in 0..(TOTAL_CHANNEL_BUDGET - (shell_slots - 1) - SFTP_CHANNEL_BUDGET) {
+            leases.push(
+                budget
+                    .try_acquire(ChannelKind::Control, lease_watch())
+                    .expect("control slot"),
+            );
+        }
 
         assert!(budget.shells.available_permits() > 0);
         assert_eq!(budget.total.available_permits(), 0);
         assert!(!budget.has_capacity(ChannelKind::Shell));
         assert!(budget.has_category_capacity(ChannelKind::Shell));
-        assert!(budget.try_acquire(ChannelKind::Shell).is_none());
+        assert!(
+            budget
+                .try_acquire(ChannelKind::Shell, lease_watch())
+                .is_none()
+        );
 
         leases.pop();
         assert!(budget.has_capacity(ChannelKind::Shell));

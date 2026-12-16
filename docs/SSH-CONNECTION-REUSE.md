@@ -7,8 +7,8 @@
 > 实现差异（2026-12-14）：PID + 进程启动时间 + SID/TTY anchor 由 `open_shell` 在 PTY exec 包装中输出随机
 > marker 并原地捕获，没有使用 PID 文件；anchor 在进入终端网格前剥离，探针在同一份带 `lstart` 的 `ps`
 > 快照中同时校验这些字段以拒绝 PID 复用；CWD 读取前后也会复核同一身份。通道预算实际
-> 每条 transport 为总 10、shell 8、SFTP 1，并为交互 exec 与探针保留 1 个轮转名额；
-> shell 满载时自动增加 transport，终端数量不受单连接上限约束，所有获取都带 deadline。
+> 每条 transport 为总 10、shell 默认 1（可在设置页终端分区配置为 1–8）、SFTP 1，并为交互 exec 与探针保留控制容量；
+> shell 满载时自动增加 transport，终端数量不受单连接上限约束，所有获取都带 deadline。link 标记为不健康时会 fail-fast 该 link 上的既有 channel；每个 shell 的 reader 独立排空输出，单终端消费背压不会再阻塞整个 transport。
 > 这已消除多 pane 串号和长生命周期通道永久饿死控制操作的问题；链路健康状态
 > （`Healthy` / `Degraded` / `Down`）和占位符/终端的手动宿主重连入口已落地，自动断线重连
 > 仍需按 §6.4 单独实现。
@@ -18,7 +18,7 @@
 | 问题 | 现状 |
 | --- | --- |
 | 首要目的是什么？ | 降 SSH 场景的性能消耗：省掉反复的 TCP + 握手 + 认证与 SFTP 握手，让 tab/分屏/工作区切换即时可用（见 §4 G5）；登录 shell 启动开销不在本方案范围（见 §4 非目标） |
-| 一条 SSH 连接能承载多个 shell 吗？ | 能。每条 transport 默认承载 8 个 shell；容量满后连接池自动认证下一条 transport |
+| 一条 SSH 连接能承载多个 shell 吗？ | 默认一终端一连接；可在设置页终端分区把每条 transport 的 shell 上限配置为 1–8，容量满后连接池自动认证下一条 transport |
 | 同一工作区开多个 tab 会重连吗？ | 通常不会。优先复用连接池中的空闲 shell 名额，只有全部满载才新增 transport |
 | 多个远程工作区会各自重连吗？ | 不会。窗口内所有工作区共享同一个连接池 |
 | SFTP 会复用吗？ | 会。窗口内共享一个 SFTP subsystem，远程文件能力复用同一 `SshControl` |
@@ -191,8 +191,8 @@ UI：
 
 ### 6.5 容量与第二条连接
 
-- 当前每条 transport 预算为总 10、shell 8、SFTP 1，并保留 1 个 exec/探针名额；在 OpenSSH 默认 `MaxSessions=10` 下，8 个终端加 FILES 的共享 SFTP 可以同时工作。第 9 个 shell 及其他超出单连接容量的终端会自动触发下一条 transport，不再向用户返回 `MaxSessions` 配额错误。
-- 已实现连接池：`RemoteWindow.control` 维护按需扩容的 transport pool，关闭 pane 时归还对应 shell 名额；探针锚点是 PID，不受 transport 归属影响；空闲 transport 自动收缩到至少一条，池总量受 `max_transports` 限制，认证失败按指数退避。后续只保留显式 `MaxSessions` 探测。
+- 当前每条 transport 预算为总 10、shell 默认 1（可配置 1–8）、SFTP 1，并保留 exec/探针控制容量；在 OpenSSH 默认 `MaxSessions=10` 下，默认每个终端独占一条 transport，提高 shell 上限后可在同一 transport 上复用并保留共享 SFTP 与控制通道容量。shell 名额耗尽后会自动触发下一条 transport，不再向用户返回 `MaxSessions` 配额错误。
+- 已实现连接池：`RemoteWindow.control` 维护按需扩容的 transport pool，关闭 pane 时归还对应 shell 名额；探针锚点是 PID，不受 transport 归属影响；link 不健康时既有 channel 立即失败，单 channel 输出背压由独立 reader 隔离；空闲 transport 自动收缩到至少一条，池总量受 `max_transports` 限制（默认 128），认证失败按指数退避。后续只保留显式 `MaxSessions` 探测。
 
 ### 6.6 文档与测试同步
 
