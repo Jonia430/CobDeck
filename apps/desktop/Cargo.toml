@@ -34,6 +34,9 @@ gpui-kit = { version = "0.11", default-features = false, features = [
     "tree-sitter-typescript",
     "tree-sitter-yaml",
 ] }
+# Keep the preview's block-level scroll mapping in lockstep with gpui-kit's
+# Markdown view, which parses through the same crate.
+markdown = "1.0"
 cob-brand.workspace = true
 cob-term-core.workspace = true
 cob-term-gpui.workspace = true

@@ -13,6 +13,7 @@
 //! that happens to contain `![...]` is not rewritten.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,6 +26,100 @@ pub const MAX_PREVIEW_BYTES: usize = 512 * 1024;
 /// A single image larger than this stays alt text: decoding it would stall
 /// the preview for no benefit.
 const MAX_PREVIEW_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Zero-based source-line span of one top-level Markdown block.
+///
+/// The rendered preview virtualizes its top-level blocks in source order.
+/// Keeping the same numbering here lets the editor and preview translate a
+/// vertical scroll position through the document itself instead of through
+/// unrelated pixel heights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockLineSpan {
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
+/// Top-level block line spans in the order the preview's list renders them.
+///
+/// This mirrors the default parser configuration used by gpui-base's
+/// `TextView`: GFM plus math constructs, with frontmatter disabled. The parser
+/// has historically panicked on a few malformed inputs, so it is isolated the
+/// same way the view isolates it; a failed parse behaves like one plain-text
+/// block.
+pub fn block_line_spans(source: &str) -> Vec<BlockLineSpan> {
+    let mut options = markdown::ParseOptions::gfm();
+    options.constructs.frontmatter = false;
+    options.constructs.math_text = true;
+    options.constructs.math_flow = true;
+
+    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        markdown::to_mdast(source, &options)
+    }))
+    .ok()
+    .and_then(Result::ok);
+
+    let Some(markdown::mdast::Node::Root(root)) = parsed else {
+        return vec![BlockLineSpan {
+            start_line: 0,
+            end_line: source.split('\n').count().saturating_sub(1),
+        }];
+    };
+
+    let mut next_line = 0;
+    root.children
+        .iter()
+        .map(|node| {
+            let span = node
+                .position()
+                .map(|position| {
+                    let start = position.start.offset.min(source.len());
+                    let end = position.end.offset.min(source.len());
+                    let start_line = line_index_at_offset(source, start);
+                    let end_line = if end > start {
+                        line_index_at_offset(source, end - 1)
+                    } else {
+                        start_line
+                    };
+                    BlockLineSpan {
+                        start_line,
+                        end_line: end_line.max(start_line),
+                    }
+                })
+                .unwrap_or(BlockLineSpan {
+                    start_line: next_line,
+                    end_line: next_line,
+                });
+            next_line = span.end_line.saturating_add(1);
+            span
+        })
+        .collect()
+}
+
+/// Byte range covering whole source lines `start_line..=end_line`.
+pub fn block_byte_range(source: &str, span: BlockLineSpan) -> Range<usize> {
+    let start = line_byte_range(source, span.start_line).start;
+    let end = line_byte_range(source, span.end_line).end;
+    start..end.max(start)
+}
+
+fn line_index_at_offset(source: &str, offset: usize) -> usize {
+    source.as_bytes()[..offset.min(source.len())]
+        .iter()
+        .filter(|byte| **byte == b'\n')
+        .count()
+}
+
+fn line_byte_range(source: &str, line: usize) -> Range<usize> {
+    let mut start = 0;
+    for (index, segment) in source.split_inclusive('\n').enumerate() {
+        let end = start + segment.len();
+        if index == line {
+            return start..end;
+        }
+        start = end;
+    }
+    source.len()..source.len()
+}
 
 /// Where a document's relative image URLs resolve from. Both fields are `None`
 /// when the document is remote: its images live on the SSH host and reading
@@ -310,5 +405,37 @@ mod tests {
     #[test]
     fn https_url_without_a_scheme_separator_is_rejected() {
         assert_eq!(alt_text("![x](mailto:a@b)"), "x");
+    }
+
+    #[test]
+    fn top_level_blocks_keep_their_source_line_spans() {
+        let source = "# Title\n\nfirst line\nsecond line\n\n```rust\nfn x() {}\n```\n";
+        assert_eq!(
+            block_line_spans(source),
+            vec![
+                BlockLineSpan {
+                    start_line: 0,
+                    end_line: 0,
+                },
+                BlockLineSpan {
+                    start_line: 2,
+                    end_line: 3,
+                },
+                BlockLineSpan {
+                    start_line: 5,
+                    end_line: 7,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn block_byte_range_covers_all_source_lines_in_the_block() {
+        let source = "# Title\n\nfirst\nsecond\n";
+        let span = BlockLineSpan {
+            start_line: 2,
+            end_line: 3,
+        };
+        assert_eq!(&source[block_byte_range(source, span)], "first\nsecond\n");
     }
 }

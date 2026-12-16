@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use cob_fs::{FileContent, FsError, WriteResult};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::input::{Rope, RopeExt};
-use gpui_kit::base::text::{TextView, TextViewStyle};
+use gpui_kit::base::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::Theme;
 use gpui_kit::component::highlighter::{GrammarConfig, LanguageRegistry};
 use gpui_kit::component::{
@@ -33,8 +33,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, Corners, CursorStyle, DragMoveEvent, ElementId, Entity,
-    EventEmitter, FocusHandle, HighlightStyle, ImgResourceLoader, MouseButton, MouseDownEvent,
+    AnyElement, App, Bounds, Context, Corners, CursorStyle, DragMoveEvent, Entity, EventEmitter,
+    FocusHandle, HighlightStyle, ImgResourceLoader, ListOffset, MouseButton, MouseDownEvent,
     Pixels, Point, Render, Resource, ScrollDelta, ScrollEvent, SharedString, Size, Subscription,
     Window, canvas, div, px, relative,
 };
@@ -47,7 +47,7 @@ use crate::image_viewer::{
     IMAGE_ZOOM_STEP, ImageAnimation, ImagePanDrag, ImageViewerMetrics, image_anchor_zoom,
     image_clamp_pan, image_fit_scale, image_frame_index, schedule_image_frame,
 };
-use crate::markdown::{self, ImageBases, MAX_PREVIEW_BYTES};
+use crate::markdown::{self, BlockLineSpan, ImageBases, MAX_PREVIEW_BYTES};
 use crate::prefs::{self, AutoSaveMode, Prefs};
 
 const TCL_HIGHLIGHTS_QUERY: &str = r#"
@@ -124,6 +124,56 @@ const GUTTER_FONT_SCALE: f32 = 0.78;
 const GUTTER_MIN_FONT_SIZE: f32 = 9.0;
 const GUTTER_GAP: f32 = 4.0;
 
+/// A point in the source document used to carry vertical position between the
+/// code editor and the rendered Markdown preview.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SourceAnchor {
+    /// Zero-based buffer/source line.
+    line: usize,
+    /// Fraction scrolled through that line, in `0.0..=1.0`.
+    fraction: f64,
+}
+
+/// Convert a source anchor to a preview list offset.
+///
+/// The preview virtualizes top-level Markdown blocks, whose rendered heights
+/// do not match source line heights. Mapping through the source block keeps
+/// the same part of the document visible in both modes.
+fn preview_scroll_anchor(blocks: &[BlockLineSpan], anchor: SourceAnchor) -> Option<(usize, f32)> {
+    if blocks.is_empty() {
+        return None;
+    }
+    let block_ix = blocks
+        .iter()
+        .position(|block| block.end_line >= anchor.line)
+        .unwrap_or(blocks.len() - 1);
+    let block = blocks[block_ix];
+    let block_rows = block.end_line.saturating_sub(block.start_line).max(1) as f64;
+    let line_in_block =
+        anchor.line.saturating_sub(block.start_line) as f64 + anchor.fraction.clamp(0.0, 1.0);
+    let fraction = (line_in_block / block_rows).clamp(0.0, 1.0);
+    Some((block_ix, fraction as f32))
+}
+
+/// Convert a preview block index and in-block pixel fraction back to a source
+/// anchor. The inverse lets preview scrolling resume the editor at the same
+/// part of the document.
+fn source_scroll_anchor(
+    blocks: &[BlockLineSpan],
+    block_ix: usize,
+    block_fraction: f32,
+) -> Option<SourceAnchor> {
+    let block_ix = block_ix.min(blocks.len().checked_sub(1)?);
+    let block = blocks[block_ix];
+    let block_rows = block.end_line.saturating_sub(block.start_line) as f64;
+    let position = block.start_line as f64 + f64::from(block_fraction.clamp(0.0, 1.0)) * block_rows;
+    let line = position.floor() as usize;
+    Some(SourceAnchor {
+        line: line.min(block.end_line),
+        fraction: (position - line as f64).clamp(0.0, 1.0),
+    })
+}
+
 /// Keep line numbers visually subordinate to the code without giving up the
 /// editor's one-column-per-digit alignment. The default six-pixel gap and body
 /// font size make a five-digit gutter feel like a separate panel in large files.
@@ -196,6 +246,13 @@ pub struct EditorPane {
     /// A `.md`/`.markdown` file can switch between editing and preview.
     markdown: bool,
     preview: bool,
+    /// Retained rendered state so leaving and re-entering preview does not
+    /// recreate its virtualized list from the top.
+    preview_state: Option<Entity<TextViewState>>,
+    /// Source last handed to [`Self::preview_state`], including image rewrites.
+    synced_preview_source: Option<SharedString>,
+    /// Invalidates a deferred preview-scroll correction after another toggle.
+    preview_scroll_generation: u64,
     /// Whether long lines wrap. The default is off so KIT exposes its native
     /// horizontal scrollbar and caret/selection auto-scroll.
     soft_wrap: bool,
@@ -327,6 +384,9 @@ impl EditorPane {
             root: content.root.clone(),
             markdown,
             preview: false,
+            preview_state: None,
+            synced_preview_source: None,
+            preview_scroll_generation: 0,
             soft_wrap: false,
             detail: detail.into(),
             truncated: content.truncated,
@@ -389,6 +449,12 @@ impl EditorPane {
                 .as_deref(),
             Some("md" | "markdown" | "mdx")
         );
+        if !self.markdown {
+            self.preview = false;
+            self.preview_state = None;
+            self.synced_preview_source = None;
+            self.preview_scroll_generation = self.preview_scroll_generation.wrapping_add(1);
+        }
         self.path = new_path.clone().into();
         self.backend_path = new_path.clone().into();
         if let Some(root) = &self.root {
@@ -442,10 +508,217 @@ impl EditorPane {
         if !self.markdown {
             return false;
         }
-        self.preview = !self.preview;
+        self.preview_scroll_generation = self.preview_scroll_generation.wrapping_add(1);
+        if self.preview {
+            if self.state.read(cx).text().len() <= MAX_PREVIEW_BYTES {
+                if let Some(anchor) = self.source_anchor_from_preview(cx) {
+                    self.scroll_editor_to_source_anchor(anchor, cx);
+                }
+            }
+            self.preview = false;
+            self.focus(window, cx);
+            cx.notify();
+            return true;
+        }
+
+        let editor_anchor = self.editor_source_anchor(cx);
+        let generation = self.preview_scroll_generation;
+        let mut preview_target = None;
+        if self.state.read(cx).text().len() <= MAX_PREVIEW_BYTES {
+            let (source, preview_state) = self.sync_preview_state(cx);
+            let blocks = markdown::block_line_spans(&source);
+            if let Some(anchor) = editor_anchor
+                && let Some((block_ix, block_fraction)) = preview_scroll_anchor(&blocks, anchor)
+            {
+                // Make the target visible in the first preview frame, then
+                // align its block at the top after the list has measured it.
+                self.reveal_preview_block(&preview_state, &source, &blocks, block_ix, cx);
+                preview_target = Some((preview_state, block_ix, block_fraction));
+            }
+        }
+        self.preview = true;
+        if let Some((preview_state, block_ix, block_fraction)) = preview_target {
+            cx.on_next_frame(window, move |this, window, cx| {
+                this.finish_preview_scroll(
+                    &preview_state,
+                    generation,
+                    block_ix,
+                    block_fraction,
+                    0,
+                    window,
+                    cx,
+                );
+            });
+        }
         self.focus(window, cx);
         cx.notify();
         true
+    }
+
+    fn ensure_preview_state(&mut self, cx: &mut Context<Self>) -> Entity<TextViewState> {
+        if let Some(state) = &self.preview_state {
+            return state.clone();
+        }
+        let state = cx.new(|cx| TextViewState::markdown("", cx));
+        self.preview_state = Some(state.clone());
+        state
+    }
+
+    fn rewritten_preview_source(&self, cx: &App) -> String {
+        let text = self.state.read(cx).text().to_string();
+        markdown::rewrite_images(
+            &text,
+            ImageBases {
+                base_dir: self.base_dir.as_deref(),
+                root: self.root.as_deref(),
+            },
+        )
+        .0
+    }
+
+    fn sync_preview_state(&mut self, cx: &mut Context<Self>) -> (String, Entity<TextViewState>) {
+        let source = self.rewritten_preview_source(cx);
+        let state = self.ensure_preview_state(cx);
+        if self.synced_preview_source.as_deref() != Some(source.as_str()) {
+            let text = SharedString::from(source.clone());
+            state.update(cx, |state, cx| state.set_text(&text, cx));
+            self.synced_preview_source = Some(text);
+        }
+        (source, state)
+    }
+
+    fn editor_source_anchor(&self, cx: &App) -> Option<SourceAnchor> {
+        let state = self.state.read(cx);
+        let line_height = f64::from(f32::from(state.line_height()?));
+        if line_height <= 0.0 {
+            return None;
+        }
+        let row_position = (-state.scroll_y_f64() / line_height).max(0.0);
+        let last_row = state.display_map().display_row_count().saturating_sub(1);
+        let row = (row_position.floor() as usize).min(last_row);
+        Some(SourceAnchor {
+            line: state.display_map().display_row_to_buffer_line(row),
+            fraction: (row_position - row as f64).clamp(0.0, 1.0),
+        })
+    }
+
+    fn source_anchor_from_preview(&self, cx: &App) -> Option<SourceAnchor> {
+        let state = self.preview_state.as_ref()?.read(cx);
+        let rendered = state.rendered_text();
+        let blocks = markdown::block_line_spans(rendered.source());
+        if blocks.is_empty() {
+            return None;
+        }
+        let list = state.list_state();
+        let top = list.logical_scroll_top();
+        let fraction = if top.item_ix >= blocks.len() {
+            1.0
+        } else {
+            list.bounds_for_item(top.item_ix)
+                .map(|bounds| {
+                    let height = f32::from(bounds.size.height);
+                    if height > 0.0 {
+                        (f32::from(top.offset_in_item) / height).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0)
+        };
+        source_scroll_anchor(&blocks, top.item_ix, fraction)
+    }
+
+    fn scroll_editor_to_source_anchor(&mut self, anchor: SourceAnchor, cx: &mut Context<Self>) {
+        let target_y = {
+            let state = self.state.read(cx);
+            let Some(line_height) = state.line_height() else {
+                return;
+            };
+            let last_line = state.text().lines_len().saturating_sub(1);
+            let line = anchor.line.min(last_line);
+            let display_row = state.display_map().buffer_line_to_display_row(line);
+            -((display_row as f64 + anchor.fraction.clamp(0.0, 1.0))
+                * f64::from(f32::from(line_height)))
+        };
+        self.state.update(cx, |state, cx| {
+            state.set_scroll_y_f64(target_y, cx);
+        });
+    }
+
+    fn reveal_preview_block(
+        &self,
+        preview_state: &Entity<TextViewState>,
+        source: &str,
+        blocks: &[BlockLineSpan],
+        block_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(block) = blocks.get(block_ix).copied() else {
+            return;
+        };
+        let source_range = markdown::block_byte_range(source, block);
+        if source_range.is_empty() {
+            return;
+        }
+        preview_state.update(cx, |state, cx| {
+            let rendered = state.rendered_text();
+            if let Some(range) = rendered.range_for_source(source_range) {
+                let _ = state.reveal_range(range, cx);
+            }
+        });
+    }
+
+    fn finish_preview_scroll(
+        &mut self,
+        preview_state: &Entity<TextViewState>,
+        generation: u64,
+        block_ix: usize,
+        block_fraction: f32,
+        attempt: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.preview || self.preview_scroll_generation != generation {
+            return;
+        }
+        let (item_count, bounds) = {
+            let state = preview_state.read(cx);
+            let list = state.list_state();
+            (list.item_count(), list.bounds_for_item(block_ix))
+        };
+        if item_count == 0 || (bounds.is_none() && attempt < 8) {
+            let preview_state = preview_state.clone();
+            cx.on_next_frame(window, move |this, window, cx| {
+                this.finish_preview_scroll(
+                    &preview_state,
+                    generation,
+                    block_ix,
+                    block_fraction,
+                    attempt.saturating_add(1),
+                    window,
+                    cx,
+                );
+            });
+            return;
+        }
+        if item_count == 0 {
+            return;
+        }
+        let item_ix = block_ix.min(item_count - 1);
+        let offset_in_item = if item_ix == block_ix {
+            bounds
+                .map(|bounds| bounds.size.height * block_fraction.clamp(0.0, 1.0))
+                .unwrap_or(px(0.0))
+        } else {
+            px(0.0)
+        };
+        preview_state.update(cx, |state, _| {
+            state.list_state().scroll_to(ListOffset {
+                item_ix,
+                offset_in_item,
+            });
+        });
+        cx.notify();
     }
 
     fn refresh_dirty(&mut self, cx: &mut Context<Self>) {
@@ -784,7 +1057,7 @@ impl EditorPane {
     /// The rendered Markdown body. The source is the live editor buffer, so a
     /// preview reflects unsaved edits; images are rewritten here (not by
     /// `TextView`) so remote URLs never turn into a network request.
-    fn markdown_preview(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn markdown_preview(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let text = self.state.read(cx).text().to_string();
         if text.len() > MAX_PREVIEW_BYTES {
             return v_flex()
@@ -810,20 +1083,23 @@ impl EditorPane {
                 root: self.root.as_deref(),
             },
         );
-        TextView::markdown(
-            ElementId::Name(SharedString::from(format!("v1-md-preview-{}", self.path))),
-            SharedString::from(source),
-        )
-        .style(preview_style(cx.theme()))
-        .image_source(markdown::resolver(Arc::new(images)))
-        .selectable(true)
-        .scrollable(true)
-        .text_sm()
-        .p_4()
-        .w_full()
-        .flex_1()
-        .min_h(px(0.0))
-        .into_any_element()
+        let preview_state = self.ensure_preview_state(cx);
+        if self.synced_preview_source.as_deref() != Some(source.as_str()) {
+            let text = SharedString::from(source.clone());
+            preview_state.update(cx, |state, cx| state.set_text(&text, cx));
+            self.synced_preview_source = Some(text);
+        }
+        TextView::new(&preview_state)
+            .style(preview_style(cx.theme()))
+            .image_source(markdown::resolver(Arc::new(images)))
+            .selectable(true)
+            .scrollable(true)
+            .text_sm()
+            .p_4()
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .into_any_element()
     }
 
     fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1456,6 +1732,34 @@ impl Render for EditorPane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::FsReply;
+    use gpui_kit::{TestAppContext, VisualTestContext};
+
+    struct EditorPaneHarness {
+        pane: Entity<EditorPane>,
+    }
+
+    impl Render for EditorPaneHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.pane.clone())
+        }
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            window.simulate_next_frame(cx);
+        });
+    }
+
+    fn toggle_preview(pane: &Entity<EditorPane>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            pane.update(cx, |pane, cx| {
+                assert!(pane.toggle_markdown_preview(window, cx));
+            });
+        });
+    }
 
     #[test]
     fn markdown_inline_code_uses_the_active_theme_background() {
@@ -1484,6 +1788,169 @@ mod tests {
         assert_eq!(editor_language("script.tk", "text"), "tcl");
         assert_eq!(editor_language("index.html", "text"), "html");
         assert_eq!(editor_language("style.css", "text"), "css");
+    }
+
+    #[test]
+    fn markdown_scroll_anchor_round_trips_through_rendered_blocks() {
+        let blocks = [
+            BlockLineSpan {
+                start_line: 0,
+                end_line: 0,
+            },
+            BlockLineSpan {
+                start_line: 2,
+                end_line: 3,
+            },
+            BlockLineSpan {
+                start_line: 5,
+                end_line: 9,
+            },
+        ];
+        let source = SourceAnchor {
+            line: 6,
+            fraction: 0.25,
+        };
+        let (block_ix, block_fraction) = preview_scroll_anchor(&blocks, source).unwrap();
+        assert_eq!(block_ix, 2);
+        assert!((block_fraction - 0.3125).abs() < 0.001);
+        let restored = source_scroll_anchor(&blocks, block_ix, block_fraction).unwrap();
+        assert_eq!(restored.line, source.line);
+        assert!((restored.fraction - source.fraction).abs() < 0.001);
+    }
+
+    #[test]
+    fn blank_lines_between_blocks_open_at_the_next_block() {
+        let blocks = [
+            BlockLineSpan {
+                start_line: 0,
+                end_line: 2,
+            },
+            BlockLineSpan {
+                start_line: 5,
+                end_line: 7,
+            },
+        ];
+        let (block_ix, block_fraction) = preview_scroll_anchor(
+            &blocks,
+            SourceAnchor {
+                line: 4,
+                fraction: 0.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(block_ix, 1);
+        assert_eq!(block_fraction, 0.0);
+    }
+
+    #[gpui_kit::test]
+    fn markdown_toggle_keeps_the_same_document_position(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            prefs::install(cx);
+        });
+
+        let markdown = (0..220)
+            .map(|index| {
+                format!(
+                    "## Section {index}\n\nParagraph {index} with **bold** text and enough \
+                     content to occupy real vertical space in both views.\n"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let blocks = markdown::block_line_spans(&markdown);
+        assert!(blocks.len() > 180);
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), &markdown).unwrap();
+        let backend = Backend::local(dir.path()).unwrap();
+        let content = match backend.read_file("notes.md") {
+            FsReply::Ready(Ok(content)) => content,
+            FsReply::Ready(Err(error)) => panic!("read fixture: {error}"),
+            FsReply::Pending(_) => panic!("local fixture read must be synchronous"),
+        };
+
+        let slot = Rc::new(RefCell::new(None));
+        let slot_for_view = slot.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let pane = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
+            *slot_for_view.borrow_mut() = Some(pane.clone());
+            let harness = cx.new(|_| EditorPaneHarness { pane });
+            gpui_kit::base::Root::new(harness, window, cx)
+        });
+        let pane = slot.borrow_mut().take().expect("editor pane");
+        for _ in 0..3 {
+            draw(cx);
+        }
+
+        toggle_preview(&pane, cx);
+        for _ in 0..4 {
+            draw(cx);
+        }
+
+        let preview_state = cx
+            .read(|cx| pane.read(cx).preview_state.clone())
+            .expect("preview state retained");
+        let preview_block = 90;
+        preview_state.update(cx, |state, cx| {
+            state.list_state().scroll_to(ListOffset {
+                item_ix: preview_block,
+                offset_in_item: px(0.0),
+            });
+            cx.notify();
+        });
+        for _ in 0..3 {
+            draw(cx);
+        }
+
+        toggle_preview(&pane, cx);
+        for _ in 0..3 {
+            draw(cx);
+        }
+        let expected_line = blocks[preview_block].start_line;
+        let (scroll_y, expected_y) = cx.read(|cx| {
+            let state = pane.read(cx).state.read(cx);
+            let line_height = f64::from(f32::from(state.line_height().expect("editor laid out")));
+            (state.scroll_y_f64(), -(expected_line as f64 * line_height))
+        });
+        assert!(
+            (scroll_y - expected_y).abs() < 1.0,
+            "preview block {preview_block} should resume editor at line {expected_line}: \
+             expected y {expected_y}, got {scroll_y}"
+        );
+
+        let editor_block = 140;
+        let editor_line = blocks[editor_block].start_line;
+        let line_height = cx.read(|cx| {
+            f64::from(f32::from(
+                pane.read(cx)
+                    .state
+                    .read(cx)
+                    .line_height()
+                    .expect("editor laid out"),
+            ))
+        });
+        let editor_state = cx.read(|cx| pane.read(cx).state.clone());
+        editor_state.update(cx, |state, cx| {
+            state.set_scroll_y_f64(-(editor_line as f64 * line_height), cx);
+        });
+        for _ in 0..3 {
+            draw(cx);
+        }
+
+        toggle_preview(&pane, cx);
+        for _ in 0..5 {
+            draw(cx);
+        }
+        let top = cx.read(|cx| preview_state.read(cx).list_state().logical_scroll_top());
+        assert_eq!(
+            top.item_ix, editor_block,
+            "editor line {editor_line} should resume preview at block {editor_block}"
+        );
+        assert!(
+            f32::from(top.offset_in_item).abs() < 1.0,
+            "block start should align with the preview viewport top"
+        );
     }
 
     #[test]
