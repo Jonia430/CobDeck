@@ -148,7 +148,8 @@ pub enum DownloadEvent {
 }
 
 /// Query the selected release host. The first endpoint is the host's "latest"
-/// shortcut; the list endpoint is a fallback for APIs that expose only lists.
+/// shortcut; the list endpoint is only requested when that shortcut fails or
+/// exposes no release, so a healthy check costs one request.
 pub async fn check(source: UpdateSource) -> UpdateCheck {
     let client = match reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(4))
@@ -163,7 +164,7 @@ pub async fn check(source: UpdateSource) -> UpdateCheck {
         }
     };
 
-    let mut newest = None;
+    let mut latest_release = None;
     let mut empty_release_list = false;
     let mut rate_limited = false;
     for endpoint in source.release_endpoints() {
@@ -218,8 +219,11 @@ pub async fn check(source: UpdateSource) -> UpdateCheck {
                 continue;
             }
         };
-        let release = match parse_release(source, &bytes) {
-            Ok(Some(release)) => release,
+        match parse_release(source, &bytes) {
+            Ok(Some(release)) => {
+                latest_release = Some(release);
+                break;
+            }
             Ok(None) => {
                 empty_release_list = true;
                 log::debug!("update check: {source} has no published releases");
@@ -229,16 +233,10 @@ pub async fn check(source: UpdateSource) -> UpdateCheck {
                 log::debug!("update check: {source} response was ignored: {error}");
                 continue;
             }
-        };
-        let replaces_current = newest.as_ref().is_none_or(|current: &ReleaseInfo| {
-            version_is_newer(&release.version, &current.version).unwrap_or(false)
-        });
-        if replaces_current {
-            newest = Some(release);
         }
     }
 
-    let Some(latest) = newest else {
+    let Some(latest) = latest_release else {
         return if rate_limited {
             UpdateCheck::RateLimited { source }
         } else if empty_release_list {
