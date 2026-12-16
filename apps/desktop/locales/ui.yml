@@ -83,9 +83,6 @@ _version: 2
 "主题、字体与字号；修改立即保存":
   en: "Theme, fonts and sizes; changes save immediately"
   zh-CN: "主题、字体与字号；修改立即保存"
-"选中、右键与中键行为":
-  en: "Selection, right-click and middle-click behavior"
-  zh-CN: "选中、右键与中键行为"
 "作为正文基准，界面各层级按比例缩放":
   en: "Sets the body size; other interface sizes scale proportionally"
   zh-CN: "作为正文基准，界面各层级按比例缩放"
@@ -112,9 +109,9 @@ _version: 2
 "OneKey 名称（例如 公司跳板机）":
   en: "OneKey name (e.g. Company bastion)"
   zh-CN: "OneKey 名称（例如 公司跳板机）"
-"SSH 会话的保存与恢复":
-  en: "Saving and restoring SSH sessions"
-  zh-CN: "SSH 会话的保存与恢复"
+"SSH 会话、连接与恢复":
+  en: "SSH sessions, connections and restore"
+  zh-CN: "SSH 会话、连接与恢复"
 "SSH 连接在后台打开，完成后自动进入终端":
   en: "The SSH connection opens in the background and enters the terminal when ready"
   zh-CN: "SSH 连接在后台打开，完成后自动进入终端"
@@ -256,9 +253,9 @@ _version: 2
 "保存结束但没有结果":
   en: "The save finished without a result"
   zh-CN: "保存结束但没有结果"
-"保存（编辑器内）":
-  en: "Save (editor)"
-  zh-CN: "保存（编辑器内）"
+"编辑器保存":
+  en: "Editor save"
+  zh-CN: "编辑器保存"
 "保留编辑":
   en: "Keep editing"
   zh-CN: "保留编辑"
@@ -1078,9 +1075,9 @@ _version: 2
 "新建终端默认显示时间":
   en: "Show timestamps by default in new terminals"
   zh-CN: "新建终端默认显示时间"
-"终端字体、字号、行时间与标题栏按钮":
-  en: "Terminal font, size, timestamps and title-bar buttons"
-  zh-CN: "终端字体、字号、行时间与标题栏按钮"
+"终端字体、字号、鼠标与标题栏按钮":
+  en: "Terminal font, size, mouse and title-bar buttons"
+  zh-CN: "终端字体、字号、鼠标与标题栏按钮"
 "终端标题栏按钮":
   en: "Terminal title-bar buttons"
   zh-CN: "终端标题栏按钮"
@@ -1387,9 +1384,12 @@ _version: 2
 "字体":
   en: "Font"
   zh-CN: "字体"
-"选择与鼠标":
-  en: "Selection and mouse"
-  zh-CN: "选择与鼠标"
+"显示":
+  en: "Display"
+  zh-CN: "显示"
+"鼠标事件":
+  en: "Mouse events"
+  zh-CN: "鼠标事件"
 "选中内容时":
   en: "When selecting"
   zh-CN: "选中内容时"
@@ -1480,9 +1480,6 @@ _version: 2
 "无操作":
   en: "No action"
   zh-CN: "无操作"
-"鼠标":
-  en: "Mouse"
-  zh-CN: "鼠标"
 "Agent 注册目录、安装状态、状态动效与完成通知":
   en: "Agent catalog, installation state, status motion and completion notifications"
   zh-CN: "Agent 注册目录、安装状态、状态动效与完成通知"
@@ -1771,6 +1768,6 @@ _version: 2
 "每条 SSH 连接最多终端数":
   en: "Max terminals per SSH connection"
   zh-CN: "每条 SSH 连接最多终端数"
-"每条 SSH 连接可同时承载的终端数（1–8）；设为 1 时每个终端独占一条连接，新建立的连接生效":
-  en: "Terminals multiplexed onto one SSH connection (1–8). Set to 1 for one connection per terminal; applies to newly established connections."
-  zh-CN: "每条 SSH 连接可同时承载的终端数（1–8）；设为 1 时每个终端独占一条连接，新建立的连接生效"
+"1–8，新连接生效":
+  en: "1–8, applies to new connections"
+  zh-CN: "1–8，新连接生效"

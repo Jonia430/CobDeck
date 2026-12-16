@@ -55,7 +55,7 @@ EXE 同目录的 `.cobdeck`；仓库构建默认是 `target\debug\.cobdeck`。
 | 状态动效 | 900 ms/80 ms 脉动；`COBDECK_FORCE_SOFTWARE` 降到 150 ms 采样；设置分跟随系统 / 始终开启 / 关闭：`COBDECK_REDUCE_MOTION` 总是关闭，Windows“显示动画”只约束“跟随系统”，“始终开启”在关闭系统动画的 Windows Server 上仍脉动；状态点是独立实体，脉动只重绘点 |
 | 标题栏 | ELY 风格：左侧品牌与路径；右侧命令面板、左侧栏开关、右侧栏开关、设置，再往右是系统窗口按钮；主题只在设置中切换；标签行的末尾保留新建终端 `+` |
 | 右键菜单 | 侧栏头部 `+` 下拉与侧栏空白处右键：新建工作区、新建分组、打开本地窗口、连接 SSH；主机行右键还提供打开本地窗口、断开、关闭全部与移动到新窗口；标签栏右键：新建终端、重命名、关闭标签、关闭左侧、关闭右侧、全部关闭、关闭所有文件（保留终端） |
-| 快捷键 | `Ctrl+Shift+P` 命令面板、`Ctrl+Shift+T` 新标签、`Ctrl+Shift+W` 关标签、`Ctrl+Shift+E` 右侧面板、`Ctrl+Shift+B` 侧栏、`Ctrl+,` 设置、`Ctrl+Shift+R` 刷新；`Ctrl+Shift+→/↓` 向右/向下分屏、`Ctrl+Shift+X` 关窗格、`Ctrl+Shift+M` 最大化/还原窗格、`Ctrl+Shift+O` 打开终端目录工作区、`Ctrl+Alt+Tab` 切换窗格 |
+| 快捷键 | `Ctrl+Shift+P` 命令面板、`Ctrl+Shift+T` 新标签、`Ctrl+Shift+W` 关标签、`Ctrl+Shift+E` 右侧面板、`Ctrl+Shift+B` 侧栏、`Ctrl+,` 设置、`Ctrl+Shift+R` 刷新；`Ctrl+Shift+→/↓` 向右/向下分屏、`Ctrl+Shift+X` 关窗格、`Ctrl+M` 最大化/还原窗格、`Ctrl+Shift+O` 打开终端目录工作区、`Ctrl+Alt+Tab` 切换窗格 |
 
 ## 组件
 

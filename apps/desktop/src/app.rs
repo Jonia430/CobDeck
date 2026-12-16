@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -48,7 +48,10 @@ use gpui_kit::component::{
     scroll::ScrollableElement as _,
     searchable_list::SearchableVec,
     select::{Select, SelectEvent, SelectState},
-    setting::{NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings},
+    setting::{
+        NumberFieldOptions, SelectIndex, SettingField, SettingGroup, SettingItem, SettingPage,
+        Settings,
+    },
     sidebar::{
         Sidebar, SidebarCollapsible, SidebarGroup, SidebarHeader, SidebarItem, SidebarMenuItem,
     },
@@ -1116,6 +1119,7 @@ fn sidebar_drag_prefers_after(source: Option<usize>, target: Option<usize>) -> b
 
 /// Move an id immediately before or after a target id. Workspace rows and
 /// session rows use the same insertion semantics.
+#[cfg(test)]
 fn move_id_order(ids: &mut Vec<String>, id: &str, target_id: &str, after_target: bool) -> bool {
     let Some(source_index) = ids.iter().position(|candidate| candidate == id) else {
         return false;
@@ -1178,7 +1182,7 @@ fn sort_session_rows<T>(
 }
 
 /// Move one combined session key before or after another. This is the wide
-/// session list's equivalent of [`move_id_order`].
+/// session list's equivalent of the workspace id reorder helper.
 fn move_session_key_order(
     keys: &mut Vec<SessionKey>,
     source: &SessionKey,
@@ -3163,6 +3167,10 @@ mod watch_tests {
 }
 
 static LAYOUT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// The automatic update check runs once per process. Opening another window
+/// must not spend another release API request.
+static AUTO_UPDATE_CHECK_STARTED: AtomicBool = AtomicBool::new(false);
 
 struct GitFileRow {
     path: String,
@@ -5303,6 +5311,9 @@ pub struct DeckApp {
     /// flat per-host state compares it and drops itself.
     host_generation: u64,
     root_focus: FocusHandle,
+    /// Non-tab-stop anchor at the start of the Settings card, used to enter
+    /// its tab order at the search box after the dialog or page changes.
+    settings_focus: FocusHandle,
     /// Keystroke interceptors are process-wide. Each shell instance handles
     /// only events from the window that owns it.
     window_id: WindowId,
@@ -5379,6 +5390,11 @@ pub struct DeckApp {
     /// candidate asynchronously and stores it here.
     palette_remote_path: RemotePaletteLookup,
     settings_open: bool,
+    /// Settings page selected by a keyboard page shortcut. The gpui-kit
+    /// Settings component keeps its own selection for mouse clicks; a new
+    /// generation remounts it on the requested page.
+    settings_page: usize,
+    settings_generation: u64,
     /// Resolved agent catalog and the PATH probe result shown in Settings.
     agent_views: Vec<AgentView>,
     agents_scanning: bool,
@@ -6533,10 +6549,9 @@ impl DeckApp {
                         let color = background_tone
                             .map(|tone| indicator_color(cx, tone))
                             .unwrap_or(muted);
-                        let mut row = h_flex()
-                            .items_center()
-                            .gap_1()
-                            .when(background_tone.is_some(), |row| {
+                        let mut row = h_flex().items_center().gap_1().when(
+                            background_tone.is_some(),
+                            |row| {
                                 row.child(
                                     div()
                                         .size(px(STATUS_MARK_DIAMETER))
@@ -6545,7 +6560,8 @@ impl DeckApp {
                                         .border_1()
                                         .border_color(cx.theme().background),
                                 )
-                            });
+                            },
+                        );
                         if collapsed {
                             row = row.child(
                                 Label::new(collapsed_label.clone())
@@ -7017,6 +7033,7 @@ impl DeckApp {
             active_host_error: None,
             host_generation: 0,
             root_focus: cx.focus_handle(),
+            settings_focus: cx.focus_handle().tab_stop(false),
             window_id: window.window_handle().window_id(),
             tool_panels: Vec::new(),
             pane_docks: HashMap::new(),
@@ -7054,6 +7071,8 @@ impl DeckApp {
             palette: None,
             palette_remote_path: RemotePaletteLookup::default(),
             settings_open: false,
+            settings_page: 0,
+            settings_generation: 0,
             agent_views: Vec::new(),
             agents_scanning: false,
             update_check: UpdateCheck::Idle,
@@ -7108,7 +7127,9 @@ impl DeckApp {
             });
         }));
         app.install_close_guard(window, cx);
-        if cx.global::<Prefs>().auto_check_updates {
+        if cx.global::<Prefs>().auto_check_updates
+            && !AUTO_UPDATE_CHECK_STARTED.swap(true, Ordering::SeqCst)
+        {
             app.check_updates(window, false, cx);
         }
         app
@@ -13743,6 +13764,8 @@ impl DeckApp {
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
+        self.settings_page = 0;
+        self.settings_generation = self.settings_generation.wrapping_add(1);
         self.recording_shortcut = None;
         self.palette = None;
         self.add_ws_open = false;
@@ -13751,6 +13774,7 @@ impl DeckApp {
         self._add_ws_sub = None;
         self.scan_agents(cx);
         self.show_overlay(Overlay::Settings, window, cx);
+        focus_settings_search_after_frame(window, &self.settings_focus);
         cx.notify();
     }
 
@@ -14856,25 +14880,32 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.settings_open {
-            let Some(action) = self.recording_shortcut.clone() else {
-                return false;
-            };
-            let key = keystroke.key.to_ascii_lowercase();
-            if key == "escape" {
-                self.recording_shortcut = None;
-            } else if matches!(key.as_str(), "backspace" | "delete")
-                && !keystroke.modifiers.control
-                && !keystroke.modifiers.alt
-                && !keystroke.modifiers.platform
-            {
-                prefs::set_shortcut(cx, action, String::new());
-                self.recording_shortcut = None;
-            } else if shortcut_can_record(keystroke) {
-                prefs::set_shortcut(cx, action, prefs::format_shortcut(keystroke));
-                self.recording_shortcut = None;
+            if let Some(action) = self.recording_shortcut.clone() {
+                let key = keystroke.key.to_ascii_lowercase();
+                if key == "escape" {
+                    self.recording_shortcut = None;
+                } else if matches!(key.as_str(), "backspace" | "delete")
+                    && !keystroke.modifiers.control
+                    && !keystroke.modifiers.alt
+                    && !keystroke.modifiers.platform
+                {
+                    prefs::set_shortcut(cx, action, String::new());
+                    self.recording_shortcut = None;
+                } else if shortcut_can_record(keystroke) {
+                    prefs::set_shortcut(cx, action, prefs::format_shortcut(keystroke));
+                    self.recording_shortcut = None;
+                }
+                cx.notify();
+                return true;
             }
-            cx.notify();
-            return true;
+            if let Some(page) = settings_page_shortcut(keystroke) {
+                self.settings_page = page;
+                self.settings_generation = self.settings_generation.wrapping_add(1);
+                focus_settings_search_after_frame(window, &self.settings_focus);
+                cx.notify();
+                return true;
+            }
+            return false;
         }
 
         let Some(action) = prefs::matching_app_shortcut(&cx.global::<Prefs>().shortcuts, keystroke)
@@ -16606,6 +16637,52 @@ mod session_pane_zoom_tests {
     }
 
     #[gpui_kit::test]
+    fn settings_dialog_takes_keyboard_focus_and_page_shortcuts(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        shell.cx.update(|window, cx| {
+            shell
+                .app
+                .update(cx, |app, cx| app.open_settings(window, cx));
+        });
+        let draw_settings = |shell: &mut TestShell<'_>| {
+            shell.cx.run_until_parked();
+            shell.cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+        };
+        draw_settings(&mut shell);
+        shell.cx.simulate_input("no-such-setting");
+        shell.cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            shell.cx.debug_bounds("settings-no-results").is_some(),
+            "opening settings focuses its search box"
+        );
+
+        shell.cx.simulate_keystrokes("ctrl-2");
+        shell.cx.update(|_, cx| {
+            shell.app.update(cx, |app, _| {
+                assert_eq!(app.settings_page, 1);
+                assert!(app.settings_open);
+            });
+        });
+        draw_settings(&mut shell);
+        shell.cx.simulate_input("no-such-setting");
+        shell.cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            shell.cx.debug_bounds("settings-no-results").is_some(),
+            "a page shortcut remounts settings with the search focused"
+        );
+    }
+
+    #[gpui_kit::test]
     fn clicking_the_zoomed_session_keeps_its_zoom(cx: &mut TestAppContext) {
         let mut shell = open_shell(cx);
         let workspace_a = shell.workspace_a.clone();
@@ -16700,7 +16777,7 @@ mod session_pane_zoom_tests {
 
 #[cfg(test)]
 mod overlay_tests {
-    use super::Overlay;
+    use super::{Overlay, SETTINGS_PAGE_COUNT, settings_page_shortcut};
 
     #[test]
     fn the_command_palette_is_inline_while_dialogs_keep_the_dialog_layer() {
@@ -16709,6 +16786,29 @@ mod overlay_tests {
         assert!(Overlay::AddWorkspace.uses_dialog());
         assert!(Overlay::SshForm.uses_dialog());
         assert!(Overlay::Prompt.uses_dialog());
+    }
+
+    #[test]
+    fn settings_page_shortcuts_use_ctrl_digits() {
+        let stroke = |key: &str, control: bool, shift: bool| gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control,
+                shift,
+                ..Default::default()
+            },
+            key: key.to_string(),
+            key_char: None,
+        };
+        for index in 0..SETTINGS_PAGE_COUNT {
+            assert_eq!(
+                settings_page_shortcut(&stroke(&(index + 1).to_string(), true, false)),
+                Some(index)
+            );
+        }
+        assert_eq!(settings_page_shortcut(&stroke("9", true, false)), None);
+        assert_eq!(settings_page_shortcut(&stroke("0", true, false)), None);
+        assert_eq!(settings_page_shortcut(&stroke("1", false, false)), None);
+        assert_eq!(settings_page_shortcut(&stroke("1", true, true)), None);
     }
 }
 
@@ -18693,11 +18793,14 @@ impl DeckApp {
     fn settings_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .id("v1-settings-card")
+            .track_focus(&self.settings_focus)
             .occlude()
             .w_full()
             .h(px(600.0))
             .child(settings_view(
                 cx.entity().downgrade(),
+                self.settings_page,
+                self.settings_generation,
                 self.recording_shortcut.clone(),
                 self.agent_views.clone(),
                 self.agents_scanning,
@@ -19662,14 +19765,46 @@ fn ssh_shells_item() -> SettingItem {
             },
         ),
     )
-    .description(tr(
-        "每条 SSH 连接可同时承载的终端数（1–8）；设为 1 时每个终端独占一条连接，新建立的连接生效",
-    ))
+    .description(tr("1–8，新连接生效"))
     .keywords(["SSH", "shell", "transport", "终端", "连接"])
+}
+
+/// Settings pages in sidebar order; Ctrl+1..8 jump to them.
+const SETTINGS_PAGE_COUNT: usize = 8;
+
+fn settings_page_shortcut(keystroke: &gpui_kit::Keystroke) -> Option<usize> {
+    if !keystroke.modifiers.control
+        || keystroke.modifiers.shift
+        || keystroke.modifiers.alt
+        || keystroke.modifiers.platform
+    {
+        return None;
+    }
+    let digit = keystroke.key.parse::<usize>().ok()?;
+    if !(1..=SETTINGS_PAGE_COUNT).contains(&digit) {
+        return None;
+    }
+    Some(digit - 1)
+}
+
+/// Move focus into the settings card's first tab stop (the search box)
+/// once the new settings surface has painted. The card is drawn on the frame
+/// after the request, so the first callback only queues the second one.
+fn focus_settings_search_after_frame(window: &mut Window, anchor: &FocusHandle) {
+    let anchor = anchor.clone();
+    window.on_next_frame(move |window, _| {
+        let anchor = anchor.clone();
+        window.on_next_frame(move |window, cx| {
+            anchor.focus(window, cx);
+            window.focus_next(cx);
+        });
+    });
 }
 
 fn settings_view(
     app: WeakEntity<DeckApp>,
+    page: usize,
+    generation: u64,
     recording: Option<String>,
     agent_views: Vec<AgentView>,
     agents_scanning: bool,
@@ -19764,7 +19899,11 @@ fn settings_view(
     let reset_shortcuts_app = app.clone();
     let update_app = app.clone();
 
-    Settings::new("v1-settings")
+    Settings::new(SharedString::from(format!("v1-settings-{generation}")))
+        .default_selected_index(SelectIndex {
+            page_ix: page.min(SETTINGS_PAGE_COUNT - 1),
+            group_ix: None,
+        })
         .page(
             SettingPage::new(tr("外观"))
                 .icon(IconName::Settings)
@@ -19880,103 +20019,8 @@ fn settings_view(
         .page(
             SettingPage::new(tr("终端"))
                 .icon(IconName::SquareTerminal)
-                .description(tr("终端字体、字号、行时间与标题栏按钮"))
-                .group(
-                    SettingGroup::new().items([
-                        SettingItem::new(
-                            tr("终端字体"),
-                            SettingField::dropdown(
-                                terminal_font_options(),
-                                |cx| {
-                                    let family = &cx.global::<Prefs>().terminal_font_family;
-                                    if family.trim().is_empty() {
-                                        SharedString::from(BUNDLED_FONT)
-                                    } else {
-                                        SharedString::from(family.clone())
-                                    }
-                                },
-                                |name, cx| {
-                                    let value = if name.as_ref() == BUNDLED_FONT {
-                                        String::new()
-                                    } else {
-                                        name.to_string()
-                                    };
-                                    prefs::update(cx, |prefs| prefs.terminal_font_family = value);
-                                },
-                            ),
-                        ),
-                        SettingItem::new(
-                            tr("终端字号"),
-                            SettingField::number_input(
-                                NumberFieldOptions {
-                                    min: 8.0,
-                                    max: 32.0,
-                                    step: 1.0,
-                                },
-                                |cx| cx.global::<Prefs>().terminal_font_size as f64,
-                                |value, cx| {
-                                    prefs::update(cx, |prefs| {
-                                        prefs.terminal_font_size = value as f32;
-                                    });
-                                },
-                            ),
-                        )
-                        .description(tr("只影响终端网格")),
-                        ssh_shells_item(),
-                        SettingItem::new(
-                            tr("新建终端默认显示时间"),
-                            SettingField::switch(
-                                |cx| cx.global::<Prefs>().default_terminal_line_timestamps,
-                                |value, cx| {
-                                    prefs::update(cx, |prefs| {
-                                        prefs.default_terminal_line_timestamps = value;
-                                    });
-                                },
-                            ),
-                        )
-                        .description(tr("只影响之后新建的终端；可在标题栏菜单单独切换")),
-                        SettingItem::render(move |_, _, _| {
-                            terminal_title_button_editor.clone().into_any_element()
-                        }),
-                    ]),
-                ),
-        )
-        .page(
-            SettingPage::new(tr("编辑器"))
-                .icon(IconName::FileText)
-                .group(
-                SettingGroup::new().items([
-                    SettingItem::new(
-                        tr("自动保存"),
-                        SettingField::dropdown(
-                            auto_save_options(),
-                            |cx| SharedString::from(auto_save_id(cx.global::<Prefs>().auto_save)),
-                            |value, cx| {
-                                let mode = auto_save_from_id(value.as_ref());
-                                prefs::update(cx, |prefs| prefs.auto_save = mode);
-                            },
-                        ),
-                    ),
-                    SettingItem::new(
-                        tr("预览标签页"),
-                        SettingField::switch(
-                            |cx| cx.global::<Prefs>().preview_tabs,
-                            |value, cx| {
-                                prefs::update(cx, |prefs| prefs.preview_tabs = value);
-                            },
-                        ),
-                    )
-                    .description(tr(
-                        "打开文件或 diff 时复用同一个标签页；按 Ctrl+S 固定后，再打开会新建标签页",
-                    )),
-                ]),
-            ),
-        )
-        .page(
-            SettingPage::new(tr("鼠标"))
-                .icon(IconName::SquareTerminal)
-                .description(tr("选中、右键与中键行为"))
-                .group(SettingGroup::new().title(tr("选择与鼠标")).items([
+                .description(tr("终端字体、字号、鼠标与标题栏按钮"))
+                .group(SettingGroup::new().title(tr("鼠标事件")).items([
                     SettingItem::new(
                         tr("选中内容时"),
                         SettingField::dropdown(
@@ -20043,12 +20087,101 @@ fn settings_view(
                             },
                         ),
                     ),
-                ])),
+                ]))
+                .group(
+                    SettingGroup::new().title(tr("显示")).items([
+                        SettingItem::new(
+                            tr("终端字体"),
+                            SettingField::dropdown(
+                                terminal_font_options(),
+                                |cx| {
+                                    let family = &cx.global::<Prefs>().terminal_font_family;
+                                    if family.trim().is_empty() {
+                                        SharedString::from(BUNDLED_FONT)
+                                    } else {
+                                        SharedString::from(family.clone())
+                                    }
+                                },
+                                |name, cx| {
+                                    let value = if name.as_ref() == BUNDLED_FONT {
+                                        String::new()
+                                    } else {
+                                        name.to_string()
+                                    };
+                                    prefs::update(cx, |prefs| prefs.terminal_font_family = value);
+                                },
+                            ),
+                        ),
+                        SettingItem::new(
+                            tr("终端字号"),
+                            SettingField::number_input(
+                                NumberFieldOptions {
+                                    min: 8.0,
+                                    max: 32.0,
+                                    step: 1.0,
+                                },
+                                |cx| cx.global::<Prefs>().terminal_font_size as f64,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| {
+                                        prefs.terminal_font_size = value as f32;
+                                    });
+                                },
+                            ),
+                        )
+                        .description(tr("只影响终端网格")),
+                        SettingItem::new(
+                            tr("新建终端默认显示时间"),
+                            SettingField::switch(
+                                |cx| cx.global::<Prefs>().default_terminal_line_timestamps,
+                                |value, cx| {
+                                    prefs::update(cx, |prefs| {
+                                        prefs.default_terminal_line_timestamps = value;
+                                    });
+                                },
+                            ),
+                        )
+                        .description(tr("只影响之后新建的终端；可在标题栏菜单单独切换")),
+                        SettingItem::render(move |_, _, _| {
+                            terminal_title_button_editor.clone().into_any_element()
+                        }),
+                    ]),
+                ),
+        )
+        .page(
+            SettingPage::new(tr("编辑器"))
+                .icon(IconName::FileText)
+                .group(
+                SettingGroup::new().items([
+                    SettingItem::new(
+                        tr("自动保存"),
+                        SettingField::dropdown(
+                            auto_save_options(),
+                            |cx| SharedString::from(auto_save_id(cx.global::<Prefs>().auto_save)),
+                            |value, cx| {
+                                let mode = auto_save_from_id(value.as_ref());
+                                prefs::update(cx, |prefs| prefs.auto_save = mode);
+                            },
+                        ),
+                    ),
+                    SettingItem::new(
+                        tr("预览标签页"),
+                        SettingField::switch(
+                            |cx| cx.global::<Prefs>().preview_tabs,
+                            |value, cx| {
+                                prefs::update(cx, |prefs| prefs.preview_tabs = value);
+                            },
+                        ),
+                    )
+                    .description(tr(
+                        "打开文件或 diff 时复用同一个标签页；按 Ctrl+S 固定后，再打开会新建标签页",
+                    )),
+                ]),
+            ),
         )
         .page(
             SettingPage::new(tr("连接"))
                 .icon(IconName::Globe)
-                .description(tr("SSH 会话的保存与恢复"))
+                .description(tr("SSH 会话、连接与恢复"))
                 .group(
                     SettingGroup::new().title("SSH").items([
                         SettingItem::new(
@@ -20075,6 +20208,7 @@ fn settings_view(
                         .description(tr(
                             "在远程窗口中连接新主机时加入当前窗口，而不是再开一个窗口",
                         )),
+                        ssh_shells_item(),
                     ]),
                 ),
         )
@@ -20173,12 +20307,7 @@ fn settings_view(
                         tr("刷新文件树与 Git"),
                         recording.as_deref(),
                     ),
-                    shortcut_item(
-                        app.clone(),
-                        "save",
-                        tr("保存（编辑器内）"),
-                        recording.as_deref(),
-                    ),
+                    shortcut_item(app.clone(), "save", tr("编辑器保存"), recording.as_deref()),
                     shortcut_item(
                         app.clone(),
                         "markdown_preview",

@@ -216,7 +216,7 @@ pub fn default_pane_shortcuts() -> BTreeMap<String, String> {
         ("split_right", "Ctrl+Shift+→"),
         ("split_down", "Ctrl+Shift+↓"),
         ("close_pane", "Ctrl+Shift+X"),
-        ("toggle_pane_zoom", "Ctrl+Shift+M"),
+        ("toggle_pane_zoom", "Ctrl+M"),
         ("open_pane_workspace", "Ctrl+Shift+O"),
         ("focus_prev_pane", "Ctrl+Alt+←"),
         ("focus_next_pane", "Ctrl+Alt+→"),
@@ -270,7 +270,7 @@ pub const MIN_WINDOW_SIZE: (f32, f32) = (980.0, 620.0);
 /// Margin kept free around a restored window on the current display.
 const WINDOW_MARGIN: f32 = 24.0;
 
-const PREFERENCES_DEFAULTS_VERSION: u32 = 3;
+const PREFERENCES_DEFAULTS_VERSION: u32 = 4;
 
 /// The persisted layout shared by every Git diff tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -894,6 +894,7 @@ fn migrate_persisted_defaults(persisted: &mut PersistedPrefs) {
         ("split_right", "Ctrl+Alt+Shift+→", "Ctrl+Shift+→"),
         ("split_down", "Ctrl+Alt+Shift+↓", "Ctrl+Shift+↓"),
         ("close_pane", "Ctrl+Alt+Shift+W", "Ctrl+Shift+X"),
+        ("toggle_pane_zoom", "Ctrl+Shift+M", "Ctrl+M"),
     ] {
         if persisted
             .shortcuts
@@ -1407,7 +1408,7 @@ mod tests {
         );
         assert_eq!(
             prefs.shortcuts.get("toggle_pane_zoom").map(String::as_str),
-            Some("Ctrl+Shift+M")
+            Some("Ctrl+M")
         );
         assert_eq!(
             prefs
@@ -1538,6 +1539,9 @@ mod tests {
             .insert("terminal_paste".to_string(), "Ctrl+Shift+V".to_string());
         persisted
             .shortcuts
+            .insert("toggle_pane_zoom".to_string(), "Ctrl+Shift+M".to_string());
+        persisted
+            .shortcuts
             .insert("palette".to_string(), "Ctrl+Alt+P".to_string());
 
         migrate_persisted_defaults(&mut persisted);
@@ -1557,6 +1561,13 @@ mod tests {
         assert_eq!(
             persisted.shortcuts.get("palette").map(String::as_str),
             Some("Ctrl+Alt+P")
+        );
+        assert_eq!(
+            persisted
+                .shortcuts
+                .get("toggle_pane_zoom")
+                .map(String::as_str),
+            Some("Ctrl+M")
         );
         assert_eq!(
             persisted.terminal_selection,
@@ -1627,7 +1638,7 @@ mod tests {
         assert!(!shortcut_conflict(&shortcuts, "terminal_paste"));
 
         let mut shortcuts = default_shortcuts();
-        shortcuts.insert("terminal_paste".to_string(), "Ctrl+Shift+M".to_string());
+        shortcuts.insert("terminal_paste".to_string(), "Ctrl+M".to_string());
         assert!(
             shortcut_conflict(&shortcuts, "toggle_pane_zoom"),
             "pane actions share the terminal settings and conflict scope"
@@ -1731,7 +1742,7 @@ mod tests {
             Some("terminal_paste")
         );
         assert_eq!(
-            matching_app_shortcut(&default_shortcuts(), &keystroke(true, true, "m")),
+            matching_app_shortcut(&default_shortcuts(), &keystroke(true, false, "m")),
             Some("toggle_pane_zoom")
         );
         assert_eq!(
