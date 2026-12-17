@@ -140,8 +140,15 @@ impl ServerHandler for TestHandler {
     ) -> Result<(), Self::Error> {
         self.counters.shell_requests.fetch_add(1, Ordering::SeqCst);
         if self.counters.hang_shells.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            return Ok(());
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while self.counters.hang_shells.load(Ordering::SeqCst)
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if self.counters.hang_shells.load(Ordering::SeqCst) {
+                return Ok(());
+            }
         }
         session.channel_success(channel)?;
         Ok(())
@@ -189,7 +196,8 @@ pub struct TestSshServer {
     pub active_connections: Arc<AtomicUsize>,
     pub shell_requests: Arc<AtomicUsize>,
     pub channel_opens: Arc<AtomicUsize>,
-    /// While set, shell requests are counted but never answered.
+    /// While set, shell requests are counted but held unanswered until the
+    /// flag is cleared or five seconds pass.
     pub hang_shells: Arc<AtomicBool>,
     handle: Option<RunningServerHandle>,
     task: Option<tokio::task::JoinHandle<TcpListener>>,

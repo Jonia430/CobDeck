@@ -45,6 +45,8 @@ pub enum PaneEvent {
         agent: SharedString,
     },
     Zoom(i32),
+    /// A remote pane finished connecting and installed its terminal view.
+    Connected,
     /// A remote pane asked to retry while its pooled control is down. The
     /// window must reconnect the host instead of reusing the dead pool.
     ReconnectRequested,
@@ -137,6 +139,10 @@ pub struct TerminalPane {
     /// Dropping or signalling this closes the old Tokio handshake instead of
     /// leaving it alive after the UI entity has moved on.
     remote_connect_cancel: Option<async_channel::Sender<()>>,
+    /// The connecting placeholder was focused (or the user clicked retry), so
+    /// the terminal view should take keyboard focus once the shell connects,
+    /// unless focus has moved to another control in the meantime.
+    focus_on_ready: bool,
     pending_context_menu: Option<Point<Pixels>>,
     context_menu: Option<TerminalContextMenu>,
     _task: gpui_kit::Task<()>,
@@ -213,6 +219,7 @@ impl TerminalPane {
             remote_reconnect: RemoteReconnect::default(),
             remote_connect_generation: 1,
             remote_connect_cancel: Some(cancel),
+            focus_on_ready: false,
             pending_context_menu: None,
             context_menu: None,
             _task: task,
@@ -302,6 +309,7 @@ impl TerminalPane {
             remote_reconnect: RemoteReconnect::default(),
             remote_connect_generation: 0,
             remote_connect_cancel: None,
+            focus_on_ready: false,
             pending_context_menu: None,
             context_menu: None,
             _task: cx.spawn(async move |_, _| {}),
@@ -542,6 +550,7 @@ impl TerminalPane {
                     self.pane_id
                 );
                 self.connect_error = Some(tr_args("连接失败：{error}", &[("error", error)]).into());
+                self.focus_on_ready = false;
                 cx.notify();
                 cx.emit(PaneEvent::Changed);
                 return;
@@ -549,6 +558,7 @@ impl TerminalPane {
             Err(_) => {
                 log::warn!("1.0 SSH pane {} {label}: reconnect timed out", self.pane_id);
                 self.connect_error = Some(tr("连接超时").into());
+                self.focus_on_ready = false;
                 cx.notify();
                 cx.emit(PaneEvent::Changed);
                 return;
@@ -584,6 +594,11 @@ impl TerminalPane {
         self.install_view(cx);
         cx.notify();
         cx.emit(PaneEvent::Changed);
+        if self.focus_on_ready && self.visible {
+            cx.emit(PaneEvent::Connected);
+        } else {
+            self.focus_on_ready = false;
+        }
     }
 
     fn spawn_remote_agent_watch(
@@ -833,6 +848,7 @@ impl TerminalPane {
         self._view_subscription = None;
         self.connecting = false;
         self.connect_error = None;
+        self.focus_on_ready = false;
         cx.notify();
     }
 
@@ -969,6 +985,7 @@ impl TerminalPane {
         }
         self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
         self.connecting = false;
+        self.focus_on_ready = false;
         if let Some(error) = error {
             self.connect_error = Some(error);
         }
@@ -984,13 +1001,42 @@ impl TerminalPane {
         }
     }
 
-    pub fn grab_focus(&self, window: &mut Window, cx: &mut App) {
-        let focus = self
-            .view
+    /// The handle that receives terminal keystrokes: the terminal view once
+    /// connected, otherwise the connecting placeholder.
+    pub fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.view
             .as_ref()
             .map(|view| view.read(cx).focus_handle.clone())
-            .unwrap_or_else(|| self.focus.clone());
+            .unwrap_or_else(|| self.focus.clone())
+    }
+
+    pub fn grab_focus(&mut self, window: &mut Window, cx: &mut App) {
+        let focus = self.focus_handle(cx);
         window.focus(&focus, cx);
+        // A remote pane still waiting for its shell only has the placeholder
+        // to focus; move focus to the real terminal once it is installed.
+        // Error placeholders are not connecting, so they never arm this.
+        self.focus_on_ready = self.connecting && self.view.is_none();
+    }
+
+    /// Whether this pane is live and ready for keyboard input.
+    pub fn is_connected(&self) -> bool {
+        self.session.is_some() && !self.connecting
+    }
+
+    /// Consume the pending "focus when connected" request. Returns true only
+    /// when the window still holds focus on the connecting placeholder (or
+    /// nothing), so a connection that finishes after the user moved on to
+    /// another control cannot steal the keyboard.
+    pub fn take_connect_focus(&mut self, window: &Window, cx: &App) -> bool {
+        if !self.focus_on_ready {
+            return false;
+        }
+        self.focus_on_ready = false;
+        match window.focused(cx) {
+            None => true,
+            Some(focused) => focused == self.focus,
+        }
     }
 
     pub fn set_style(
@@ -1014,6 +1060,15 @@ impl TerminalPane {
         cx.notify();
     }
 
+    /// Retry/reconnect button handler: move focus off the clicked button to
+    /// the connecting placeholder, then begin a fresh connection. The button
+    /// disappears while connecting, so this keeps the focus handoff on a
+    /// handle that survives until the terminal view is installed.
+    pub(crate) fn restart_from_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.restart(cx);
+    }
+
     fn restart(&mut self, cx: &mut Context<Self>) {
         if let Some(cancel) = self.remote_connect_cancel.take() {
             let _ = cancel.try_send(());
@@ -1029,6 +1084,7 @@ impl TerminalPane {
         self.finished_unread = false;
         self.remote_reconnect.reset();
         self.connect_error = None;
+        self.focus_on_ready = false;
         match self.transport.clone() {
             Transport::Local { cwd } => {
                 let session = Self::start_session(&cwd, self.palette);
@@ -1042,6 +1098,7 @@ impl TerminalPane {
                 // ask the window to run the host reconnect path instead.
                 self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
                 self.connecting = true;
+                self.focus_on_ready = true;
                 self.connect_error = None;
                 self.remote_connect_cancel = None;
                 self._task = cx.spawn(async move |_, _| {});
@@ -1050,6 +1107,7 @@ impl TerminalPane {
             Transport::Remote { .. } => {
                 self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
                 self.connecting = true;
+                self.focus_on_ready = true;
                 let (task, cancel) = Self::start_remote(
                     &self.pane_id,
                     &self.transport,
@@ -1214,7 +1272,9 @@ impl Render for TerminalPane {
                     Button::new("v1-remote-retry")
                         .xsmall()
                         .label(tr("重新连接"))
-                        .on_click(cx.listener(|this, _, _, cx| this.restart(cx)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.restart_from_ui(window, cx);
+                        }))
                 }))
                 .children((connecting && !had_error).then(|| {
                     Label::new(tr("SSH 连接在后台打开，完成后自动进入终端"))
@@ -1271,7 +1331,9 @@ impl Render for TerminalPane {
                         Button::new("v1-remote-reconnect")
                             .xsmall()
                             .label(tr("重新连接"))
-                            .on_click(cx.listener(|this, _, _, cx| this.restart(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.restart_from_ui(window, cx);
+                            })),
                     )
             }))
             .into_any_element()
@@ -1430,6 +1492,15 @@ mod tests {
             );
             assert_eq!(pane.connect_error.as_deref(), Some("连接失败"));
         });
+        cx.update(|window, cx| {
+            pane.update(cx, |pane, cx| {
+                pane.grab_focus(window, cx);
+                assert!(
+                    !pane.take_connect_focus(window, cx),
+                    "an error placeholder must not arm connect focus"
+                );
+            });
+        });
 
         // With the pool closed, retry must request a host reconnect rather
         // than opening another shell on the dead control.
@@ -1450,6 +1521,97 @@ mod tests {
         pane.update(cx, |pane, cx| {
             pane.reconnect_aborted(None, cx);
             assert!(!pane.connecting);
+        });
+        server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    fn enter_reconnect_accepts_lost_focus_after_the_old_view_is_dropped(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::prefs::install(cx);
+        });
+        cx.executor().allow_parking();
+        let (mut server, initial) = crate::runtime::runtime().block_on(async {
+            let server = cob_ssh::test_support::TestSshServer::start()
+                .await
+                .expect("test server");
+            let session = server.connect().await.expect("initial shell");
+            (server, session)
+        });
+        let control = initial.control.clone();
+        let config = server.config.clone();
+        initial.terminal.kill();
+        let slot = Rc::new(RefCell::new(None));
+        let slot_for_view = slot.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let pane = cx.new(|cx| {
+                TerminalPane::new_remote(
+                    cx,
+                    "p1".to_string(),
+                    config.clone(),
+                    control.clone(),
+                    None,
+                    px(14.0),
+                    cob_term_core::Palette::default(),
+                    false,
+                )
+            });
+            *slot_for_view.borrow_mut() = Some(pane.clone());
+            gpui_kit::base::Root::new(pane, window, cx)
+        });
+        let pane = slot.borrow_mut().take().expect("pane entity");
+        let wait_connected = |cx: &mut gpui_kit::VisualTestContext| -> bool {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                cx.run_until_parked();
+                let connected = cx.update(|_window, cx| {
+                    pane.update(cx, |pane, _| pane.session.is_some() && !pane.connecting)
+                });
+                if connected || std::time::Instant::now() >= deadline {
+                    return connected;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        assert!(wait_connected(cx), "the remote shell did not connect");
+        cx.update(|window, cx| {
+            pane.update(cx, |pane, cx| {
+                pane.set_visible(true, cx);
+                pane.grab_focus(window, cx);
+                assert!(pane.focus_on_ready);
+                pane.exit = Some(Some(0));
+            });
+        });
+
+        // First Enter arms the confirm prompt; the second restarts the pane
+        // and destroys the old terminal view.
+        cx.update(|_window, cx| {
+            pane.update(cx, |pane, cx| pane.handle_remote_reconnect_enter(cx));
+        });
+        std::thread::sleep(Duration::from_millis(35));
+        cx.update(|_window, cx| {
+            pane.update(cx, |pane, cx| pane.handle_remote_reconnect_enter(cx));
+        });
+        assert!(wait_connected(cx), "the reconnected shell did not connect");
+        cx.update(|window, cx| {
+            pane.update(cx, |pane, cx| {
+                assert_eq!(
+                    window.focused(cx),
+                    None,
+                    "dropping the old view must clear its focus handle"
+                );
+                assert!(pane.focus_on_ready);
+                assert!(
+                    pane.take_connect_focus(window, cx),
+                    "losing the old focus handle must still hand focus to the new view"
+                );
+                pane.grab_focus(window, cx);
+                let focus = pane.focus_handle(cx);
+                assert_eq!(window.focused(cx), Some(focus));
+            });
         });
         server.disconnect_all();
     }

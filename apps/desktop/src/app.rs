@@ -8877,6 +8877,12 @@ impl DeckApp {
                         }
                     });
                 }
+                PaneEvent::Connected => {
+                    let pane_id = pane_for_activation.clone();
+                    cx.defer_in(window, move |this, window, cx| {
+                        this.focus_connected_terminal(&pane_id, window, cx);
+                    });
+                }
                 PaneEvent::ReconnectRequested => {
                     let pane_id = pane_for_activation.clone();
                     // Resolve the target host/workspace/tab now, while the
@@ -10019,6 +10025,36 @@ impl DeckApp {
             return;
         }
         self.select_tab(relative_tab_index(current, len, forward), window, cx);
+    }
+
+    /// A remote terminal finished connecting. Move keyboard focus into its
+    /// view only if it is still the active pane and the user has not moved
+    /// focus to another control since asking to connect.
+    fn focus_connected_terminal(
+        &mut self,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.any_overlay_open() || window.has_active_dialog(cx) {
+            return;
+        }
+        if self.current_space().and_then(Space::active_pane_id) != Some(pane_id) {
+            return;
+        }
+        let Some(terminal) = self
+            .current_space()
+            .and_then(|space| space.panes.get(pane_id))
+            .and_then(PaneItem::terminal)
+            .cloned()
+        else {
+            return;
+        };
+        terminal.update(cx, |pane, cx| {
+            if pane.take_connect_focus(window, cx) {
+                pane.grab_focus(window, cx);
+            }
+        });
     }
 
     /// Give focus to the active control: the terminal, the editor, or the
@@ -15582,8 +15618,8 @@ fn take_deferred_remote_terminal(
 #[cfg(test)]
 mod deferred_restore_tests {
     use super::{
-        DeckApp, HashMap, HostConnection, HostIdentity, Layout, PaneRecord, PersistedPaneKind,
-        RemoteWindow, SshAuthChoice, TabLayout, deferred_remote_title,
+        DeckApp, HashMap, HostConnection, HostIdentity, Layout, PaneItem, PaneRecord,
+        PersistedPaneKind, RemoteWindow, SshAuthChoice, TabLayout, deferred_remote_title,
         should_defer_remote_terminal, take_deferred_remote_terminal,
     };
     use crate::layout_store::{LayoutStore, WorkspaceLayout};
@@ -15898,6 +15934,300 @@ mod deferred_restore_tests {
                 let space = app.current_space().expect("active remote workspace");
                 assert_eq!(space.panes.len(), 2);
                 assert_eq!(space.deferred_remote_terminals.len(), 98);
+                app.kill_all_sessions(cx);
+            });
+        });
+        server.disconnect_all();
+    }
+
+    fn wait_for_terminal_connected(
+        app: &Entity<DeckApp>,
+        cx: &mut gpui_kit::VisualTestContext,
+        pane_id: &str,
+    ) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let ready = cx.update(|_window, cx| {
+                app.update(cx, |app, cx| {
+                    app.current_space()
+                        .and_then(|space| space.panes.get(pane_id))
+                        .and_then(PaneItem::terminal)
+                        .is_some_and(|pane| pane.read(cx).is_connected())
+                })
+            });
+            if ready || Instant::now() >= deadline {
+                return ready;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn connecting_a_deferred_pane_focuses_the_terminal_view(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let (mut server, initial) = start_server_and_session();
+        let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 2);
+
+        // The first pane reuses the initial connection shell, so its view is
+        // installed immediately.
+        click_deferred_pane(&app, cx, "t0", "p0");
+        cx.run_until_parked();
+        let focus_p0 = cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let pane = app
+                    .current_space()
+                    .and_then(|space| space.panes.get("p0"))
+                    .and_then(PaneItem::terminal)
+                    .expect("p0 terminal");
+                let pane = pane.read(cx);
+                assert!(pane.is_connected());
+                let expected = pane.focus_handle(cx);
+                assert_eq!(window.focused(cx), Some(expected.clone()));
+                expected
+            })
+        });
+
+        // The second pane waits for a new SSH shell. Once it opens, keyboard
+        // focus must move from the connecting placeholder to the terminal view.
+        click_deferred_pane(&app, cx, "t1", "p1");
+        wait_for_shells(&server, 2, cx);
+        assert!(
+            wait_for_terminal_connected(&app, cx, "p1"),
+            "the second deferred pane did not connect"
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let focus_p1 = {
+                    let pane = app
+                        .current_space()
+                        .and_then(|space| space.panes.get("p1"))
+                        .and_then(PaneItem::terminal)
+                        .expect("p1 terminal");
+                    pane.read(cx).focus_handle(cx)
+                };
+                assert_ne!(focus_p1, focus_p0);
+                assert_eq!(
+                    window.focused(cx),
+                    Some(focus_p1),
+                    "focus must land in the newly connected terminal view"
+                );
+                app.kill_all_sessions(cx);
+            });
+        });
+        server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    fn a_finished_connection_does_not_steal_focus_from_another_control(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let (mut server, initial) = start_server_and_session();
+        let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 2);
+
+        click_deferred_pane(&app, cx, "t0", "p0");
+        cx.run_until_parked();
+        server.hang_shells.store(true, Ordering::SeqCst);
+        click_deferred_pane(&app, cx, "t1", "p1");
+        wait_for_shells(&server, 2, cx);
+        assert_eq!(server.shell_requests.load(Ordering::SeqCst), 2);
+
+        let placeholder = cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let pane = app
+                    .current_space()
+                    .and_then(|space| space.panes.get("p1"))
+                    .and_then(PaneItem::terminal)
+                    .expect("p1 terminal");
+                assert!(!pane.read(cx).is_connected());
+                let placeholder = pane.read(cx).focus_handle(cx);
+                assert_eq!(window.focused(cx), Some(placeholder.clone()));
+                placeholder
+            })
+        });
+        let other = cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let other = app.root_focus.clone();
+                window.focus(&other, cx);
+                other
+            })
+        });
+
+        server.hang_shells.store(false, Ordering::SeqCst);
+        assert!(
+            wait_for_terminal_connected(&app, cx, "p1"),
+            "the second deferred pane did not connect"
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let view_focus = {
+                    let pane = app
+                        .current_space()
+                        .and_then(|space| space.panes.get("p1"))
+                        .and_then(PaneItem::terminal)
+                        .expect("p1 terminal");
+                    pane.read(cx).focus_handle(cx)
+                };
+                assert_ne!(view_focus, placeholder);
+                assert_ne!(view_focus, other);
+                assert_eq!(
+                    window.focused(cx),
+                    Some(other.clone()),
+                    "a finished connection must not steal focus from the control the user chose"
+                );
+                app.kill_all_sessions(cx);
+            });
+        });
+        server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    fn an_open_overlay_keeps_focus_when_a_connection_finishes(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let (mut server, initial) = start_server_and_session();
+        let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 2);
+
+        click_deferred_pane(&app, cx, "t0", "p0");
+        cx.run_until_parked();
+        server.hang_shells.store(true, Ordering::SeqCst);
+        click_deferred_pane(&app, cx, "t1", "p1");
+        wait_for_shells(&server, 2, cx);
+        assert_eq!(server.shell_requests.load(Ordering::SeqCst), 2);
+
+        let placeholder = cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let placeholder = {
+                    let pane = app
+                        .current_space()
+                        .and_then(|space| space.panes.get("p1"))
+                        .and_then(PaneItem::terminal)
+                        .expect("p1 terminal");
+                    pane.read(cx).focus_handle(cx)
+                };
+                assert_eq!(window.focused(cx), Some(placeholder.clone()));
+                app.settings_open = true;
+                placeholder
+            })
+        });
+
+        server.hang_shells.store(false, Ordering::SeqCst);
+        assert!(
+            wait_for_terminal_connected(&app, cx, "p1"),
+            "the second deferred pane did not connect"
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let view_focus = {
+                    let pane = app
+                        .current_space()
+                        .and_then(|space| space.panes.get("p1"))
+                        .and_then(PaneItem::terminal)
+                        .expect("p1 terminal");
+                    pane.read(cx).focus_handle(cx)
+                };
+                assert_ne!(view_focus, placeholder);
+                assert_eq!(
+                    window.focused(cx),
+                    Some(placeholder),
+                    "an open overlay must keep focus out of the connecting terminal"
+                );
+                app.settings_open = false;
+                app.kill_all_sessions(cx);
+            });
+        });
+        server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    fn retrying_an_error_placeholder_focuses_the_terminal_when_connected(
+        cx: &mut TestAppContext,
+    ) {
+        init_gpui(cx);
+        let (mut server, initial) = start_server_and_session();
+        let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 2);
+
+        click_deferred_pane(&app, cx, "t0", "p0");
+        cx.run_until_parked();
+        server.hang_shells.store(true, Ordering::SeqCst);
+        click_deferred_pane(&app, cx, "t1", "p1");
+        wait_for_shells(&server, 2, cx);
+        assert_eq!(server.shell_requests.load(Ordering::SeqCst), 2);
+
+        // Fail the pending connection so the pane shows the retry placeholder.
+        cx.update(|_window, cx| {
+            app.update(cx, |app, cx| {
+                let pane = app
+                    .current_space()
+                    .and_then(|space| space.panes.get("p1"))
+                    .and_then(PaneItem::terminal)
+                    .cloned()
+                    .expect("p1 terminal");
+                pane.update(cx, |pane, cx| {
+                    pane.reconnect_aborted(Some("连接失败".into()), cx);
+                });
+            });
+        });
+        // The retry button hands focus to the placeholder before restarting.
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let pane = app
+                    .current_space()
+                    .and_then(|space| space.panes.get("p1"))
+                    .and_then(PaneItem::terminal)
+                    .cloned()
+                    .expect("p1 terminal");
+                pane.update(cx, |pane, cx| pane.restart_from_ui(window, cx));
+            });
+        });
+        wait_for_shells(&server, 3, cx);
+        assert_eq!(
+            server.shell_requests.load(Ordering::SeqCst),
+            3,
+            "retry must start one fresh shell request"
+        );
+
+        let placeholder = cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let pane = app
+                    .current_space()
+                    .and_then(|space| space.panes.get("p1"))
+                    .and_then(PaneItem::terminal)
+                    .expect("p1 terminal");
+                assert!(!pane.read(cx).is_connected());
+                let placeholder = pane.read(cx).focus_handle(cx);
+                assert_eq!(
+                    window.focused(cx),
+                    Some(placeholder.clone()),
+                    "the retry button hands focus to the connecting placeholder"
+                );
+                placeholder
+            })
+        });
+
+        server.hang_shells.store(false, Ordering::SeqCst);
+        assert!(
+            wait_for_terminal_connected(&app, cx, "p1"),
+            "the retried shell did not connect"
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let view_focus = {
+                    let pane = app
+                        .current_space()
+                        .and_then(|space| space.panes.get("p1"))
+                        .and_then(PaneItem::terminal)
+                        .expect("p1 terminal");
+                    pane.read(cx).focus_handle(cx)
+                };
+                assert_ne!(view_focus, placeholder);
+                assert_eq!(
+                    window.focused(cx),
+                    Some(view_focus),
+                    "focus must enter the terminal after the retried connection completes"
+                );
                 app.kill_all_sessions(cx);
             });
         });
