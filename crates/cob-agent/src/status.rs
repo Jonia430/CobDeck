@@ -21,6 +21,11 @@ pub const OSC_STATE_TTL_MS: u64 = 8_000;
 const PENDING_IDLE_CONFIRMATIONS: u8 = 3;
 /// Upper bound on the pending-idle hold, even if observations are slow.
 const PENDING_IDLE_CAP_MS: u64 = 700;
+/// Minimum time a trusted screen-manifest active state must last before its
+/// end raises `finished_unread`. A single misread frame (the idle prompt
+/// momentarily classified as working) lasts at most one screen poll, so
+/// without this a hidden pane could sprout a false green "finished" dot.
+const MIN_FINISHED_TURN_MS: u64 = 300;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -219,6 +224,8 @@ pub struct StatusTracker {
     /// heuristic alone does not count, or every agent that prints its splash
     /// would mark itself finished before the first prompt.
     worked: bool,
+    /// When `worked` was first raised in the current active stretch.
+    worked_since_ms: Option<u64>,
     /// User input arrived since the current agent was attributed.
     user_input_since_agent: bool,
     activity: [u64; ACTIVITY_BUCKETS],
@@ -264,6 +271,7 @@ impl StatusTracker {
             agent_source: None,
             finished_unread: false,
             worked: false,
+            worked_since_ms: None,
             user_input_since_agent: false,
             activity: [0; ACTIVITY_BUCKETS],
             activity_second: now_ms / 1000,
@@ -498,7 +506,10 @@ impl StatusTracker {
             // A prompt typed into the agent starts a turn the user is owed a
             // result for; input into a bare shell does not.
             self.user_input_since_agent = true;
-            self.worked = true;
+            if !self.worked {
+                self.worked = true;
+                self.worked_since_ms = Some(now_ms);
+            }
         }
         self.set_status(SessionStatus::Working, now_ms);
         MetaChange {
@@ -524,6 +535,7 @@ impl StatusTracker {
         // The pane is gone; there is no result to look at any more.
         self.finished_unread = false;
         self.worked = false;
+        self.worked_since_ms = None;
         self.user_input_since_agent = false;
         // The screen evidence described a live process; keeping it would make
         // "explain state" show a working or blocked agent that is gone.
@@ -573,6 +585,7 @@ impl StatusTracker {
         // trusted evidence after this point.
         self.finished_unread = false;
         self.worked = false;
+        self.worked_since_ms = None;
         self.user_input_since_agent = false;
         MetaChange {
             agent: changed,
@@ -651,7 +664,7 @@ impl StatusTracker {
         let before = self.status;
         self.status = status;
         self.status_since_ms = now_ms;
-        self.note_turn_end(before);
+        self.note_turn_end(before, now_ms);
         if matches!(
             status,
             SessionStatus::Working
@@ -659,8 +672,10 @@ impl StatusTracker {
                 | SessionStatus::Waiting
                 | SessionStatus::Blocked
         ) && self.turn_is_real()
+            && !self.worked
         {
             self.worked = true;
+            self.worked_since_ms = Some(now_ms);
         }
     }
 
@@ -682,7 +697,7 @@ impl StatusTracker {
     /// and sits Idle (`Starting -> Idle`) never marks itself finished. A new
     /// turn (working, thinking, waiting or blocked) supersedes an unread
     /// result, because the user is clearly interacting with that pane again.
-    fn note_turn_end(&mut self, before: SessionStatus) {
+    fn note_turn_end(&mut self, before: SessionStatus, now_ms: u64) {
         let before_active = matches!(
             before,
             SessionStatus::Working
@@ -690,8 +705,18 @@ impl StatusTracker {
                 | SessionStatus::Waiting
                 | SessionStatus::Blocked
         );
+        let explicit_turn = self.user_input_since_agent
+            || matches!(self.diagnostics.reason, StatusReason::Integration);
+        let sustained_turn = self
+            .worked_since_ms
+            .is_some_and(|since| now_ms.saturating_sub(since) >= MIN_FINISHED_TURN_MS);
         match self.status {
-            SessionStatus::Idle if self.agent.is_some() && self.worked && before_active => {
+            SessionStatus::Idle
+                if self.agent.is_some()
+                    && self.worked
+                    && before_active
+                    && (explicit_turn || sustained_turn) =>
+            {
                 self.finished_unread = true;
             }
             SessionStatus::Working
@@ -712,6 +737,7 @@ impl StatusTracker {
             // The turn, if there was one, is over; the next one starts from
             // fresh input or trusted evidence.
             self.worked = false;
+            self.worked_since_ms = None;
             self.user_input_since_agent = false;
         }
     }
@@ -1183,8 +1209,23 @@ mod tests {
         // An agent started with an initial prompt works without a later input.
         tracker.diagnostics.reason = StatusReason::ScreenManifest;
         tracker.set_status(SessionStatus::Working, 100);
-        tracker.set_status(SessionStatus::Idle, 200);
+        tracker.set_status(SessionStatus::Idle, 500);
         assert!(tracker.snapshot().finished_unread);
+    }
+
+    #[test]
+    fn a_transient_working_screen_flicker_does_not_raise_the_finished_latch() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.diagnostics.reason = StatusReason::ScreenManifest;
+        tracker.set_status(SessionStatus::Working, 100);
+        // Shorter than one settled turn: an idle screen misread for a single
+        // poll must not turn a hidden pane green.
+        tracker.set_status(SessionStatus::Idle, 300);
+        assert!(
+            !tracker.snapshot().finished_unread,
+            "a one-poll working flicker must not count as a finished turn"
+        );
     }
 
     #[test]

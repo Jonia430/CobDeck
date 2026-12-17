@@ -417,13 +417,18 @@ impl TerminalPane {
                 agent: SharedString::from(agent.name.clone()),
             });
         }
+        let mut acknowledged = false;
         if meta.finished_unread && self.visible {
             // A visible pane is already being read. Acknowledge the turn at
             // once so the latch cannot survive until the pane is hidden and
             // then reappear as a green "unread" dot in the sidebar.
             session.mark_seen();
+            acknowledged = true;
         }
-        self.finished_unread = meta.finished_unread;
+        // The acknowledgement is asynchronous; treat the latch as consumed so
+        // the local edge tracker does not stay stuck at `true` while waiting
+        // for the actor's follow-up metadata event.
+        self.finished_unread = meta.finished_unread && !acknowledged;
     }
 
     fn start_remote(
