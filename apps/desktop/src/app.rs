@@ -5108,18 +5108,13 @@ enum SshAuthChoice {
 #[derive(Clone)]
 struct SshOneKeyOption {
     id: String,
-    user: String,
     title: SharedString,
 }
 
 impl SshOneKeyOption {
     fn from_saved(key: cob_connections::SavedOneKey) -> Self {
         let title = SharedString::from(format!("{} ({})", key.label, key.user));
-        Self {
-            id: key.id,
-            user: key.user,
-            title,
-        }
+        Self { id: key.id, title }
     }
 }
 
@@ -5163,6 +5158,15 @@ fn one_key_select_index(
     })
 }
 
+fn saved_login_password(auth: &SavedLoginAuth) -> Option<&str> {
+    match auth {
+        SavedLoginAuth::Password(password) | SavedLoginAuth::OneKey { password, .. } => {
+            Some(password)
+        }
+        SavedLoginAuth::Key { .. } => None,
+    }
+}
+
 struct SshForm {
     saved_sessions: Vec<cob_connections::SavedSession>,
     host: Entity<InputState>,
@@ -5200,18 +5204,36 @@ impl SshForm {
             state.set_selected_index(selected_index, window, cx);
         });
     }
+
+    /// Mirror the selected OneKey's decrypted account into the ordinary
+    /// username/password inputs. Switching back to password auth then keeps
+    /// the saved credential visible instead of presenting an empty field.
+    fn fill_one_key_credentials(
+        &mut self,
+        one_key_id: &str,
+        window: &mut Window,
+        cx: &mut Context<DeckApp>,
+    ) -> Result<(), String> {
+        let Some((user, password)) = crate::connections::one_key_login(one_key_id)? else {
+            return Err(tr("所选 OneKey 已不存在或没有可用的密码"));
+        };
+        self.user
+            .update(cx, |state, cx| state.set_value(user, window, cx));
+        self.password
+            .update(cx, |state, cx| state.set_value(password, window, cx));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod ssh_one_key_select_tests {
-    use super::{SshOneKeyOption, one_key_select_index};
+    use super::{SavedLoginAuth, SshOneKeyOption, one_key_select_index, saved_login_password};
     use gpui_kit::component::IndexPath;
     use gpui_kit::component::searchable_list::SearchableListItem as _;
 
-    fn option(id: &str, user: &str, title: &str) -> SshOneKeyOption {
+    fn option(id: &str, title: &str) -> SshOneKeyOption {
         SshOneKeyOption {
             id: id.to_string(),
-            user: user.to_string(),
             title: title.into(),
         }
     }
@@ -5233,8 +5255,8 @@ mod ssh_one_key_select_tests {
     #[test]
     fn saved_one_key_selection_only_matches_an_existing_option() {
         let options = vec![
-            option("k2", "release", "Staging (release)"),
-            option("k1", "deploy", "Production (deploy)"),
+            option("k2", "Staging (release)"),
+            option("k1", "Production (deploy)"),
         ];
 
         assert_eq!(
@@ -5247,6 +5269,16 @@ mod ssh_one_key_select_tests {
         );
         assert_eq!(one_key_select_index(&options, Some("missing")), None);
         assert_eq!(one_key_select_index(&options, None), None);
+    }
+
+    #[test]
+    fn one_key_sessions_mirror_their_password_into_the_password_input() {
+        let auth = SavedLoginAuth::OneKey {
+            user: "deploy".into(),
+            password: "hunter2".into(),
+        };
+
+        assert_eq!(saved_login_password(&auth), Some("hunter2"));
     }
 }
 
@@ -14642,17 +14674,11 @@ impl DeckApp {
                     cx.notify();
                     return;
                 };
-                let Some(user) = form
-                    .one_key_options
-                    .iter()
-                    .find(|option| option.id.as_str() == id.as_str())
-                    .map(|option| option.user.clone())
-                else {
-                    return;
-                };
                 form.one_key_id = Some(id.clone());
-                form.user
-                    .update(cx, |state, cx| state.set_value(user, window, cx));
+                form.error = form
+                    .fill_one_key_credentials(id, window, cx)
+                    .err()
+                    .map(Into::into);
                 cx.notify();
             },
         );
@@ -14779,12 +14805,15 @@ impl DeckApp {
             .update(cx, |state, cx| state.set_value(&login.user, window, cx));
         form.trust_new = login.accept_unknown_host_key;
         form.error = None;
+        if let Some(password) = saved_login_password(&login.auth) {
+            // Keep the masked field ready when an auth tab is switched back to password.
+            form.password
+                .update(cx, |state, cx| state.set_value(password, window, cx));
+        }
         match login.auth {
-            SavedLoginAuth::Password(password) => {
+            SavedLoginAuth::Password(_) => {
                 form.auth = SshAuthChoice::Password;
                 form.set_one_key_selection(None, window, cx);
-                form.password
-                    .update(cx, |state, cx| state.set_value(password, window, cx));
             }
             SavedLoginAuth::Key { path, passphrase } => {
                 form.auth = SshAuthChoice::Key;
@@ -20615,15 +20644,16 @@ impl DeckApp {
                                     form.auth = SshAuthChoice::OneKey;
                                     form.save_as_one_key = false;
                                     if form.one_key_id.is_none()
-                                        && let Some((id, user)) = form
+                                        && let Some(id) = form
                                             .one_key_options
                                             .first()
-                                            .map(|option| (option.id.clone(), option.user.clone()))
+                                            .map(|option| option.id.clone())
                                     {
-                                        form.set_one_key_selection(Some(id), window, cx);
-                                        form.user.update(cx, |state, cx| {
-                                            state.set_value(user, window, cx)
-                                        });
+                                        form.set_one_key_selection(Some(id.clone()), window, cx);
+                                        form.error = form
+                                            .fill_one_key_credentials(&id, window, cx)
+                                            .err()
+                                            .map(Into::into);
                                     }
                                 }
                                 cx.notify();
