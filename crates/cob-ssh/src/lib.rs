@@ -72,7 +72,10 @@ const LINK_CHANNEL_TIMEOUT: Duration = Duration::from_secs(3);
 /// from process snapshots like the 0.1 shell did. Extra terminals authenticate
 /// their own transports instead of sharing one.
 const SHELLS_PER_TRANSPORT: usize = 1;
-const _: () = assert!(SHELLS_PER_TRANSPORT + SFTP_CHANNEL_BUDGET <= TOTAL_CHANNEL_BUDGET);
+const _: () = assert!(
+    SHELLS_PER_TRANSPORT + SFTP_CHANNEL_BUDGET + RESERVED_CONTROL_CHANNELS
+        <= TOTAL_CHANNEL_BUDGET
+);
 /// Default upper bound on authenticated transports in one pool. With one
 /// shell per transport this leaves room for 128 terminals; transports are
 /// still opened only on demand.
@@ -474,13 +477,6 @@ impl PendingShellChannel {
             .take()
             .expect("pending shell channel must be present")
     }
-
-    async fn close(mut self) {
-        if let Some(channel) = self.channel.as_ref() {
-            let _ = channel.close().await;
-        }
-        self.channel.take();
-    }
 }
 
 impl Drop for PendingShellChannel {
@@ -519,7 +515,7 @@ struct SshLink {
     state: std::sync::Mutex<LinkState>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ChannelKind {
     Shell,
     Sftp,

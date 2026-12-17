@@ -1020,6 +1020,7 @@ impl TerminalPane {
     }
 
     /// Whether this pane is live and ready for keyboard input.
+    #[cfg(test)]
     pub fn is_connected(&self) -> bool {
         self.session.is_some() && !self.connecting
     }
