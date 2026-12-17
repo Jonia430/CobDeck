@@ -34,9 +34,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, Bounds, Context, Entity, Focusable as _, InputEvent as _,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render,
-    ScrollDelta, ScrollEvent, SharedString, Subscription, Window, canvas, div, px,
+    AnyElement, AnyWindowHandle, Bounds, Context, Entity, EventEmitter, Focusable as _,
+    InputEvent as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, Render, ScrollDelta, ScrollEvent, SharedString, Subscription, Window, canvas,
+    div, px,
 };
 
 use crate::backend::Backend;
@@ -82,6 +83,14 @@ fn preference_diff_mode(mode: DiffMode) -> DiffViewMode {
 }
 
 gpui_kit::actions!(diff_find, [OpenFind]);
+
+/// Requests the shell open the diffed file in an editor tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffPaneEvent {
+    OpenFile(String),
+}
+
+impl EventEmitter<DiffPaneEvent> for DiffPane {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DiffMatch {
@@ -788,6 +797,18 @@ impl DiffPane {
                     .tooltip(tr("在 diff 中查找"))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_find(window, cx))),
             )
+            .children((!self.is_commit() && !self.path.is_empty()).then(|| {
+                Button::new("v1-diff-open-file")
+                    .ghost()
+                    .xsmall()
+                    .icon(gpui_kit::assets::IconName::FileText)
+                    .tooltip(tr("打开文件"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.is_commit() && !this.path.is_empty() {
+                            cx.emit(DiffPaneEvent::OpenFile(this.path.clone()));
+                        }
+                    }))
+            }))
             .into_any_element()
     }
 

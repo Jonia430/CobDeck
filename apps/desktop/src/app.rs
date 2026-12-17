@@ -67,7 +67,7 @@ use notify::{RecursiveMode, Watcher};
 
 use crate::backend::Backend;
 use crate::connections::{SavedLogin, SavedLoginAuth};
-use crate::diff_pane::{DiffPane, OpenFind};
+use crate::diff_pane::{DiffPane, DiffPaneEvent, OpenFind};
 use crate::editor::{EditorEvent, EditorPane, SaveOutcome};
 use crate::file_ops::{
     FileClipboard, FileDrag, FileUndo, FileUndoKind, base_name, clipboard_path, copy_name,
@@ -9289,20 +9289,38 @@ impl DeckApp {
         );
     }
 
-    /// The diff tab is read-only: the kit component owns all interaction, so
-    /// the pane needs no event subscription of its own.
+    /// The diff tab is read-only; the only shell action is its Open file
+    /// button, which routes the diffed path through the normal editor open.
     fn install_diff(
         space: &mut Space,
         pane_id: String,
         diff: Entity<DiffPane>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
+        let sub = cx.subscribe_in(
+            &diff,
+            window,
+            |this, diff, event: &DiffPaneEvent, window, cx| match event {
+                DiffPaneEvent::OpenFile(path) => {
+                    let ws_id = this
+                        .spaces
+                        .iter()
+                        .find(|(_, space)| {
+                            space.panes.values().any(|pane| pane.diff() == Some(&diff))
+                        })
+                        .map(|(id, _)| id.clone());
+                    if let Some(ws_id) = ws_id {
+                        this.open_file(&ws_id, path, window, cx);
+                    }
+                }
+            },
+        );
         space.panes.insert(
             pane_id,
             PaneItem {
                 kind: PaneKind::Diff(diff),
-                _sub: None,
+                _sub: Some(sub),
             },
         );
     }
