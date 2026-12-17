@@ -168,6 +168,7 @@ pub const PANE_SHORTCUT_ACTIONS: &[&str] = &[
     "split_down",
     "close_pane",
     "toggle_pane_zoom",
+    "toggle_line_timestamps",
     "open_pane_workspace",
     "focus_prev_pane",
     "focus_next_pane",
@@ -217,6 +218,7 @@ pub fn default_pane_shortcuts() -> BTreeMap<String, String> {
         ("split_down", "Ctrl+Shift+↓"),
         ("close_pane", "Ctrl+Shift+X"),
         ("toggle_pane_zoom", "Ctrl+M"),
+        ("toggle_line_timestamps", "Ctrl+Alt+T"),
         ("open_pane_workspace", "Ctrl+Shift+O"),
         ("focus_prev_pane", "Ctrl+Alt+←"),
         ("focus_next_pane", "Ctrl+Alt+→"),
@@ -1718,6 +1720,19 @@ mod tests {
         assert_eq!(
             matching_app_shortcut(&default_shortcuts(), &keystroke(true, false, "left")),
             Some("prev_tab")
+        );
+        let timestamps = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control: true,
+                alt: true,
+                ..Default::default()
+            },
+            key: "t".to_string(),
+            key_char: None,
+        };
+        assert_eq!(
+            matching_app_shortcut(&default_shortcuts(), &timestamps),
+            Some("toggle_line_timestamps")
         );
     }
 

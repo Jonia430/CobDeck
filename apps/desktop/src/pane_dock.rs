@@ -808,7 +808,10 @@ impl Panel for DockPanePanel {
                             "terminal-title-timestamps-{pane_id}"
                         )))
                         .icon(IconName::Clock)
-                        .tooltip(tr("切换行时间"))
+                        .tooltip(title_button_tooltip(
+                            tr("切换行时间"),
+                            shortcuts.get("toggle_line_timestamps").map(String::as_str),
+                        ))
                         .ghost()
                         .xsmall()
                         .tab_stop(false)

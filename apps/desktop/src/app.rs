@@ -15678,6 +15678,15 @@ impl DeckApp {
             "zoom_in" => self.zoom_terminal(1.0, cx),
             "zoom_out" => self.zoom_terminal(-1.0, cx),
             "zoom_reset" => self.reset_terminal_zoom(cx),
+            "toggle_line_timestamps" => {
+                let pane_id = self
+                    .current_space()
+                    .and_then(Space::active_pane_id)
+                    .map(str::to_string);
+                if let Some(pane_id) = pane_id {
+                    self.toggle_terminal_line_timestamps(&pane_id, cx);
+                }
+            }
             "save" => {
                 self.save_active_editor(window, cx);
             }
@@ -21572,6 +21581,12 @@ fn settings_view(
                         app.clone(),
                         "toggle_pane_zoom",
                         tr("最大化 / 还原窗格"),
+                        recording.as_deref(),
+                    ),
+                    shortcut_item(
+                        app.clone(),
+                        "toggle_line_timestamps",
+                        tr("显示行时间"),
                         recording.as_deref(),
                     ),
                     shortcut_item(
