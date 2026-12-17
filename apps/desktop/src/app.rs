@@ -5103,6 +5103,66 @@ enum SshAuthChoice {
     OneKey,
 }
 
+/// One entry in the SSH form's KIT select. The stored value is the stable
+/// OneKey id, while the title is the label and user shown to the operator.
+#[derive(Clone)]
+struct SshOneKeyOption {
+    id: String,
+    user: String,
+    title: SharedString,
+}
+
+impl SshOneKeyOption {
+    fn from_saved(key: cob_connections::SavedOneKey) -> Self {
+        let title = SharedString::from(format!("{} ({})", key.label, key.user));
+        Self {
+            id: key.id,
+            user: key.user,
+            title,
+        }
+    }
+}
+
+impl gpui_kit::component::searchable_list::SearchableListItem for SshOneKeyOption {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.id
+    }
+}
+
+type SshOneKeySelect = SelectState<SearchableVec<SshOneKeyOption>>;
+
+fn sorted_ssh_one_keys() -> Vec<SshOneKeyOption> {
+    let mut one_keys = crate::connections::one_keys();
+    one_keys.sort_by(|left, right| {
+        right
+            .updated_at
+            .cmp(&left.updated_at)
+            .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
+    });
+    one_keys
+        .into_iter()
+        .map(SshOneKeyOption::from_saved)
+        .collect()
+}
+
+fn one_key_select_index(
+    options: &[SshOneKeyOption],
+    one_key_id: Option<&str>,
+) -> Option<IndexPath> {
+    one_key_id.and_then(|id| {
+        options
+            .iter()
+            .position(|option| option.id == id)
+            .map(IndexPath::new)
+    })
+}
+
 struct SshForm {
     saved_sessions: Vec<cob_connections::SavedSession>,
     host: Entity<InputState>,
@@ -5114,6 +5174,9 @@ struct SshForm {
     key_path: Entity<InputState>,
     passphrase: Entity<InputState>,
     passphrase_toggle: Entity<PasswordToggle>,
+    one_key_options: Vec<SshOneKeyOption>,
+    one_key_select: Entity<SshOneKeySelect>,
+    _one_key_sub: Subscription,
     one_key_id: Option<String>,
     save_as_one_key: bool,
     one_key_label: Entity<InputState>,
@@ -5122,6 +5185,69 @@ struct SshForm {
     /// Host id of the in-flight connection attempt, for scoped cancellation.
     connecting_host: Option<String>,
     error: Option<SharedString>,
+}
+
+impl SshForm {
+    fn set_one_key_selection(
+        &mut self,
+        one_key_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<DeckApp>,
+    ) {
+        let selected_index = one_key_select_index(&self.one_key_options, one_key_id.as_deref());
+        self.one_key_id = one_key_id;
+        self.one_key_select.update(cx, |state, cx| {
+            state.set_selected_index(selected_index, window, cx);
+        });
+    }
+}
+
+#[cfg(test)]
+mod ssh_one_key_select_tests {
+    use super::{SshOneKeyOption, one_key_select_index};
+    use gpui_kit::component::IndexPath;
+    use gpui_kit::component::searchable_list::SearchableListItem as _;
+
+    fn option(id: &str, user: &str, title: &str) -> SshOneKeyOption {
+        SshOneKeyOption {
+            id: id.to_string(),
+            user: user.to_string(),
+            title: title.into(),
+        }
+    }
+
+    #[test]
+    fn saved_one_keys_use_the_id_as_value_and_show_label_and_user() {
+        let option = SshOneKeyOption::from_saved(cob_connections::SavedOneKey {
+            id: "k7".to_string(),
+            label: "Production".to_string(),
+            user: "deploy".to_string(),
+            secret: None,
+            updated_at: 0,
+        });
+
+        assert_eq!(option.value().as_str(), "k7");
+        assert_eq!(option.title().to_string(), "Production (deploy)");
+    }
+
+    #[test]
+    fn saved_one_key_selection_only_matches_an_existing_option() {
+        let options = vec![
+            option("k2", "release", "Staging (release)"),
+            option("k1", "deploy", "Production (deploy)"),
+        ];
+
+        assert_eq!(
+            one_key_select_index(&options, Some("k2")),
+            Some(IndexPath::new(0))
+        );
+        assert_eq!(
+            one_key_select_index(&options, Some("k1")),
+            Some(IndexPath::new(1))
+        );
+        assert_eq!(one_key_select_index(&options, Some("missing")), None);
+        assert_eq!(one_key_select_index(&options, None), None);
+    }
 }
 
 /// VS Code-style path suggestions for the add-workspace dialog. Unlike the
@@ -14494,6 +14620,42 @@ impl DeckApp {
         let one_key_label = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr("OneKey 名称（例如 公司跳板机）"))
         });
+        let one_key_options = sorted_ssh_one_keys();
+        let one_key_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(one_key_options.clone()),
+                None,
+                window,
+                cx,
+            )
+        });
+        let one_key_sub = cx.subscribe_in(
+            &one_key_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<SshOneKeyOption>>, window, cx| {
+                let SelectEvent::Confirm(selected) = event;
+                let Some(form) = &mut this.ssh_form else {
+                    return;
+                };
+                let Some(id) = selected else {
+                    form.one_key_id = None;
+                    cx.notify();
+                    return;
+                };
+                let Some(user) = form
+                    .one_key_options
+                    .iter()
+                    .find(|option| option.id.as_str() == id.as_str())
+                    .map(|option| option.user.clone())
+                else {
+                    return;
+                };
+                form.one_key_id = Some(id.clone());
+                form.user
+                    .update(cx, |state, cx| state.set_value(user, window, cx));
+                cx.notify();
+            },
+        );
         self.ssh_form = Some(SshForm {
             saved_sessions: crate::connections::saved_sessions(),
             host: host.clone(),
@@ -14505,6 +14667,9 @@ impl DeckApp {
             key_path,
             passphrase,
             passphrase_toggle,
+            one_key_options,
+            one_key_select,
+            _one_key_sub: one_key_sub,
             one_key_id: None,
             save_as_one_key: false,
             one_key_label,
@@ -14550,7 +14715,7 @@ impl DeckApp {
         form.passphrase
             .update(cx, |state, cx| state.set_value("", window, cx));
         form.trust_new = session.accept_unknown_host_key;
-        form.one_key_id = None;
+        form.set_one_key_selection(None, window, cx);
         form.error = None;
         match &session.auth {
             cob_connections::SavedAuth::Password { .. } => {
@@ -14564,7 +14729,7 @@ impl DeckApp {
             }
             cob_connections::SavedAuth::OneKey { key_id } => {
                 form.auth = SshAuthChoice::OneKey;
-                form.one_key_id = Some(key_id.clone());
+                form.set_one_key_selection(Some(key_id.clone()), window, cx);
             }
         }
 
@@ -14617,13 +14782,13 @@ impl DeckApp {
         match login.auth {
             SavedLoginAuth::Password(password) => {
                 form.auth = SshAuthChoice::Password;
-                form.one_key_id = None;
+                form.set_one_key_selection(None, window, cx);
                 form.password
                     .update(cx, |state, cx| state.set_value(password, window, cx));
             }
             SavedLoginAuth::Key { path, passphrase } => {
                 form.auth = SshAuthChoice::Key;
-                form.one_key_id = None;
+                form.set_one_key_selection(None, window, cx);
                 let path = path.to_string_lossy().into_owned();
                 form.key_path
                     .update(cx, |state, cx| state.set_value(path, window, cx));
@@ -14638,7 +14803,7 @@ impl DeckApp {
                     cx.notify();
                     return;
                 };
-                form.one_key_id = Some(key_id.clone());
+                form.set_one_key_selection(Some(key_id.clone()), window, cx);
             }
         }
         match form.auth {
@@ -20238,7 +20403,6 @@ impl DeckApp {
         let trust_new = form.trust_new;
         let auth = form.auth;
         let save_as_one_key = form.save_as_one_key;
-        let selected_one_key = form.one_key_id.clone();
         let history_sessions = form.saved_sessions.clone();
         let history_app = cx.entity().downgrade();
         let host_history = InputGroupButton::new("v1-ssh-host-history")
@@ -20287,48 +20451,6 @@ impl DeckApp {
         let key_path_input = form.key_path.clone();
         let passphrase_input = form.passphrase.clone();
         let one_key_label_input = form.one_key_label.clone();
-        let mut one_keys = crate::connections::one_keys();
-        one_keys.sort_by(|left, right| {
-            right
-                .updated_at
-                .cmp(&left.updated_at)
-                .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
-        });
-        let latest_one_key = one_keys
-            .first()
-            .map(|key| (key.id.clone(), key.user.clone()));
-        let one_key_rows: Vec<AnyElement> = if one_keys.is_empty() {
-            vec![
-                Label::new(tr("还没有 OneKey。可先用密码登录并开启“保存为 OneKey”。"))
-                    .text_xs()
-                    .text_color(muted)
-                    .into_any_element(),
-            ]
-        } else {
-            one_keys
-                .into_iter()
-                .map(|key| {
-                    let selected = selected_one_key.as_deref() == Some(key.id.as_str());
-                    let id = key.id.clone();
-                    let user = key.user.clone();
-                    Button::new(SharedString::from(format!("v1-one-key-{}", key.id)))
-                        .small()
-                        .when(selected, |button| button.primary())
-                        .when(!selected, |button| button.ghost())
-                        .label(format!("{} ({})", key.label, key.user))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(form) = &mut this.ssh_form {
-                                form.one_key_id = Some(id.clone());
-                                form.user.update(cx, |state, cx| {
-                                    state.set_value(user.clone(), window, cx)
-                                });
-                            }
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                })
-                .collect()
-        };
         let auth_fields = match auth {
             SshAuthChoice::Password => v_flex()
                 .gap_1()
@@ -20372,11 +20494,17 @@ impl DeckApp {
                 .gap_1()
                 .child(Label::new(tr("选择 OneKey")).text_xs())
                 .child(
-                    v_flex()
-                        .max_h(px(190.0))
-                        .overflow_y_scrollbar()
-                        .gap_1()
-                        .children(one_key_rows),
+                    div().w_full().child(
+                        Select::new(&form.one_key_select)
+                            .id("v1-ssh-one-key-select")
+                            .accessibility_label(tr("选择 OneKey"))
+                            .placeholder(if form.one_key_options.is_empty() {
+                                tr("还没有 OneKey。可先用密码登录并开启“保存为 OneKey”。")
+                            } else {
+                                tr("请选择一个 OneKey")
+                            })
+                            .disabled(form.one_key_options.is_empty()),
+                    ),
                 )
                 .into_any_element(),
         };
@@ -20454,10 +20582,10 @@ impl DeckApp {
                             .when(auth == SshAuthChoice::Password, |button| button.primary())
                             .when(auth != SshAuthChoice::Password, |button| button.ghost())
                             .label(tr("密码"))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(form) = &mut this.ssh_form {
                                     form.auth = SshAuthChoice::Password;
-                                    form.one_key_id = None;
+                                    form.set_one_key_selection(None, window, cx);
                                 }
                                 cx.notify();
                             })),
@@ -20468,10 +20596,10 @@ impl DeckApp {
                             .when(auth == SshAuthChoice::Key, |button| button.primary())
                             .when(auth != SshAuthChoice::Key, |button| button.ghost())
                             .label(tr("私钥"))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(form) = &mut this.ssh_form {
                                     form.auth = SshAuthChoice::Key;
-                                    form.one_key_id = None;
+                                    form.set_one_key_selection(None, window, cx);
                                 }
                                 cx.notify();
                             })),
@@ -20487,9 +20615,12 @@ impl DeckApp {
                                     form.auth = SshAuthChoice::OneKey;
                                     form.save_as_one_key = false;
                                     if form.one_key_id.is_none()
-                                        && let Some((id, user)) = latest_one_key.clone()
+                                        && let Some((id, user)) = form
+                                            .one_key_options
+                                            .first()
+                                            .map(|option| (option.id.clone(), option.user.clone()))
                                     {
-                                        form.one_key_id = Some(id);
+                                        form.set_one_key_selection(Some(id), window, cx);
                                         form.user.update(cx, |state, cx| {
                                             state.set_value(user, window, cx)
                                         });
