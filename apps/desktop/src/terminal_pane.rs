@@ -417,6 +417,12 @@ impl TerminalPane {
                 agent: SharedString::from(agent.name.clone()),
             });
         }
+        if meta.finished_unread && self.visible {
+            // A visible pane is already being read. Acknowledge the turn at
+            // once so the latch cannot survive until the pane is hidden and
+            // then reappear as a green "unread" dot in the sidebar.
+            session.mark_seen();
+        }
         self.finished_unread = meta.finished_unread;
     }
 
@@ -847,6 +853,12 @@ impl TerminalPane {
         }
         if let Some(session) = &self.session {
             session.set_visible(visible);
+            if visible {
+                // Becoming visible is the acknowledgement point for panes
+                // activated outside `sync_pane_visibility` (for example a
+                // split leaf activated by the dock).
+                session.mark_seen();
+            }
         }
         if visible && let Some(view) = self.view.clone() {
             let pane_id = self.pane_id.clone();
