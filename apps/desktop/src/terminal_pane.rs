@@ -946,6 +946,18 @@ impl TerminalPane {
         }
     }
 
+    /// Pause PTY size synchronization while a layout drag is in flight.
+    ///
+    /// The grid keeps following the pointer so the UI stays responsive, but a
+    /// program such as Claude Code only receives the settled size after the
+    /// drag ends instead of replaying its transcript at every intermediate
+    /// width.
+    pub fn hold_pty(&self, held: bool) {
+        if let Some(session) = &self.session {
+            session.hold_pty(held);
+        }
+    }
+
     pub fn cwd_display(&self) -> String {
         match &self.transport {
             Transport::Local { cwd } => cwd.display().to_string(),

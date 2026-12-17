@@ -2847,6 +2847,8 @@ const SIDEBAR_GROUP_HEADER_HEIGHT: f32 = 32.0;
 /// strip), so it is one pixel taller to end on the same line.
 const TOOL_HEADER_HEIGHT: f32 = TAB_STRIP_HEIGHT + 1.0;
 const GIT_LOG_LIMIT: usize = 15;
+/// Refresh the session actor's 2s drag-hold timeout well before it expires.
+const PTY_DRAG_HOLD_REFRESH: Duration = Duration::from_millis(500);
 /// Quiet time after a workspace switch before its Git status is reloaded.
 const WORKSPACE_GIT_REFRESH_DELAY: Duration = Duration::from_millis(150);
 /// Quiet time after a workspace switch before `workspaces.json` is written.
@@ -5320,6 +5322,10 @@ pub struct DeckApp {
     tool_panels: Vec<Entity<ToolPanel>>,
     /// Experimental Dock-backed pane areas, keyed by host/workspace/tab.
     pane_docks: HashMap<String, Entity<PaneDockLab>>,
+    /// Layout drags keep every terminal's PTY at its previous settled size.
+    pty_resize_hold: bool,
+    /// Last time the actor's drag-hold timeout was refreshed.
+    pty_resize_hold_refreshed: Instant,
     /// The right panel's visible tab. Runtime-only; the panel always opens on
     /// FILES.
     tool_tab: ToolKind,
@@ -7049,6 +7055,8 @@ impl DeckApp {
             window_id: window.window_handle().window_id(),
             tool_panels: Vec::new(),
             pane_docks: HashMap::new(),
+            pty_resize_hold: false,
+            pty_resize_hold_refreshed: Instant::now(),
             tool_tab: ToolKind::Files,
             tool_width: layouts.tool.width,
             tool_visible: layouts.tool.visible,
@@ -15421,6 +15429,37 @@ impl DeckApp {
         }
     }
 
+    /// Hold PTY resizes for the duration of a layout drag.
+    ///
+    /// gpui-kit's `DockArea` owns its splitter drag lifecycle, so CobDeck
+    /// reconciles the hold from GPUI's active-drag state at the top of every
+    /// render, before terminal children can enqueue their new bounds. Holding
+    /// during non-resizing drags is harmless: release flushes the unchanged
+    /// size. Refreshes keep the actor's bounded hold timeout from expiring
+    /// while a slow drag is still in progress.
+    fn sync_pty_resize_hold(&mut self, held: bool, cx: &App) {
+        if held {
+            let refresh = !self.pty_resize_hold
+                || self.pty_resize_hold_refreshed.elapsed() >= PTY_DRAG_HOLD_REFRESH;
+            if !refresh {
+                return;
+            }
+            self.pty_resize_hold = true;
+            self.pty_resize_hold_refreshed = Instant::now();
+        } else {
+            if !self.pty_resize_hold {
+                return;
+            }
+            self.pty_resize_hold = false;
+        }
+
+        for space in self.spaces.values() {
+            for pane in space.panes.values().filter_map(PaneItem::terminal) {
+                pane.read(cx).hold_pty(held);
+            }
+        }
+    }
+
     fn status_motion_enabled(&self, cx: &App) -> bool {
         status_motion_permitted(cx.global::<Prefs>().status_motion) && !self.motion_degraded
     }
@@ -16736,6 +16775,7 @@ impl Render for DeckApp {
             let _ = self.record_frame_time(frame_started, cx);
             return overlay;
         }
+        self.sync_pty_resize_hold(cx.has_active_drag(), cx);
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
         self.remember_window_size(window, cx);
