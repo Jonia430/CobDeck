@@ -98,6 +98,18 @@ pub(crate) fn one_keys() -> Vec<SavedOneKey> {
         .to_vec()
 }
 
+/// Remove one saved SSH profile from the history picker. Shared OneKeys are
+/// reusable credentials and stay untouched.
+pub(crate) fn forget_saved_session(id: &str) -> Result<bool, String> {
+    let path = prefs::ssh_sessions_path();
+    let mut store = SavedSessions::load_or_default(&path);
+    if !store.remove(id) {
+        return Ok(false);
+    }
+    store.save(&path)?;
+    Ok(true)
+}
+
 /// Profiles for the SSH picker, most recently used first.
 pub(crate) fn saved_sessions() -> Vec<SavedSession> {
     let mut sessions = SavedSessions::load_or_default(&prefs::ssh_sessions_path())

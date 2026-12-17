@@ -1115,6 +1115,42 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_saved_session_keeps_the_others() {
+        let dir = temp_dir("remove-session");
+        let path = dir.join("ssh-sessions.json");
+        let mut store = SavedSessions::default();
+        let keep = store
+            .upsert(
+                "keep.example",
+                22,
+                "dev",
+                false,
+                None,
+                SavedAuth::password(),
+            )
+            .unwrap();
+        let drop = store
+            .upsert(
+                "drop.example",
+                22,
+                "dev",
+                false,
+                None,
+                SavedAuth::password(),
+            )
+            .unwrap();
+
+        assert!(store.remove(&drop));
+        assert!(!store.remove(&drop));
+        store.save(&path).unwrap();
+
+        let loaded = SavedSessions::load_or_default(&path);
+        assert!(loaded.get(&drop).is_none());
+        assert!(loaded.get(&keep).is_some());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn an_exhausted_id_counter_does_not_panic() {
         let mut store = SavedSessions::default();
         store.next_id = u64::MAX;

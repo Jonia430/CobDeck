@@ -14788,6 +14788,70 @@ impl DeckApp {
         cx.notify();
     }
 
+    /// Ask before dropping a saved SSH profile from the history dropdown.
+    fn request_forget_saved_ssh(
+        &mut self,
+        id: &str,
+        label: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.entity().downgrade();
+        let id = id.to_string();
+        let message = tr_args("确定删除「{label}」？", &[("label", label.to_string())]);
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let confirm_weak = weak.clone();
+            let confirm_id = id.clone();
+            dialog
+                .title(tr("删除历史主机"))
+                .w(px(420.0))
+                .child(Label::new(message.clone()).text_sm())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("v1-ssh-history-delete-cancel")
+                                .label(tr("取消"))
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("v1-ssh-history-delete-confirm")
+                                .danger()
+                                .label(tr("删除"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let weak = confirm_weak.clone();
+                                    let id = confirm_id.clone();
+                                    window.defer(cx, move |_window, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.forget_saved_ssh(&id, cx);
+                                        });
+                                    });
+                                }),
+                        ),
+                )
+        });
+    }
+
+    /// Drop one saved SSH profile from the history dropdown.
+    fn forget_saved_ssh(&mut self, id: &str, cx: &mut Context<Self>) {
+        match crate::connections::forget_saved_session(id) {
+            Ok(_) => {
+                if let Some(form) = &mut self.ssh_form {
+                    form.saved_sessions.retain(|session| session.id != id);
+                }
+            }
+            Err(error) => {
+                if let Some(form) = &mut self.ssh_form {
+                    form.error =
+                        Some(tr_args("无法删除已保存会话：{error}", &[("error", error)]).into());
+                }
+            }
+        }
+        cx.notify();
+    }
+
     /// Fill the SSH form from a saved profile. Credentials stay encrypted
     /// until this selection resolves them; connecting remains an explicit
     /// second action so the user can change a rotated password first.
@@ -14800,6 +14864,15 @@ impl DeckApp {
         let Some(form) = &mut self.ssh_form else {
             return;
         };
+        // A row click scheduled before the profile was removed must not fill
+        // it.
+        if !form
+            .saved_sessions
+            .iter()
+            .any(|saved| saved.id == session.id)
+        {
+            return;
+        }
         form.host
             .update(cx, |state, cx| state.set_value(&session.host, window, cx));
         form.port.update(cx, |state, cx| {
@@ -20647,21 +20720,69 @@ impl DeckApp {
                             "还没有历史主机；连接成功后会自动出现在这里",
                         )));
                     }
-                    for session in history_sessions.iter().cloned() {
-                        let app = history_app.clone();
-                        menu = menu.item(menu_action(
-                            session.display_label(),
-                            true,
-                            move |window, cx| {
-                                let app = app.clone();
+                    for (index, session) in history_sessions.iter().cloned().enumerate() {
+                        let label = session.display_label();
+                        let delete_label = tr("删除历史主机");
+                        let delete_app = history_app.clone();
+                        let delete_id = session.id.clone();
+                        let delete_host = label.clone();
+                        let deleting = Rc::new(std::cell::Cell::new(false));
+                        let delete_flag = deleting.clone();
+                        let fill_flag = deleting;
+                        let fill_app = history_app.clone();
+                        menu = menu.item(
+                            PopupMenuItem::element(move |_, cx| {
+                                let delete_app = delete_app.clone();
+                                let delete_id = delete_id.clone();
+                                let delete_host = delete_host.clone();
+                                let delete_label = delete_label.clone();
+                                let delete_flag = delete_flag.clone();
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                                    .child(
+                                        Button::new(("v1-ssh-history-delete", index))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::Trash)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .tooltip(delete_label.clone())
+                                            .accessibility_label(delete_label)
+                                            .on_click(move |_, window, cx| {
+                                                delete_flag.set(true);
+                                                let app = delete_app.clone();
+                                                let id = delete_id.clone();
+                                                let host = delete_host.clone();
+                                                window.defer(cx, move |window, cx| {
+                                                    let _ = app.update(cx, |this, cx| {
+                                                        this.request_forget_saved_ssh(
+                                                            &id, &host, window, cx,
+                                                        );
+                                                    });
+                                                });
+                                            }),
+                                    )
+                            })
+                            .on_click(move |_, window, cx| {
+                                // The trash button sits inside this row; its
+                                // click fires first and marks the row so the
+                                // fill handler does not run for the same click.
+                                if fill_flag.replace(false) {
+                                    return;
+                                }
+                                let app = fill_app.clone();
                                 let session = session.clone();
                                 window.defer(cx, move |window, cx| {
                                     let _ = app.update(cx, |this, cx| {
                                         this.fill_saved_ssh(session, window, cx);
                                     });
                                 });
-                            },
-                        ));
+                            }),
+                        );
                     }
                     menu
                 },

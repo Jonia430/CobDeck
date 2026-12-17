@@ -142,6 +142,15 @@ _version: 2
 "还没有历史主机；连接成功后会自动出现在这里":
   en: "No saved hosts yet. Successful connections appear here."
   zh-CN: "还没有历史主机；连接成功后会自动出现在这里"
+"删除历史主机":
+  en: "Delete saved host"
+  zh-CN: "删除历史主机"
+"确定删除「{label}」？":
+  en: "Delete “{label}”?"
+  zh-CN: "确定删除「{label}」？"
+"无法删除已保存会话：{error}":
+  en: "Could not delete the saved session: {error}"
+  zh-CN: "无法删除已保存会话：{error}"
 "该已保存会话没有可用的凭据；主机和用户已填入，请重新输入密码或选择认证方式。":
   en: "This saved session has no usable credentials. Its host and user were filled in; enter the password again or choose another sign-in method."
   zh-CN: "该已保存会话没有可用的凭据；主机和用户已填入，请重新输入密码或选择认证方式。"
