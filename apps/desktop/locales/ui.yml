@@ -1420,9 +1420,9 @@ _version: 2
 "显示":
   en: "Display"
   zh-CN: "显示"
-"鼠标事件":
-  en: "Mouse events"
-  zh-CN: "鼠标事件"
+"鼠标操作":
+  en: "Mouse actions"
+  zh-CN: "鼠标操作"
 "选中内容时":
   en: "When selecting"
   zh-CN: "选中内容时"

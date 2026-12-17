@@ -20640,6 +20640,17 @@ fn shortcut_section_header(
     .keywords(["快捷键", tooltip, "reset"])
 }
 
+fn settings_label_item(label: impl Into<SharedString>, top_gap: bool) -> SettingItem {
+    let label = label.into();
+    SettingItem::render(move |_, _, cx| {
+        div().w_full().when(top_gap, |this| this.pt_4()).child(
+            Label::new(label.clone())
+                .text_sm()
+                .text_color(cx.theme().muted_foreground),
+        )
+    })
+}
+
 fn confirm_reset_shortcuts(
     app: WeakEntity<DeckApp>,
     group: prefs::ShortcutGroup,
@@ -21058,76 +21069,80 @@ fn settings_view(
             SettingPage::new(tr("终端"))
                 .icon(IconName::SquareTerminal)
                 .description(tr("终端字体、字号、鼠标与标题栏按钮"))
-                .group(SettingGroup::new().title(tr("鼠标事件")).items([
-                    SettingItem::new(
-                        tr("选中内容时"),
-                        SettingField::dropdown(
-                            terminal_selection_options(),
-                            |cx| {
-                                SharedString::from(terminal_selection_id(
-                                    cx.global::<Prefs>().terminal_selection,
-                                ))
-                            },
-                            |value, cx| {
-                                let action = match value.as_ref() {
-                                    "copy-and-keep" => prefs::TerminalSelectionAction::CopyAndKeep,
-                                    "keep-only" => prefs::TerminalSelectionAction::KeepOnly,
-                                    _ => prefs::TerminalSelectionAction::CopyAndClear,
-                                };
-                                prefs::update(cx, |prefs| {
-                                    prefs.terminal_selection = action;
-                                });
-                            },
-                        ),
-                    ),
-                    SettingItem::new(
-                        tr("右键"),
-                        SettingField::dropdown(
-                            terminal_right_click_options(),
-                            |cx| {
-                                SharedString::from(terminal_right_click_id(
-                                    cx.global::<Prefs>().terminal_right_click,
-                                ))
-                            },
-                            |value, cx| {
-                                let action = match value.as_ref() {
-                                    "copy-or-paste" => prefs::TerminalRightClickAction::CopyOrPaste,
-                                    "show-menu" => prefs::TerminalRightClickAction::ShowMenu,
-                                    "none" => prefs::TerminalRightClickAction::None,
-                                    _ => prefs::TerminalRightClickAction::Paste,
-                                };
-                                prefs::update(cx, |prefs| {
-                                    prefs.terminal_right_click = action;
-                                });
-                            },
-                        ),
-                    ),
-                    SettingItem::new(
-                        tr("中键"),
-                        SettingField::dropdown(
-                            terminal_middle_click_options(),
-                            |cx| {
-                                SharedString::from(terminal_middle_click_id(
-                                    cx.global::<Prefs>().terminal_middle_click,
-                                ))
-                            },
-                            |value, cx| {
-                                let action = match value.as_ref() {
-                                    "paste" => prefs::TerminalMiddleClickAction::Paste,
-                                    "copy-or-paste" => {
-                                        prefs::TerminalMiddleClickAction::CopyOrPaste
-                                    }
-                                    _ => prefs::TerminalMiddleClickAction::None,
-                                };
-                                prefs::update(cx, |prefs| {
-                                    prefs.terminal_middle_click = action;
-                                });
-                            },
-                        ),
-                    ),
-                ]))
                 .group(
-                    SettingGroup::new().title(tr("显示")).items([
+                    SettingGroup::new().items([
+                        settings_label_item(tr("鼠标操作"), false),
+                        SettingItem::new(
+                            tr("选中内容时"),
+                            SettingField::dropdown(
+                                terminal_selection_options(),
+                                |cx| {
+                                    SharedString::from(terminal_selection_id(
+                                        cx.global::<Prefs>().terminal_selection,
+                                    ))
+                                },
+                                |value, cx| {
+                                    let action = match value.as_ref() {
+                                        "copy-and-keep" => {
+                                            prefs::TerminalSelectionAction::CopyAndKeep
+                                        }
+                                        "keep-only" => prefs::TerminalSelectionAction::KeepOnly,
+                                        _ => prefs::TerminalSelectionAction::CopyAndClear,
+                                    };
+                                    prefs::update(cx, |prefs| {
+                                        prefs.terminal_selection = action;
+                                    });
+                                },
+                            ),
+                        ),
+                        SettingItem::new(
+                            tr("右键"),
+                            SettingField::dropdown(
+                                terminal_right_click_options(),
+                                |cx| {
+                                    SharedString::from(terminal_right_click_id(
+                                        cx.global::<Prefs>().terminal_right_click,
+                                    ))
+                                },
+                                |value, cx| {
+                                    let action = match value.as_ref() {
+                                        "copy-or-paste" => {
+                                            prefs::TerminalRightClickAction::CopyOrPaste
+                                        }
+                                        "show-menu" => prefs::TerminalRightClickAction::ShowMenu,
+                                        "none" => prefs::TerminalRightClickAction::None,
+                                        _ => prefs::TerminalRightClickAction::Paste,
+                                    };
+                                    prefs::update(cx, |prefs| {
+                                        prefs.terminal_right_click = action;
+                                    });
+                                },
+                            ),
+                        ),
+                        SettingItem::new(
+                            tr("中键"),
+                            SettingField::dropdown(
+                                terminal_middle_click_options(),
+                                |cx| {
+                                    SharedString::from(terminal_middle_click_id(
+                                        cx.global::<Prefs>().terminal_middle_click,
+                                    ))
+                                },
+                                |value, cx| {
+                                    let action = match value.as_ref() {
+                                        "paste" => prefs::TerminalMiddleClickAction::Paste,
+                                        "copy-or-paste" => {
+                                            prefs::TerminalMiddleClickAction::CopyOrPaste
+                                        }
+                                        _ => prefs::TerminalMiddleClickAction::None,
+                                    };
+                                    prefs::update(cx, |prefs| {
+                                        prefs.terminal_middle_click = action;
+                                    });
+                                },
+                            ),
+                        ),
+                        settings_label_item(tr("显示"), true),
                         SettingItem::new(
                             tr("终端字体"),
                             SettingField::dropdown(
