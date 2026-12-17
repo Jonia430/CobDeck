@@ -176,6 +176,7 @@ pub(crate) struct SearchToolData {
     pub mode: SearchMode,
     pub options: SearchQueryOptions,
     pub status: SharedString,
+    pub searching: bool,
     pub error: Option<SharedString>,
     /// File-name matches, painted when `mode == Names`.
     pub hits: Vec<FindHit>,
@@ -1645,7 +1646,34 @@ impl ToolPanel {
                             )),
                     ),
             )
-            .child(Label::new(data.status.clone()).text_xs().text_color(muted))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Label::new(data.status.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(muted),
+                    )
+                    .children(data.searching.then(|| {
+                        let weak = weak.clone();
+                        Button::new("v1-search-cancel")
+                            .xsmall()
+                            .label(tr("取消"))
+                            .on_click(move |_, window, cx| {
+                                let weak = weak.clone();
+                                window.defer(cx, move |_, cx| {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.cancel_search_now(cx);
+                                    });
+                                });
+                            })
+                    })),
+            )
             .children(
                 data.error
                     .as_ref()

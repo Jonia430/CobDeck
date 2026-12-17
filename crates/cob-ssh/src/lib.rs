@@ -1320,10 +1320,32 @@ impl SshControl {
         timeout: Duration,
         max_output: usize,
     ) -> anyhow::Result<ExecOutput> {
+        self.exec_cancellable(command, timeout, max_output, None)
+            .await
+    }
+
+    /// Execute a one-shot remote command that can be abandoned when a newer
+    /// query supersedes it. Closing the channel also drops the remote process.
+    pub async fn exec_cancellable(
+        &self,
+        command: &str,
+        timeout: Duration,
+        max_output: usize,
+        cancel: Option<ExecCancel>,
+    ) -> anyhow::Result<ExecOutput> {
         let deadline = Instant::now() + timeout;
-        let OpenedSessionChannel { channel, lease, .. } =
-            self.open_session_at(ChannelKind::Control, deadline).await?;
-        Self::run_exec(channel, lease, command, deadline, max_output).await
+        let opened = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel.as_ref()) => {
+                return Ok(ExecOutput {
+                    cancelled: true,
+                    ..ExecOutput::default()
+                });
+            }
+            opened = self.open_session_at(ChannelKind::Control, deadline) => opened?,
+        };
+        let OpenedSessionChannel { channel, lease, .. } = opened;
+        Self::run_exec(channel, lease, command, deadline, max_output, cancel).await
     }
 
     /// Run a no-PTY exec probe on a specific transport. An anchorless
@@ -1351,7 +1373,8 @@ impl SshControl {
             };
             match link.open_channel(deadline).await {
                 Ok(channel) => {
-                    return Self::run_exec(channel, lease, command, deadline, max_output).await;
+                    return Self::run_exec(channel, lease, command, deadline, max_output, None)
+                        .await;
                 }
                 Err(error) => {
                     drop(lease);
@@ -1376,6 +1399,7 @@ impl SshControl {
         command: &str,
         deadline: Instant,
         max_output: usize,
+        cancel: Option<ExecCancel>,
     ) -> anyhow::Result<ExecOutput> {
         // Keep the permit until the command and its channel are finished so
         // the idle reaper never closes a transport with a live exec on it.
@@ -1403,6 +1427,10 @@ impl SshControl {
                 biased;
                 _ = wait_link_failed(&mut lease.link_failed) => {
                     link_failed = true;
+                    break;
+                }
+                _ = wait_cancelled(cancel.as_ref()) => {
+                    output.cancelled = true;
                     break;
                 }
                 _ = &mut deadline => {
@@ -2039,6 +2067,23 @@ fn normalize_shell_identity(value: &str) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
+/// Polled cancellation probe for remote commands that a newer query replaced.
+pub type ExecCancel = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Resolves when the caller cancels, or never when no probe was supplied.
+async fn wait_cancelled(cancel: Option<&ExecCancel>) {
+    let Some(cancel) = cancel else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if cancel() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct ExecOutput {
     pub stdout: Vec<u8>,
@@ -2047,6 +2092,7 @@ pub struct ExecOutput {
     pub timed_out: bool,
     pub truncated: bool,
     pub rejected: bool,
+    pub cancelled: bool,
 }
 
 impl ExecOutput {

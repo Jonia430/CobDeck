@@ -198,7 +198,6 @@ impl SearchPlan {
             flags.push("-w".into());
         }
         flags.push(if options.regex { "-E" } else { "-F" }.into());
-        flags.push("--binary-files=without-match".into());
         // Context lines only matter to the SEARCH panel; the command palette
         // parses the same output shape and would just render more rows. The cap
         // matches the local walker (`SearchOptions::context_lines.min(20)`).
@@ -209,12 +208,19 @@ impl SearchPlan {
 
         let include = glob_flags(&options.include, "--include", quote);
         let exclude = glob_flags(&options.exclude, "--exclude", quote);
-        // The local walker hides dotfiles unless asked; mirror that with a
-        // basename exclude. `--exclude-dir` already drops `.git`.
+        // The local walker hides dotfiles/directories unless asked and always
+        // skips VCS metadata. `--exclude` only filters file basenames, so a
+        // hidden directory such as `.git` still descends unless it is also
+        // listed in `--exclude-dir`.
         let hidden = if options.hidden {
-            String::new()
+            format!(
+                " --exclude-dir={} --exclude-dir={} --exclude-dir={}",
+                quote(".git"),
+                quote(".hg"),
+                quote(".svn"),
+            )
         } else {
-            format!(" --exclude={}", quote(".*"))
+            format!(" --exclude={} --exclude-dir={}", quote(".*"), quote(".*"),)
         };
         let limit = match self.mode {
             SearchMode::Names { limit }
@@ -757,7 +763,10 @@ mod tests {
         let command = plan(SearchOptions::default(), SearchMode::Matches { limit: 5 })
             .with_exclude_dirs(Vec::new())
             .remote_command("/srv/app", "x", quote);
-        assert!(!command.contains("--exclude-dir"), "{command}");
+        // Hidden-directory pruning is not part of the configurable exclude
+        // list, so the default `--exclude-dir='.*'` stays while the built-ins
+        // and user excludes are gone.
+        assert!(!command.contains("--exclude-dir='target'"), "{command}");
         assert!(!command.contains("node_modules"), "{command}");
         // With no excludes, only the hidden-path prune remains in `find`.
         assert!(
@@ -802,6 +811,7 @@ mod tests {
         let command = plan(SearchOptions::default(), SearchMode::Content { limit: 5 })
             .remote_command("/srv/app", "x", quote);
         assert!(command.contains("--exclude='.*'"), "{command}");
+        assert!(command.contains("--exclude-dir='.*'"), "{command}");
         let command = plan(
             SearchOptions {
                 hidden: true,
@@ -811,5 +821,12 @@ mod tests {
         )
         .remote_command("/srv/app", "x", quote);
         assert!(!command.contains("--exclude='.*'"), "{command}");
+        assert!(!command.contains("--exclude-dir='.*'"), "{command}");
+        for name in [".git", ".hg", ".svn"] {
+            assert!(
+                command.contains(&format!("--exclude-dir='{name}'")),
+                "hidden mode must still skip VCS metadata {name}: {command}"
+            );
+        }
     }
 }

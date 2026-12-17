@@ -4417,12 +4417,17 @@ impl FileTree {
 struct SearchState {
     /// The mode the stored result belongs to; `None` before the first run.
     mode: Option<SearchMode>,
+    /// The query the stored result (or pending edit) belongs to.
     query: String,
     names: Vec<FindHit>,
     content: Vec<ContentFileRow>,
     truncated: bool,
     timed_out: bool,
     error: Option<SharedString>,
+    searching: bool,
+    /// Whether the stored result answered the current query.
+    searched: bool,
+    cancelled: bool,
 }
 
 impl SearchState {
@@ -4438,6 +4443,30 @@ impl SearchState {
         self.truncated = false;
         self.timed_out = false;
         self.error = None;
+        self.searching = true;
+        self.searched = false;
+        self.cancelled = false;
+    }
+
+    /// The search box was edited but Enter has not run this query yet.
+    fn edit(&mut self, mode: SearchMode, query: String) {
+        self.mode = Some(mode);
+        self.query = query;
+        self.names.clear();
+        self.content.clear();
+        self.truncated = false;
+        self.timed_out = false;
+        self.error = None;
+        self.searching = false;
+        self.searched = false;
+        self.cancelled = false;
+    }
+
+    /// The user stopped a running search.
+    fn cancel(&mut self) {
+        self.searching = false;
+        self.searched = false;
+        self.cancelled = true;
     }
 
     fn clear(&mut self) {
@@ -4448,6 +4477,9 @@ impl SearchState {
         self.truncated = false;
         self.timed_out = false;
         self.error = None;
+        self.searching = false;
+        self.searched = false;
+        self.cancelled = false;
     }
 }
 
@@ -4463,6 +4495,10 @@ enum SearchOutcome {
 /// into the local walk and the remote `grep | head`.
 const CONTENT_SEARCH_LIMIT: usize = 200;
 const NAME_SEARCH_LIMIT: usize = 80;
+/// Manual search stays cancellable; the timeout only bounds a forgotten
+/// request so its SSH channel can never live forever.
+const REMOTE_NAME_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+const REMOTE_CONTENT_SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn content_search_options(toggles: SearchQueryOptions) -> SearchOptions {
     SearchOptions {
@@ -4537,6 +4573,8 @@ mod search_options_tests {
         assert!(state.names.is_empty());
         assert!(state.content.is_empty());
         assert!(state.error.is_none());
+        assert!(state.searching);
+        assert!(!state.searched);
     }
 }
 
@@ -4601,8 +4639,17 @@ fn search_status(space: &Space, mode: SearchMode) -> SharedString {
     if space.search.query.is_empty() {
         return tr("输入查询开始搜索").into();
     }
+    if space.search.searching {
+        return tr("搜索中…").into();
+    }
+    if space.search.cancelled {
+        return tr("已取消").into();
+    }
     if space.search.mode != Some(mode) {
         return tr("切换模式后重新搜索").into();
+    }
+    if !space.search.searched {
+        return tr("按 Enter 搜索").into();
     }
     match mode {
         SearchMode::Names => SharedString::from(tr_args(
@@ -4677,6 +4724,33 @@ impl PendingRemotePane {
     }
 }
 
+/// Subscribe the per-workspace SEARCH input. Enter runs the search; typing
+/// only edits that workspace's query.
+fn subscribe_search_input(
+    input: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut Context<DeckApp>,
+) -> Subscription {
+    cx.subscribe_in(
+        input,
+        window,
+        |this, _input, event: &InputEvent, _window, cx| match event {
+            InputEvent::Change => this.search_input_changed(cx),
+            InputEvent::PressEnter { .. } => this.run_search(cx),
+            _ => {}
+        },
+    )
+}
+
+fn new_search_input(
+    window: &mut Window,
+    cx: &mut Context<DeckApp>,
+) -> (Entity<InputState>, Subscription) {
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索文件名…")));
+    let sub = subscribe_search_input(&input, window, cx);
+    (input, sub)
+}
+
 struct Space {
     /// Workspace root. A remote root is kept as a string in
     /// [`Self::remote_root`]; this path is then display-only and must never be
@@ -4707,6 +4781,12 @@ struct Space {
     files: FileTree,
     git: GitInfo,
     search: SearchState,
+    /// Per-workspace SEARCH query box so switching workspaces keeps each
+    /// workspace's own query, mode, toggles and result set.
+    search_input: Entity<InputState>,
+    _search_sub: Subscription,
+    search_mode: SearchMode,
+    search_options: SearchQueryOptions,
     /// Inverse of the file mutations made in this workspace, newest last.
     undo: Vec<FileUndo>,
     /// A commit is in flight; the GIT panel disables its buttons.
@@ -4717,12 +4797,13 @@ struct Space {
 
 impl Space {
     fn new_local(
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<DeckApp>,
         _id: String,
         root: PathBuf,
     ) -> Option<Self> {
         let backend = Backend::local(&root).ok()?;
+        let (search_input, search_sub) = new_search_input(window, cx);
         let root_label: SharedString = root
             .file_name()
             .and_then(|name| name.to_str())
@@ -4748,6 +4829,10 @@ impl Space {
             files,
             git: GitInfo::default(),
             search: SearchState::default(),
+            search_input,
+            _search_sub: search_sub,
+            search_mode: SearchMode::default(),
+            search_options: SearchQueryOptions::default(),
             undo: Vec::new(),
             git_committing: false,
             git_message_error: None,
@@ -4757,7 +4842,7 @@ impl Space {
     /// A remote workspace starts without a file backend; the window resolves
     /// one SFTP handle and installs it, then loads the root listing.
     fn new_remote(
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<DeckApp>,
         _id: String,
         root: String,
@@ -4771,6 +4856,7 @@ impl Space {
             .to_string()
             .into();
         let files = FileTree::new(cx, root_label, root.clone(), true);
+        let (search_input, search_sub) = new_search_input(window, cx);
         Self {
             root: PathBuf::from(&root),
             remote_root: Some(root),
@@ -4786,6 +4872,10 @@ impl Space {
             files,
             git: GitInfo::default(),
             search: SearchState::default(),
+            search_input,
+            _search_sub: search_sub,
+            search_mode: SearchMode::default(),
+            search_options: SearchQueryOptions::default(),
             undo: Vec::new(),
             git_committing: false,
             git_message_error: None,
@@ -5364,10 +5454,7 @@ pub struct DeckApp {
     sidebar_collapsed: bool,
     sidebar_drop_target: Option<SidebarDropTarget>,
     sidebar_width: f32,
-    search: Entity<InputState>,
     search_generation: u64,
-    search_mode: SearchMode,
-    search_options: SearchQueryOptions,
     /// Cooperative cancellation for the running local walk.
     search_cancel: Option<Cancellation>,
     /// Files copied or cut in the FILES panel.
@@ -5473,7 +5560,6 @@ pub struct DeckApp {
     /// A deferred pane the user activated while the host was down. It is
     /// activated as soon as the host reconnect succeeds.
     pending_deferred_activation: Option<PendingDeferredActivation>,
-    _search_sub: Subscription,
     _add_ws_sub: Option<Subscription>,
     _commit_sub: Subscription,
     _prefs_sub: Subscription,
@@ -6953,16 +7039,6 @@ impl DeckApp {
         remote: Option<RemoteWindow>,
     ) -> Self {
         let active_ws = workspaces.active_id().unwrap_or_default().to_string();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索文件名…")));
-        let search_sub = cx.subscribe_in(
-            &search,
-            window,
-            |this, _input, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => this.run_search(cx),
-                InputEvent::PressEnter { .. } => this.open_first_search_hit(window, cx),
-                _ => {}
-            },
-        );
         let commit_message =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("提交信息（Enter 提交）")));
         let commit_sub = cx.subscribe_in(
@@ -7075,10 +7151,7 @@ impl DeckApp {
             sidebar_collapsed: false,
             sidebar_drop_target: None,
             sidebar_width: layouts.sidebar.width,
-            search,
             search_generation: 0,
-            search_mode: SearchMode::Names,
-            search_options: SearchQueryOptions::default(),
             search_cancel: None,
             file_clipboard: None,
             prompt: None,
@@ -7127,7 +7200,6 @@ impl DeckApp {
             pending_install: None,
             pending_session: None,
             pending_deferred_activation: None,
-            _search_sub: search_sub,
             _add_ws_sub: None,
             _commit_sub: commit_sub,
             _prefs_sub: prefs_sub,
@@ -7390,6 +7462,9 @@ impl DeckApp {
         let previous_ws = self.active_ws.clone();
         self.stop_files_watcher();
         self.active_ws = id.to_string();
+        if previous_ws != self.active_ws {
+            self.cancel_search();
+        }
         // Clicking through workspaces must not fsync `workspaces.json` per
         // click; only the workspace the user settles on is written.
         self.schedule_workspace_save(cx);
@@ -7443,11 +7518,8 @@ impl DeckApp {
         self.reconcile_marks(cx);
         self.sync_pane_visibility(cx);
         self.focus_active_tab(window, cx);
-        // The SEARCH input keeps its query across workspaces. Re-run it only
-        // when that tab is actually visible; a hidden dock does no file walk.
-        if self.tool_visible && self.tool_tab == ToolKind::Search {
-            self.run_search(cx);
-        }
+        // Each workspace keeps its own SEARCH box, mode, toggles and rows.
+        self.refresh_tool_panels(cx);
         cx.notify();
     }
 
@@ -8571,6 +8643,8 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let search_input = space.search_input.clone();
+        space._search_sub = subscribe_search_input(&search_input, window, cx);
         let terminals: Vec<(String, Entity<TerminalPane>)> = space
             .panes
             .iter()
@@ -11397,11 +11471,62 @@ impl DeckApp {
     // -- SEARCH ----------------------------------------------------------
 
     /// Stop the running walk, if any. Called when the query changes and when
-    /// the SEARCH panel is hidden.
+    /// the SEARCH panel is hidden. Bumping the generation also discards a
+    /// remote result that has already been queued.
     fn cancel_search(&mut self) {
         if let Some(cancel) = self.search_cancel.take() {
             cancel.cancel();
         }
+        self.search_generation = self.search_generation.wrapping_add(1);
+        for space in self.spaces.values_mut() {
+            space.search.searching = false;
+        }
+    }
+
+    /// Cancel the active search from the SEARCH panel's Cancel button.
+    pub(crate) fn cancel_search_now(&mut self, cx: &mut Context<Self>) {
+        let ws_id = self.active_ws.clone();
+        let was_searching = self
+            .spaces
+            .get(&ws_id)
+            .is_some_and(|space| space.search.searching);
+        self.cancel_search();
+        if was_searching && let Some(space) = self.spaces.get_mut(&ws_id) {
+            space.search.cancel();
+        }
+        self.refresh_tool_panels(cx);
+        cx.notify();
+    }
+
+    /// Typing edits the query only; Enter starts the search. Any running
+    /// search belongs to the old text and is cancelled immediately.
+    fn search_input_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.tool_visible || self.tool_tab != ToolKind::Search {
+            self.cancel_search();
+            return;
+        }
+        let ws_id = self.active_ws.clone();
+        let Some((input, mode)) = self
+            .spaces
+            .get(&ws_id)
+            .map(|space| (space.search_input.clone(), space.search_mode))
+        else {
+            return;
+        };
+        let query = input.read(cx).value().trim().to_string();
+        if self
+            .spaces
+            .get(&ws_id)
+            .is_some_and(|space| space.search.query == query && space.search.mode == Some(mode))
+        {
+            return;
+        }
+        self.cancel_search();
+        if let Some(space) = self.spaces.get_mut(&ws_id) {
+            space.search.edit(mode, query);
+        }
+        self.refresh_tool_panels(cx);
+        cx.notify();
     }
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
@@ -11409,11 +11534,17 @@ impl DeckApp {
             self.cancel_search();
             return;
         }
-        let query = self.search.read(cx).value().trim().to_string();
         let ws_id = self.active_ws.clone();
-        // A superseded query cancels the old walk before the next one starts;
-        // a remote grep cannot be interrupted, so its result is discarded by
-        // the generation check instead.
+        let Some(space) = self.spaces.get(&ws_id) else {
+            return;
+        };
+        let input = space.search_input.clone();
+        let mode = space.search_mode;
+        let toggles = space.search_options;
+        let query = input.read(cx).value().trim().to_string();
+        // Starting a new search cancels the old walk; a remote grep is
+        // interrupted by closing its SSH channel and any late result is
+        // discarded by the generation check as well.
         self.cancel_search();
         if query.is_empty() {
             if let Some(space) = self.spaces.get_mut(&ws_id) {
@@ -11426,8 +11557,6 @@ impl DeckApp {
         let Some(backend) = self.spaces.get(&ws_id).and_then(Space::backend).cloned() else {
             return;
         };
-        let mode = self.search_mode;
-        let toggles = self.search_options;
         let generation = self.next_id;
         self.next_id += 1;
         self.search_generation = generation;
@@ -11494,7 +11623,9 @@ impl DeckApp {
                 .detach();
             }
             Backend::Remote(_) => {
+                let ws_id_for_task = ws_id.clone();
                 let query_for_task = query.clone();
+                let cancel_for_task = cancel.clone();
                 let options = if mode == SearchMode::Names {
                     name_search_options(toggles)
                 } else {
@@ -11503,7 +11634,12 @@ impl DeckApp {
                 cx.spawn(async move |this, cx| {
                     let outcome = if mode == SearchMode::Names {
                         match backend
-                            .find_names(&query_for_task, options, Duration::from_millis(800))
+                            .find_names(
+                                &query_for_task,
+                                options,
+                                REMOTE_NAME_SEARCH_TIMEOUT,
+                                Some(cancel_for_task.clone()),
+                            )
                             .resolve()
                             .await
                         {
@@ -11512,16 +11648,25 @@ impl DeckApp {
                         }
                     } else {
                         match backend
-                            .search_content(&query_for_task, options, Duration::from_secs(4))
+                            .search_content(
+                                &query_for_task,
+                                options,
+                                REMOTE_CONTENT_SEARCH_TIMEOUT,
+                                Some(cancel_for_task),
+                            )
                             .resolve()
                             .await
                         {
-                            Ok(files) => SearchOutcome::Content(files, false, false),
+                            Ok(result) => SearchOutcome::Content(
+                                result.files,
+                                result.truncated,
+                                result.timed_out,
+                            ),
                             Err(error) => SearchOutcome::Failed(error.to_string()),
                         }
                     };
                     let _ = this.update(cx, |this, cx| {
-                        this.apply_search_result(&ws_id, generation, mode, outcome, cx);
+                        this.apply_search_result(&ws_id_for_task, generation, mode, outcome, cx);
                     });
                 })
                 .detach();
@@ -11545,6 +11690,9 @@ impl DeckApp {
             return;
         };
         space.search.mode = Some(mode);
+        space.search.searching = false;
+        space.search.cancelled = false;
+        space.search.searched = true;
         match outcome {
             SearchOutcome::Names(hits) => {
                 space.search.names = hits;
@@ -11572,15 +11720,20 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.search_mode == mode {
+        let ws_id = self.active_ws.clone();
+        let Some(space) = self.spaces.get_mut(&ws_id) else {
+            return;
+        };
+        if space.search_mode == mode {
             return;
         }
-        self.search_mode = mode;
+        space.search_mode = mode;
+        let input = space.search_input.clone();
         let placeholder = match mode {
             SearchMode::Names => tr("搜索文件名…"),
             SearchMode::Content => tr("搜索文件内容…"),
         };
-        self.search.update(cx, |state, cx| {
+        input.update(cx, |state, cx| {
             state.set_placeholder(placeholder, window, cx);
         });
         self.run_search(cx);
@@ -11588,31 +11741,13 @@ impl DeckApp {
     }
 
     pub(crate) fn toggle_search_option(&mut self, option: SearchToggle, cx: &mut Context<Self>) {
-        self.search_options.toggle(option);
-        self.run_search(cx);
-        cx.notify();
-    }
-
-    fn open_first_search_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ws_id = self.active_ws.clone();
-        let target = self
-            .current_space()
-            .and_then(|space| match self.search_mode {
-                SearchMode::Names => space
-                    .search
-                    .names
-                    .first()
-                    .map(|hit| (hit.path.clone(), None)),
-                SearchMode::Content => space.search.content.first().and_then(|file| {
-                    file.hits
-                        .first()
-                        .map(|hit| (file.path.clone(), Some(hit.line)))
-                }),
-            });
-        let Some((path, line)) = target else {
+        let Some(space) = self.spaces.get_mut(&ws_id) else {
             return;
         };
-        self.open_file_at(&ws_id, &path, line, window, cx);
+        space.search_options.toggle(option);
+        self.run_search(cx);
+        cx.notify();
     }
 
     // -- FILES operations ------------------------------------------------
@@ -15560,9 +15695,6 @@ impl DeckApp {
             self.restart_files_watcher(window, cx);
             self.reload_files(window, cx);
             self.refresh_git_async(cx);
-            if self.tool_tab == ToolKind::Search {
-                self.run_search(cx);
-            }
         }
         self.persist_layouts(cx);
         cx.notify();
@@ -15576,9 +15708,7 @@ impl DeckApp {
             self.cancel_search();
         }
         self.tool_tab = kind;
-        if kind == ToolKind::Search {
-            self.run_search(cx);
-        }
+        self.refresh_tool_panels(cx);
         cx.notify();
     }
 }
@@ -19466,11 +19596,12 @@ impl DeckApp {
         let files = self.files_tool_data(space, cx);
         let search = SearchToolData {
             ws_id: self.active_ws.clone(),
-            input: self.search.clone(),
+            input: space.search_input.clone(),
             query: space.search.query.clone(),
-            mode: self.search_mode,
-            options: self.search_options,
-            status: search_status(space, self.search_mode),
+            mode: space.search_mode,
+            options: space.search_options,
+            status: search_status(space, space.search_mode),
+            searching: space.search.searching,
             error: space.search.error.clone(),
             hits: space.search.names.clone(),
             files: space.search.content.clone(),

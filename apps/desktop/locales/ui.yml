@@ -1243,6 +1243,15 @@ _version: 2
 "读取远程目录超时":
   en: "Reading the remote folder timed out"
   zh-CN: "读取远程目录超时"
+"SSH 服务端拒绝了远程搜索请求":
+  en: "The SSH server rejected the remote search request"
+  zh-CN: "SSH 服务端拒绝了远程搜索请求"
+"远程搜索失败":
+  en: "Remote search failed"
+  zh-CN: "远程搜索失败"
+"远程内容搜索失败":
+  en: "Remote content search failed"
+  zh-CN: "远程内容搜索失败"
 "路径不能为空":
   en: "The path cannot be empty"
   zh-CN: "路径不能为空"
@@ -1258,6 +1267,15 @@ _version: 2
 "输入查询开始搜索":
   en: "Type a query to search"
   zh-CN: "输入查询开始搜索"
+"按 Enter 搜索":
+  en: "Press Enter to search"
+  zh-CN: "按 Enter 搜索"
+"搜索中…":
+  en: "Searching…"
+  zh-CN: "搜索中…"
+"已取消":
+  en: "Cancelled"
+  zh-CN: "已取消"
 "还原窗格":
   en: "Restore pane"
   zh-CN: "还原窗格"

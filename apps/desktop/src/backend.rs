@@ -12,20 +12,30 @@
 //! worth moving to a worker once the editor flow is ready for it.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_channel::Receiver;
 use cob_fs::{
-    DeleteOutcome, Entry, EntryKind, FileContent, FindHit, FsError, LineEnding, Listing, LocalFs,
-    TextEncoding, WriteResult,
+    Cancellation, DeleteOutcome, Entry, EntryKind, FileContent, FindHit, FsError, LineEnding,
+    Listing, LocalFs, TextEncoding, WriteResult,
 };
 use cob_remote::{RemoteEntry, RemoteFs, RemoteFsError, RemoteKind, RemoteListing, RemoteStat};
 use cob_search::SearchOptions;
-use cob_search::plan::{ParseCaps, SearchMode, SearchPlan, parse_grep_lines};
+use cob_search::plan::{MARKER, ParseCaps, SearchMode, SearchPlan, parse_grep_lines};
 use cob_ssh::SshControl;
 
+use crate::i18n::tr;
 use crate::runtime;
 use crate::search_model::{ContentFileRow, group_remote_hits};
+
+/// Remote content hits plus the walk caps the local backend also reports.
+#[derive(Default)]
+pub(crate) struct RemoteContentResult {
+    pub files: Vec<ContentFileRow>,
+    pub truncated: bool,
+    pub timed_out: bool,
+}
 
 /// A result a synchronous backend can return immediately and an asynchronous
 /// one delivers through a channel.
@@ -272,6 +282,7 @@ impl Backend {
         query: &str,
         options: SearchOptions,
         timeout: Duration,
+        cancel: Option<Cancellation>,
     ) -> FsReply<Vec<FindHit>> {
         match self {
             Self::Local(fs) => {
@@ -279,7 +290,7 @@ impl Backend {
                 let mut options = options;
                 options.timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
                 FsReply::Ready(
-                    cob_search::find_files_cancellable(&root, query, &options, None)
+                    cob_search::find_files_cancellable(&root, query, &options, cancel.as_ref())
                         .map_err(|error| FsError::Io(error.to_string())),
                 )
             }
@@ -298,12 +309,27 @@ impl Backend {
                         plan.remote_command(remote.root(), &query, cob_session::posix_quote);
                     let output = remote
                         .control()
-                        .exec(&command, timeout, 1024 * 1024)
+                        .exec_cancellable(&command, timeout, 1024 * 1024, cancel_probe(cancel))
                         .await
                         .map_err(|error| FsError::Io(format!("{error:#}")))?;
+                    if output.cancelled {
+                        return Ok(Vec::new());
+                    }
+                    if output.rejected {
+                        return Err(FsError::Io(tr("SSH 服务端拒绝了远程搜索请求")));
+                    }
+                    // On timeout the name list has not printed its marker yet;
+                    // parse the names that already arrived so a large tree still
+                    // shows partial matches instead of an error.
+                    let mut stdout = output.stdout_text();
+                    if (output.timed_out || output.truncated) && !stdout.contains(MARKER) {
+                        stdout = complete_output_lines(stdout);
+                        stdout.push_str(MARKER);
+                        stdout.push('\n');
+                    }
                     let parsed = plan
                         .parse_remote(
-                            &output.stdout_text(),
+                            &stdout,
                             &query,
                             ParseCaps {
                                 file_hits: limit,
@@ -313,7 +339,7 @@ impl Backend {
                         .ok_or_else(|| {
                             let stderr = output.stderr_text();
                             FsError::Io(if stderr.trim().is_empty() {
-                                "remote search failed".to_string()
+                                tr("远程搜索失败")
                             } else {
                                 stderr.trim().to_string()
                             })
@@ -448,7 +474,8 @@ impl Backend {
         query: &str,
         options: SearchOptions,
         timeout: Duration,
-    ) -> FsReply<Vec<ContentFileRow>> {
+        cancel: Option<Cancellation>,
+    ) -> FsReply<RemoteContentResult> {
         match self {
             Self::Local(_) => FsReply::Ready(Err(FsError::Unsupported(
                 "local content search runs on the background executor".to_string(),
@@ -465,28 +492,61 @@ impl Backend {
                         plan.remote_command(remote.root(), &query, cob_session::posix_quote);
                     let output = remote
                         .control()
-                        .exec(&command, timeout, 4 * 1024 * 1024)
+                        .exec_cancellable(&command, timeout, 4 * 1024 * 1024, cancel_probe(cancel))
                         .await
                         .map_err(|error| FsError::Io(format!("{error:#}")))?;
+                    if output.cancelled {
+                        return Ok(RemoteContentResult::default());
+                    }
+                    if output.rejected {
+                        return Err(FsError::Io(tr("SSH 服务端拒绝了远程搜索请求")));
+                    }
+                    // A timeout or output cap still has useful matches from the
+                    // lines that arrived; mirror the local walker and return
+                    // them with the cap flag instead of discarding the search.
+                    if output.timed_out || output.truncated {
+                        let text = complete_output_lines(output.stdout_text());
+                        let hits = parse_grep_lines(&text, limit);
+                        return Ok(RemoteContentResult {
+                            files: group_remote_hits(&hits),
+                            truncated: output.truncated || hits.len() >= limit,
+                            timed_out: output.timed_out,
+                        });
+                    }
                     // grep exits 1 for "no matches", which is a valid empty
                     // result; anything else is a real failure.
-                    if output.rejected || output.timed_out {
-                        return Err(FsError::Io("remote content search was interrupted".into()));
-                    }
                     if !matches!(output.exit_status, Some(0) | Some(1)) {
                         let stderr = output.stderr_text();
                         return Err(FsError::Io(if stderr.trim().is_empty() {
-                            "remote content search failed".to_string()
+                            tr("远程内容搜索失败")
                         } else {
                             stderr.trim().to_string()
                         }));
                     }
                     let hits = parse_grep_lines(&output.stdout_text(), limit);
-                    Ok(group_remote_hits(&hits))
+                    Ok(RemoteContentResult {
+                        files: group_remote_hits(&hits),
+                        truncated: hits.len() >= limit,
+                        timed_out: false,
+                    })
                 })
             }
         }
     }
+}
+
+/// Map the shell's cooperative cancellation into the SSH exec probe.
+fn cancel_probe(cancel: Option<Cancellation>) -> Option<cob_ssh::ExecCancel> {
+    cancel.map(|cancel| Arc::new(move || cancel.is_cancelled()) as cob_ssh::ExecCancel)
+}
+
+/// Drop an incomplete trailing line left by a timeout or output cap.
+fn complete_output_lines(text: String) -> String {
+    if text.is_empty() || text.ends_with('\n') {
+        return text;
+    }
+    let keep = text.rfind('\n').map_or(0, |index| index + 1);
+    text[..keep].to_string()
 }
 
 /// Run one synchronous local operation on the blocking pool.
@@ -701,6 +761,19 @@ mod tests {
 
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn a_partial_trailing_line_is_dropped_from_interrupted_output() {
+        assert_eq!(
+            complete_output_lines("./a.rs:1:hit\n".to_string()),
+            "./a.rs:1:hit\n"
+        );
+        assert_eq!(
+            complete_output_lines("./a.rs:1:hit\n./b.rs:2:par".to_string()),
+            "./a.rs:1:hit\n"
+        );
+        assert_eq!(complete_output_lines("partial".to_string()), "");
     }
 
     #[test]
