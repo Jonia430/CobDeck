@@ -36,7 +36,7 @@ use gpui_kit::component::{
     h_flex,
     input::{
         Input, InputEvent, InputGroup, InputGroupAddon, InputGroupAddonAlignment, InputGroupButton,
-        InputGroupInput, InputState, NumberInput,
+        InputGroupInput, InputState,
     },
     kbd::Kbd,
     label::Label,
@@ -5777,7 +5777,6 @@ impl DeckApp {
         let saved_error = match saved {
             Ok(Some(saved)) => {
                 let mut config = Self::config_for_saved_login(&identity.host, identity.port, saved);
-                config.shells_per_transport = cx.global::<Prefs>().ssh_shells_per_transport;
                 config.resolve_alias();
                 self.start_saved_host_reconnect(identity.clone(), config, window, cx);
                 return;
@@ -7328,7 +7327,6 @@ impl DeckApp {
             inactivity_timeout: None,
             max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
             idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-            shells_per_transport: cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT,
         }
     }
 
@@ -14507,7 +14505,6 @@ impl DeckApp {
                 }
             };
         let mut config = Self::config_for_saved_login(&startup.host, startup.port, saved);
-        config.shells_per_transport = cx.global::<Prefs>().ssh_shells_per_transport;
         config.resolve_alias();
         self.startup_generation = self.startup_generation.wrapping_add(1);
         let generation = self.startup_generation;
@@ -14702,7 +14699,6 @@ impl DeckApp {
             .then_some(selected_one_key)
             .flatten();
         let mut config = crate::remote::config_from_form(&data, prefs::known_hosts_fallback());
-        config.shells_per_transport = cx.global::<Prefs>().ssh_shells_per_transport;
         // An OpenSSH `Host` alias resolves to the real host name before the
         // connection and the known_hosts check.
         config.resolve_alias();
@@ -20153,130 +20149,6 @@ fn auto_save_options() -> Vec<(SharedString, SharedString)> {
     .collect()
 }
 
-struct SshShellsInputState {
-    input: Entity<InputState>,
-    shown_value: usize,
-    _subscriptions: Vec<Subscription>,
-}
-
-fn ssh_shells_item() -> SettingItem {
-    SettingItem::new(
-        tr("每条 SSH 连接最多终端数"),
-        SettingField::render(|options, window, cx| {
-            let value = cx.global::<Prefs>().ssh_shells_per_transport;
-            let state = window.use_keyed_state(
-                SharedString::from(format!(
-                    "ssh-shells-input-{}-{}-{}",
-                    options.page_ix(),
-                    options.group_ix(),
-                    options.item_ix()
-                )),
-                cx,
-                |window, cx| {
-                    let input = cx.new(|cx| {
-                        InputState::new(window, cx)
-                            .default_value(value.to_string())
-                            .step(1.0)
-                            .min(cob_ssh::MIN_SHELLS_PER_TRANSPORT as f64)
-                            .max(cob_ssh::MAX_SHELLS_PER_TRANSPORT as f64)
-                            .validate(|text, _| {
-                                text.is_empty()
-                                    || text.chars().all(|character| character.is_ascii_digit())
-                            })
-                    });
-                    let subscription = cx.subscribe_in(
-                        &input,
-                        window,
-                        move |state: &mut SshShellsInputState,
-                              input,
-                              event: &InputEvent,
-                              window,
-                              cx| {
-                            match event {
-                                InputEvent::Change => {
-                                    let text = input.read(cx).value();
-                                    if text.is_empty() {
-                                        return;
-                                    }
-                                    let Ok(parsed) = text.parse::<usize>() else {
-                                        return;
-                                    };
-                                    let normalized =
-                                        cob_ssh::normalize_shells_per_transport(parsed);
-                                    if cx.global::<Prefs>().ssh_shells_per_transport != normalized {
-                                        prefs::update(cx, |prefs| {
-                                            prefs.ssh_shells_per_transport = normalized;
-                                        });
-                                    }
-                                    state.shown_value = normalized;
-                                }
-                                InputEvent::Blur => {
-                                    let current = cx.global::<Prefs>().ssh_shells_per_transport;
-                                    let text = input.read(cx).value();
-                                    let normalized = text
-                                        .parse::<usize>()
-                                        .map(cob_ssh::normalize_shells_per_transport)
-                                        .unwrap_or(current);
-                                    if current != normalized {
-                                        prefs::update(cx, |prefs| {
-                                            prefs.ssh_shells_per_transport = normalized;
-                                        });
-                                    }
-                                    state.shown_value = normalized;
-                                    let normalized_text = normalized.to_string();
-                                    if input.read(cx).value() != normalized_text {
-                                        input.update(cx, |input, cx| {
-                                            input.set_value(
-                                                SharedString::from(normalized_text),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                }
-                                _ => {}
-                            }
-                        },
-                    );
-                    SshShellsInputState {
-                        input,
-                        shown_value: value,
-                        _subscriptions: vec![subscription],
-                    }
-                },
-            );
-
-            // Keep the field in sync when the setting is reset or changed
-            // elsewhere, without overwriting an out-of-range value mid-typing.
-            state.update(cx, |state, cx| {
-                if state.shown_value != value {
-                    state.shown_value = value;
-                    state.input.update(cx, |input, cx| {
-                        input.set_value(SharedString::from(value.to_string()), window, cx);
-                    });
-                }
-            });
-            let state = state.read(cx);
-            NumberInput::new(&state.input)
-                .accessibility_label(tr("每条 SSH 连接最多终端数"))
-                .w_32()
-        })
-        .on_reset(
-            |cx| {
-                cx.global::<Prefs>().ssh_shells_per_transport
-                    != cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT
-            },
-            |_, cx| {
-                prefs::update(cx, |prefs| {
-                    prefs.ssh_shells_per_transport = cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT;
-                });
-            },
-        ),
-    )
-    .description(tr("1–8，新连接生效"))
-    .keywords(["SSH", "shell", "transport", "终端", "连接"])
-}
-
 /// Settings pages in sidebar order; Ctrl+1..8 jump to them.
 const SETTINGS_PAGE_COUNT: usize = 8;
 /// Fixed sidebar width; the focus ring drawn around the page list follows it.
@@ -20719,7 +20591,6 @@ fn settings_view(
                         .description(tr(
                             "在远程窗口中连接新主机时加入当前窗口，而不是再开一个窗口",
                         )),
-                        ssh_shells_item(),
                     ]),
                 ),
         )

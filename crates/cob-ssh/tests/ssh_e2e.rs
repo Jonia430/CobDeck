@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cob_ssh::{SshAuth, SshConfig, SshSession, connect, connect_session};
+use cob_ssh::{ShellAnchor, SshAuth, SshConfig, SshSession, connect, connect_session};
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::rand_core::UnwrapErr;
 use russh::keys::{Algorithm, PrivateKey};
@@ -90,14 +90,9 @@ struct SyntheticShell {
 struct EchoServer {
     /// Answer `PS_COMMAND` with [`SYNTHETIC_PS`] instead of the exec stub.
     synthetic_ps: bool,
-    /// Return the anchor failure record instead of a valid shell identity.
-    fail_anchor: bool,
     /// Emit a fresh csh-wrapper terminal branch for every shell_request and
     /// report those branches through PS_COMMAND.
     dynamic_shells: bool,
-    /// Accept a PTY+exec anchor request but never answer it, matching a
-    /// gateway that treats every PTY channel as an interactive login.
-    ignore_pty_anchor: bool,
     /// Per-connection session limit, matching OpenSSH's `MaxSessions`.
     max_sessions: usize,
     connections: Option<Arc<AtomicUsize>>,
@@ -117,9 +112,7 @@ impl EchoServer {
     fn new() -> Self {
         Self {
             synthetic_ps: false,
-            fail_anchor: false,
             dynamic_shells: false,
-            ignore_pty_anchor: false,
             max_sessions: usize::MAX,
             connections: None,
             active_connections: None,
@@ -154,9 +147,7 @@ impl russh::server::Server for EchoServer {
         self.next_connection_id += 1;
         EchoHandler {
             synthetic_ps: self.synthetic_ps,
-            fail_anchor: self.fail_anchor,
             dynamic_shells: self.dynamic_shells,
-            ignore_pty_anchor: self.ignore_pty_anchor,
             max_sessions: self.max_sessions,
             active_connections: self.active_connections.clone(),
             peak_channels: self.peak_channels.clone(),
@@ -167,7 +158,7 @@ impl russh::server::Server for EchoServer {
             connection_id,
             open_channels: 0,
             next_shell_pid: 150,
-            last_anchor_pid: None,
+            last_shell_pid: None,
             cwd_probes: 0,
             shells: Vec::new(),
         }
@@ -176,9 +167,7 @@ impl russh::server::Server for EchoServer {
 
 struct EchoHandler {
     synthetic_ps: bool,
-    fail_anchor: bool,
     dynamic_shells: bool,
-    ignore_pty_anchor: bool,
     max_sessions: usize,
     active_connections: Option<Arc<AtomicUsize>>,
     peak_channels: Option<Arc<AtomicUsize>>,
@@ -189,7 +178,7 @@ struct EchoHandler {
     connection_id: usize,
     open_channels: usize,
     next_shell_pid: u32,
-    last_anchor_pid: Option<u32>,
+    last_shell_pid: Option<u32>,
     cwd_probes: u32,
     shells: Vec<SyntheticShell>,
 }
@@ -311,6 +300,9 @@ impl ServerHandler for EchoHandler {
                 agent_pid: 500 + index * 10,
                 agent: if index % 2 == 0 { "claude" } else { "codex" },
             });
+        } else if self.last_shell_pid.is_none() {
+            self.last_shell_pid = Some(self.next_shell_pid);
+            self.next_shell_pid += 10;
         }
         session.channel_success(channel)?;
         Ok(())
@@ -324,39 +316,10 @@ impl ServerHandler for EchoHandler {
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
         let command = String::from_utf8_lossy(command);
-        if self.ignore_pty_anchor && command.contains("COBDECK_SHELL_ANCHOR:") {
-            // Keep the channel open without output. The client times out and
-            // falls back to a plain shell plus snapshot-based recovery.
-            return Ok(());
-        }
-        if let Some((_, anchor)) = command.rsplit_once("COBDECK_SHELL_ANCHOR:")
-            && let Some((token, _)) = anchor.split_once(":%s")
-        {
-            let pid = self.next_shell_pid;
-            self.next_shell_pid += 10;
-            if self.fail_anchor {
-                session.data(
-                    channel,
-                    format!("\x1eCOBDECK_SHELL_ANCHOR_FAIL:{token}\x1f").into_bytes(),
-                )?;
-                session.exit_status_request(channel, 1)?;
-                session.eof(channel)?;
-                session.close(channel)?;
-                return Ok(());
-            }
-            self.last_anchor_pid = Some(pid);
-            let marker = format!(
-                "anchor-before\r\n\x1eCOBDECK_SHELL_ANCHOR:{token}:{pid}\t{}\t{pid}\t{}\x1fanchor-after\r\n",
-                synthetic_start(pid),
-                synthetic_tty(pid)
-            );
-            session.data(channel, marker.into_bytes())?;
-            return Ok(());
-        }
         if let (Some(before_token), Some(after_token)) = (
             command_marker_token(&command, "COBDECK_CWD_BEFORE:"),
             command_marker_token(&command, "COBDECK_CWD_AFTER:"),
-        ) && let Some(pid) = self.last_anchor_pid
+        ) && let Some(pid) = self.last_shell_pid
         {
             let started_at = synthetic_start(pid);
             let after_started_at = if self.cwd_probes == 0 {
@@ -521,7 +484,6 @@ async fn local_session(server: EchoServer) -> (SshSession, tempfile::TempDir) {
         inactivity_timeout: None,
         max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
         idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-        shells_per_transport: cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT,
     })
     .await
     .expect("ssh connect");
@@ -565,24 +527,10 @@ async fn spawn_and_connect(
         inactivity_timeout: None,
         max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
         idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-        shells_per_transport: cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT,
     };
     edit(&mut config);
     let session = connect_session(config.clone()).await.expect("ssh connect");
     (session, config, dir)
-}
-
-async fn fill_first_transport_with_shells(
-    initial: SshSession,
-    config: &SshConfig,
-) -> Vec<SshSession> {
-    let control = initial.control.clone();
-    let mut shells = vec![initial];
-    let target_shells = cob_ssh::normalize_shells_per_transport(config.shells_per_transport);
-    while shells.len() < target_shells {
-        shells.push(control.open_shell(config).await.expect("shell on link 0"));
-    }
-    shells
 }
 
 struct RunningEchoServer {
@@ -729,7 +677,6 @@ async fn connects_authenticates_and_echoes() {
         inactivity_timeout: None,
         max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
         idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-        shells_per_transport: cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT,
     })
     .await
     .expect("ssh connect");
@@ -795,7 +742,6 @@ async fn control_exec_expands_the_transport_pool_and_keeps_exec_available() {
         inactivity_timeout: None,
         max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
         idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-        shells_per_transport: cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT,
     };
     let session = connect_session(config.clone()).await.expect("ssh connect");
 
@@ -843,7 +789,7 @@ async fn control_exec_expands_the_transport_pool_and_keeps_exec_available() {
     let probe = session
         .control
         .probe_agent(
-            session.anchor.as_ref(),
+            None,
             &cob_agent::resolve_registry(&[], &[]),
             Duration::from_secs(5),
             4096,
@@ -864,22 +810,19 @@ async fn control_exec_expands_the_transport_pool_and_keeps_exec_available() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn flooded_shell_does_not_block_a_sibling_on_the_same_transport() {
+async fn flooded_shell_does_not_block_a_sibling_on_its_own_transport() {
     let connections = Arc::new(AtomicUsize::new(0));
     let server = EchoServer {
         connections: Some(connections.clone()),
         ..EchoServer::new()
     };
-    let (first, config, _dir) = spawn_and_connect(server, |config| {
-        config.shells_per_transport = 2;
-    })
-    .await;
+    let (first, config, _dir) = spawn_and_connect(server, |_| {}).await;
     let control = first.control.clone();
     let sibling = control.open_shell(&config).await.expect("second shell");
     assert_eq!(
         connections.load(Ordering::SeqCst),
-        1,
-        "both shells must share one transport for this isolation check"
+        2,
+        "one shell per transport gives each terminal its own connection"
     );
 
     first.terminal.write_text("FLOOD\r");
@@ -899,7 +842,7 @@ async fn flooded_shell_does_not_block_a_sibling_on_the_same_transport() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn default_shells_per_transport_uses_a_dedicated_transport_per_shell() {
+async fn default_one_shell_per_transport_uses_a_dedicated_transport_per_shell() {
     let connections = Arc::new(AtomicUsize::new(0));
     let server = EchoServer {
         connections: Some(connections.clone()),
@@ -971,7 +914,6 @@ async fn server_max_sessions_one_keeps_shells_and_control_available() {
         inactivity_timeout: None,
         max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
         idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-        shells_per_transport: 2,
     };
 
     let first = connect_session(config.clone())
@@ -1048,26 +990,96 @@ async fn transient_resource_shortage_retries_without_poisoning_the_transport() {
         inactivity_timeout: None,
         max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
         idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-        shells_per_transport: 2,
     };
 
     let first = connect_session(config.clone())
         .await
         .expect("initial shell");
     reject_next_resource.store(true, Ordering::SeqCst);
-    let second = tokio::time::timeout(Duration::from_secs(5), first.control.open_shell(&config))
-        .await
-        .expect("resource-shortage retry timed out")
-        .expect("the same transport must recover after ResourceShortage");
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        first.control.exec("probe", Duration::from_secs(4), 4096),
+    )
+    .await
+    .expect("resource-shortage retry timed out")
+    .expect("the same transport must recover after ResourceShortage");
+    assert!(output.stdout_text().contains("exec-ok"));
     assert_eq!(
         connections.load(Ordering::SeqCst),
         1,
         "a transient resource shortage must not permanently retire the transport"
     );
 
-    second.terminal.kill();
     first.terminal.kill();
     first.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_open_retries_resource_shortage_on_the_same_transport() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let mut rng = UnwrapErr(getrandom::SysRng);
+    let server_config = Arc::new(russh::server::Config {
+        inactivity_timeout: Some(Duration::from_secs(60)),
+        keys: vec![PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()],
+        ..Default::default()
+    });
+    let connections = Arc::new(AtomicUsize::new(0));
+    let reject_next_resource = Arc::new(AtomicBool::new(true));
+    let mut server = EchoServer {
+        connections: Some(connections.clone()),
+        reject_next_resource: Some(reject_next_resource.clone()),
+        ..EchoServer::new()
+    };
+    tokio::spawn(async move {
+        let _ = server.run_on_socket(server_config, &listener).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+    let key_path: PathBuf = dir.path().join("id_ed25519");
+    std::fs::write(&key_path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
+    let config = SshConfig {
+        host: "127.0.0.1".to_string(),
+        port,
+        user: "tester".to_string(),
+        auth: SshAuth::Key {
+            path: key_path,
+            passphrase: None,
+        },
+        cols: 80,
+        rows: 24,
+        scrollback: 1000,
+        accept_unknown_host_key: true,
+        known_hosts_path: Some(dir.path().join("known_hosts")),
+        known_hosts_fallback_path: None,
+        inactivity_timeout: None,
+        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
+        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
+    };
+
+    let session = tokio::time::timeout(Duration::from_secs(5), connect_session(config))
+        .await
+        .expect("shell open retry timed out")
+        .expect("the same transport must recover after ResourceShortage");
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        1,
+        "a rejected shell channel must not consume the transport's shell slot"
+    );
+    session.terminal.write_text("after-shortage\r");
+    assert!(
+        wait_for_terminal_text(
+            &session.terminal,
+            "ECHO:after-shortage",
+            Duration::from_secs(5)
+        )
+        .await
+    );
+
+    session.terminal.kill();
+    session.control.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1103,7 +1115,6 @@ async fn four_workspaces_with_100_terminals_reconnect_after_server_restart() {
             inactivity_timeout: None,
             max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
             idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-            shells_per_transport: cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT,
         };
 
         let running = RunningEchoServer::start(listener, server_config.clone()).await;
@@ -1201,15 +1212,20 @@ async fn probe_agent_attributes_a_process_from_the_remote_ps() {
         inactivity_timeout: None,
         max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
         idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-        shells_per_transport: cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT,
     })
     .await
     .expect("ssh connect");
 
+    let anchor = ShellAnchor {
+        pid: 150,
+        started_at: "Sun Dec 14 14:02:50 2026".to_string(),
+        session: 150,
+        tty: "pts/1".to_string(),
+    };
     let probe = session
         .control
         .probe_agent(
-            session.anchor.as_ref(),
+            Some(&anchor),
             &cob_agent::resolve_registry(&[], &[]),
             Duration::from_secs(5),
             64 * 1024,
@@ -1225,200 +1241,117 @@ async fn probe_agent_attributes_a_process_from_the_remote_ps() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shared_shells_keep_anchors_agents_and_markers_isolated() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let mut rng = UnwrapErr(getrandom::SysRng);
-    let server_config = Arc::new(russh::server::Config {
-        inactivity_timeout: Some(Duration::from_secs(60)),
-        keys: vec![PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()],
-        ..Default::default()
-    });
-    let mut server = EchoServer {
-        synthetic_ps: true,
-        ..EchoServer::new()
-    };
-    tokio::spawn(async move {
-        let _ = server.run_on_socket(server_config, &listener).await;
-    });
-
-    let dir = tempfile::tempdir().unwrap();
-    let key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
-    let key_path: PathBuf = dir.path().join("id_ed25519");
-    std::fs::write(&key_path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
-    let config = SshConfig {
-        host: "127.0.0.1".to_string(),
-        port,
-        user: "tester".to_string(),
-        auth: SshAuth::Key {
-            path: key_path,
-            passphrase: None,
-        },
-        cols: 80,
-        rows: 24,
-        scrollback: 1000,
-        accept_unknown_host_key: true,
-        known_hosts_path: Some(dir.path().join("known_hosts")),
-        known_hosts_fallback_path: None,
-        inactivity_timeout: None,
-        max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
-        idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-        shells_per_transport: 2,
-    };
-
-    let first = connect_session(config.clone()).await.expect("ssh connect");
-    let second = first
-        .control
-        .open_shell(&config)
-        .await
-        .expect("second shared shell");
-    let first_anchor = first.anchor.clone().expect("first shell anchor");
-    let second_anchor = second.anchor.clone().expect("second shell anchor");
-    assert_ne!(first_anchor.pid, second_anchor.pid);
-
-    assert!(
-        wait_for_terminal_text(&first.terminal, "anchor-after", Duration::from_secs(5)).await,
-        "surrounding shell output must be preserved"
-    );
-    assert!(
-        wait_for_terminal_text(&second.terminal, "anchor-after", Duration::from_secs(5)).await,
-        "second shell output must be preserved"
-    );
-    for terminal in [&first.terminal, &second.terminal] {
-        if let Some(frame) = terminal.frames().peek() {
-            assert!(
-                !frame.visible_text().contains("COBDECK_SHELL_ANCHOR"),
-                "anchor control bytes leaked into the terminal"
-            );
-        }
-    }
-
-    let registry = cob_agent::resolve_registry(&[], &[]);
-    let first_probe = first
-        .control
-        .probe_processes(
-            Some(&first_anchor),
-            &registry,
-            Duration::from_secs(5),
-            64 * 1024,
-        )
-        .await
-        .expect("first anchored process snapshot");
-    let second_probe = first
-        .control
-        .probe_processes(
-            Some(&second_anchor),
-            &registry,
-            Duration::from_secs(5),
-            64 * 1024,
-        )
-        .await
-        .expect("second anchored process snapshot");
-    assert_eq!(
-        first_probe
-            .agent
-            .as_ref()
-            .map(|found| found.agent.id.as_str()),
-        Some("claude")
-    );
-    assert_eq!(
-        second_probe
-            .agent
-            .as_ref()
-            .map(|found| found.agent.id.as_str()),
-        Some("codex")
-    );
-    assert_eq!(first_probe.running_processes, Some(1));
-    assert_eq!(second_probe.running_processes, Some(1));
-    assert_eq!(first_probe.shell_pid, Some(first_anchor.pid));
-    assert_eq!(second_probe.shell_pid, Some(second_anchor.pid));
-    assert_eq!(
-        first
-            .control
-            .probe_agent(None, &registry, Duration::from_secs(5), 4096)
-            .await,
-        cob_agent::ProcessProbe::Unavailable
-    );
-
-    first.terminal.kill();
-    second.terminal.kill();
-    first.control.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pty_exec_anchor_failure_recovers_from_snapshot_diff() {
+async fn plain_shell_opens_fast_and_recovers_identity_async() {
     let (first, config, _dir) = spawn_and_connect(
         EchoServer {
             dynamic_shells: true,
-            ignore_pty_anchor: true,
             ..EchoServer::new()
         },
-        |config| {
-            // The synthetic process table is per transport; keeping both
-            // shells on one link preserves the OS-wide snapshot-diff shape.
-            config.shells_per_transport = 2;
-        },
+        |_| {},
     )
     .await;
-    let first_anchor = first.anchor.clone().expect("first recovered anchor");
-    assert_eq!(first_anchor.pid, 151);
-    assert_eq!(first_anchor.tty, "pts/1");
+    let registry = cob_agent::resolve_registry(&[], &[]);
 
     let started = std::time::Instant::now();
     let second = first
         .control
         .open_shell(&config)
         .await
-        .expect("second recovered shell");
+        .expect("second plain shell");
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "the cached PTY+exec fallback must not wait for another 3s anchor timeout"
+        "opening a plain shell must not wait for an anchor bootstrap timeout"
     );
-    let second_anchor = second.anchor.clone().expect("second recovered anchor");
-    assert_eq!(second_anchor.pid, 161);
-    assert_eq!(second_anchor.tty, "pts/2");
 
+    for shell in [&first, &second] {
+        let observation = shell
+            .control
+            .probe_processes_for_shell(
+                &shell.link,
+                None,
+                &registry,
+                Duration::from_secs(5),
+                64 * 1024,
+            )
+            .await
+            .expect("single-shell process snapshot");
+        assert_eq!(
+            observation
+                .agent
+                .as_ref()
+                .map(|found| found.agent.id.as_str()),
+            Some("claude")
+        );
+        let identity = observation.shell_identity.expect("shell identity");
+        assert_eq!(identity.pid, 151);
+        assert_eq!(identity.tty, "pts/1");
+    }
+
+    second.terminal.kill();
+    first.terminal.kill();
+    first.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anchorless_shell_probes_its_own_transport_when_it_is_the_only_pane() {
+    let (session, _config, _dir) = spawn_and_connect(
+        EchoServer {
+            dynamic_shells: true,
+            ..EchoServer::new()
+        },
+        |_| {},
+    )
+    .await;
     let registry = cob_agent::resolve_registry(&[], &[]);
-    let first_probe = first
+    let observation = session
         .control
-        .probe_processes(
-            Some(&first_anchor),
+        .probe_processes_for_shell(
+            &session.link,
+            None,
             &registry,
             Duration::from_secs(5),
             64 * 1024,
         )
         .await
-        .expect("first recovered process snapshot");
-    let second_probe = first
-        .control
-        .probe_processes(
-            Some(&second_anchor),
-            &registry,
-            Duration::from_secs(5),
-            64 * 1024,
-        )
-        .await
-        .expect("second recovered process snapshot");
+        .expect("single-pane connection snapshot must not need an anchor");
     assert_eq!(
-        first_probe
+        observation
             .agent
             .as_ref()
             .map(|found| found.agent.id.as_str()),
         Some("claude")
     );
+    let identity = observation.shell_identity.expect("shell identity");
+    assert_eq!(identity.pid, 151);
+    assert_eq!(identity.tty, "pts/1");
+
+    session.terminal.kill();
+    session.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anchorless_transport_is_not_reused_for_a_later_shell() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let server = EchoServer {
+        connections: Some(connections.clone()),
+        ..EchoServer::new()
+    };
+    let (first, config, _dir) = spawn_and_connect(server, |_| {}).await;
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    first.terminal.kill();
+
+    let second = first
+        .control
+        .open_shell(&config)
+        .await
+        .expect("a later shell must authenticate a fresh transport");
     assert_eq!(
-        second_probe
-            .agent
-            .as_ref()
-            .map(|found| found.agent.id.as_str()),
-        Some("codex")
+        connections.load(Ordering::SeqCst),
+        2,
+        "an anchorless transport must not be reused for another shell"
     );
-    assert_eq!(first_probe.shell_pid, Some(first_anchor.pid));
-    assert_eq!(second_probe.shell_pid, Some(second_anchor.pid));
 
     second.terminal.kill();
-    first.terminal.kill();
     first.control.shutdown().await;
 }
 
@@ -1429,17 +1362,22 @@ async fn cwd_probe_executes_identity_markers_and_rejects_a_changed_shell() {
         ..EchoServer::new()
     })
     .await;
-    let anchor = session.anchor.as_ref().expect("synthetic shell anchor");
+    let anchor = ShellAnchor {
+        pid: 150,
+        started_at: "Sun Dec 14 14:02:50 2026".to_string(),
+        session: 150,
+        tty: "pts/1".to_string(),
+    };
 
     let stable = session
         .control
-        .probe_shell_cwd(Some(anchor), Duration::from_secs(5), 64 * 1024)
+        .probe_shell_cwd(Some(&anchor), Duration::from_secs(5), 64 * 1024)
         .await;
     assert_eq!(stable.as_deref(), Some("/srv/app"));
 
     let changed = session
         .control
-        .probe_shell_cwd(Some(anchor), Duration::from_secs(5), 64 * 1024)
+        .probe_shell_cwd(Some(&anchor), Duration::from_secs(5), 64 * 1024)
         .await;
     assert_eq!(
         changed, None,
@@ -1451,17 +1389,11 @@ async fn cwd_probe_executes_identity_markers_and_rejects_a_changed_shell() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn incomplete_anchor_identity_falls_back_without_waiting_for_the_deadline() {
-    let (session, _dir) = tokio::time::timeout(
-        Duration::from_secs(4),
-        local_session(EchoServer {
-            fail_anchor: true,
-            ..EchoServer::new()
-        }),
-    )
-    .await
-    .expect("the explicit anchor failure must not wait for the setup deadline");
-    assert!(session.anchor.is_none());
+async fn plain_shell_open_does_not_wait_for_an_anchor_timeout() {
+    let (session, _dir) =
+        tokio::time::timeout(Duration::from_secs(4), local_session(EchoServer::new()))
+            .await
+            .expect("opening a plain shell must not wait for an anchor timeout");
 
     session.terminal.kill();
     session.control.shutdown().await;
@@ -1516,7 +1448,7 @@ async fn falls_back_to_a_healthy_transport_after_the_first_link_refuses_a_channe
     };
     let (initial, config, _dir) = spawn_and_connect(server, |_| {}).await;
     let control = initial.control.clone();
-    let mut shells = fill_first_transport_with_shells(initial, &config).await;
+    let mut shells = vec![initial];
     // The second shell grows a second transport with the default fan-out.
     shells.push(control.open_shell(&config).await.expect("second link"));
     assert_eq!(connections.load(Ordering::SeqCst), 2);
@@ -1551,7 +1483,7 @@ async fn a_half_open_link_times_out_and_is_skipped_for_a_healthy_transport() {
     };
     let (initial, config, _dir) = spawn_and_connect(server, |_| {}).await;
     let control = initial.control.clone();
-    let mut shells = fill_first_transport_with_shells(initial, &config).await;
+    let mut shells = vec![initial];
     shells.push(control.open_shell(&config).await.expect("second link"));
     assert_eq!(connections.load(Ordering::SeqCst), 2);
     hung.lock()
@@ -1627,7 +1559,7 @@ async fn idle_transports_beyond_the_first_shrink() {
     })
     .await;
     let control = initial.control.clone();
-    let mut shells = fill_first_transport_with_shells(initial, &config).await;
+    let mut shells = vec![initial];
     shells.push(control.open_shell(&config).await.expect("second link"));
     assert_eq!(connections.load(Ordering::SeqCst), 2);
     assert_eq!(active.load(Ordering::SeqCst), 2);
@@ -1664,7 +1596,7 @@ async fn max_transports_bounds_pool_growth() {
     })
     .await;
     let control = initial.control.clone();
-    let shells = fill_first_transport_with_shells(initial, &config).await;
+    let shells = vec![initial];
     let error = control
         .open_shell(&config)
         .await
@@ -1693,7 +1625,7 @@ async fn failed_overflow_authentication_backs_off_and_recovers() {
     };
     let (initial, config, _dir) = spawn_and_connect(server, |_| {}).await;
     let control = initial.control.clone();
-    let mut shells = fill_first_transport_with_shells(initial, &config).await;
+    let mut shells = vec![initial];
     reject_auth.store(true, Ordering::SeqCst);
     let error = control
         .open_shell(&config)
@@ -1809,7 +1741,7 @@ async fn long_exec_keeps_its_transport_from_idle_reaping() {
     })
     .await;
     let control = initial.control.clone();
-    let mut shells = fill_first_transport_with_shells(initial, &config).await;
+    let mut shells = vec![initial];
     let link_one_shell = control.open_shell(&config).await.expect("second link");
     assert_eq!(active.load(Ordering::SeqCst), 2);
 
@@ -1855,12 +1787,11 @@ async fn unhealthy_link_fails_existing_shells_and_reaps_transport() {
         ..EchoServer::new()
     };
     let (initial, config, _dir) = spawn_and_connect(server, |config| {
-        config.shells_per_transport = 2;
         config.idle_transport_timeout = Duration::from_millis(150);
     })
     .await;
     let control = initial.control.clone();
-    let mut shells = fill_first_transport_with_shells(initial, &config).await;
+    let mut shells = vec![initial];
     let healthy_shell = control.open_shell(&config).await.expect("second link");
     assert_eq!(active.load(Ordering::SeqCst), 2);
     hung.lock()

@@ -493,7 +493,6 @@ async fn sftp_list_read_write_rename_delete() {
         inactivity_timeout: None,
         max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
         idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-        shells_per_transport: cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT,
     })
     .await
     .expect("ssh connect");
@@ -956,7 +955,6 @@ async fn cached_sftp_is_rebuilt_on_the_surviving_transport_after_its_link_dies()
         inactivity_timeout: None,
         max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
         idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-        shells_per_transport: cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT,
     };
     let initial = connect_session(config.clone())
         .await
@@ -1035,7 +1033,6 @@ fn sftp_test_config(port: u16, key_path: PathBuf, dir: &Path) -> SshConfig {
         inactivity_timeout: None,
         max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
         idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-        shells_per_transport: cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT,
     }
 }
 

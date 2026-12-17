@@ -14,7 +14,7 @@
 
 use std::time::{Duration, Instant};
 
-use cob_agent::{ProcessProbe, resolve_registry};
+use cob_agent::{ProcessProbe, RegistryAgent, resolve_registry};
 use cob_ssh::{SshAuth, SshConfig, connect_session};
 
 fn config(temp: &std::path::Path) -> Option<SshConfig> {
@@ -44,7 +44,6 @@ fn config(temp: &std::path::Path) -> Option<SshConfig> {
         inactivity_timeout: None,
         max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
         idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-        shells_per_transport: cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT,
     })
 }
 
@@ -63,6 +62,21 @@ async fn wait_for_text(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     false
+}
+
+async fn probe_agent(
+    session: &cob_ssh::SshSession,
+    registry: &[RegistryAgent],
+    timeout: Duration,
+) -> ProcessProbe {
+    match session
+        .control
+        .probe_processes_for_shell(&session.link, None, registry, timeout, 512 * 1024)
+        .await
+    {
+        Some(observation) => ProcessProbe::Snapshot(observation.agent),
+        None => ProcessProbe::Unavailable,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -100,10 +114,7 @@ async fn probe_reads_the_real_remote_process_tree() {
 
     // No agent yet: the sshd-root assumption must hold and report "none",
     // not Unavailable.
-    let baseline = session
-        .control
-        .probe_agent(session.anchor.as_ref(), &registry, timeout, 512 * 1024)
-        .await;
+    let baseline = probe_agent(&session, &registry, timeout).await;
     eprintln!("baseline probe: {baseline:?}");
     assert!(
         matches!(baseline, ProcessProbe::Snapshot(None)),
@@ -118,11 +129,7 @@ async fn probe_reads_the_real_remote_process_tree() {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut found = None;
     while Instant::now() < deadline {
-        match session
-            .control
-            .probe_agent(session.anchor.as_ref(), &registry, timeout, 512 * 1024)
-            .await
-        {
+        match probe_agent(&session, &registry, timeout).await {
             ProcessProbe::Snapshot(Some(found_agent)) => {
                 found = Some(found_agent);
                 break;
@@ -151,10 +158,7 @@ async fn probe_reads_the_real_remote_process_tree() {
     let mut cleared = false;
     while Instant::now() < deadline {
         if matches!(
-            session
-                .control
-                .probe_agent(session.anchor.as_ref(), &registry, timeout, 512 * 1024)
-                .await,
+            probe_agent(&session, &registry, timeout).await,
             ProcessProbe::Snapshot(None)
         ) {
             cleared = true;

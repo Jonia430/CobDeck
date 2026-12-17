@@ -122,7 +122,6 @@ pub(crate) fn config_from_form(data: &SshFormData, fallback_known_hosts: PathBuf
         inactivity_timeout: None,
         max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
         idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-        shells_per_transport: cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT,
     }
 }
 

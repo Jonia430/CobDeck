@@ -1,9 +1,9 @@
 //! In-process SSH server used by application tests in dependent crates.
 //!
 //! Enabled only through the `test-support` feature. It accepts public-key
-//! authentication, answers anchored shell requests and counts the shell
-//! channels it has handed out, so UI tests can assert that panes are created
-//! on demand rather than all at once.
+//! authentication, answers shell requests and counts the shell channels it
+//! has handed out, so UI tests can assert that panes are created on demand
+//! rather than all at once.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -76,14 +76,12 @@ impl russh::server::Server for TestServer {
             .fetch_add(1, Ordering::SeqCst);
         TestHandler {
             counters: self.counters.clone(),
-            next_shell_pid: 150,
         }
     }
 }
 
 struct TestHandler {
     counters: Counters,
-    next_shell_pid: u32,
 }
 
 impl Drop for TestHandler {
@@ -141,6 +139,10 @@ impl ServerHandler for TestHandler {
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
         self.counters.shell_requests.fetch_add(1, Ordering::SeqCst);
+        if self.counters.hang_shells.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            return Ok(());
+        }
         session.channel_success(channel)?;
         Ok(())
     }
@@ -153,22 +155,6 @@ impl ServerHandler for TestHandler {
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
         let command = String::from_utf8_lossy(command);
-        if let Some((_, anchor)) = command.rsplit_once("COBDECK_SHELL_ANCHOR:")
-            && let Some((token, _)) = anchor.split_once(":%s")
-        {
-            self.counters.shell_requests.fetch_add(1, Ordering::SeqCst);
-            if self.counters.hang_shells.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                return Ok(());
-            }
-            let pid = self.next_shell_pid;
-            self.next_shell_pid += 10;
-            let marker = format!(
-                "\x1eCOBDECK_SHELL_ANCHOR:{token}:{pid}\tSun Dec 14 14:02:17 2026\t{pid}\tpts/{pid}\x1f"
-            );
-            session.data(channel, marker.into_bytes())?;
-            return Ok(());
-        }
         if command.trim() == "pwd" {
             session.data(channel, b"/srv/work\n".to_vec())?;
             session.exit_status_request(channel, 0)?;
@@ -203,7 +189,7 @@ pub struct TestSshServer {
     pub active_connections: Arc<AtomicUsize>,
     pub shell_requests: Arc<AtomicUsize>,
     pub channel_opens: Arc<AtomicUsize>,
-    /// While set, anchored shell requests are accepted but never answered.
+    /// While set, shell requests are counted but never answered.
     pub hang_shells: Arc<AtomicBool>,
     handle: Option<RunningServerHandle>,
     task: Option<tokio::task::JoinHandle<TcpListener>>,
@@ -267,7 +253,6 @@ impl TestSshServer {
             inactivity_timeout: None,
             max_transports: DEFAULT_MAX_TRANSPORTS,
             idle_transport_timeout: DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-            shells_per_transport: crate::DEFAULT_SHELLS_PER_TRANSPORT,
         };
         Ok(Self {
             config,

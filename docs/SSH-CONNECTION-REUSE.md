@@ -2,12 +2,12 @@
 
 > 状态：**部分实现**（方案记录于 2026-11-16；共享 shell、PID anchor、通道预算、链路健康状态与按需宿主重连于 2026-12-14 落地，自动断线恢复状态机仍未完成）。
 > 基线：`a736d2f`（2026-11-16，工作区干净）。
-> 一句话：现在一个远程窗口维护一组可自动扩展的已认证 transport，tab/分屏/工作区只开 shell channel，SFTP 在窗口内共享一个 subsystem；单条 transport 的 shell 名额满后继续建立下一条，空闲 transport 收缩、总量上限与认证失败退避已实现。
+> 一句话：现在一个远程窗口维护一组可自动扩展的已认证 transport，每个终端独占一条 transport（shell 槽只使用一次，不复用），SFTP 在窗口内共享一个 subsystem；新终端自动认证下一条 transport，空闲 transport 收缩、总量上限与认证失败退避已实现。
 
-> 实现差异（2026-12-14）：PID + 进程启动时间 + SID/TTY anchor 由 `open_shell` 在 PTY exec 包装中输出随机
-> marker 并原地捕获，没有使用 PID 文件；anchor 在进入终端网格前剥离，探针在同一份带 `lstart` 的 `ps`
-> 快照中同时校验这些字段以拒绝 PID 复用；CWD 读取前后也会复核同一身份。通道预算实际
-> 每条 transport 为总 10、shell 默认 1（可在设置页终端分区配置为 1–8）、SFTP 1，并为交互 exec 与探针保留控制容量；
+> 实现差异（2026-12-17）：`open_shell` 直接 `request_shell` 快速打开普通 shell，不再同步执行 PTY+exec 包装或前后快照差分；
+> watcher 首个异步 `ps` 快照在固定单 shell 的连接上按唯一交互终端分支解析出 PID + 启动时间 + SID/TTY，
+> 提升为本地 anchor 并在同一份带 `lstart` 的 `ps` 快照中校验这些字段以拒绝 PID 复用；CWD 读取前后也会复核同一身份。通道预算实际
+> 每条 transport 为总 10、固定 1 个 shell、SFTP 1，并为交互 exec 与探针保留控制容量；
 > shell 满载时自动增加 transport，终端数量不受单连接上限约束，所有获取都带 deadline。link 标记为不健康时会 fail-fast 该 link 上的既有 channel；每个 shell 的 reader 独立排空输出，单终端消费背压不会再阻塞整个 transport。
 > 这已消除多 pane 串号和长生命周期通道永久饿死控制操作的问题；链路健康状态
 > （`Healthy` / `Degraded` / `Down`）和占位符/终端的手动宿主重连入口已落地，自动断线重连
@@ -18,8 +18,8 @@
 | 问题 | 现状 |
 | --- | --- |
 | 首要目的是什么？ | 降 SSH 场景的性能消耗：省掉反复的 TCP + 握手 + 认证与 SFTP 握手，让 tab/分屏/工作区切换即时可用（见 §4 G5）；登录 shell 启动开销不在本方案范围（见 §4 非目标） |
-| 一条 SSH 连接能承载多个 shell 吗？ | 默认一终端一连接；可在设置页终端分区把每条 transport 的 shell 上限配置为 1–8，容量满后连接池自动认证下一条 transport |
-| 同一工作区开多个 tab 会重连吗？ | 通常不会。优先复用连接池中的空闲 shell 名额，只有全部满载才新增 transport |
+| 一条 SSH 连接能承载多个 shell 吗？ | 不能。每条 transport 固定只承载 1 个 shell，且 shell 槽只使用一次；后续终端总是认证新的 transport，连接不复用于另一个 shell |
+| 同一工作区开多个 tab 会重连吗？ | 会有自己的 shell transport（新 TCP 连接）；同一窗口的 SFTP 与控制探针仍共享连接池 |
 | 多个远程工作区会各自重连吗？ | 不会。窗口内所有工作区共享同一个连接池 |
 | SFTP 会复用吗？ | 会。窗口内共享一个 SFTP subsystem，远程文件能力复用同一 `SshControl` |
 | 断线后能重连吗？ | 仍不能自动恢复整个主机；这是尚未完成的独立状态机 |
@@ -123,7 +123,7 @@ pub struct ShellSession {
 语义要点：
 
 - `LinkInner`（即升级后的 `ControlInner`）用 `Mutex<Option<Handle>> + generation: AtomicU64`；`reconnect()` 持锁完成 connect/auth 后原子替换 `Handle`，清空 SFTP 缓存与旧通道许可。`exec`/`sftp`/`open_shell` 先取 generation，失败且 generation 未变时重试一次；generation 变了直接返回“正在重连”。**关键：`RemoteFs`/`RemoteGit`/agent watcher 手里的 `SshControl` 都是同一个 `Arc<LinkInner>` 的克隆，`reconnect()` 替换 `Handle` 后它们自动指向新连接、无需逐个刷新——这是“FILES/GIT 自动恢复”能成立的前提。**
-- 通道许可改成每 link 一个预算：默认总 10，长生命周期的 shell 8 和共享 SFTP 1 各占分类许可，同时各持一个总许可；剩余 1 个总许可由交互 exec 与探针共享并轮转，保证长任务不会永久饿死控制类操作。`SshControl` 维护连接池；所有现有 link 的 shell 名额都占满时，串行认证并加入下一条 link，再继续打开终端。
+- 通道许可改成每 link 一个预算：总 10，长生命周期的 shell 固定 1 和共享 SFTP 1 各占分类许可，同时各持一个总许可；剩余总许可由交互 exec 与探针共享并轮转，保证长任务不会永久饿死控制类操作。`SshControl` 维护连接池；新终端必须认证并加入下一条 link。
 - 断线检测：keepalive 已有（30 s × 3，`lib.rs:687`）；再加两个即时信号——(a) shell channel 在用户未关闭 pane 时结束，(b) exec/sftp 返回连接关闭错误。任一信号 → `mark_broken` → 状态机进入 `Reconnecting`，由窗口统一重连，避免每个 pane 各自探测。
 - `SshControl` 就是门面（可保留名字，或改名 `SshLink`），`state()`/`reconnect()`/`open_shell()` 都挂在 `LinkInner` 上、克隆共享同一个 `generation`；`RemoteFs` 现在持有 `SshControl`，可以最小改动继续用，不要求一次性重写所有调用点。
 - 现有 `connect_session`（`cob-ssh/src/lib.rs:656`）一次做完 transport + 认证 + PTY + shell，返回 `SshSession { terminal, control, remote_ip, warning }`，桌面端 6 处消费/构造：`open_remote_window`（remote.rs:132，取 `control` 给 `RemoteWindow`）、`build_remote_pane`（remote.rs:521，解构四个字段）、`install_pending_remote_session` / `discard_pending_remote_session`（remote.rs:424/458，`pending_remote_session` 存整个 `SshSession`）、`start_remote_restore`（remote.rs:242）、`connect_remote_session`（remote.rs:1671）、SSH 连接表单（ssh.rs:282/369）。改造拆成 `SshLink::connect`（transport + 认证）+ `open_shell`，`SshSession` 变成 `(SshLink, 首个 ShellSession)`，`remote_ip`/`warning` 上移到 `SshLink` 或窗口；上述调用点逐个改，不能只改 `cob-ssh`。
@@ -132,17 +132,12 @@ pub struct ShellSession {
 
 这是共享连接的前置条件。开 shell 时拿到该 pane 交互 shell 的远端 PID：
 
-- 主路径（anchored）：`request_pty` 后用 **exec** 而不是 `request_shell`：
-  当前实现由 `open_anchored_shell_channel` 输出随机 marker（PID + `lstart` + SID + TTY），剥离标记后直接原地 `exec` 登录 shell。
-- 降级路径：`ForceCommand`、禁 PTY+exec、登录包装器把 PTY 通道当成交互登录时回退 `request_shell`。随后在同一 `SshControl` 上串行执行“打开前/打开后”无 PTY `ps` 快照差分，只接受该 shell 所在 transport 的 `sshd` 根下唯一新增的终端分支，并把它转换为 `ShellAnchor`。失败一次后缓存 PTY+exec 包装不可用，后续 shell 直接走快照恢复；仍无法确认唯一分支时返回 `Unavailable`，绝不跨 pane 猜。
-- `probe_agent(anchor)`：`PS_COMMAND` 快照 + `identify_agent(root = shell_pid)`（这个函数已存在，`cob-agent/src/process.rs:140`），不再走 `probe_root` 的 sshd 兄弟判断；`Unavailable` 语义不变。
+- 当前路径（普通 shell + 异步提升 anchor）：`open_shell` 用 `request_pty` + `request_shell(true)` 直接打开标准交互 shell；每条 transport 固定 1 个 shell，因此连接 `sshd` 根天然只对应这个 pane。
+- watcher 首个异步 `ps` 快照在同一 transport 上解析唯一交互终端分支，把 PID + 启动时间 + SID/TTY 提升为本地 `ShellAnchor`（0.1 的 sshd 根归属方式），之后在同一份带 `lstart` 的快照中校验身份并只枚举该 PID 子树。多分支快照返回 `Unavailable`，绝不跨 pane 猜。
 - `probe_shell_cwd(anchor)`：直接对 `shell_pid` 做 `readlink /proc/<pid>/cwd` / `lsof` / `pwdx`，不再先跑 `ps` 找 shell。
 - 锚点有效性：每次探测前确认 PID 仍是 shell 进程（名字匹配），PID 复用时判 `Unavailable`，不清徽标。
-- 没有锚点的 pane 不得在共享连接上用“sshd 兄弟”启发式去猜（必然猜错）；应返回 `Unavailable`，保留旧徽标。旧启发式只保留给“一连接一 shell”的兼容模式。
+- 身份未提升前或旧式 `ps` 缺 TTY/启动时间列时，watcher 继续按单终端分支兜底归属；每条 transport 的 shell 槽只使用一次，永不复用于后续 shell。
 
-快照差分方案早期因并发建 tab 的不确定性被否决；公司服务器确认存在“PTY+exec 被忽略、无 PTY exec 正常”的环境后重新采用，并通过每个 `SshControl` 的 `anchor_discovery` 串行锁、同 transport 的 after 快照和唯一新增分支约束消除歧义。
-
-风险：`exec` 包装与 `request_shell` 在登录 shell 语义上可能有细微差异（`-l` vs sshd 的 argv0 约定、各 shell 对 `-l` 的支持）。必须先用 `ssh_e2e` 的进程内服务器 + 一台真实主机验证 bash/zsh/fish/dash，再决定是否把 anchored 作为默认。
 
 ### 6.3 桌面端
 
@@ -191,8 +186,8 @@ UI：
 
 ### 6.5 容量与第二条连接
 
-- 当前每条 transport 预算为总 10、shell 默认 1（可配置 1–8）、SFTP 1，并保留 exec/探针控制容量；在 OpenSSH 默认 `MaxSessions=10` 下，默认每个终端独占一条 transport，提高 shell 上限后可在同一 transport 上复用并保留共享 SFTP 与控制通道容量。shell 名额耗尽后会自动触发下一条 transport，不再向用户返回 `MaxSessions` 配额错误。
-- 已实现连接池：`RemoteWindow.control` 维护按需扩容的 transport pool，关闭 pane 时归还对应 shell 名额；探针锚点是 PID，不受 transport 归属影响；link 不健康时既有 channel 立即失败，单 channel 输出背压由独立 reader 隔离；空闲 transport 自动收缩到至少一条，池总量受 `max_transports` 限制（默认 128），认证失败按指数退避。后续只保留显式 `MaxSessions` 探测。
+- 当前每条 transport 预算为总 10、固定 1 个 shell、SFTP 1，并保留 exec/探针控制容量；在 OpenSSH 默认 `MaxSessions=10` 下每个终端独占一条 transport，同时保留共享 SFTP 与控制通道容量。shell 槽一次性使用，占用后后续终端自动认证下一条 transport，不再向用户返回 `MaxSessions` 配额错误。
+- 已实现连接池：`RemoteWindow.control` 维护按需扩容的 transport pool，关闭 pane 只关闭该 shell channel，transport 的 shell 槽已永久消费、不再承载新 shell，transport 仍可服务控制/SFTP 或被空闲回收；探针锚点是 PID，不受 transport 归属影响；link 不健康时既有 channel 立即失败，单 channel 输出背压由独立 reader 隔离；空闲 transport 自动收缩到至少一条，池总量受 `max_transports` 限制（默认 128），认证失败按指数退避。后续只保留显式 `MaxSessions` 探测。
 
 ### 6.6 文档与测试同步
 

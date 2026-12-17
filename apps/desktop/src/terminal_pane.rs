@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use cob_agent::{SessionStatus, resolve_registry};
 use cob_session::{ProcessActivity, SessionConfig, SessionHandle, spawn_local};
-use cob_ssh::{ShellAnchor, SshConfig, SshControl};
+use cob_ssh::{ShellAnchor, ShellLink, SshConfig, SshControl};
 use cob_term_gpui::{
     TerminalCommand, TerminalConfig, TerminalMiddleClickAction, TerminalRightClickAction,
     TerminalSelectionAction, TerminalShortcutResolver, TerminalStyle, TerminalView,
@@ -235,14 +235,14 @@ impl TerminalPane {
             config.port,
         ));
         let control = session.control.clone();
-        let anchor = session.anchor.clone();
+        let shell_link = session.link.clone();
         let handle = Arc::new(session.terminal);
         handle.set_palette(palette);
         let (visibility_tx, visibility_rx) = tokio::sync::watch::channel(false);
         Self::spawn_remote_agent_watch(
             handle.clone(),
             control.clone(),
-            anchor,
+            shell_link,
             Some(visibility_rx),
         );
         let base_title = SharedString::from("ssh");
@@ -555,13 +555,13 @@ impl TerminalPane {
             }
         };
         let control = session.control.clone();
-        let anchor = session.anchor.clone();
+        let shell_link = session.link.clone();
         let handle = Arc::new(session.terminal);
         handle.set_palette(palette);
         Self::spawn_remote_agent_watch(
             handle.clone(),
             control,
-            anchor,
+            shell_link,
             self.remote_visibility
                 .as_ref()
                 .map(|sender| sender.subscribe()),
@@ -589,23 +589,22 @@ impl TerminalPane {
     fn spawn_remote_agent_watch(
         session: Arc<SessionHandle>,
         control: SshControl,
-        anchor: Option<ShellAnchor>,
+        shell_link: ShellLink,
         mut visibility: Option<tokio::sync::watch::Receiver<bool>>,
     ) {
-        let Some(anchor) = anchor else {
-            log::debug!("SSH pane: process watcher unavailable without a shell PID anchor");
-            return;
-        };
         let weak = Arc::downgrade(&session);
         drop(session);
         let registry = resolve_registry(&[], &[]);
         crate::runtime::runtime().spawn(async move {
+            let mut anchor: Option<ShellAnchor> = None;
             let mut announced = None;
             let mut versions: HashMap<(String, u32, Option<String>), Option<String>> =
                 HashMap::new();
             let mut visible = visibility.as_ref().is_none_or(|rx| *rx.borrow());
             let mut busy = false;
-            let mut force_probe = false;
+            // Run one immediate snapshot to learn the shell identity even if
+            // this pane starts hidden; later hidden/idle panes stay quiet.
+            let mut force_probe = true;
             loop {
                 let Some(handle) = weak.upgrade() else {
                     break;
@@ -631,10 +630,47 @@ impl TerminalPane {
                         }
                     }
                 }
-                if let Some(observation) = control
-                    .probe_processes(Some(&anchor), &registry, Duration::from_secs(4), 512 * 1024)
-                    .await
-                {
+                let mut observation = control
+                    .probe_processes_for_shell(
+                        &shell_link,
+                        anchor.as_ref(),
+                        &registry,
+                        Duration::from_secs(4),
+                        512 * 1024,
+                    )
+                    .await;
+                if observation.is_none() && anchor.is_some() {
+                    let fresh = control
+                        .probe_processes_for_shell(
+                            &shell_link,
+                            None,
+                            &registry,
+                            Duration::from_secs(4),
+                            512 * 1024,
+                        )
+                        .await;
+                    if let Some(fresh) = fresh {
+                        // The anchored shell disappeared (for example a nested
+                        // shell exited, or the first snapshot caught a
+                        // transient subshell). Re-learn on this connection.
+                        anchor = None;
+                        observation = Some(fresh);
+                        log::debug!(
+                            "ssh pane: anchored process probe failed; re-learning shell identity"
+                        );
+                    }
+                }
+                if let Some(observation) = observation {
+                    if let Some(identity) = observation.anchor_identity.clone() {
+                        let next = ShellAnchor::from(identity);
+                        if anchor.as_ref() != Some(&next) {
+                            log::debug!(
+                                "ssh pane: promoted shell anchor from process snapshot (pid {})",
+                                next.pid
+                            );
+                            anchor = Some(next);
+                        }
+                    }
                     let Some(handle) = weak.upgrade() else {
                         break;
                     };
@@ -1373,6 +1409,18 @@ mod tests {
             gpui_kit::base::Root::new(pane, window, cx)
         });
         let pane = slot.borrow_mut().take().expect("pane entity");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while server.shell_requests.load(Ordering::SeqCst) < 2
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            server.shell_requests.load(Ordering::SeqCst),
+            2,
+            "the new shell request must stay pending on the hung server"
+        );
         pane.update(cx, |pane, cx| {
             assert!(pane.connecting);
             pane.reconnect_aborted(Some("连接失败".into()), cx);

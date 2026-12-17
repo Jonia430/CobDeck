@@ -72,7 +72,6 @@ fn config(temp: &std::path::Path) -> Option<SshConfig> {
         inactivity_timeout: None,
         max_transports: cob_ssh::DEFAULT_MAX_TRANSPORTS,
         idle_transport_timeout: cob_ssh::DEFAULT_IDLE_TRANSPORT_TIMEOUT,
-        shells_per_transport: cob_ssh::DEFAULT_SHELLS_PER_TRANSPORT,
     })
 }
 
@@ -139,6 +138,28 @@ async fn enter_target(session: &SshSession, target: &str) -> String {
     raw
 }
 
+/// Recover the pane's shell identity from a plain-shell connection snapshot,
+/// matching how the desktop watcher promotes an anchor asynchronously.
+async fn recovered_anchor(session: &SshSession) -> cob_ssh::ShellAnchor {
+    let observation = session
+        .control
+        .probe_processes_for_shell(
+            &session.link,
+            None,
+            &resolve_registry(&[], &[]),
+            PROBE_TIMEOUT,
+            PROBE_MAX_OUTPUT,
+        )
+        .await
+        .expect("single-shell process snapshot");
+    cob_ssh::ShellAnchor::from(
+        observation
+            .anchor_identity
+            .or(observation.shell_identity)
+            .expect("stable shell identity"),
+    )
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the disposable csh-wrapper account and COBDECK_TEST_SSH_*"]
 async fn idle_wrapped_shell_reports_the_live_directory() {
@@ -146,10 +167,11 @@ async fn idle_wrapped_shell_reports_the_live_directory() {
         return;
     };
     enter_target(&session, &target).await;
+    let anchor = recovered_anchor(&session).await;
 
     let cwd = session
         .control
-        .probe_shell_cwd(session.anchor.as_ref(), PROBE_TIMEOUT, PROBE_MAX_OUTPUT)
+        .probe_shell_cwd(Some(&anchor), PROBE_TIMEOUT, PROBE_MAX_OUTPUT)
         .await;
     eprintln!("probe_shell_cwd -> {cwd:?}");
     assert_eq!(
@@ -168,11 +190,12 @@ async fn idle_wrapped_shell_reports_no_running_programs() {
         return;
     };
     enter_target(&session, &target).await;
+    let anchor = recovered_anchor(&session).await;
 
     let observation = session
         .control
         .probe_processes(
-            session.anchor.as_ref(),
+            Some(&anchor),
             &resolve_registry(&[], &[]),
             PROBE_TIMEOUT,
             PROBE_MAX_OUTPUT,
@@ -196,6 +219,7 @@ async fn foreground_command_keeps_the_live_directory_and_counts_as_running() {
         return;
     };
     enter_target(&session, &target).await;
+    let anchor = recovered_anchor(&session).await;
 
     session
         .terminal
@@ -207,7 +231,7 @@ async fn foreground_command_keeps_the_live_directory_and_counts_as_running() {
         let observation = session
             .control
             .probe_processes(
-                session.anchor.as_ref(),
+                Some(&anchor),
                 &resolve_registry(&[], &[]),
                 PROBE_TIMEOUT,
                 PROBE_MAX_OUTPUT,
@@ -227,7 +251,7 @@ async fn foreground_command_keeps_the_live_directory_and_counts_as_running() {
 
     let cwd = session
         .control
-        .probe_shell_cwd(session.anchor.as_ref(), PROBE_TIMEOUT, PROBE_MAX_OUTPUT)
+        .probe_shell_cwd(Some(&anchor), PROBE_TIMEOUT, PROBE_MAX_OUTPUT)
         .await;
     eprintln!(
         "foreground: cwd={cwd:?} running={:?}",
@@ -252,10 +276,7 @@ async fn anchor_is_recovered_after_pty_exec_is_ignored() {
     let Some((first, _target, _known_hosts)) = fixture().await else {
         return;
     };
-    let first_anchor = first
-        .anchor
-        .clone()
-        .expect("the first shell anchor must be recovered from process snapshots");
+    let first_anchor = recovered_anchor(&first).await;
     let config = first.control.config().clone();
 
     let started = Instant::now();
@@ -263,15 +284,12 @@ async fn anchor_is_recovered_after_pty_exec_is_ignored() {
         .control
         .open_shell(&config)
         .await
-        .expect("second shell through cached snapshot recovery");
+        .expect("second plain shell");
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "the cached fallback must not wait for another anchor-bootstrap timeout"
+        "opening a plain shell must not wait for an anchor-bootstrap timeout"
     );
-    let second_anchor = second
-        .anchor
-        .clone()
-        .expect("the second shell anchor must also be recovered");
+    let second_anchor = recovered_anchor(&second).await;
     assert_ne!(first_anchor.pid, second_anchor.pid);
     // Let the interactive shell finish its csh -> sh startup before taking a
     // one-shot validation snapshot.

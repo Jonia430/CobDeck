@@ -110,6 +110,12 @@ pub struct ProcessObservation {
     pub shell_pid: Option<u32>,
     /// Stable identity of the interactive shell in this same snapshot.
     pub shell_identity: Option<ShellObservation>,
+    /// Stable shell to promote as the pane anchor when none is known yet.
+    /// Unlike [`Self::shell_identity`] (the foreground interactive shell), a
+    /// one-shot login snapshot must not anchor on a transient startup or
+    /// foreground subshell: this is the connection branch's own shell or the
+    /// outermost login shell below a non-shell wrapper.
+    pub anchor_identity: Option<ShellObservation>,
 }
 
 /// Interactive shell identity captured from one process snapshot.
@@ -302,6 +308,35 @@ pub fn observe_processes_from_ps(
         running_processes,
         shell_pid: interactive_shell,
         shell_identity: interactive_shell.and_then(|pid| shell_observation(pid, &processes)),
+        anchor_identity: None,
+    })
+}
+
+/// Read agent, process-count and shell observations from a connection-level
+/// snapshot when this connection has exactly one interactive terminal branch.
+///
+/// This is the fallback for a pane whose per-shell PID anchor could not be
+/// established (a gateway or login wrapper ignored the PTY+exec anchor). On a
+/// transport that serves a single pane, the connection's sshd root identifies
+/// that pane's subtree just as it did before connection pooling, so the badge
+/// can still be tracked without an anchor. Snapshot delivery must run on the
+/// pane's own transport; a snapshot with zero or several terminal branches is
+/// ambiguous and returns `None` so no other pane's agent is attributed here.
+pub fn observe_processes_for_single_shell_from_ps(
+    output: &str,
+    registry: &[RegistryAgent],
+) -> Option<ProcessObservation> {
+    let (processes, branch, interactive_shell, stable_shell) = single_branch_pane_ps(output)?;
+    let running_processes = Some(match interactive_shell {
+        Some(shell) => descendant_pids(shell, &processes).len(),
+        None => descendant_pids(branch, &processes).len(),
+    });
+    Some(ProcessObservation {
+        agent: identify_agent(branch, &processes, registry),
+        running_processes,
+        shell_pid: interactive_shell,
+        shell_identity: interactive_shell.and_then(|pid| shell_observation(pid, &processes)),
+        anchor_identity: stable_shell.and_then(|pid| shell_observation(pid, &processes)),
     })
 }
 
@@ -342,6 +377,7 @@ pub fn observe_processes_for_anchor_from_ps(
         running_processes: Some(descendant_pids(interactive_shell, &processes).len()),
         shell_pid: Some(interactive_shell),
         shell_identity: Some(shell_identity),
+        anchor_identity: None,
     })
 }
 
@@ -601,6 +637,80 @@ fn terminal_branch(
     });
     let branch = branches.next()?;
     branches.next().is_none().then_some(branch)
+}
+
+/// The pane's single interactive branch below `root`, or `None` when the
+/// snapshot is ambiguous. Extended `ps` rows select one terminal-bearing
+/// branch; legacy rows without terminal columns fall back to a single branch
+/// that contains a shell.
+fn unique_interactive_branch(
+    root: u32,
+    probe_branch: u32,
+    processes: &[ProcessEntry],
+) -> Option<u32> {
+    let has_terminal_columns = processes.iter().any(|entry| entry.terminal.is_some());
+    if has_terminal_columns {
+        return terminal_branch(root, probe_branch, processes).map(|entry| entry.pid);
+    }
+    let mut branches = terminal_shell_branches(root, probe_branch, processes);
+    match branches.as_slice() {
+        [_] => branches.pop(),
+        _ => None,
+    }
+}
+
+/// Deepest shell below `branch`, including `branch` itself. Mirrors the
+/// tree-shape fallback in [`legacy_interactive_shell`].
+fn deepest_shell_in_branch(branch: u32, processes: &[ProcessEntry]) -> Option<u32> {
+    let levels = depths(branch, processes);
+    processes
+        .iter()
+        .filter(|entry| is_shell_process(entry))
+        .filter_map(|entry| levels.get(&entry.pid).map(|depth| (*depth, entry.pid)))
+        .max_by_key(|(depth, pid)| (*depth, *pid))
+        .map(|(_, pid)| pid)
+}
+
+/// Parse one snapshot and return its processes, the single interactive branch,
+/// the foreground interactive shell, and the stable branch shell used for
+/// anchor promotion.
+fn single_branch_pane_ps(
+    output: &str,
+) -> Option<(Vec<ProcessEntry>, u32, Option<u32>, Option<u32>)> {
+    let (shell_pid, processes) = parse_probe(output)?;
+    if processes.is_empty() || !processes.iter().any(|entry| entry.pid == shell_pid) {
+        return None;
+    }
+    let (root, probe_branch) = probe_root(shell_pid, &processes)?;
+    let branch = unique_interactive_branch(root, probe_branch, &processes)?;
+    let mut branch_pids = descendant_pids(branch, &processes);
+    branch_pids.push(branch);
+    let interactive_shell = interactive_shell_for_anchor(branch, &processes)
+        .or_else(|| {
+            interactive_shell_pid(root, probe_branch, &processes)
+                .filter(|pid| branch_pids.contains(pid))
+        })
+        .or_else(|| deepest_shell_in_branch(branch, &processes));
+    let stable_shell = stable_shell_in_branch(branch, &processes);
+    Some((processes, branch, interactive_shell, stable_shell))
+}
+
+/// The stable login shell of a connection branch. A transient startup or
+/// foreground subshell must never become the anchor: use the branch process
+/// itself when it is a shell (including `csh -c csh`), otherwise the
+/// outermost shell below a non-shell login/wrapper program.
+fn stable_shell_in_branch(branch: u32, processes: &[ProcessEntry]) -> Option<u32> {
+    let entry = processes.iter().find(|entry| entry.pid == branch)?;
+    if is_shell_process(entry) {
+        return Some(branch);
+    }
+    let levels = depths(branch, processes);
+    processes
+        .iter()
+        .filter(|entry| is_shell_process(entry))
+        .filter_map(|entry| levels.get(&entry.pid).map(|depth| (*depth, entry.pid)))
+        .min_by_key(|(depth, pid)| (*depth, *pid))
+        .map(|(_, pid)| pid)
 }
 
 /// Tree-shape selection used when the foreground columns are unavailable.
@@ -1374,6 +1484,90 @@ mod tests {
             "the snapshot names the shell whose cwd the remote probe reads"
         );
         assert!(observation.agent.is_none());
+    }
+
+    #[test]
+    fn single_shell_fallback_attributes_an_agent_without_an_anchor() {
+        const START: &str = "Sun Dec 14 14:02:17 2026";
+        let output = format!(
+            "990\n{FOREGROUND_HEADER}\n\
+             900 700 900 900 -1 ? sshd: me@pts/1\n\
+             901 900 901 901 901 pts/1 {START} -bash\n\
+             930 901 /usr/local/bin/claude\n\
+             990 900 990 900 -1 ? sh -c echo $$; ps\n"
+        );
+        let observation = observe_processes_for_single_shell_from_ps(&output, &registry())
+            .expect("single shell connection snapshot");
+        let agent = observation.agent.expect("agent");
+        assert_eq!(agent.agent.id, "claude");
+        assert_eq!(agent.pid, 930);
+        assert_eq!(observation.running_processes, Some(1));
+        assert_eq!(observation.shell_pid, Some(901));
+        let identity = observation.shell_identity.expect("shell identity");
+        assert_eq!(identity.pid, 901);
+        assert_eq!(identity.tty, "pts/1");
+    }
+
+    #[test]
+    fn single_shell_anchor_identity_prefers_the_login_branch_over_a_foreground_subshell() {
+        const START: &str = "Sun Dec 14 14:02:17 2026";
+        let output = format!(
+            "990\n{FOREGROUND_HEADER}\n\
+             900 700 900 900 -1 ? sshd: me@pts/1\n\
+             901 900 901 901 905 pts/1 {START} -bash\n\
+             905 901 905 901 905 pts/1 {START} bash --noprofile\n\
+             930 905 /usr/local/bin/claude\n\
+             990 900 990 900 -1 ? sh -c echo $$; ps\n"
+        );
+        let observation = observe_processes_for_single_shell_from_ps(&output, &registry())
+            .expect("single shell connection snapshot");
+        assert_eq!(
+            observation.anchor_identity.expect("stable anchor identity").pid,
+            901,
+            "anchor promotion must stay on the login branch shell"
+        );
+        assert_eq!(
+            observation.shell_identity.expect("foreground shell identity").pid,
+            905,
+            "interactive shell/cwd observation still follows the foreground shell"
+        );
+    }
+
+    #[test]
+    fn single_shell_fallback_rejects_two_terminal_branches_on_one_connection() {
+        const START: &str = "Sun Dec 14 14:02:17 2026";
+        let output = format!(
+            "990\n{FOREGROUND_HEADER}\n\
+             900 700 900 900 -1 ? sshd: me@notty\n\
+             901 900 901 901 901 pts/1 {START} -bash\n\
+             930 901 /usr/local/bin/claude\n\
+             902 900 902 902 902 pts/2 {START} -zsh\n\
+             940 902 /usr/local/bin/codex\n\
+             990 900 990 900 -1 ? sh -c echo $$; ps\n"
+        );
+        assert!(
+            observe_processes_for_single_shell_from_ps(&output, &registry()).is_none(),
+            "a shared connection must not attribute either pane's agent"
+        );
+    }
+
+    #[test]
+    fn single_shell_fallback_works_with_legacy_ps_without_terminal_columns() {
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@pts/0\n\
+             901 900 -ash\n\
+             910 900 sh -c echo $$; ps\n\
+             930 901 /usr/local/bin/claude\n"
+        );
+        let observation = observe_processes_for_single_shell_from_ps(&output, &registry())
+            .expect("legacy single shell snapshot");
+        assert_eq!(observation.agent.expect("agent").agent.id, "claude");
+        assert_eq!(observation.shell_pid, Some(901));
+        assert!(
+            observation.shell_identity.is_none(),
+            "a legacy ps row has no identity to anchor future probes"
+        );
     }
 
     #[test]

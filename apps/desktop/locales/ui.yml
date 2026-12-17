@@ -1780,9 +1780,3 @@ _version: 2
 "使用正则表达式":
   en: "Use regular expression"
   zh-CN: "使用正则表达式"
-"每条 SSH 连接最多终端数":
-  en: "Max terminals per SSH connection"
-  zh-CN: "每条 SSH 连接最多终端数"
-"1–8，新连接生效":
-  en: "1–8, applies to new connections"
-  zh-CN: "1–8，新连接生效"
