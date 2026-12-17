@@ -1002,16 +1002,17 @@ impl Terminal {
             // not capped: an empty iterator collects to a slice with no
             // allocation, which is what ordinary cells pay.
             let zero: Box<[char]> = chars.collect();
-            let (fg_raw, bg_raw, bg_default, style_out) =
-                resolve_style(&style, palette, self.black_background_is_default);
+            let resolved = resolve_style(&style, palette, self.black_background_is_default);
             let index = row * self.cols as usize + column;
             out[index] = FrameCell {
                 ch,
                 zero,
-                fg: fg_raw,
-                bg: bg_raw,
-                bg_default,
-                style: style_out,
+                fg: resolved.fg,
+                bg: resolved.bg,
+                fg_cached: resolved.fg_cached,
+                bg_cached: resolved.bg_cached,
+                bg_default: resolved.bg_default,
+                style: resolved.style,
                 wide: wide == sys::CELL_WIDE_WIDE,
                 spacer: matches!(
                     wide,
@@ -1445,14 +1446,37 @@ impl Drop for Terminal {
 /// Ghostty reports the raw SGR intent (palette index, RGB, or none) plus
 /// attribute flags. The resolved `fg`/`bg` brighten ANSI 0-7 for bold, dim for
 /// faint, swap for inverse, and paint the background for hidden.
+struct ResolvedStyle {
+    fg: Rgb,
+    bg: Rgb,
+    bg_default: bool,
+    fg_cached: bool,
+    bg_cached: bool,
+    style: Style,
+}
+
+/// Whether an SGR colour is fixed across palette/theme changes: truecolour or
+/// one of the 256-colour table entries (indices 16-255). Defaults and ANSI
+/// 0-15 resolve from the active terminal palette and already follow a theme
+/// switch when the frame is rebuilt.
+fn style_color_is_cached(colour: &sys::StyleColor) -> bool {
+    match colour.tag {
+        sys::STYLE_COLOR_RGB => true,
+        sys::STYLE_COLOR_PALETTE => colour.value[0] >= 16,
+        _ => false,
+    }
+}
+
 fn resolve_style(
     style: &sys::Style,
     palette: &Palette,
     black_background_is_default: bool,
-) -> (Rgb, Rgb, bool, Style) {
+) -> ResolvedStyle {
     let bold = style.flags & sys::STYLE_FLAG_BOLD != 0;
     let mut fg = resolve_color(&style.fg_color, palette, bold, palette.foreground);
     let mut bg = resolve_color(&style.bg_color, palette, false, palette.background);
+    let mut fg_cached = style_color_is_cached(&style.fg_color);
+    let mut bg_cached = style_color_is_cached(&style.bg_color);
     // An explicit black counts as "no background" when the host renders the
     // console's legacy default that way (see
     // `TerminalOptions::black_background_is_default`).
@@ -1467,9 +1491,11 @@ fn resolve_style(
     }
     if style.flags & sys::STYLE_FLAG_INVERSE != 0 {
         std::mem::swap(&mut fg, &mut bg);
+        std::mem::swap(&mut fg_cached, &mut bg_cached);
     }
     if style.flags & sys::STYLE_FLAG_INVISIBLE != 0 {
         fg = bg;
+        fg_cached = bg_cached;
     }
 
     let underline = (style.flags & sys::STYLE_UNDERLINE_MASK) != 0;
@@ -1487,9 +1513,17 @@ fn resolve_style(
         italic: style.flags & sys::STYLE_FLAG_ITALIC != 0,
         underline,
         underline_color,
+        underline_color_cached: style_color_is_cached(&style.underline_color),
         strikeout: style.flags & sys::STYLE_FLAG_STRIKETHROUGH != 0,
     };
-    (fg, bg, bg_default, out)
+    ResolvedStyle {
+        fg,
+        bg,
+        bg_default,
+        fg_cached,
+        bg_cached,
+        style: out,
+    }
 }
 
 /// A terminal background is the authoritative light/dark signal a TUI sees.

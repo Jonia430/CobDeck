@@ -23,6 +23,9 @@ pub struct Style {
     /// SGR 58 underline colour, already resolved against the palette. `None`
     /// means the underline (if any) uses the foreground colour.
     pub underline_color: Option<Rgb>,
+    /// The underline colour is a fixed SGR colour (truecolour or a 256-colour
+    /// table entry) that does not follow the active palette.
+    pub(crate) underline_color_cached: bool,
     pub strikeout: bool,
 }
 
@@ -39,6 +42,12 @@ pub struct FrameCell {
     pub zero: Box<[char]>,
     pub fg: Rgb,
     pub bg: Rgb,
+    /// `fg` is a fixed colour baked by the application (SGR truecolour or a
+    /// fixed 256-colour table entry) rather than one resolved from the active
+    /// palette, so a theme switch has to remap it.
+    pub(crate) fg_cached: bool,
+    /// Same as `fg_cached`, for the background.
+    pub(crate) bg_cached: bool,
     /// The cell has no explicit background (SGR default), so the pane surface
     /// may show through it instead of painting `bg`. The resolved `bg` is still
     /// the theme background, for callers that paint an opaque pane.
@@ -58,6 +67,8 @@ impl Default for FrameCell {
             zero: Box::default(),
             fg: Rgb::default(),
             bg: Rgb::default(),
+            fg_cached: false,
+            bg_cached: false,
             bg_default: true,
             style: Style::default(),
             wide: false,
@@ -191,7 +202,9 @@ impl Frame {
     /// [`crate::Palette`] therefore leaves their surfaces and syntax colours on
     /// the previous light/dark scheme. Re-project cached backgrounds onto the
     /// target axis and re-light foregrounds so they keep their hue and remain
-    /// readable against the new background.
+    /// readable against the new background. Only colours baked into the output
+    /// are touched; default and ANSI/256-indexed colours were already resolved
+    /// by the kernel against the target palette.
     pub fn remap_cached_terminal_palette(&mut self, source: &Palette, target: &Palette) {
         if source.foreground == target.foreground && source.background == target.background {
             return;
@@ -200,6 +213,10 @@ impl Frame {
         let mut backgrounds = HashMap::new();
         let mut foregrounds = HashMap::new();
         for cell in &mut self.cells {
+            // Default and palette-indexed colours were already re-resolved by
+            // the kernel against `target`; only baked colours hold the old
+            // theme. Remapping the former would corrupt inverse, faint and
+            // hidden cells and shift ANSI colours away from the new palette.
             let old_bg = if cell.bg_default {
                 source.background
             } else {
@@ -207,7 +224,7 @@ impl Frame {
             };
             let new_bg = if cell.bg_default {
                 target.background
-            } else {
+            } else if cell.bg_cached {
                 let mapped = *backgrounds.entry(cell.bg).or_insert_with(|| {
                     remap_cached_background(
                         cell.bg,
@@ -219,19 +236,18 @@ impl Frame {
                 });
                 cell.bg = mapped;
                 mapped
+            } else {
+                cell.bg
             };
-            if !matches!(
-                cell.fg,
-                colour if colour == target.foreground
-                    || colour == target.bright_foreground
-                    || colour == target.dim_foreground
-            ) {
+            if cell.fg_cached {
                 let key = (cell.fg, old_bg, new_bg);
                 cell.fg = *foregrounds
                     .entry(key)
                     .or_insert_with(|| remap_cached_foreground(cell.fg, old_bg, new_bg, target));
             }
-            if let Some(colour) = cell.style.underline_color {
+            if cell.style.underline_color_cached
+                && let Some(colour) = cell.style.underline_color
+            {
                 let key = (colour, old_bg, new_bg);
                 cell.style.underline_color =
                     Some(*foregrounds.entry(key).or_insert_with(|| {
@@ -695,19 +711,25 @@ mod tests {
         // An agent's composer fill is a small monochrome lift from the cached
         // background. Default text has already resolved to the new foreground.
         frame.cells[0].bg = Rgb::new(31, 30, 36);
+        frame.cells[0].bg_cached = true;
         frame.cells[0].bg_default = false;
         frame.cells[0].fg = target.foreground;
         // Secondary chrome is a mix toward the cached foreground.
         frame.cells[1].fg = Rgb::new(178, 174, 186);
+        frame.cells[1].fg_cached = true;
         frame.cells[1].bg = target.background;
         frame.cells[1].bg_default = true;
         // A syntax accent keeps its hue while its lightness follows the theme.
         frame.cells[2].fg = Rgb::new(217, 119, 87);
+        frame.cells[2].fg_cached = true;
         frame.cells[2].bg = Rgb::new(31, 30, 36);
+        frame.cells[2].bg_cached = true;
         frame.cells[2].bg_default = false;
         // HIDDEN is folded into fg == bg and must not become visible.
         frame.cells[3].fg = Rgb::new(31, 30, 36);
+        frame.cells[3].fg_cached = true;
         frame.cells[3].bg = Rgb::new(31, 30, 36);
+        frame.cells[3].bg_cached = true;
         frame.cells[3].bg_default = false;
 
         frame.remap_cached_terminal_palette(&source, &target);
@@ -745,13 +767,19 @@ mod tests {
         // green/red diff strips seen in the terminal.
         let mut dark = Frame::empty(4, 1);
         dark.cells[0].fg = Rgb::new(255, 255, 255);
+        dark.cells[0].fg_cached = true;
         dark.cells[1].fg = Rgb::from_hex(0xd7d787);
+        dark.cells[1].fg_cached = true;
         dark.cells[2].bg = Rgb::from_hex(0x005f00);
+        dark.cells[2].bg_cached = true;
         dark.cells[2].bg_default = false;
         dark.cells[2].fg = Rgb::new(255, 255, 255);
+        dark.cells[2].fg_cached = true;
         dark.cells[3].bg = Rgb::from_hex(0x5f0000);
+        dark.cells[3].bg_cached = true;
         dark.cells[3].bg_default = false;
         dark.cells[3].fg = Rgb::from_hex(0xff005c);
+        dark.cells[3].fg_cached = true;
         dark.remap_cached_terminal_palette(&graphite, &dawn);
 
         assert_readable(dark.cells[0].fg, dawn.background);
@@ -776,13 +804,19 @@ mod tests {
         // the line-number gutter that previously stayed pale mint.
         let mut light = Frame::empty(4, 1);
         light.cells[0].fg = dawn.foreground;
+        light.cells[0].fg_cached = true;
         light.cells[1].fg = Rgb::from_hex(0x00af00);
+        light.cells[1].fg_cached = true;
         light.cells[2].bg = Rgb::from_hex(0xdafbe1);
+        light.cells[2].bg_cached = true;
         light.cells[2].bg_default = false;
         light.cells[2].fg = dawn.foreground;
+        light.cells[2].fg_cached = true;
         light.cells[3].bg = Rgb::from_hex(0xaceebb);
+        light.cells[3].bg_cached = true;
         light.cells[3].bg_default = false;
         light.cells[3].fg = dawn.foreground;
+        light.cells[3].fg_cached = true;
         light.remap_cached_terminal_palette(&dawn, &graphite);
 
         assert_readable(light.cells[0].fg, graphite.background);
@@ -794,5 +828,73 @@ mod tests {
         assert!(light.cells[3].bg.g > light.cells[3].bg.r);
         assert!(light.cells[3].bg.g > light.cells[3].bg.b);
         assert_readable(light.cells[3].fg, light.cells[3].bg);
+    }
+
+    #[test]
+    fn kernel_resolved_defaults_and_palette_colours_are_left_alone() {
+        let source = Palette {
+            background: Rgb::from_hex(0x0a0e13),
+            foreground: Rgb::from_hex(0xdbe4ee),
+            ..Palette::default()
+        };
+        let target = Palette {
+            background: Rgb::from_hex(0xf7f9fc),
+            foreground: Rgb::from_hex(0x1b2330),
+            ..Palette::default()
+        };
+        let mut frame = Frame::empty(6, 1);
+
+        // HIDDEN with default colours resolves to the target background.
+        frame.cells[0].fg = target.background;
+        frame.cells[0].bg = target.background;
+        // FAINT with a default foreground resolves to a target mix.
+        frame.cells[1].fg = target.foreground.mix(target.background, 0.35);
+        // INVERSE with default colours resolves to swapped target colours.
+        frame.cells[2].fg = target.background;
+        frame.cells[2].bg = target.foreground;
+        frame.cells[2].bg_default = false;
+        // ANSI 0-15 foreground and background follow the active palette.
+        frame.cells[3].fg = target.ansi[2];
+        frame.cells[4].fg = target.ansi[4];
+        frame.cells[4].bg = target.ansi[1];
+        frame.cells[4].bg_default = false;
+        // An ANSI underline colour also follows the active palette.
+        frame.cells[5].style.underline = true;
+        frame.cells[5].style.underline_color = Some(target.ansi[3]);
+        let before = frame.cells.clone();
+
+        frame.remap_cached_terminal_palette(&source, &target);
+
+        for (col, (after, original)) in frame.cells.iter().zip(&before).enumerate() {
+            assert_eq!(
+                (after.fg, after.bg, after.style.underline_color),
+                (original.fg, original.bg, original.style.underline_color),
+                "cell {col} was already resolved against the target palette"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_underline_colours_follow_the_theme() {
+        let source = Palette {
+            background: Rgb::from_hex(0x0a0e13),
+            foreground: Rgb::from_hex(0xdbe4ee),
+            ..Palette::default()
+        };
+        let target = Palette {
+            background: Rgb::from_hex(0xf7f9fc),
+            foreground: Rgb::from_hex(0x1b2330),
+            ..Palette::default()
+        };
+        let mut frame = Frame::empty(1, 1);
+        frame.cells[0].style.underline = true;
+        frame.cells[0].style.underline_color = Some(Rgb::new(120, 170, 255));
+        frame.cells[0].style.underline_color_cached = true;
+
+        frame.remap_cached_terminal_palette(&source, &target);
+
+        let underline = frame.cells[0].style.underline_color.expect("underline");
+        assert_ne!(underline, Rgb::new(120, 170, 255));
+        assert_readable(underline, target.background);
     }
 }

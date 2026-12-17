@@ -1076,10 +1076,9 @@ mod tests {
         live.history_size = 10;
         let mut old = rows_in_view_order(Vec::new(), &live, 4);
         for (row, ch) in ['A', 'B', 'C', 'D'].into_iter().enumerate() {
-            old[row].cells = vec![FrameCell {
-                ch,
-                ..FrameCell::default()
-            }];
+            let mut cell = FrameCell::default();
+            cell.ch = ch;
+            old[row].cells = vec![cell];
         }
 
         let mut scrolled = Frame::empty(1, 4);

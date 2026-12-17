@@ -589,3 +589,99 @@ fn mouse_reporting_and_the_active_screen_are_reported_together() {
     assert!(modes.mouse_reporting(), "{modes:?}");
     assert!(modes.sgr_mouse, "{modes:?}");
 }
+
+#[test]
+fn frame_cells_record_which_colours_are_baked_into_output() {
+    let mut term = Terminal::new(20, 2, 100);
+    let palette = *term.palette();
+    term.feed(
+        b"\x1b[31mA\x1b[0m\x1b[38;2;10;20;30mB\x1b[0m\x1b[38;5;208mC\x1b[0m\
+          \x1b[48;2;40;50;60mD\x1b[0m\x1b[48;5;236mE\x1b[0m\x1b[38;5;3mF\x1b[0m",
+    );
+    let frame = term.frame();
+    let cell = |col: usize| frame.cell(0, col).expect("cell").clone();
+
+    let ansi = cell(0);
+    assert_eq!(ansi.fg, palette.ansi[1]);
+    assert!(!ansi.fg_cached, "ANSI 0-15 follows the active palette");
+    assert!(ansi.bg_default);
+
+    let truecolour = cell(1);
+    assert_eq!(truecolour.fg, Rgb::new(10, 20, 30));
+    assert!(truecolour.fg_cached, "truecolour is fixed until remapped");
+
+    let indexed = cell(2);
+    assert_eq!(indexed.fg, palette.indexed(208));
+    assert!(indexed.fg_cached, "256-colour table entries are fixed");
+
+    let bg_truecolour = cell(3);
+    assert_eq!(bg_truecolour.bg, Rgb::new(40, 50, 60));
+    assert!(bg_truecolour.bg_cached);
+    assert!(!bg_truecolour.bg_default);
+
+    let bg_indexed = cell(4);
+    assert_eq!(bg_indexed.bg, palette.indexed(236));
+    assert!(bg_indexed.bg_cached);
+    assert!(!bg_indexed.bg_default);
+
+    let ansi_low_index = cell(5);
+    assert_eq!(ansi_low_index.fg, palette.ansi[3]);
+    assert!(!ansi_low_index.fg_cached);
+}
+
+#[test]
+fn folded_style_flags_keep_colour_origin_on_the_visible_fields() {
+    let mut term = Terminal::new(30, 1, 100);
+    let palette = *term.palette();
+    term.feed(
+        b"\x1b[7mA\x1b[0m\x1b[8mB\x1b[0m\x1b[2mC\x1b[0m\
+          \x1b[38;2;1;2;3;7mD\x1b[0m\x1b[38;2;1;2;3;2mE\x1b[0m\
+          \x1b[4;58:5:2mF\x1b[0m\x1b[4;58:5:208mG\x1b[0m",
+    );
+    let frame = term.frame();
+    let cell = |col: usize| frame.cell(0, col).expect("cell").clone();
+
+    // INVERSE with default colours: both colours follow the new palette.
+    let inverse = cell(0);
+    assert_eq!(inverse.fg, palette.background);
+    assert_eq!(inverse.bg, palette.foreground);
+    assert!(!inverse.fg_cached && !inverse.bg_cached);
+    assert!(!inverse.bg_default);
+
+    // HIDDEN with default colours stays invisible after a theme switch.
+    let hidden = cell(1);
+    assert_eq!(hidden.fg, palette.background);
+    assert_eq!(hidden.bg, palette.background);
+    assert!(!hidden.fg_cached && !hidden.bg_cached);
+
+    // FAINT on a default foreground is resolved from the target palette.
+    let faint = cell(2);
+    assert_eq!(faint.fg, palette.foreground.mix(palette.background, 0.35));
+    assert!(!faint.fg_cached);
+
+    // INVERSE with a baked foreground swaps the origin with the colours.
+    let inverse_fixed = cell(3);
+    assert_eq!(inverse_fixed.fg, palette.background);
+    assert_eq!(inverse_fixed.bg, Rgb::new(1, 2, 3));
+    assert!(!inverse_fixed.fg_cached);
+    assert!(inverse_fixed.bg_cached);
+
+    // FAINT keeps the baked origin of the foreground it dimmed.
+    let faint_fixed = cell(4);
+    assert_eq!(
+        faint_fixed.fg,
+        Rgb::new(1, 2, 3).mix(palette.background, 0.35)
+    );
+    assert!(faint_fixed.fg_cached);
+
+    let underline_ansi = cell(5);
+    assert_eq!(underline_ansi.style.underline_color, Some(palette.ansi[2]));
+    assert!(!underline_ansi.style.underline_color_cached);
+
+    let underline_fixed = cell(6);
+    assert_eq!(
+        underline_fixed.style.underline_color,
+        Some(palette.indexed(208))
+    );
+    assert!(underline_fixed.style.underline_color_cached);
+}
