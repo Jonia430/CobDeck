@@ -6,6 +6,7 @@
 //! writer to the terminal state.
 
 use crate::color::{Palette, Rgb};
+use std::collections::HashMap;
 use std::time::SystemTime;
 
 /// Per-cell SGR attributes that affect painting.
@@ -185,49 +186,57 @@ impl Frame {
     /// Follow a palette change for a TUI that cached the terminal's default
     /// foreground and background at startup.
     ///
-    /// Codex 0.175 keeps that startup palette for the lifetime of its TUI. Its
-    /// monochrome chrome is emitted as truecolor mixes of the cached defaults,
-    /// so changing only [`crate::Palette`] leaves the composer on the old
-    /// surface while default foreground cells already take the new text
-    /// colour. Map only neutral colours near the old foreground/background
-    /// axis; saturated syntax accents are left untouched.
+    /// Agent CLIs such as Codex and Claude Code resolve their own palette when
+    /// they start and emit the result as fixed colours. Changing only
+    /// [`crate::Palette`] therefore leaves their surfaces and syntax colours on
+    /// the previous light/dark scheme. Re-project cached backgrounds onto the
+    /// target axis and re-light foregrounds so they keep their hue and remain
+    /// readable against the new background.
     pub fn remap_cached_terminal_palette(&mut self, source: &Palette, target: &Palette) {
         if source.foreground == target.foreground && source.background == target.background {
             return;
         }
 
+        let mut backgrounds = HashMap::new();
+        let mut foregrounds = HashMap::new();
         for cell in &mut self.cells {
-            if !cell.bg_default {
-                cell.bg = remap_cached_axis_color(
-                    cell.bg,
-                    source.background,
-                    source.foreground,
-                    target.background,
-                    target.foreground,
-                );
-            }
+            let old_bg = if cell.bg_default {
+                source.background
+            } else {
+                cell.bg
+            };
+            let new_bg = if cell.bg_default {
+                target.background
+            } else {
+                let mapped = *backgrounds.entry(cell.bg).or_insert_with(|| {
+                    remap_cached_background(
+                        cell.bg,
+                        source.background,
+                        source.foreground,
+                        target.background,
+                        target.foreground,
+                    )
+                });
+                cell.bg = mapped;
+                mapped
+            };
             if !matches!(
                 cell.fg,
                 colour if colour == target.foreground
                     || colour == target.bright_foreground
                     || colour == target.dim_foreground
             ) {
-                cell.fg = remap_cached_axis_color(
-                    cell.fg,
-                    source.background,
-                    source.foreground,
-                    target.background,
-                    target.foreground,
-                );
+                let key = (cell.fg, old_bg, new_bg);
+                cell.fg = *foregrounds
+                    .entry(key)
+                    .or_insert_with(|| remap_cached_foreground(cell.fg, old_bg, new_bg, target));
             }
             if let Some(colour) = cell.style.underline_color {
-                cell.style.underline_color = Some(remap_cached_axis_color(
-                    colour,
-                    source.background,
-                    source.foreground,
-                    target.background,
-                    target.foreground,
-                ));
+                let key = (colour, old_bg, new_bg);
+                cell.style.underline_color =
+                    Some(*foregrounds.entry(key).or_insert_with(|| {
+                        remap_cached_foreground(colour, old_bg, new_bg, target)
+                    }));
             }
         }
     }
@@ -357,18 +366,20 @@ impl Frame {
     }
 }
 
-/// Map a cached truecolor within the old theme's neutral fg/bg axis onto the
-/// same position in the new theme. A generous perpendicular limit keeps soft
-/// grey title/border colours, while saturated accents fall through unchanged.
-fn remap_cached_axis_color(
-    colour: Rgb,
-    source_bg: Rgb,
-    source_fg: Rgb,
-    target_bg: Rgb,
-    target_fg: Rgb,
-) -> Rgb {
-    const MAX_AXIS_DISTANCE: f32 = 48.0;
+const MIN_REMAPPED_CONTRAST: f32 = 4.5;
+const BACKGROUND_AXIS_MIN: f32 = -0.25;
+const BACKGROUND_AXIS_MAX: f32 = 0.5;
+const MAX_BACKGROUND_TINT: f32 = 64.0;
 
+/// A cached colour projected onto the source theme's background-to-foreground
+/// axis. `amount` is zero at the background and one at the foreground.
+#[derive(Clone, Copy)]
+struct AxisProjection {
+    amount: f32,
+    projected: [f32; 3],
+}
+
+fn project_onto_axis(colour: Rgb, source_bg: Rgb, source_fg: Rgb) -> Option<AxisProjection> {
     let axis = [
         source_fg.r as f32 - source_bg.r as f32,
         source_fg.g as f32 - source_bg.g as f32,
@@ -376,7 +387,7 @@ fn remap_cached_axis_color(
     ];
     let norm = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
     if norm < 1.0 {
-        return colour;
+        return None;
     }
     let relative = [
         colour.r as f32 - source_bg.r as f32,
@@ -384,36 +395,188 @@ fn remap_cached_axis_color(
         colour.b as f32 - source_bg.b as f32,
     ];
     let amount = (relative[0] * axis[0] + relative[1] * axis[1] + relative[2] * axis[2]) / norm;
-    if !(-0.05..=1.05).contains(&amount) {
+    Some(AxisProjection {
+        amount,
+        projected: [
+            source_bg.r as f32 + axis[0] * amount,
+            source_bg.g as f32 + axis[1] * amount,
+            source_bg.b as f32 + axis[2] * amount,
+        ],
+    })
+}
+
+/// Move a cached surface to the same light/dark position in the target theme
+/// while keeping its remaining hue. The old axis projection gives the neutral
+/// brightness; the perpendicular residual is the surface tint. Capping the
+/// residual lets a dark saturated fill become a light pastel (and vice versa)
+/// without turning a deliberately bright badge into the new background.
+fn remap_cached_background(
+    colour: Rgb,
+    source_bg: Rgb,
+    source_fg: Rgb,
+    target_bg: Rgb,
+    target_fg: Rgb,
+) -> Rgb {
+    let Some(projection) = project_onto_axis(colour, source_bg, source_fg) else {
+        return colour;
+    };
+    if !(BACKGROUND_AXIS_MIN..=BACKGROUND_AXIS_MAX).contains(&projection.amount) {
         return colour;
     }
-    let projected = [
-        source_bg.r as f32 + axis[0] * amount,
-        source_bg.g as f32 + axis[1] * amount,
-        source_bg.b as f32 + axis[2] * amount,
+    let mut residual = [
+        colour.r as f32 - projection.projected[0],
+        colour.g as f32 - projection.projected[1],
+        colour.b as f32 - projection.projected[2],
     ];
-    let distance = [
-        colour.r as f32 - projected[0],
-        colour.g as f32 - projected[1],
-        colour.b as f32 - projected[2],
-    ];
-    let distance =
-        (distance[0] * distance[0] + distance[1] * distance[1] + distance[2] * distance[2]).sqrt();
-    if distance > MAX_AXIS_DISTANCE {
-        return colour;
+    let residual_length =
+        (residual[0] * residual[0] + residual[1] * residual[1] + residual[2] * residual[2]).sqrt();
+    if residual_length > MAX_BACKGROUND_TINT {
+        let scale = MAX_BACKGROUND_TINT / residual_length;
+        residual = [
+            residual[0] * scale,
+            residual[1] * scale,
+            residual[2] * scale,
+        ];
     }
 
-    let amount = amount.clamp(0.0, 1.0);
-    let channel = |background: u8, foreground: u8| {
-        (background as f32 + (foreground as f32 - background as f32) * amount)
+    let amount = projection.amount.clamp(0.0, 1.0);
+    let channel = |background: u8, foreground: u8, residual: f32| {
+        (background as f32 + (foreground as f32 - background as f32) * amount + residual)
             .clamp(0.0, 255.0)
             .round() as u8
     };
     Rgb::new(
-        channel(target_bg.r, target_fg.r),
-        channel(target_bg.g, target_fg.g),
-        channel(target_bg.b, target_fg.b),
+        channel(target_bg.r, target_fg.r, residual[0]),
+        channel(target_bg.g, target_fg.g, residual[1]),
+        channel(target_bg.b, target_fg.b, residual[2]),
     )
+}
+
+/// Re-light a cached foreground against its remapped cell background while
+/// preserving hue and saturation. The original contrast ratio is carried over
+/// (with a readable floor) so dark text becomes light after a dark/light flip
+/// and syntax colours remain distinguishable instead of disappearing.
+fn remap_cached_foreground(colour: Rgb, old_bg: Rgb, new_bg: Rgb, target: &Palette) -> Rgb {
+    if colour == old_bg {
+        // HIDDEN is folded to fg == bg by the terminal kernel; do not expose it.
+        return new_bg;
+    }
+
+    let source_contrast = contrast_ratio(colour, old_bg);
+    let default_contrast = contrast_ratio(target.foreground, target.background);
+    let desired_contrast = source_contrast.clamp(
+        MIN_REMAPPED_CONTRAST,
+        default_contrast.max(MIN_REMAPPED_CONTRAST),
+    );
+    let dark_text = contrast_ratio(Rgb::new(0, 0, 0), new_bg)
+        >= contrast_ratio(Rgb::new(255, 255, 255), new_bg);
+    let background_luminance = relative_luminance(new_bg);
+    let target_luminance = if dark_text {
+        (background_luminance + 0.05) / desired_contrast - 0.05
+    } else {
+        desired_contrast * (background_luminance + 0.05) - 0.05
+    };
+    recolour_with_luminance(colour, target_luminance.clamp(0.0, 1.0))
+}
+
+#[derive(Clone, Copy)]
+struct Hsl {
+    hue: f32,
+    saturation: f32,
+}
+
+fn recolour_with_luminance(colour: Rgb, target_luminance: f32) -> Rgb {
+    let hsl = rgb_to_hsl(colour);
+    let mut low = 0.0;
+    let mut high = 1.0;
+    for _ in 0..20 {
+        let mid = (low + high) * 0.5;
+        if relative_luminance(hsl_to_rgb(hsl.hue, hsl.saturation, mid)) < target_luminance {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    hsl_to_rgb(hsl.hue, hsl.saturation, (low + high) * 0.5)
+}
+
+fn rgb_to_hsl(colour: Rgb) -> Hsl {
+    let r = colour.r as f32 / 255.0;
+    let g = colour.g as f32 / 255.0;
+    let b = colour.b as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let lightness = (max + min) * 0.5;
+    let delta = max - min;
+    if delta.abs() < f32::EPSILON {
+        return Hsl {
+            hue: 0.0,
+            saturation: 0.0,
+        };
+    }
+    let saturation = if lightness <= 0.5 {
+        delta / (max + min)
+    } else {
+        delta / (2.0 - max - min)
+    };
+    let hue = if (max - r).abs() < f32::EPSILON {
+        ((g - b) / delta + if g < b { 6.0 } else { 0.0 }) / 6.0
+    } else if (max - g).abs() < f32::EPSILON {
+        ((b - r) / delta + 2.0) / 6.0
+    } else {
+        ((r - g) / delta + 4.0) / 6.0
+    };
+    Hsl { hue, saturation }
+}
+
+fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> Rgb {
+    let q = if lightness < 0.5 {
+        lightness * (1.0 + saturation)
+    } else {
+        lightness + saturation - lightness * saturation
+    };
+    let p = 2.0 * lightness - q;
+    let channel = |t: f32| {
+        let mut t = t;
+        if t < 0.0 {
+            t += 1.0;
+        } else if t > 1.0 {
+            t -= 1.0;
+        }
+        let value = if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        };
+        (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    Rgb::new(
+        channel(hue + 1.0 / 3.0),
+        channel(hue),
+        channel(hue - 1.0 / 3.0),
+    )
+}
+
+fn relative_luminance(colour: Rgb) -> f32 {
+    let channel = |value: u8| {
+        let value = value as f32 / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(colour.r) + 0.7152 * channel(colour.g) + 0.0722 * channel(colour.b)
+}
+
+fn contrast_ratio(a: Rgb, b: Rgb) -> f32 {
+    let a = relative_luminance(a);
+    let b = relative_luminance(b);
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 #[cfg(test)]
@@ -507,8 +670,16 @@ mod tests {
         assert!(before.shows_same_picture(&after));
     }
 
+    fn assert_readable(fg: Rgb, bg: Rgb) {
+        let contrast = contrast_ratio(fg, bg);
+        assert!(
+            contrast >= 4.4,
+            "{fg:?} on {bg:?} has only {contrast:.2}:1 contrast"
+        );
+    }
+
     #[test]
-    fn cached_codex_grays_follow_a_scheme_switch_without_touching_accents() {
+    fn cached_agent_chrome_and_accents_follow_a_scheme_switch() {
         let source = Palette {
             background: Rgb::new(11, 10, 17),
             foreground: Rgb::new(241, 236, 247),
@@ -519,9 +690,9 @@ mod tests {
             foreground: Rgb::new(56, 58, 66),
             ..Palette::default()
         };
-        let mut frame = Frame::empty(3, 1);
+        let mut frame = Frame::empty(4, 1);
 
-        // Codex's composer fill is a small monochrome lift from the cached
+        // An agent's composer fill is a small monochrome lift from the cached
         // background. Default text has already resolved to the new foreground.
         frame.cells[0].bg = Rgb::new(31, 30, 36);
         frame.cells[0].bg_default = false;
@@ -530,10 +701,14 @@ mod tests {
         frame.cells[1].fg = Rgb::new(178, 174, 186);
         frame.cells[1].bg = target.background;
         frame.cells[1].bg_default = true;
-        // A syntax accent is not terminal-default-derived and must survive.
+        // A syntax accent keeps its hue while its lightness follows the theme.
         frame.cells[2].fg = Rgb::new(217, 119, 87);
         frame.cells[2].bg = Rgb::new(31, 30, 36);
         frame.cells[2].bg_default = false;
+        // HIDDEN is folded into fg == bg and must not become visible.
+        frame.cells[3].fg = Rgb::new(31, 30, 36);
+        frame.cells[3].bg = Rgb::new(31, 30, 36);
+        frame.cells[3].bg_default = false;
 
         frame.remap_cached_terminal_palette(&source, &target);
 
@@ -542,11 +717,82 @@ mod tests {
             "the cached dark fill stayed dark"
         );
         assert_eq!(frame.cells[0].fg, target.foreground);
-        assert!(
-            frame.cells[1].fg.r < 150,
-            "secondary chrome did not follow the light foreground"
-        );
-        assert_eq!(frame.cells[2].fg, Rgb::new(217, 119, 87));
+        assert_readable(frame.cells[1].fg, target.background);
         assert!(frame.cells[2].bg.r > 220);
+        let accent = frame.cells[2].fg;
+        assert!(
+            accent.r > accent.g && accent.g > accent.b,
+            "the orange syntax accent lost its hue: {accent:?}"
+        );
+        assert_readable(accent, frame.cells[2].bg);
+        assert_eq!(frame.cells[3].fg, frame.cells[3].bg);
+    }
+
+    #[test]
+    fn cached_agent_syntax_and_diff_colors_follow_both_scheme_directions() {
+        let dawn = Palette {
+            background: Rgb::from_hex(0xf7f9fc),
+            foreground: Rgb::from_hex(0x1b2330),
+            ..Palette::default()
+        };
+        let graphite = Palette {
+            background: Rgb::from_hex(0x0a0e13),
+            foreground: Rgb::from_hex(0xdbe4ee),
+            ..Palette::default()
+        };
+
+        // Dark agent theme: white prose, yellow strings, and the saturated
+        // green/red diff strips seen in the terminal.
+        let mut dark = Frame::empty(4, 1);
+        dark.cells[0].fg = Rgb::new(255, 255, 255);
+        dark.cells[1].fg = Rgb::from_hex(0xd7d787);
+        dark.cells[2].bg = Rgb::from_hex(0x005f00);
+        dark.cells[2].bg_default = false;
+        dark.cells[2].fg = Rgb::new(255, 255, 255);
+        dark.cells[3].bg = Rgb::from_hex(0x5f0000);
+        dark.cells[3].bg_default = false;
+        dark.cells[3].fg = Rgb::from_hex(0xff005c);
+        dark.remap_cached_terminal_palette(&graphite, &dawn);
+
+        assert_readable(dark.cells[0].fg, dawn.background);
+        assert!(
+            relative_luminance(dark.cells[0].fg) < relative_luminance(dawn.background),
+            "white prose did not become dark text"
+        );
+        let yellow = dark.cells[1].fg;
+        assert!(
+            yellow.r >= yellow.b && yellow.g >= yellow.b,
+            "the yellow string colour lost its hue: {yellow:?}"
+        );
+        assert_readable(yellow, dawn.background);
+        assert!(dark.cells[2].bg.g > dark.cells[2].bg.r);
+        assert!(dark.cells[2].bg.g > dark.cells[2].bg.b);
+        assert_readable(dark.cells[2].fg, dark.cells[2].bg);
+        assert!(dark.cells[3].bg.r > dark.cells[3].bg.g);
+        assert!(dark.cells[3].bg.r > dark.cells[3].bg.b);
+        assert_readable(dark.cells[3].fg, dark.cells[3].bg);
+
+        // Light agent theme: dark prose and green/red diff fills, including
+        // the line-number gutter that previously stayed pale mint.
+        let mut light = Frame::empty(4, 1);
+        light.cells[0].fg = dawn.foreground;
+        light.cells[1].fg = Rgb::from_hex(0x00af00);
+        light.cells[2].bg = Rgb::from_hex(0xdafbe1);
+        light.cells[2].bg_default = false;
+        light.cells[2].fg = dawn.foreground;
+        light.cells[3].bg = Rgb::from_hex(0xaceebb);
+        light.cells[3].bg_default = false;
+        light.cells[3].fg = dawn.foreground;
+        light.remap_cached_terminal_palette(&dawn, &graphite);
+
+        assert_readable(light.cells[0].fg, graphite.background);
+        assert_readable(light.cells[1].fg, graphite.background);
+        assert!(light.cells[2].bg.g > light.cells[2].bg.r);
+        assert!(light.cells[2].bg.g > light.cells[2].bg.b);
+        assert!(relative_luminance(light.cells[2].bg) < 0.2);
+        assert_readable(light.cells[2].fg, light.cells[2].bg);
+        assert!(light.cells[3].bg.g > light.cells[3].bg.r);
+        assert!(light.cells[3].bg.g > light.cells[3].bg.b);
+        assert_readable(light.cells[3].fg, light.cells[3].bg);
     }
 }

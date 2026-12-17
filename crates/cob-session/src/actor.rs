@@ -1303,10 +1303,10 @@ struct Actor {
     /// Terminal generation the last screen observation was built from. The
     /// detector only reads the viewport when the screen actually changed.
     last_screen_generation: u64,
-    /// Palette Codex cached when its TUI started. Codex 0.175 does not support
-    /// live scheme notifications, so frames from that process keep emitting
-    /// its startup foreground/background mixes. Sessions opt into this cache
-    /// only for Codex and only while mode 2031 is absent.
+    /// Palette an agent TUI cached when it started. Codex, Claude Code and
+    /// other agents emit their resolved theme as fixed colours and do not all
+    /// opt into live scheme notifications. Apply the compatibility remap only
+    /// while mode 2031 is absent; programs that opt in redraw themselves.
     cached_terminal_palette: Option<Palette>,
     /// Exit reported by the waiter while the reader may still be delivering
     /// the tail of the output. Finishing immediately drops those bytes, so the
@@ -1661,8 +1661,8 @@ impl Actor {
                 if let Some(code) = self.drain_before_command(feed_rx, 64 * 1024) {
                     return self.finish(code, false);
                 }
-                // Capture the palette Codex saw before replacing it. A newer
-                // Codex that opts into DEC 2031 does not need this fallback.
+                // Capture the palette an agent saw before replacing it. Agents
+                // that opt into DEC 2031 redraw themselves and need no fallback.
                 self.sync_cached_terminal_palette();
                 self.terminal.set_palette(palette);
                 if let Some(report) = self.terminal.color_scheme_report() {
@@ -2016,14 +2016,11 @@ impl Actor {
         self.last_publish = Instant::now();
     }
 
-    /// Remember the palette only for a Codex process that still caches it.
-    /// Programs using mode 2031 redraw from the new palette themselves.
+    /// Remember the startup palette for any detected agent that still caches
+    /// it. Programs using mode 2031 redraw from the new palette themselves.
     fn sync_cached_terminal_palette(&mut self) {
-        let cached_theme = self
-            .tracker
-            .agent()
-            .is_some_and(|agent| agent.id == "codex")
-            && self.terminal.color_scheme_report().is_none();
+        let cached_theme =
+            self.tracker.agent().is_some() && self.terminal.color_scheme_report().is_none();
         if cached_theme {
             self.cached_terminal_palette
                 .get_or_insert(*self.terminal.palette());
@@ -2590,51 +2587,47 @@ mod tests {
     }
 
     #[test]
-    fn a_theme_switch_remaps_codex_startup_colors() {
-        let (handle, peer) =
-            spawn_stream(20, 4, 100, "codex-palette".to_string()).expect("spawn stream");
-        handle.set_agent(Some(AgentRef::new(
-            "codex",
-            "OpenAI Codex",
-            "codex",
-            "#d6dbe2",
-        )));
-        assert!(wait_for_agent(
-            &handle,
-            Some("codex"),
-            Duration::from_secs(2)
-        ));
+    fn a_theme_switch_remaps_agent_startup_colors() {
+        for (id, name, binary, accent) in [
+            ("codex", "OpenAI Codex", "codex", "#d6dbe2"),
+            ("claude", "Claude Code", "claude", "#d97757"),
+        ] {
+            let (handle, peer) =
+                spawn_stream(20, 4, 100, format!("{id}-palette")).expect("spawn stream");
+            handle.set_agent(Some(AgentRef::new(id, name, binary, accent)));
+            assert!(wait_for_agent(&handle, Some(id), Duration::from_secs(2)));
 
-        let source = Palette::default();
-        handle.set_palette(source);
-        // This is the shape of Codex's cached monochrome composer fill: true
-        // colour lifted slightly from the terminal background.
-        peer.output(b"\x1b[48;2;30;30;36mX\x1b[0m");
-        assert!(wait_for_text(&handle, "X", Duration::from_secs(2)));
+            let source = Palette::default();
+            handle.set_palette(source);
+            // This is the shape of an agent's cached monochrome composer fill:
+            // true colour lifted slightly from the terminal background.
+            peer.output(b"\x1b[48;2;30;30;36mX\x1b[0m");
+            assert!(wait_for_text(&handle, "X", Duration::from_secs(2)));
 
-        let target = Palette {
-            background: cob_term_core::Rgb::new(246, 241, 232),
-            foreground: cob_term_core::Rgb::new(56, 58, 66),
-            ..Palette::default()
-        };
-        handle.set_palette(target);
+            let target = Palette {
+                background: cob_term_core::Rgb::new(246, 241, 232),
+                foreground: cob_term_core::Rgb::new(56, 58, 66),
+                ..Palette::default()
+            };
+            handle.set_palette(target);
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Some(frame) = handle.frames.peek()
-                && let Some(cell) = frame.cell(0, 0)
-                && cell.ch == 'X'
-                && cell.bg.r > 220
-            {
-                assert!(!cell.bg_default);
-                assert_eq!(cell.fg, target.foreground);
-                return;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(frame) = handle.frames.peek()
+                    && let Some(cell) = frame.cell(0, 0)
+                    && cell.ch == 'X'
+                    && cell.bg.r > 220
+                {
+                    assert!(!cell.bg_default);
+                    assert_eq!(cell.fg, target.foreground);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{id}'s cached dark fill did not follow the light theme"
+                );
+                thread::sleep(Duration::from_millis(15));
             }
-            assert!(
-                Instant::now() < deadline,
-                "Codex's cached dark fill did not follow the light theme"
-            );
-            thread::sleep(Duration::from_millis(15));
         }
     }
 
