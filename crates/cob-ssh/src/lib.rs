@@ -1412,6 +1412,13 @@ impl SshControl {
                 let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
                 bail!("SSH transport became unavailable");
             }
+            _ = wait_cancelled(cancel.as_ref()) => {
+                let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+                return Ok(ExecOutput {
+                    cancelled: true,
+                    ..ExecOutput::default()
+                });
+            }
             result = request => {
                 result
                     .map_err(|_| anyhow::anyhow!("timed out requesting remote exec"))?

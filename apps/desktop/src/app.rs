@@ -4469,6 +4469,13 @@ impl SearchState {
         self.cancelled = true;
     }
 
+    fn finish_names(&mut self, hits: Vec<FindHit>, truncated: bool, timed_out: bool) {
+        self.names = hits;
+        self.content.clear();
+        self.truncated = truncated;
+        self.timed_out = timed_out;
+    }
+
     fn clear(&mut self) {
         self.mode = None;
         self.query.clear();
@@ -4481,11 +4488,61 @@ impl SearchState {
         self.searched = false;
         self.cancelled = false;
     }
+
+    fn status(&self, mode: SearchMode) -> SharedString {
+        if self.query.is_empty() {
+            return tr("输入查询开始搜索").into();
+        }
+        if self.searching {
+            return tr("搜索中…").into();
+        }
+        if self.cancelled {
+            return tr("已取消").into();
+        }
+        if self.mode != Some(mode) {
+            return tr("切换模式后重新搜索").into();
+        }
+        if !self.searched {
+            return tr("按 Enter 搜索").into();
+        }
+        match mode {
+            SearchMode::Names => {
+                let mut text = tr_args(
+                    "{count} 个匹配（按文件名）",
+                    &[("count", self.names.len().to_string())],
+                );
+                if self.truncated {
+                    text.push_str(&tr("（已截断）"));
+                }
+                if self.timed_out {
+                    text.push_str(&tr("（超时）"));
+                }
+                text.into()
+            }
+            SearchMode::Content => {
+                let mut text = tr_args(
+                    "{files} 个文件 · {matches} 个匹配",
+                    &[
+                        ("files", self.content.len().to_string()),
+                        ("matches", hit_count(&self.content).to_string()),
+                    ],
+                );
+                if self.truncated {
+                    text.push_str(&tr("（已截断）"));
+                }
+                if self.timed_out {
+                    text.push_str(&tr("（超时）"));
+                }
+                text.into()
+            }
+        }
+    }
 }
 
 /// What one search run produced before it is applied to a workspace.
 enum SearchOutcome {
-    Names(Vec<FindHit>),
+    /// File-name hits, truncated, timed out.
+    Names(Vec<FindHit>, bool, bool),
     /// Grouped rows, truncated, timed out.
     Content(Vec<ContentFileRow>, bool, bool),
     Failed(String),
@@ -4576,6 +4633,29 @@ mod search_options_tests {
         assert!(state.searching);
         assert!(!state.searched);
     }
+
+    #[test]
+    fn name_result_flags_reach_the_visible_status() {
+        let mut state = SearchState::default();
+        state.mode = Some(SearchMode::Names);
+        state.query = "needle".into();
+        state.searched = true;
+        state.finish_names(
+            vec![cob_fs::FindHit {
+                path: "src/needle.rs".into(),
+                name: "needle.rs".into(),
+                kind: cob_fs::EntryKind::File,
+                score: 0,
+            }],
+            true,
+            true,
+        );
+
+        let status = state.status(SearchMode::Names).to_string();
+        assert!(status.contains('1'));
+        assert!(status.contains(&crate::i18n::tr("（已截断）")));
+        assert!(status.contains(&crate::i18n::tr("（超时）")));
+    }
 }
 
 /// One context-menu row. The action runs on the next effect cycle through
@@ -4636,43 +4716,7 @@ fn workspace_area_menu(menu: PopupMenu, weak: WeakEntity<DeckApp>) -> PopupMenu 
 }
 
 fn search_status(space: &Space, mode: SearchMode) -> SharedString {
-    if space.search.query.is_empty() {
-        return tr("输入查询开始搜索").into();
-    }
-    if space.search.searching {
-        return tr("搜索中…").into();
-    }
-    if space.search.cancelled {
-        return tr("已取消").into();
-    }
-    if space.search.mode != Some(mode) {
-        return tr("切换模式后重新搜索").into();
-    }
-    if !space.search.searched {
-        return tr("按 Enter 搜索").into();
-    }
-    match mode {
-        SearchMode::Names => SharedString::from(tr_args(
-            "{count} 个匹配（按文件名）",
-            &[("count", space.search.names.len().to_string())],
-        )),
-        SearchMode::Content => {
-            let mut text = tr_args(
-                "{files} 个文件 · {matches} 个匹配",
-                &[
-                    ("files", space.search.content.len().to_string()),
-                    ("matches", hit_count(&space.search.content).to_string()),
-                ],
-            );
-            if space.search.truncated {
-                text.push_str(&tr("（已截断）"));
-            }
-            if space.search.timed_out {
-                text.push_str(&tr("（超时）"));
-            }
-            text.into()
-        }
-    }
+    space.search.status(mode)
 }
 
 /// First free destination for a copy of `source` into `dir`: the original
@@ -5314,6 +5358,7 @@ impl DeckApp {
         if self.workspace_save_pending {
             self.save_workspaces();
         }
+        self.cancel_search();
         let terminals: Vec<Entity<TerminalPane>> = self
             .spaces
             .values()
@@ -5776,7 +5821,7 @@ impl DeckApp {
         // next host's flat state, even when both use `w1` ids.
         self.host_generation = self.host_generation.wrapping_add(1);
         self.git_generation = self.git_generation.wrapping_add(1);
-        self.search_generation = self.search_generation.wrapping_add(1);
+        self.cancel_search();
         self.persist_layouts(cx);
         // Background hosts keep their sessions alive but stop painting; the
         // next `sync_pane_visibility` only sees the host that is installed.
@@ -6065,10 +6110,10 @@ impl DeckApp {
                 // returns to a deferred placeholder instead of staying bound
                 // to the dead pool.
                 self.persist_layouts(cx);
+                self.cancel_search();
                 self.spaces.clear();
                 self.host_generation = self.host_generation.wrapping_add(1);
                 self.git_generation = self.git_generation.wrapping_add(1);
-                self.search_generation = self.search_generation.wrapping_add(1);
             }
             self.pending_session = Some(session);
             let active = match self.ensure_host_workspace(&home) {
@@ -6203,8 +6248,8 @@ impl DeckApp {
         self.clear_pending_deferred_for_host(host_id);
         self.host_generation = self.host_generation.wrapping_add(1);
         self.git_generation = self.git_generation.wrapping_add(1);
-        self.search_generation = self.search_generation.wrapping_add(1);
         if self.active_host_id().as_deref() == Some(host_id) {
+            self.cancel_search();
             self.stop_files_watcher();
             self.persist_layouts(cx);
             self.pending_session = None;
@@ -6265,9 +6310,9 @@ impl DeckApp {
         self.clear_pending_deferred_for_host(host_id);
         self.host_generation = self.host_generation.wrapping_add(1);
         self.git_generation = self.git_generation.wrapping_add(1);
-        self.search_generation = self.search_generation.wrapping_add(1);
         let is_active = self.active_host_id().as_deref() == Some(host_id);
         if is_active {
+            self.cancel_search();
             self.stop_files_watcher();
             self.persist_layouts(cx);
             let ids: Vec<String> = self
@@ -6359,6 +6404,7 @@ impl DeckApp {
         self.clear_pending_deferred_for_host(host_id);
         let is_active = self.active_host_id().as_deref() == Some(host_id);
         if is_active {
+            self.cancel_search();
             self.persist_layouts(cx);
         }
         let Some(identity) = self.host_identity(host_id) else {
@@ -8506,6 +8552,9 @@ impl DeckApp {
         if self.workspaces.remove(id).is_none() {
             return;
         }
+        if was_active {
+            self.cancel_search();
+        }
         self.spaces.remove(id);
         self.layouts.workspaces.remove(id);
         self.removed_layouts.push(id.to_string());
@@ -8526,6 +8575,15 @@ impl DeckApp {
         cx.notify();
     }
 
+    /// Remove a workspace for transfer to another window, stopping any search
+    /// that belonged to it before its state leaves this app context.
+    fn detach_space_for_handover(&mut self, id: &str) -> Option<Space> {
+        if self.active_ws == id {
+            self.cancel_search();
+        }
+        self.spaces.remove(id)
+    }
+
     /// Hand one workspace to a new window without restarting its shells: the
     /// live `Space` entities (and its dirty buffers) move to the new window,
     /// which adopts it as the active workspace.
@@ -8544,7 +8602,7 @@ impl DeckApp {
         // The new window reads layouts from disk; write the current
         // arrangement first so it inherits the live split.
         self.persist_layouts(cx);
-        let Some(space) = self.spaces.remove(id) else {
+        let Some(space) = self.detach_space_for_handover(id) else {
             return;
         };
         let mut handed = self.workspaces.clone();
@@ -11470,9 +11528,9 @@ impl DeckApp {
 
     // -- SEARCH ----------------------------------------------------------
 
-    /// Stop the running walk, if any. Called when the query changes and when
-    /// the SEARCH panel is hidden. Bumping the generation also discards a
-    /// remote result that has already been queued.
+    /// Stop the running search, if any, whenever its query is superseded or
+    /// its workspace/host leaves this view. Bumping the generation also
+    /// discards a remote result that has already been queued.
     fn cancel_search(&mut self) {
         if let Some(cancel) = self.search_cancel.take() {
             cancel.cancel();
@@ -11592,7 +11650,7 @@ impl DeckApp {
                             })
                             .await
                         {
-                            Ok(hits) => SearchOutcome::Names(hits),
+                            Ok(hits) => SearchOutcome::Names(hits, false, false),
                             Err(error) => SearchOutcome::Failed(error.to_string()),
                         }
                     } else {
@@ -11643,7 +11701,11 @@ impl DeckApp {
                             .resolve()
                             .await
                         {
-                            Ok(hits) => SearchOutcome::Names(hits),
+                            Ok(result) => SearchOutcome::Names(
+                                result.hits,
+                                result.truncated,
+                                result.timed_out,
+                            ),
                             Err(error) => SearchOutcome::Failed(error.to_string()),
                         }
                     } else {
@@ -11694,11 +11756,8 @@ impl DeckApp {
         space.search.cancelled = false;
         space.search.searched = true;
         match outcome {
-            SearchOutcome::Names(hits) => {
-                space.search.names = hits;
-                space.search.content.clear();
-                space.search.truncated = false;
-                space.search.timed_out = false;
+            SearchOutcome::Names(hits, truncated, timed_out) => {
+                space.search.finish_names(hits, truncated, timed_out);
             }
             SearchOutcome::Content(files, truncated, timed_out) => {
                 space.search.content = files;
@@ -15787,12 +15846,13 @@ fn take_deferred_remote_terminal(
 #[cfg(test)]
 mod deferred_restore_tests {
     use super::{
-        DeckApp, HashMap, HostConnection, HostIdentity, Layout, PaneItem, PaneRecord,
-        PersistedPaneKind, RemoteWindow, SshAuthChoice, TabLayout, deferred_remote_title,
-        should_defer_remote_terminal, take_deferred_remote_terminal,
+        DeckApp, HashMap, HostConnection, HostIdentity, HostSlot, HostState, Layout, PaneItem,
+        PaneRecord, PersistedPaneKind, RemoteWindow, SshAuthChoice, TabLayout,
+        deferred_remote_title, should_defer_remote_terminal, take_deferred_remote_terminal,
     };
     use crate::layout_store::{LayoutStore, WorkspaceLayout};
     use crate::prefs::{self, Prefs};
+    use crate::search_model::SearchMode;
     use cob_ssh::test_support::TestSshServer;
     use cob_ssh::{SshControl, SshSession};
     use cob_workspace::WorkspaceSet;
@@ -16056,6 +16116,102 @@ mod deferred_restore_tests {
                 app.dock_pane_activate(tab_id, pane_id, window, cx);
             });
         });
+    }
+
+    fn arm_active_search(app: &mut DeckApp, query: &str) -> cob_fs::Cancellation {
+        let token = cob_fs::Cancellation::new();
+        let ws_id = app.active_ws.clone();
+        let space = app.spaces.get_mut(&ws_id).expect("active workspace space");
+        space
+            .search
+            .begin(SearchMode::Content, query.to_string());
+        app.search_cancel = Some(token.clone());
+        app.search_generation = app.search_generation.wrapping_add(1);
+        token
+    }
+
+    #[gpui_kit::test]
+    fn switching_hosts_cancels_the_running_search_before_stashing_space(
+        cx: &mut TestAppContext,
+    ) {
+        init_gpui(cx);
+        let (mut server, initial) = start_server_and_session();
+        let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 1);
+        let target_identity = HostIdentity::new("other", "127.0.0.1", 2222);
+        let target_id = target_identity.id();
+
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let token = arm_active_search(app, "needle");
+                let state_dir = app
+                    .test_state_dir
+                    .as_ref()
+                    .expect("test state directory")
+                    .path();
+                let target_state = HostState {
+                    remote: None,
+                    workspaces: WorkspaceSet::default(),
+                    active_ws: String::new(),
+                    spaces: HashMap::new(),
+                    layouts: LayoutStore::default(),
+                    workspaces_path: state_dir.join("other-workspaces.json"),
+                    layouts_path: state_dir.join("other-layouts.json"),
+                    workspaces_baseline: WorkspaceSet::default(),
+                    hidden_workspaces: Default::default(),
+                    session_manual_order: Vec::new(),
+                    removed_layouts: Vec::new(),
+                    pending_session: None,
+                };
+                app.hosts.insert(
+                    target_id.clone(),
+                    HostSlot {
+                        identity: target_identity.clone(),
+                        connection: HostConnection::Disconnected,
+                        error: None,
+                        ever_connected: false,
+                        state: target_state,
+                    },
+                );
+                app.host_order.push(target_id.clone());
+
+                app.switch_host(&target_id, window, cx);
+
+                assert!(token.is_cancelled());
+                assert!(app.search_cancel.is_none());
+                let stashed = app
+                    .hosts
+                    .values()
+                    .flat_map(|slot| slot.state.spaces.values())
+                    .find(|space| space.search.query == "needle")
+                    .expect("previous host keeps its workspace");
+                assert!(!stashed.search.searching);
+                assert!(!stashed.search.searched);
+            });
+        });
+        server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    fn detaching_a_workspace_for_pop_out_cancels_its_search(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let (mut server, initial) = start_server_and_session();
+        let (app, workspace_id, cx) = open_remote_app(cx, &server, initial, 1);
+
+        cx.update(|_window, cx| {
+            app.update(cx, |app, _| {
+                let token = arm_active_search(app, "needle");
+                let space = app
+                    .detach_space_for_handover(&workspace_id)
+                    .expect("active space detached");
+
+                assert!(token.is_cancelled());
+                assert!(app.search_cancel.is_none());
+                assert_eq!(space.search.query, "needle");
+                assert!(!space.search.searching);
+                assert!(!space.search.searched);
+            });
+        });
+        server.disconnect_all();
     }
 
     #[gpui_kit::test]

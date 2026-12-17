@@ -22,7 +22,9 @@ use cob_fs::{
 };
 use cob_remote::{RemoteEntry, RemoteFs, RemoteFsError, RemoteKind, RemoteListing, RemoteStat};
 use cob_search::SearchOptions;
-use cob_search::plan::{MARKER, ParseCaps, SearchMode, SearchPlan, parse_grep_lines};
+use cob_search::plan::{
+    MARKER, ParseCaps, RemoteSearchOutput, SearchMode, SearchPlan, parse_grep_lines,
+};
 use cob_ssh::SshControl;
 
 use crate::i18n::tr;
@@ -33,6 +35,14 @@ use crate::search_model::{ContentFileRow, group_remote_hits};
 #[derive(Default)]
 pub(crate) struct RemoteContentResult {
     pub files: Vec<ContentFileRow>,
+    pub truncated: bool,
+    pub timed_out: bool,
+}
+
+/// File-name hits plus the walk caps the SEARCH panel reports.
+#[derive(Default)]
+pub(crate) struct NameSearchResult {
+    pub hits: Vec<FindHit>,
     pub truncated: bool,
     pub timed_out: bool,
 }
@@ -283,7 +293,7 @@ impl Backend {
         options: SearchOptions,
         timeout: Duration,
         cancel: Option<Cancellation>,
-    ) -> FsReply<Vec<FindHit>> {
+    ) -> FsReply<NameSearchResult> {
         match self {
             Self::Local(fs) => {
                 let root = fs.root().to_path_buf();
@@ -291,6 +301,11 @@ impl Backend {
                 options.timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
                 FsReply::Ready(
                     cob_search::find_files_cancellable(&root, query, &options, cancel.as_ref())
+                        .map(|hits| NameSearchResult {
+                            hits,
+                            truncated: false,
+                            timed_out: false,
+                        })
                         .map_err(|error| FsError::Io(error.to_string())),
                 )
             }
@@ -313,7 +328,7 @@ impl Backend {
                         .await
                         .map_err(|error| FsError::Io(format!("{error:#}")))?;
                     if output.cancelled {
-                        return Ok(Vec::new());
+                        return Ok(NameSearchResult::default());
                     }
                     if output.rejected {
                         return Err(FsError::Io(tr("SSH 服务端拒绝了远程搜索请求")));
@@ -344,16 +359,11 @@ impl Backend {
                                 stderr.trim().to_string()
                             })
                         })?;
-                    Ok(parsed
-                        .files
-                        .into_iter()
-                        .map(|hit| FindHit {
-                            path: hit.path,
-                            name: hit.name,
-                            kind: EntryKind::File,
-                            score: 0,
-                        })
-                        .collect())
+                    Ok(name_search_result(
+                        parsed,
+                        output.truncated,
+                        output.timed_out,
+                    ))
                 })
             }
         }
@@ -547,6 +557,28 @@ fn complete_output_lines(text: String) -> String {
     }
     let keep = text.rfind('\n').map_or(0, |index| index + 1);
     text[..keep].to_string()
+}
+
+fn name_search_result(
+    parsed: RemoteSearchOutput,
+    output_truncated: bool,
+    timed_out: bool,
+) -> NameSearchResult {
+    let hits = parsed
+        .files
+        .into_iter()
+        .map(|hit| FindHit {
+            path: hit.path,
+            name: hit.name,
+            kind: EntryKind::File,
+            score: 0,
+        })
+        .collect();
+    NameSearchResult {
+        hits,
+        truncated: output_truncated || parsed.truncated,
+        timed_out,
+    }
 }
 
 /// Run one synchronous local operation on the blocking pool.
@@ -774,6 +806,36 @@ mod tests {
             "./a.rs:1:hit\n"
         );
         assert_eq!(complete_output_lines("partial".to_string()), "");
+    }
+
+    #[test]
+    fn interrupted_name_results_preserve_cap_and_timeout_flags() {
+        let parsed = RemoteSearchOutput {
+            files: vec![cob_search::plan::RemoteFileHit {
+                path: "src/main.rs".to_string(),
+                name: "main.rs".to_string(),
+            }],
+            ..RemoteSearchOutput::default()
+        };
+
+        let capped = name_search_result(parsed.clone(), true, false);
+        assert!(capped.truncated);
+        assert!(!capped.timed_out);
+        assert_eq!(capped.hits[0].path, "src/main.rs");
+
+        let parsed_capped = name_search_result(
+            RemoteSearchOutput {
+                truncated: true,
+                ..parsed.clone()
+            },
+            false,
+            false,
+        );
+        assert!(parsed_capped.truncated);
+
+        let timed_out = name_search_result(parsed, false, true);
+        assert!(!timed_out.truncated);
+        assert!(timed_out.timed_out);
     }
 
     #[test]

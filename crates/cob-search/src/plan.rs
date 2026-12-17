@@ -270,6 +270,7 @@ impl SearchPlan {
             }
         }
         ranked.sort_by_key(|(score, _, _)| *score);
+        let files_truncated = ranked.len() > caps.file_hits;
         let files = ranked
             .into_iter()
             .take(caps.file_hits)
@@ -277,7 +278,9 @@ impl SearchPlan {
             .collect();
 
         let contents = parse_grep_lines(content_text, caps.content_hits);
-        let truncated = names.len() >= caps.name_lines || contents.len() >= caps.content_hits;
+        let truncated = names.len() >= caps.name_lines
+            || files_truncated
+            || contents.len() >= caps.content_hits;
         Some(RemoteSearchOutput {
             files,
             contents,
@@ -620,6 +623,37 @@ mod tests {
             .unwrap();
         assert!(parsed.truncated);
         assert_eq!(parsed.files.len(), 2);
+    }
+
+    #[test]
+    fn file_hit_caps_report_truncation_without_flagging_exact_fits() {
+        let exact = format!("./src/main.rs\n./src/main2.rs\n{MARKER}\n");
+        let exact = plan(SearchOptions::default(), SearchMode::Names { limit: 2 })
+            .parse_remote(
+                &exact,
+                "main",
+                ParseCaps {
+                    file_hits: 2,
+                    ..ParseCaps::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(exact.files.len(), 2);
+        assert!(!exact.truncated);
+
+        let capped = format!("./src/main.rs\n./src/main2.rs\n./src/main3.rs\n{MARKER}\n");
+        let capped = plan(SearchOptions::default(), SearchMode::Names { limit: 2 })
+            .parse_remote(
+                &capped,
+                "main",
+                ParseCaps {
+                    file_hits: 2,
+                    ..ParseCaps::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(capped.files.len(), 2);
+        assert!(capped.truncated);
     }
 
     #[test]

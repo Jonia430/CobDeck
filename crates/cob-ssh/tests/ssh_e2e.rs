@@ -105,6 +105,8 @@ struct EchoServer {
     fail_channel_connections: Option<Arc<Mutex<HashSet<usize>>>>,
     /// Connection ids whose channel-open requests never receive a reply.
     hang_channel_connections: Option<Arc<Mutex<HashSet<usize>>>>,
+    exec_requests: Option<Arc<AtomicUsize>>,
+    hang_exec_requests: Option<Arc<AtomicBool>>,
     next_connection_id: usize,
 }
 
@@ -121,6 +123,8 @@ impl EchoServer {
             reject_auth: None,
             fail_channel_connections: None,
             hang_channel_connections: None,
+            exec_requests: None,
+            hang_exec_requests: None,
             next_connection_id: 0,
         }
     }
@@ -155,6 +159,8 @@ impl russh::server::Server for EchoServer {
             reject_auth: self.reject_auth.clone(),
             fail_channel_connections: self.fail_channel_connections.clone(),
             hang_channel_connections: self.hang_channel_connections.clone(),
+            exec_requests: self.exec_requests.clone(),
+            hang_exec_requests: self.hang_exec_requests.clone(),
             connection_id,
             open_channels: 0,
             next_shell_pid: 150,
@@ -175,6 +181,8 @@ struct EchoHandler {
     reject_auth: Option<Arc<AtomicBool>>,
     fail_channel_connections: Option<Arc<Mutex<HashSet<usize>>>>,
     hang_channel_connections: Option<Arc<Mutex<HashSet<usize>>>>,
+    exec_requests: Option<Arc<AtomicUsize>>,
+    hang_exec_requests: Option<Arc<AtomicBool>>,
     connection_id: usize,
     open_channels: usize,
     next_shell_pid: u32,
@@ -314,6 +322,31 @@ impl ServerHandler for EchoHandler {
         command: &[u8],
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        if let Some(exec_requests) = &self.exec_requests {
+            exec_requests.fetch_add(1, Ordering::SeqCst);
+        }
+        if self
+            .hang_exec_requests
+            .as_ref()
+            .is_some_and(|hang| hang.load(Ordering::SeqCst))
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while self
+                .hang_exec_requests
+                .as_ref()
+                .is_some_and(|hang| hang.load(Ordering::SeqCst))
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if self
+                .hang_exec_requests
+                .as_ref()
+                .is_some_and(|hang| hang.load(Ordering::SeqCst))
+            {
+                return Ok(());
+            }
+        }
         session.channel_success(channel)?;
         let command = String::from_utf8_lossy(command);
         if let (Some(before_token), Some(after_token)) = (
@@ -1773,6 +1806,55 @@ async fn long_exec_keeps_its_transport_from_idle_reaping() {
         "the now-idle transport must be reaped after the exec lease drops"
     );
     kill_and_shutdown(&control, vec![link_one_shell]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_cancellable_interrupts_a_pending_exec_request() {
+    let exec_requests = Arc::new(AtomicUsize::new(0));
+    let hang_exec_requests = Arc::new(AtomicBool::new(true));
+    let server = EchoServer {
+        exec_requests: Some(exec_requests.clone()),
+        hang_exec_requests: Some(hang_exec_requests.clone()),
+        ..EchoServer::new()
+    };
+    let (session, _config, _dir) = spawn_and_connect(server, |_| {}).await;
+    let control = session.control.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_probe: cob_ssh::ExecCancel = Arc::new({
+        let cancelled = cancelled.clone();
+        move || cancelled.load(Ordering::SeqCst)
+    });
+    let exec_control = control.clone();
+    let task = tokio::spawn(async move {
+        exec_control
+            .exec_cancellable(
+                "hang-exec",
+                Duration::from_secs(5),
+                1024,
+                Some(cancel_probe),
+            )
+            .await
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while exec_requests.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        exec_requests.load(Ordering::SeqCst) > 0,
+        "server did not receive the exec request"
+    );
+
+    cancelled.store(true, Ordering::SeqCst);
+    let output = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("exec cancellation must not wait for the command timeout")
+        .expect("exec task panicked")
+        .expect("exec cancellation returned an error");
+    assert!(output.cancelled);
+
+    hang_exec_requests.store(false, Ordering::SeqCst);
+    kill_and_shutdown(&control, vec![session]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
