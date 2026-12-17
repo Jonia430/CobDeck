@@ -6,6 +6,56 @@ use crate::i18n::{tr, tr_args};
 
 pub(crate) const LISTED_FILES: usize = 5;
 
+pub(crate) fn window_close_running_message(running_terminals: usize) -> String {
+    tr_args(
+        "有 {terminals} 个终端仍在运行程序。关闭窗口会终止这些程序及其子进程。",
+        &[("terminals", running_terminals.to_string())],
+    )
+}
+
+pub(crate) fn window_close_title(titles: &[SharedString], running_terminals: usize) -> String {
+    if !titles.is_empty() {
+        tr("未保存的更改")
+    } else if running_terminals > 0 {
+        tr("终端仍在运行")
+    } else {
+        tr("关闭窗口")
+    }
+}
+
+pub(crate) fn window_close_confirm_label(
+    titles: &[SharedString],
+    running_terminals: usize,
+    installing: bool,
+) -> String {
+    if !titles.is_empty() {
+        if installing {
+            tr("不保存并安装")
+        } else {
+            tr("不保存并退出")
+        }
+    } else if running_terminals > 0 {
+        tr("仍要退出")
+    } else {
+        tr("确认")
+    }
+}
+
+/// Body of the native window-close confirmation. Unsaved editors and running
+/// terminals can occur together, so one dialog discloses both risks.
+pub(crate) fn window_close_body(titles: &[SharedString], running_terminals: usize) -> String {
+    match (titles.is_empty(), running_terminals) {
+        (true, 0) => String::new(),
+        (true, running) => window_close_running_message(running),
+        (false, 0) => window_close_message(titles),
+        (false, running) => format!(
+            "{}\n\n{}",
+            window_close_running_message(running),
+            window_close_message(titles)
+        ),
+    }
+}
+
 pub(crate) fn window_close_message(titles: &[SharedString]) -> String {
     let mut message = tr_args(
         "关闭窗口将丢失 {count} 个文件中的未保存更改：",
@@ -53,6 +103,55 @@ mod tests {
             &[("count", "1".to_string())],
         )));
         assert!(message.contains(&tr("不保存并退出")));
+    }
+
+    #[test]
+    fn running_terminals_alone_get_their_own_title_and_body() {
+        let titles: Vec<SharedString> = Vec::new();
+        let body = window_close_body(&titles, 2);
+
+        assert_eq!(window_close_title(&titles, 2), tr("终端仍在运行"));
+        assert_eq!(
+            window_close_confirm_label(&titles, 2, false),
+            tr("仍要退出")
+        );
+        assert_eq!(
+            body,
+            tr_args(
+                "有 {terminals} 个终端仍在运行程序。关闭窗口会终止这些程序及其子进程。",
+                &[("terminals", "2".to_string())],
+            )
+        );
+    }
+
+    #[test]
+    fn combined_risk_discloses_terminals_and_unsaved_files() {
+        let titles: Vec<SharedString> = ["one.rs"].into_iter().map(SharedString::from).collect();
+        let body = window_close_body(&titles, 1);
+
+        assert_eq!(window_close_title(&titles, 1), tr("未保存的更改"));
+        assert_eq!(
+            window_close_confirm_label(&titles, 1, false),
+            tr("不保存并退出")
+        );
+        assert!(body.contains(&tr_args(
+            "有 {terminals} 个终端仍在运行程序。关闭窗口会终止这些程序及其子进程。",
+            &[("terminals", "1".to_string())],
+        )));
+        assert!(body.contains(&tr_args(
+            "关闭窗口将丢失 {count} 个文件中的未保存更改：",
+            &[("count", "1".to_string())],
+        )));
+        assert!(body.contains("• one.rs"));
+    }
+
+    #[test]
+    fn a_clean_window_still_asks_before_closing() {
+        let titles: Vec<SharedString> = Vec::new();
+
+        assert_eq!(window_close_title(&titles, 0), tr("关闭窗口"));
+        assert_eq!(window_close_confirm_label(&titles, 0, false), tr("确认"));
+        assert!(window_close_body(&titles, 0).is_empty());
     }
 
     #[test]

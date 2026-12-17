@@ -343,6 +343,18 @@ _version: 2
 "有 {terminals} 个终端窗格仍在运行程序。关闭标签页会终止这些程序及其子进程。":
   en: "{terminals} terminal panes are still running programs. Closing the tabs will terminate those programs and their child processes."
   zh-CN: "有 {terminals} 个终端窗格仍在运行程序。关闭标签页会终止这些程序及其子进程。"
+"有 {terminals} 个终端仍在运行程序。关闭窗口会终止这些程序及其子进程。":
+  en: "{terminals} terminals are still running programs. Closing the window will terminate those programs and their child processes."
+  zh-CN: "有 {terminals} 个终端仍在运行程序。关闭窗口会终止这些程序及其子进程。"
+"仍要退出":
+  en: "Quit anyway"
+  zh-CN: "仍要退出"
+"关闭窗口":
+  en: "Close window"
+  zh-CN: "关闭窗口"
+"确认":
+  en: "Confirm"
+  zh-CN: "确认"
 "关闭窗口将丢失 {count} 个文件中的未保存更改：":
   en: "Closing the window discards unsaved changes in {count} files:"
   zh-CN: "关闭窗口将丢失 {count} 个文件中的未保存更改："

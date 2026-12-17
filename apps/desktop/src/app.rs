@@ -102,7 +102,7 @@ use crate::ui::password_toggle::PasswordToggle;
 use crate::ui::status::{self, Flags, Indicator, StatusTone};
 use crate::ui::status_mark::{StatusMarkSpec, StatusMarkView};
 use crate::updates::{self, UpdateCheck, UpdateDownload};
-use crate::window_close::window_close_message;
+use crate::window_close::{window_close_body, window_close_confirm_label, window_close_title};
 
 /// The product mark keeps its embedded colors; GPUI's monochrome SVG path
 /// would turn its opaque background into a solid text-colored block.
@@ -7439,10 +7439,10 @@ impl DeckApp {
         self.remote_window
     }
 
-    /// Keep the native close button from dropping dirty editors in any
-    /// workspace or host owned by this window. A clean window explicitly stops
-    /// its terminal process trees before closing; a dirty one opens one
-    /// explicit confirmation and does the same after the user discards it.
+    /// Keep the native close button from closing the window behind the user's
+    /// back. Every close asks first; the dialog also lists dirty editors and
+    /// running terminals in any workspace or host owned by this window so the
+    /// user knows what will be discarded or terminated.
     fn install_close_guard(&self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -7457,24 +7457,18 @@ impl DeckApp {
                 if this.pending_window_close {
                     return false;
                 }
-                let titles = this.dirty_editor_titles(cx);
-                if titles.is_empty() {
-                    this.kill_all_sessions(cx);
-                    if cx.windows().len() <= 1 {
-                        cx.quit();
-                    }
-                    return true;
-                }
                 // Never stack this confirmation over another modal decision.
                 // Closing again after that modal is gone will retry.
                 if window.has_active_dialog(cx) {
                     return false;
                 }
+                let titles = this.dirty_editor_titles(cx);
+                let running_terminals = this.running_terminal_count(cx);
                 this.pending_window_close = true;
                 let view = cx.entity().downgrade();
                 window.defer(cx, move |window, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        this.confirm_window_close(titles, window, cx);
+                        this.confirm_window_close(titles, running_terminals, window, cx);
                     });
                 });
                 cx.notify();
@@ -7482,6 +7476,20 @@ impl DeckApp {
             })
             .unwrap_or(true)
         });
+    }
+
+    fn running_terminal_count(&self, cx: &App) -> usize {
+        self.spaces
+            .values()
+            .chain(
+                self.hosts
+                    .values()
+                    .flat_map(|slot| slot.state.spaces.values()),
+            )
+            .flat_map(|space| space.panes.values())
+            .filter_map(PaneItem::terminal)
+            .filter(|terminal| terminal.read(cx).has_running_process())
+            .count()
     }
 
     fn dirty_editor_titles(&self, cx: &App) -> Vec<SharedString> {
@@ -7514,37 +7522,43 @@ impl DeckApp {
     fn confirm_window_close(
         &mut self,
         titles: Vec<SharedString>,
+        running_terminals: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let body = window_close_message(&titles);
+        let body = window_close_body(&titles, running_terminals);
+        let title = window_close_title(&titles, running_terminals);
         let installing = self.pending_install.is_some();
+        let confirm = window_close_confirm_label(&titles, running_terminals, installing);
         let last_window = cx.windows().len() <= 1;
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _window, _cx| {
             let view = view.clone();
+            let cancel = view.clone();
             let discard = view.clone();
+            let dialog = dialog.title(title.clone()).w(px(520.0));
+            let dialog = if body.is_empty() {
+                dialog
+            } else {
+                dialog.child(Label::new(body.clone()).text_sm())
+            };
             dialog
-                .title(tr("未保存的更改"))
-                .w(px(520.0))
-                .child(Label::new(body.clone()).text_sm())
                 .footer(
                     DialogFooter::new()
                         .child(
                             Button::new("v1-window-close-cancel")
                                 .label(tr("取消"))
-                                .on_click(|_, window, cx| {
+                                .on_click(move |_, window, cx| {
+                                    let _ = cancel.update(cx, |this, cx| {
+                                        this.clear_pending_window_close(cx);
+                                    });
                                     window.close_dialog(cx);
                                 }),
                         )
                         .child(
                             Button::new("v1-window-close-discard")
                                 .danger()
-                                .label(if installing {
-                                    tr("不保存并安装")
-                                } else {
-                                    tr("不保存并退出")
-                                })
+                                .label(confirm.clone())
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     let pending_install = discard
@@ -7574,14 +7588,20 @@ impl DeckApp {
                 )
                 .on_close(move |_, _, cx| {
                     let _ = view.update(cx, |this, cx| {
-                        if this.pending_window_close {
-                            this.pending_window_close = false;
-                            this.pending_install = None;
-                            cx.notify();
-                        }
+                        this.clear_pending_window_close(cx);
                     });
                 })
         });
+    }
+
+    /// Release the native-close guard after the confirmation is dismissed so
+    /// the next close request opens a fresh dialog instead of being ignored.
+    fn clear_pending_window_close(&mut self, cx: &mut Context<Self>) {
+        if self.pending_window_close {
+            self.pending_window_close = false;
+            self.pending_install = None;
+            cx.notify();
+        }
     }
 
     fn config_for_saved_login(host: &str, port: u16, saved: SavedLogin) -> SshConfig {
@@ -14232,6 +14252,7 @@ impl DeckApp {
             self.launch_downloaded_update(path, window, cx);
             return;
         }
+        let running_terminals = self.running_terminal_count(cx);
 
         self.pending_install = Some(path);
         self.pending_window_close = true;
@@ -14239,7 +14260,7 @@ impl DeckApp {
         let view = cx.entity().downgrade();
         window.defer(cx, move |window, cx| {
             let _ = view.update(cx, |this, cx| {
-                this.confirm_window_close(titles, window, cx);
+                this.confirm_window_close(titles, running_terminals, window, cx);
             });
         });
     }
