@@ -1539,9 +1539,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn enter_reconnect_accepts_lost_focus_after_the_old_view_is_dropped(
-        cx: &mut TestAppContext,
-    ) {
+    fn enter_reconnect_accepts_lost_focus_after_the_old_view_is_dropped(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::prefs::install(cx);

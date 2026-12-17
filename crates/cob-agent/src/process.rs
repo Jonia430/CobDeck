@@ -1522,12 +1522,18 @@ mod tests {
         let observation = observe_processes_for_single_shell_from_ps(&output, &registry())
             .expect("single shell connection snapshot");
         assert_eq!(
-            observation.anchor_identity.expect("stable anchor identity").pid,
+            observation
+                .anchor_identity
+                .expect("stable anchor identity")
+                .pid,
             901,
             "anchor promotion must stay on the login branch shell"
         );
         assert_eq!(
-            observation.shell_identity.expect("foreground shell identity").pid,
+            observation
+                .shell_identity
+                .expect("foreground shell identity")
+                .pid,
             905,
             "interactive shell/cwd observation still follows the foreground shell"
         );

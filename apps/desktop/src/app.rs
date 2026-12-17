@@ -165,6 +165,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("left", CollapseFileSelection, Some("Tree")),
         KeyBinding::new("right", ExpandFileSelection, Some("Tree")),
         KeyBinding::new("enter", ActivateSelectedFile, Some("Tree")),
+        // Settings controls own Enter (dropdowns, switches, buttons); the
+        // enclosing dialog's Confirm binding must not swallow it.
+        KeyBinding::new("enter", gpui_kit::NoAction, Some("SettingsCard")),
         KeyBinding::new("ctrl-a", SelectAllFiles, Some("Tree")),
         KeyBinding::new("ctrl-f", OpenFind, Some("Diff")),
     ]);
@@ -5691,19 +5694,16 @@ pub struct DeckApp {
     /// generation remounts it on the requested page.
     settings_page: usize,
     settings_generation: u64,
-    /// Page row highlighted by keyboard navigation in Settings. `None` means
-    /// focus is owned by GPUI in the search box or the active page.
+    /// Page row selected by arrow navigation in Settings. `None` means focus
+    /// is owned by GPUI in the search box or the active page.
     settings_nav: Option<usize>,
     /// Focus handle of the mounted Settings search box, captured after each
-    /// mount so Tab can tell it apart from page content inputs.
+    /// mount so content arrow navigation can stop at its boundary.
     settings_search_focus: Option<(u64, FocusHandle)>,
     /// What the current Settings generation should focus after it paints.
     settings_focus_goal: SettingsFocusGoal,
     /// Generation whose focus goal was last applied.
     settings_focus_applied: Option<u64>,
-    /// First focusable control of the page entered with Enter from the page
-    /// list; Shift-Tab there returns to the list.
-    settings_first_control: Option<FocusHandle>,
     /// Resolved agent catalog and the PATH probe result shown in Settings.
     agent_views: Vec<AgentView>,
     agents_scanning: bool,
@@ -7374,7 +7374,6 @@ impl DeckApp {
             settings_search_focus: None,
             settings_focus_goal: SettingsFocusGoal::Search,
             settings_focus_applied: None,
-            settings_first_control: None,
             agent_views: Vec::new(),
             agents_scanning: false,
             update_check: UpdateCheck::Idle,
@@ -14288,7 +14287,6 @@ impl DeckApp {
         self.settings_search_focus = None;
         self.settings_focus_goal = SettingsFocusGoal::Search;
         self.settings_focus_applied = None;
-        self.settings_first_control = None;
     }
 
     /// Focus work has to wait for the Settings element to render its new
@@ -14317,25 +14315,18 @@ impl DeckApp {
             SettingsFocusGoal::Search => {
                 window.focus_next(cx);
                 self.remember_settings_search(window, cx);
-                self.settings_first_control = None;
             }
             SettingsFocusGoal::Nav => {
-                // Capture the search box handle for later Tab detection while
-                // keeping focus on the non-tab-stop anchor.
+                // Capture the search box handle for content boundary checks
+                // while keeping focus on the non-tab-stop anchor.
                 window.focus_next(cx);
                 self.remember_settings_search(window, cx);
                 anchor.focus(window, cx);
-                self.settings_first_control = None;
             }
             SettingsFocusGoal::Content => {
                 window.focus_next(cx);
                 self.remember_settings_search(window, cx);
-                let search = self.settings_search_focus_handle();
                 window.focus_next(cx);
-                let focused = window.focused(cx);
-                self.settings_first_control = focused
-                    .filter(|handle| Some(handle) != search.as_ref())
-                    .filter(|handle| handle != &anchor);
             }
         }
         self.settings_focus_applied = Some(self.settings_generation);
@@ -14355,16 +14346,28 @@ impl DeckApp {
             .map(|(_, handle)| handle.clone())
     }
 
-    /// Highlight a Settings page in the sidebar as the keyboard target. The
+    /// Whether keyboard focus is on a control of the active Settings page
+    /// (not the search box, the card anchor or a popup outside the card).
+    fn settings_content_focused(&self, window: &Window, cx: &App) -> bool {
+        let Some(focused) = window.focused(cx) else {
+            return false;
+        };
+        focused != self.settings_focus
+            && focused.tab_stop
+            && Some(&focused) != self.settings_search_focus_handle().as_ref()
+            && self.settings_focus.contains_focused(window, cx)
+    }
+
+    /// Select a Settings page in the sidebar with the arrow keys. The
     /// gpui-kit Settings owns its selection, so a fresh generation mounts it
     /// at `page` and the sidebar active state follows the keyboard.
     fn enter_settings_nav(&mut self, page: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_nav = Some(page.min(SETTINGS_PAGE_COUNT - 1));
-        self.settings_page = page.min(SETTINGS_PAGE_COUNT - 1);
+        let page = page.min(SETTINGS_PAGE_COUNT - 1);
+        self.settings_nav = Some(page);
+        self.settings_page = page;
         self.settings_generation = self.settings_generation.wrapping_add(1);
         self.settings_focus_goal = SettingsFocusGoal::Nav;
         self.settings_focus_applied = None;
-        self.settings_first_control = None;
         self.settings_search_focus = None;
         self.settings_focus.focus(window, cx);
         self.schedule_settings_focus(window, cx);
@@ -14373,7 +14376,6 @@ impl DeckApp {
 
     fn leave_settings_nav_for_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_nav = None;
-        self.settings_first_control = None;
         self.settings_focus_goal = SettingsFocusGoal::Search;
         if self.settings_focus_applied == Some(self.settings_generation) {
             self.apply_settings_focus(window, cx);
@@ -14397,7 +14399,31 @@ impl DeckApp {
         }
     }
 
-    /// Keyboard handling for the Settings page list and its search box.
+    /// Move focus to the next or previous control on the active Settings
+    /// page, staying inside the page (the search box and dialog chrome are
+    /// boundaries, not neighbors).
+    fn move_settings_content_focus(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = window.focused(cx);
+        if forward {
+            window.focus_next(cx);
+        } else {
+            window.focus_prev(cx);
+        }
+        if !self.settings_content_focused(window, cx) {
+            if let Some(handle) = before {
+                handle.focus(window, cx);
+            }
+        }
+    }
+
+    /// Keyboard handling for the Settings page list and page content.
+    /// Tab and arrow keys move through the page list while it is selected;
+    /// in the content, Tab and Enter keep their native component behavior.
     /// Returns true when the keystroke was consumed.
     fn settings_key_navigation(
         &mut self,
@@ -14406,9 +14432,10 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = keystroke.key.to_ascii_lowercase();
-        let plain = !keystroke.modifiers.control
+        let unmodified = !keystroke.modifiers.control
             && !keystroke.modifiers.alt
             && !keystroke.modifiers.platform;
+        let plain = unmodified && !keystroke.modifiers.shift;
 
         if self.settings_nav.is_some() && !self.settings_focus.is_focused(window) {
             self.settings_nav = None;
@@ -14416,7 +14443,7 @@ impl DeckApp {
         }
 
         if let Some(page) = self.settings_nav {
-            if plain && key == "tab" {
+            if unmodified && key == "tab" {
                 if keystroke.modifiers.shift {
                     if page > 0 {
                         self.enter_settings_nav(page - 1, window, cx);
@@ -14430,55 +14457,61 @@ impl DeckApp {
                 }
                 return true;
             }
-            if plain && key == "down" {
-                let next = if page + 1 < SETTINGS_PAGE_COUNT {
-                    page + 1
-                } else {
-                    0
-                };
-                self.enter_settings_nav(next, window, cx);
-                return true;
+            if !plain {
+                return false;
             }
-            if plain && key == "up" {
-                let prev = if page > 0 {
-                    page - 1
-                } else {
-                    SETTINGS_PAGE_COUNT - 1
-                };
-                self.enter_settings_nav(prev, window, cx);
-                return true;
+            match key.as_str() {
+                "down" => {
+                    let next = if page + 1 < SETTINGS_PAGE_COUNT {
+                        page + 1
+                    } else {
+                        0
+                    };
+                    self.enter_settings_nav(next, window, cx);
+                    return true;
+                }
+                "up" => {
+                    let prev = if page > 0 {
+                        page - 1
+                    } else {
+                        SETTINGS_PAGE_COUNT - 1
+                    };
+                    self.enter_settings_nav(prev, window, cx);
+                    return true;
+                }
+                "home" => {
+                    self.enter_settings_nav(0, window, cx);
+                    return true;
+                }
+                "end" => {
+                    self.enter_settings_nav(SETTINGS_PAGE_COUNT - 1, window, cx);
+                    return true;
+                }
+                "enter" | "right" => {
+                    self.enter_settings_content(window, cx);
+                    return true;
+                }
+                "left" => return true,
+                _ => {}
             }
-            if plain && key == "home" {
-                self.enter_settings_nav(0, window, cx);
-                return true;
-            }
-            if plain && key == "end" {
-                self.enter_settings_nav(SETTINGS_PAGE_COUNT - 1, window, cx);
-                return true;
-            }
-            if plain && key == "enter" {
-                self.enter_settings_content(window, cx);
-                return true;
-            }
+            return false;
         }
 
-        if plain && keystroke.modifiers.shift && key == "tab" {
-            if self
-                .settings_first_control
-                .as_ref()
-                .is_some_and(|handle| handle.is_focused(window))
-            {
-                let page = self.settings_page;
-                self.enter_settings_nav(page, window, cx);
-                return true;
+        let search_focused = self
+            .settings_search_focus_handle()
+            .is_some_and(|handle| handle.is_focused(window));
+        if search_focused {
+            if plain && key == "left" {
+                let query_empty = window
+                    .focused_input(cx)
+                    .is_some_and(|input| input.value(cx).is_empty());
+                if query_empty {
+                    let page = self.settings_page;
+                    self.enter_settings_nav(page, window, cx);
+                    return true;
+                }
             }
-        }
-
-        if plain && !keystroke.modifiers.shift && key == "tab" {
-            let search_focused = self
-                .settings_search_focus_handle()
-                .is_some_and(|handle| handle.is_focused(window));
-            if search_focused {
+            if plain && key == "tab" {
                 let query_empty = window
                     .focused_input(cx)
                     .is_some_and(|input| input.value(cx).is_empty());
@@ -14486,6 +14519,26 @@ impl DeckApp {
                     self.enter_settings_nav(0, window, cx);
                     return true;
                 }
+            }
+            return false;
+        }
+
+        if plain && self.settings_content_focused(window, cx) {
+            match key.as_str() {
+                "left" => {
+                    let page = self.settings_page;
+                    self.enter_settings_nav(page, window, cx);
+                    return true;
+                }
+                "up" => {
+                    self.move_settings_content_focus(false, window, cx);
+                    return true;
+                }
+                "down" => {
+                    self.move_settings_content_focus(true, window, cx);
+                    return true;
+                }
+                _ => {}
             }
         }
 
@@ -16343,18 +16396,14 @@ mod deferred_restore_tests {
         let token = cob_fs::Cancellation::new();
         let ws_id = app.active_ws.clone();
         let space = app.spaces.get_mut(&ws_id).expect("active workspace space");
-        space
-            .search
-            .begin(SearchMode::Content, query.to_string());
+        space.search.begin(SearchMode::Content, query.to_string());
         app.search_cancel = Some(token.clone());
         app.search_generation = app.search_generation.wrapping_add(1);
         token
     }
 
     #[gpui_kit::test]
-    fn switching_hosts_cancels_the_running_search_before_stashing_space(
-        cx: &mut TestAppContext,
-    ) {
+    fn switching_hosts_cancels_the_running_search_before_stashing_space(cx: &mut TestAppContext) {
         init_gpui(cx);
         let (mut server, initial) = start_server_and_session();
         let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 1);
@@ -16687,9 +16736,7 @@ mod deferred_restore_tests {
     }
 
     #[gpui_kit::test]
-    fn retrying_an_error_placeholder_focuses_the_terminal_when_connected(
-        cx: &mut TestAppContext,
-    ) {
+    fn retrying_an_error_placeholder_focuses_the_terminal_when_connected(cx: &mut TestAppContext) {
         init_gpui(cx);
         let (mut server, initial) = start_server_and_session();
         let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 2);
@@ -17525,6 +17572,7 @@ mod session_pane_zoom_tests {
     fn open_shell<'a>(cx: &'a mut TestAppContext) -> TestShell<'a> {
         cx.update(|cx| {
             gpui_kit::init(cx);
+            super::bind_keys(cx);
             prefs::install(cx);
             let mut prefs = cx.global::<Prefs>().clone();
             prefs.auto_check_updates = false;
@@ -17882,7 +17930,8 @@ mod session_pane_zoom_tests {
             );
         });
 
-        // Search box -> first page ("外观").
+        // Opening Tab enters the sidebar at the first page; Tab and arrows
+        // traverse the page list and switch the page shown on the right.
         shell.cx.simulate_keystrokes("tab");
         draw_settings(&mut shell);
         shell.cx.update(|window, cx| {
@@ -17890,15 +17939,7 @@ mod session_pane_zoom_tests {
             assert_eq!(app.settings_nav, Some(0));
             assert_eq!(app.settings_page, 0);
             assert!(app.settings_focus.is_focused(window));
-            let search = app.settings_search_focus_handle().expect("search handle");
-            assert!(!search.is_focused(window));
         });
-        assert!(
-            shell.cx.debug_bounds("v1-settings-nav-focus").is_some(),
-            "the page list shows a keyboard focus ring"
-        );
-
-        // Next page, then back and out to the search box.
         shell.cx.simulate_keystrokes("tab");
         draw_settings(&mut shell);
         shell.cx.update(|_, cx| {
@@ -17920,62 +17961,120 @@ mod session_pane_zoom_tests {
             assert_eq!(app.settings_nav, None);
             assert!(
                 app.settings_search_focus_handle()
-                    .unwrap()
+                    .expect("search handle")
                     .is_focused(window)
             );
         });
-        assert!(shell.cx.debug_bounds("v1-settings-nav-focus").is_none());
 
-        // Search -> page 1 ("终端"), Enter enters its content.
-        shell.cx.simulate_keystrokes("tab");
+        // An empty search box also goes to the sidebar with Left.
+        shell.cx.simulate_keystrokes("left");
         draw_settings(&mut shell);
-        shell.cx.simulate_keystrokes("tab");
+        shell.cx.update(|window, cx| {
+            let app = shell.app.read(cx);
+            assert_eq!(app.settings_nav, Some(0));
+            assert_eq!(app.settings_page, 0);
+            assert!(app.settings_focus.is_focused(window));
+        });
+
+        // Up/Down select pages in the sidebar; Right enters page content.
+        shell.cx.simulate_keystrokes("down");
         draw_settings(&mut shell);
-        shell.cx.simulate_keystrokes("enter");
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            assert_eq!(app.settings_nav, Some(1));
+            assert_eq!(app.settings_page, 1);
+        });
+        shell.cx.simulate_keystrokes("up");
         draw_settings(&mut shell);
-        let first_control = shell.cx.update(|window, cx| {
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            assert_eq!(app.settings_nav, Some(0));
+            assert_eq!(app.settings_page, 0);
+        });
+        shell.cx.simulate_keystrokes("down");
+        draw_settings(&mut shell);
+        shell.cx.simulate_keystrokes("right");
+        draw_settings(&mut shell);
+        let page_one_first = shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
             assert_eq!(app.settings_nav, None);
-            let first = app.settings_first_control.clone().expect("first control");
-            assert!(first.is_focused(window));
-            assert!(!app.settings_focus.is_focused(window));
-            first
+            assert_eq!(app.settings_page, 1);
+            assert!(app.settings_content_focused(window, cx));
+            window.focused(cx).expect("first page control")
         });
-        assert!(shell.cx.debug_bounds("v1-settings-nav-focus").is_none());
 
-        // Tab walks the page controls; Shift-Tab at the first control returns
-        // to the sidebar on the page now shown.
+        // Tab and Up/Down both move through the page controls in order.
         shell.cx.simulate_keystrokes("tab");
         draw_settings(&mut shell);
-        let second_control = shell.cx.update(|window, cx| {
-            let focused = window.focused(cx).expect("focused control");
-            assert_ne!(focused, first_control);
-            assert!(!shell.app.read(cx).settings_focus.is_focused(window));
+        let tabbed_control = shell.cx.update(|window, cx| {
+            let app = shell.app.read(cx);
+            assert!(app.settings_content_focused(window, cx));
+            let focused = window.focused(cx).expect("second page control");
+            assert_ne!(focused, page_one_first);
             focused
         });
         shell.cx.simulate_keystrokes("shift-tab");
         draw_settings(&mut shell);
         shell.cx.update(|window, cx| {
-            let app = shell.app.read(cx);
-            assert_eq!(window.focused(cx), Some(first_control.clone()));
-            assert_eq!(app.settings_nav, None);
+            assert_eq!(window.focused(cx), Some(page_one_first.clone()));
         });
-        shell.cx.simulate_keystrokes("shift-tab");
+        shell.cx.simulate_keystrokes("down");
+        draw_settings(&mut shell);
+        shell.cx.update(|window, cx| {
+            assert_eq!(window.focused(cx), Some(tabbed_control.clone()));
+        });
+        shell.cx.simulate_keystrokes("up");
+        draw_settings(&mut shell);
+        shell.cx.update(|window, cx| {
+            assert_eq!(window.focused(cx), Some(page_one_first.clone()));
+        });
+        shell.cx.simulate_keystrokes("up");
+        draw_settings(&mut shell);
+        shell.cx.update(|window, cx| {
+            assert_eq!(window.focused(cx), Some(page_one_first.clone()));
+        });
+
+        // Left returns to the sidebar; Enter opens the selected page again.
+        shell.cx.simulate_keystrokes("left");
         draw_settings(&mut shell);
         shell.cx.update(|window, cx| {
             let app = shell.app.read(cx);
             assert_eq!(app.settings_nav, Some(1));
-            assert_eq!(app.settings_page, 1);
             assert!(app.settings_focus.is_focused(window));
-            assert_eq!(window.focused(cx), Some(app.settings_focus.clone()));
         });
-        assert!(shell.cx.debug_bounds("v1-settings-nav-focus").is_some());
-        assert!(second_control != first_control);
+        shell.cx.simulate_keystrokes("enter");
+        draw_settings(&mut shell);
+        shell.cx.update(|window, cx| {
+            let app = shell.app.read(cx);
+            assert_eq!(app.settings_nav, None);
+            assert!(app.settings_content_focused(window, cx));
+        });
 
-        // Mouse selection still changes pages and clears keyboard nav state.
+        // Tab past the last page enters that page's content.
         shell.cx.simulate_keystrokes("ctrl-1");
         draw_settings(&mut shell);
         shell.cx.simulate_keystrokes("tab");
+        draw_settings(&mut shell);
+        shell.cx.simulate_keystrokes("end");
+        draw_settings(&mut shell);
+        shell.cx.update(|_, cx| {
+            assert_eq!(
+                shell.app.read(cx).settings_nav,
+                Some(crate::app::SETTINGS_PAGE_COUNT - 1)
+            );
+        });
+        shell.cx.simulate_keystrokes("tab");
+        draw_settings(&mut shell);
+        shell.cx.update(|window, cx| {
+            let app = shell.app.read(cx);
+            assert_eq!(app.settings_nav, None);
+            assert!(app.settings_content_focused(window, cx));
+        });
+
+        // Mouse selection still switches pages and leaves keyboard nav.
+        shell.cx.simulate_keystrokes("ctrl-1");
+        draw_settings(&mut shell);
+        shell.cx.simulate_keystrokes("left");
         draw_settings(&mut shell);
         shell.cx.update(|_, cx| {
             assert_eq!(shell.app.read(cx).settings_nav, Some(0));
@@ -18002,7 +18101,6 @@ mod session_pane_zoom_tests {
             assert_eq!(app.settings_nav, None);
             assert!(app.settings_open);
         });
-        assert!(shell.cx.debug_bounds("v1-settings-nav-focus").is_none());
 
         // A filtered search sends Tab to the matching content, not the list.
         shell.cx.simulate_keystrokes("ctrl-1");
@@ -18017,7 +18115,101 @@ mod session_pane_zoom_tests {
                 app.settings_nav, None,
                 "a filtered search tab goes to the matching content, not the page list"
             );
-            assert!(!app.settings_focus.is_focused(window));
+            assert!(app.settings_content_focused(window, cx));
+        });
+
+        // Enter reaches the selected control: the first Appearance control is
+        // a dropdown, so Enter opens its popup instead of moving selection.
+        shell.cx.simulate_keystrokes("ctrl-1");
+        draw_settings(&mut shell);
+        shell.cx.simulate_keystrokes("tab");
+        draw_settings(&mut shell);
+        shell.cx.simulate_keystrokes("right");
+        draw_settings(&mut shell);
+        shell.cx.update(|window, cx| {
+            assert!(shell.app.read(cx).settings_content_focused(window, cx));
+        });
+        shell.cx.simulate_keystrokes("enter");
+        draw_settings(&mut shell);
+        shell.cx.update(|window, cx| {
+            let app = shell.app.read(cx);
+            assert!(app.settings_open);
+            assert!(
+                !app.settings_content_focused(window, cx),
+                "Enter on the dropdown moves focus to its popup menu"
+            );
+        });
+        // Arrow keys belong to the open popup menu, not the page list.
+        shell.cx.simulate_keystrokes("down");
+        draw_settings(&mut shell);
+        shell.cx.update(|window, cx| {
+            let app = shell.app.read(cx);
+            assert_eq!(app.settings_nav, None);
+            assert!(!app.settings_content_focused(window, cx));
+        });
+    }
+
+    fn press_settings_key(shell: &mut TestShell<'_>, key: &str) {
+        let os = shell.cx.update(|_, cx| cx.platform_info().os);
+        let keystroke = gpui_kit::Keystroke::parse_with_os(key, os).unwrap();
+        shell.cx.simulate_event(gpui_kit::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        shell.cx.simulate_event(gpui_kit::KeyUpEvent { keystroke });
+        draw_settings(shell);
+    }
+
+    #[gpui_kit::test]
+    fn settings_enter_toggles_focused_switch(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        shell.cx.update(|_, cx| {
+            shell.app.update(cx, |app, _| {
+                app.agents_scanning = true;
+            });
+        });
+        shell.cx.update(|window, cx| {
+            shell
+                .app
+                .update(cx, |app, cx| app.open_settings(window, cx));
+        });
+        draw_settings(&mut shell);
+        // Editor page (index 2): first control is a dropdown, second a switch.
+        shell.cx.simulate_keystrokes("ctrl-3");
+        draw_settings(&mut shell);
+        shell.cx.simulate_keystrokes("left");
+        draw_settings(&mut shell);
+        shell.cx.simulate_keystrokes("right");
+        draw_settings(&mut shell);
+        shell.cx.simulate_keystrokes("down");
+        draw_settings(&mut shell);
+        let focused = shell.cx.update(|window, cx| {
+            let app = shell.app.read(cx);
+            assert_eq!(app.settings_page, 2);
+            assert!(app.settings_content_focused(window, cx));
+            window.focused(cx).expect("switch control")
+        });
+        let before = shell.cx.update(|_, cx| cx.global::<Prefs>().preview_tabs);
+        press_settings_key(&mut shell, "enter");
+        shell.cx.update(|window, cx| {
+            let app = shell.app.read(cx);
+            assert_eq!(
+                window.focused(cx),
+                Some(focused.clone()),
+                "Enter keeps focus on the switch"
+            );
+            assert_eq!(
+                cx.global::<Prefs>().preview_tabs,
+                !before,
+                "Enter toggles the focused switch like a click"
+            );
+            assert!(app.settings_open);
+        });
+        // Toggle back so the shared prefs file keeps its original value.
+        press_settings_key(&mut shell, "enter");
+        shell.cx.update(|_, cx| {
+            assert_eq!(cx.global::<Prefs>().preview_tabs, before);
         });
     }
 
@@ -20143,23 +20335,18 @@ impl DeckApp {
     }
 
     fn settings_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav_active = self.settings_nav.is_some();
-        let ring_color = cx.theme().primary;
-        let ring_radius = cx.theme().radius;
         v_flex()
             .id("v1-settings-card")
             .debug_selector(|| "v1-settings-card".into())
+            .key_context("SettingsCard")
             .track_focus(&self.settings_focus)
             .occlude()
-            .relative()
             .w_full()
             .h(px(600.0))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
-                    let changed = this.settings_nav.take().is_some()
-                        | this.settings_first_control.take().is_some();
-                    if changed {
+                    if this.settings_nav.take().is_some() {
                         cx.notify();
                     }
                 }),
@@ -20176,21 +20363,6 @@ impl DeckApp {
                 self.update_download.clone(),
                 self.terminal_title_button_editor.clone(),
             ))
-            .when(nav_active, |this| {
-                this.child(
-                    div()
-                        .id("v1-settings-nav-focus")
-                        .debug_selector(|| "v1-settings-nav-focus".into())
-                        .absolute()
-                        .top(px(2.0))
-                        .bottom(px(2.0))
-                        .left(px(2.0))
-                        .w(px(SETTINGS_SIDEBAR_WIDTH - 4.0))
-                        .border_2()
-                        .border_color(ring_color)
-                        .rounded(ring_radius),
-                )
-            })
     }
 
     /// The gpui-kit command palette: `CommandState` owns the query field,
@@ -21007,8 +21179,6 @@ fn auto_save_options() -> Vec<(SharedString, SharedString)> {
 
 /// Settings pages in sidebar order; Ctrl+1..8 jump to them.
 const SETTINGS_PAGE_COUNT: usize = 8;
-/// Fixed sidebar width; the focus ring drawn around the page list follows it.
-const SETTINGS_SIDEBAR_WIDTH: f32 = 250.0;
 
 /// Where the mounted Settings generation should put keyboard focus.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21135,8 +21305,6 @@ fn settings_view(
     let update_app = app.clone();
 
     Settings::new(SharedString::from(format!("v1-settings-{generation}")))
-        .sidebar_width(px(SETTINGS_SIDEBAR_WIDTH))
-        .sidebar_size_range(px(SETTINGS_SIDEBAR_WIDTH)..px(SETTINGS_SIDEBAR_WIDTH))
         .default_selected_index(SelectIndex {
             page_ix: page.min(SETTINGS_PAGE_COUNT - 1),
             group_ix: None,

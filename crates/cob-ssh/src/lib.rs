@@ -73,8 +73,7 @@ const LINK_CHANNEL_TIMEOUT: Duration = Duration::from_secs(3);
 /// their own transports instead of sharing one.
 const SHELLS_PER_TRANSPORT: usize = 1;
 const _: () = assert!(
-    SHELLS_PER_TRANSPORT + SFTP_CHANNEL_BUDGET + RESERVED_CONTROL_CHANNELS
-        <= TOTAL_CHANNEL_BUDGET
+    SHELLS_PER_TRANSPORT + SFTP_CHANNEL_BUDGET + RESERVED_CONTROL_CHANNELS <= TOTAL_CHANNEL_BUDGET
 );
 /// Default upper bound on authenticated transports in one pool. With one
 /// shell per transport this leaves room for 128 terminals; transports are
