@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use cob_fs::{FileDownload, FileUpload, LocalFs};
 use cob_server_protocol::{
-    DownloadBeginParams, DownloadBeginResult, DownloadChunkParams, FileChunk, FileWriteResult,
-    MAX_FILE_CHUNK_BYTES, MAX_UPLOAD_BYTES, UploadBeginParams, UploadBeginResult,
+    DownloadBeginParams, DownloadBeginResult, DownloadChunkParams, DownloadStatusResult, FileChunk,
+    FileWriteResult, MAX_FILE_CHUNK_BYTES, MAX_UPLOAD_BYTES, UploadBeginParams, UploadBeginResult,
     UploadChunkParams, UploadProgress, UploadStatusResult, decode_file_bytes, encode_file_bytes,
 };
 
@@ -63,16 +63,49 @@ pub(crate) struct Transfers {
     next_id: u64,
 }
 
+/// Upload and download sessions removed because they exceeded the idle timeout.
+#[derive(Default)]
+pub(crate) struct ExpiredTransfers {
+    pub uploads: Vec<(String, UploadSession)>,
+    pub downloads: Vec<(String, DownloadSession)>,
+}
+
+impl ExpiredTransfers {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.uploads.is_empty() && self.downloads.is_empty()
+    }
+}
+
 impl Transfers {
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn cleanup_expired(&mut self, now: Instant) {
-        self.uploads
-            .retain(|_, session| now.duration_since(session.last_used) < TRANSFER_IDLE_TIMEOUT);
-        self.downloads
-            .retain(|_, session| now.duration_since(session.last_used) < TRANSFER_IDLE_TIMEOUT);
+    /// Remove sessions idle for at least `idle_timeout` and return them so the
+    /// caller can publish their cancellation events after releasing the lock.
+    pub(crate) fn cleanup_expired(
+        &mut self,
+        now: Instant,
+        idle_timeout: Duration,
+    ) -> ExpiredTransfers {
+        let mut expired = ExpiredTransfers::default();
+        let uploads = std::mem::take(&mut self.uploads);
+        for (id, session) in uploads {
+            if now.saturating_duration_since(session.last_used) >= idle_timeout {
+                expired.uploads.push((id, session));
+            } else {
+                self.uploads.insert(id, session);
+            }
+        }
+        let downloads = std::mem::take(&mut self.downloads);
+        for (id, session) in downloads {
+            if now.saturating_duration_since(session.last_used) >= idle_timeout {
+                expired.downloads.push((id, session));
+            } else {
+                self.downloads.insert(id, session);
+            }
+        }
+        expired
     }
 
     pub(crate) fn remove_workspace(&mut self, workspace_id: &str) {
@@ -277,6 +310,21 @@ pub(crate) fn begin_download(
         transferred: 0,
     };
     Ok((session, result))
+}
+
+pub(crate) fn download_status(
+    session: &mut DownloadSession,
+    download_id: &str,
+) -> DownloadStatusResult {
+    session.last_used = Instant::now();
+    DownloadStatusResult {
+        download_id: download_id.to_string(),
+        workspace_id: session.workspace_id.clone(),
+        path: session.path().to_string(),
+        transferred: session.transferred(),
+        size: session.size(),
+        chunk_size: MAX_FILE_CHUNK_BYTES as u32,
+    }
 }
 
 pub(crate) fn download_chunk(

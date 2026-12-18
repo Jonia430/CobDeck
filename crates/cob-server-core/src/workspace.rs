@@ -15,25 +15,26 @@ use cob_fs::LocalFs;
 use cob_server_protocol::{
     CloseWorkspaceParams, CloseWorkspaceResult, CreateFileParams, DeleteFileParams,
     DownloadBeginParams, DownloadCancelParams, DownloadChunkParams, DownloadEventState,
-    DownloadFinishParams, DownloadProgressEvent, ErrorCode, EventsSinceParams, EventsSinceResult,
-    FilePathParams as FilePathParamsAlias, FilesChangedPayload, FilesFindParams, FilesSearchParams,
-    GitBranchDeleteParams, GitBranchParams, GitBranchesParams, GitChangedPayload, GitCommitParams,
-    GitDiffParams, GitDiscardParams, GitLogParams, GitPathsParams, GitPushParams, GitShowParams,
-    GitStatusParams, GitStatusResult, ListFilesParams, ListWorkspacesResult, METHOD_EVENTS_SINCE,
-    METHOD_FILES_COPY, METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_DOWNLOAD_BEGIN,
+    DownloadFinishParams, DownloadProgressEvent, DownloadStatusParams, ErrorCode,
+    EventsSinceParams, EventsSinceResult, FilePathParams as FilePathParamsAlias,
+    FilesChangedPayload, FilesFindParams, FilesSearchParams, GitBranchDeleteParams,
+    GitBranchParams, GitBranchesParams, GitChangedPayload, GitCommitParams, GitDiffParams,
+    GitDiscardParams, GitLogParams, GitPathsParams, GitPushParams, GitShowParams, GitStatusParams,
+    GitStatusResult, ListFilesParams, ListWorkspacesResult, METHOD_EVENTS_SINCE, METHOD_FILES_COPY,
+    METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_DOWNLOAD_BEGIN,
     METHOD_FILES_DOWNLOAD_CANCEL, METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH,
-    METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_READ_BYTES,
-    METHOD_FILES_RENAME, METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_UPLOAD_BEGIN,
-    METHOD_FILES_UPLOAD_CANCEL, METHOD_FILES_UPLOAD_CHUNK, METHOD_FILES_UPLOAD_FINISH,
-    METHOD_FILES_UPLOAD_STATUS, METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE,
-    METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT,
-    METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW,
-    METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE,
-    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, OperationResult,
-    ProtocolError, TOPIC_FILES_CHANGED, TOPIC_FILES_DOWNLOAD_PROGRESS, TOPIC_FILES_UPLOAD_PROGRESS,
-    TOPIC_GIT_CHANGED, TransferFileParams, UploadBeginParams, UploadCancelParams,
-    UploadChunkParams, UploadEventState, UploadFinishParams, UploadProgressEvent,
-    UploadStatusParams, WorkspaceInfo, WriteFileParams,
+    METHOD_FILES_DOWNLOAD_STATUS, METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ,
+    METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_SEARCH, METHOD_FILES_STAT,
+    METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL, METHOD_FILES_UPLOAD_CHUNK,
+    METHOD_FILES_UPLOAD_FINISH, METHOD_FILES_UPLOAD_STATUS, METHOD_FILES_WRITE,
+    METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH,
+    METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG,
+    METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE,
+    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams,
+    OperationResult, ProtocolError, TOPIC_FILES_CHANGED, TOPIC_FILES_DOWNLOAD_PROGRESS,
+    TOPIC_FILES_UPLOAD_PROGRESS, TOPIC_GIT_CHANGED, TransferFileParams, UploadBeginParams,
+    UploadCancelParams, UploadChunkParams, UploadEventState, UploadFinishParams,
+    UploadProgressEvent, UploadStatusParams, WorkspaceInfo, WriteFileParams,
 };
 use notify::{RecursiveMode, Watcher};
 use serde::Serialize;
@@ -116,6 +117,7 @@ pub struct Core {
     idempotency: Mutex<IdempotencyCache>,
     upload_progress_interval: Duration,
     download_progress_interval: Duration,
+    transfer_idle_timeout: Duration,
 }
 
 #[derive(Default)]
@@ -369,6 +371,7 @@ impl Core {
             idempotency: Mutex::new(IdempotencyCache::default()),
             upload_progress_interval: UPLOAD_PROGRESS_EVENT_INTERVAL,
             download_progress_interval: DOWNLOAD_PROGRESS_EVENT_INTERVAL,
+            transfer_idle_timeout: transfer::TRANSFER_IDLE_TIMEOUT,
         }
     }
 
@@ -381,6 +384,13 @@ impl Core {
     /// Override the minimum interval between download `progress` events.
     pub fn with_download_progress_interval(mut self, interval: Duration) -> Self {
         self.download_progress_interval = interval;
+        self
+    }
+
+    /// Override the idle time after which an unused upload or download session
+    /// is discarded and its `cancelled` event is published.
+    pub fn with_transfer_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.transfer_idle_timeout = timeout;
         self
     }
 
@@ -650,6 +660,7 @@ impl Core {
             METHOD_FILES_UPLOAD_CANCEL => self.upload_cancel(params),
             METHOD_FILES_DOWNLOAD_BEGIN => self.download_begin(parse_params(params)?),
             METHOD_FILES_DOWNLOAD_CHUNK => self.download_chunk(params),
+            METHOD_FILES_DOWNLOAD_STATUS => self.download_status(params),
             METHOD_FILES_DOWNLOAD_FINISH => self.download_finish(params),
             METHOD_FILES_DOWNLOAD_CANCEL => self.download_cancel(params),
             METHOD_GIT_STATUS => {
@@ -785,8 +796,8 @@ impl Core {
         let workspace = self
             .workspace(&params.workspace_id)
             .map_err(ProtocolError::from)?;
+        self.cleanup_expired_transfers();
         let mut transfers = self.lock_transfers();
-        transfers.cleanup_expired(Instant::now());
         if transfers.is_full() {
             return Err(CoreError::new(ErrorCode::TooLarge, "too many open file transfers").into());
         }
@@ -810,9 +821,9 @@ impl Core {
 
     fn upload_chunk(&self, params: &Value) -> Result<Value, ProtocolError> {
         let params: UploadChunkParams = parse_params(params)?;
+        self.cleanup_expired_transfers();
         let (event, result) = {
             let mut transfers = self.lock_transfers();
-            transfers.cleanup_expired(Instant::now());
             let Some(session) = transfers.upload_mut(&params.upload_id) else {
                 return Err(not_found_transfer("upload", &params.upload_id).into());
             };
@@ -845,8 +856,8 @@ impl Core {
 
     fn upload_status(&self, params: &Value) -> Result<Value, ProtocolError> {
         let params: UploadStatusParams = parse_params(params)?;
+        self.cleanup_expired_transfers();
         let mut transfers = self.lock_transfers();
-        transfers.cleanup_expired(Instant::now());
         let Some(session) = transfers.upload_mut(&params.upload_id) else {
             return Err(not_found_transfer("upload", &params.upload_id).into());
         };
@@ -856,9 +867,9 @@ impl Core {
 
     fn upload_finish(&self, params: &Value) -> Result<Value, ProtocolError> {
         let params: UploadFinishParams = parse_params(params)?;
+        self.cleanup_expired_transfers();
         let session = {
             let mut transfers = self.lock_transfers();
-            transfers.cleanup_expired(Instant::now());
             let Some(open) = transfers.upload_mut(&params.upload_id) else {
                 return Err(not_found_transfer("upload", &params.upload_id).into());
             };
@@ -895,9 +906,9 @@ impl Core {
 
     fn upload_cancel(&self, params: &Value) -> Result<Value, ProtocolError> {
         let params: UploadCancelParams = parse_params(params)?;
+        self.cleanup_expired_transfers();
         let cancelled = {
             let mut transfers = self.lock_transfers();
-            transfers.cleanup_expired(Instant::now());
             transfers.cancel_upload(&params.upload_id)
         };
         if let Some(session) = cancelled {
@@ -943,8 +954,8 @@ impl Core {
         let workspace = self
             .workspace(&params.workspace_id)
             .map_err(ProtocolError::from)?;
+        self.cleanup_expired_transfers();
         let mut transfers = self.lock_transfers();
-        transfers.cleanup_expired(Instant::now());
         if transfers.is_full() {
             return Err(CoreError::new(ErrorCode::TooLarge, "too many open file transfers").into());
         }
@@ -968,9 +979,9 @@ impl Core {
 
     fn download_chunk(&self, params: &Value) -> Result<Value, ProtocolError> {
         let params: DownloadChunkParams = parse_params(params)?;
+        self.cleanup_expired_transfers();
         let (event, result) = {
             let mut transfers = self.lock_transfers();
-            transfers.cleanup_expired(Instant::now());
             let Some(session) = transfers.download_mut(&params.download_id) else {
                 return Err(not_found_transfer("download", &params.download_id).into());
             };
@@ -1001,11 +1012,22 @@ impl Core {
         to_value(&result)
     }
 
+    fn download_status(&self, params: &Value) -> Result<Value, ProtocolError> {
+        let params: DownloadStatusParams = parse_params(params)?;
+        self.cleanup_expired_transfers();
+        let mut transfers = self.lock_transfers();
+        let Some(session) = transfers.download_mut(&params.download_id) else {
+            return Err(not_found_transfer("download", &params.download_id).into());
+        };
+        let result = transfer::download_status(session, &params.download_id);
+        to_value(&result)
+    }
+
     fn download_finish(&self, params: &Value) -> Result<Value, ProtocolError> {
         let params: DownloadFinishParams = parse_params(params)?;
+        self.cleanup_expired_transfers();
         let session = {
             let mut transfers = self.lock_transfers();
-            transfers.cleanup_expired(Instant::now());
             transfers.take_download(&params.download_id)
         }
         .ok_or_else(|| not_found_transfer("download", &params.download_id))?;
@@ -1024,9 +1046,9 @@ impl Core {
 
     fn download_cancel(&self, params: &Value) -> Result<Value, ProtocolError> {
         let params: DownloadCancelParams = parse_params(params)?;
+        self.cleanup_expired_transfers();
         let cancelled = {
             let mut transfers = self.lock_transfers();
-            transfers.cleanup_expired(Instant::now());
             transfers.take_download(&params.download_id)
         };
         if let Some(session) = cancelled {
@@ -1042,6 +1064,50 @@ impl Core {
             self.publish_download_event(&event);
         }
         to_value(&OperationResult::ok())
+    }
+
+    /// Discard idle transfer sessions and publish a `cancelled` event for each
+    /// expired session whose workspace is still open. Sessions are removed
+    /// under the transfers lock before events are published, so a session can
+    /// emit at most one terminal event even when cleanup runs concurrently.
+    fn cleanup_expired_transfers(&self) {
+        let expired = {
+            let mut transfers = self.lock_transfers();
+            transfers.cleanup_expired(Instant::now(), self.transfer_idle_timeout)
+        };
+        if expired.is_empty() {
+            return;
+        }
+        let upload_events: Vec<UploadProgressEvent> = expired
+            .uploads
+            .into_iter()
+            .map(|(upload_id, session)| UploadProgressEvent {
+                workspace_id: session.workspace_id.clone(),
+                upload_id,
+                path: session.upload.path().to_string(),
+                state: UploadEventState::Cancelled,
+                received: session.upload.received(),
+                size: session.upload.declared_size(),
+            })
+            .collect();
+        let download_events: Vec<DownloadProgressEvent> = expired
+            .downloads
+            .into_iter()
+            .map(|(download_id, session)| DownloadProgressEvent {
+                workspace_id: session.workspace_id.clone(),
+                download_id,
+                path: session.path().to_string(),
+                state: DownloadEventState::Cancelled,
+                transferred: session.transferred(),
+                size: session.size(),
+            })
+            .collect();
+        for event in &upload_events {
+            self.publish_upload_event(event);
+        }
+        for event in &download_events {
+            self.publish_download_event(event);
+        }
     }
 
     fn lock_transfers(&self) -> std::sync::MutexGuard<'_, transfer::Transfers> {
@@ -3579,6 +3645,318 @@ mod tests {
         assert!(log.iter().any(|record| {
             transfer_event_identity(&record.topic, &record.payload) == Some(("progress", "d-new"))
         }));
+    }
+
+    #[test]
+    fn download_status_reports_progress_and_refreshes_idle_timer() {
+        use cob_server_protocol::{
+            DownloadBeginResult, DownloadStatusResult, FileChunk, MAX_FILE_CHUNK_BYTES,
+            OperationResult, decode_file_bytes,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("status.bin"), b"0123456789").unwrap();
+        let core = Core::new()
+            .with_download_progress_interval(Duration::ZERO)
+            .with_transfer_idle_timeout(Duration::from_secs(30));
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let stream = core.event_stream();
+
+        let begin: DownloadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_BEGIN,
+                &serde_json::json!({ "workspace_id": info.id, "path": "status.bin" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        drain_download_events(&stream);
+
+        let chunk: FileChunk = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": begin.download_id,
+                    "offset": 0,
+                    "length": 4
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decode_file_bytes(&chunk.data).unwrap(), b"0123");
+        drain_download_events(&stream);
+
+        // Make the session look 20s idle (still inside the 30s timeout): the
+        // status call must succeed and refresh `last_used` instead of expiring.
+        let stale = Instant::now()
+            .checked_sub(Duration::from_secs(20))
+            .expect("system uptime covers the test idle offset");
+        {
+            let mut transfers = core.lock_transfers();
+            transfers
+                .download_mut(&begin.download_id)
+                .unwrap()
+                .last_used = stale;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+
+        let status: DownloadStatusResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_STATUS,
+                &serde_json::json!({ "download_id": begin.download_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status.download_id, begin.download_id);
+        assert_eq!(status.workspace_id, info.id);
+        assert_eq!(status.path, "status.bin");
+        assert_eq!(status.transferred, 4);
+        assert_eq!(status.size, 10);
+        assert_eq!(status.chunk_size, MAX_FILE_CHUNK_BYTES as u32);
+
+        let refreshed = {
+            let mut transfers = core.lock_transfers();
+            transfers
+                .download_mut(&begin.download_id)
+                .unwrap()
+                .last_used
+        };
+        assert!(refreshed > stale);
+        assert!(drain_download_events(&stream).is_empty());
+
+        let unknown = core
+            .call(
+                METHOD_FILES_DOWNLOAD_STATUS,
+                &serde_json::json!({ "download_id": "download-missing" }),
+            )
+            .unwrap_err();
+        assert_eq!(unknown.code, ErrorCode::NotFound);
+
+        let _: FileChunk = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": begin.download_id,
+                    "offset": 4,
+                    "length": 6
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let status: DownloadStatusResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_STATUS,
+                &serde_json::json!({ "download_id": begin.download_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status.transferred, 10);
+
+        let finished: OperationResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_FINISH,
+                &serde_json::json!({ "download_id": begin.download_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(finished.ok);
+        drain_download_events(&stream);
+        let gone = core
+            .call(
+                METHOD_FILES_DOWNLOAD_STATUS,
+                &serde_json::json!({ "download_id": begin.download_id }),
+            )
+            .unwrap_err();
+        assert_eq!(gone.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn idle_transfer_cleanup_publishes_cancel_events_once() {
+        use cob_server_protocol::{
+            DownloadBeginResult, FileChunk, UploadBeginResult, UploadProgress, decode_file_bytes,
+            encode_file_bytes,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("idle-down.bin"), b"0123456789").unwrap();
+        let core = Core::new()
+            .with_upload_progress_interval(Duration::ZERO)
+            .with_download_progress_interval(Duration::ZERO)
+            .with_transfer_idle_timeout(Duration::from_secs(30));
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let upload_stream = core.event_stream();
+        let download_stream = core.event_stream();
+
+        let upload_begin: UploadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_BEGIN,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "path": "idle-up.bin",
+                    "size": 9
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let upload_chunk: UploadProgress = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": upload_begin.upload_id,
+                    "offset": 0,
+                    "data": encode_file_bytes(b"abcd")
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(upload_chunk.received, 4);
+
+        let download_begin: DownloadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_BEGIN,
+                &serde_json::json!({ "workspace_id": info.id, "path": "idle-down.bin" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let download_chunk: FileChunk = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": download_begin.download_id,
+                    "offset": 0,
+                    "length": 4
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decode_file_bytes(&download_chunk.data).unwrap(), b"0123");
+        assert_eq!(drain_upload_events(&upload_stream).len(), 2);
+        assert_eq!(drain_download_events(&download_stream).len(), 2);
+
+        // Backdate both sessions past the idle timeout; the next transfer call
+        // expires them and publishes one cancelled event per session.
+        let stale = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("system uptime covers the test idle offset");
+        {
+            let mut transfers = core.lock_transfers();
+            transfers
+                .upload_mut(&upload_begin.upload_id)
+                .unwrap()
+                .last_used = stale;
+            transfers
+                .download_mut(&download_begin.download_id)
+                .unwrap()
+                .last_used = stale;
+        }
+        let expired = core
+            .call(
+                METHOD_FILES_UPLOAD_STATUS,
+                &serde_json::json!({ "upload_id": upload_begin.upload_id }),
+            )
+            .unwrap_err();
+        assert_eq!(expired.code, ErrorCode::NotFound);
+        assert_eq!(
+            drain_upload_events(&upload_stream),
+            vec![UploadProgressEvent {
+                workspace_id: info.id.clone(),
+                upload_id: upload_begin.upload_id.clone(),
+                path: "idle-up.bin".into(),
+                state: UploadEventState::Cancelled,
+                received: 4,
+                size: Some(9),
+            }]
+        );
+        assert_eq!(
+            drain_download_events(&download_stream),
+            vec![DownloadProgressEvent {
+                workspace_id: info.id.clone(),
+                download_id: download_begin.download_id.clone(),
+                path: "idle-down.bin".into(),
+                state: DownloadEventState::Cancelled,
+                transferred: 4,
+                size: 10,
+            }]
+        );
+
+        // Later cleanup passes see no session left and emit nothing.
+        let missing = core
+            .call(
+                METHOD_FILES_DOWNLOAD_STATUS,
+                &serde_json::json!({ "download_id": download_begin.download_id }),
+            )
+            .unwrap_err();
+        assert_eq!(missing.code, ErrorCode::NotFound);
+        assert!(drain_upload_events(&upload_stream).is_empty());
+        assert!(drain_download_events(&download_stream).is_empty());
+
+        // Closing a workspace drops its open transfer sessions without events.
+        let upload_begin: UploadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_BEGIN,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "path": "closing-up.bin",
+                    "size": 4
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let _: UploadProgress = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": upload_begin.upload_id,
+                    "offset": 0,
+                    "data": encode_file_bytes(b"abcd")
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let download_begin: DownloadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_BEGIN,
+                &serde_json::json!({ "workspace_id": info.id, "path": "idle-down.bin" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let _: FileChunk = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": download_begin.download_id,
+                    "offset": 0,
+                    "length": 4
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(drain_upload_events(&upload_stream).len(), 2);
+        assert_eq!(drain_download_events(&download_stream).len(), 2);
+
+        assert!(core.close_workspace(&info.id));
+        let missing = core
+            .call(
+                METHOD_FILES_UPLOAD_STATUS,
+                &serde_json::json!({ "upload_id": upload_begin.upload_id }),
+            )
+            .unwrap_err();
+        assert_eq!(missing.code, ErrorCode::NotFound);
+        assert!(drain_upload_events(&upload_stream).is_empty());
+        assert!(drain_download_events(&download_stream).is_empty());
     }
 
     #[test]

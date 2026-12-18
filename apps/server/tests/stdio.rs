@@ -7,22 +7,23 @@ use cob_server_client::{ClientError, ClientIdentity, connect_command};
 use cob_server_protocol::{
     CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH,
     CAPABILITY_SEARCH, CAPABILITY_WORKSPACE, ClientMessage, CreateFileParams, CreateKind,
-    DeleteFileParams, DownloadBeginParams, DownloadEventState, DownloadProgressEvent, ErrorCode,
-    EventsSinceParams, EventsSinceResult, FilePathParams, FilesChangedPayload, FilesFindParams,
-    FilesFindResult, FilesSearchParams, FilesSearchResult, GitBranchDeleteParams, GitBranchParams,
-    GitCommitParams, GitCommitResult, GitDiscardParams, GitPathsParams, GitPushParams,
-    GitShowParams, GitShowResult, ListFilesParams, METHOD_FILES_COPY, METHOD_FILES_CREATE,
-    METHOD_FILES_DELETE, METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ,
-    METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_SEARCH, METHOD_FILES_STAT,
-    METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE,
-    METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
-    METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE,
-    METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, PROTOCOL_VERSION, PlatformInfo,
-    SearchOptionsParams, ServerInfo, ServerMessage, TOPIC_FILES_CHANGED,
-    TOPIC_FILES_DOWNLOAD_PROGRESS, TOPIC_FILES_UPLOAD_PROGRESS, TOPIC_GIT_CHANGED,
-    TransferFileParams, UploadBeginParams, UploadEventState, UploadProgressEvent,
-    UploadStatusResult, WorkspaceInfo, WriteFileParams, decode, decode_file_bytes, encode,
+    DeleteFileParams, DownloadBeginParams, DownloadEventState, DownloadProgressEvent,
+    DownloadStatusResult, ErrorCode, EventsSinceParams, EventsSinceResult, FilePathParams,
+    FilesChangedPayload, FilesFindParams, FilesFindResult, FilesSearchParams, FilesSearchResult,
+    GitBranchDeleteParams, GitBranchParams, GitCommitParams, GitCommitResult, GitDiscardParams,
+    GitPathsParams, GitPushParams, GitShowParams, GitShowResult, ListFilesParams,
+    MAX_FILE_CHUNK_BYTES, METHOD_FILES_COPY, METHOD_FILES_CREATE, METHOD_FILES_DELETE,
+    METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_READ_BYTES,
+    METHOD_FILES_RENAME, METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_WRITE,
+    METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH,
+    METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG,
+    METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE,
+    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams,
+    PROTOCOL_VERSION, PlatformInfo, SearchOptionsParams, ServerInfo, ServerMessage,
+    TOPIC_FILES_CHANGED, TOPIC_FILES_DOWNLOAD_PROGRESS, TOPIC_FILES_UPLOAD_PROGRESS,
+    TOPIC_GIT_CHANGED, TransferFileParams, UploadBeginParams, UploadEventState,
+    UploadProgressEvent, UploadStatusResult, WorkspaceInfo, WriteFileParams, decode,
+    decode_file_bytes, encode,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -756,6 +757,77 @@ async fn download_progress_and_cancel_events_over_stdio() {
             DownloadEventState::Completed,
         ]
     );
+
+    connection.client.close().await;
+    assert!(wait_exit(&mut connection.child).await.success());
+}
+
+#[tokio::test]
+async fn download_status_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let payload = b"download status payload";
+    std::fs::write(workspace.join("status.bin"), payload).unwrap();
+    let state_dir = dir.path().join(".cobdeck");
+    let mut connection = connect_command(
+        &mut server_command(&state_dir, 2000),
+        ClientIdentity::default(),
+    )
+    .await
+    .expect("handshake");
+    let client = &connection.client;
+    let info: WorkspaceInfo = client
+        .request_typed(
+            METHOD_WORKSPACE_OPEN,
+            &OpenWorkspaceParams {
+                root: workspace.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let begin = client
+        .download_begin(&DownloadBeginParams {
+            workspace_id: info.id.clone(),
+            path: "status.bin".into(),
+        })
+        .await
+        .unwrap();
+    let first = client
+        .download_chunk(&begin.download_id, 0, 5)
+        .await
+        .unwrap();
+    assert_eq!(decode_file_bytes(&first.data).unwrap(), b"downl");
+
+    let status: DownloadStatusResult = client.download_status(&begin.download_id).await.unwrap();
+    assert_eq!(status.download_id, begin.download_id);
+    assert_eq!(status.workspace_id, info.id);
+    assert_eq!(status.path, "status.bin");
+    assert_eq!(status.transferred, 5);
+    assert_eq!(status.size, payload.len() as u64);
+    assert_eq!(status.chunk_size, MAX_FILE_CHUNK_BYTES as u32);
+
+    let second = client
+        .download_chunk(&begin.download_id, 5, 4)
+        .await
+        .unwrap();
+    assert_eq!(decode_file_bytes(&second.data).unwrap(), b"oad ");
+    let status = client.download_status(&begin.download_id).await.unwrap();
+    assert_eq!(status.transferred, 9);
+
+    let finished = client.download_finish(&begin.download_id).await.unwrap();
+    assert!(finished.ok);
+    let gone = client.download_status(&begin.download_id).await;
+    match gone {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::NotFound),
+        other => panic!("expected not_found, got {other:?}"),
+    }
+    let unknown = client.download_status("download-missing").await;
+    match unknown {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::NotFound),
+        other => panic!("expected not_found, got {other:?}"),
+    }
 
     connection.client.close().await;
     assert!(wait_exit(&mut connection.child).await.success());

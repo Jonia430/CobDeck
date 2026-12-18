@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前十五个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载 → 文件写操作幂等键 → 有界事件队列/按 topic 取消订阅/重复 Git 事件抑制 → Git 写操作幂等键 → 上传 begin/chunk 幂等与断点续传 → 上传取消/进度事件 → 上传进度事件节流与合并 → 按上传合并事件日志与进度日志配额 → 下载进度/取消事件）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20、§21、§22、§23、§24、§25、§26、§27、§28）。
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前十六个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载 → 文件写操作幂等键 → 有界事件队列/按 topic 取消订阅/重复 Git 事件抑制 → Git 写操作幂等键 → 上传 begin/chunk 幂等与断点续传 → 上传取消/进度事件 → 上传进度事件节流与合并 → 按上传合并事件日志与进度日志配额 → 下载进度/取消事件 → 下载状态查询与空闲传输回收取消事件）已实现**（2026-12-16 记录，2026-12-19 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20、§21、§22、§23、§24、§25、§26、§27、§28、§29）。
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -235,14 +235,14 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ## 10. 下一步与当前待办
 
-> 2026-12-18 第十五阶段后更新。M0 与 M1 前十五个阶段均已实现；具体落地记录见 §11–§28，各阶段限制见对应 `x.3` 小节。当前待办按优先级排列：
+> 2026-12-19 第十六阶段后更新。M0 与 M1 前十六个阶段均已实现；具体落地记录见 §11–§29，各阶段限制见对应 `x.3` 小节。并行任务：T2 下载状态/空闲回收取消已合入（§29）；T1 桌面端 server 适配层（`feat/desktop-server-backend`）与 T3 Git gix 查询（`feat/git-gix-queries`）进行中。当前待办按优先级排列：
 
 1. **桌面端接入 server（M1 收口的关键缺口）**
    - 将 `apps/desktop/src/backend.rs` 及 Files/GIT 面板、diff 从现有 Local/SFTP/remote exec 路径切到 `cob-server-client` + `cobdeck-server`，保证同一能力只有一个权威实现。
    - 远程窗口流程接入 `ensure_server` + `open_stdio_stream`；打包内置各目标平台的 server 二进制（Linux/macOS 目前尚未接入构建）。
    - 迁移期保留旧路径回退，但设置明确的切换与验收顺序。
 2. **传输与事件收尾**
-   - 下载会话补充 `files.download.status` 查询（当前 `transferred`/路径/大小）；评估断线后的范围续传辅助；明确关闭 workspace/空闲回收是否补发 `cancelled`。
+   - 评估断线后的范围续传辅助（基于 `files.download.status` 的 `transferred`/`size`）；传输会话目前仅保存在内存中，服务重启即丢失。
    - 上传/下载的节流间隔与 `TRANSFER_PROGRESS_LOG_LIMIT` 通过 server CLI/配置可调；`download.finish` 是否应强制读完范围待定。
    - 评估其他高频 topic（如 `files.changed`）的日志配额/合并策略，以及事件日志 `started`/终态占用普通容量的隔离方案。
 3. **长操作与 Files 语义**
@@ -896,3 +896,36 @@ Desktop (cobdeck)
 - 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
 - Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。
 - 事件队列满时对不可合并事件直接丢弃新事件并累计滞后计数，暂无其他 topic 的合并/压缩策略。
+> `files.download.status` 与空闲回收 `cancelled` 事件已在 §29 第十六阶段完成；`files.download.finish` 可提前结束部分范围下载仍保留。
+
+## 29. M1 第十六阶段落地记录（2026-12-19）
+
+范围：补齐下载会话的 `files.download.status` 查询，并让空闲回收的传输会话发布取消事件。由并行分支 `feat/download-status-idle-cancel` 实现后合入 `develop`。
+
+### 29.1 新增与调整
+
+- **`cob-server-protocol`**：
+  - 新增方法 `METHOD_FILES_DOWNLOAD_STATUS = "files.download.status"`、`DownloadStatusParams { download_id }` 与 `DownloadStatusResult { download_id, workspace_id, path, transferred, size, chunk_size }`；`transferred` 为该会话累计返回字节数，`size` 为打开时固定的文件大小，`chunk_size` 为 `MAX_FILE_CHUNK_BYTES`。
+- **`cob-server-core`**：
+  - `transfer::download_status` 每次查询刷新 `last_used` 并返回当前快照；未知或已结束的 `download_id` 返回 `not_found`。
+  - `Transfers::cleanup_expired(now, idle_timeout)` 改为返回被移除的 `ExpiredTransfers`（上传/下载会话）；`Core::with_transfer_idle_timeout(Duration)` 覆盖空闲超时（默认仍为 `TRANSFER_IDLE_TIMEOUT = 10 min`）。
+  - 新增统一的 `cleanup_expired_transfers`：在释放 `transfers` 锁后为被回收会话发布 `files.upload.progress` / `files.download.progress` 的 `cancelled` 事件（`state = cancelled`，携带已接收/已传输字节与大小）；会话在锁内移除，因此同一会话只发一次；对应 workspace 已关闭时沿用既有发布路径静默忽略，关闭 workspace 主动丢弃会话仍不发事件。
+  - 所有上传/下载 RPC 入口先执行空闲清理；新增 `files.download.status` 分发与处理。
+- **`cob-server-client`**：
+  - 新增 `Client::download_status(download_id)`。
+- **测试**：
+  - `cob-server-core` 39 个（新增 `download_status_reports_progress_and_refreshes_idle_timer` 覆盖累计进度、刷新空闲计时、未知/已结束会话；新增 `idle_transfer_cleanup_publishes_cancel_events_once` 覆盖上传/下载空闲取消事件只发一次及关闭 workspace 不发事件）。
+  - `cob-server-protocol` 13 个（新增 `DownloadStatusParams`/`DownloadStatusResult` 往返与方法名断言）、`cob-server-client` 2 个、`cobdeck-server` 单元 14 个、`ssh_attach` 2 个、`stdio` 14 个（新增 `download_status_over_stdio` 端到端查询、累计与结束后 `not_found`）。
+
+### 29.2 测试
+
+- `cargo test -p cob-server-protocol -p cob-server-client -p cob-server-core`、`cargo test -p cobdeck-server`、`cargo fmt -p cob-server-protocol -p cob-server-client -p cob-server-core -p cobdeck-server -- --check`、`scripts/check-layers.ps1` 通过。
+- 已知既有偶发失败：`workspace::tests::git_write_publishes_event_immediately_and_refreshes_status` 在并行测试负载下偶发失败，单独重跑与后续全量运行通过；待后续稳定化（与第十六阶段改动无关）。
+
+### 29.3 M1 尚未完成
+
+- 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`（并行分支 `feat/desktop-server-backend` 的适配层第一切片待合入）。
+- 进度节流间隔与进度日志配额仍为固定常量，无 server CLI/配置开关；`files.download.finish` 仍可提前结束部分范围下载并记录 `transferred`。
+- 文件搜索/长 Git 查询仍同步执行，取消只取消客户端等待；服务端回收站语义与更细错误码未做。
+- Git：diff/log/branches 仍走系统 Git（并行分支 `feat/git-gix-queries` 待合入）；merge/rebase/cherry-pick/resolve 等复杂写操作与 push 凭据/超时/进度流未建模。
+- 事件队列满时不可合并事件的丢弃/滞后计数、其他 topic 的日志配额与合并、`started`/终态容量隔离仍未做。

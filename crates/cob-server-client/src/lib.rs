@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use cob_server_protocol::{
     ClientMessage, DownloadBeginParams, DownloadBeginResult, DownloadCancelParams,
-    DownloadChunkParams, DownloadFinishParams, ErrorCode, FileBytes, FileChunk, FileWriteResult,
-    HealthResult, MAX_FRAME_BYTES, METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE,
-    METHOD_FILES_DOWNLOAD_BEGIN, METHOD_FILES_DOWNLOAD_CANCEL, METHOD_FILES_DOWNLOAD_CHUNK,
-    METHOD_FILES_DOWNLOAD_FINISH, METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL,
+    DownloadChunkParams, DownloadFinishParams, DownloadStatusParams, DownloadStatusResult,
+    ErrorCode, FileBytes, FileChunk, FileWriteResult, HealthResult, MAX_FRAME_BYTES,
+    METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_DOWNLOAD_BEGIN,
+    METHOD_FILES_DOWNLOAD_CANCEL, METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH,
+    METHOD_FILES_DOWNLOAD_STATUS, METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL,
     METHOD_FILES_UPLOAD_CHUNK, METHOD_FILES_UPLOAD_FINISH, METHOD_FILES_UPLOAD_STATUS,
     OperationResult, PROTOCOL_VERSION, ProtocolError, ServerMessage, SubscribeEventsParams,
     SubscribeEventsResult, UnsubscribeEventsParams, UnsubscribeEventsResult, UploadBeginParams,
@@ -501,6 +502,20 @@ impl Client {
                 download_id: download_id.to_string(),
                 offset,
                 length,
+            },
+        )
+        .await
+    }
+
+    /// Read the current transferred byte count of an open download session.
+    pub async fn download_status(
+        &self,
+        download_id: &str,
+    ) -> Result<DownloadStatusResult, ClientError> {
+        self.request_typed(
+            METHOD_FILES_DOWNLOAD_STATUS,
+            &DownloadStatusParams {
+                download_id: download_id.to_string(),
             },
         )
         .await

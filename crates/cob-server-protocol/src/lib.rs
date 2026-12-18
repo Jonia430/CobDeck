@@ -82,6 +82,7 @@ pub const METHOD_FILES_UPLOAD_FINISH: &str = "files.upload.finish";
 pub const METHOD_FILES_UPLOAD_CANCEL: &str = "files.upload.cancel";
 pub const METHOD_FILES_DOWNLOAD_BEGIN: &str = "files.download.begin";
 pub const METHOD_FILES_DOWNLOAD_CHUNK: &str = "files.download.chunk";
+pub const METHOD_FILES_DOWNLOAD_STATUS: &str = "files.download.status";
 pub const METHOD_FILES_DOWNLOAD_FINISH: &str = "files.download.finish";
 pub const METHOD_FILES_DOWNLOAD_CANCEL: &str = "files.download.cancel";
 pub const METHOD_GIT_STATUS: &str = "git.status";
@@ -689,6 +690,26 @@ pub struct FileChunk {
     /// Standard base64 raw bytes.
     pub data: String,
     pub eof: bool,
+}
+
+/// Parameters of `files.download.status`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadStatusParams {
+    pub download_id: String,
+}
+
+/// Result of `files.download.status`: current progress of an open download
+/// session, used to inspect or resume after a dropped connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadStatusResult {
+    pub download_id: String,
+    pub workspace_id: String,
+    pub path: String,
+    /// Cumulative bytes returned by chunks of this session.
+    pub transferred: u64,
+    /// Size of the pinned file revision.
+    pub size: u64,
+    pub chunk_size: u32,
 }
 
 /// Parameters of `files.download.finish`.
@@ -1783,6 +1804,29 @@ mod tests {
         };
         let value = serde_json::to_value(&chunk).unwrap();
         assert_eq!(serde_json::from_value::<FileChunk>(value).unwrap(), chunk);
+
+        let download_status = DownloadStatusResult {
+            download_id: "download-1".into(),
+            workspace_id: "ws-1".into(),
+            path: "blob.bin".into(),
+            transferred: 4,
+            size: 10,
+            chunk_size: MAX_FILE_CHUNK_BYTES as u32,
+        };
+        let value = serde_json::to_value(&download_status).unwrap();
+        assert_eq!(
+            serde_json::from_value::<DownloadStatusResult>(value).unwrap(),
+            download_status
+        );
+        let status_params = DownloadStatusParams {
+            download_id: "download-1".into(),
+        };
+        let value = serde_json::to_value(&status_params).unwrap();
+        assert_eq!(
+            serde_json::from_value::<DownloadStatusParams>(value).unwrap(),
+            status_params
+        );
+        assert_eq!(METHOD_FILES_DOWNLOAD_STATUS, "files.download.status");
 
         let cancel = DownloadCancelParams {
             download_id: "download-1".into(),
