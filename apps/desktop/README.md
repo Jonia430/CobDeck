@@ -40,7 +40,7 @@ EXE 同目录的 `.cobdeck`；仓库构建默认是 `target\debug\.cobdeck`。
 | GIT | 真实 `cob-git` 状态：分支、ahead/behind、“已暂存 / 更改”两段、“暂存全部”、 “取消暂存全部”、刷新；提交信息框（Enter 提交）、“提交 / 提交并推送”，失败保留消息；提交图行可点击打开只读提交详情（元数据与完整 patch） |
 | 多窗口状态 | `workspaces.json` / `layouts.json` 采用合并写入，两个窗口的条目互不覆盖；“移动到新窗口”交接活的终端与编辑器 |
 | diff | 直接使用 gpui-kit `diff::{Diff, DiffState}` 只读组件：原生文件头（名称/状态/+/−）、文件折叠、上下文展开、行选区与复制、键盘滚动；点击 GIT 行打开对应侧。1.0 暂不提供 hunk 暂存/取消暂存/丢弃/撤销（2026-12-04 决定先看原生效果），暂存全部与提交仍在 GIT 面板 |
-| Markdown / 图片 | `.md` 标签头部可切换 `TextView` 预览（512 KiB 上限，Markdown 图片仅限工作区内本地文件）；本地与远程图片文件直接渲染，远程图片读取到内容寻址临时缓存并在启动时清理；非图片二进制给出提示 |
+| Markdown / 图片 | `.md` 标签头部可切换 `TextView` 预览（512 KiB 上限，Markdown 图片仅限工作区内的本地或远程相对路径文件）；本地图片直接读取，远程 Markdown 图片在打开文档时异步 SFTP 预取到内容寻址临时缓存；本地与远程图片文件可直接渲染，临时缓存启动时清理；非图片二进制给出提示 |
 | 编辑器 | gpui-kit `Editor` / `EditorState` 可编辑：行号、软换行、选区、查找、右键、撤销；`syntect` 语法着色（含 >64 KiB 的后台解析重绘） |
 | 保存 | `Ctrl+S`（仅编辑器焦点内）；临时文件 + rename，保留 UTF-8/BOM/UTF-16 LE/BE 与 LF/CRLF/CR；标签显示 `•` 脏标记 |
 | 编码检测 | 只按 BOM 识别 UTF-8 BOM、UTF-16 LE/BE；无 BOM 文件按 UTF-8 读取，当前不识别 ANSI/GBK/GB18030 |
@@ -135,7 +135,7 @@ crates/cob-term-gpui
 - **hunk 操作**：按 2026-12-04 的决定暂不移植；diff 标签只读直用 gpui-kit `Diff`（文件头、折叠、上下文展开、选区复制、键盘滚动），暂存/取消暂存全部与提交仍在 GIT 面板。
 - **GIT 面板**：按 staged/unstaged 分成两段，点击行通过 `open_diff` 打开对应侧（已存在则聚焦并刷新）。
 - **持久化**：`PaneRecord` 新增可选 `staged` / `orig_path` 与 `PaneKind::Diff`，旧布局文件仍可加载。
-- **Markdown/图片/二进制**：预览走 `TextView`，图片重写与“不发起网络请求”由 `markdown.rs` 的纯函数保证（含本地/越界/符号链接/代码块单测）；图片文件直接渲染，非图片二进制显示提示。
+- **Markdown/图片/二进制**：预览走 `TextView`，图片重写与“不发起网络请求”由 `markdown.rs` 的纯函数保证（含本地/越界/符号链接/代码块/远程相对路径单测）；远程 Markdown 相对图片在打开时异步通过 SFTP 预取到现有图片缓存，完成一张即刷新预览，失败仍回退 alt 文本；图片文件直接渲染，非图片二进制显示提示。
 - **自动化**：`cargo check -p cobdeck`、`cargo clippy -p cobdeck -p cob-git --no-deps -- -D warnings`、`cargo fmt --all -- --check` 通过。
 - **环境备注**：本机内存不足以链接 `cobdeck` 的测试二进制（rustc OOM），v1 单测需在 Windows/大内存机器运行；同时给 `cob-git::RawSide` 补了 `#[derive(Debug)]`，使 Linux 下已有的 `#[cfg(unix)]` 权限测试可编译。
 

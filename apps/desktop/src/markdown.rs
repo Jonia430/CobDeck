@@ -5,14 +5,15 @@
 //! What stays here is the bridge:
 //!
 //! 1. the size cap — previewing a huge file would stall the frame;
-//! 2. image resolution — only a local file that canonicalizes inside the
-//!    workspace is kept; remote, HTTP and data URLs become alt text, so the
-//!    preview never makes a network request.
+//! 2. image resolution — local files must canonicalize inside the workspace;
+//!    remote images are kept only after the editor has prefetched them into
+//!    local temp files. HTTP and data URLs become alt text, so the preview
+//!    never makes a network request.
 //!
 //! Fenced and inline code are left byte-for-byte untouched so a code sample
 //! that happens to contain `![...]` is not rewritten.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -25,7 +26,7 @@ pub const MAX_PREVIEW_BYTES: usize = 512 * 1024;
 
 /// A single image larger than this stays alt text: decoding it would stall
 /// the preview for no benefit.
-const MAX_PREVIEW_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_PREVIEW_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Zero-based source-line span of one top-level Markdown block.
 ///
@@ -121,13 +122,79 @@ fn line_byte_range(source: &str, line: usize) -> Range<usize> {
     source.len()..source.len()
 }
 
-/// Where a document's relative image URLs resolve from. Both fields are `None`
-/// when the document is remote: its images live on the SSH host and reading
-/// them needs an asynchronous request, so they stay alt text.
+/// Where a document's relative image URLs resolve from.
+///
+/// Local documents use `base_dir` + `root`. Remote documents have no local
+/// canonical root, so the editor prefetches them over SFTP and passes the
+/// resulting URL-to-temp-file map through `remote_images`.
 #[derive(Clone, Copy, Default)]
 pub struct ImageBases<'a> {
     pub base_dir: Option<&'a Path>,
     pub root: Option<&'a Path>,
+    pub remote_images: Option<&'a HashMap<String, PathBuf>>,
+}
+
+/// One relative image reference in a remote Markdown document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteImageTarget {
+    /// URL exactly as written in the Markdown source.
+    pub url: String,
+    /// Workspace-relative POSIX path addressed through the remote backend.
+    pub path: String,
+}
+
+/// Relative image URLs outside fenced and inline code that a remote editor can
+/// safely fetch through its workspace-rooted SFTP backend.
+pub fn remote_image_targets(document_path: &str, markdown: &str) -> Vec<RemoteImageTarget> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    let mut fence: Option<&str> = None;
+    for line in markdown.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let trimmed = body.trim_start();
+        if let Some(marker) = fence {
+            if trimmed.starts_with(marker) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(marker) = fence_marker(trimmed) {
+            fence = Some(marker);
+            continue;
+        }
+
+        let mut index = 0;
+        let mut in_code = false;
+        while index < body.len() {
+            let rest = &body[index..];
+            if rest.starts_with('`') {
+                let run = rest.chars().take_while(|ch| *ch == '`').count();
+                if run == 1 {
+                    in_code = !in_code;
+                }
+                index += run;
+                continue;
+            }
+            if !in_code
+                && rest.starts_with("![")
+                && let Some(image) = image_at(rest)
+            {
+                if let Some(path) = remote_image_path(document_path, image.url)
+                    && seen.insert(image.url.to_string())
+                {
+                    targets.push(RemoteImageTarget {
+                        url: image.url.to_string(),
+                        path,
+                    });
+                }
+                index += image.consumed;
+                continue;
+            }
+            let ch = rest.chars().next().unwrap_or_default();
+            index += ch.len_utf8();
+        }
+    }
+    targets
 }
 
 /// Rewrite unsupported images to their alt text and collect the local ones.
@@ -227,7 +294,11 @@ fn replace_images_in_line(
             && rest.starts_with("![")
             && let Some(image) = image_at(rest)
         {
-            match local_image_path(bases, image.url) {
+            match local_image_path(bases, image.url).or_else(|| {
+                bases
+                    .remote_images
+                    .and_then(|images| images.get(image.url).cloned())
+            }) {
                 Some(path) => {
                     images.insert(image.url.to_string(), path);
                     out.push_str(&rest[..image.consumed]);
@@ -300,6 +371,33 @@ fn local_image_path(bases: ImageBases<'_>, url: &str) -> Option<PathBuf> {
         .then_some(candidate)
 }
 
+/// Workspace-relative POSIX path for a remote Markdown image URL.
+fn remote_image_path(document_path: &str, url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty()
+        || url.starts_with('/')
+        || url.starts_with('#')
+        || url.starts_with("data:")
+        || url.contains("://")
+    {
+        return None;
+    }
+    if !is_image_extension(Path::new(url).extension().and_then(|ext| ext.to_str())) {
+        return None;
+    }
+    let document = cob_remote::normalize_rel(document_path).ok()?;
+    let parent = document
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or("");
+    let joined = if parent.is_empty() {
+        url.to_string()
+    } else {
+        format!("{parent}/{url}")
+    };
+    cob_remote::normalize_rel(&joined).ok()
+}
+
 /// Extensions GPUI's image cache can decode.
 fn is_image_extension(extension: Option<&str>) -> bool {
     matches!(
@@ -363,6 +461,7 @@ mod tests {
             ImageBases {
                 base_dir: Some(&dir),
                 root: Some(&dir),
+                remote_images: None,
             },
         );
         assert_eq!(text, markdown);
@@ -385,6 +484,7 @@ mod tests {
             ImageBases {
                 base_dir: Some(&dir),
                 root: Some(&dir),
+                remote_images: None,
             },
         );
         if cfg!(unix) {
@@ -405,6 +505,59 @@ mod tests {
     #[test]
     fn https_url_without_a_scheme_separator_is_rejected() {
         assert_eq!(alt_text("![x](mailto:a@b)"), "x");
+    }
+
+    #[test]
+    fn remote_image_targets_resolve_relative_to_the_document() {
+        let source = "\
+![root](docs/overview.png)
+![again](docs/overview.png)
+![nested](./pic.png)
+![remote](https://example.com/a.png)
+![abs](/etc/a.png)
+![up](../a.png)
+![text](notes.txt)
+```
+![fenced](docs/code.png)
+```
+`![inline](docs/inline.png)`
+";
+        assert_eq!(
+            remote_image_targets("README.md", source),
+            vec![
+                RemoteImageTarget {
+                    url: "docs/overview.png".to_string(),
+                    path: "docs/overview.png".to_string(),
+                },
+                RemoteImageTarget {
+                    url: "./pic.png".to_string(),
+                    path: "pic.png".to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            remote_image_targets("docs/guide.md", "![pic](img/a.png)"),
+            vec![RemoteImageTarget {
+                url: "img/a.png".to_string(),
+                path: "docs/img/a.png".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn prefetched_remote_images_are_kept_in_the_preview() {
+        let cached = PathBuf::from("cached-overview.png");
+        let remote_images = HashMap::from([("docs/overview.png".to_string(), cached.clone())]);
+        let markdown = "![CobDeck 界面概览](docs/overview.png)";
+        let (text, images) = rewrite_images(
+            markdown,
+            ImageBases {
+                remote_images: Some(&remote_images),
+                ..ImageBases::default()
+            },
+        );
+        assert_eq!(text, markdown);
+        assert_eq!(images.get("docs/overview.png"), Some(&cached));
     }
 
     #[test]

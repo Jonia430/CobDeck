@@ -12,6 +12,7 @@
 //! - a failed etag check surfaces Reload / Force instead of overwriting.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -251,6 +252,14 @@ pub struct EditorPane {
     preview_state: Option<Entity<TextViewState>>,
     /// Source last handed to [`Self::preview_state`], including image rewrites.
     synced_preview_source: Option<SharedString>,
+    /// Prefetched local temp files for relative images in a remote Markdown
+    /// document, keyed by the URL exactly as written in the source.
+    remote_markdown_images: HashMap<String, PathBuf>,
+    /// Remote image URLs currently being fetched, to avoid duplicate SFTP
+    /// requests when preview is toggled while the open-time prefetch runs.
+    remote_markdown_fetching: HashSet<String>,
+    /// Invalidates an in-flight prefetch after reload or rename.
+    remote_markdown_generation: u64,
     /// Invalidates a deferred preview-scroll correction after another toggle.
     preview_scroll_generation: u64,
     /// Whether long lines wrap. The default is off so KIT exposes its native
@@ -386,6 +395,9 @@ impl EditorPane {
             preview: false,
             preview_state: None,
             synced_preview_source: None,
+            remote_markdown_images: HashMap::new(),
+            remote_markdown_fetching: HashSet::new(),
+            remote_markdown_generation: 0,
             preview_scroll_generation: 0,
             soft_wrap: false,
             detail: detail.into(),
@@ -464,6 +476,9 @@ impl EditorPane {
             self.base_dir = abs_path.parent().map(std::path::Path::to_path_buf);
             self.abs_path = abs_path;
         }
+        if self.markdown {
+            self.reset_remote_markdown_images(cx);
+        }
         cx.notify();
         true
     }
@@ -498,6 +513,108 @@ impl EditorPane {
         });
     }
 
+    fn reset_remote_markdown_images(&mut self, cx: &mut Context<Self>) {
+        self.remote_markdown_images.clear();
+        self.remote_markdown_fetching.clear();
+        self.remote_markdown_generation = self.remote_markdown_generation.wrapping_add(1);
+        if self.markdown {
+            self.prefetch_remote_markdown_images(cx);
+        }
+    }
+
+    /// Start caching relative images for a remote Markdown document.
+    ///
+    /// The open path calls this immediately so the resources are usually ready
+    /// before the first preview. Entering preview calls it again to pick up
+    /// links added to the buffer without re-fetching images that are already
+    /// cached or in flight.
+    pub(crate) fn prefetch_remote_markdown_images(&mut self, cx: &mut Context<Self>) {
+        if !self.markdown || !self.backend.is_remote() {
+            return;
+        }
+        let text = self.state.read(cx).text().to_string();
+        if text.len() > MAX_PREVIEW_BYTES {
+            return;
+        }
+        let targets = markdown::remote_image_targets(&self.backend_path, &text);
+        let current: HashSet<&str> = targets.iter().map(|target| target.url.as_str()).collect();
+        self.remote_markdown_images
+            .retain(|url, _| current.contains(url.as_str()));
+        let missing: Vec<_> = targets
+            .into_iter()
+            .filter(|target| {
+                !self.remote_markdown_images.contains_key(&target.url)
+                    && !self.remote_markdown_fetching.contains(&target.url)
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        for target in &missing {
+            self.remote_markdown_fetching.insert(target.url.clone());
+        }
+
+        let generation = self.remote_markdown_generation;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            for target in missing {
+                if !this
+                    .update(cx, |this, _| this.remote_markdown_generation == generation)
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+
+                let result = backend.read_remote_image(&target.path).resolve().await;
+                let cached = match result {
+                    Ok(image) if image.bytes.len() as u64 <= markdown::MAX_PREVIEW_IMAGE_BYTES => {
+                        match crate::image_cache::write_remote(
+                            &target.path,
+                            &image.etag,
+                            &image.bytes,
+                        ) {
+                            Ok(path) => Some(path),
+                            Err(error) => {
+                                log::warn!(
+                                    "1.0 remote Markdown image {} cache failed: {error}",
+                                    target.path
+                                );
+                                None
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        log::warn!(
+                            "1.0 remote Markdown image {} exceeds the preview limit",
+                            target.path
+                        );
+                        None
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "1.0 remote Markdown image {} read failed: {error}",
+                            target.path
+                        );
+                        None
+                    }
+                };
+
+                let url = target.url;
+                let _ = this.update(cx, |this, cx| {
+                    if this.remote_markdown_generation != generation {
+                        return;
+                    }
+                    this.remote_markdown_fetching.remove(&url);
+                    if let Some(path) = cached {
+                        this.remote_markdown_images.insert(url, path);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Toggle the rendered Markdown view. Files without Markdown handling
     /// leave the shortcut untouched.
     pub(crate) fn toggle_markdown_preview(
@@ -523,6 +640,7 @@ impl EditorPane {
 
         let editor_anchor = self.editor_source_anchor(cx);
         let generation = self.preview_scroll_generation;
+        self.prefetch_remote_markdown_images(cx);
         let mut preview_target = None;
         if self.state.read(cx).text().len() <= MAX_PREVIEW_BYTES {
             let (source, preview_state) = self.sync_preview_state(cx);
@@ -571,6 +689,7 @@ impl EditorPane {
             ImageBases {
                 base_dir: self.base_dir.as_deref(),
                 root: self.root.as_deref(),
+                remote_images: Some(&self.remote_markdown_images),
             },
         )
         .0
@@ -923,6 +1042,9 @@ impl EditorPane {
         self.external_signature = None;
         self.acknowledged_disk = None;
         self.error = None;
+        if self.markdown {
+            self.reset_remote_markdown_images(cx);
+        }
         if was_dirty {
             cx.emit(EditorEvent::Changed);
         }
@@ -1081,6 +1203,7 @@ impl EditorPane {
             ImageBases {
                 base_dir: self.base_dir.as_deref(),
                 root: self.root.as_deref(),
+                remote_images: Some(&self.remote_markdown_images),
             },
         );
         let preview_state = self.ensure_preview_state(cx);

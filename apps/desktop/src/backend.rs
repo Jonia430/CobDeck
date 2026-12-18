@@ -55,6 +55,12 @@ pub(crate) enum FsReply<T> {
     Pending(Receiver<Result<T, FsError>>),
 }
 
+/// Raw bytes and the content revision used to key a cached remote image.
+pub(crate) struct RemoteImage {
+    pub bytes: Vec<u8>,
+    pub etag: String,
+}
+
 impl<T> FsReply<T> {
     /// Await either kind, so a caller is written once for both backends.
     pub(crate) async fn resolve(self) -> Result<T, FsError> {
@@ -210,9 +216,9 @@ impl Backend {
         }
     }
 
-    /// Raw bytes for a remote image preview. Local images already have a
-    /// readable absolute path and do not use this path.
-    pub(crate) fn read_remote_image(&self, path: &str) -> FsReply<Vec<u8>> {
+    /// Raw bytes and etag for a remote image preview. Local images already
+    /// have a readable absolute path and do not use this path.
+    pub(crate) fn read_remote_image(&self, path: &str) -> FsReply<RemoteImage> {
         match self {
             Self::Local(_) => FsReply::Ready(Err(FsError::Unsupported(
                 "local images are read from their absolute path".to_string(),
@@ -223,7 +229,10 @@ impl Backend {
                 pending(async move {
                     fs.read_file(&path)
                         .await
-                        .map(|file| file.bytes)
+                        .map(|file| RemoteImage {
+                            bytes: file.bytes,
+                            etag: file.etag,
+                        })
                         .map_err(map_remote_error)
                 })
             }

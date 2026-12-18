@@ -8022,6 +8022,9 @@ impl DeckApp {
                                     let editor = cx.new(|cx| {
                                         EditorPane::new(window, cx, &content, backend_for_task)
                                     });
+                                    editor.update(cx, |editor, cx| {
+                                        editor.prefetch_remote_markdown_images(cx);
+                                    });
                                     let title = editor.read(cx).title();
                                     let pane_id_for_install = pane_id_for_task.clone();
                                     Self::install_editor(
@@ -10982,6 +10985,9 @@ impl DeckApp {
                             }
                             editor
                         });
+                        editor.update(cx, |editor, cx| {
+                            editor.prefetch_remote_markdown_images(cx);
+                        });
                         let title = editor.read(cx).title().to_string();
                         let pane_id = this.fresh_id('p');
                         let Some(space) = this.spaces.get_mut(&ws_id) else {
@@ -11161,6 +11167,9 @@ impl DeckApp {
                     Ok((backend, backend_path, content)) => {
                         let editor = cx.new(|cx| {
                             EditorPane::new_external(window, cx, &content, backend, backend_path)
+                        });
+                        editor.update(cx, |editor, cx| {
+                            editor.prefetch_remote_markdown_images(cx);
                         });
                         let title = editor.read(cx).title().to_string();
                         let pane_id = this.fresh_id('p');
@@ -16158,14 +16167,16 @@ async fn cache_remote_image(backend: &Backend, path: &str, content: &mut cob_fs:
         return;
     }
     match backend.read_remote_image(path).resolve().await {
-        Ok(bytes) => match crate::image_cache::write_remote(&content.path, &content.etag, &bytes) {
-            Ok(cached) => content.abs_path = cached,
-            Err(error) => {
-                log::warn!("1.0 remote image {} cache failed: {error}", content.path);
-                content.image = false;
-                content.binary = true;
+        Ok(image) => {
+            match crate::image_cache::write_remote(&content.path, &image.etag, &image.bytes) {
+                Ok(cached) => content.abs_path = cached,
+                Err(error) => {
+                    log::warn!("1.0 remote image {} cache failed: {error}", content.path);
+                    content.image = false;
+                    content.binary = true;
+                }
             }
-        },
+        }
         Err(error) => {
             log::warn!("1.0 remote image {} read failed: {error}", content.path);
             content.image = false;
