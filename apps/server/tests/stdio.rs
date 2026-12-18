@@ -19,8 +19,9 @@ use cob_server_protocol::{
     METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE,
     METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, PROTOCOL_VERSION,
     PlatformInfo, SearchOptionsParams, ServerInfo, ServerMessage, TOPIC_FILES_CHANGED,
-    TOPIC_GIT_CHANGED, TransferFileParams, UploadBeginParams, UploadStatusResult, WorkspaceInfo,
-    WriteFileParams, decode, decode_file_bytes, encode,
+    TOPIC_FILES_UPLOAD_PROGRESS, TOPIC_GIT_CHANGED, TransferFileParams, UploadBeginParams,
+    UploadEventState, UploadProgressEvent, UploadStatusResult, WorkspaceInfo, WriteFileParams,
+    decode, decode_file_bytes, encode,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -42,6 +43,17 @@ async fn wait_exit(child: &mut tokio::process::Child) -> std::process::ExitStatu
         .await
         .expect("server did not exit in time")
         .expect("failed to wait for server")
+}
+
+async fn next_upload_event(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<cob_server_client::EventView>,
+) -> UploadProgressEvent {
+    let event = timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("upload event timed out")
+        .expect("event channel closed");
+    assert_eq!(event.topic, TOPIC_FILES_UPLOAD_PROGRESS);
+    serde_json::from_value(event.payload).unwrap()
 }
 
 #[tokio::test]
@@ -456,6 +468,133 @@ async fn resumable_and_idempotent_upload_over_stdio() {
         Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::NotFound),
         other => panic!("expected not_found, got {other:?}"),
     }
+
+    connection.client.close().await;
+    assert!(wait_exit(&mut connection.child).await.success());
+}
+
+#[tokio::test]
+async fn upload_progress_and_cancel_events_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let state_dir = dir.path().join(".cobdeck");
+    let mut connection = connect_command(
+        &mut server_command(&state_dir, 2000),
+        ClientIdentity::default(),
+    )
+    .await
+    .expect("handshake");
+    let client = &connection.client;
+    let info: WorkspaceInfo = client
+        .request_typed(
+            METHOD_WORKSPACE_OPEN,
+            &OpenWorkspaceParams {
+                root: workspace.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut events = client.event_receiver().await;
+    client
+        .subscribe_events_topics(&info.id, vec![TOPIC_FILES_UPLOAD_PROGRESS.to_string()])
+        .await
+        .unwrap();
+
+    let begin = client
+        .upload_begin(&UploadBeginParams {
+            workspace_id: info.id.clone(),
+            path: "event.txt".into(),
+            size: Some(6),
+            expected_etag: None,
+            force: false,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        next_upload_event(&mut events).await,
+        UploadProgressEvent {
+            workspace_id: info.id.clone(),
+            upload_id: begin.upload_id.clone(),
+            path: "event.txt".into(),
+            state: UploadEventState::Started,
+            received: 0,
+            size: Some(6),
+        }
+    );
+    let progress = client
+        .upload_chunk(&begin.upload_id, 0, b"abc", None)
+        .await
+        .unwrap();
+    assert_eq!(progress.received, 3);
+    let progressed = next_upload_event(&mut events).await;
+    assert_eq!(progressed.state, UploadEventState::Progress);
+    assert_eq!(progressed.received, 3);
+
+    let cancelled = client.upload_cancel(&begin.upload_id).await.unwrap();
+    assert!(cancelled.ok);
+    assert_eq!(
+        next_upload_event(&mut events).await,
+        UploadProgressEvent {
+            workspace_id: info.id.clone(),
+            upload_id: begin.upload_id.clone(),
+            path: "event.txt".into(),
+            state: UploadEventState::Cancelled,
+            received: 3,
+            size: Some(6),
+        }
+    );
+    let gone = client.upload_status(&begin.upload_id).await;
+    match gone {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::NotFound),
+        other => panic!("expected not_found, got {other:?}"),
+    }
+
+    // A complete upload emits started, progress, and completed events.
+    let written = client
+        .upload_bytes(&info.id, "complete.txt", b"done", None, false)
+        .await
+        .unwrap();
+    assert_eq!(written.size, 4);
+    let started = next_upload_event(&mut events).await;
+    assert_eq!(started.state, UploadEventState::Started);
+    assert_eq!(started.path, "complete.txt");
+    assert_eq!(started.received, 0);
+    assert_eq!(started.size, Some(4));
+    let progress = next_upload_event(&mut events).await;
+    assert_eq!(progress.state, UploadEventState::Progress);
+    assert_eq!(progress.received, 4);
+    let completed = next_upload_event(&mut events).await;
+    assert_eq!(completed.state, UploadEventState::Completed);
+    assert_eq!(completed.received, 4);
+    assert_eq!(completed.size, Some(4));
+    assert_eq!(
+        std::fs::read(workspace.join("complete.txt")).unwrap(),
+        b"done"
+    );
+
+    // Upload events are retained for `events.since` replay by topic.
+    let since: EventsSinceResult = client
+        .request_typed(
+            "events.since",
+            &EventsSinceParams {
+                workspace_id: info.id.clone(),
+                after_seq: 0,
+                topics: vec![TOPIC_FILES_UPLOAD_PROGRESS.to_string()],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!since.reset);
+    assert_eq!(since.events.len(), 6);
+    assert!(
+        since
+            .events
+            .iter()
+            .all(|event| event.topic == TOPIC_FILES_UPLOAD_PROGRESS)
+    );
 
     connection.client.close().await;
     assert!(wait_exit(&mut connection.child).await.success());

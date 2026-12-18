@@ -30,9 +30,9 @@ use cob_server_protocol::{
     METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE,
     METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
     METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, OperationResult, ProtocolError,
-    TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED, TransferFileParams, UploadBeginParams,
-    UploadCancelParams, UploadChunkParams, UploadFinishParams, UploadStatusParams, WorkspaceInfo,
-    WriteFileParams,
+    TOPIC_FILES_CHANGED, TOPIC_FILES_UPLOAD_PROGRESS, TOPIC_GIT_CHANGED, TransferFileParams,
+    UploadBeginParams, UploadCancelParams, UploadChunkParams, UploadEventState, UploadFinishParams,
+    UploadProgressEvent, UploadStatusParams, WorkspaceInfo, WriteFileParams,
 };
 use notify::{RecursiveMode, Watcher};
 use serde::Serialize;
@@ -675,18 +675,43 @@ impl Core {
         let (session, result) =
             transfer::begin_upload(upload_id.clone(), &workspace.id, &workspace.fs, params)
                 .map_err(ProtocolError::from)?;
+        let event = UploadProgressEvent {
+            workspace_id: workspace.id.clone(),
+            upload_id: result.upload_id.clone(),
+            path: result.path.clone(),
+            state: UploadEventState::Started,
+            received: 0,
+            size: result.size,
+        };
         transfers.insert_upload(upload_id, session);
+        drop(transfers);
+        self.publish_upload_event(&event);
         to_value(&result)
     }
 
     fn upload_chunk(&self, params: &Value) -> Result<Value, ProtocolError> {
         let params: UploadChunkParams = parse_params(params)?;
-        let mut transfers = self.lock_transfers();
-        transfers.cleanup_expired(Instant::now());
-        let Some(session) = transfers.upload_mut(&params.upload_id) else {
-            return Err(not_found_transfer("upload", &params.upload_id).into());
+        let (event, result) = {
+            let mut transfers = self.lock_transfers();
+            transfers.cleanup_expired(Instant::now());
+            let Some(session) = transfers.upload_mut(&params.upload_id) else {
+                return Err(not_found_transfer("upload", &params.upload_id).into());
+            };
+            let previous = session.upload.received();
+            let result = transfer::upload_chunk(session, &params).map_err(ProtocolError::from)?;
+            let event = (result.received > previous).then(|| UploadProgressEvent {
+                workspace_id: session.workspace_id.clone(),
+                upload_id: params.upload_id.clone(),
+                path: session.upload.path().to_string(),
+                state: UploadEventState::Progress,
+                received: result.received,
+                size: session.upload.declared_size(),
+            });
+            (event, result)
         };
-        let result = transfer::upload_chunk(session, &params).map_err(ProtocolError::from)?;
+        if let Some(event) = event {
+            self.publish_upload_event(&event);
+        }
         to_value(&result)
     }
 
@@ -728,15 +753,54 @@ impl Core {
             .map_err(ProtocolError::from)?;
         let result = transfer::finish_upload(session).map_err(ProtocolError::from)?;
         workspace.state.invalidate_git_status();
+        let event = UploadProgressEvent {
+            workspace_id: result.workspace_id.clone(),
+            upload_id: params.upload_id,
+            path: result.path.clone(),
+            state: UploadEventState::Completed,
+            received: result.size,
+            size: Some(result.size),
+        };
+        self.publish_upload_event(&event);
         to_value(&result)
     }
 
     fn upload_cancel(&self, params: &Value) -> Result<Value, ProtocolError> {
         let params: UploadCancelParams = parse_params(params)?;
-        let mut transfers = self.lock_transfers();
-        transfers.cleanup_expired(Instant::now());
-        transfers.cancel_upload(&params.upload_id);
+        let cancelled = {
+            let mut transfers = self.lock_transfers();
+            transfers.cleanup_expired(Instant::now());
+            transfers.cancel_upload(&params.upload_id)
+        };
+        if let Some(session) = cancelled {
+            let event = UploadProgressEvent {
+                workspace_id: session.workspace_id.clone(),
+                upload_id: params.upload_id,
+                path: session.upload.path().to_string(),
+                state: UploadEventState::Cancelled,
+                received: session.upload.received(),
+                size: session.upload.declared_size(),
+            };
+            // Drop the session (removing its staged temp file) before
+            // publishing so listeners never observe a live session.
+            drop(session);
+            self.publish_upload_event(&event);
+        }
         to_value(&OperationResult::ok())
+    }
+
+    /// Append one upload progress event to the workspace log and broadcast it
+    /// to live subscribers. Missing workspaces are ignored: closing a
+    /// workspace discards its upload sessions without publishing events.
+    fn publish_upload_event(&self, event: &UploadProgressEvent) {
+        let Ok(workspace) = self.workspace(&event.workspace_id) else {
+            return;
+        };
+        let events = workspace.state.append_events(vec![(
+            TOPIC_FILES_UPLOAD_PROGRESS.to_string(),
+            serde_json::to_value(event).unwrap_or(Value::Null),
+        )]);
+        self.broadcast.publish(events);
     }
 
     fn download_begin(&self, params: DownloadBeginParams) -> Result<Value, ProtocolError> {
@@ -1330,6 +1394,18 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    fn drain_upload_events(stream: &EventStream) -> Vec<UploadProgressEvent> {
+        stream
+            .drain()
+            .events
+            .into_iter()
+            .filter(|event| event.record.topic == TOPIC_FILES_UPLOAD_PROGRESS)
+            .map(|event| {
+                serde_json::from_value(event.record.payload).expect("upload event payload")
+            })
+            .collect()
     }
 
     #[test]
@@ -2140,6 +2216,225 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(gone.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn upload_progress_and_cancel_events() {
+        use cob_server_protocol::{
+            FileWriteResult, OperationResult, UploadBeginResult, UploadProgress, encode_file_bytes,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new();
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let stream = core.event_stream();
+
+        let begin: UploadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_BEGIN,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "path": "events.bin",
+                    "size": 5
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            drain_upload_events(&stream),
+            vec![UploadProgressEvent {
+                workspace_id: info.id.clone(),
+                upload_id: begin.upload_id.clone(),
+                path: "events.bin".into(),
+                state: UploadEventState::Started,
+                received: 0,
+                size: Some(5),
+            }]
+        );
+
+        let chunk_params = serde_json::json!({
+            "upload_id": begin.upload_id,
+            "offset": 0,
+            "data": encode_file_bytes(b"he"),
+            "idempotency_key": "upload-event-chunk-1"
+        });
+        let progress: UploadProgress =
+            serde_json::from_value(core.call(METHOD_FILES_UPLOAD_CHUNK, &chunk_params).unwrap())
+                .unwrap();
+        assert_eq!(progress.received, 2);
+        let events = drain_upload_events(&stream);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].state, UploadEventState::Progress);
+        assert_eq!(events[0].received, 2);
+        assert_eq!(events[0].size, Some(5));
+
+        // Replaying the same idempotency key does not publish a second event.
+        let replay: UploadProgress =
+            serde_json::from_value(core.call(METHOD_FILES_UPLOAD_CHUNK, &chunk_params).unwrap())
+                .unwrap();
+        assert_eq!(replay, progress);
+        assert!(drain_upload_events(&stream).is_empty());
+
+        // Re-sending already-received bytes without a key is a no-op with no
+        // progress event because `received` did not advance.
+        let duplicate: UploadProgress = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": begin.upload_id,
+                    "offset": 0,
+                    "data": encode_file_bytes(b"he")
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(duplicate.received, 2);
+        assert!(drain_upload_events(&stream).is_empty());
+
+        let rest: UploadProgress = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": begin.upload_id,
+                    "offset": 2,
+                    "data": encode_file_bytes(b"llo")
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rest.received, 5);
+        let events = drain_upload_events(&stream);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].state, UploadEventState::Progress);
+        assert_eq!(events[0].received, 5);
+
+        let written: FileWriteResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_FINISH,
+                &serde_json::json!({ "upload_id": begin.upload_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written.size, 5);
+        assert_eq!(
+            drain_upload_events(&stream),
+            vec![UploadProgressEvent {
+                workspace_id: info.id.clone(),
+                upload_id: begin.upload_id.clone(),
+                path: "events.bin".into(),
+                state: UploadEventState::Completed,
+                received: 5,
+                size: Some(5),
+            }]
+        );
+
+        // Cancel emits a terminal event carrying the current progress; a
+        // repeated cancel stays ok and emits nothing.
+        let cancel_begin: UploadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_BEGIN,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "path": "cancel.bin"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let started = drain_upload_events(&stream);
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].state, UploadEventState::Started);
+        assert_eq!(started[0].size, None);
+        let _: UploadProgress = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": cancel_begin.upload_id,
+                    "offset": 0,
+                    "data": encode_file_bytes(b"ab")
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(drain_upload_events(&stream).len(), 1);
+
+        let cancelled: OperationResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CANCEL,
+                &serde_json::json!({ "upload_id": cancel_begin.upload_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(cancelled.ok);
+        assert_eq!(
+            drain_upload_events(&stream),
+            vec![UploadProgressEvent {
+                workspace_id: info.id.clone(),
+                upload_id: cancel_begin.upload_id.clone(),
+                path: "cancel.bin".into(),
+                state: UploadEventState::Cancelled,
+                received: 2,
+                size: None,
+            }]
+        );
+        let repeat: OperationResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CANCEL,
+                &serde_json::json!({ "upload_id": cancel_begin.upload_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(repeat.ok);
+        assert!(drain_upload_events(&stream).is_empty());
+        let gone = core
+            .call(
+                METHOD_FILES_UPLOAD_STATUS,
+                &serde_json::json!({ "upload_id": cancel_begin.upload_id }),
+            )
+            .unwrap_err();
+        assert_eq!(gone.code, ErrorCode::NotFound);
+
+        // Upload events are retained in the workspace log and filterable by
+        // topic like filesystem and Git events.
+        let since = core
+            .events_since(&info.id, 0, &[TOPIC_FILES_UPLOAD_PROGRESS.to_string()])
+            .unwrap();
+        assert!(!since.reset);
+        assert_eq!(since.events.len(), 7);
+        assert!(
+            since
+                .events
+                .iter()
+                .all(|event| event.topic == TOPIC_FILES_UPLOAD_PROGRESS)
+        );
+        let states: Vec<UploadEventState> = since
+            .events
+            .iter()
+            .map(|event| {
+                serde_json::from_value::<UploadProgressEvent>(event.payload.clone())
+                    .unwrap()
+                    .state
+            })
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                UploadEventState::Started,
+                UploadEventState::Progress,
+                UploadEventState::Progress,
+                UploadEventState::Completed,
+                UploadEventState::Started,
+                UploadEventState::Progress,
+                UploadEventState::Cancelled,
+            ]
+        );
     }
 
     #[test]

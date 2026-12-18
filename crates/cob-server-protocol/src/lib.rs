@@ -104,6 +104,10 @@ pub const METHOD_EVENTS_SINCE: &str = "events.since";
 pub const TOPIC_FILES_CHANGED: &str = "files.changed";
 /// Topic raised when repository state may have changed.
 pub const TOPIC_GIT_CHANGED: &str = "git.changed";
+/// Topic of upload lifecycle and progress events. One event is published when
+/// an upload session starts, whenever an accepted chunk advances `received`,
+/// when the upload completes, and when an open session is cancelled.
+pub const TOPIC_FILES_UPLOAD_PROGRESS: &str = "files.upload.progress";
 /// Topic of a synthetic event emitted when a live subscriber fell behind and
 /// the server dropped events queued for its connection.
 pub const TOPIC_EVENTS_LAGGED: &str = "events.lagged";
@@ -614,6 +618,34 @@ pub struct UploadFinishParams {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadCancelParams {
     pub upload_id: String,
+}
+
+/// Lifecycle state carried by a `files.upload.progress` event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadEventState {
+    /// The upload session was opened and has received no bytes yet.
+    Started,
+    /// An accepted chunk advanced the received byte count.
+    Progress,
+    /// The upload was written to its target path.
+    Completed,
+    /// The open upload session was cancelled and its staged bytes discarded.
+    Cancelled,
+}
+
+/// Payload of a `files.upload.progress` event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadProgressEvent {
+    pub workspace_id: String,
+    pub upload_id: String,
+    pub path: String,
+    pub state: UploadEventState,
+    /// Bytes accepted so far (`size` when the upload completed).
+    pub received: u64,
+    /// Declared total size, or the final size once completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 /// Parameters of `files.download.begin`.
@@ -1675,6 +1707,26 @@ mod tests {
             status
         );
         assert_eq!(METHOD_FILES_UPLOAD_STATUS, "files.upload.status");
+
+        let progress_event = UploadProgressEvent {
+            workspace_id: "ws-1".into(),
+            upload_id: "upload-1".into(),
+            path: "blob.bin".into(),
+            state: UploadEventState::Progress,
+            received: 3,
+            size: Some(10),
+        };
+        let value = serde_json::to_value(&progress_event).unwrap();
+        assert_eq!(
+            value.get("state"),
+            Some(&serde_json::json!("progress")),
+            "upload event states are snake_case"
+        );
+        assert_eq!(
+            serde_json::from_value::<UploadProgressEvent>(value).unwrap(),
+            progress_event
+        );
+        assert_eq!(TOPIC_FILES_UPLOAD_PROGRESS, "files.upload.progress");
 
         let chunk_params: DownloadChunkParams = serde_json::from_value(serde_json::json!({
             "download_id": "download-1",

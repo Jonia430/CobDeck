@@ -81,8 +81,8 @@ impl Transfers {
         self.uploads.remove(upload_id)
     }
 
-    pub(crate) fn cancel_upload(&mut self, upload_id: &str) -> bool {
-        self.uploads.remove(upload_id).is_some()
+    pub(crate) fn cancel_upload(&mut self, upload_id: &str) -> Option<UploadSession> {
+        self.uploads.remove(upload_id)
     }
 
     pub(crate) fn insert_download(&mut self, download_id: String, session: DownloadSession) {

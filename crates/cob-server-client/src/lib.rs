@@ -380,6 +380,18 @@ impl Client {
         .await
     }
 
+    /// Cancel an open upload session and discard its staged bytes. Cancelling
+    /// an unknown or already-finished session also succeeds without effect.
+    pub async fn upload_cancel(&self, upload_id: &str) -> Result<OperationResult, ClientError> {
+        self.request_typed(
+            METHOD_FILES_UPLOAD_CANCEL,
+            &UploadCancelParams {
+                upload_id: upload_id.to_string(),
+            },
+        )
+        .await
+    }
+
     /// Upload raw bytes with the chunked transfer RPCs and return the final
     /// write metadata. A failed transfer cancels its server-side session.
     pub async fn upload_bytes(
@@ -409,14 +421,7 @@ impl Client {
                 .upload_chunk(&begin.upload_id, offset as u64, chunk, None)
                 .await;
             if let Err(error) = result {
-                let _ = self
-                    .request_typed::<_, OperationResult>(
-                        METHOD_FILES_UPLOAD_CANCEL,
-                        &UploadCancelParams {
-                            upload_id: begin.upload_id,
-                        },
-                    )
-                    .await;
+                let _ = self.upload_cancel(&begin.upload_id).await;
                 return Err(error);
             }
             offset += chunk.len();
