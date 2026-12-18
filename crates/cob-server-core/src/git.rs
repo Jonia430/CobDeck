@@ -1,20 +1,21 @@
 //! Git queries run on the workspace host.
 //!
-//! Repository discovery and working-tree status are computed with `gix`. When
-//! `gix` cannot answer (unsupported repository layout, unusual configuration),
-//! the same unified result model falls back to the system `git` driver in
-//! `cob-git`. Diff, log and branch queries currently use the system driver
-//! through `cob-git`; callers always see one model regardless of the driver.
+//! Repository discovery, working-tree status, diff, log and branch queries are
+//! computed with `gix`. When `gix` cannot answer (unsupported repository
+//! layout, unusual configuration), the same unified result model falls back to
+//! the system `git` driver in `cob-git`; callers always see one model
+//! regardless of the driver.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 
-use cob_git::{CommitOptions, GitError, GitOperation, GitRepo, GitStatus};
+use cob_git::{CommitOptions, FileDiff, GitError, GitOperation, GitRepo, GitStatus};
 use cob_server_protocol::{
-    GitBranchDeleteParams, GitBranchEntry, GitBranchParams, GitBranchesResult, GitCommitEntry,
-    GitCommitParams, GitCommitResult, GitDiffParams, GitDiffResult, GitDiscardParams, GitFileEntry,
-    GitLogParams, GitLogResult, GitPathsParams, GitPushParams, GitShowParams, GitShowResult,
-    GitStatusResult, MAX_PATCH_BYTES, OperationResult,
+    ErrorCode, GitBranchDeleteParams, GitBranchEntry, GitBranchParams, GitBranchesResult,
+    GitCommitEntry, GitCommitParams, GitCommitResult, GitDiffParams, GitDiffResult,
+    GitDiscardParams, GitFileEntry, GitLogParams, GitLogResult, GitPathsParams, GitPushParams,
+    GitShowParams, GitShowResult, GitStatusResult, MAX_PATCH_BYTES, OperationResult,
 };
 use gix::bstr::{BStr, ByteSlice};
 
@@ -46,6 +47,25 @@ pub(crate) fn diff(
     if params.path.is_empty() {
         return Err(CoreError::invalid_params("diff path is empty"));
     }
+    let error = match gix_diff(workspace_id, root, generation, &params) {
+        Ok(Some(result)) => return Ok(result),
+        Ok(None) => return Err(not_a_repository_error(root)),
+        Err(error) if error.code == ErrorCode::InvalidParams => return Err(error),
+        Err(error) => error,
+    };
+    log::debug!(
+        "gix diff failed for {}: {error}; falling back to system git",
+        root.display()
+    );
+    diff_with_git(workspace_id, root, generation, params)
+}
+
+fn diff_with_git(
+    workspace_id: &str,
+    root: &Path,
+    generation: u64,
+    params: GitDiffParams,
+) -> Result<GitDiffResult, CoreError> {
     let repo = open_repo(root)?;
     let file_diff = repo
         .file_diff(&params.path, params.orig_path.as_deref(), params.staged)
@@ -71,6 +91,25 @@ pub(crate) fn log(
     if params.limit == 0 {
         return Err(CoreError::invalid_params("log limit must be at least 1"));
     }
+    let error = match gix_log(workspace_id, root, generation, &params) {
+        Ok(Some(result)) => return Ok(result),
+        Ok(None) => return Err(not_a_repository_error(root)),
+        Err(error) if error.code == ErrorCode::InvalidParams => return Err(error),
+        Err(error) => error,
+    };
+    log::debug!(
+        "gix log failed for {}: {error}; falling back to system git",
+        root.display()
+    );
+    log_with_git(workspace_id, root, generation, params)
+}
+
+fn log_with_git(
+    workspace_id: &str,
+    root: &Path,
+    generation: u64,
+    params: GitLogParams,
+) -> Result<GitLogResult, CoreError> {
     let repo = open_repo(root)?;
     let commits = repo
         .log(params.limit as usize)
@@ -129,6 +168,23 @@ fn truncate_patch(patch: String) -> (String, bool) {
 }
 
 pub(crate) fn branches(
+    workspace_id: &str,
+    root: &Path,
+    generation: u64,
+) -> Result<GitBranchesResult, CoreError> {
+    let error = match gix_branches(workspace_id, root, generation) {
+        Ok(Some(result)) => return Ok(result),
+        Ok(None) => return Err(not_a_repository_error(root)),
+        Err(error) => error,
+    };
+    log::debug!(
+        "gix branches failed for {}: {error}; falling back to system git",
+        root.display()
+    );
+    branches_with_git(workspace_id, root, generation)
+}
+
+fn branches_with_git(
     workspace_id: &str,
     root: &Path,
     generation: u64,
@@ -502,6 +558,389 @@ fn gix_status(
         files,
         ignored,
         error: None,
+    }))
+}
+
+const GIX_FILE_LIMIT: usize = 2 * 1024 * 1024;
+const GIX_LOG_LIMIT: usize = 100;
+
+enum GixSide {
+    Missing,
+    TooLarge,
+    Data(Vec<u8>),
+}
+
+/// Discover a non-bare repository for the query paths. `Ok(None)` means the
+/// workspace is not inside a Git work tree.
+fn discover_gix_repo(root: &Path) -> Result<Option<gix::Repository>, CoreError> {
+    let repo = match gix::discover(root) {
+        Ok(repo) => repo,
+        Err(error) if is_not_repository_message(&error.to_string()) => return Ok(None),
+        Err(error) => return Err(gix_error(error)),
+    };
+    if repo.workdir().is_none() {
+        return Ok(None);
+    }
+    Ok(Some(repo))
+}
+
+fn not_a_repository_error(root: &Path) -> CoreError {
+    CoreError::new(
+        ErrorCode::NotARepository,
+        format!("workspace is not a git repository: {}", root.display()),
+    )
+}
+
+/// Whole-file diff through `gix`.
+///
+/// Staged changes compare HEAD against the index; unstaged changes compare the
+/// index against the working tree. The patch text and binary/truncation flags
+/// still come from the shared `cob-git` diff model so every driver produces the
+/// same unified text.
+fn gix_diff(
+    workspace_id: &str,
+    root: &Path,
+    generation: u64,
+    params: &GitDiffParams,
+) -> Result<Option<GitDiffResult>, CoreError> {
+    let Some(repo) = discover_gix_repo(root)? else {
+        return Ok(None);
+    };
+    let workdir = repo
+        .workdir()
+        .expect("discover_gix_repo rejects repositories without a work tree")
+        .to_path_buf();
+    let workdir = std::fs::canonicalize(&workdir).unwrap_or(workdir);
+    let root_canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let prefix = prefix_for(&root_canonical, &workdir);
+
+    let old_path_text = params.orig_path.as_deref().unwrap_or(&params.path);
+    let raw_path = cob_git::decode_status_path(&params.path);
+    let raw_old_path = cob_git::decode_status_path(old_path_text);
+    check_gix_path(&raw_path)?;
+    check_gix_path(&raw_old_path)?;
+    let full_path = repo_relative(&raw_path, &prefix);
+    let full_old_path = repo_relative(&raw_old_path, &prefix);
+
+    let (old, new) = if params.staged {
+        (
+            gix_blob_at_head(&repo, &full_old_path)?,
+            gix_blob_at_index(&repo, &full_path)?,
+        )
+    } else {
+        (
+            gix_blob_at_index(&repo, &full_old_path)?,
+            gix_worktree_file(&root_canonical, &raw_path)?,
+        )
+    };
+    let truncated = matches!(old, GixSide::TooLarge) || matches!(new, GixSide::TooLarge);
+    let old_bytes = match old {
+        GixSide::Data(bytes) => Some(bytes),
+        GixSide::Missing | GixSide::TooLarge => None,
+    };
+    let new_bytes = match new {
+        GixSide::Data(bytes) => Some(bytes),
+        GixSide::Missing | GixSide::TooLarge => None,
+    };
+    let file_diff = FileDiff::build(
+        &params.path,
+        old_path_text,
+        params.staged,
+        old_bytes.as_deref(),
+        new_bytes.as_deref(),
+        truncated,
+    );
+    let text = cob_git::unified_patch(&file_diff).unwrap_or_default();
+    Ok(Some(GitDiffResult {
+        workspace_id: workspace_id.to_string(),
+        generation,
+        path: params.path.clone(),
+        staged: params.staged,
+        text,
+        binary: file_diff.binary,
+        truncated: file_diff.truncated,
+    }))
+}
+
+fn repo_relative(path: &[u8], prefix: &str) -> Vec<u8> {
+    let mut full = Vec::with_capacity(prefix.len() + path.len());
+    full.extend_from_slice(prefix.as_bytes());
+    full.extend_from_slice(path);
+    full
+}
+
+/// Validate a workspace-relative path with the same rules as `cob-gitcmd`.
+fn check_gix_path(path: &[u8]) -> Result<(), CoreError> {
+    let has_parent = |separators: &[u8]| {
+        path.split(|byte| separators.contains(byte))
+            .any(|part| part == b"..")
+    };
+    let has_control = match std::str::from_utf8(path) {
+        Ok(text) => text.chars().any(char::is_control),
+        Err(_) => path.iter().any(|byte| *byte < 0x20 || *byte == 0x7f),
+    };
+    let unsafe_path = path.is_empty()
+        || path.starts_with(b"-")
+        || path.starts_with(b"/")
+        || has_control
+        || if cfg!(windows) {
+            path.starts_with(b"\\") || path.contains(&b':') || has_parent(b"/\\")
+        } else {
+            has_parent(b"/")
+        };
+    if unsafe_path {
+        return Err(CoreError::new(
+            ErrorCode::InvalidParams,
+            format!("unsafe git path: {}", String::from_utf8_lossy(path)),
+        ));
+    }
+    Ok(())
+}
+
+fn gix_path_components(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+    path.split(|byte| *byte == b'/')
+        .filter(|part| !part.is_empty())
+}
+
+fn gix_os_path(bytes: &[u8]) -> std::path::PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        std::path::PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+fn read_gix_blob(repo: &gix::Repository, id: gix::ObjectId) -> Result<GixSide, CoreError> {
+    let mut blob = repo.find_blob(id).map_err(gix_error)?;
+    if blob.data.len() > GIX_FILE_LIMIT {
+        return Ok(GixSide::TooLarge);
+    }
+    Ok(GixSide::Data(blob.take_data()))
+}
+
+fn gix_blob_at_index(repo: &gix::Repository, path: &[u8]) -> Result<GixSide, CoreError> {
+    let index = repo.index_or_empty().map_err(gix_error)?;
+    let Some(entry) = index.entry_by_path(path.as_bstr()) else {
+        return Ok(GixSide::Missing);
+    };
+    read_gix_blob(repo, entry.id)
+}
+
+fn gix_blob_at_head(repo: &gix::Repository, path: &[u8]) -> Result<GixSide, CoreError> {
+    let head = repo.head().map_err(gix_error)?;
+    if head.is_unborn() {
+        return Ok(GixSide::Missing);
+    }
+    let head_id = head.into_peeled_id().map_err(gix_error)?;
+    let tree = repo
+        .find_commit(head_id.detach())
+        .map_err(gix_error)?
+        .tree()
+        .map_err(gix_error)?;
+    let Some(entry) = tree
+        .lookup_entry(gix_path_components(path))
+        .map_err(gix_error)?
+    else {
+        return Ok(GixSide::Missing);
+    };
+    if matches!(
+        entry.mode().kind(),
+        gix::objs::tree::EntryKind::Tree | gix::objs::tree::EntryKind::Commit
+    ) {
+        return Ok(GixSide::Missing);
+    }
+    read_gix_blob(repo, entry.oid().to_owned())
+}
+
+fn gix_worktree_file(root: &Path, path: &[u8]) -> Result<GixSide, CoreError> {
+    let target = root.join(gix_os_path(path));
+    check_gix_escape(root, &target, path)?;
+    let metadata = match std::fs::metadata(&target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(GixSide::Missing),
+        Err(error) => return Err(worktree_read_error(path, error)),
+    };
+    if metadata.is_dir() {
+        return Err(CoreError::new(
+            ErrorCode::Internal,
+            format!("{} is a directory", String::from_utf8_lossy(path)),
+        ));
+    }
+    if metadata.len() > GIX_FILE_LIMIT as u64 {
+        return Ok(GixSide::TooLarge);
+    }
+    let mut file = std::fs::File::open(&target).map_err(|e| worktree_read_error(path, e))?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes)
+        .map_err(|e| worktree_read_error(path, e))?;
+    if bytes.len() > GIX_FILE_LIMIT {
+        return Ok(GixSide::TooLarge);
+    }
+    Ok(GixSide::Data(bytes))
+}
+
+fn check_gix_escape(root: &Path, target: &Path, path: &[u8]) -> Result<(), CoreError> {
+    let mut probe = target;
+    loop {
+        match std::fs::canonicalize(probe) {
+            Ok(resolved) => {
+                if !resolved.starts_with(root) {
+                    return Err(CoreError::new(
+                        ErrorCode::InvalidParams,
+                        format!("unsafe git path: {}", String::from_utf8_lossy(path)),
+                    ));
+                }
+                return Ok(());
+            }
+            Err(_) => match probe.parent() {
+                Some(parent) => probe = parent,
+                None => return Ok(()),
+            },
+        }
+    }
+}
+
+fn worktree_read_error(path: &[u8], error: std::io::Error) -> CoreError {
+    let message = format!("cannot read {}: {error}", String::from_utf8_lossy(path));
+    let code = if error.kind() == std::io::ErrorKind::PermissionDenied {
+        ErrorCode::PermissionDenied
+    } else {
+        ErrorCode::Internal
+    };
+    CoreError::new(code, message)
+}
+
+/// Recent commit metadata through `gix`, newest first, with the same fields
+/// and limit clamp as `git log --format=%h%x09%an%x09%ad%x09%s --date=short`.
+fn gix_log(
+    workspace_id: &str,
+    root: &Path,
+    generation: u64,
+    params: &GitLogParams,
+) -> Result<Option<GitLogResult>, CoreError> {
+    let Some(repo) = discover_gix_repo(root)? else {
+        return Ok(None);
+    };
+    let head = repo.head().map_err(gix_error)?;
+    if head.is_unborn() {
+        return Err(gix_error("current branch does not have any commits yet"));
+    }
+    let head_id = head.into_peeled_id().map_err(gix_error)?;
+    let limit = (params.limit as usize).clamp(1, GIX_LOG_LIMIT);
+    let walk = repo
+        .rev_walk([head_id.detach()])
+        .sorting(gix::revision::walk::Sorting::ByCommitTime(
+            gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+        ))
+        .all()
+        .map_err(gix_error)?;
+    let mut commits = Vec::new();
+    for info in walk.take(limit) {
+        let info = info.map_err(gix_error)?;
+        let commit = repo.find_commit(info.id).map_err(gix_error)?;
+        let author = commit.author().map_err(gix_error)?;
+        let date = author
+            .time()
+            .map_err(gix_error)?
+            .format(gix::date::time::format::SHORT)
+            .map_err(gix_error)?;
+        let summary = commit.message().map_err(gix_error)?.summary();
+        let subject = String::from_utf8_lossy(summary.as_ref()).into_owned();
+        commits.push(GitCommitEntry {
+            hash: info.id().shorten_or_id().to_string(),
+            author: String::from_utf8_lossy(author.name).into_owned(),
+            date,
+            subject,
+        });
+    }
+    Ok(Some(GitLogResult {
+        workspace_id: workspace_id.to_string(),
+        generation,
+        commits,
+    }))
+}
+
+/// `git for-each-ref`'s `%(refname:short)` form: `refs/remotes/origin/HEAD`
+/// shortens to `origin`, not `origin/HEAD`.
+fn short_branch_name(full: &BStr) -> String {
+    let bytes: &[u8] = full.as_ref();
+    if let Some(rest) = bytes.strip_prefix(b"refs/remotes/") {
+        if let Some(remote) = rest.strip_suffix(b"/HEAD") {
+            return String::from_utf8_lossy(remote).into_owned();
+        }
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if let Some(rest) = bytes.strip_prefix(b"refs/heads/") {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Local and remote-tracking branches through `gix`, with the same names,
+/// upstream and divergence fields as `git for-each-ref`.
+fn gix_branches(
+    workspace_id: &str,
+    root: &Path,
+    generation: u64,
+) -> Result<Option<GitBranchesResult>, CoreError> {
+    let Some(repo) = discover_gix_repo(root)? else {
+        return Ok(None);
+    };
+    let head_name = repo.head_name().map_err(gix_error)?;
+    let mut entries: Vec<(Vec<u8>, GitBranchEntry)> = Vec::new();
+    for reference in repo
+        .references()
+        .map_err(gix_error)?
+        .all()
+        .map_err(gix_error)?
+    {
+        let reference = reference.map_err(gix_error)?;
+        let full_name = reference.name().as_bstr();
+        let is_local = full_name.starts_with(b"refs/heads/");
+        let is_remote = full_name.starts_with(b"refs/remotes/");
+        if !is_local && !is_remote {
+            continue;
+        }
+        let name = short_branch_name(full_name);
+        let current = head_name
+            .as_ref()
+            .is_some_and(|head| head.as_bstr() == full_name);
+        let mut upstream = None;
+        let mut ahead = 0u32;
+        let mut behind = 0u32;
+        if is_local
+            && let Some(Ok(tracking)) =
+                reference.remote_tracking_ref_name(gix::remote::Direction::Fetch)
+        {
+            upstream = Some(short_branch_name(tracking.as_bstr()));
+            if let Ok(local_id) = repo.rev_parse_single(reference.name().as_bstr())
+                && let Ok(tracking_id) = repo.rev_parse_single(tracking.as_bstr())
+            {
+                ahead = count_commits(&repo, local_id.detach(), tracking_id.detach()).unwrap_or(0);
+                behind = count_commits(&repo, tracking_id.detach(), local_id.detach()).unwrap_or(0);
+            }
+        }
+        entries.push((
+            full_name.to_vec(),
+            GitBranchEntry {
+                name,
+                current,
+                upstream,
+                ahead,
+                behind,
+            },
+        ));
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let branches = entries.into_iter().map(|(_, entry)| entry).collect();
+    Ok(Some(GitBranchesResult {
+        workspace_id: workspace_id.to_string(),
+        generation,
+        branches,
     }))
 }
 
@@ -1089,5 +1528,334 @@ mod tests {
                 .all(|file| !file.path.contains("outside"))
         );
         assert!(status.files.iter().all(|file| !file.path.contains("..")));
+    }
+
+    fn run_git_dated(dir: &Path, args: &[&str], date: &str) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .output()
+            .unwrap_or_else(|error| panic!("cannot run git {args:?}: {error}"));
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn git_output(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap_or_else(|error| panic!("cannot run git {args:?}: {error}"));
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn gix_diff_matches_system_git_for_worktree_index_and_rename() {
+        let (_dir, path) = temp_repo();
+        std::fs::write(path.join("tracked.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(path.join("new.txt"), "brand new\n").unwrap();
+
+        let unstaged_params = GitDiffParams {
+            workspace_id: "ws-1".into(),
+            path: "tracked.txt".into(),
+            orig_path: None,
+            staged: false,
+        };
+        let gix_unstaged = gix_diff("ws-1", &path, 5, &unstaged_params)
+            .unwrap()
+            .expect("gix diff result");
+        let git_unstaged = diff_with_git("ws-1", &path, 5, unstaged_params).unwrap();
+        assert_eq!(gix_unstaged, git_unstaged);
+        assert!(gix_unstaged.text.contains("+two"));
+        assert!(!gix_unstaged.binary);
+        assert!(!gix_unstaged.truncated);
+
+        let untracked_params = GitDiffParams {
+            workspace_id: "ws-1".into(),
+            path: "new.txt".into(),
+            orig_path: None,
+            staged: false,
+        };
+        let gix_untracked = gix_diff("ws-1", &path, 5, &untracked_params)
+            .unwrap()
+            .expect("gix untracked diff");
+        let git_untracked = diff_with_git("ws-1", &path, 5, untracked_params).unwrap();
+        assert_eq!(gix_untracked, git_untracked);
+        assert!(gix_untracked.text.contains("+brand new"));
+
+        run_git(&path, &["mv", "tracked.txt", "renamed.txt"]);
+        std::fs::write(path.join("renamed.txt"), "one\nrenamed\n").unwrap();
+        run_git(&path, &["add", "renamed.txt"]);
+        let staged_params = GitDiffParams {
+            workspace_id: "ws-1".into(),
+            path: "renamed.txt".into(),
+            orig_path: Some("tracked.txt".into()),
+            staged: true,
+        };
+        let gix_staged = gix_diff("ws-1", &path, 5, &staged_params)
+            .unwrap()
+            .expect("gix staged diff");
+        let git_staged = diff_with_git("ws-1", &path, 5, staged_params).unwrap();
+        assert_eq!(gix_staged, git_staged);
+        assert!(gix_staged.text.contains("a/tracked.txt"));
+        assert!(gix_staged.text.contains("b/renamed.txt"));
+        assert!(gix_staged.text.contains("+renamed"));
+    }
+
+    #[test]
+    fn gix_diff_reports_binary_and_truncated_sides() {
+        let (_dir, path) = temp_repo();
+        std::fs::write(path.join("tracked.txt"), b"one\0two\n").unwrap();
+        let binary_params = GitDiffParams {
+            workspace_id: "ws-1".into(),
+            path: "tracked.txt".into(),
+            orig_path: None,
+            staged: false,
+        };
+        let binary = gix_diff("ws-1", &path, 0, &binary_params)
+            .unwrap()
+            .expect("gix binary diff");
+        let git_binary = diff_with_git("ws-1", &path, 0, binary_params).unwrap();
+        assert_eq!(binary, git_binary);
+        assert!(binary.binary);
+        assert!(binary.text.is_empty());
+
+        let large = vec![b'a'; GIX_FILE_LIMIT + 1];
+        std::fs::write(path.join("tracked.txt"), &large).unwrap();
+        let truncated_params = GitDiffParams {
+            workspace_id: "ws-1".into(),
+            path: "tracked.txt".into(),
+            orig_path: None,
+            staged: false,
+        };
+        let truncated = gix_diff("ws-1", &path, 0, &truncated_params)
+            .unwrap()
+            .expect("gix truncated diff");
+        assert!(truncated.truncated);
+        assert!(!truncated.binary);
+        assert!(truncated.text.is_empty());
+    }
+
+    #[test]
+    fn gix_log_matches_system_git_order_fields_and_limit() {
+        let (_dir, path) = temp_repo();
+        std::fs::write(path.join("tracked.txt"), "two\n").unwrap();
+        run_git(&path, &["add", "tracked.txt"]);
+        run_git_dated(
+            &path,
+            &[
+                "commit",
+                "-m",
+                "second subject\ncontinued line\n\nbody text",
+            ],
+            "2030-01-02T03:04:05+0000",
+        );
+        std::fs::write(path.join("tracked.txt"), "three\n").unwrap();
+        run_git(&path, &["add", "tracked.txt"]);
+        run_git_dated(
+            &path,
+            &["commit", "-m", "third"],
+            "2031-02-03T04:05:06+0000",
+        );
+
+        let params = GitLogParams {
+            workspace_id: "ws-1".into(),
+            limit: 10,
+        };
+        let gix_result = gix_log("ws-1", &path, 6, &params)
+            .unwrap()
+            .expect("gix log result");
+        let git_result = log_with_git("ws-1", &path, 6, params.clone()).unwrap();
+        assert_eq!(gix_result, git_result);
+        assert_eq!(gix_result.generation, 6);
+        assert_eq!(gix_result.commits.len(), 3);
+        assert_eq!(gix_result.commits[0].subject, "third");
+        assert_eq!(
+            gix_result.commits[1].subject,
+            "second subject continued line"
+        );
+        assert_eq!(gix_result.commits[2].subject, "initial");
+        assert!(gix_result.commits[0].date.starts_with("2031-02-03"));
+        assert_eq!(gix_result.commits[0].author, "Test");
+        assert!(!gix_result.commits[0].hash.is_empty());
+
+        let limited = gix_log(
+            "ws-1",
+            &path,
+            6,
+            &GitLogParams {
+                workspace_id: "ws-1".into(),
+                limit: 1,
+            },
+        )
+        .unwrap()
+        .expect("gix limited log");
+        assert_eq!(limited.commits.len(), 1);
+        assert_eq!(limited.commits[0].subject, "third");
+    }
+
+    #[test]
+    fn gix_branches_match_system_git_with_upstream_divergence() {
+        let (_dir, path) = temp_repo();
+        let main = git_output(&path, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        let base = git_output(&path, &["rev-parse", "HEAD"]);
+
+        run_git(&path, &["branch", "feature", &base]);
+        std::fs::write(path.join("tracked.txt"), "local\n").unwrap();
+        run_git(&path, &["add", "tracked.txt"]);
+        run_git_dated(
+            &path,
+            &["commit", "-m", "local"],
+            "2030-03-01T00:00:00+0000",
+        );
+
+        run_git(
+            &path,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git",
+            ],
+        );
+        run_git(
+            &path,
+            &["config", &format!("branch.{main}.remote"), "origin"],
+        );
+        run_git(
+            &path,
+            &["config", &format!("branch.{main}.merge"), "refs/heads/main"],
+        );
+        run_git(&path, &["update-ref", "refs/remotes/origin/main", &base]);
+        run_git(
+            &path,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+
+        // A diverged remote tip: both sides have one commit since the base.
+        run_git(&path, &["checkout", "feature"]);
+        std::fs::write(path.join("tracked.txt"), "remote\n").unwrap();
+        run_git(&path, &["add", "tracked.txt"]);
+        run_git_dated(
+            &path,
+            &["commit", "-m", "remote"],
+            "2030-03-02T00:00:00+0000",
+        );
+        let remote_tip = git_output(&path, &["rev-parse", "HEAD"]);
+        run_git(&path, &["checkout", &main]);
+        run_git(
+            &path,
+            &["update-ref", "refs/remotes/origin/main", &remote_tip],
+        );
+
+        let gix_result = gix_branches("ws-1", &path, 9)
+            .unwrap()
+            .expect("gix branches result");
+        let git_result = branches_with_git("ws-1", &path, 9).unwrap();
+        assert_eq!(gix_result, git_result);
+
+        let current = gix_result
+            .branches
+            .iter()
+            .find(|branch| branch.current)
+            .expect("current branch");
+        assert_eq!(current.name, main);
+        assert_eq!(current.upstream.as_deref(), Some("origin/main"));
+        assert_eq!(current.ahead, 1);
+        assert_eq!(current.behind, 1);
+
+        let feature = gix_result
+            .branches
+            .iter()
+            .find(|branch| branch.name == "feature")
+            .expect("feature branch");
+        assert!(!feature.current);
+        assert_eq!(feature.upstream, None);
+        assert_eq!(feature.ahead, 0);
+        assert_eq!(feature.behind, 0);
+
+        let remote = gix_result
+            .branches
+            .iter()
+            .find(|branch| branch.name == "origin/main")
+            .expect("remote tracking branch");
+        assert!(!remote.current);
+        assert_eq!(remote.upstream, None);
+    }
+
+    #[test]
+    fn gix_diff_resolves_subdirectory_workspace_and_rejects_bad_paths() {
+        let (_dir, path) = temp_repo();
+        let sub = path.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("inside.txt"), "base\n").unwrap();
+        run_git(&path, &["add", "sub/inside.txt"]);
+        run_git(&path, &["commit", "-m", "add inside"]);
+        std::fs::write(sub.join("inside.txt"), "base\nchanged\n").unwrap();
+        let sub = std::fs::canonicalize(&sub).unwrap();
+
+        let params = GitDiffParams {
+            workspace_id: "ws-1".into(),
+            path: "inside.txt".into(),
+            orig_path: None,
+            staged: false,
+        };
+        let gix_result = gix_diff("ws-1", &sub, 2, &params)
+            .unwrap()
+            .expect("gix subdirectory diff");
+        let git_result = diff_with_git("ws-1", &sub, 2, params).unwrap();
+        assert_eq!(gix_result, git_result);
+        assert!(gix_result.text.contains("+changed"));
+
+        let bad = diff(
+            "ws-1",
+            &sub,
+            2,
+            GitDiffParams {
+                workspace_id: "ws-1".into(),
+                path: "../outside".into(),
+                orig_path: None,
+                staged: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bad.code, ErrorCode::InvalidParams);
+    }
+
+    #[test]
+    fn gix_queries_reject_non_repositories() {
+        let dir = tempfile::tempdir().unwrap();
+        if gix::discover(dir.path()).is_ok() {
+            return;
+        }
+        let branches_error = branches("ws-1", dir.path(), 0).unwrap_err();
+        assert_eq!(branches_error.code, ErrorCode::NotARepository);
+        let log_error = log(
+            "ws-1",
+            dir.path(),
+            0,
+            GitLogParams {
+                workspace_id: "ws-1".into(),
+                limit: 5,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(log_error.code, ErrorCode::NotARepository);
     }
 }
