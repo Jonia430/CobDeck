@@ -1,12 +1,39 @@
-# CobDeck
+<div align="center">
+  <img src="docs/icon.png" width="96" alt="CobDeck Logo">
 
-[简体中文](README.md) · English
+  <h1>CobDeck</h1>
 
-A native terminal workbench built with GPUI, designed for Agent CLIs: manage multiple workspaces in one window, with Agent status tracking, terminal splits, file and Git management, and an SSH mode for connecting to multiple remote hosts.
+  <p><strong>A native terminal workbench built with GPUI, designed for Agent CLIs</strong></p>
+
+  <p><a href="README.md">简体中文</a> · English</p>
+
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2ea44f.svg" alt="License: MIT"></a>
+    <img src="https://img.shields.io/badge/Rust-native-ce422b.svg" alt="Rust">
+    <img src="https://img.shields.io/badge/GPUI-0.11-6f42c1.svg" alt="GPUI">
+    <img src="https://img.shields.io/badge/libghostty--vt-1.0.1-2ea44f.svg" alt="libghostty-vt">
+    <img src="https://img.shields.io/badge/SSH%20%2F%20SFTP-native-0969da.svg" alt="SSH / SFTP">
+  </p>
+
+  <p>
+    <a href="#highlights">Highlights</a> ·
+    <a href="#terminal-model">Terminal model</a> ·
+    <a href="#tech-stack">Tech stack</a> ·
+    <a href="#build-and-run">Build and run</a> ·
+    <a href="#usage">Usage</a> ·
+    <a href="#documentation">Documentation</a>
+  </p>
+</div>
+
+Manage multiple workspaces in one window, with Agent status tracking, terminal splits, file and Git management, and an SSH mode for connecting to multiple remote hosts.
 
 Local sessions run over PTY and remote sessions connect directly over SSH. Files, Git, search, the editor, and Agent detection behave the same locally and remotely, with no server-side component to deploy. For product positioning and architecture trade-offs see [docs/PRODUCT.md](docs/PRODUCT.md); for the original requirements document see [docs/PRD.md](docs/PRD.md) (historical).
 
-![CobDeck overview](docs/overview.png)
+<p align="center">
+  <a href="docs/overview.png">
+    <img src="docs/overview.png" width="100%" alt="CobDeck overview">
+  </a>
+</p>
 
 ## Highlights
 

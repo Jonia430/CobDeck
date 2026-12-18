@@ -1,12 +1,39 @@
-# CobDeck
+<div align="center">
+  <img src="docs/icon.png" width="96" alt="CobDeck Logo">
 
-简体中文 · [English](README.en.md)
+  <h1>CobDeck</h1>
 
-用 GPUI 打造的原生终端工作台，专为 Agent CLI 设计：一个窗口管理多个工作区，支持 Agent 状态跟踪、终端分屏、文件与 Git 管理，并可切换到 SSH 模式连接多台远程主机。
+  <p><strong>用 GPUI 打造的原生终端工作台，专为 Agent CLI 设计</strong></p>
+
+  <p>简体中文 · <a href="README.en.md">English</a></p>
+
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2ea44f.svg" alt="License: MIT"></a>
+    <img src="https://img.shields.io/badge/Rust-native-ce422b.svg" alt="Rust">
+    <img src="https://img.shields.io/badge/GPUI-0.11-6f42c1.svg" alt="GPUI">
+    <img src="https://img.shields.io/badge/libghostty--vt-1.0.1-2ea44f.svg" alt="libghostty-vt">
+    <img src="https://img.shields.io/badge/SSH%20%2F%20SFTP-native-0969da.svg" alt="SSH / SFTP">
+  </p>
+
+  <p>
+    <a href="#核心优势">核心优势</a> ·
+    <a href="#终端模型">终端模型</a> ·
+    <a href="#技术栈">技术栈</a> ·
+    <a href="#构建与运行">构建与运行</a> ·
+    <a href="#使用">使用</a> ·
+    <a href="#文档">文档</a>
+  </p>
+</div>
+
+一个窗口管理多个工作区，支持 Agent 状态跟踪、终端分屏、文件与 Git 管理，并可切换到 SSH 模式连接多台远程主机。
 
 本地通过 PTY 运行，远程通过 SSH 直连；文件、Git、搜索、编辑器和 Agent 检测在远程与本地保持一致，无需部署服务端。产品定位与架构取舍见 [docs/PRODUCT.md](docs/PRODUCT.md)，最初的需求梳理见 [docs/PRD.md](docs/PRD.md)（历史文档）。
 
-![CobDeck 界面概览](docs/overview.png)
+<p align="center">
+  <a href="docs/overview.png">
+    <img src="docs/overview.png" width="100%" alt="CobDeck 界面概览">
+  </a>
+</p>
 
 ## 核心优势
 
