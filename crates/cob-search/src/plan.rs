@@ -5,12 +5,14 @@
 //! is parsed here as well, so the SEARCH panel and the command palette cannot
 //! disagree about what a grep line means.
 
-use crate::SearchOptions;
+use crate::{SearchOptions, VCS_DIRS};
 
 /// Separates the file-name list from the content matches in remote output.
 pub const MARKER: &str = cob_brand::FILE_SEARCH_MARKER;
 /// Names the remote `find` pipeline may emit before it is cut off.
 const NAME_LINE_LIMIT: usize = 1500;
+/// Ignore files discovered per remote search (`.gitignore` / `.ignore`).
+const IGNORE_FILE_LIMIT: usize = 500;
 /// Directories the remote backend skips by default.
 ///
 /// This is the local walker's list (`crate::IGNORE_DIRS`), so both backends
@@ -140,6 +142,39 @@ impl SearchPlan {
         }
     }
 
+    /// List the workspace's `.gitignore` and `.ignore` files so the caller can
+    /// read them over SFTP and filter remote hits with the same rules as the
+    /// local walker. VCS metadata and built-in dependency directories are not
+    /// descended.
+    pub fn ignore_files_command(
+        &self,
+        root: &str,
+        quote: impl Fn(&str) -> String,
+    ) -> String {
+        let mut dirs: Vec<String> = VCS_DIRS.iter().map(|name| (*name).to_string()).collect();
+        for name in self.effective_exclude_dirs() {
+            if !dirs.contains(&name) {
+                dirs.push(name);
+            }
+        }
+        let prune = dirs
+            .iter()
+            .map(|name| format!("-name {}", quote(name)))
+            .collect::<Vec<_>>()
+            .join(" -o ");
+        format!(
+            "cd {} || exit 1; find . {} {} {} -prune -o -type f {} -name {} -o -name {} {} -print | head -{IGNORE_FILE_LIMIT}",
+            quote(root),
+            quote("("),
+            prune,
+            quote(")"),
+            quote("("),
+            quote(".gitignore"),
+            quote(".ignore"),
+            quote(")"),
+        )
+    }
+
     /// Server-side filename pipeline. The query is filtered before the line
     /// cap so a large repository cannot fill the first 1500 rows with unrelated
     /// paths. The same case, whole-word and regex toggles used by content
@@ -150,7 +185,13 @@ impl SearchPlan {
         if !self.options.hidden {
             pruned.push(format!("-path {}", quote("*/.*")));
         }
+        let mut dirs: Vec<String> = VCS_DIRS.iter().map(|name| (*name).to_string()).collect();
         for name in self.effective_exclude_dirs() {
+            if !dirs.contains(&name) {
+                dirs.push(name);
+            }
+        }
+        for name in dirs {
             pruned.push(format!("-name {}", quote(&name)));
         }
         let find = if pruned.is_empty() {
@@ -213,14 +254,20 @@ impl SearchPlan {
         // hidden directory such as `.git` still descends unless it is also
         // listed in `--exclude-dir`.
         let hidden = if options.hidden {
-            format!(
-                " --exclude-dir={} --exclude-dir={} --exclude-dir={}",
-                quote(".git"),
-                quote(".hg"),
-                quote(".svn"),
-            )
+            VCS_DIRS
+                .iter()
+                .map(|name| format!(" --exclude-dir={}", quote(name)))
+                .collect::<String>()
         } else {
-            format!(" --exclude={} --exclude-dir={}", quote(".*"), quote(".*"),)
+            // Do not use `--exclude-dir='.*'`: GNU grep 3.1 tests the '.' start
+            // directory against that pattern and skips the whole search. These
+            // two patterns match every hidden directory but neither '.' nor '..'.
+            format!(
+                " --exclude={} --exclude-dir={} --exclude-dir={}",
+                quote(".*"),
+                quote(".[!.]*"),
+                quote("..?*"),
+            )
         };
         let limit = match self.mode {
             SearchMode::Names { limit }
@@ -261,7 +308,7 @@ impl SearchPlan {
             if path.is_empty() {
                 continue;
             }
-            if path_is_hidden(path) {
+            if path_is_vcs(path) || (!self.options.hidden && path_is_hidden(path)) {
                 continue;
             }
             let name = path.rsplit('/').next().unwrap_or(path);
@@ -277,7 +324,7 @@ impl SearchPlan {
             .map(|(_, path, name)| RemoteFileHit { path, name })
             .collect();
 
-        let contents = parse_grep_lines(content_text, caps.content_hits);
+        let contents = parse_grep_lines(content_text, caps.content_hits, self.options.hidden);
         let truncated = names.len() >= caps.name_lines
             || files_truncated
             || contents.len() >= caps.content_hits;
@@ -335,7 +382,11 @@ pub struct RemoteSearchOutput {
 /// Parse `grep -n` output (`./path:line:text`) into content hits, attaching
 /// `grep -C` context (`./path-line-text`) to the neighbouring match. A `--`
 /// line ends one context group; grep emits it when matches are not adjacent.
-pub fn parse_grep_lines(output: &str, limit: usize) -> Vec<RemoteContentHit> {
+pub fn parse_grep_lines(
+    output: &str,
+    limit: usize,
+    include_hidden: bool,
+) -> Vec<RemoteContentHit> {
     let mut hits = Vec::new();
     let mut group: Vec<GrepEntry> = Vec::new();
     for line in output.lines() {
@@ -347,9 +398,9 @@ pub fn parse_grep_lines(output: &str, limit: usize) -> Vec<RemoteContentHit> {
             flush_group(&mut group, &mut hits, limit);
             continue;
         }
-        if let Some(hit) = parse_grep_line(line) {
+        if let Some(hit) = parse_grep_line(line, include_hidden) {
             group.push(GrepEntry::Match(hit));
-        } else if let Some(text) = parse_grep_context_line(line) {
+        } else if let Some(text) = parse_grep_context_line(line, include_hidden) {
             group.push(GrepEntry::Context(text));
         }
     }
@@ -393,7 +444,7 @@ fn flush_group(group: &mut Vec<GrepEntry>, hits: &mut Vec<RemoteContentHit>, lim
     group.clear();
 }
 
-fn parse_grep_line(line: &str) -> Option<RemoteContentHit> {
+fn parse_grep_line(line: &str, include_hidden: bool) -> Option<RemoteContentHit> {
     let line = line.trim();
     if line.is_empty() {
         return None;
@@ -402,7 +453,7 @@ fn parse_grep_line(line: &str) -> Option<RemoteContentHit> {
     let raw_path = parts.next()?;
     let line_number = parts.next()?.parse::<usize>().ok()?;
     let path = raw_path.trim_start_matches("./");
-    if path.is_empty() || path_is_hidden(path) {
+    if path.is_empty() || path_is_vcs(path) || (!include_hidden && path_is_hidden(path)) {
         return None;
     }
     Some(RemoteContentHit {
@@ -417,7 +468,7 @@ fn parse_grep_line(line: &str) -> Option<RemoteContentHit> {
 /// `grep -C` prints context as `./path-line-text`. Ambiguity with a hyphenated
 /// path or text is inherent to this format; the numeric second field is what
 /// distinguishes it from any other line.
-fn parse_grep_context_line(line: &str) -> Option<String> {
+fn parse_grep_context_line(line: &str, include_hidden: bool) -> Option<String> {
     let line = line.trim();
     if line.is_empty() {
         return None;
@@ -426,7 +477,7 @@ fn parse_grep_context_line(line: &str) -> Option<String> {
     let raw_path = parts.next()?;
     parts.next()?.parse::<usize>().ok()?;
     let path = raw_path.trim_start_matches("./");
-    if path.is_empty() || path_is_hidden(path) {
+    if path.is_empty() || path_is_vcs(path) || (!include_hidden && path_is_hidden(path)) {
         return None;
     }
     Some(parts.next().unwrap_or("").trim_end().to_string())
@@ -480,6 +531,10 @@ fn directory_pattern_name(pattern: &str) -> Option<String> {
 
 fn path_is_hidden(path: &str) -> bool {
     path.split('/').any(|part| part.starts_with('.'))
+}
+
+fn path_is_vcs(path: &str) -> bool {
+    path.split('/').any(|part| VCS_DIRS.contains(&part))
 }
 
 #[cfg(test)]
@@ -593,6 +648,58 @@ mod tests {
     }
 
     #[test]
+    fn hidden_paths_are_kept_when_the_hidden_option_is_enabled() {
+        let options = SearchOptions {
+            hidden: true,
+            ..SearchOptions::default()
+        };
+        let output = "./.github/workflows/ci.yml\n./.git/config\n./src/a.rs\n\
+                      __COBDECK_FILE_SEARCH__\n\
+                      ./.github/workflows/ci.yml:2:github workflow\n\
+                      ./.git/config:1:github\n";
+        let parsed = plan(options, SearchMode::Matches { limit: 100 })
+            .parse_remote(output, "github", ParseCaps::default())
+            .unwrap();
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].path, ".github/workflows/ci.yml");
+        assert_eq!(parsed.contents.len(), 1);
+        assert_eq!(parsed.contents[0].path, ".github/workflows/ci.yml");
+        assert_eq!(parsed.contents[0].preview, "github workflow");
+    }
+
+    #[test]
+    fn ignore_discovery_prunes_builtins_and_lists_gitignore_files() {
+        let command = plan(SearchOptions::default(), SearchMode::Content { limit: 5 })
+            .ignore_files_command("/srv/app", quote);
+        assert!(command.contains("cd '/srv/app' || exit 1"), "{command}");
+        assert!(command.contains("find . '(' -name '.git'"), "{command}");
+        assert!(command.contains("-name 'node_modules'"), "{command}");
+        assert!(
+            command.contains("-type f '(' -name '.gitignore' -o -name '.ignore' ')' -print"),
+            "{command}"
+        );
+        assert!(command.contains("head -500"), "{command}");
+    }
+
+    #[test]
+    fn hidden_name_search_still_prunes_vcs_metadata() {
+        let options = SearchOptions {
+            hidden: true,
+            ..SearchOptions::default()
+        };
+        let command = plan(options, SearchMode::Names { limit: 10 }).remote_command(
+            "/srv/app",
+            "github",
+            quote,
+        );
+        assert!(!command.contains("*/.*"), "{command}");
+        for name in [".git", ".hg", ".svn"] {
+            assert!(command.contains(&format!("-name '{name}'")), "{command}");
+        }
+        assert!(command.contains("-name 'node_modules'"), "{command}");
+    }
+
+    #[test]
     fn hidden_paths_are_dropped_from_both_lists() {
         let output = "./.hidden/x.rs\n./src/a.rs\n__COBDECK_FILE_SEARCH__\n./.git/x.rs:1:hit\n./src/a.rs:2:hit\n";
         let parsed = plan(SearchOptions::default(), SearchMode::Matches { limit: 100 })
@@ -695,14 +802,14 @@ mod tests {
 
     #[test]
     fn context_and_separator_lines_are_not_hits() {
-        assert!(parse_grep_lines("./a.rs-3:only context\n", 10).is_empty());
-        assert!(parse_grep_lines("./a.rs-3-only context\n", 10).is_empty());
-        assert!(parse_grep_lines("--\n", 10).is_empty());
+        assert!(parse_grep_lines("./a.rs-3:only context\n", 10, false).is_empty());
+        assert!(parse_grep_lines("./a.rs-3-only context\n", 10, false).is_empty());
+        assert!(parse_grep_lines("--\n", 10, false).is_empty());
     }
 
     #[test]
     fn grep_lines_and_file_lists_share_one_parser() {
-        let hits = parse_grep_lines("./src/a.rs:12:  let x = 1;\n./b.rs:3:bb\n", 10);
+        let hits = parse_grep_lines("./src/a.rs:12:  let x = 1;\n./b.rs:3:bb\n", 10, false);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, "src/a.rs");
         assert_eq!(hits[0].line, 12);
@@ -798,13 +905,15 @@ mod tests {
             .with_exclude_dirs(Vec::new())
             .remote_command("/srv/app", "x", quote);
         // Hidden-directory pruning is not part of the configurable exclude
-        // list, so the default `--exclude-dir='.*'` stays while the built-ins
+        // list, so the default hidden-dir patterns stay while the built-ins
         // and user excludes are gone.
         assert!(!command.contains("--exclude-dir='target'"), "{command}");
         assert!(!command.contains("node_modules"), "{command}");
-        // With no excludes, only the hidden-path prune remains in `find`.
+        // With no excludes, the hidden-path prune and VCS metadata stay.
         assert!(
-            command.contains("find . '(' -path '*/.*' ')' -prune"),
+            command.contains(
+                "find . '(' -path '*/.*' -o -name '.git' -o -name '.hg' -o -name '.svn' ')' -prune"
+            ),
             "{command}"
         );
         assert!(command.contains("grep -Fi -e 'x'"), "{command}");
@@ -845,7 +954,12 @@ mod tests {
         let command = plan(SearchOptions::default(), SearchMode::Content { limit: 5 })
             .remote_command("/srv/app", "x", quote);
         assert!(command.contains("--exclude='.*'"), "{command}");
-        assert!(command.contains("--exclude-dir='.*'"), "{command}");
+        // GNU grep 3.1 matches the search's own '.' root against
+        // `--exclude-dir='.*'` and returns no matches, so hidden directories
+        // must be excluded without matching '.' or '..'.
+        assert!(!command.contains("--exclude-dir='.*'"), "{command}");
+        assert!(command.contains("--exclude-dir='.[!.]*'"), "{command}");
+        assert!(command.contains("--exclude-dir='..?*'"), "{command}");
         let command = plan(
             SearchOptions {
                 hidden: true,
@@ -856,6 +970,8 @@ mod tests {
         .remote_command("/srv/app", "x", quote);
         assert!(!command.contains("--exclude='.*'"), "{command}");
         assert!(!command.contains("--exclude-dir='.*'"), "{command}");
+        assert!(!command.contains(".[!.]*"), "{command}");
+        assert!(!command.contains("..?*"), "{command}");
         for name in [".git", ".hg", ".svn"] {
             assert!(
                 command.contains(&format!("--exclude-dir='{name}'")),

@@ -22,6 +22,7 @@ use cob_fs::{
 };
 use cob_remote::{RemoteEntry, RemoteFs, RemoteFsError, RemoteKind, RemoteListing, RemoteStat};
 use cob_search::SearchOptions;
+use cob_search::ignore_rules::IgnoreRules;
 use cob_search::plan::{
     MARKER, ParseCaps, RemoteSearchOutput, SearchMode, SearchPlan, parse_grep_lines,
 };
@@ -320,6 +321,16 @@ impl Backend {
                     options.timeout_ms = timeout_ms;
                     let limit = options.limit.clamp(1, 200);
                     let plan = SearchPlan::new(options, SearchMode::Names { limit });
+                    let rules = if plan.options().use_gitignore {
+                        match load_remote_ignore_rules(&remote, &plan, timeout, cancel.as_ref())
+                            .await?
+                        {
+                            Some(rules) => rules,
+                            None => return Ok(NameSearchResult::default()),
+                        }
+                    } else {
+                        IgnoreRules::new()
+                    };
                     let command =
                         plan.remote_command(remote.root(), &query, cob_session::posix_quote);
                     let output = remote
@@ -342,12 +353,15 @@ impl Backend {
                         stdout.push_str(MARKER);
                         stdout.push('\n');
                     }
-                    let parsed = plan
+                    let mut parsed = plan
                         .parse_remote(
                             &stdout,
                             &query,
                             ParseCaps {
-                                file_hits: limit,
+                                // Keep the full server-side name list before
+                                // dropping ignored paths so they cannot crowd
+                                // out the visible hits.
+                                file_hits: ParseCaps::default().name_lines,
                                 ..ParseCaps::default()
                             },
                         )
@@ -359,11 +373,20 @@ impl Backend {
                                 stderr.trim().to_string()
                             })
                         })?;
-                    Ok(name_search_result(
-                        parsed,
-                        output.truncated,
-                        output.timed_out,
-                    ))
+                    if !rules.is_empty() {
+                        parsed
+                            .files
+                            .retain(|hit| !rules.is_ignored(&hit.path, false));
+                        parsed
+                            .contents
+                            .retain(|hit| !rules.is_ignored(&hit.path, false));
+                    }
+                    let over_limit = parsed.files.len() > limit;
+                    parsed.files.truncate(limit);
+                    let mut result =
+                        name_search_result(parsed, output.truncated, output.timed_out);
+                    result.truncated |= over_limit;
+                    Ok(result)
                 })
             }
         }
@@ -497,7 +520,25 @@ impl Backend {
                     cob_search::validate_query(&query, &options)
                         .map_err(|error| FsError::Io(error.to_string()))?;
                     let limit = options.limit.clamp(1, 20_000);
-                    let plan = SearchPlan::new(options, SearchMode::Content { limit });
+                    // When ignored files are filtered on the client, fetch
+                    // extra server-side matches so ignored paths cannot fill
+                    // the head cap and hide real hits.
+                    let scan_limit = if options.use_gitignore {
+                        limit.saturating_mul(10).min(20_000)
+                    } else {
+                        limit
+                    };
+                    let plan = SearchPlan::new(options, SearchMode::Content { limit: scan_limit });
+                    let rules = if plan.options().use_gitignore {
+                        match load_remote_ignore_rules(&remote, &plan, timeout, cancel.as_ref())
+                            .await?
+                        {
+                            Some(rules) => rules,
+                            None => return Ok(RemoteContentResult::default()),
+                        }
+                    } else {
+                        IgnoreRules::new()
+                    };
                     let command =
                         plan.remote_command(remote.root(), &query, cob_session::posix_quote);
                     let output = remote
@@ -511,17 +552,21 @@ impl Backend {
                     if output.rejected {
                         return Err(FsError::Io(tr("SSH 服务端拒绝了远程搜索请求")));
                     }
+                    let include_hidden = plan.options().hidden;
                     // A timeout or output cap still has useful matches from the
                     // lines that arrived; mirror the local walker and return
                     // them with the cap flag instead of discarding the search.
                     if output.timed_out || output.truncated {
                         let text = complete_output_lines(output.stdout_text());
-                        let hits = parse_grep_lines(&text, limit);
-                        return Ok(RemoteContentResult {
-                            files: group_remote_hits(&hits),
-                            truncated: output.truncated || hits.len() >= limit,
-                            timed_out: output.timed_out,
-                        });
+                        return Ok(remote_content_result(
+                            &text,
+                            scan_limit,
+                            limit,
+                            include_hidden,
+                            &rules,
+                            output.truncated,
+                            output.timed_out,
+                        ));
                     }
                     // grep exits 1 for "no matches", which is a valid empty
                     // result; anything else is a real failure.
@@ -533,15 +578,108 @@ impl Backend {
                             stderr.trim().to_string()
                         }));
                     }
-                    let hits = parse_grep_lines(&output.stdout_text(), limit);
-                    Ok(RemoteContentResult {
-                        files: group_remote_hits(&hits),
-                        truncated: hits.len() >= limit,
-                        timed_out: false,
-                    })
+                    let text = output.stdout_text();
+                    Ok(remote_content_result(
+                        &text,
+                        scan_limit,
+                        limit,
+                        include_hidden,
+                        &rules,
+                        false,
+                        false,
+                    ))
                 })
             }
         }
+    }
+}
+
+/// Fetch the workspace's ignore files over SFTP and compile them for
+/// client-side filtering. Returns `None` when the cancellation probe fired
+/// while listing ignore files.
+async fn load_remote_ignore_rules(
+    remote: &RemoteFs,
+    plan: &SearchPlan,
+    timeout: Duration,
+    cancel: Option<&Cancellation>,
+) -> Result<Option<IgnoreRules>, FsError> {
+    let mut rules = IgnoreRules::new();
+    if let Ok(exclude) = remote.read_file(".git/info/exclude").await {
+        rules.add_file(".git/info/exclude", &exclude.text);
+    }
+    let command = plan.ignore_files_command(remote.root(), cob_session::posix_quote);
+    let output = match remote
+        .control()
+        .exec_cancellable(&command, timeout, 512 * 1024, cancel_probe(cancel.cloned()))
+        .await
+    {
+        Ok(output) => output,
+        Err(error) => {
+            log::debug!("remote ignore discovery failed: {error:#}");
+            return Ok(Some(rules));
+        }
+    };
+    if output.cancelled {
+        return Ok(None);
+    }
+    if output.rejected {
+        return Err(FsError::Io(tr("SSH 服务端拒绝了远程搜索请求")));
+    }
+    let text = if output.timed_out || output.truncated {
+        complete_output_lines(output.stdout_text())
+    } else {
+        output.stdout_text()
+    };
+    let mut paths: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| line.trim_start_matches("./").to_string())
+        .collect();
+    // Parent rules must be added before nested ones so ignore files inside an
+    // ignored directory can be skipped.
+    paths.sort_by(|left, right| {
+        let left_depth = left.matches('/').count();
+        let right_depth = right.matches('/').count();
+        left_depth
+            .cmp(&right_depth)
+            .then_with(|| left.cmp(right))
+    });
+    paths.dedup();
+    for path in paths {
+        match remote.read_file(&path).await {
+            Ok(file) => {
+                rules.add_file(&path, &file.text);
+            }
+            Err(error) => {
+                log::debug!("cannot read remote ignore file {path}: {error}");
+            }
+        }
+    }
+    Ok(Some(rules))
+}
+
+/// Parse grep output, drop ignored hits, and cap the result to `limit`.
+fn remote_content_result(
+    text: &str,
+    scan_limit: usize,
+    limit: usize,
+    include_hidden: bool,
+    rules: &IgnoreRules,
+    output_truncated: bool,
+    timed_out: bool,
+) -> RemoteContentResult {
+    let mut hits = parse_grep_lines(text, scan_limit, include_hidden);
+    let raw_truncated = hits.len() >= scan_limit;
+    if !rules.is_empty() {
+        hits.retain(|hit| !rules.is_ignored(&hit.path, false));
+    }
+    let truncated = output_truncated || raw_truncated || hits.len() >= limit;
+    hits.truncate(limit);
+    RemoteContentResult {
+        files: group_remote_hits(&hits),
+        truncated,
+        timed_out,
     }
 }
 
@@ -836,6 +974,21 @@ mod tests {
         let timed_out = name_search_result(parsed, false, true);
         assert!(!timed_out.truncated);
         assert!(timed_out.timed_out);
+    }
+
+    #[test]
+    fn remote_content_filters_gitignored_hits_before_applying_the_cap() {
+        let mut rules = IgnoreRules::new();
+        rules.add_file(".gitignore", "debug.log\n");
+        let output = "./keep.txt:1:hit\n./debug.log:2:hit\n";
+        let result = remote_content_result(output, 20, 10, true, &rules, false, false);
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(result.files[0].path, "keep.txt");
+        assert!(!result.truncated);
+
+        let capped = remote_content_result(output, 20, 1, true, &rules, false, false);
+        assert_eq!(capped.files.len(), 1);
+        assert!(capped.truncated);
     }
 
     #[test]

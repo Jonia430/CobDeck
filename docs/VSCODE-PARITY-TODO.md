@@ -445,7 +445,7 @@
 **已接受的限制（不再作为待办跟踪）**
 - 远程删除永久、无回收站；SSH 窗口暂不支持 stash 界面。
 - keyboard-interactive 一次性验证码无输入 UI（`~/.ssh/config` 与 Agent 已支持）。
-- 远程搜索不读取 `.gitignore`（FILES 现在也不读取；只有本地搜索/快速打开使用忽略文件）。
+- 远程搜索默认读取 `.gitignore`/`.ignore` 并在客户端过滤结果（FILES 仍不读取；快速打开仍独立于 `.gitignore`）。
 - GIT-15 远程 non-UTF-8 路径不可表示（SFTP 文件名为 UTF-8 字符串）。
 - `render_diff_row` / `render_editor` 元素树复用（GPUI 结构性成本，测量后接受）；Markdown 预览已改为按块虚拟化，不再属于此项。
 - 多仓库/多根 workspace、Search Editor、Entity 级渲染隔离（产品决定不做）。

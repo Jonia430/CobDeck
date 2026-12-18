@@ -1,5 +1,6 @@
 //! Workspace-scoped content search with literal/regex modes and hard caps.
 
+pub mod ignore_rules;
 pub mod plan;
 
 use std::fs;
@@ -18,9 +19,10 @@ const IGNORE_DIRS: &[&str] = &[
     "build",
     ".next",
     "__pycache__",
-    ".idea",
-    ".vscode",
 ];
+/// VCS metadata directories are never searched, even when hidden entries are
+/// included. Matches VS Code's default `files.exclude`.
+pub(crate) const VCS_DIRS: &[&str] = &[".git", ".hg", ".svn"];
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const PREVIEW_CHARS: usize = 240;
 
@@ -396,10 +398,11 @@ fn build_walker(root: &Path, options: &SearchOptions) -> ignore::WalkBuilder {
         }
         let name = entry.file_name().to_string_lossy();
         if entry.file_type().is_some_and(|kind| kind.is_dir()) {
-            if matches!(name.as_ref(), ".git" | ".hg" | ".svn") {
+            let name = name.as_ref();
+            if VCS_DIRS.contains(&name) {
                 return false;
             }
-            if IGNORE_DIRS.iter().any(|ignored| ignored == &name) {
+            if IGNORE_DIRS.iter().any(|ignored| *ignored == name) {
                 return false;
             }
         }
@@ -988,6 +991,37 @@ mod tests {
         };
         assert_eq!(names(&options, r"^src/pvuser\.py$"), vec!["src/pvuser.py"]);
         assert!(validate_query("(", &options).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn hidden_option_includes_hidden_entries_but_never_vcs_metadata() {
+        let root = temp_dir("hidden");
+        fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        fs::write(root.join(".github/workflows/ci.yml"), "needle").unwrap();
+        fs::write(root.join(".env"), "needle").unwrap();
+        fs::write(root.join(".git/config"), "needle").unwrap();
+        fs::write(root.join("node_modules/x.txt"), "needle").unwrap();
+        let options = SearchOptions {
+            hidden: true,
+            ..SearchOptions::default()
+        };
+        let mut paths: Vec<String> = search(&root, "needle", &options)
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![
+                ".env".to_string(),
+                ".github/workflows/ci.yml".to_string(),
+            ]
+        );
         let _ = fs::remove_dir_all(root);
     }
 

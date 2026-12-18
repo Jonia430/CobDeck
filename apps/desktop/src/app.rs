@@ -4567,8 +4567,10 @@ fn content_search_options(toggles: SearchQueryOptions) -> SearchOptions {
         regex: toggles.regex,
         limit: CONTENT_SEARCH_LIMIT,
         timeout_ms: 3000,
-        // `.gitignore` belongs to FILES/Git; SEARCH walks the actual tree.
-        use_gitignore: false,
+        // VS Code search respects `.gitignore`/`.ignore` and hidden entries by
+        // default; VCS metadata and built-in dependency directories still skip.
+        use_gitignore: true,
+        hidden: true,
         ..SearchOptions::default()
     }
 }
@@ -4580,7 +4582,8 @@ fn name_search_options(toggles: SearchQueryOptions) -> SearchOptions {
         regex: toggles.regex,
         limit: NAME_SEARCH_LIMIT,
         timeout_ms: 800,
-        use_gitignore: false,
+        use_gitignore: true,
+        hidden: true,
         ..SearchOptions::default()
     }
 }
@@ -4591,9 +4594,15 @@ mod search_options_tests {
     use crate::search_model::{SearchMode, SearchQueryOptions};
 
     #[test]
-    fn content_search_does_not_read_gitignore() {
-        assert!(!content_search_options(SearchQueryOptions::default()).use_gitignore);
-        assert!(!name_search_options(SearchQueryOptions::default()).use_gitignore);
+    fn content_search_reads_gitignore_by_default() {
+        assert!(content_search_options(SearchQueryOptions::default()).use_gitignore);
+        assert!(name_search_options(SearchQueryOptions::default()).use_gitignore);
+    }
+
+    #[test]
+    fn search_includes_hidden_entries_like_vscode() {
+        assert!(content_search_options(SearchQueryOptions::default()).hidden);
+        assert!(name_search_options(SearchQueryOptions::default()).hidden);
     }
 
     #[test]
