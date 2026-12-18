@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前十六个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载 → 文件写操作幂等键 → 有界事件队列/按 topic 取消订阅/重复 Git 事件抑制 → Git 写操作幂等键 → 上传 begin/chunk 幂等与断点续传 → 上传取消/进度事件 → 上传进度事件节流与合并 → 按上传合并事件日志与进度日志配额 → 下载进度/取消事件 → 下载状态查询与空闲传输回收取消事件）已实现**（2026-12-16 记录，2026-12-19 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20、§21、§22、§23、§24、§25、§26、§27、§28、§29）。
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前十八个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载 → 文件写操作幂等键 → 有界事件队列/按 topic 取消订阅/重复 Git 事件抑制 → Git 写操作幂等键 → 上传 begin/chunk 幂等与断点续传 → 上传取消/进度事件 → 上传进度事件节流与合并 → 按上传合并事件日志与进度日志配额 → 下载进度/取消事件 → 下载状态查询与空闲传输回收取消事件 → 桌面端 server 文件适配层第一切片 → Git 查询 gix 主路径）已实现**（2026-12-16 记录，2026-12-19 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20、§21、§22、§23、§24、§25、§26、§27、§28、§29、§30、§31）。
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -235,12 +235,12 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ## 10. 下一步与当前待办
 
-> 2026-12-19 第十六阶段后更新。M0 与 M1 前十六个阶段均已实现；具体落地记录见 §11–§29，各阶段限制见对应 `x.3` 小节。并行任务：T2 下载状态/空闲回收取消已合入（§29）；T1 桌面端 server 适配层（`feat/desktop-server-backend`）与 T3 Git gix 查询（`feat/git-gix-queries`）进行中。当前待办按优先级排列：
+> 2026-12-19 第十八阶段后更新。M0 与 M1 前十八个阶段均已实现；具体落地记录见 §11–§31，各阶段限制见对应 `x.3` 小节。并行任务 T1（桌面端 server 适配层）、T2（下载状态/空闲回收取消）、T3（Git gix 查询）均已合入（§29–§31）。当前待办按优先级排列：
 
 1. **桌面端接入 server（M1 收口的关键缺口）**
-   - 将 `apps/desktop/src/backend.rs` 及 Files/GIT 面板、diff 从现有 Local/SFTP/remote exec 路径切到 `cob-server-client` + `cobdeck-server`，保证同一能力只有一个权威实现。
-   - 远程窗口流程接入 `ensure_server` + `open_stdio_stream`；打包内置各目标平台的 server 二进制（Linux/macOS 目前尚未接入构建）。
-   - 迁移期保留旧路径回退，但设置明确的切换与验收顺序。
+   - Files 适配层第一切片已在 `apps/desktop/src/server_backend.rs` 完成（§30，当前 `#[allow(dead_code)]`）；下一步把 `Backend` 枚举及 Files/GIT 面板、diff 从现有 Local/SFTP/remote exec 路径切到该适配层，并补齐 search/find、Git RPC 与事件订阅的桌面封装，保证同一能力只有一个权威实现。
+   - 将 `ServerFs::open_via_ssh`（已封装 `ensure_server` + `open_stdio_stream` + 握手）接入远程窗口流程，并打包内置各目标平台的 server 二进制（Linux/macOS 目前尚未接入构建）。
+   - 迁移期保留旧路径回退，但设置明确的切换与验收顺序；先修复 5 个在 `develop` 上即失败的既有桌面 focus/reconnect 测试（见 §30.3）。
 2. **传输与事件收尾**
    - 评估断线后的范围续传辅助（基于 `files.download.status` 的 `transferred`/`size`）；传输会话目前仅保存在内存中，服务重启即丢失。
    - 上传/下载的节流间隔与 `TRANSFER_PROGRESS_LOG_LIMIT` 通过 server CLI/配置可调；`download.finish` 是否应强制读完范围待定。
@@ -249,7 +249,7 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
    - 搜索与文件名搜索、长 Git 查询改为后台任务，接入可用的服务端取消机制（当前协议 `Cancel` 只取消客户端等待，不中止服务端执行）。
    - `files.delete` 的服务端回收站语义与更细分的错误码（权限、路径、冲突等）。
 4. **Git 深化**
-   - 用 `gix` 替换系统 Git 的 `diff`/`log`/`branches` 查询；保持与系统 Git fallback 的统一结果模型和兼容测试。
+   - `diff`/`log`/`branches` 已切到 gix 主路径并保留系统 Git fallback（§31）；补充 filters/LFS/submodule 与异常仓库的 gix/CLI 兼容验证并修复差异。
    - 接入 merge/rebase/cherry-pick/abort/continue/resolve 等复杂写操作。
    - push 的凭据交互、超时与进度流建模。
 5. **后续里程碑**
@@ -924,8 +924,61 @@ Desktop (cobdeck)
 
 ### 29.3 M1 尚未完成
 
-- 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`（并行分支 `feat/desktop-server-backend` 的适配层第一切片待合入）。
+- 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`（适配层第一切片已在 §30 合入，UI/Backend 切换仍待做）。
 - 进度节流间隔与进度日志配额仍为固定常量，无 server CLI/配置开关；`files.download.finish` 仍可提前结束部分范围下载并记录 `transferred`。
 - 文件搜索/长 Git 查询仍同步执行，取消只取消客户端等待；服务端回收站语义与更细错误码未做。
-- Git：diff/log/branches 仍走系统 Git（并行分支 `feat/git-gix-queries` 待合入）；merge/rebase/cherry-pick/resolve 等复杂写操作与 push 凭据/超时/进度流未建模。
+- Git：diff/log/branches 已由 §31 切到 gix 主路径（保留系统 Git fallback）；merge/rebase/cherry-pick/resolve 等复杂写操作与 push 凭据/超时/进度流未建模。
 - 事件队列满时不可合并事件的丢弃/滞后计数、其他 topic 的日志配额与合并、`started`/终态容量隔离仍未做。
+
+## 30. M1 第十七阶段落地记录（2026-12-19）
+
+范围：在桌面端新增 server-backed 文件适配层第一切片（不切换 `Backend` 枚举与 UI，不新增用户可见字符串）。由并行分支 `feat/desktop-server-backend` 实现后合入 `develop`。
+
+### 30.1 新增与调整
+
+- **`apps/desktop/Cargo.toml` / `Cargo.lock`**：增加 `cob-server-protocol`、`cob-server-client`、`cob-server-bootstrap` 依赖。
+- **`apps/desktop/src/main.rs`**：挂载 `server_backend` 模块（暂以 `#[allow(dead_code)]` 等待 UI 接入）。
+- **新增 `apps/desktop/src/server_backend.rs`**：
+  - `ServerFs { client: Arc<Client>, workspace: WorkspaceInfo }`：支持复用已有 `Arc<Client>` 打开 workspace（`open`）、接管已打开的 `WorkspaceInfo`（`from_workspace`），以及通过 `ensure_server` + `open_stdio_stream` + `Client::connect` 建立连接的 `open_via_ssh`；提供 `workspace()` / `root()`。
+  - 按现有 `Backend` 风格在桌面 Tokio runtime 上返回 `FsReply`：`list`、`stat`、`exists`、`read_file`、`read_bytes`、`write_file_encoded`（encoding/eol/expected_etag/force）、`create_file`、`create_dir`、`rename`、`copy`、`delete`（服务端无回收站，忽略 `_trash` 并返回 `DeleteOutcome::Permanent`）。
+  - 协议 DTO ↔ `cob_fs` 类型转换：`FileKind`/`EntryKind`、编码、换行、`FileListing`/`Entry`（返回路径经 `remote_abs_path`）、`FileContent`（`root: None`，避免把服务端路径当本地路径做 containment/图片解析）、base64 `FileBytes` 解码、`WriteResult`。
+  - 错误映射到 `FsError`：按服务端错误消息恢复 `NotFound`/`Exists`/`NotEmpty`/`IsDirectory`/`BadPath`/`TooLarge` 的路径，解析 `Conflict` 的 `current_etag`/`mtime`/`size`，`ClientError`/`BootstrapError` 映射为 `FsError::Io`。
+- **测试**：`server_backend` 模块内 13 个单元测试（类型转换、错误映射，以及基于 `tokio::io::duplex` 脚本化协议服务端的完整 client 往返，逐 RPC 校验参数与响应）。
+
+### 30.2 测试
+
+- `cargo test -p cobdeck server_backend`：13 passed / 0 failed。
+- `cargo fmt -p cobdeck -- --check`：改动文件无格式差异（仅剩 `apps/desktop/src/backend.rs:410/668` 的既有差异）；`scripts/check-layers.ps1` 通过。
+- `cargo test -p cobdeck` 另有 5 个既有测试失败，已在未改动相关代码的 `develop` 基线上复现确认与本切片无关：
+  `app::deferred_restore_tests::{a_finished_connection_does_not_steal_focus_from_another_control, an_open_overlay_keeps_focus_when_a_connection_finishes, retrying_an_error_placeholder_focuses_the_terminal_when_connected}` 与
+  `terminal_pane::tests::{enter_reconnect_accepts_lost_focus_after_the_old_view_is_dropped, dead_control_retry_requests_host_reconnect_and_cancel_returns_to_retry}`。
+
+### 30.3 M1 尚未完成
+
+- `Backend` 枚举、Files/GIT 面板、diff 与远程窗口流程尚未切到 `ServerFs`；`server_backend` 模块目前为 `#[allow(dead_code)]`。
+- 尚未封装 `files.search`/`files.find`、Git RPC、事件订阅（`events.subscribe`/`events.since`）、分块上传/下载与连接关闭/重连生命周期。
+- `open_via_ssh` 尚无自动化测试覆盖，也未接入远程窗口流程；打包尚未内置各目标平台的 server 二进制。
+- 5 个既有桌面 focus/reconnect 测试失败与 `apps/desktop/src/backend.rs` 的既有 rustfmt 差异待后续修复。
+
+## 31. M1 第十八阶段落地记录（2026-12-19）
+
+范围：把 `git.diff`/`git.log`/`git.branches` 的主路径从系统 Git 换成 gix，保留系统 Git fallback 与统一结果模型；协议与 `workspace.rs` 分发签名不变。由并行分支 `feat/git-gix-queries` 实现后合入 `develop`。
+
+### 31.1 新增与调整
+
+- **`crates/cob-server-core/src/git.rs`**：
+  - 新增 `gix_diff`、`gix_log`、`gix_branches` 作为主路径；原 `cob-git` 实现保留为 `diff_with_git`、`log_with_git`、`branches_with_git` fallback。gix 无法处理（非仓库、异常布局等）时回退系统 Git；非法路径等 `InvalidParams` 直接返回错误；非仓库映射为 `NotARepository`。
+  - `diff`：gix 读取 HEAD / index / worktree 内容；staged 比较 HEAD↔index，unstaged 比较 index↔worktree；未跟踪文件、重命名 `orig_path`、子目录 workspace、2 MiB 上限截断与 binary 判定保持不变；统一 patch 文本复用 `cob_git::FileDiff::build` 与 `unified_patch`，与系统 Git 结果对齐。
+  - `log`：gix rev-walk 按提交时间倒序，字段与 `git log --format=%h%x09%an%x09%ad%x09%s --date=short` 对齐，`limit` 仍限制在 `1..=100`。
+  - `branches`：gix 遍历本地与远程跟踪引用，保持 `%(refname:short)` 语义（`refs/remotes/<remote>/HEAD` 缩短为 `<remote>`）、`current`、`upstream`、`ahead`/`behind` 与排序。
+- **测试**：`cob-server-core` 在合入第十六阶段后共 45 个（新增 6 个 gix 测试：worktree/index/rename diff 与系统 Git 逐项比对、binary/truncated、log 顺序/字段/limit、branches upstream 分歧与 remote HEAD、子目录 workspace 与非法路径、非仓库错误）；`cob-git` 74 个保持通过。
+
+### 31.2 测试
+
+- `cargo test -p cob-server-protocol -p cob-server-client -p cob-server-core -p cob-git`（13 / 2 / 45 / 74 passed）、`cargo test -p cobdeck-server`（单元 14、`ssh_attach` 2、`stdio` 14）、`cargo fmt -p cob-server-core -- --check`、`scripts/check-layers.ps1` 通过。
+
+### 31.3 M1 尚未完成
+
+- gix 与 Git CLI 在 filters/LFS/submodule/异常仓库上的行为差异尚缺兼容测试；log 同时间提交的遍历顺序与签名/标签等细节未与所有 Git 配置组合验证。
+- merge/rebase/cherry-pick/abort/continue/resolve 等复杂写操作仍未接入；push 的凭据交互、超时与进度流未建模。
+- 长 Git 查询仍同步执行，协议 `Cancel` 只取消客户端等待，不中止服务端执行。
