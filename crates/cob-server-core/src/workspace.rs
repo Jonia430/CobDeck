@@ -44,6 +44,11 @@ use crate::{files, git, search, transfer};
 
 /// Maximum number of events retained per workspace for `events.since`.
 pub const EVENT_LOG_LIMIT: usize = 256;
+/// Maximum number of upload `progress` snapshots retained in one workspace
+/// event log for `events.since` replay. Retained snapshots are also coalesced
+/// to one per active upload, so this quota bounds progress entries left behind
+/// by unusual event streams.
+pub const UPLOAD_PROGRESS_LOG_LIMIT: usize = 32;
 /// Maximum number of live events queued for one connection before older
 /// events are dropped and a lag notice is recorded.
 pub const EVENT_QUEUE_LIMIT: usize = 256;
@@ -186,18 +191,61 @@ impl StreamState {
     }
 }
 
+/// Extract `(state, upload_id)` from an upload progress event payload.
+fn upload_event_identity<'a>(topic: &str, payload: &'a Value) -> Option<(&'a str, &'a str)> {
+    if topic != TOPIC_FILES_UPLOAD_PROGRESS {
+        return None;
+    }
+    let state = payload.get("state")?.as_str()?;
+    let upload_id = payload.get("upload_id")?.as_str()?;
+    Some((state, upload_id))
+}
+
 /// Key under which an unread queued upload `progress` snapshot may be
 /// coalesced. Only events whose serialized state is `progress` participate;
 /// lifecycle events are always delivered individually.
 fn progress_coalesce_key(event: &CoreEvent) -> Option<(&str, &str)> {
-    if event.record.topic != TOPIC_FILES_UPLOAD_PROGRESS {
+    let (state, upload_id) = upload_event_identity(&event.record.topic, &event.record.payload)?;
+    if state != "progress" {
         return None;
     }
-    if event.record.payload.get("state")?.as_str()? != "progress" {
-        return None;
-    }
-    let upload_id = event.record.payload.get("upload_id")?.as_str()?;
     Some((event.workspace_id.as_str(), upload_id))
+}
+
+fn is_retained_progress(record: &RecordPayload) -> bool {
+    matches!(
+        upload_event_identity(&record.topic, &record.payload),
+        Some(("progress", _))
+    )
+}
+
+fn is_retained_progress_for(record: &RecordPayload, upload_id: &str) -> bool {
+    matches!(
+        upload_event_identity(&record.topic, &record.payload),
+        Some(("progress", id)) if id == upload_id
+    )
+}
+
+fn oldest_progress_index(log: &VecDeque<RecordPayload>) -> Option<usize> {
+    log.iter().position(is_retained_progress)
+}
+
+/// Drop the oldest retained upload progress snapshots until the per-workspace
+/// quota is met again.
+fn trim_progress_log(log: &mut VecDeque<RecordPayload>) {
+    let mut count = log
+        .iter()
+        .filter(|record| is_retained_progress(record))
+        .count();
+    let mut index = 0;
+    while index < log.len() && count > UPLOAD_PROGRESS_LOG_LIMIT {
+        if is_retained_progress(&log[index]) {
+            log.remove(index);
+            count -= 1;
+        } else {
+            index += 1;
+        }
+    }
 }
 
 struct LaggedState {
@@ -1076,15 +1124,45 @@ impl WorkspaceState {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut events = Vec::with_capacity(pending.len());
         for (topic, payload) in pending {
+            let upload_meta = upload_event_identity(&topic, &payload).map(|(kind, upload_id)| {
+                (
+                    kind == "progress",
+                    kind == "completed" || kind == "cancelled",
+                    upload_id.to_string(),
+                )
+            });
+            let is_progress = upload_meta.as_ref().is_some_and(|meta| meta.0);
+            let is_terminal = upload_meta.as_ref().is_some_and(|meta| meta.1);
+            if is_progress || is_terminal {
+                let upload_id = &upload_meta.as_ref().expect("upload event").2;
+                // Keep at most one retained progress snapshot per upload; a
+                // terminal event supersedes it.
+                log.retain(|record| !is_retained_progress_for(record, upload_id));
+            }
+            let mut retain_in_log = true;
+            if (is_progress || is_terminal) && log.len() >= EVENT_LOG_LIMIT {
+                if let Some(index) = oldest_progress_index(&log) {
+                    log.remove(index);
+                } else if is_progress {
+                    // Keep the log full of non-progress events instead of
+                    // evicting them for a best-effort progress snapshot.
+                    retain_in_log = false;
+                }
+            }
             let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
             let record = RecordPayload {
                 topic,
                 seq,
                 payload,
             };
-            log.push_back(record.clone());
-            while log.len() > EVENT_LOG_LIMIT {
-                log.pop_front();
+            if retain_in_log {
+                log.push_back(record.clone());
+                if is_progress {
+                    trim_progress_log(&mut log);
+                }
+                while log.len() > EVENT_LOG_LIMIT {
+                    log.pop_front();
+                }
             }
             events.push(CoreEvent {
                 workspace_id: self.id.clone(),
@@ -2545,12 +2623,13 @@ mod tests {
         assert_eq!(gone.code, ErrorCode::NotFound);
 
         // Upload events are retained in the workspace log and filterable by
-        // topic like filesystem and Git events.
+        // topic like filesystem and Git events. Retained progress snapshots
+        // are coalesced per upload, and terminal events supersede them.
         let since = core
             .events_since(&info.id, 0, &[TOPIC_FILES_UPLOAD_PROGRESS.to_string()])
             .unwrap();
         assert!(!since.reset);
-        assert_eq!(since.events.len(), 7);
+        assert_eq!(since.events.len(), 4);
         assert!(
             since
                 .events
@@ -2570,11 +2649,8 @@ mod tests {
             states,
             vec![
                 UploadEventState::Started,
-                UploadEventState::Progress,
-                UploadEventState::Progress,
                 UploadEventState::Completed,
                 UploadEventState::Started,
-                UploadEventState::Progress,
                 UploadEventState::Cancelled,
             ]
         );
@@ -2682,12 +2758,8 @@ mod tests {
             .collect();
         assert_eq!(
             states,
-            vec![
-                UploadEventState::Started,
-                UploadEventState::Progress,
-                UploadEventState::Completed,
-            ],
-            "throttled snapshots must not consume event-log slots"
+            vec![UploadEventState::Started, UploadEventState::Completed,],
+            "throttled snapshots and superseded progress must not consume event-log slots"
         );
 
         // Once the interval elapses, a later advancing chunk emits progress.
@@ -2738,6 +2810,156 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].state, UploadEventState::Progress);
         assert_eq!(events[0].received, 4);
+    }
+
+    #[test]
+    fn upload_progress_log_coalesces_per_upload_and_respects_quota() {
+        let upload_event = |upload_id: &str, state: UploadEventState, received: u64| {
+            (
+                TOPIC_FILES_UPLOAD_PROGRESS.to_string(),
+                serde_json::to_value(UploadProgressEvent {
+                    workspace_id: "ws-1".into(),
+                    upload_id: upload_id.into(),
+                    path: "f.bin".into(),
+                    state,
+                    received,
+                    size: Some(100),
+                })
+                .unwrap(),
+            )
+        };
+        let progress = |upload_id: &str, received: u64| {
+            upload_event(upload_id, UploadEventState::Progress, received)
+        };
+        let files_event = || (TOPIC_FILES_CHANGED.to_string(), Value::Null);
+
+        // Coalescing replaces the retained progress snapshot for an upload
+        // without disturbing interleaved non-upload events.
+        let state = WorkspaceState::new("ws-1".into());
+        state.append_events(vec![upload_event("u-1", UploadEventState::Started, 0)]);
+        state.append_events(vec![progress("u-1", 1)]);
+        state.append_events(vec![files_event()]);
+        state.append_events(vec![progress("u-1", 2)]);
+        state.append_events(vec![progress("u-1", 3)]);
+        let since = state.events_since(0, &[]);
+        let seqs: Vec<u64> = since.events.iter().map(|event| event.seq).collect();
+        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
+        let topics: Vec<&str> = since
+            .events
+            .iter()
+            .map(|event| event.topic.as_str())
+            .collect();
+        assert_eq!(
+            topics,
+            vec![
+                TOPIC_FILES_UPLOAD_PROGRESS,
+                TOPIC_FILES_CHANGED,
+                TOPIC_FILES_UPLOAD_PROGRESS,
+            ]
+        );
+        let latest: UploadProgressEvent =
+            serde_json::from_value(since.events[2].payload.clone()).unwrap();
+        assert_eq!(latest.state, UploadEventState::Progress);
+        assert_eq!(latest.received, 3);
+
+        // A terminal event supersedes the upload's retained progress snapshot.
+        state.append_events(vec![upload_event("u-1", UploadEventState::Completed, 100)]);
+        let since = state.events_since(0, &[]);
+        let upload_events: Vec<UploadProgressEvent> = since
+            .events
+            .iter()
+            .filter(|event| event.topic == TOPIC_FILES_UPLOAD_PROGRESS)
+            .map(|event| serde_json::from_value(event.payload.clone()).unwrap())
+            .collect();
+        assert_eq!(upload_events.len(), 2);
+        assert_eq!(upload_events[0].state, UploadEventState::Started);
+        assert_eq!(upload_events[1].state, UploadEventState::Completed);
+        assert_eq!(upload_events[1].received, 100);
+
+        // Another upload's progress is tracked independently.
+        state.append_events(vec![upload_event("u-2", UploadEventState::Started, 0)]);
+        state.append_events(vec![progress("u-2", 10)]);
+        state.append_events(vec![progress("u-2", 20)]);
+        let since = state.events_since(0, &[]);
+        let upload_events: Vec<UploadProgressEvent> = since
+            .events
+            .iter()
+            .filter(|event| event.topic == TOPIC_FILES_UPLOAD_PROGRESS)
+            .map(|event| serde_json::from_value(event.payload.clone()).unwrap())
+            .collect();
+        assert_eq!(upload_events.len(), 4);
+        assert_eq!(upload_events[3].upload_id, "u-2");
+        assert_eq!(upload_events[3].state, UploadEventState::Progress);
+        assert_eq!(upload_events[3].received, 20);
+
+        // The progress quota drops the oldest progress snapshots first.
+        let quota_state = WorkspaceState::new("ws-1".into());
+        let total = UPLOAD_PROGRESS_LOG_LIMIT + 5;
+        for index in 0..total {
+            quota_state.append_events(vec![progress(&format!("u-{index}"), index as u64 + 1)]);
+        }
+        let log = quota_state.log.lock().unwrap();
+        let retained: Vec<UploadProgressEvent> = log
+            .iter()
+            .filter(|record| record.topic == TOPIC_FILES_UPLOAD_PROGRESS)
+            .map(|record| serde_json::from_value(record.payload.clone()).unwrap())
+            .collect();
+        assert_eq!(retained.len(), UPLOAD_PROGRESS_LOG_LIMIT);
+        let first = format!("u-{}", total - UPLOAD_PROGRESS_LOG_LIMIT);
+        let last = format!("u-{}", total - 1);
+        assert_eq!(retained.first().unwrap().upload_id, first);
+        assert_eq!(retained.last().unwrap().upload_id, last);
+        assert!(!retained.iter().any(|event| event.upload_id == "u-0"));
+        drop(log);
+
+        // A log full of non-progress events keeps them and still broadcasts
+        // the progress event, but does not retain a progress snapshot.
+        let full_state = WorkspaceState::new("ws-1".into());
+        full_state.append_events(
+            (0..EVENT_LOG_LIMIT)
+                .map(|_| files_event())
+                .collect::<Vec<_>>(),
+        );
+        let broadcasted = full_state.append_events(vec![progress("u-1", 1)]);
+        assert_eq!(broadcasted.len(), 1);
+        assert_eq!(broadcasted[0].record.topic, TOPIC_FILES_UPLOAD_PROGRESS);
+        {
+            let log = full_state.log.lock().unwrap();
+            assert_eq!(log.len(), EVENT_LOG_LIMIT);
+            assert!(log.iter().all(|record| record.topic == TOPIC_FILES_CHANGED));
+        }
+        let since = full_state.events_since(EVENT_LOG_LIMIT as u64, &[]);
+        assert!(!since.reset);
+        assert!(since.events.is_empty());
+
+        // When a full log mixes non-progress and progress events, a new
+        // progress snapshot evicts the oldest progress instead of a
+        // non-progress event.
+        let mixed = WorkspaceState::new("ws-1".into());
+        let mut seed: Vec<_> = (0..EVENT_LOG_LIMIT - 2).map(|_| files_event()).collect();
+        seed.push(progress("u-a", 1));
+        seed.push(progress("u-b", 1));
+        mixed.append_events(seed);
+        mixed.append_events(vec![progress("u-c", 1)]);
+        let since = mixed.events_since(0, &[]);
+        let files_count = since
+            .events
+            .iter()
+            .filter(|event| event.topic == TOPIC_FILES_CHANGED)
+            .count();
+        assert_eq!(files_count, EVENT_LOG_LIMIT - 2);
+        let progress_ids: Vec<String> = since
+            .events
+            .iter()
+            .filter(|event| event.topic == TOPIC_FILES_UPLOAD_PROGRESS)
+            .map(|event| {
+                serde_json::from_value::<UploadProgressEvent>(event.payload.clone())
+                    .unwrap()
+                    .upload_id
+            })
+            .collect();
+        assert_eq!(progress_ids, vec!["u-b".to_string(), "u-c".to_string()]);
+        assert_eq!(since.events[0].topic, TOPIC_FILES_CHANGED);
     }
 
     #[test]

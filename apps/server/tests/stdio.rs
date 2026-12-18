@@ -588,12 +588,27 @@ async fn upload_progress_and_cancel_events_over_stdio() {
         .await
         .unwrap();
     assert!(!since.reset);
-    assert_eq!(since.events.len(), 6);
-    assert!(
-        since
-            .events
-            .iter()
-            .all(|event| event.topic == TOPIC_FILES_UPLOAD_PROGRESS)
+    // Retained progress snapshots are coalesced per upload and superseded by
+    // their terminal event, leaving one started/terminal pair per upload.
+    assert_eq!(since.events.len(), 4);
+    let states: Vec<UploadEventState> = since
+        .events
+        .iter()
+        .map(|event| {
+            assert_eq!(event.topic, TOPIC_FILES_UPLOAD_PROGRESS);
+            serde_json::from_value::<UploadProgressEvent>(event.payload.clone())
+                .unwrap()
+                .state
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            UploadEventState::Started,
+            UploadEventState::Cancelled,
+            UploadEventState::Started,
+            UploadEventState::Completed,
+        ]
     );
 
     connection.client.close().await;
