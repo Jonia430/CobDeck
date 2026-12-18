@@ -7,21 +7,22 @@ use cob_server_client::{ClientError, ClientIdentity, connect_command};
 use cob_server_protocol::{
     CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH,
     CAPABILITY_SEARCH, CAPABILITY_WORKSPACE, ClientMessage, CreateFileParams, CreateKind,
-    DeleteFileParams, ErrorCode, EventsSinceParams, EventsSinceResult, FilePathParams,
-    FilesChangedPayload, FilesFindParams, FilesFindResult, FilesSearchParams, FilesSearchResult,
-    GitBranchDeleteParams, GitBranchParams, GitCommitParams, GitCommitResult, GitDiscardParams,
-    GitPathsParams, GitPushParams, GitShowParams, GitShowResult, ListFilesParams,
-    METHOD_FILES_COPY, METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_FIND,
-    METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME,
-    METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE,
-    METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT,
-    METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW,
-    METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE,
-    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, PROTOCOL_VERSION,
-    PlatformInfo, SearchOptionsParams, ServerInfo, ServerMessage, TOPIC_FILES_CHANGED,
-    TOPIC_FILES_UPLOAD_PROGRESS, TOPIC_GIT_CHANGED, TransferFileParams, UploadBeginParams,
-    UploadEventState, UploadProgressEvent, UploadStatusResult, WorkspaceInfo, WriteFileParams,
-    decode, decode_file_bytes, encode,
+    DeleteFileParams, DownloadBeginParams, DownloadEventState, DownloadProgressEvent, ErrorCode,
+    EventsSinceParams, EventsSinceResult, FilePathParams, FilesChangedPayload, FilesFindParams,
+    FilesFindResult, FilesSearchParams, FilesSearchResult, GitBranchDeleteParams, GitBranchParams,
+    GitCommitParams, GitCommitResult, GitDiscardParams, GitPathsParams, GitPushParams,
+    GitShowParams, GitShowResult, ListFilesParams, METHOD_FILES_COPY, METHOD_FILES_CREATE,
+    METHOD_FILES_DELETE, METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ,
+    METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_SEARCH, METHOD_FILES_STAT,
+    METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE,
+    METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
+    METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE,
+    METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
+    METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, PROTOCOL_VERSION, PlatformInfo,
+    SearchOptionsParams, ServerInfo, ServerMessage, TOPIC_FILES_CHANGED,
+    TOPIC_FILES_DOWNLOAD_PROGRESS, TOPIC_FILES_UPLOAD_PROGRESS, TOPIC_GIT_CHANGED,
+    TransferFileParams, UploadBeginParams, UploadEventState, UploadProgressEvent,
+    UploadStatusResult, WorkspaceInfo, WriteFileParams, decode, decode_file_bytes, encode,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -53,6 +54,17 @@ async fn next_upload_event(
         .expect("upload event timed out")
         .expect("event channel closed");
     assert_eq!(event.topic, TOPIC_FILES_UPLOAD_PROGRESS);
+    serde_json::from_value(event.payload).unwrap()
+}
+
+async fn next_download_event(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<cob_server_client::EventView>,
+) -> DownloadProgressEvent {
+    let event = timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("download event timed out")
+        .expect("event channel closed");
+    assert_eq!(event.topic, TOPIC_FILES_DOWNLOAD_PROGRESS);
     serde_json::from_value(event.payload).unwrap()
 }
 
@@ -608,6 +620,140 @@ async fn upload_progress_and_cancel_events_over_stdio() {
             UploadEventState::Cancelled,
             UploadEventState::Started,
             UploadEventState::Completed,
+        ]
+    );
+
+    connection.client.close().await;
+    assert!(wait_exit(&mut connection.child).await.success());
+}
+
+#[tokio::test]
+async fn download_progress_and_cancel_events_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("event.bin"), b"hello world").unwrap();
+    let state_dir = dir.path().join(".cobdeck");
+    let mut connection = connect_command(
+        &mut server_command(&state_dir, 2000),
+        ClientIdentity::default(),
+    )
+    .await
+    .expect("handshake");
+    let client = &connection.client;
+    let info: WorkspaceInfo = client
+        .request_typed(
+            METHOD_WORKSPACE_OPEN,
+            &OpenWorkspaceParams {
+                root: workspace.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut events = client.event_receiver().await;
+    client
+        .subscribe_events_topics(&info.id, vec![TOPIC_FILES_DOWNLOAD_PROGRESS.to_string()])
+        .await
+        .unwrap();
+
+    let begin = client
+        .download_begin(&DownloadBeginParams {
+            workspace_id: info.id.clone(),
+            path: "event.bin".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(begin.size, 11);
+    assert_eq!(
+        next_download_event(&mut events).await,
+        DownloadProgressEvent {
+            workspace_id: info.id.clone(),
+            download_id: begin.download_id.clone(),
+            path: "event.bin".into(),
+            state: DownloadEventState::Started,
+            transferred: 0,
+            size: 11,
+        }
+    );
+    let chunk = client
+        .download_chunk(&begin.download_id, 0, 5)
+        .await
+        .unwrap();
+    assert_eq!(decode_file_bytes(&chunk.data).unwrap(), b"hello");
+    let progressed = next_download_event(&mut events).await;
+    assert_eq!(progressed.state, DownloadEventState::Progress);
+    assert_eq!(progressed.transferred, 5);
+
+    let cancelled = client.download_cancel(&begin.download_id).await.unwrap();
+    assert!(cancelled.ok);
+    assert_eq!(
+        next_download_event(&mut events).await,
+        DownloadProgressEvent {
+            workspace_id: info.id.clone(),
+            download_id: begin.download_id.clone(),
+            path: "event.bin".into(),
+            state: DownloadEventState::Cancelled,
+            transferred: 5,
+            size: 11,
+        }
+    );
+    let gone = client.download_chunk(&begin.download_id, 0, 1).await;
+    match gone {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::NotFound),
+        other => panic!("expected not_found, got {other:?}"),
+    }
+
+    // A complete download emits started, progress, and completed events.
+    let downloaded = client.download_bytes(&info.id, "event.bin").await.unwrap();
+    assert_eq!(downloaded.size, 11);
+    assert_eq!(decode_file_bytes(&downloaded.data).unwrap(), b"hello world");
+    let started = next_download_event(&mut events).await;
+    assert_eq!(started.state, DownloadEventState::Started);
+    assert_eq!(started.path, "event.bin");
+    assert_eq!(started.transferred, 0);
+    assert_eq!(started.size, 11);
+    let progress = next_download_event(&mut events).await;
+    assert_eq!(progress.state, DownloadEventState::Progress);
+    assert_eq!(progress.transferred, 11);
+    let completed = next_download_event(&mut events).await;
+    assert_eq!(completed.state, DownloadEventState::Completed);
+    assert_eq!(completed.transferred, 11);
+    assert_eq!(completed.size, 11);
+
+    // Download events are retained for `events.since` replay by topic.
+    let since: EventsSinceResult = client
+        .request_typed(
+            "events.since",
+            &EventsSinceParams {
+                workspace_id: info.id.clone(),
+                after_seq: 0,
+                topics: vec![TOPIC_FILES_DOWNLOAD_PROGRESS.to_string()],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!since.reset);
+    // Retained progress snapshots are coalesced per download and superseded by
+    // their terminal event, leaving one started/terminal pair per session.
+    assert_eq!(since.events.len(), 4);
+    let states: Vec<DownloadEventState> = since
+        .events
+        .iter()
+        .map(|event| {
+            assert_eq!(event.topic, TOPIC_FILES_DOWNLOAD_PROGRESS);
+            serde_json::from_value::<DownloadProgressEvent>(event.payload.clone())
+                .unwrap()
+                .state
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            DownloadEventState::Started,
+            DownloadEventState::Cancelled,
+            DownloadEventState::Started,
+            DownloadEventState::Completed,
         ]
     );
 

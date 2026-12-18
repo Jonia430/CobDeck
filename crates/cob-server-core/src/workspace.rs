@@ -14,25 +14,26 @@ use std::time::{Duration, Instant};
 use cob_fs::LocalFs;
 use cob_server_protocol::{
     CloseWorkspaceParams, CloseWorkspaceResult, CreateFileParams, DeleteFileParams,
-    DownloadBeginParams, DownloadChunkParams, DownloadFinishParams, ErrorCode, EventsSinceParams,
-    EventsSinceResult, FilePathParams as FilePathParamsAlias, FilesChangedPayload, FilesFindParams,
-    FilesSearchParams, GitBranchDeleteParams, GitBranchParams, GitBranchesParams,
-    GitChangedPayload, GitCommitParams, GitDiffParams, GitDiscardParams, GitLogParams,
-    GitPathsParams, GitPushParams, GitShowParams, GitStatusParams, GitStatusResult,
-    ListFilesParams, ListWorkspacesResult, METHOD_EVENTS_SINCE, METHOD_FILES_COPY,
-    METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_DOWNLOAD_BEGIN,
-    METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH, METHOD_FILES_FIND,
-    METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME,
-    METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL,
-    METHOD_FILES_UPLOAD_CHUNK, METHOD_FILES_UPLOAD_FINISH, METHOD_FILES_UPLOAD_STATUS,
-    METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE,
-    METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
-    METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE,
-    METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, OperationResult, ProtocolError,
-    TOPIC_FILES_CHANGED, TOPIC_FILES_UPLOAD_PROGRESS, TOPIC_GIT_CHANGED, TransferFileParams,
-    UploadBeginParams, UploadCancelParams, UploadChunkParams, UploadEventState, UploadFinishParams,
-    UploadProgressEvent, UploadStatusParams, WorkspaceInfo, WriteFileParams,
+    DownloadBeginParams, DownloadCancelParams, DownloadChunkParams, DownloadEventState,
+    DownloadFinishParams, DownloadProgressEvent, ErrorCode, EventsSinceParams, EventsSinceResult,
+    FilePathParams as FilePathParamsAlias, FilesChangedPayload, FilesFindParams, FilesSearchParams,
+    GitBranchDeleteParams, GitBranchParams, GitBranchesParams, GitChangedPayload, GitCommitParams,
+    GitDiffParams, GitDiscardParams, GitLogParams, GitPathsParams, GitPushParams, GitShowParams,
+    GitStatusParams, GitStatusResult, ListFilesParams, ListWorkspacesResult, METHOD_EVENTS_SINCE,
+    METHOD_FILES_COPY, METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_DOWNLOAD_BEGIN,
+    METHOD_FILES_DOWNLOAD_CANCEL, METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH,
+    METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_READ_BYTES,
+    METHOD_FILES_RENAME, METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_UPLOAD_BEGIN,
+    METHOD_FILES_UPLOAD_CANCEL, METHOD_FILES_UPLOAD_CHUNK, METHOD_FILES_UPLOAD_FINISH,
+    METHOD_FILES_UPLOAD_STATUS, METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE,
+    METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT,
+    METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW,
+    METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE,
+    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, OperationResult,
+    ProtocolError, TOPIC_FILES_CHANGED, TOPIC_FILES_DOWNLOAD_PROGRESS, TOPIC_FILES_UPLOAD_PROGRESS,
+    TOPIC_GIT_CHANGED, TransferFileParams, UploadBeginParams, UploadCancelParams,
+    UploadChunkParams, UploadEventState, UploadFinishParams, UploadProgressEvent,
+    UploadStatusParams, WorkspaceInfo, WriteFileParams,
 };
 use notify::{RecursiveMode, Watcher};
 use serde::Serialize;
@@ -44,11 +45,12 @@ use crate::{files, git, search, transfer};
 
 /// Maximum number of events retained per workspace for `events.since`.
 pub const EVENT_LOG_LIMIT: usize = 256;
-/// Maximum number of upload `progress` snapshots retained in one workspace
-/// event log for `events.since` replay. Retained snapshots are also coalesced
-/// to one per active upload, so this quota bounds progress entries left behind
-/// by unusual event streams.
-pub const UPLOAD_PROGRESS_LOG_LIMIT: usize = 32;
+/// Maximum number of transfer `progress` snapshots (`files.upload.progress`
+/// and `files.download.progress` together) retained in one workspace event log
+/// for `events.since` replay. Retained snapshots are also coalesced to one per
+/// active transfer, so this quota bounds progress entries left behind by
+/// unusual event streams.
+pub const TRANSFER_PROGRESS_LOG_LIMIT: usize = 32;
 /// Maximum number of live events queued for one connection before older
 /// events are dropped and a lag notice is recorded.
 pub const EVENT_QUEUE_LIMIT: usize = 256;
@@ -57,6 +59,11 @@ pub const EVENT_QUEUE_LIMIT: usize = 256;
 /// events wait until this interval elapsed. Terminal events (`started`,
 /// `completed`, `cancelled`) are never throttled.
 pub const UPLOAD_PROGRESS_EVENT_INTERVAL: Duration = Duration::from_millis(100);
+/// Minimum interval between `files.download.progress` progress events for one
+/// download session. The first advancing chunk emits immediately; later
+/// progress events wait until this interval elapsed. Terminal events are never
+/// throttled.
+pub const DOWNLOAD_PROGRESS_EVENT_INTERVAL: Duration = Duration::from_millis(100);
 /// Quiet window used to merge one filesystem burst into a single batch.
 const WATCH_QUIET_DURATION: Duration = Duration::from_millis(350);
 /// How long an immediate `git.changed` event suppresses a following
@@ -108,6 +115,7 @@ pub struct Core {
     transfers: Mutex<transfer::Transfers>,
     idempotency: Mutex<IdempotencyCache>,
     upload_progress_interval: Duration,
+    download_progress_interval: Duration,
 }
 
 #[derive(Default)]
@@ -191,46 +199,54 @@ impl StreamState {
     }
 }
 
-/// Extract `(state, upload_id)` from an upload progress event payload.
-fn upload_event_identity<'a>(topic: &str, payload: &'a Value) -> Option<(&'a str, &'a str)> {
-    if topic != TOPIC_FILES_UPLOAD_PROGRESS {
-        return None;
-    }
+/// Extract `(state, transfer_id)` from an upload or download progress event
+/// payload.
+fn transfer_event_identity<'a>(topic: &str, payload: &'a Value) -> Option<(&'a str, &'a str)> {
+    let id_field = match topic {
+        TOPIC_FILES_UPLOAD_PROGRESS => "upload_id",
+        TOPIC_FILES_DOWNLOAD_PROGRESS => "download_id",
+        _ => return None,
+    };
     let state = payload.get("state")?.as_str()?;
-    let upload_id = payload.get("upload_id")?.as_str()?;
-    Some((state, upload_id))
+    let transfer_id = payload.get(id_field)?.as_str()?;
+    Some((state, transfer_id))
 }
 
-/// Key under which an unread queued upload `progress` snapshot may be
+/// Key under which an unread queued transfer `progress` snapshot may be
 /// coalesced. Only events whose serialized state is `progress` participate;
 /// lifecycle events are always delivered individually.
-fn progress_coalesce_key(event: &CoreEvent) -> Option<(&str, &str)> {
-    let (state, upload_id) = upload_event_identity(&event.record.topic, &event.record.payload)?;
+fn progress_coalesce_key(event: &CoreEvent) -> Option<(&str, &str, &str)> {
+    let (state, transfer_id) = transfer_event_identity(&event.record.topic, &event.record.payload)?;
     if state != "progress" {
         return None;
     }
-    Some((event.workspace_id.as_str(), upload_id))
+    Some((
+        event.workspace_id.as_str(),
+        event.record.topic.as_str(),
+        transfer_id,
+    ))
 }
 
 fn is_retained_progress(record: &RecordPayload) -> bool {
     matches!(
-        upload_event_identity(&record.topic, &record.payload),
+        transfer_event_identity(&record.topic, &record.payload),
         Some(("progress", _))
     )
 }
 
-fn is_retained_progress_for(record: &RecordPayload, upload_id: &str) -> bool {
-    matches!(
-        upload_event_identity(&record.topic, &record.payload),
-        Some(("progress", id)) if id == upload_id
-    )
+fn is_retained_progress_for(record: &RecordPayload, topic: &str, transfer_id: &str) -> bool {
+    record.topic == topic
+        && matches!(
+            transfer_event_identity(&record.topic, &record.payload),
+            Some(("progress", id)) if id == transfer_id
+        )
 }
 
 fn oldest_progress_index(log: &VecDeque<RecordPayload>) -> Option<usize> {
     log.iter().position(is_retained_progress)
 }
 
-/// Drop the oldest retained upload progress snapshots until the per-workspace
+/// Drop the oldest retained transfer progress snapshots until the per-workspace
 /// quota is met again.
 fn trim_progress_log(log: &mut VecDeque<RecordPayload>) {
     let mut count = log
@@ -238,7 +254,7 @@ fn trim_progress_log(log: &mut VecDeque<RecordPayload>) {
         .filter(|record| is_retained_progress(record))
         .count();
     let mut index = 0;
-    while index < log.len() && count > UPLOAD_PROGRESS_LOG_LIMIT {
+    while index < log.len() && count > TRANSFER_PROGRESS_LOG_LIMIT {
         if is_retained_progress(&log[index]) {
             log.remove(index);
             count -= 1;
@@ -352,12 +368,19 @@ impl Core {
             transfers: Mutex::new(transfer::Transfers::new()),
             idempotency: Mutex::new(IdempotencyCache::default()),
             upload_progress_interval: UPLOAD_PROGRESS_EVENT_INTERVAL,
+            download_progress_interval: DOWNLOAD_PROGRESS_EVENT_INTERVAL,
         }
     }
 
     /// Override the minimum interval between upload `progress` events.
     pub fn with_upload_progress_interval(mut self, interval: Duration) -> Self {
         self.upload_progress_interval = interval;
+        self
+    }
+
+    /// Override the minimum interval between download `progress` events.
+    pub fn with_download_progress_interval(mut self, interval: Duration) -> Self {
+        self.download_progress_interval = interval;
         self
     }
 
@@ -628,6 +651,7 @@ impl Core {
             METHOD_FILES_DOWNLOAD_BEGIN => self.download_begin(parse_params(params)?),
             METHOD_FILES_DOWNLOAD_CHUNK => self.download_chunk(params),
             METHOD_FILES_DOWNLOAD_FINISH => self.download_finish(params),
+            METHOD_FILES_DOWNLOAD_CANCEL => self.download_cancel(params),
             METHOD_GIT_STATUS => {
                 let params: GitStatusParams = parse_params(params)?;
                 let result =
@@ -893,18 +917,26 @@ impl Core {
         to_value(&OperationResult::ok())
     }
 
-    /// Append one upload progress event to the workspace log and broadcast it
-    /// to live subscribers. Missing workspaces are ignored: closing a
-    /// workspace discards its upload sessions without publishing events.
-    fn publish_upload_event(&self, event: &UploadProgressEvent) {
-        let Ok(workspace) = self.workspace(&event.workspace_id) else {
+    /// Append one transfer progress event to the workspace log and broadcast
+    /// it to live subscribers. Missing workspaces are ignored: closing a
+    /// workspace discards its transfer sessions without publishing events.
+    fn publish_transfer_event<T: Serialize>(&self, workspace_id: &str, topic: &str, event: &T) {
+        let Ok(workspace) = self.workspace(workspace_id) else {
             return;
         };
         let events = workspace.state.append_events(vec![(
-            TOPIC_FILES_UPLOAD_PROGRESS.to_string(),
+            topic.to_string(),
             serde_json::to_value(event).unwrap_or(Value::Null),
         )]);
         self.broadcast.publish(events);
+    }
+
+    fn publish_upload_event(&self, event: &UploadProgressEvent) {
+        self.publish_transfer_event(&event.workspace_id, TOPIC_FILES_UPLOAD_PROGRESS, event);
+    }
+
+    fn publish_download_event(&self, event: &DownloadProgressEvent) {
+        self.publish_transfer_event(&event.workspace_id, TOPIC_FILES_DOWNLOAD_PROGRESS, event);
     }
 
     fn download_begin(&self, params: DownloadBeginParams) -> Result<Value, ProtocolError> {
@@ -920,27 +952,94 @@ impl Core {
         let (session, result) =
             transfer::begin_download(download_id.clone(), &workspace.id, &workspace.fs, params)
                 .map_err(ProtocolError::from)?;
+        let event = DownloadProgressEvent {
+            workspace_id: workspace.id.clone(),
+            download_id: result.download_id.clone(),
+            path: result.path.clone(),
+            state: DownloadEventState::Started,
+            transferred: 0,
+            size: result.size,
+        };
         transfers.insert_download(download_id, session);
+        drop(transfers);
+        self.publish_download_event(&event);
         to_value(&result)
     }
 
     fn download_chunk(&self, params: &Value) -> Result<Value, ProtocolError> {
         let params: DownloadChunkParams = parse_params(params)?;
-        let mut transfers = self.lock_transfers();
-        transfers.cleanup_expired(Instant::now());
-        let Some(session) = transfers.download_mut(&params.download_id) else {
-            return Err(not_found_transfer("download", &params.download_id).into());
+        let (event, result) = {
+            let mut transfers = self.lock_transfers();
+            transfers.cleanup_expired(Instant::now());
+            let Some(session) = transfers.download_mut(&params.download_id) else {
+                return Err(not_found_transfer("download", &params.download_id).into());
+            };
+            let previous = session.transferred();
+            let result = transfer::download_chunk(session, &params).map_err(ProtocolError::from)?;
+            let now = Instant::now();
+            let due = session.last_progress_event.is_none_or(|last| {
+                now.saturating_duration_since(last) >= self.download_progress_interval
+            });
+            let event = if session.transferred() > previous && due {
+                session.last_progress_event = Some(now);
+                Some(DownloadProgressEvent {
+                    workspace_id: session.workspace_id.clone(),
+                    download_id: params.download_id.clone(),
+                    path: session.path().to_string(),
+                    state: DownloadEventState::Progress,
+                    transferred: session.transferred(),
+                    size: session.size(),
+                })
+            } else {
+                None
+            };
+            (event, result)
         };
-        let result = transfer::download_chunk(session, &params).map_err(ProtocolError::from)?;
+        if let Some(event) = event {
+            self.publish_download_event(&event);
+        }
         to_value(&result)
     }
 
     fn download_finish(&self, params: &Value) -> Result<Value, ProtocolError> {
         let params: DownloadFinishParams = parse_params(params)?;
-        let mut transfers = self.lock_transfers();
-        transfers.cleanup_expired(Instant::now());
-        if !transfers.remove_download(&params.download_id) {
-            return Err(not_found_transfer("download", &params.download_id).into());
+        let session = {
+            let mut transfers = self.lock_transfers();
+            transfers.cleanup_expired(Instant::now());
+            transfers.take_download(&params.download_id)
+        }
+        .ok_or_else(|| not_found_transfer("download", &params.download_id))?;
+        let event = DownloadProgressEvent {
+            workspace_id: session.workspace_id.clone(),
+            download_id: params.download_id,
+            path: session.path().to_string(),
+            state: DownloadEventState::Completed,
+            transferred: session.transferred(),
+            size: session.size(),
+        };
+        drop(session);
+        self.publish_download_event(&event);
+        to_value(&OperationResult::ok())
+    }
+
+    fn download_cancel(&self, params: &Value) -> Result<Value, ProtocolError> {
+        let params: DownloadCancelParams = parse_params(params)?;
+        let cancelled = {
+            let mut transfers = self.lock_transfers();
+            transfers.cleanup_expired(Instant::now());
+            transfers.take_download(&params.download_id)
+        };
+        if let Some(session) = cancelled {
+            let event = DownloadProgressEvent {
+                workspace_id: session.workspace_id.clone(),
+                download_id: params.download_id,
+                path: session.path().to_string(),
+                state: DownloadEventState::Cancelled,
+                transferred: session.transferred(),
+                size: session.size(),
+            };
+            drop(session);
+            self.publish_download_event(&event);
         }
         to_value(&OperationResult::ok())
     }
@@ -1124,20 +1223,20 @@ impl WorkspaceState {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut events = Vec::with_capacity(pending.len());
         for (topic, payload) in pending {
-            let upload_meta = upload_event_identity(&topic, &payload).map(|(kind, upload_id)| {
+            let transfer_meta = transfer_event_identity(&topic, &payload).map(|(kind, id)| {
                 (
                     kind == "progress",
                     kind == "completed" || kind == "cancelled",
-                    upload_id.to_string(),
+                    id.to_string(),
                 )
             });
-            let is_progress = upload_meta.as_ref().is_some_and(|meta| meta.0);
-            let is_terminal = upload_meta.as_ref().is_some_and(|meta| meta.1);
+            let is_progress = transfer_meta.as_ref().is_some_and(|meta| meta.0);
+            let is_terminal = transfer_meta.as_ref().is_some_and(|meta| meta.1);
             if is_progress || is_terminal {
-                let upload_id = &upload_meta.as_ref().expect("upload event").2;
-                // Keep at most one retained progress snapshot per upload; a
+                let transfer_id = &transfer_meta.as_ref().expect("transfer event").2;
+                // Keep at most one retained progress snapshot per transfer; a
                 // terminal event supersedes it.
-                log.retain(|record| !is_retained_progress_for(record, upload_id));
+                log.retain(|record| !is_retained_progress_for(record, &topic, transfer_id));
             }
             let mut retain_in_log = true;
             if (is_progress || is_terminal) && log.len() >= EVENT_LOG_LIMIT {
@@ -1538,6 +1637,18 @@ mod tests {
             .filter(|event| event.record.topic == TOPIC_FILES_UPLOAD_PROGRESS)
             .map(|event| {
                 serde_json::from_value(event.record.payload).expect("upload event payload")
+            })
+            .collect()
+    }
+
+    fn drain_download_events(stream: &EventStream) -> Vec<DownloadProgressEvent> {
+        stream
+            .drain()
+            .events
+            .into_iter()
+            .filter(|event| event.record.topic == TOPIC_FILES_DOWNLOAD_PROGRESS)
+            .map(|event| {
+                serde_json::from_value(event.record.payload).expect("download event payload")
             })
             .collect()
     }
@@ -2894,7 +3005,7 @@ mod tests {
 
         // The progress quota drops the oldest progress snapshots first.
         let quota_state = WorkspaceState::new("ws-1".into());
-        let total = UPLOAD_PROGRESS_LOG_LIMIT + 5;
+        let total = TRANSFER_PROGRESS_LOG_LIMIT + 5;
         for index in 0..total {
             quota_state.append_events(vec![progress(&format!("u-{index}"), index as u64 + 1)]);
         }
@@ -2904,8 +3015,8 @@ mod tests {
             .filter(|record| record.topic == TOPIC_FILES_UPLOAD_PROGRESS)
             .map(|record| serde_json::from_value(record.payload.clone()).unwrap())
             .collect();
-        assert_eq!(retained.len(), UPLOAD_PROGRESS_LOG_LIMIT);
-        let first = format!("u-{}", total - UPLOAD_PROGRESS_LOG_LIMIT);
+        assert_eq!(retained.len(), TRANSFER_PROGRESS_LOG_LIMIT);
+        let first = format!("u-{}", total - TRANSFER_PROGRESS_LOG_LIMIT);
         let last = format!("u-{}", total - 1);
         assert_eq!(retained.first().unwrap().upload_id, first);
         assert_eq!(retained.last().unwrap().upload_id, last);
@@ -2960,6 +3071,514 @@ mod tests {
             .collect();
         assert_eq!(progress_ids, vec!["u-b".to_string(), "u-c".to_string()]);
         assert_eq!(since.events[0].topic, TOPIC_FILES_CHANGED);
+    }
+
+    #[test]
+    fn download_progress_and_cancel_events() {
+        use cob_server_protocol::{
+            DownloadBeginResult, FileChunk, OperationResult, decode_file_bytes,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("events.bin"), b"hello").unwrap();
+        std::fs::write(dir.path().join("cancel.bin"), b"abcdef").unwrap();
+        let core = Core::new().with_download_progress_interval(Duration::ZERO);
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let stream = core.event_stream();
+
+        let begin: DownloadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_BEGIN,
+                &serde_json::json!({ "workspace_id": info.id, "path": "events.bin" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            drain_download_events(&stream),
+            vec![DownloadProgressEvent {
+                workspace_id: info.id.clone(),
+                download_id: begin.download_id.clone(),
+                path: "events.bin".into(),
+                state: DownloadEventState::Started,
+                transferred: 0,
+                size: 5,
+            }]
+        );
+
+        let first: FileChunk = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": begin.download_id,
+                    "offset": 0,
+                    "length": 2
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decode_file_bytes(&first.data).unwrap(), b"he");
+        let events = drain_download_events(&stream);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].state, DownloadEventState::Progress);
+        assert_eq!(events[0].transferred, 2);
+        assert_eq!(events[0].size, 5);
+
+        // A repeated range read counts toward the cumulative bytes served.
+        let repeat: FileChunk = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": begin.download_id,
+                    "offset": 0,
+                    "length": 2
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decode_file_bytes(&repeat.data).unwrap(), b"he");
+        let events = drain_download_events(&stream);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].state, DownloadEventState::Progress);
+        assert_eq!(events[0].transferred, 4);
+
+        let rest: FileChunk = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": begin.download_id,
+                    "offset": 2,
+                    "length": 3
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(rest.eof);
+        assert_eq!(decode_file_bytes(&rest.data).unwrap(), b"llo");
+        let events = drain_download_events(&stream);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].transferred, 7);
+
+        let finished: OperationResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_FINISH,
+                &serde_json::json!({ "download_id": begin.download_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(finished.ok);
+        assert_eq!(
+            drain_download_events(&stream),
+            vec![DownloadProgressEvent {
+                workspace_id: info.id.clone(),
+                download_id: begin.download_id.clone(),
+                path: "events.bin".into(),
+                state: DownloadEventState::Completed,
+                transferred: 7,
+                size: 5,
+            }]
+        );
+
+        // Cancel emits a terminal event carrying the bytes served so far; a
+        // repeated cancel stays ok and emits nothing.
+        let cancel_begin: DownloadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_BEGIN,
+                &serde_json::json!({ "workspace_id": info.id, "path": "cancel.bin" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let started = drain_download_events(&stream);
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].state, DownloadEventState::Started);
+        assert_eq!(started[0].size, 6);
+        let _: FileChunk = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": cancel_begin.download_id,
+                    "offset": 0,
+                    "length": 4
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(drain_download_events(&stream).len(), 1);
+
+        let cancelled: OperationResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CANCEL,
+                &serde_json::json!({ "download_id": cancel_begin.download_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(cancelled.ok);
+        assert_eq!(
+            drain_download_events(&stream),
+            vec![DownloadProgressEvent {
+                workspace_id: info.id.clone(),
+                download_id: cancel_begin.download_id.clone(),
+                path: "cancel.bin".into(),
+                state: DownloadEventState::Cancelled,
+                transferred: 4,
+                size: 6,
+            }]
+        );
+        let repeat_cancel: OperationResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CANCEL,
+                &serde_json::json!({ "download_id": cancel_begin.download_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(repeat_cancel.ok);
+        assert!(drain_download_events(&stream).is_empty());
+        let gone = core
+            .call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": cancel_begin.download_id,
+                    "offset": 0,
+                    "length": 1
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(gone.code, ErrorCode::NotFound);
+
+        // Download events are retained in the workspace log and filterable by
+        // topic; coalescing leaves one started/terminal pair per download.
+        let since = core
+            .events_since(&info.id, 0, &[TOPIC_FILES_DOWNLOAD_PROGRESS.to_string()])
+            .unwrap();
+        assert!(!since.reset);
+        assert_eq!(since.events.len(), 4);
+        assert!(
+            since
+                .events
+                .iter()
+                .all(|event| event.topic == TOPIC_FILES_DOWNLOAD_PROGRESS)
+        );
+        let states: Vec<DownloadEventState> = since
+            .events
+            .iter()
+            .map(|event| {
+                serde_json::from_value::<DownloadProgressEvent>(event.payload.clone())
+                    .unwrap()
+                    .state
+            })
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                DownloadEventState::Started,
+                DownloadEventState::Completed,
+                DownloadEventState::Started,
+                DownloadEventState::Cancelled,
+            ]
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("events.bin")).unwrap(),
+            b"hello"
+        );
+    }
+
+    #[test]
+    fn download_progress_events_are_throttled_with_immediate_first_snapshot() {
+        use cob_server_protocol::{DownloadBeginResult, FileChunk, OperationResult};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("throttle.bin"), b"abcd").unwrap();
+        let core = Core::new().with_download_progress_interval(Duration::from_secs(60));
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let stream = core.event_stream();
+
+        let begin: DownloadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_BEGIN,
+                &serde_json::json!({ "workspace_id": info.id, "path": "throttle.bin" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let started = drain_download_events(&stream);
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].state, DownloadEventState::Started);
+
+        // The first advancing chunk emits immediately (leading edge).
+        let _: FileChunk = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": begin.download_id,
+                    "offset": 0,
+                    "length": 2
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let first = drain_download_events(&stream);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].state, DownloadEventState::Progress);
+        assert_eq!(first[0].transferred, 2);
+
+        // A following chunk inside the interval updates the session but is
+        // throttled out of the event stream.
+        let _: FileChunk = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": begin.download_id,
+                    "offset": 2,
+                    "length": 2
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(drain_download_events(&stream).is_empty());
+
+        let finished: OperationResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_FINISH,
+                &serde_json::json!({ "download_id": begin.download_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(finished.ok);
+        let terminal = drain_download_events(&stream);
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(terminal[0].state, DownloadEventState::Completed);
+        assert_eq!(terminal[0].transferred, 4);
+
+        let since = core
+            .events_since(&info.id, 0, &[TOPIC_FILES_DOWNLOAD_PROGRESS.to_string()])
+            .unwrap();
+        let states: Vec<DownloadEventState> = since
+            .events
+            .iter()
+            .map(|event| {
+                serde_json::from_value::<DownloadProgressEvent>(event.payload.clone())
+                    .unwrap()
+                    .state
+            })
+            .collect();
+        assert_eq!(
+            states,
+            vec![DownloadEventState::Started, DownloadEventState::Completed],
+            "throttled snapshots and superseded progress must not consume event-log slots"
+        );
+
+        // Once the interval elapses, a later advancing chunk emits progress.
+        let dir2 = tempfile::tempdir().unwrap();
+        std::fs::write(dir2.path().join("later.bin"), b"abcd").unwrap();
+        let core = Core::new().with_download_progress_interval(Duration::from_millis(20));
+        let info = core.open_workspace(&dir2.path().to_string_lossy()).unwrap();
+        let stream = core.event_stream();
+        let begin: DownloadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_BEGIN,
+                &serde_json::json!({ "workspace_id": info.id, "path": "later.bin" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(drain_download_events(&stream).len(), 1);
+        let _: FileChunk = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": begin.download_id,
+                    "offset": 0,
+                    "length": 2
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(drain_download_events(&stream).len(), 1);
+        std::thread::sleep(Duration::from_millis(40));
+        let _: FileChunk = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": begin.download_id,
+                    "offset": 2,
+                    "length": 2
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let events = drain_download_events(&stream);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].state, DownloadEventState::Progress);
+        assert_eq!(events[0].transferred, 4);
+    }
+
+    #[test]
+    fn live_queue_coalesces_unread_download_progress_events() {
+        let download_progress = |download_id: &str, transferred: u64, seq: u64| CoreEvent {
+            workspace_id: "ws-1".into(),
+            record: RecordPayload {
+                topic: TOPIC_FILES_DOWNLOAD_PROGRESS.into(),
+                seq,
+                payload: serde_json::to_value(DownloadProgressEvent {
+                    workspace_id: "ws-1".into(),
+                    download_id: download_id.into(),
+                    path: "f.bin".into(),
+                    state: DownloadEventState::Progress,
+                    transferred,
+                    size: 100,
+                })
+                .unwrap(),
+            },
+        };
+
+        let broadcast = Broadcast::new();
+        let stream = broadcast.subscribe(None);
+        broadcast.publish(vec![
+            download_progress("d-1", 1, 1),
+            download_progress("d-2", 1, 2),
+            download_progress("d-1", 2, 3),
+        ]);
+        let events = stream.drain().events;
+        let seqs: Vec<u64> = events.iter().map(|event| event.record.seq).collect();
+        assert_eq!(seqs, vec![2, 3]);
+        let latest: DownloadProgressEvent =
+            serde_json::from_value(events[1].record.payload.clone()).unwrap();
+        assert_eq!(latest.download_id, "d-1");
+        assert_eq!(latest.transferred, 2);
+
+        let burst = broadcast.subscribe(None);
+        let total = EVENT_QUEUE_LIMIT as u64 + 10;
+        broadcast.publish(
+            (1..=total)
+                .map(|index| download_progress("d-3", index, index))
+                .collect(),
+        );
+        let drain = burst.drain();
+        assert_eq!(drain.events.len(), 1);
+        assert_eq!(drain.events[0].record.seq, total);
+        assert!(drain.lagged.is_empty());
+    }
+
+    #[test]
+    fn download_progress_log_coalesces_and_shares_transfer_quota() {
+        let download_event = |download_id: &str, state: DownloadEventState, transferred: u64| {
+            (
+                TOPIC_FILES_DOWNLOAD_PROGRESS.to_string(),
+                serde_json::to_value(DownloadProgressEvent {
+                    workspace_id: "ws-1".into(),
+                    download_id: download_id.into(),
+                    path: "f.bin".into(),
+                    state,
+                    transferred,
+                    size: 100,
+                })
+                .unwrap(),
+            )
+        };
+        let upload_progress = |upload_id: &str, received: u64| {
+            (
+                TOPIC_FILES_UPLOAD_PROGRESS.to_string(),
+                serde_json::to_value(UploadProgressEvent {
+                    workspace_id: "ws-1".into(),
+                    upload_id: upload_id.into(),
+                    path: "f.bin".into(),
+                    state: UploadEventState::Progress,
+                    received,
+                    size: Some(100),
+                })
+                .unwrap(),
+            )
+        };
+        let files_event = || (TOPIC_FILES_CHANGED.to_string(), Value::Null);
+
+        // Download progress coalesces per download without disturbing
+        // interleaved non-download events.
+        let state = WorkspaceState::new("ws-1".into());
+        state.append_events(vec![download_event("d-1", DownloadEventState::Started, 0)]);
+        state.append_events(vec![download_event("d-1", DownloadEventState::Progress, 1)]);
+        state.append_events(vec![files_event()]);
+        state.append_events(vec![download_event("d-1", DownloadEventState::Progress, 2)]);
+        state.append_events(vec![download_event("d-1", DownloadEventState::Progress, 3)]);
+        let since = state.events_since(0, &[]);
+        let topics: Vec<&str> = since
+            .events
+            .iter()
+            .map(|event| event.topic.as_str())
+            .collect();
+        assert_eq!(
+            topics,
+            vec![
+                TOPIC_FILES_DOWNLOAD_PROGRESS,
+                TOPIC_FILES_CHANGED,
+                TOPIC_FILES_DOWNLOAD_PROGRESS,
+            ]
+        );
+        let latest: DownloadProgressEvent =
+            serde_json::from_value(since.events[2].payload.clone()).unwrap();
+        assert_eq!(latest.state, DownloadEventState::Progress);
+        assert_eq!(latest.transferred, 3);
+
+        // A terminal event supersedes the download's retained progress.
+        state.append_events(vec![download_event(
+            "d-1",
+            DownloadEventState::Completed,
+            100,
+        )]);
+        let download_events: Vec<DownloadProgressEvent> = state
+            .events_since(0, &[])
+            .events
+            .iter()
+            .filter(|event| event.topic == TOPIC_FILES_DOWNLOAD_PROGRESS)
+            .map(|event| serde_json::from_value(event.payload.clone()).unwrap())
+            .collect();
+        assert_eq!(download_events.len(), 2);
+        assert_eq!(download_events[0].state, DownloadEventState::Started);
+        assert_eq!(download_events[1].state, DownloadEventState::Completed);
+
+        // Upload and download progress share one quota: after the limit is
+        // reached the oldest progress snapshot across both topics is evicted.
+        let quota = WorkspaceState::new("ws-1".into());
+        let half = TRANSFER_PROGRESS_LOG_LIMIT / 2;
+        let mut seed = Vec::new();
+        for index in 0..half {
+            seed.push(upload_progress(&format!("u-{index}"), index as u64 + 1));
+            seed.push(download_event(
+                &format!("d-{index}"),
+                DownloadEventState::Progress,
+                index as u64 + 1,
+            ));
+        }
+        quota.append_events(seed);
+        quota.append_events(vec![download_event(
+            "d-new",
+            DownloadEventState::Progress,
+            5,
+        )]);
+        let log = quota.log.lock().unwrap();
+        let retained = log
+            .iter()
+            .filter(|record| is_retained_progress(record))
+            .count();
+        assert_eq!(retained, TRANSFER_PROGRESS_LOG_LIMIT);
+        assert!(!log.iter().any(|record| {
+            transfer_event_identity(&record.topic, &record.payload) == Some(("progress", "u-0"))
+        }));
+        assert!(log.iter().any(|record| {
+            transfer_event_identity(&record.topic, &record.payload) == Some(("progress", "d-new"))
+        }));
     }
 
     #[test]

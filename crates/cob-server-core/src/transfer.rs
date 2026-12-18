@@ -35,6 +35,25 @@ pub(crate) struct DownloadSession {
     pub workspace_id: String,
     download: FileDownload,
     pub last_used: Instant,
+    /// When the last `progress` event was published for this download. `None`
+    /// until the first advancing chunk emits one immediately.
+    pub last_progress_event: Option<Instant>,
+    /// Cumulative bytes returned by chunks of this session.
+    transferred: u64,
+}
+
+impl DownloadSession {
+    pub(crate) fn transferred(&self) -> u64 {
+        self.transferred
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        self.download.path()
+    }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.download.size()
+    }
 }
 
 #[derive(Default)]
@@ -96,8 +115,8 @@ impl Transfers {
         self.downloads.get_mut(download_id)
     }
 
-    pub(crate) fn remove_download(&mut self, download_id: &str) -> bool {
-        self.downloads.remove(download_id).is_some()
+    pub(crate) fn take_download(&mut self, download_id: &str) -> Option<DownloadSession> {
+        self.downloads.remove(download_id)
     }
 }
 
@@ -254,6 +273,8 @@ pub(crate) fn begin_download(
         workspace_id: workspace_id.to_string(),
         download,
         last_used: Instant::now(),
+        last_progress_event: None,
+        transferred: 0,
     };
     Ok((session, result))
 }
@@ -279,6 +300,7 @@ pub(crate) fn download_chunk(
         .read_chunk(params.offset, params.length as usize)
         .map_err(CoreError::from_fs)?;
     session.last_used = Instant::now();
+    session.transferred = session.transferred.saturating_add(chunk.bytes.len() as u64);
     Ok(FileChunk {
         download_id: params.download_id.clone(),
         offset: chunk.offset,

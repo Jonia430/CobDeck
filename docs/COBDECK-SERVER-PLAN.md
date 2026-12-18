@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前十四个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载 → 文件写操作幂等键 → 有界事件队列/按 topic 取消订阅/重复 Git 事件抑制 → Git 写操作幂等键 → 上传 begin/chunk 幂等与断点续传 → 上传取消/进度事件 → 上传进度事件节流与合并 → 按上传合并事件日志与进度日志配额）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20、§21、§22、§23、§24、§25、§26、§27）。
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前十五个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载 → 文件写操作幂等键 → 有界事件队列/按 topic 取消订阅/重复 Git 事件抑制 → Git 写操作幂等键 → 上传 begin/chunk 幂等与断点续传 → 上传取消/进度事件 → 上传进度事件节流与合并 → 按上传合并事件日志与进度日志配额 → 下载进度/取消事件）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20、§21、§22、§23、§24、§25、§26、§27、§28）。
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -233,16 +233,29 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 5. **`gix` 与 Git CLI 行为差异**：必须用仓库级兼容测试覆盖 hooks、filters、LFS、submodule 和异常仓库。
 6. **资源控制**：大量 PTY、文件 watcher、Agent 和 diff 任务下的内存、文件描述符和日志上限。
 
-## 10. 下一步
+## 10. 下一步与当前待办
 
-实现前优先确定四件事：
+> 2026-12-18 第十五阶段后更新。M0 与 M1 前十五个阶段均已实现；具体落地记录见 §11–§28，各阶段限制见对应 `x.3` 小节。当前待办按优先级排列：
 
-1. 协议消息模型和编码方式；
-2. `cobdeck-server` 的构建目标矩阵与上传/校验流程；
-3. 首个迁移域先做“文件 + Git”还是先做“PTY + 会话”；
-4. 单实例、版本升级和会话恢复的边界。
+1. **桌面端接入 server（M1 收口的关键缺口）**
+   - 将 `apps/desktop/src/backend.rs` 及 Files/GIT 面板、diff 从现有 Local/SFTP/remote exec 路径切到 `cob-server-client` + `cobdeck-server`，保证同一能力只有一个权威实现。
+   - 远程窗口流程接入 `ensure_server` + `open_stdio_stream`；打包内置各目标平台的 server 二进制（Linux/macOS 目前尚未接入构建）。
+   - 迁移期保留旧路径回退，但设置明确的切换与验收顺序。
+2. **传输与事件收尾**
+   - 下载会话补充 `files.download.status` 查询（当前 `transferred`/路径/大小）；评估断线后的范围续传辅助；明确关闭 workspace/空闲回收是否补发 `cancelled`。
+   - 上传/下载的节流间隔与 `TRANSFER_PROGRESS_LOG_LIMIT` 通过 server CLI/配置可调；`download.finish` 是否应强制读完范围待定。
+   - 评估其他高频 topic（如 `files.changed`）的日志配额/合并策略，以及事件日志 `started`/终态占用普通容量的隔离方案。
+3. **长操作与 Files 语义**
+   - 搜索与文件名搜索、长 Git 查询改为后台任务，接入可用的服务端取消机制（当前协议 `Cancel` 只取消客户端等待，不中止服务端执行）。
+   - `files.delete` 的服务端回收站语义与更细分的错误码（权限、路径、冲突等）。
+4. **Git 深化**
+   - 用 `gix` 替换系统 Git 的 `diff`/`log`/`branches` 查询；保持与系统 Git fallback 的统一结果模型和兼容测试。
+   - 接入 merge/rebase/cherry-pick/abort/continue/resolve 等复杂写操作。
+   - push 的凭据交互、超时与进度流建模。
+5. **后续里程碑**
+   - 完成 M1 桌面切换与收口后进入 M2（PTY/会话权威迁到 server、detach/attach、断线恢复），再进入 M3（Agent 状态与任务保持）和 M4（清理桌面按功能拆分的 remote exec/SFTP 路径，本地与远程统一 Backend）。
 
-建议第一个落地切片先完成 **bootstrap + health + 文件/Git 只读能力**，用它验证版本上传、协议和重连骨架；随后再迁 PTY/会话和 Agent 生命周期。
+按切片推进时仍遵循“每个切片可独立测试、先协议/core 后桌面”，并同步更新对应落地记录与本待办列表。
 
 ## 11. M0 骨架落地记录（2026-12-18）
 
@@ -832,6 +845,7 @@ Desktop (cobdeck)
   - `WorkspaceState::append_events` 识别上传事件 `(state, upload_id)`：追加 `progress` 前先移除日志中同一 `upload_id` 的旧 `progress` 记录再追加最新快照；追加 `completed`/`cancelled` 前移除该上传保留的 `progress` 快照再追加终态事件。实时返回/广播的事件不变（所有已发出事件仍按序投递）。
   - 日志配额与保护：追加后若保留的 `progress` 记录超过 `UPLOAD_PROGRESS_LOG_LIMIT`，从最旧的上传进度快照开始淘汰；日志已满（`EVENT_LOG_LIMIT`）时，上传进度/终态事件优先淘汰最旧的保留进度快照而非普通事件；若日志全为非进度事件且无进度可淘汰，新 `progress` 仍分配 `seq` 并实时广播，但不写入保留日志（best-effort 回放）；终态事件仍会按总容量淘汰最旧记录。
   - `events.since` 回放不再包含被合并/被终态覆盖/被配额淘汰的进度快照序号；若非进度事件未被淘汰，文件/Git 事件回放不受影响。若被删除的记录原本位于日志最前端，既有 reset 检测会把该回放判定为 `reset = true`（保守语义）。
+> 下载进度/取消事件与共享进度日志配额已在 §28 第十五阶段完成（配额常量泛化为 `TRANSFER_PROGRESS_LOG_LIMIT`）。
 - **测试**：`cob-server-core` 33 个（新增 `upload_progress_log_coalesces_per_upload_and_respects_quota`：同上传进度替换保持与 `files.changed` 的日志顺序、终态移除进度、不同上传互不干扰、超配额淘汰最旧进度、满日志非进度事件不被进度挤掉、混合满日志优先淘汰旧进度）、`cobdeck-server` 单元 14 个、`ssh_attach` 2 个、`stdio` 12 个（更新 `events.since` 断言为每上传 started+终态各一条）、`cob-server-protocol` 13 个、`cob-server-client` 2 个。
 
 ### 27.2 测试
@@ -843,6 +857,42 @@ Desktop (cobdeck)
 - 进度快照的日志保留为 best-effort：日志满且无旧进度可淘汰时会产生 `seq` 间隙，客户端应按完成/取消事件的最终 `received` 兜底；`started`/`completed`/`cancelled` 仍按普通事件占用容量，大量上传的终态事件同样会淘汰更早的文件/Git 事件（无按 topic 的独立配额）。
 - `UPLOAD_PROGRESS_LOG_LIMIT` 固定为 32，无配置入口；取消上传仍仅按 `upload_id`，没有按连接/workspace 批量取消。
 - 长操作取消（搜索/Git/下载）、服务端回收站语义、错误细分仍未做；搜索仍在连接线程同步执行。
+- 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
+- Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。
+- 事件队列满时对不可合并事件直接丢弃新事件并累计滞后计数，暂无其他 topic 的合并/压缩策略。
+> 下载进度/取消事件已在 §28 第十五阶段完成；进度日志配额已泛化为上传/下载共享的 `TRANSFER_PROGRESS_LOG_LIMIT`。
+
+
+## 28. M1 第十五阶段落地记录（2026-12-18）
+
+范围：为范围下载会话补上可订阅的生命周期/进度事件（`files.download.progress`）与取消 RPC（`files.download.cancel`），并把上传专用的进度节流、实时队列合并、事件日志合并/配额泛化到下载；仍不包含桌面端 Backend 切换和打包内置 server。
+
+### 28.1 新增与调整
+
+- **`cob-server-protocol`**：
+  - 新增方法 `METHOD_FILES_DOWNLOAD_CANCEL = "files.download.cancel"` 与 `DownloadCancelParams { download_id }`。
+  - 新增事件 topic `TOPIC_FILES_DOWNLOAD_PROGRESS = "files.download.progress"`。
+  - 新增 `DownloadEventState`（`started`/`progress`/`completed`/`cancelled`，`snake_case`）与 `DownloadProgressEvent { workspace_id, download_id, path, state, transferred, size }`；`transferred` 为该会话累计已返回的字节数（重复/重叠范围读取按每次返回累加），`size` 为打开时固定的文件修订大小（必填）。
+- **`cob-server-core`**：
+  - `DownloadSession` 记录累计 `transferred` 与 `last_progress_event`；`transfer::download_chunk` 成功读取后累加返回字节数。
+  - `files.download.begin` 成功后发布 `started`（`transferred = 0`、`size`）；`files.download.chunk` 仅在返回字节数前进时发布 `progress`，按 `DOWNLOAD_PROGRESS_EVENT_INTERVAL = 100 ms` 节流（首个推进 chunk 立即发送，终态不节流，与上传一致）；`files.download.finish` 成功后发布 `completed`（携带累计 `transferred` 与文件 `size`）；`files.download.cancel` 移除会话后发布 `cancelled`（不存在或已结束的 `download_id` 仍返回 `ok` 且不产生事件）。
+  - 新增 `Core::with_download_progress_interval(interval)` 覆盖节流间隔（测试/后续调参）。
+  - 进度合并逻辑泛化为传输事件：实时队列与事件日志按 `(workspace_id, topic, transfer_id)` / `(topic, transfer_id)` 识别并合并 `progress` 快照，`completed`/`cancelled` 覆盖各自上传或下载的保留进度；日志配额改为 `TRANSFER_PROGRESS_LOG_LIMIT = 32`，上传与下载进度共享该配额，满日志保护非进度事件与 best-effort 语义不变。
+  - `events.since` 回放同样按 `files.download.progress` 过滤/回放保留的 started + 终态事件。
+- **`cob-server-client`**：
+  - 新增 `download_begin`、`download_chunk`、`download_finish`、`download_cancel` 基础方法；`download_bytes` 改为复用它们，失败清理从 `download_finish` 改为 `download_cancel`（不再发出 `completed` 事件）。
+- **测试**：
+  - `cob-server-protocol` 13 个（新增 `DownloadCancelParams`/`DownloadProgressEvent` 往返、`snake_case` 与 topic 断言）、`cob-server-core` 37 个（新增下载 started/progress/completed/cancelled 内容与重复范围累加、重复取消无事件、下载节流与间隔后恢复、实时队列按下载合并、按下载日志合并且上传/下载共享进度配额）、`cob-server-client` 2 个、`cobdeck-server` 单元 14 个、`ssh_attach` 2 个、`stdio` 13 个（新增跨 stdio 的下载进度订阅、取消与完成事件端到端用例）。
+
+### 28.2 测试
+
+- `cargo test -p cob-server-protocol -p cob-server-client -p cob-server-core`、`cargo test -p cobdeck-server`、`cargo fmt -p cob-server-protocol -p cob-server-client -p cob-server-core -p cobdeck-server -- --check`、`scripts/check-layers.ps1` 通过。
+
+### 28.3 M1 尚未完成
+
+- 下载进度未提供 `files.download.status` 查询；下载会话仍只在内存中，关闭 workspace/空闲 10 分钟回收时不发布 `cancelled` 事件；`files.download.finish` 可提前结束部分范围下载并记录 `transferred`，不要求读完文件。
+- 进度节流间隔、进度日志配额仍为固定常量，无 server CLI/配置开关；长操作取消（搜索/Git 同步执行）仍未做。
+- 服务端回收站语义、错误细分仍未做。
 - 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
 - Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。
 - 事件队列满时对不可合并事件直接丢弃新事件并累计滞后计数，暂无其他 topic 的合并/压缩策略。

@@ -83,6 +83,7 @@ pub const METHOD_FILES_UPLOAD_CANCEL: &str = "files.upload.cancel";
 pub const METHOD_FILES_DOWNLOAD_BEGIN: &str = "files.download.begin";
 pub const METHOD_FILES_DOWNLOAD_CHUNK: &str = "files.download.chunk";
 pub const METHOD_FILES_DOWNLOAD_FINISH: &str = "files.download.finish";
+pub const METHOD_FILES_DOWNLOAD_CANCEL: &str = "files.download.cancel";
 pub const METHOD_GIT_STATUS: &str = "git.status";
 pub const METHOD_GIT_DIFF: &str = "git.diff";
 pub const METHOD_GIT_LOG: &str = "git.log";
@@ -108,6 +109,11 @@ pub const TOPIC_GIT_CHANGED: &str = "git.changed";
 /// an upload session starts, whenever an accepted chunk advances `received`,
 /// when the upload completes, and when an open session is cancelled.
 pub const TOPIC_FILES_UPLOAD_PROGRESS: &str = "files.upload.progress";
+/// Topic of download lifecycle and progress events. One event is published
+/// when a download session starts, whenever a served chunk advances the
+/// transferred byte count, when the download finishes, and when an open
+/// session is cancelled.
+pub const TOPIC_FILES_DOWNLOAD_PROGRESS: &str = "files.download.progress";
 /// Topic of a synthetic event emitted when a live subscriber fell behind and
 /// the server dropped events queued for its connection.
 pub const TOPIC_EVENTS_LAGGED: &str = "events.lagged";
@@ -689,6 +695,40 @@ pub struct FileChunk {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadFinishParams {
     pub download_id: String,
+}
+
+/// Parameters of `files.download.cancel`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadCancelParams {
+    pub download_id: String,
+}
+
+/// Lifecycle state carried by a `files.download.progress` event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadEventState {
+    /// The download session was opened and no bytes were served yet.
+    Started,
+    /// A served chunk advanced the transferred byte count.
+    Progress,
+    /// The download session was closed by `files.download.finish`.
+    Completed,
+    /// The open download session was cancelled.
+    Cancelled,
+}
+
+/// Payload of a `files.download.progress` event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadProgressEvent {
+    pub workspace_id: String,
+    pub download_id: String,
+    pub path: String,
+    pub state: DownloadEventState,
+    /// Cumulative bytes returned by chunks of this session. Overlapping or
+    /// repeated range reads count every chunk served.
+    pub transferred: u64,
+    /// Size of the pinned file revision.
+    pub size: u64,
 }
 
 /// Parameters of `files.write`. `expected_etag` makes the write conditional;
@@ -1743,6 +1783,36 @@ mod tests {
         };
         let value = serde_json::to_value(&chunk).unwrap();
         assert_eq!(serde_json::from_value::<FileChunk>(value).unwrap(), chunk);
+
+        let cancel = DownloadCancelParams {
+            download_id: "download-1".into(),
+        };
+        let value = serde_json::to_value(&cancel).unwrap();
+        assert_eq!(
+            serde_json::from_value::<DownloadCancelParams>(value).unwrap(),
+            cancel
+        );
+        assert_eq!(METHOD_FILES_DOWNLOAD_CANCEL, "files.download.cancel");
+
+        let download_event = DownloadProgressEvent {
+            workspace_id: "ws-1".into(),
+            download_id: "download-1".into(),
+            path: "blob.bin".into(),
+            state: DownloadEventState::Progress,
+            transferred: 4,
+            size: 10,
+        };
+        let value = serde_json::to_value(&download_event).unwrap();
+        assert_eq!(
+            value.get("state"),
+            Some(&serde_json::json!("progress")),
+            "download event states are snake_case"
+        );
+        assert_eq!(
+            serde_json::from_value::<DownloadProgressEvent>(value).unwrap(),
+            download_event
+        );
+        assert_eq!(TOPIC_FILES_DOWNLOAD_PROGRESS, "files.download.progress");
     }
 
     #[test]

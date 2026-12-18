@@ -15,17 +15,17 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use cob_server_protocol::{
-    ClientMessage, DownloadBeginParams, DownloadBeginResult, DownloadChunkParams,
-    DownloadFinishParams, ErrorCode, FileBytes, FileChunk, FileWriteResult, HealthResult,
-    MAX_FRAME_BYTES, METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE,
-    METHOD_FILES_DOWNLOAD_BEGIN, METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH,
-    METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL, METHOD_FILES_UPLOAD_CHUNK,
-    METHOD_FILES_UPLOAD_FINISH, METHOD_FILES_UPLOAD_STATUS, OperationResult, PROTOCOL_VERSION,
-    ProtocolError, ServerMessage, SubscribeEventsParams, SubscribeEventsResult,
-    UnsubscribeEventsParams, UnsubscribeEventsResult, UploadBeginParams, UploadBeginResult,
-    UploadCancelParams, UploadChunkParams, UploadFinishParams, UploadProgress, UploadStatusParams,
-    UploadStatusResult, decode, decode_file_bytes, echo_params, echo_payload, encode,
-    encode_file_bytes,
+    ClientMessage, DownloadBeginParams, DownloadBeginResult, DownloadCancelParams,
+    DownloadChunkParams, DownloadFinishParams, ErrorCode, FileBytes, FileChunk, FileWriteResult,
+    HealthResult, MAX_FRAME_BYTES, METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE,
+    METHOD_FILES_DOWNLOAD_BEGIN, METHOD_FILES_DOWNLOAD_CANCEL, METHOD_FILES_DOWNLOAD_CHUNK,
+    METHOD_FILES_DOWNLOAD_FINISH, METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL,
+    METHOD_FILES_UPLOAD_CHUNK, METHOD_FILES_UPLOAD_FINISH, METHOD_FILES_UPLOAD_STATUS,
+    OperationResult, PROTOCOL_VERSION, ProtocolError, ServerMessage, SubscribeEventsParams,
+    SubscribeEventsResult, UnsubscribeEventsParams, UnsubscribeEventsResult, UploadBeginParams,
+    UploadBeginResult, UploadCancelParams, UploadChunkParams, UploadFinishParams, UploadProgress,
+    UploadStatusParams, UploadStatusResult, decode, decode_file_bytes, echo_params, echo_payload,
+    encode, encode_file_bytes,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -479,21 +479,69 @@ impl Client {
         self.upload_finish(upload_id, None).await
     }
 
+    /// Open a range-download session pinned to the file's current revision.
+    pub async fn download_begin(
+        &self,
+        params: &DownloadBeginParams,
+    ) -> Result<DownloadBeginResult, ClientError> {
+        self.request_typed(METHOD_FILES_DOWNLOAD_BEGIN, params)
+            .await
+    }
+
+    /// Read one range from an open download session.
+    pub async fn download_chunk(
+        &self,
+        download_id: &str,
+        offset: u64,
+        length: u32,
+    ) -> Result<FileChunk, ClientError> {
+        self.request_typed(
+            METHOD_FILES_DOWNLOAD_CHUNK,
+            &DownloadChunkParams {
+                download_id: download_id.to_string(),
+                offset,
+                length,
+            },
+        )
+        .await
+    }
+
+    /// Finish a download session and release its pinned revision.
+    pub async fn download_finish(&self, download_id: &str) -> Result<OperationResult, ClientError> {
+        self.request_typed(
+            METHOD_FILES_DOWNLOAD_FINISH,
+            &DownloadFinishParams {
+                download_id: download_id.to_string(),
+            },
+        )
+        .await
+    }
+
+    /// Cancel an open download session. Cancelling an unknown or already-closed
+    /// session also succeeds without effect.
+    pub async fn download_cancel(&self, download_id: &str) -> Result<OperationResult, ClientError> {
+        self.request_typed(
+            METHOD_FILES_DOWNLOAD_CANCEL,
+            &DownloadCancelParams {
+                download_id: download_id.to_string(),
+            },
+        )
+        .await
+    }
+
     /// Download one file in chunks and return its raw bytes with the
-    /// revision metadata of the opened download session.
+    /// revision metadata of the opened download session. A failed transfer
+    /// cancels its server-side session.
     pub async fn download_bytes(
         &self,
         workspace_id: &str,
         path: &str,
     ) -> Result<FileBytes, ClientError> {
-        let begin: DownloadBeginResult = self
-            .request_typed(
-                METHOD_FILES_DOWNLOAD_BEGIN,
-                &DownloadBeginParams {
-                    workspace_id: workspace_id.to_string(),
-                    path: path.to_string(),
-                },
-            )
+        let begin = self
+            .download_begin(&DownloadBeginParams {
+                workspace_id: workspace_id.to_string(),
+                path: path.to_string(),
+            })
             .await?;
         let chunk_size = u64::from(begin.chunk_size.max(1));
         let mut offset = 0u64;
@@ -505,40 +553,23 @@ impl Client {
                 chunk_size
             };
             let chunk = match self
-                .request_typed::<_, FileChunk>(
-                    METHOD_FILES_DOWNLOAD_CHUNK,
-                    &DownloadChunkParams {
-                        download_id: begin.download_id.clone(),
-                        offset,
-                        length: u32::try_from(length).unwrap_or(u32::MAX),
-                    },
+                .download_chunk(
+                    &begin.download_id,
+                    offset,
+                    u32::try_from(length).unwrap_or(u32::MAX),
                 )
                 .await
             {
                 Ok(chunk) => chunk,
                 Err(error) => {
-                    let _ = self
-                        .request_typed::<_, OperationResult>(
-                            METHOD_FILES_DOWNLOAD_FINISH,
-                            &DownloadFinishParams {
-                                download_id: begin.download_id,
-                            },
-                        )
-                        .await;
+                    let _ = self.download_cancel(&begin.download_id).await;
                     return Err(error);
                 }
             };
             let data = match decode_file_bytes(&chunk.data) {
                 Ok(data) => data,
                 Err(error) => {
-                    let _ = self
-                        .request_typed::<_, OperationResult>(
-                            METHOD_FILES_DOWNLOAD_FINISH,
-                            &DownloadFinishParams {
-                                download_id: begin.download_id,
-                            },
-                        )
-                        .await;
+                    let _ = self.download_cancel(&begin.download_id).await;
                     return Err(ClientError::Protocol(error));
                 }
             };
@@ -549,13 +580,7 @@ impl Client {
                 break;
             }
         }
-        self.request_typed::<_, OperationResult>(
-            METHOD_FILES_DOWNLOAD_FINISH,
-            &DownloadFinishParams {
-                download_id: begin.download_id,
-            },
-        )
-        .await?;
+        self.download_finish(&begin.download_id).await?;
         Ok(FileBytes {
             workspace_id: begin.workspace_id,
             path: begin.path,
