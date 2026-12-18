@@ -1305,8 +1305,9 @@ struct Actor {
     last_screen_generation: u64,
     /// Palette an agent TUI cached when it started. Codex, Claude Code and
     /// other agents emit their resolved theme as fixed colours and do not all
-    /// opt into live scheme notifications. Apply the compatibility remap only
-    /// while mode 2031 is absent; programs that opt in redraw themselves.
+    /// opt into live scheme notifications. Keep it even for programs that opt
+    /// into DEC 2031: they can repaint the live screen, but lines already in
+    /// scrollback cannot be rewritten.
     cached_terminal_palette: Option<Palette>,
     /// Exit reported by the waiter while the reader may still be delivering
     /// the tail of the output. Finishing immediately drops those bytes, so the
@@ -1661,8 +1662,9 @@ impl Actor {
                 if let Some(code) = self.drain_before_command(feed_rx, 64 * 1024) {
                     return self.finish(code, false);
                 }
-                // Capture the palette an agent saw before replacing it. Agents
-                // that opt into DEC 2031 redraw themselves and need no fallback.
+                // Capture the palette an agent saw before replacing it. Even
+                // programs that opt into DEC 2031 need their committed
+                // scrollback remapped.
                 self.sync_cached_terminal_palette();
                 self.terminal.set_palette(palette);
                 if let Some(report) = self.terminal.color_scheme_report() {
@@ -2005,7 +2007,12 @@ impl Actor {
         self.sync_cached_terminal_palette();
         let mut frame = self.terminal.frame();
         if let Some(source) = self.cached_terminal_palette {
-            frame.remap_cached_terminal_palette(&source, self.terminal.palette());
+            let target = *self.terminal.palette();
+            if self.terminal.reports_color_scheme() {
+                frame.remap_cached_terminal_palette_scrollback(&source, &target);
+            } else {
+                frame.remap_cached_terminal_palette(&source, &target);
+            }
         }
         frame.row_timestamps = self.line_timestamps.stamp_frame(&frame, SystemTime::now());
         let frame = Arc::new(frame);
@@ -2016,12 +2023,11 @@ impl Actor {
         self.last_publish = Instant::now();
     }
 
-    /// Remember the startup palette for any detected agent that still caches
-    /// it. Programs using mode 2031 redraw from the new palette themselves.
+    /// Remember the startup palette for any detected agent. Programs using
+    /// mode 2031 repaint the live screen from the new palette themselves, but
+    /// their committed scrollback still needs the compatibility remap.
     fn sync_cached_terminal_palette(&mut self) {
-        let cached_theme =
-            self.tracker.agent().is_some() && self.terminal.color_scheme_report().is_none();
-        if cached_theme {
+        if self.tracker.agent().is_some() {
             self.cached_terminal_palette
                 .get_or_insert(*self.terminal.palette());
         } else {
@@ -2628,6 +2634,128 @@ mod tests {
                 );
                 thread::sleep(Duration::from_millis(15));
             }
+        }
+    }
+
+    #[test]
+    fn an_opted_in_agent_remaps_scrollback_but_leaves_its_live_screen_to_repaint() {
+        let source = Palette {
+            background: cob_term_core::Rgb::from_hex(0x0a0e13),
+            foreground: cob_term_core::Rgb::from_hex(0xdbe4ee),
+            ..Palette::default()
+        };
+        let target = Palette {
+            background: cob_term_core::Rgb::from_hex(0xf7f9fc),
+            foreground: cob_term_core::Rgb::from_hex(0x1b2330),
+            ..Palette::default()
+        };
+        let comment = cob_term_core::Rgb::from_hex(0xd7d787);
+        let added = cob_term_core::Rgb::from_hex(0x005f00);
+
+        let (handle, peer) =
+            spawn_stream(20, 4, 100, "opted-in-scrollback".to_string()).expect("spawn stream");
+        handle.set_palette(source);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(frame) = handle.frames.peek()
+                && frame
+                    .cell(frame.rows as usize - 1, frame.cols as usize - 1)
+                    .is_some_and(|cell| cell.bg == source.background)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the source palette never reached the terminal"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+        handle.set_agent(Some(AgentRef::new(
+            "claude",
+            "Claude Code",
+            "claude",
+            "#d97757",
+        )));
+        assert!(wait_for_agent(
+            &handle,
+            Some("claude"),
+            Duration::from_secs(2)
+        ));
+
+        // These are the representative dark-agent colours from the report:
+        // an xterm-256 comment, a green diff fill, and truecolour white text.
+        peer.output(b"\x1b[?2031h");
+        peer.output(b"\x1b[38;5;186m# comment\x1b[0m\r\n");
+        peer.output(b"\x1b[48;5;22m\x1b[38;2;255;255;255mD diff\x1b[0m\r\n");
+        for line in 0..8 {
+            peer.output(format!("tail {line}\r\n").as_bytes());
+        }
+        peer.output(b"\x1b[38;5;186mZ\x1b[0m");
+        assert!(wait_for_text(&handle, "Z", Duration::from_secs(2)));
+
+        handle.set_palette(target);
+        let live_fg = {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(frame) = handle.frames.peek()
+                    && frame.display_offset == 0
+                    && frame
+                        .cell(frame.rows as usize - 1, frame.cols as usize - 1)
+                        .is_some_and(|cell| cell.bg == target.background)
+                    && let Some(cell) = frame.cells.iter().find(|cell| cell.ch == 'Z')
+                {
+                    break cell.fg;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the theme switch never reached the live frame"
+                );
+                thread::sleep(Duration::from_millis(15));
+            }
+        };
+        assert_eq!(
+            live_fg, comment,
+            "an opted-in agent owns its live screen and must not be remapped twice"
+        );
+
+        handle.scroll_to(100);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(frame) = handle.frames.peek()
+                && frame.display_offset >= frame.rows as usize
+                && frame.visible_text().contains("# comment")
+            {
+                let comment_cell = frame.cell(0, 0).expect("comment cell");
+                assert_eq!(comment_cell.ch, '#');
+                assert_ne!(
+                    comment_cell.fg, comment,
+                    "committed scrollback comments must follow the theme"
+                );
+                assert!(
+                    comment_cell.fg.r < 120,
+                    "the pale yellow comment stayed unreadable: {:?}",
+                    comment_cell.fg
+                );
+
+                let diff_cell = frame.cell(1, 0).expect("diff cell");
+                assert_eq!(diff_cell.ch, 'D');
+                assert_ne!(
+                    diff_cell.bg, added,
+                    "the dark green diff fill stayed on the old theme"
+                );
+                assert!(diff_cell.bg.g > 200);
+                assert!(
+                    diff_cell.fg.r < 120,
+                    "the white diff text stayed on the old theme: {:?}",
+                    diff_cell.fg
+                );
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the scrolled-back transcript never followed the theme"
+            );
+            thread::sleep(Duration::from_millis(15));
         }
     }
 

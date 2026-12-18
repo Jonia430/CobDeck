@@ -505,11 +505,17 @@ impl Terminal {
         self.generation += 1;
     }
 
+    /// Whether the program enabled DECSET 2031 and requests an unsolicited
+    /// color-scheme report after palette changes.
+    pub fn reports_color_scheme(&self) -> bool {
+        self.mode_enabled(sys::MODE_REPORT_COLOR_SCHEME)
+    }
+
     /// The unsolicited color-scheme report a program requested with DECSET
     /// 2031. Hosts send this after the palette changes so a running TUI can
     /// update its own light/dark styling without restarting.
     pub fn color_scheme_report(&self) -> Option<Vec<u8>> {
-        if !self.mode_enabled(sys::MODE_REPORT_COLOR_SCHEME) {
+        if !self.reports_color_scheme() {
             return None;
         }
         let mut report = [0u8; 16];

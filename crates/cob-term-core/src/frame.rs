@@ -203,16 +203,46 @@ impl Frame {
     /// the previous light/dark scheme. Re-project cached backgrounds onto the
     /// target axis and re-light foregrounds so they keep their hue and remain
     /// readable against the new background. Only colours baked into the output
-    /// are touched; default and ANSI/256-indexed colours were already resolved
-    /// by the kernel against the target palette.
+    /// are touched; default and ANSI 0-15 colours were already resolved by the
+    /// kernel against the target palette.
     pub fn remap_cached_terminal_palette(&mut self, source: &Palette, target: &Palette) {
-        if source.foreground == target.foreground && source.background == target.background {
+        self.remap_cached_terminal_palette_rows(source, target, 0..self.rows as usize);
+    }
+
+    /// Remap only the committed scrollback rows currently in the viewport.
+    ///
+    /// A TUI that opted into DEC 2031 can repaint its live screen after a
+    /// palette change, but it cannot rewrite lines that already scrolled into
+    /// history. Leaving the live rows alone avoids remapping the program's
+    /// newly rendered true colours a second time.
+    pub fn remap_cached_terminal_palette_scrollback(&mut self, source: &Palette, target: &Palette) {
+        let history_rows = self
+            .display_offset
+            .min(self.history_size)
+            .min(self.rows as usize);
+        self.remap_cached_terminal_palette_rows(source, target, 0..history_rows);
+    }
+
+    fn remap_cached_terminal_palette_rows(
+        &mut self,
+        source: &Palette,
+        target: &Palette,
+        rows: std::ops::Range<usize>,
+    ) {
+        if rows.is_empty()
+            || (source.foreground == target.foreground && source.background == target.background)
+        {
             return;
         }
-
+        let cols = self.cols as usize;
+        let start = rows.start.min(self.rows as usize) * cols;
+        let end = rows.end.min(self.rows as usize) * cols;
+        if start >= end || end > self.cells.len() {
+            return;
+        }
         let mut backgrounds = HashMap::new();
         let mut foregrounds = HashMap::new();
-        for cell in &mut self.cells {
+        for cell in &mut self.cells[start..end] {
             // Default and palette-indexed colours were already re-resolved by
             // the kernel against `target`; only baked colours hold the old
             // theme. Remapping the former would corrupt inverse, faint and
@@ -896,5 +926,54 @@ mod tests {
         let underline = frame.cells[0].style.underline_color.expect("underline");
         assert_ne!(underline, Rgb::new(120, 170, 255));
         assert_readable(underline, target.background);
+    }
+
+    #[test]
+    fn scrollback_only_remap_leaves_opted_in_live_rows_alone() {
+        let source = Palette {
+            background: Rgb::from_hex(0x0a0e13),
+            foreground: Rgb::from_hex(0xdbe4ee),
+            ..Palette::default()
+        };
+        let target = Palette {
+            background: Rgb::from_hex(0xf7f9fc),
+            foreground: Rgb::from_hex(0x1b2330),
+            ..Palette::default()
+        };
+        let comment = Rgb::from_hex(0xd7d787);
+        let added = Rgb::from_hex(0x005f00);
+        let mut frame = Frame::empty(2, 4);
+        frame.history_size = 9;
+        frame.display_offset = 2;
+
+        for row in 0..4 {
+            let cell = &mut frame.cells[row * 2];
+            cell.fg = comment;
+            cell.fg_cached = true;
+            cell.bg = target.background;
+            cell.bg_default = true;
+        }
+        // The second visible row is also a cached green diff strip.
+        frame.cells[2].bg = added;
+        frame.cells[2].bg_cached = true;
+        frame.cells[2].bg_default = false;
+
+        frame.remap_cached_terminal_palette_scrollback(&source, &target);
+
+        assert_ne!(
+            frame.cells[0].fg, comment,
+            "a comment in committed scrollback must follow the theme"
+        );
+        assert_readable(frame.cells[0].fg, target.background);
+        assert_ne!(frame.cells[2].bg, added);
+        assert!(
+            frame.cells[2].bg.g > 200,
+            "the dark green diff fill stayed dark"
+        );
+
+        // Two rows belong to the viewport's live screen. A DEC 2031 program
+        // repaints those itself, so the fallback must leave them untouched.
+        assert_eq!(frame.cells[4].fg, comment);
+        assert_eq!(frame.cells[6].fg, comment);
     }
 }
