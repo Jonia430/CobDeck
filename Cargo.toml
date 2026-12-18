@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     # The production desktop shell.
     "apps/desktop",
+    "apps/server",
     "crates/cob-brand",
     "crates/cob-term-gpui",
     "crates/cob-agent",
@@ -18,6 +19,9 @@ members = [
     "crates/cob-persist",
     "crates/cob-remote",
     "crates/cob-search",
+    "crates/cob-server-client",
+    "crates/cob-server-bootstrap",
+    "crates/cob-server-protocol",
     "crates/cob-secret",
     "crates/cob-session",
     "crates/cob-ssh",
@@ -41,6 +45,7 @@ toml = "0.8"
 regex = "1.13"
 semver = "1"
 sha1 = "0.11"
+sha2 = "0.11"
 uuid = { version = "1", features = ["v4"] }
 crossbeam-channel = "0.5"
 async-channel = "2.5"
@@ -87,6 +92,9 @@ cob-search = { path = "crates/cob-search" }
 cob-remote = { path = "crates/cob-remote" }
 cob-secret = { path = "crates/cob-secret" }
 cob-connections = { path = "crates/cob-connections" }
+cob-server-protocol = { path = "crates/cob-server-protocol" }
+cob-server-client = { path = "crates/cob-server-client" }
+cob-server-bootstrap = { path = "crates/cob-server-bootstrap" }
 
 [profile.dev]
 opt-level = 1

@@ -1,0 +1,17 @@
+[package]
+name = "cob-server-bootstrap"
+description = "Remote cobdeck-server probing, upload and launch preparation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cob-brand.workspace = true
+cob-server-protocol.workspace = true
+cob-ssh.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+russh-sftp = "2.4"
+uuid.workspace = true

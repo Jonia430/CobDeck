@@ -1,0 +1,677 @@
+//! Async protocol client for `cobdeck-server`.
+//!
+//! The client owns one bidirectional stream (today a child process's
+//! stdin/stdout, later an SSH exec channel), performs the `hello`/`welcome`
+//! handshake, routes responses to callers by request id, and answers server
+//! heartbeat pings automatically.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use cob_server_protocol::{
+    ClientMessage, ErrorCode, HealthResult, MAX_FRAME_BYTES, PROTOCOL_VERSION, ProtocolError,
+    ServerMessage, decode, echo_params, echo_payload, encode,
+};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{Mutex, oneshot};
+use tokio::task::JoinHandle;
+
+/// Default deadline for one RPC request.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default deadline for the handshake.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Client identity sent in `hello`.
+#[derive(Clone, Debug)]
+pub struct ClientIdentity {
+    pub client_version: String,
+    pub capabilities: Vec<String>,
+}
+
+impl Default for ClientIdentity {
+    fn default() -> Self {
+        Self {
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
+            capabilities: Vec::new(),
+        }
+    }
+}
+
+/// Failure of a client operation.
+#[derive(Debug)]
+pub enum ClientError {
+    Io(io::Error),
+    /// Structured error returned by the server (including handshake errors).
+    Protocol(ProtocolError),
+    /// The connection is closed or the server went away.
+    Closed,
+    Timeout,
+    /// The server sent bytes that are not a valid protocol frame.
+    Malformed(String),
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "client I/O error: {error}"),
+            Self::Protocol(error) => write!(f, "server error: {error}"),
+            Self::Closed => write!(f, "connection closed"),
+            Self::Timeout => write!(f, "request timed out"),
+            Self::Malformed(message) => write!(f, "malformed server frame: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Protocol(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for ClientError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RequestError {
+    Protocol(ProtocolError),
+    Closed,
+}
+
+struct Shared {
+    writer: Mutex<Box<dyn AsyncWrite + Unpin + Send>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, RequestError>>>>,
+    pings: Mutex<HashMap<u64, oneshot::Sender<()>>>,
+}
+
+impl Shared {
+    async fn send(&self, message: &ClientMessage) -> Result<(), ClientError> {
+        let mut bytes =
+            encode(message).map_err(|error| ClientError::Malformed(error.to_string()))?;
+        bytes.push(b'\n');
+        let mut writer = self.writer.lock().await;
+        writer.write_all(&bytes).await?;
+        writer.flush().await?;
+        Ok(())
+    }
+
+    async fn fail_pending(&self, error: RequestError) {
+        let entries: Vec<_> = {
+            let mut pending = self.pending.lock().await;
+            pending.drain().collect()
+        };
+        for (_, sender) in entries {
+            let _ = sender.send(Err(error.clone()));
+        }
+        let pings: Vec<_> = {
+            let mut pings = self.pings.lock().await;
+            pings.drain().collect()
+        };
+        for (_, sender) in pings {
+            let _ = sender.send(());
+        }
+    }
+}
+
+/// Connected, handshaken protocol client.
+pub struct Client {
+    shared: Arc<Shared>,
+    next_id: AtomicU64,
+    closed: Arc<AtomicBool>,
+    welcome: WelcomeView,
+    reader_task: Option<JoinHandle<()>>,
+}
+
+impl Client {
+    /// Connect over any bidirectional stream and complete the handshake.
+    pub async fn connect<S>(
+        stream: S,
+        identity: ClientIdentity,
+    ) -> Result<(Self, WelcomeView), ClientError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (read_half, write_half) = tokio::io::split(stream);
+        let shared = Arc::new(Shared {
+            writer: Mutex::new(Box::new(write_half)),
+            pending: Mutex::new(HashMap::new()),
+            pings: Mutex::new(HashMap::new()),
+        });
+        let closed = Arc::new(AtomicBool::new(false));
+        let (welcome_tx, welcome_rx) = oneshot::channel();
+        let reader_task = spawn_reader(read_half, shared.clone(), closed.clone(), Some(welcome_tx));
+
+        let hello = ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_version: identity.client_version,
+            capabilities: identity.capabilities,
+        };
+        if let Err(error) = shared.send(&hello).await {
+            reader_task.abort();
+            return Err(error);
+        }
+
+        let welcome = match tokio::time::timeout(DEFAULT_HANDSHAKE_TIMEOUT, welcome_rx).await {
+            Ok(Ok(Ok(welcome))) => welcome,
+            Ok(Ok(Err(error))) => {
+                reader_task.abort();
+                return Err(error);
+            }
+            Ok(Err(_)) => {
+                reader_task.abort();
+                return Err(ClientError::Closed);
+            }
+            Err(_) => {
+                reader_task.abort();
+                return Err(ClientError::Timeout);
+            }
+        };
+
+        let view = welcome.clone();
+        Ok((
+            Self {
+                shared,
+                next_id: AtomicU64::new(1),
+                closed,
+                welcome,
+                reader_task: Some(reader_task),
+            },
+            view,
+        ))
+    }
+
+    pub fn welcome(&self) -> &WelcomeView {
+        &self.welcome
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Send one RPC request and await its result.
+    pub async fn request(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.request_with_timeout(method, params, DEFAULT_REQUEST_TIMEOUT)
+            .await
+    }
+
+    pub async fn request_with_timeout(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, ClientError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(ClientError::Closed);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.shared.pending.lock().await.insert(id, tx);
+        let message = ClientMessage::Request {
+            id,
+            method: method.to_string(),
+            params,
+        };
+        if let Err(error) = self.shared.send(&message).await {
+            self.shared.pending.lock().await.remove(&id);
+            return Err(error);
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(value))) => Ok(value),
+            Ok(Ok(Err(RequestError::Protocol(error)))) => Err(ClientError::Protocol(error)),
+            Ok(Ok(Err(RequestError::Closed))) | Ok(Err(_)) => Err(ClientError::Closed),
+            Err(_) => {
+                self.shared.pending.lock().await.remove(&id);
+                let _ = self.shared.send(&ClientMessage::Cancel { id }).await;
+                Err(ClientError::Timeout)
+            }
+        }
+    }
+
+    /// `health` RPC.
+    pub async fn health(&self) -> Result<HealthResult, ClientError> {
+        let value = self.request("health", serde_json::json!({})).await?;
+        serde_json::from_value(value).map_err(|error| {
+            ClientError::Protocol(ProtocolError::new(
+                ErrorCode::Internal,
+                format!("invalid health result: {error}"),
+            ))
+        })
+    }
+
+    /// `echo` RPC: returns the exact JSON payload that was sent.
+    pub async fn echo(&self, payload: serde_json::Value) -> Result<serde_json::Value, ClientError> {
+        let result = self.request("echo", echo_params(payload)).await?;
+        echo_payload(&result).map_err(ClientError::Protocol)
+    }
+
+    /// Client-initiated heartbeat probe.
+    pub async fn ping(&self, timeout: Duration) -> Result<(), ClientError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(ClientError::Closed);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.shared.pings.lock().await.insert(id, tx);
+        if let Err(error) = self.shared.send(&ClientMessage::Ping { id }).await {
+            self.shared.pings.lock().await.remove(&id);
+            return Err(error);
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(ClientError::Closed),
+            Err(_) => {
+                self.shared.pings.lock().await.remove(&id);
+                Err(ClientError::Timeout)
+            }
+        }
+    }
+
+    /// Send `goodbye`, close the write side and stop the reader task.
+    pub async fn close(mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let _ = self.shared.send(&ClientMessage::Goodbye).await;
+        {
+            let mut writer = self.shared.writer.lock().await;
+            let _ = writer.shutdown().await;
+        }
+        if let Some(task) = self.reader_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Some(task) = self.reader_task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Convenience view of the parsed `welcome` message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WelcomeView {
+    pub protocol_version: u32,
+    pub server_version: String,
+    pub platform: cob_server_protocol::PlatformInfo,
+    pub capabilities: Vec<String>,
+    pub heartbeat_interval_ms: u64,
+}
+
+/// Spawn a local server process and handshake over its stdio.
+pub struct CommandConnection {
+    pub client: Client,
+    pub welcome: WelcomeView,
+    pub child: Child,
+}
+
+/// Spawn `command` with piped stdio and connect a client to it.
+pub async fn connect_command(
+    command: &mut Command,
+    identity: ClientIdentity,
+) -> Result<CommandConnection, ClientError> {
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| ClientError::Io(io::Error::other("child process has no stdin pipe")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ClientError::Io(io::Error::other("child process has no stdout pipe")))?;
+    let stream = ChildIo { stdin, stdout };
+    match Client::connect(stream, identity).await {
+        Ok((client, welcome)) => Ok(CommandConnection {
+            client,
+            welcome,
+            child,
+        }),
+        Err(error) => {
+            let _ = child.kill().await;
+            Err(error)
+        }
+    }
+}
+
+struct ChildIo {
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+}
+
+impl AsyncRead for ChildIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdout).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ChildIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stdin).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stdin).poll_shutdown(cx)
+    }
+}
+
+fn spawn_reader<R>(
+    reader: R,
+    shared: Arc<Shared>,
+    closed: Arc<AtomicBool>,
+    mut welcome_tx: Option<oneshot::Sender<Result<WelcomeView, ClientError>>>,
+) -> JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(reader);
+        let mut handshaked = false;
+        loop {
+            let frame = match read_frame_async(&mut reader).await {
+                Ok(Some(frame)) => frame,
+                Ok(None) => {
+                    closed.store(true, Ordering::SeqCst);
+                    if let Some(tx) = welcome_tx.take() {
+                        let _ = tx.send(Err(ClientError::Closed));
+                    }
+                    shared.fail_pending(RequestError::Closed).await;
+                    break;
+                }
+                Err(AsyncFrameError::Io(error)) => {
+                    closed.store(true, Ordering::SeqCst);
+                    if let Some(tx) = welcome_tx.take() {
+                        let _ = tx.send(Err(ClientError::Io(error)));
+                    }
+                    shared.fail_pending(RequestError::Closed).await;
+                    break;
+                }
+                Err(AsyncFrameError::TooLarge) => {
+                    closed.store(true, Ordering::SeqCst);
+                    let error = ProtocolError::new(
+                        ErrorCode::FrameTooLarge,
+                        format!("server frame exceeds {MAX_FRAME_BYTES} bytes"),
+                    );
+                    if let Some(tx) = welcome_tx.take() {
+                        let _ = tx.send(Err(ClientError::Protocol(error.clone())));
+                    }
+                    shared.fail_pending(RequestError::Protocol(error)).await;
+                    break;
+                }
+            };
+            let message = match decode::<ServerMessage>(&frame) {
+                Ok(message) => message,
+                Err(error) => {
+                    closed.store(true, Ordering::SeqCst);
+                    if let Some(tx) = welcome_tx.take() {
+                        let _ = tx.send(Err(ClientError::Protocol(error.clone())));
+                    }
+                    shared.fail_pending(RequestError::Protocol(error)).await;
+                    break;
+                }
+            };
+            match message {
+                ServerMessage::Welcome {
+                    protocol_version,
+                    server_version,
+                    platform,
+                    capabilities,
+                    heartbeat_interval_ms,
+                } => {
+                    if let Some(tx) = welcome_tx.take() {
+                        if protocol_version != PROTOCOL_VERSION {
+                            let error = ProtocolError::new(
+                                ErrorCode::UnsupportedProtocol,
+                                format!(
+                                    "server protocol {protocol_version} does not match client protocol {PROTOCOL_VERSION}"
+                                ),
+                            );
+                            let _ = tx.send(Err(ClientError::Protocol(error)));
+                            closed.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        let _ = tx.send(Ok(WelcomeView {
+                            protocol_version,
+                            server_version,
+                            platform,
+                            capabilities,
+                            heartbeat_interval_ms,
+                        }));
+                        handshaked = true;
+                    } else {
+                        // A second welcome is a server protocol violation.
+                        closed.store(true, Ordering::SeqCst);
+                        shared.fail_pending(RequestError::Closed).await;
+                        break;
+                    }
+                }
+                ServerMessage::Response { id, result, error } => {
+                    let sender = shared.pending.lock().await.remove(&id);
+                    if let Some(sender) = sender {
+                        let outcome = match (result, error) {
+                            (Some(value), None) => Ok(value),
+                            (None, Some(error)) => Err(RequestError::Protocol(error)),
+                            _ => Err(RequestError::Protocol(ProtocolError::new(
+                                ErrorCode::Internal,
+                                "response must carry exactly one of result or error",
+                            ))),
+                        };
+                        let _ = sender.send(outcome);
+                    }
+                }
+                ServerMessage::Event { .. } => {
+                    // Subscriptions are not implemented in M0.
+                }
+                ServerMessage::Error { error } => {
+                    if !handshaked {
+                        if let Some(tx) = welcome_tx.take() {
+                            let _ = tx.send(Err(ClientError::Protocol(error)));
+                        }
+                        closed.store(true, Ordering::SeqCst);
+                        shared.fail_pending(RequestError::Closed).await;
+                        break;
+                    }
+                    let fatal = !matches!(error.code, ErrorCode::MalformedFrame);
+                    if fatal {
+                        closed.store(true, Ordering::SeqCst);
+                        shared.fail_pending(RequestError::Protocol(error)).await;
+                        break;
+                    }
+                }
+                ServerMessage::Ping { id } => {
+                    let pong = ClientMessage::Pong { id };
+                    let _ = shared.send(&pong).await;
+                }
+                ServerMessage::Pong { id } => {
+                    let sender = shared.pings.lock().await.remove(&id);
+                    if let Some(sender) = sender {
+                        let _ = sender.send(());
+                    }
+                }
+                ServerMessage::Goodbye => {
+                    closed.store(true, Ordering::SeqCst);
+                    shared.fail_pending(RequestError::Closed).await;
+                    break;
+                }
+            }
+        }
+    })
+}
+
+#[derive(Debug)]
+enum AsyncFrameError {
+    Io(io::Error),
+    TooLarge,
+}
+
+/// Bounded async newline-frame reader mirroring the protocol crate's sync
+/// implementation.
+async fn read_frame_async<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<Vec<u8>>, AsyncFrameError> {
+    let mut frame = Vec::new();
+    loop {
+        let available = reader.fill_buf().await.map_err(AsyncFrameError::Io)?;
+        if available.is_empty() {
+            if frame.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&byte| byte == b'\n') {
+            if frame.len() + pos > MAX_FRAME_BYTES {
+                let len = pos + 1;
+                reader.consume(len);
+                return Err(AsyncFrameError::TooLarge);
+            }
+            frame.extend_from_slice(&available[..pos]);
+            let len = pos + 1;
+            reader.consume(len);
+            break;
+        }
+        let len = available.len();
+        if frame.len() + len > MAX_FRAME_BYTES {
+            reader.consume(len);
+            return Err(AsyncFrameError::TooLarge);
+        }
+        frame.extend_from_slice(available);
+        reader.consume(len);
+    }
+    if frame.last() == Some(&b'\r') {
+        frame.pop();
+    }
+    Ok(Some(frame))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncWriteExt, duplex};
+
+    #[test]
+    fn child_io_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<ChildIo>();
+    }
+
+    #[tokio::test]
+    async fn handshake_against_scripted_stream() {
+        // Server side: read hello, answer welcome, answer one request, close.
+        let (client_side, server_side) = duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let (read_half, mut write_half) = tokio::io::split(server_side);
+            let mut reader = BufReader::new(read_half);
+            let frame = read_frame_async(&mut reader).await.unwrap().unwrap();
+            let hello: ClientMessage = decode(&frame).unwrap();
+            assert!(matches!(hello, ClientMessage::Hello { .. }));
+            let welcome = ServerMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                server_version: "0.2.4".into(),
+                platform: cob_server_protocol::PlatformInfo {
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                },
+                capabilities: vec!["health".into(), "echo".into()],
+                heartbeat_interval_ms: 50,
+            };
+            let mut bytes = encode(&welcome).unwrap();
+            bytes.push(b'\n');
+            write_half.write_all(&bytes).await.unwrap();
+            write_half.flush().await.unwrap();
+
+            loop {
+                let frame = match read_frame_async(&mut reader).await {
+                    Ok(Some(frame)) => frame,
+                    _ => break,
+                };
+                match decode::<ClientMessage>(&frame).unwrap() {
+                    ClientMessage::Request { id, method, params } => {
+                        let result = match method.as_str() {
+                            "echo" => echo_payload(&params)
+                                .map(|payload| serde_json::json!({"payload": payload})),
+                            "health" => Ok(serde_json::json!({
+                                "status":"ok",
+                                "server_version":"0.2.4",
+                                "protocol_version":PROTOCOL_VERSION,
+                                "platform":{"os":"linux","arch":"x86_64"},
+                                "uptime_ms":1
+                            })),
+                            _ => Err(ProtocolError::new(
+                                ErrorCode::UnknownMethod,
+                                "unknown method",
+                            )),
+                        };
+                        let reply = match result {
+                            Ok(value) => ServerMessage::response_ok(id, value),
+                            Err(error) => ServerMessage::response_err(id, error),
+                        };
+                        let mut bytes = encode(&reply).unwrap();
+                        bytes.push(b'\n');
+                        write_half.write_all(&bytes).await.unwrap();
+                        write_half.flush().await.unwrap();
+                    }
+                    ClientMessage::Ping { id } => {
+                        let mut bytes = encode(&ServerMessage::Pong { id }).unwrap();
+                        bytes.push(b'\n');
+                        write_half.write_all(&bytes).await.unwrap();
+                        write_half.flush().await.unwrap();
+                    }
+                    ClientMessage::Goodbye => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let (client, welcome) = Client::connect(client_side, ClientIdentity::default())
+            .await
+            .unwrap();
+        assert_eq!(welcome.server_version, "0.2.4");
+        assert_eq!(welcome.capabilities, vec!["health", "echo"]);
+        let health = client.health().await.unwrap();
+        assert_eq!(health.status, "ok");
+        let echoed = client.echo(serde_json::json!({"k": [1, 2]})).await.unwrap();
+        assert_eq!(echoed, serde_json::json!({"k": [1, 2]}));
+        client.ping(Duration::from_secs(1)).await.unwrap();
+        let unknown = client.request("nope", serde_json::json!({})).await;
+        match unknown {
+            Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::UnknownMethod),
+            other => panic!("expected unknown_method, got {other:?}"),
+        }
+        client.close().await;
+        server.await.unwrap();
+    }
+}

@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录，尚未实现**（2026-12-16）。  
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架已部分实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13）。  
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -88,7 +88,7 @@ server 二进制与桌面客户端版本绑定：
 
 - 每个领域只有一个权威状态来源，不能桌面端和 server 各维护一份 watcher 或 Git 状态。
 - 桌面端看到的是 server 提供的类型化快照和增量，不直接解释底层命令输出。
-- 本地工作区在长期可以复用同一核心接口；第一阶段先以远程 server 为目标，不强求马上拆出本地 daemon。
+- 本地工作区在目标形态下同样走 UI → client → server，复用同一核心接口和协议模型（见 §12）；实现上先以远程 server 为重点，不强求 M0–M3 期间马上拆出本地 server 进程。
 
 ## 5. 核心能力域
 
@@ -181,6 +181,7 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ### M1：文件与 Git
 
+- 引入不依赖 GPUI 和传输层的 `cob-server-core`（领域逻辑与权威状态），`cobdeck-server` 二进制只做传输/进程外壳；
 - 将工作区文件树、文件事件和文件操作迁到 server；
 - 在 server 集成 `gix` 监控和 Git 状态/diff 接口；
 - 桌面端 GIT 面板和 diff 不再直接调用远程 SSH exec/SFTP；
@@ -242,3 +243,190 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 4. 单实例、版本升级和会话恢复的边界。
 
 建议第一个落地切片先完成 **bootstrap + health + 文件/Git 只读能力**，用它验证版本上传、协议和重连骨架；随后再迁 PTY/会话和 Agent 生命周期。
+
+## 11. M0 骨架落地记录（2026-12-18）
+
+分支：`develop`（从 `master`/`cobdeck-v0.2` 的 `33c102d` 切出）。
+
+### 11.1 已确定并实现的决策
+
+1. **协议编码（protocol_version = 1）**：stdio 上使用 NDJSON——每行一个紧凑 UTF-8 JSON 对象，单帧上限 16 MiB。
+   JSON 便于调试和测试；后续需要更紧凑的编码或二进制流时提升 `protocol_version`，消息语义保持不变。
+2. **消息模型**：`hello` / `welcome`（协议版本、server 版本、平台、capabilities、心跳间隔）、
+   `request` / `response`（带 id 的结构化错误码）、`event`（预留订阅）、`ping` / `pong`、
+   `cancel`、`goodbye`。错误码统一 `snake_case`：`malformed_frame`、`frame_too_large`、
+   `unsupported_protocol`、`handshake_required`、`already_initialized`、`unknown_method`、
+   `invalid_params`、`cancelled`、`already_running`、`heartbeat_timeout`、`internal`。
+3. **心跳**：server 每 15 s 发 `ping`；连续 3 个间隔没收到匹配 `pong` 判定 `heartbeat_timeout` 并关闭。
+   客户端读取任务自动回 `pong`，也可主动 `ping`。`--heartbeat-ms` 可覆盖间隔（测试用）。
+4. **首个能力切片**：`health`、`echo` 两个 RPC；`capabilities = ["health", "echo"]`。
+   `--info` 输出 `ServerInfo` JSON，用于不启动 server 就校验版本、协议和平台。
+5. **状态目录与单实例锁**：默认 `~/.cobdeck/`（可用 `--state-dir` 或 `COBDECK_SERVER_STATE_DIR` 覆盖），
+   布局为版本化二进制 + `state/{workspaces,sessions,agents,server.lock}` + `logs/` + `run/`；
+   Unix 下目录 0700、锁文件 0600。锁通过打开文件句柄 + OS 独占锁（Unix `flock`、Windows 拒绝并发写共享）
+   持有，进程崩溃时自动释放，无需陈腐 pid 清理；锁文件内记录 pid、版本、协议版本和启动时间。
+   M0 的 `--stdio` 同一状态目录只允许一个活动 server；断线/退出后释放锁即可重连。
+6. **部署编排**：`crates/cob-server-bootstrap` 定义 `ensure_server`：`uname` 探测目标平台 →
+   校验期望目标 → 远端 `sha256sum`/`shasum -a 256` 对比本地 SHA-256 → 需要时 `mkdir -p` + `chmod 700` →
+   SFTP 写隐藏临时文件 → `chmod 700 && mv -f` 原子重命名 → 复核校验和 → 运行 `--info`
+   核对版本/协议/平台。所有路径经 POSIX 单引号转义；启动命令为
+   `exec '<binary>' --stdio --state-dir '<state_root>'`。
+   文件名校验只允许 `[A-Za-z0-9.+-]`，拒绝路径分隔符。
+7. **构建目标矩阵**（server 只面向 POSIX 远端；本机 Windows 构建用于开发和测试）：
+   - Linux x86_64：`x86_64-unknown-linux-musl`（静态链接，避免远端 glibc 版本问题）
+   - Linux aarch64：`aarch64-unknown-linux-musl`
+   - macOS x86_64：`x86_64-apple-darwin`
+   - macOS aarch64：`aarch64-apple-darwin`
+   上架包名规则：`cobdeck-server-v<workspace version>`，与桌面版本一致。
+
+### 11.2 新增代码
+
+- `crates/cob-server-protocol`：共享消息类型、错误码、握手/health 数据结构、同步帧编解码（含上限与 CRLF 容忍）。
+- `apps/server`（包名/二进制 `cobdeck-server`）：
+  - `cobdeck-server --stdio`（默认模式需显式指定）服务协议；`--info`、`--version`、`--help`、
+    `--state-dir`、`--heartbeat-ms`；
+  - `state` 模块：目录布局、权限、`ServerLock`；
+  - `Connection` 状态机与 `run_blocking`：握手、health/echo、ping/pong、心跳超时、cancel 占位、goodbye；
+    malformed 帧回结构化错误后保持连接，超大帧关闭连接；
+  - stdin 读取线程 + `recv_timeout` 主循环，使心跳不受阻塞读影响。
+- `crates/cob-server-client`：异步客户端 `Client`（握手、按 id 路由响应、自动回 pong、超时取消、
+  主动 ping、health/echo 封装、close）、`connect_command` 本地子进程连接；
+  单测覆盖脚本化双向流。
+- `crates/cob-server-bootstrap`：目标平台映射、远端路径/命令构造、SHA-256、`ServerTransport` 抽象、
+  `SshServerTransport`（`SshControl::exec` + SFTP）、`ensure_server`/`probe_target`/`verify_server`；
+  用内存 fake host 覆盖首次上传、已安装复用、校验和不匹配重传、平台不支持/目标不匹配、info 不兼容、
+  上传失败清理、路径转义等。
+- 集成测试 `apps/server/tests/stdio.rs`：真实子进程端到端验证握手、health/echo、小间隔心跳下保持连接、
+  单实例锁拒第二实例、优雅退出后重连、强杀后锁释放重连、协议版本不匹配、心跳超时关闭、`--info`/`--version`。
+
+### 11.3 M0 尚未完成的部分
+
+- 桌面端打包尚未把各目标 server 二进制嵌入 `cobdeck`；打包脚本也尚未改名/落盘版本化二进制。
+- `cob-ssh` 目前只有 PTY shell 和一次性 `exec`，还缺双向 exec 字节通道；因此 server 的
+  `--stdio` 目前只能本地子进程 attach，尚未从桌面远程窗口真正启动并附着，也尚未接入自动重连。
+- `cancel` 仅解析并忽略（M0 方法均同步且瞬时返回）；事件订阅与流式数据尚未实现。
+- M0 之后按 §7 进入 M1（文件 + Git）。
+
+## 12. 目标架构与本地模式（2026-12-18 确定）
+
+### 12.1 角色与边界
+
+目标形态下，本地和远程使用同一套分层：**UI → client → server**。`client` 不是“本地模式”的名字，而是桌面端内的协议/传输层；本地同样有 server 角色，拥有权威状态。本地与远程的差别只在传输方式和进程位置，不在职责划分。
+
+```text
+Desktop (cobdeck)
+  UI / shell          窗口、渲染、输入/IME、主题、本地偏好
+       │              只消费类型化快照/事件，发送类型化命令
+  Backend 接口         统一的 workspace / session / agent 接口
+       │
+  cob-server-client   握手、请求响应、订阅、心跳、重连、能力协商
+       │
+       ├─ 远程：SSH exec stdio（后续可换 unix socket）
+       │        └─> 远端 cobdeck-server 进程
+       └─ 本地：本地 server 核心（同一套 core）
+                └─> 本地 server 角色（分阶段实现，见 12.2）
+```
+
+| 角色 | 负责 | 不负责 |
+| --- | --- | --- |
+| UI / shell | 窗口、渲染、输入/IME、主题、本地偏好 | 文件、Git、PTY、会话、Agent 等权威状态 |
+| Backend 接口 | 对 UI 暴露稳定、类型化的命令与快照/事件 | 底层传输、重连细节 |
+| `cob-server-client` | 协议手写、请求响应路由、订阅、心跳、重连、能力协商 | 业务逻辑 |
+| `cob-server-core` | 文件、Git、PTY/终端会话、Agent、搜索等权威状态与领域逻辑；不依赖 GPUI 和传输 | 窗口、主题、本地设置 |
+| `cobdeck-server` 二进制 | `cob-server-core` 的进程与传输外壳（stdio / 本地 socket） | 业务语义 |
+
+约束：
+
+- UI 不直接操作本地或远端权威状态；本地和远程调用同一套 Backend 接口和类型化消息。
+- 领域逻辑放 `cob-server-core`，不继续堆进 `apps/server` 二进制或 `apps/desktop`。
+- 长期不保留“本地直接调用一套、远程协议一套”的双实现；迁移期现有的本地直接调用只能作为 Backend 接口后的临时实现逐步收敛。
+- 现有 `apps/desktop/src/backend.rs` 目前只是文件层的 `Local`/`Remote` 枚举，后续扩展为统一 Backend 接口并逐步收敛到 client/server 模型。
+
+### 12.2 本地模式
+
+- 目标上，本地也通过同一个 client/Backend 接口与“本地 server”通信，不把本地模式定义为纯 client 或直接调用。
+- 物理形态分两步，避免一次改造过大：
+  1. 先在 M1 引入 `cob-server-core`，远程 server 优先迁移（M1–M3）；本地现有实现暂留在 Backend 接口后。
+  2. 本地迁移时先做**进程内 host**（同一 core、同一 Backend/client 接口、内存传输），核心稳定后再改为**独立本地 server 进程**（stdio 或本机命名管道 / Unix socket）。
+- 最终目标是独立本地 server 进程，使本地与远程的会话/重连语义、可测试性和进程隔离一致。
+- 本地 server 生命周期第一版**跟随桌面 app**：app 启动时拉起，退出时结束；“关闭窗口后本地任务继续运行”的常驻/保活模式作为单独产品决策，不在第一版承诺；远程 server 则独立于桌面端退出。
+
+### 12.3 远程（SSH）模式
+
+- UI 只负责显示和输入；client 负责握手、订阅、断线重连和按 sequence 恢复；SSH 只负责认证、加密传输、首次上传/启动 server（以及早期承载 stdio 字节通道）。
+- 远端 `cobdeck-server` 是唯一权威：PTY、会话、Agent 任务都在服务器上，桌面关闭或断网不结束它们；重连后 client 提交已确认位置，server 返回快照再续增量。
+- 后续新增领域（文件、Git、终端、Agent）先定义类型化协议消息，UI 不再拼 SSH 命令，也不直接解释底层命令输出。
+
+## 13. Server 层内容清单与现有代码映射（2026-12-18 整理）
+
+原则：server 层是远端/本地工作区运行时的唯一权威。领域逻辑放 `cob-server-core`，协议类型放 `cob-server-protocol`，`cobdeck-server` 二进制只做进程/传输外壳；UI 只做展示和输入。
+
+### 13.1 Workspace 运行时与共享观察者
+
+- **职责**：workspace root 校验与规范化；按 root 管理文件观察者、Git 观察者、搜索/索引缓存、终端会话和 Agent 注册表；管理打开/关闭生命周期和事件 generation/seq。
+- **共享观察者**：每个 workspace 只保留一个权威文件观察者（基于 `notify`），负责防抖、事件合并、忽略规则和顺序编号；Files 与 Git 共用这份变化源，Git 状态/索引/refs 缓存按 generation 失效，不再各自维护 watcher。
+- **现有位置**：桌面 `apps/desktop/src/app.rs` 的 `files_watcher`（仅跟随活跃本地工作区，随面板显示启停）；远端目前没有统一 watcher，依赖逐项 SFTP/exec。`cob-workspace` 中工作区列表、侧边栏分组/顺序/选中仍属于桌面状态；server 只管理“已打开 root”的运行时。
+- **不归 server**：侧边栏工作区分组与顺序、tab/split/dock 布局、面板显隐。
+
+### 13.2 Files 与文件监控
+
+- **职责**：
+  - 文件树与操作：list/stat/read/write/create/rename/delete/copy/move；
+  - 保存语义：UTF-8 BOM / UTF-16 LE/BE、LF/CRLF/CR 保留，临时文件 + rename 原子写，etag/大小/冲突检测，二进制与大文件限制；
+  - 传输与搜索：上传/下载流、文件与内容搜索（流式结果、取消、截断标记、有界队列和反压）；
+  - 事件：文件/目录变化批次，重连后按最后确认 seq 续增量，无法续传时要求客户端重新列目录。
+- **代码映射**：
+  - 现有本地/远端两套文件逻辑收敛为 server 侧 workspace-scoped 的 `cob-fs` + `cob-fsops`（路径 canonicalize 防逃逸、统一写决策/冲突规则）；
+  - 搜索用 `cob-search` + `ignore_rules`（server 在 workspace 所在机器直接搜索，不再在桌面侧拼远程 grep shell 命令）；
+  - `cob-remote` 的 SFTP 文件后端只用于迁移前的旧远端路径和 bootstrap 上传，Files 领域迁完后不再承载工作区文件操作；
+  - `cob-explorer` 的排序、过滤、嵌套、选中仍是 UI 模型，server 只返回目录项和 stat。
+- **不变量**：一个 workspace 一个权威文件观察者；写操作带幂等 key；路径相对 workspace 根并在 server 侧校验包含关系；不再为每个目录/搜索/文件操作单独开 SSH exec/SFTP 通道。
+- **协议方向**：`files.list/read/write/.../search` RPC（传输/搜索走流式），`files.changed` 订阅事件（workspace generation + seq）。
+
+### 13.3 Git 管理
+
+- **职责**：仓库发现；gix 侧状态/index/refs 监听与缓存；`status`、unified `diff patch`、`log`、`branch`、`stage`/`unstage`/`discard`、commit 等类型化接口；同一仓库的写操作串行化避免 `index.lock` 冲突；结果附带 repo generation / 文件版本标识，变化时主动失效缓存并推送事件。
+- **实现边界**：核心状态/diff/log 用 `gix` 在 server 所在机器计算；hooks、签名、credential、filter/attributes、LFS、merge/rebase/cherry-pick 等由 server 调用系统 `git`；对上层只有一套结果模型，不允许 gix 状态与 CLI 状态形成两个来源。
+- **代码映射**：现有桌面本地 `cob-git` 与远端 `scm.rs` 的 `git -C` shell 调用都收敛到 server；`cob-gitcmd` 继续提供 argv/路径/修订校验；`cob-git` 的系统 Git 结果模型作为 fallback 基础；`cob-scm` 的分组展示模型可留在 UI（或作为共享纯模型）。桌面 GIT 面板与 `diff_pane` 只消费 server 返回的 status/patch。
+- **协议方向**：`git.status/diff/log/branches/stage/...` RPC，`git.changed` 事件（状态/HEAD/分支/进行中的操作变化），查询可带 `since_generation`。
+
+### 13.4 终端进程管理（PTY / Session）
+
+- **职责**：
+  - 每个 session 唯一 PTY、进程树和权威 VT / scrollback / transcript（`cob-session` + `cob-term-core`）；
+  - session 的创建、列表、attach/detach、close；输入字节、输出流、权威快照 + 增量、seq/ack；显式 resize（窗口/pane 变化不改逻辑尺寸）；退出状态；
+  - 进程探测：前台进程/cwd/进程树/终端标题采样，shell 启动与环境注入，shell 集成脚本和 OSC 解析；
+  - 资源控制：PTY 数、fd、内存/队列、日志上限；有界背压；
+  - server 只管理自己启动的进程树，不按名称或宽泛条件清理用户进程。
+- **代码映射**：`cob-session` 的 actor（单写者、有序队列、不可变 Frame）和 `cob-term-core` 已按 server 侧权威设计。目前本地在桌面进程内由 `spawn_local` 启动，远端由 `cob-ssh::open_shell` 的 SSH shell 通道承载。迁移后两者统一由 server 的 terminal 模块创建 PTY；桌面只显示 server 快照/增量；进程探针从桌面/SSH 的 `probe_processes*`、PID anchor、`shell_cwd_for_pid` 迁到 server 侧采样器。
+- **不变量**：沿用 `SESSION-SERVER.md`——一个 session 一个 PTY/进程树/权威 VT；稳定几何；只有显式 `resize_session` 改变逻辑尺寸；快照替代重放；客户端断开不结束会话。
+
+### 13.5 Agent 通信、状态监控与任务保持
+
+- **与 Agent 通信**：
+  - 终端投影模式：Agent 是 server 终端 session 里的子进程，stdin/stdout 由 server PTY 承载，客户端输入经 session input 命令进入；server 的权威 VT 解析 OSC 7501 等状态序列；
+  - 结构化模式（后续）：支持结构化协议的 Agent 由 server 侧适配器翻译为语义事件（消息、工具调用、审批、回合结束等），UI 只渲染；未知 Agent 回退终端投影。
+- **状态监控**：
+  - 根据 session/工作区进程树识别 Agent（沿用 `cob-agent` 的 registry/manifests/discovery），维护 Agent 类型、版本、运行状态、标题、任务、待处理交互和完成未读；
+  - 来源优先级按 `AGENT-STATUS.md`：OSC 7501 在线上报、版本化屏幕清单、通用启发式；由 server 基于权威 VT 屏幕和进程信息评估，桌面不再自行探测或判定状态；
+  - 清单的内置目录与热重载配置归 server（server 版本与桌面一致，内置定义可继续复用 `cob-agent`），桌面只渲染状态。
+- **生命周期与任务保持**：
+  - 客户端断线/退出期间 Agent 进程、待处理问题和任务进度继续保留；状态与待处理队列写入 `state/agents`（第一版不承诺 server/整机重启后恢复运行中的 Agent 进程）；
+  - 重连直接返回当前 Agent 快照与待处理交互队列；状态变化、待处理交互等以带 seq 的事件推送。
+- **代码映射**：`cob-agent` 的 detect/status/discover/process 已 UI-free，可作为 server 侧库直接使用；桌面 `terminal_pane.rs` 等处的 badge/状态展示保留在 UI；`cob-session` 的 OSC 解析与 `cob-agent` 状态判定在 server 侧组合；`cob-ssh` 的远程 Agent 探针不再需要。
+- **协议方向**：`agent.snapshot/list`、`agent.respond`（待处理交互回复）等 RPC，`agent.changed` 事件；终端输出仍走 session 流。
+
+### 13.6 传播边界：什么不进 server
+
+- **UI 专属**：窗口、主题、字体、颜色、动效、IME、剪贴板、tab/split/dock 布局与像素比例、侧边栏分组/排序/选择、通知呈现、本地偏好、连接表单/凭据/known_hosts、更新检查。
+- **client 专属**：握手/能力协商、请求 id 与取消、订阅路由、心跳、重连编排、本地显示缓存；桌面可以保留渲染/绘制缓存，但重连必须丢弃并以 server 快照为准。
+- **SSH / bootstrap 专属**：认证、加密传输、上传版本化二进制、启动/升级 server、后续 socket 转发；SSH 层不实现文件/Git/终端/Agent 业务语义。
+- **当前桌面状态继续留客户端**：`cob-layout`、`cob-theme`、`cob-persist`、`cob-config`、`cob-connections`、`cob-secret` 等。
+
+### 13.7 代码分层与迁移顺序
+
+- **`cob-server-core`（M1 引入）**：无 GPUI、无传输依赖。建议模块：`workspace`（运行时 + 共享 watch hub）、`files`、`search`、`git`、`terminal`、`agents`、`store`、`events`。复用 `cob-fs`/`cob-fsops`/`cob-search`/`cob-git`/`cob-gitcmd`/`cob-session`/`cob-term-core`/`cob-agent`；不依赖 `cob-remote` 的 SFTP（server 在 workspace 本机工作）。
+- **`cob-server-protocol`**：按领域增加请求/响应/事件类型与能力名（files/git/sessions/agents/search），随 `protocol_version` 演进。
+- **`apps/server`**：只保留 CLI、状态目录/锁、stdio 或 socket 传输、多连接与升级、生命周期；不写领域逻辑。
+- **桌面 `backend.rs`**：从当前只有文件层的 `Local`/`Remote` 枚举扩展为统一 Backend 接口；迁移期旧路径可作 fallback，但同一功能只能有一个权威（例如启用 server Files 后，桌面不再同时运行自己的 watcher 或 SFTP 文件轮询）。
+- **顺序（对应 §7）**：M1 引入 `cob-server-core` + Files/监控/Git；M2 Terminal/PTY/Session/进程探测；M3 Agent 通信/状态/任务保持；M4 清理桌面按功能拆分的 remote exec/SFTP 路径与旧双实现，本地切到同一 core（先进程内 host，后独立进程）。

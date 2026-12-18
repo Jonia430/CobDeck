@@ -1,0 +1,610 @@
+//! `cobdeck-server` protocol engine.
+//!
+//! The binary exposes stdin/stdout (`--stdio`) as one protocol connection.
+//! [`Connection`] is transport-agnostic so the same state machine can later
+//! back a Unix-socket listener without changing message handling.
+
+pub mod state;
+
+use std::io::{BufRead, Write};
+use std::time::{Duration, Instant};
+
+use cob_server_protocol::{
+    CAPABILITY_ECHO, CAPABILITY_HEALTH, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode,
+    HealthResult, PROTOCOL_VERSION, PlatformInfo, ProtocolError, ServerInfo, ServerMessage, decode,
+    echo_payload, write_message,
+};
+
+/// How many heartbeat intervals may pass without a pong before the server
+/// treats the peer as gone.
+pub const HEARTBEAT_MISS_LIMIT: u32 = 3;
+
+/// Static configuration of one server process.
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub server_version: String,
+    pub platform: PlatformInfo,
+    pub capabilities: Vec<String>,
+    pub heartbeat_interval: Duration,
+}
+
+impl ServerConfig {
+    /// Build the default configuration for this build.
+    pub fn new() -> Self {
+        Self {
+            server_version: env!("CARGO_PKG_VERSION").to_string(),
+            platform: PlatformInfo::current(),
+            capabilities: vec![CAPABILITY_HEALTH.to_string(), CAPABILITY_ECHO.to_string()],
+            heartbeat_interval: Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL_MS),
+        }
+    }
+
+    pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.heartbeat_interval = interval;
+        self
+    }
+
+    /// One-shot description printed by `--info`.
+    pub fn info(&self) -> ServerInfo {
+        ServerInfo {
+            server_version: self.server_version.clone(),
+            protocol_version: PROTOCOL_VERSION,
+            platform: self.platform.clone(),
+            capabilities: self.capabilities.clone(),
+        }
+    }
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Whether the connection loop should keep reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Continue,
+    Close,
+}
+
+/// State machine for one client connection.
+#[derive(Debug)]
+pub struct Connection {
+    config: ServerConfig,
+    started: Instant,
+    handshaked: bool,
+    awaiting_pong: Option<u64>,
+    ping_sent_at: Instant,
+    next_ping_at: Instant,
+    next_ping_id: u64,
+}
+
+impl Connection {
+    pub fn new(config: ServerConfig) -> Self {
+        let now = Instant::now();
+        let interval = config.heartbeat_interval;
+        Self {
+            config,
+            started: now,
+            handshaked: false,
+            awaiting_pong: None,
+            ping_sent_at: now,
+            next_ping_at: now + interval,
+            next_ping_id: 0,
+        }
+    }
+
+    pub fn is_handshaked(&self) -> bool {
+        self.handshaked
+    }
+
+    /// Handle one decoded client message.
+    pub fn on_message<W: Write>(
+        &mut self,
+        message: ClientMessage,
+        out: &mut W,
+    ) -> Result<Progress, cob_server_protocol::FrameError> {
+        match message {
+            ClientMessage::Hello {
+                protocol_version,
+                client_version: _,
+                capabilities: _,
+            } => self.on_hello(protocol_version, out),
+            ClientMessage::Request { id, method, params } => {
+                if !self.handshaked {
+                    return self.protocol_error(
+                        out,
+                        ErrorCode::HandshakeRequired,
+                        "send hello first",
+                    );
+                }
+                let response = self.handle_request(id, &method, &params);
+                write_message(out, &response)?;
+                Ok(Progress::Continue)
+            }
+            ClientMessage::Cancel { id: _ } => {
+                if !self.handshaked {
+                    return self.protocol_error(
+                        out,
+                        ErrorCode::HandshakeRequired,
+                        "send hello first",
+                    );
+                }
+                // M0 methods are synchronous and short-lived, so a cancel can
+                // only arrive after the response has already been written.
+                Ok(Progress::Continue)
+            }
+            ClientMessage::Ping { id } => {
+                if !self.handshaked {
+                    return self.protocol_error(
+                        out,
+                        ErrorCode::HandshakeRequired,
+                        "send hello first",
+                    );
+                }
+                write_message(out, &ServerMessage::Pong { id })?;
+                Ok(Progress::Continue)
+            }
+            ClientMessage::Pong { id } => {
+                if self.awaiting_pong == Some(id) {
+                    self.awaiting_pong = None;
+                    let interval = self.config.heartbeat_interval;
+                    self.next_ping_at = Instant::now() + interval;
+                }
+                Ok(Progress::Continue)
+            }
+            ClientMessage::Goodbye => {
+                write_message(out, &ServerMessage::Goodbye)?;
+                Ok(Progress::Close)
+            }
+        }
+    }
+
+    /// Periodic work: send heartbeat pings and detect missed pongs.
+    pub fn on_tick<W: Write>(
+        &mut self,
+        now: Instant,
+        out: &mut W,
+    ) -> Result<Progress, cob_server_protocol::FrameError> {
+        let interval = self.config.heartbeat_interval;
+        if !self.handshaked || interval.is_zero() {
+            return Ok(Progress::Continue);
+        }
+        if self.awaiting_pong.is_some() {
+            let timeout = interval.saturating_mul(HEARTBEAT_MISS_LIMIT);
+            if now.saturating_duration_since(self.ping_sent_at) >= timeout {
+                return self.protocol_abort(
+                    out,
+                    ErrorCode::HeartbeatTimeout,
+                    "client stopped answering pings",
+                );
+            }
+            return Ok(Progress::Continue);
+        }
+        if now >= self.next_ping_at {
+            self.next_ping_id += 1;
+            let id = self.next_ping_id;
+            write_message(out, &ServerMessage::Ping { id })?;
+            self.awaiting_pong = Some(id);
+            self.ping_sent_at = now;
+            self.next_ping_at = now + interval;
+        }
+        Ok(Progress::Continue)
+    }
+
+    /// How long a transport loop may wait before calling [`Self::on_tick`].
+    pub fn next_tick_in(&self, now: Instant) -> Duration {
+        let interval = self.config.heartbeat_interval;
+        if !self.handshaked || interval.is_zero() {
+            // No timer is active; an idle connection waits for frames.
+            return Duration::from_secs(3600);
+        }
+        if self.awaiting_pong.is_some() {
+            let deadline = self
+                .ping_sent_at
+                .checked_add(interval.saturating_mul(HEARTBEAT_MISS_LIMIT))
+                .unwrap_or(now);
+            return deadline.saturating_duration_since(now);
+        }
+        self.next_ping_at.saturating_duration_since(now)
+    }
+
+    fn on_hello<W: Write>(
+        &mut self,
+        protocol_version: u32,
+        out: &mut W,
+    ) -> Result<Progress, cob_server_protocol::FrameError> {
+        if self.handshaked {
+            return self.protocol_abort(
+                out,
+                ErrorCode::AlreadyInitialized,
+                "hello was already sent",
+            );
+        }
+        if protocol_version != PROTOCOL_VERSION {
+            return self.protocol_abort(
+                out,
+                ErrorCode::UnsupportedProtocol,
+                &format!(
+                    "client protocol {protocol_version} is not supported (server uses {PROTOCOL_VERSION})"
+                ),
+            );
+        }
+        let welcome = ServerMessage::Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            server_version: self.config.server_version.clone(),
+            platform: self.config.platform.clone(),
+            capabilities: self.config.capabilities.clone(),
+            heartbeat_interval_ms: self.config.heartbeat_interval.as_millis() as u64,
+        };
+        write_message(out, &welcome)?;
+        self.handshaked = true;
+        let now = Instant::now();
+        self.next_ping_at = now + self.config.heartbeat_interval;
+        Ok(Progress::Continue)
+    }
+
+    fn handle_request(&self, id: u64, method: &str, params: &serde_json::Value) -> ServerMessage {
+        match method {
+            CAPABILITY_HEALTH => {
+                let uptime_ms = self.started.elapsed().as_millis() as u64;
+                let result = HealthResult::ok(
+                    self.config.server_version.clone(),
+                    self.config.platform.clone(),
+                    uptime_ms,
+                );
+                match serde_json::to_value(result) {
+                    Ok(value) => ServerMessage::response_ok(id, value),
+                    Err(error) => ServerMessage::response_err(
+                        id,
+                        ProtocolError::new(ErrorCode::Internal, error.to_string()),
+                    ),
+                }
+            }
+            CAPABILITY_ECHO => match echo_payload(params) {
+                Ok(payload) => {
+                    ServerMessage::response_ok(id, serde_json::json!({ "payload": payload }))
+                }
+                Err(error) => ServerMessage::response_err(id, error),
+            },
+            other => ServerMessage::response_err(
+                id,
+                ProtocolError::new(ErrorCode::UnknownMethod, format!("unknown method: {other}")),
+            ),
+        }
+    }
+
+    fn protocol_error<W: Write>(
+        &self,
+        out: &mut W,
+        code: ErrorCode,
+        message: &str,
+    ) -> Result<Progress, cob_server_protocol::FrameError> {
+        write_message(
+            out,
+            &ServerMessage::Error {
+                error: ProtocolError::new(code, message),
+            },
+        )?;
+        Ok(Progress::Close)
+    }
+
+    fn protocol_abort<W: Write>(
+        &self,
+        out: &mut W,
+        code: ErrorCode,
+        message: &str,
+    ) -> Result<Progress, cob_server_protocol::FrameError> {
+        self.protocol_error(out, code, message)
+    }
+}
+
+/// Serve one blocking connection without heartbeat timers. Used by tests and
+/// simple transports; the stdio binary drives [`Connection`] itself so it can
+/// interleave heartbeats with reads.
+pub fn run_blocking<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    config: ServerConfig,
+) -> Result<(), cob_server_protocol::FrameError> {
+    let mut connection = Connection::new(config);
+    loop {
+        let frame = match cob_server_protocol::read_frame(reader)? {
+            Some(frame) => frame,
+            None => break,
+        };
+        let message = match decode::<ClientMessage>(&frame) {
+            Ok(message) => message,
+            Err(error) => {
+                write_message(writer, &ServerMessage::Error { error })?;
+                continue;
+            }
+        };
+        if connection.on_message(message, writer)? == Progress::Close {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::io::Cursor;
+
+    fn config() -> ServerConfig {
+        ServerConfig {
+            server_version: "9.9.9".into(),
+            platform: PlatformInfo {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            capabilities: vec![CAPABILITY_HEALTH.into(), CAPABILITY_ECHO.into()],
+            heartbeat_interval: Duration::from_millis(100),
+        }
+    }
+
+    fn hello() -> ClientMessage {
+        ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_version: "0.2.4".into(),
+            capabilities: vec![],
+        }
+    }
+
+    fn messages(out: &[u8]) -> Vec<ServerMessage> {
+        let mut reader = Cursor::new(out.to_vec());
+        let mut result = Vec::new();
+        while let Some(frame) = cob_server_protocol::read_frame(&mut reader).unwrap() {
+            result.push(decode::<ServerMessage>(&frame).unwrap());
+        }
+        result
+    }
+
+    #[test]
+    fn handshake_then_health_and_echo() {
+        let input = [
+            hello(),
+            ClientMessage::Request {
+                id: 1,
+                method: "health".into(),
+                params: json!({}),
+            },
+            ClientMessage::Request {
+                id: 2,
+                method: "echo".into(),
+                params: cob_server_protocol::echo_params(json!({"a": 1})),
+            },
+            ClientMessage::Goodbye,
+        ];
+        let mut wire = Vec::new();
+        for message in &input {
+            write_message(&mut wire, message).unwrap();
+        }
+        let mut output = Vec::new();
+        run_blocking(&mut Cursor::new(wire), &mut output, config()).unwrap();
+        let replies = messages(&output);
+        assert_eq!(replies.len(), 4);
+        match &replies[0] {
+            ServerMessage::Welcome {
+                protocol_version,
+                server_version,
+                platform,
+                capabilities,
+                heartbeat_interval_ms,
+            } => {
+                assert_eq!(*protocol_version, PROTOCOL_VERSION);
+                assert_eq!(server_version, "9.9.9");
+                assert_eq!(platform.os, "linux");
+                assert_eq!(
+                    capabilities,
+                    &vec!["health".to_string(), "echo".to_string()]
+                );
+                assert_eq!(*heartbeat_interval_ms, 100);
+            }
+            other => panic!("expected welcome, got {other:?}"),
+        }
+        match &replies[1] {
+            ServerMessage::Response {
+                id: 1,
+                result: Some(result),
+                error: None,
+            } => {
+                let health: HealthResult = serde_json::from_value(result.clone()).unwrap();
+                assert_eq!(health.status, "ok");
+                assert_eq!(health.server_version, "9.9.9");
+                assert_eq!(health.protocol_version, PROTOCOL_VERSION);
+            }
+            other => panic!("expected health response, got {other:?}"),
+        }
+        match &replies[2] {
+            ServerMessage::Response {
+                id: 2,
+                result: Some(result),
+                error: None,
+            } => {
+                assert_eq!(
+                    cob_server_protocol::echo_payload(result).unwrap(),
+                    json!({"a": 1})
+                );
+            }
+            other => panic!("expected echo response, got {other:?}"),
+        }
+        assert_eq!(replies[3], ServerMessage::Goodbye);
+    }
+
+    #[test]
+    fn request_before_hello_is_rejected_and_closes() {
+        let mut out = Vec::new();
+        let mut connection = Connection::new(config());
+        let progress = connection
+            .on_message(
+                ClientMessage::Request {
+                    id: 1,
+                    method: "health".into(),
+                    params: Value::Null,
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(progress, Progress::Close);
+        match &messages(&out)[0] {
+            ServerMessage::Error { error } => assert_eq!(error.code, ErrorCode::HandshakeRequired),
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn protocol_mismatch_and_second_hello_abort() {
+        let mut out = Vec::new();
+        let mut connection = Connection::new(config());
+        let progress = connection
+            .on_message(
+                ClientMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION + 1,
+                    client_version: "x".into(),
+                    capabilities: vec![],
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(progress, Progress::Close);
+        match &messages(&out)[0] {
+            ServerMessage::Error { error } => {
+                assert_eq!(error.code, ErrorCode::UnsupportedProtocol)
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+
+        let mut out = Vec::new();
+        let mut connection = Connection::new(config());
+        assert_eq!(
+            connection.on_message(hello(), &mut out).unwrap(),
+            Progress::Continue
+        );
+        assert_eq!(
+            connection.on_message(hello(), &mut out).unwrap(),
+            Progress::Close
+        );
+        let replies = messages(&out);
+        assert!(
+            matches!(&replies[1], ServerMessage::Error { error } if error.code == ErrorCode::AlreadyInitialized)
+        );
+    }
+
+    #[test]
+    fn unknown_method_and_missing_echo_payload_use_structured_errors() {
+        let mut out = Vec::new();
+        let mut connection = Connection::new(config());
+        connection.on_message(hello(), &mut out).unwrap();
+        connection
+            .on_message(
+                ClientMessage::Request {
+                    id: 3,
+                    method: "nope".into(),
+                    params: json!({}),
+                },
+                &mut out,
+            )
+            .unwrap();
+        connection
+            .on_message(
+                ClientMessage::Request {
+                    id: 4,
+                    method: "echo".into(),
+                    params: json!({}),
+                },
+                &mut out,
+            )
+            .unwrap();
+        let replies = messages(&out);
+        match &replies[1] {
+            ServerMessage::Response {
+                id: 3,
+                error: Some(error),
+                ..
+            } => {
+                assert_eq!(error.code, ErrorCode::UnknownMethod);
+            }
+            other => panic!("expected error response, got {other:?}"),
+        }
+        match &replies[2] {
+            ServerMessage::Response {
+                id: 4,
+                error: Some(error),
+                ..
+            } => {
+                assert_eq!(error.code, ErrorCode::InvalidParams);
+            }
+            other => panic!("expected error response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn heartbeat_pings_and_closes_when_pongs_stop() {
+        let mut out = Vec::new();
+        let mut connection = Connection::new(config());
+        connection.on_message(hello(), &mut out).unwrap();
+        let start = Instant::now();
+        // First tick after the interval sends a ping.
+        connection
+            .on_tick(start + Duration::from_millis(100), &mut out)
+            .unwrap();
+        let replies = messages(&out);
+        let ping_id = match replies.last().unwrap() {
+            ServerMessage::Ping { id } => *id,
+            other => panic!("expected ping, got {other:?}"),
+        };
+        // A wrong pong does not clear the outstanding ping.
+        connection
+            .on_message(ClientMessage::Pong { id: ping_id + 1 }, &mut out)
+            .unwrap();
+        assert_eq!(connection.awaiting_pong, Some(ping_id));
+        // Correct pong clears it.
+        connection
+            .on_message(ClientMessage::Pong { id: ping_id }, &mut out)
+            .unwrap();
+        assert_eq!(connection.awaiting_pong, None);
+        // Send another ping and let it time out.
+        connection
+            .on_tick(start + Duration::from_millis(300), &mut out)
+            .unwrap();
+        let progress = connection
+            .on_tick(
+                start + Duration::from_millis(300) + Duration::from_millis(300),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(progress, Progress::Close);
+        let replies = messages(&out);
+        match replies.last().unwrap() {
+            ServerMessage::Error { error } => assert_eq!(error.code, ErrorCode::HeartbeatTimeout),
+            other => panic!("expected heartbeat timeout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn malformed_frame_reports_error_and_keeps_connection() {
+        let mut input = Vec::new();
+        write_message(&mut input, &hello()).unwrap();
+        input.extend_from_slice(b"not-json\n");
+        write_message(
+            &mut input,
+            &ClientMessage::Request {
+                id: 1,
+                method: "health".into(),
+                params: json!({}),
+            },
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        run_blocking(&mut Cursor::new(input), &mut output, config()).unwrap();
+        let replies = messages(&output);
+        assert!(
+            matches!(&replies[1], ServerMessage::Error { error } if error.code == ErrorCode::MalformedFrame)
+        );
+        assert!(matches!(&replies[2], ServerMessage::Response { id: 1, .. }));
+    }
+}

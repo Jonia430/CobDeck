@@ -89,6 +89,12 @@ Important crate ownership:
   construction, and search.
 - `cob-connections` / `cob-secret` / `cob-ssh`: saved SSH sessions, DPAPI
   secrets, and SSH transport.
+- `cob-server-protocol` / `cob-server-client` / `cob-server-bootstrap`: wire
+  protocol, async protocol client, and remote server probing/upload/launch
+  preparation for `cobdeck-server`.
+- `apps/server` (bin: `cobdeck-server`): remote workspace server (M0 skeleton:
+  stdio handshake/health/echo, `~/.cobdeck` state layout and single-instance
+  lock).
 - `cob-brand` / `cob-persist` / `cob-theme`: product identity, atomic JSON
   persistence, and display-only theme data.
 

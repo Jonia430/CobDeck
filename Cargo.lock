@@ -1266,6 +1266,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "cob-server-bootstrap"
+version = "0.2.4"
+dependencies = [
+ "cob-brand",
+ "cob-server-protocol",
+ "cob-ssh",
+ "russh-sftp",
+ "serde_json",
+ "sha2 0.11.0",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "cob-server-client"
+version = "0.2.4"
+dependencies = [
+ "cob-server-protocol",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "cob-server-protocol"
+version = "0.2.4"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cob-session"
 version = "0.2.4"
 dependencies = [
@@ -1384,6 +1415,25 @@ dependencies = [
  "tokio",
  "tree-sitter",
  "tree-sitter-containerfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "cobdeck-server"
+version = "0.2.4"
+dependencies = [
+ "anyhow",
+ "cob-brand",
+ "cob-server-client",
+ "cob-server-protocol",
+ "dirs 6.0.0",
+ "env_logger",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 
@@ -8559,6 +8609,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
