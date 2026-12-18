@@ -30,6 +30,8 @@ mod prefs;
 mod remote;
 mod runtime;
 mod search_model;
+#[allow(dead_code)]
+mod server_backend;
 mod terminal_pane;
 mod terminal_title_buttons;
 mod theme;

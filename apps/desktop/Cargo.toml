@@ -55,6 +55,9 @@ cob-workspace.workspace = true
 cob-persist.workspace = true
 cob-fs.workspace = true
 cob-git.workspace = true
+cob-server-protocol.workspace = true
+cob-server-client.workspace = true
+cob-server-bootstrap.workspace = true
 dirs.workspace = true
 anyhow.workspace = true
 # Runtime UI locale; the same crate gpui-kit uses for component copy, so
