@@ -568,6 +568,11 @@ pub struct UploadProgress {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadFinishParams {
     pub upload_id: String,
+    /// Optional idempotency key: retrying finish with the same key and
+    /// parameters returns the original `FileWriteResult` without touching the
+    /// target again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Parameters of `files.upload.cancel`.
@@ -634,6 +639,9 @@ pub struct WriteFileParams {
     pub expected_etag: Option<String>,
     #[serde(default)]
     pub force: bool,
+    /// Optional idempotency key for safe retries of this mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Result of `files.write`.
@@ -661,6 +669,8 @@ pub struct CreateFileParams {
     pub workspace_id: String,
     pub path: String,
     pub kind: CreateKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Parameters of `files.rename` and `files.copy`.
@@ -669,6 +679,8 @@ pub struct TransferFileParams {
     pub workspace_id: String,
     pub from: String,
     pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Parameters of `files.delete`.
@@ -678,6 +690,8 @@ pub struct DeleteFileParams {
     pub path: String,
     #[serde(default)]
     pub recursive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Generic success result for mutations that return no payload.
@@ -1370,6 +1384,25 @@ mod tests {
         assert_eq!(encoding, serde_json::json!("utf16-le"));
         let eol = serde_json::to_value(LineEnding::Crlf).unwrap();
         assert_eq!(eol, serde_json::json!("crlf"));
+
+        let write: WriteFileParams = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws-1",
+            "path": "a.txt",
+            "text": "hi"
+        }))
+        .unwrap();
+        assert_eq!(write.idempotency_key, None);
+        let delete: DeleteFileParams = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws-1",
+            "path": "a.txt"
+        }))
+        .unwrap();
+        assert_eq!(delete.idempotency_key, None);
+        let finish: UploadFinishParams = serde_json::from_value(serde_json::json!({
+            "upload_id": "upload-1"
+        }))
+        .unwrap();
+        assert_eq!(finish.idempotency_key, None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前七个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20）。
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前八个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载 → 文件写操作幂等键）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20、§21）。
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -632,7 +632,36 @@ Desktop (cobdeck)
 
 ### 20.3 M1 尚未完成
 
+> 文件写操作与 `files.upload.finish` 的 idempotency key 已在 §21 第八阶段完成。
+
 - 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
 - Files：写操作（write/create/rename/copy/delete/upload）idempotency key、长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消；上传会话尚无进度事件。
+- Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。
+- 事件：每连接事件队列仍为无界 `mpsc`，尚无显式反压/丢弃策略；`events.unsubscribe` 仅支持按 workspace 整体取消；Git 写后事件与随后的 watcher 批次可能重复。
+
+
+## 21. M1 第八阶段落地记录（2026-12-18）
+
+范围：为 Files 写操作补齐幂等键重放，避免请求成功但响应丢失后的重试重复写入；仍不包含桌面端 Backend 切换和打包内置 server。
+
+### 21.1 新增与调整
+
+- **`cob-server-protocol`**：
+  - `WriteFileParams`、`CreateFileParams`、`TransferFileParams`、`DeleteFileParams`、`UploadFinishParams` 新增可选 `idempotency_key` 字段（`#[serde(default, skip_serializing_if = "Option::is_none")]`）。
+- **`cob-server-core`**：
+  - `Core::call` 对带 `idempotency_key` 的 `files.write`/`create`/`rename`/`copy`/`delete`/`upload.finish` 走幂等路径：以 `(method, key)` 缓存成功结果与参数指纹；同 key 同参数直接重放缓存结果，同 key 不同参数返回 `invalid_params`；失败结果不缓存，可修正后重试。
+  - 缓存最多保留 256 条成功记录（FIFO 淘汰），操作期间持有缓存锁以保证同一 key 的并发重试只执行一次副作用。
+  - key 校验：必须为字符串、1–200 字节且不含控制字符。
+- **测试**：`cob-server-protocol` 13 个（新增默认值断言）、`cob-server-core` 25 个（新增写入重放不覆盖外部改动、不同参数冲突、失败不缓存、`upload.finish` 会话消费后重放）、`cobdeck-server` stdio 10 个（新增跨 stdio 的幂等写入与复用 key 冲突）。
+
+### 21.2 测试
+
+- `cargo test -p cob-server-protocol -p cob-server-client -p cob-server-core`、`cargo test -p cobdeck-server` 通过；`cargo fmt` 与 `scripts/check-layers.ps1` 通过。
+
+### 21.3 M1 尚未完成
+
+- 幂等键目前只覆盖 Files 写操作与 `upload.finish`；`upload.begin/chunk`、Git 写操作尚无幂等 key；整段上传网络重试仍需要客户端复用同一 `upload_id` 或自行恢复 offset。
+- 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
+- Files：长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消；上传会话尚无进度事件。
 - Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。
 - 事件：每连接事件队列仍为无界 `mpsc`，尚无显式反压/丢弃策略；`events.unsubscribe` 仅支持按 workspace 整体取消；Git 写后事件与随后的 watcher 批次可能重复。

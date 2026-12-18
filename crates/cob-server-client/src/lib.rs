@@ -374,6 +374,7 @@ impl Client {
             METHOD_FILES_UPLOAD_FINISH,
             &UploadFinishParams {
                 upload_id: begin.upload_id,
+                idempotency_key: None,
             },
         )
         .await

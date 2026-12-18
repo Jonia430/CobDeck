@@ -47,6 +47,17 @@ pub const EVENT_LOG_LIMIT: usize = 256;
 const WATCH_QUIET_DURATION: Duration = Duration::from_millis(350);
 /// Cap on distinct paths collected from one burst before signalling overflow.
 const MAX_WATCH_PATHS: usize = 4096;
+/// Number of completed idempotent mutation results retained for retries.
+const IDEMPOTENCY_CACHE_LIMIT: usize = 256;
+/// RPCs whose successful result can be replayed for a repeated idempotency key.
+const IDEMPOTENT_METHODS: &[&str] = &[
+    METHOD_FILES_WRITE,
+    METHOD_FILES_CREATE,
+    METHOD_FILES_RENAME,
+    METHOD_FILES_COPY,
+    METHOD_FILES_DELETE,
+    METHOD_FILES_UPLOAD_FINISH,
+];
 
 /// Event pushed by the core to transports for live subscribers.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +79,19 @@ pub struct Core {
     inner: Mutex<Inner>,
     broadcast: Arc<Broadcast>,
     transfers: Mutex<transfer::Transfers>,
+    idempotency: Mutex<IdempotencyCache>,
+}
+
+#[derive(Default)]
+struct IdempotencyCache {
+    entries: VecDeque<IdempotencyEntry>,
+}
+
+struct IdempotencyEntry {
+    method: String,
+    key: String,
+    fingerprint: String,
+    result: Value,
 }
 
 struct Inner {
@@ -146,6 +170,7 @@ impl Core {
             }),
             broadcast: Arc::new(Broadcast::new()),
             transfers: Mutex::new(transfer::Transfers::new()),
+            idempotency: Mutex::new(IdempotencyCache::default()),
         }
     }
 
@@ -247,8 +272,56 @@ impl Core {
         Ok(workspace.state.events_since(after_seq, topics))
     }
 
-    /// Dispatch one domain RPC by its wire method name.
+    /// Dispatch one domain RPC by its wire method name. Mutating file RPCs
+    /// that carry an `idempotency_key` replay the cached successful result for
+    /// a repeated key with identical parameters.
     pub fn call(&self, method: &str, params: &Value) -> Result<Value, ProtocolError> {
+        if let Some(key) = idempotency_key(method, params)? {
+            return self.call_idempotent(method, params, &key);
+        }
+        self.dispatch(method, params)
+    }
+
+    fn call_idempotent(
+        &self,
+        method: &str,
+        params: &Value,
+        key: &str,
+    ) -> Result<Value, ProtocolError> {
+        let fingerprint = request_fingerprint(params);
+        // Hold the cache lock across the operation so two connections retrying
+        // the same key cannot both perform the side effect.
+        let mut cache = self
+            .idempotency
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = cache
+            .entries
+            .iter()
+            .find(|entry| entry.method == method && entry.key == key)
+        {
+            if entry.fingerprint != fingerprint {
+                return Err(ProtocolError::new(
+                    ErrorCode::InvalidParams,
+                    format!("idempotency key {key:?} was already used with different parameters"),
+                ));
+            }
+            return Ok(entry.result.clone());
+        }
+        let result = self.dispatch(method, params)?;
+        cache.entries.push_back(IdempotencyEntry {
+            method: method.to_string(),
+            key: key.to_string(),
+            fingerprint,
+            result: result.clone(),
+        });
+        while cache.entries.len() > IDEMPOTENCY_CACHE_LIMIT {
+            cache.entries.pop_front();
+        }
+        Ok(result)
+    }
+
+    fn dispatch(&self, method: &str, params: &Value) -> Result<Value, ProtocolError> {
         match method {
             METHOD_WORKSPACE_OPEN => {
                 let params: OpenWorkspaceParams = parse_params(params)?;
@@ -865,6 +938,40 @@ impl WorkspaceState {
             reset,
         }
     }
+}
+
+/// Extract a validated idempotency key from mutating file RPC parameters.
+fn idempotency_key(method: &str, params: &Value) -> Result<Option<String>, ProtocolError> {
+    if !IDEMPOTENT_METHODS.contains(&method) {
+        return Ok(None);
+    }
+    let Some(value) = params.get("idempotency_key") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(key) = value.as_str() else {
+        return Err(ProtocolError::new(
+            ErrorCode::InvalidParams,
+            "idempotency_key must be a string",
+        ));
+    };
+    if key.is_empty() || key.len() > 200 || key.chars().any(char::is_control) {
+        return Err(ProtocolError::new(
+            ErrorCode::InvalidParams,
+            "idempotency_key must be 1-200 bytes without control characters",
+        ));
+    }
+    Ok(Some(key.to_string()))
+}
+
+fn request_fingerprint(params: &Value) -> String {
+    let mut value = params.clone();
+    if let Some(object) = value.as_object_mut() {
+        object.remove("idempotency_key");
+    }
+    serde_json::to_string(&value).unwrap_or_default()
 }
 
 fn not_found_transfer(kind: &str, id: &str) -> CoreError {
@@ -1521,6 +1628,126 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(after_finish.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn idempotent_file_mutations_and_upload_finish_replay() {
+        use cob_server_protocol::{FileWriteResult, UploadBeginResult, UploadProgress};
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new();
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+
+        let write_params = serde_json::json!({
+            "workspace_id": info.id,
+            "path": "note.txt",
+            "text": "one\n",
+            "idempotency_key": "write-1"
+        });
+        let first: FileWriteResult =
+            serde_json::from_value(core.call(METHOD_FILES_WRITE, &write_params).unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("note.txt")).unwrap(),
+            b"one\n"
+        );
+
+        // A retry with the same key and params returns the cached result
+        // without overwriting a file another writer changed meanwhile.
+        std::fs::write(dir.path().join("note.txt"), b"external\n").unwrap();
+        let retry: FileWriteResult =
+            serde_json::from_value(core.call(METHOD_FILES_WRITE, &write_params).unwrap()).unwrap();
+        assert_eq!(retry, first);
+        assert_eq!(
+            std::fs::read(dir.path().join("note.txt")).unwrap(),
+            b"external\n"
+        );
+
+        // Reusing the key for different parameters is rejected.
+        let mismatch = core
+            .call(
+                METHOD_FILES_WRITE,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "path": "note.txt",
+                    "text": "two\n",
+                    "idempotency_key": "write-1"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(mismatch.code, ErrorCode::InvalidParams);
+
+        // A failed operation is not cached; retrying the same key after the
+        // target exists succeeds.
+        let delete_params = serde_json::json!({
+            "workspace_id": info.id,
+            "path": "later.txt",
+            "idempotency_key": "delete-1"
+        });
+        assert_eq!(
+            core.call(METHOD_FILES_DELETE, &delete_params)
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+        std::fs::write(dir.path().join("later.txt"), b"x").unwrap();
+        let deleted: OperationResult =
+            serde_json::from_value(core.call(METHOD_FILES_DELETE, &delete_params).unwrap())
+                .unwrap();
+        assert!(deleted.ok);
+
+        // `files.upload.finish` replays its FileWriteResult even after the
+        // upload session has been consumed.
+        let begin: UploadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_BEGIN,
+                &serde_json::json!({ "workspace_id": info.id, "path": "uploaded.bin", "size": 3 }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let progress: UploadProgress = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": begin.upload_id,
+                    "offset": 0,
+                    "data": cob_server_protocol::encode_file_bytes(b"abc")
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(progress.received, 3);
+        let finish_params = serde_json::json!({
+            "upload_id": begin.upload_id,
+            "idempotency_key": "finish-1"
+        });
+        let finished: FileWriteResult = serde_json::from_value(
+            core.call(METHOD_FILES_UPLOAD_FINISH, &finish_params)
+                .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("uploaded.bin"), b"changed").unwrap();
+        let replay: FileWriteResult = serde_json::from_value(
+            core.call(METHOD_FILES_UPLOAD_FINISH, &finish_params)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(replay, finished);
+        assert_eq!(
+            std::fs::read(dir.path().join("uploaded.bin")).unwrap(),
+            b"changed"
+        );
+        let reused = core
+            .call(
+                METHOD_FILES_UPLOAD_FINISH,
+                &serde_json::json!({
+                    "upload_id": "upload-other",
+                    "idempotency_key": "finish-1"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(reused.code, ErrorCode::InvalidParams);
     }
 
     #[test]

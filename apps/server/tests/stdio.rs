@@ -370,6 +370,72 @@ async fn chunked_file_transfer_over_stdio() {
 }
 
 #[tokio::test]
+async fn idempotent_file_write_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let state_dir = dir.path().join(".cobdeck");
+    let mut connection = connect_command(
+        &mut server_command(&state_dir, 2000),
+        ClientIdentity::default(),
+    )
+    .await
+    .expect("handshake");
+    let client = &connection.client;
+    let info: WorkspaceInfo = client
+        .request_typed(
+            METHOD_WORKSPACE_OPEN,
+            &OpenWorkspaceParams {
+                root: workspace.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let params = WriteFileParams {
+        workspace_id: info.id.clone(),
+        path: "note.txt".into(),
+        text: "one\n".into(),
+        encoding: None,
+        eol: None,
+        expected_etag: None,
+        force: false,
+        idempotency_key: Some("stdio-write-1".into()),
+    };
+    let first: cob_server_protocol::FileWriteResult = client
+        .request_typed(METHOD_FILES_WRITE, &params)
+        .await
+        .unwrap();
+    std::fs::write(workspace.join("note.txt"), b"external\n").unwrap();
+    let replay: cob_server_protocol::FileWriteResult = client
+        .request_typed(METHOD_FILES_WRITE, &params)
+        .await
+        .unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(
+        std::fs::read(workspace.join("note.txt")).unwrap(),
+        b"external\n"
+    );
+
+    let mismatch = client
+        .request_typed::<_, cob_server_protocol::FileWriteResult>(
+            METHOD_FILES_WRITE,
+            &WriteFileParams {
+                text: "two\n".into(),
+                ..params
+            },
+        )
+        .await;
+    match mismatch {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::InvalidParams),
+        other => panic!("expected invalid_params, got {other:?}"),
+    }
+
+    connection.client.close().await;
+    assert!(wait_exit(&mut connection.child).await.success());
+}
+
+#[tokio::test]
 async fn workspace_files_git_and_events_over_stdio() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("project");
@@ -498,6 +564,7 @@ async fn workspace_files_git_and_events_over_stdio() {
                 eol: Some(read.eol),
                 expected_etag: Some(first_etag.clone()),
                 force: false,
+                idempotency_key: None,
             },
         )
         .await
@@ -515,6 +582,7 @@ async fn workspace_files_git_and_events_over_stdio() {
                 eol: None,
                 expected_etag: Some(first_etag),
                 force: false,
+                idempotency_key: None,
             },
         )
         .await;
@@ -530,6 +598,7 @@ async fn workspace_files_git_and_events_over_stdio() {
                 workspace_id: info.id.clone(),
                 path: "draft.txt".into(),
                 kind: CreateKind::File,
+                idempotency_key: None,
             },
         )
         .await
@@ -542,6 +611,7 @@ async fn workspace_files_git_and_events_over_stdio() {
                 workspace_id: info.id.clone(),
                 from: "draft.txt".into(),
                 to: "final.txt".into(),
+                idempotency_key: None,
             },
         )
         .await
@@ -553,6 +623,7 @@ async fn workspace_files_git_and_events_over_stdio() {
                 workspace_id: info.id.clone(),
                 from: "final.txt".into(),
                 to: "copy.txt".into(),
+                idempotency_key: None,
             },
         )
         .await
@@ -564,6 +635,7 @@ async fn workspace_files_git_and_events_over_stdio() {
                 workspace_id: info.id.clone(),
                 path: "copy.txt".into(),
                 recursive: false,
+                idempotency_key: None,
             },
         )
         .await

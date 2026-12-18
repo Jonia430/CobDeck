@@ -274,6 +274,7 @@ mod tests {
                 eol: Some(read.eol),
                 expected_etag: Some(read.etag),
                 force: false,
+                idempotency_key: None,
             },
         )
         .unwrap();
@@ -299,6 +300,7 @@ mod tests {
                 eol: None,
                 expected_etag: Some("stale".into()),
                 force: false,
+                idempotency_key: None,
             },
         )
         .unwrap_err();
@@ -317,6 +319,7 @@ mod tests {
                 workspace_id: "ws-1".into(),
                 path: "notes.txt".into(),
                 kind: CreateKind::File,
+                idempotency_key: None,
             },
         )
         .unwrap();
@@ -328,6 +331,7 @@ mod tests {
                 workspace_id: "ws-1".into(),
                 path: "docs".into(),
                 kind: CreateKind::Dir,
+                idempotency_key: None,
             },
         )
         .unwrap();
@@ -340,6 +344,7 @@ mod tests {
                 workspace_id: "ws-1".into(),
                 from: "notes.txt".into(),
                 to: "docs/notes.txt".into(),
+                idempotency_key: None,
             },
         )
         .unwrap();
@@ -349,6 +354,7 @@ mod tests {
                 workspace_id: "ws-1".into(),
                 from: "docs/notes.txt".into(),
                 to: "docs/copy.txt".into(),
+                idempotency_key: None,
             },
         )
         .unwrap();
@@ -371,6 +377,7 @@ mod tests {
                 workspace_id: "ws-1".into(),
                 path: "docs".into(),
                 recursive: false,
+                idempotency_key: None,
             },
         )
         .unwrap_err();
@@ -381,6 +388,7 @@ mod tests {
                 workspace_id: "ws-1".into(),
                 path: "docs".into(),
                 recursive: true,
+                idempotency_key: None,
             },
         )
         .unwrap();
