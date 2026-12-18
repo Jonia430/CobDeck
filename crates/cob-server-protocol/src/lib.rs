@@ -82,6 +82,7 @@ pub const METHOD_GIT_BRANCH_CREATE: &str = "git.branch.create";
 pub const METHOD_GIT_BRANCH_SWITCH: &str = "git.branch.switch";
 pub const METHOD_GIT_BRANCH_DELETE: &str = "git.branch.delete";
 pub const METHOD_EVENTS_SUBSCRIBE: &str = "events.subscribe";
+pub const METHOD_EVENTS_UNSUBSCRIBE: &str = "events.unsubscribe";
 pub const METHOD_EVENTS_SINCE: &str = "events.since";
 
 /// Topic of a workspace file change batch.
@@ -948,6 +949,21 @@ pub struct SubscribeEventsResult {
     pub seq: u64,
 }
 
+/// Parameters of `events.unsubscribe`. Removes the connection's whole
+/// subscription for one workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsubscribeEventsParams {
+    pub workspace_id: String,
+}
+
+/// Result of `events.unsubscribe`. `unsubscribed` is false when the connection
+/// had no subscription for that workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsubscribeEventsResult {
+    pub workspace_id: String,
+    pub unsubscribed: bool,
+}
+
 /// Parameters of `events.since`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventsSinceParams {
@@ -1250,6 +1266,19 @@ mod tests {
             serde_json::from_value(serde_json::json!({"workspace_id": "ws-1"})).unwrap();
         assert_eq!(since.after_seq, 0);
         assert!(since.topics.is_empty());
+
+        let unsubscribe: UnsubscribeEventsParams =
+            serde_json::from_value(serde_json::json!({"workspace_id": "ws-1"})).unwrap();
+        assert_eq!(unsubscribe.workspace_id, "ws-1");
+        let result = UnsubscribeEventsResult {
+            workspace_id: "ws-1".into(),
+            unsubscribed: true,
+        };
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            serde_json::from_value::<UnsubscribeEventsResult>(value).unwrap(),
+            result
+        );
     }
 
     #[test]

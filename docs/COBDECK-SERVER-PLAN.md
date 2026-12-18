@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前五个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18）。
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前六个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19）。
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -578,3 +578,30 @@ Desktop (cobdeck)
 - Files：上传/下载流（大文件分块）、写操作 idempotency key、长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消。
 - Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；状态缓存按 generation 失效尚未实现；push 的凭据交互、超时与进度流未建模。
 - 事件：每连接事件队列仍为无界 `mpsc`（按连接轮询排空），尚无显式反压/丢弃策略；没有单独的 `events.unsubscribe`（订阅随连接关闭释放）；Git 写操作不立即发布事件，依赖共享 watcher 的下一批变化。
+
+
+## 19. M1 第六阶段落地记录（2026-12-18）
+
+范围：补齐服务端状态一致性与事件订阅生命周期——`git status` 按 workspace generation 缓存、Git 写操作成功后立即发布 `git.changed`、`events.unsubscribe`；仍不包含桌面端 Backend 切换和打包内置 server。
+
+### 19.1 新增与调整
+
+- **`cob-server-protocol`**：新增 `events.unsubscribe`（`METHOD_EVENTS_UNSUBSCRIBE`、`UnsubscribeEventsParams { workspace_id }`、`UnsubscribeEventsResult { workspace_id, unsubscribed }`），移除连接对某个 workspace 的全部事件订阅。
+- **`cob-server-client`**：新增 `Client::unsubscribe_events(workspace_id)`。
+- **`cob-server-core`**：
+  - `WorkspaceState` 增加 `git status` 缓存，按 workspace generation 命中；watcher 批次推进 generation 后自然失效，成功的文件写操作（write/create/rename/copy/delete）主动清空缓存，避免写后读取旧状态。
+  - Git 写操作（stage/unstage/discard/commit/push/branch.create/switch/delete）成功后同步推进 generation 并立即发布会话内 `git.changed` 事件、写入事件日志，不再等待 350 ms 防抖的 watcher；watcher 后续仍会产生自己的变化批次。
+  - 抽出统一的事件追加 helper，复用日志截断与 seq 分配。
+- **`cobdeck-server`**：`Connection` 处理 `events.unsubscribe`；当连接不再有任何 workspace 订阅时丢弃事件接收流，停止广播排队和唤醒，重新订阅时再建立。
+
+### 19.2 测试
+
+- `cob-server-protocol` 12 个、`cob-server-client` 2 个、`cob-server-core` 23 个（新增缓存命中/失效、文件写入后立即刷新状态、Git 写后同步事件与 generation 刷新）、`cobdeck-server` 单元 12 个（新增取消订阅与重复取消）、stdio 8 个（新增 `unsubscribe_events`）。
+- `cargo fmt` 与 `scripts/check-layers.ps1` 通过。
+
+### 19.3 M1 尚未完成
+
+- 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
+- Files：上传/下载流（大文件分块）、写操作 idempotency key、长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消。
+- Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。
+- 事件：每连接事件队列仍为无界 `mpsc`，尚无显式反压/丢弃策略；`events.unsubscribe` 仅支持按 workspace 整体取消，不支持移除部分 topic；Git 写后事件与随后的 watcher 批次可能重复。

@@ -635,6 +635,11 @@ async fn workspace_files_git_and_events_over_stdio() {
             .all(|record| record.topic == TOPIC_GIT_CHANGED)
     );
 
+    let unsubscribed = client.unsubscribe_events(&info.id).await.unwrap();
+    assert!(unsubscribed.unsubscribed);
+    let repeated = client.unsubscribe_events(&info.id).await.unwrap();
+    assert!(!repeated.unsubscribed);
+
     let closed: cob_server_protocol::CloseWorkspaceResult = client
         .request_typed(
             METHOD_WORKSPACE_CLOSE,

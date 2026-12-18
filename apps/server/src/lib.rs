@@ -15,9 +15,10 @@ use cob_server_core::{Core, CoreEvent};
 use cob_server_protocol::{
     CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH,
     CAPABILITY_SEARCH, CAPABILITY_WORKSPACE, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS,
-    ErrorCode, HealthResult, METHOD_EVENTS_SUBSCRIBE, PROTOCOL_VERSION, PlatformInfo,
-    ProtocolError, ServerInfo, ServerMessage, SubscribeEventsParams, SubscribeEventsResult, decode,
-    echo_payload, write_message,
+    ErrorCode, HealthResult, METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE, PROTOCOL_VERSION,
+    PlatformInfo, ProtocolError, ServerInfo, ServerMessage, SubscribeEventsParams,
+    SubscribeEventsResult, UnsubscribeEventsParams, UnsubscribeEventsResult, decode, echo_payload,
+    write_message,
 };
 
 /// How many heartbeat intervals may pass without a pong before the server
@@ -373,6 +374,7 @@ impl Connection {
                 Err(error) => ServerMessage::response_err(id, error),
             },
             METHOD_EVENTS_SUBSCRIBE => self.subscribe_events(id, params),
+            METHOD_EVENTS_UNSUBSCRIBE => self.unsubscribe_events(id, params),
             other => match self.core.call(other, params) {
                 Ok(value) => ServerMessage::response_ok(id, value),
                 Err(error) => ServerMessage::response_err(id, error),
@@ -416,6 +418,38 @@ impl Connection {
                 }
             }
             Err(error) => ServerMessage::response_err(id, error.into_protocol()),
+        }
+    }
+
+    fn unsubscribe_events(&mut self, id: u64, params: &serde_json::Value) -> ServerMessage {
+        let params: UnsubscribeEventsParams = match serde_json::from_value(params.clone()) {
+            Ok(params) => params,
+            Err(error) => {
+                return ServerMessage::response_err(
+                    id,
+                    ProtocolError::new(
+                        ErrorCode::InvalidParams,
+                        format!("invalid unsubscribe parameters: {error}"),
+                    ),
+                );
+            }
+        };
+        let unsubscribed = self.subscriptions.remove(&params.workspace_id).is_some();
+        if self.subscriptions.is_empty() {
+            // Drop the event stream so the broadcast sender stops queueing
+            // events (and waking this connection) until it subscribes again.
+            self.events_rx = None;
+        }
+        let result = UnsubscribeEventsResult {
+            workspace_id: params.workspace_id,
+            unsubscribed,
+        };
+        match serde_json::to_value(result) {
+            Ok(value) => ServerMessage::response_ok(id, value),
+            Err(error) => ServerMessage::response_err(
+                id,
+                ProtocolError::new(ErrorCode::Internal, error.to_string()),
+            ),
         }
     }
 
@@ -820,12 +854,51 @@ mod tests {
                 .iter()
                 .all(|(topic, _)| topic == cob_server_protocol::TOPIC_FILES_CHANGED)
         );
-        let all_topics: HashSet<String> = event_titles(&all_out)
+        let all_topic_names: HashSet<String> = event_titles(&all_out)
             .into_iter()
             .map(|(topic, _)| topic)
             .collect();
-        assert!(all_topics.contains(cob_server_protocol::TOPIC_FILES_CHANGED));
-        assert!(all_topics.contains(cob_server_protocol::TOPIC_GIT_CHANGED));
+        assert!(all_topic_names.contains(cob_server_protocol::TOPIC_FILES_CHANGED));
+        assert!(all_topic_names.contains(cob_server_protocol::TOPIC_GIT_CHANGED));
+
+        // Unsubscribing removes the workspace and drops the event stream once
+        // the connection has no subscriptions left.
+        let unsubscribe = files_only.handle_request(
+            2,
+            METHOD_EVENTS_UNSUBSCRIBE,
+            &json!({ "workspace_id": info.id }),
+        );
+        match unsubscribe {
+            ServerMessage::Response {
+                result: Some(value),
+                error: None,
+                ..
+            } => {
+                let result: UnsubscribeEventsResult = serde_json::from_value(value).unwrap();
+                assert!(result.unsubscribed);
+            }
+            other => panic!("expected unsubscribe response, got {other:?}"),
+        }
+        assert!(files_only.subscriptions.is_empty());
+        assert!(files_only.events_rx.is_none());
+        assert!(all_topics.events_rx.is_some());
+
+        let repeat = files_only.handle_request(
+            3,
+            METHOD_EVENTS_UNSUBSCRIBE,
+            &json!({ "workspace_id": info.id }),
+        );
+        match repeat {
+            ServerMessage::Response {
+                result: Some(value),
+                error: None,
+                ..
+            } => {
+                let result: UnsubscribeEventsResult = serde_json::from_value(value).unwrap();
+                assert!(!result.unsubscribed);
+            }
+            other => panic!("expected unsubscribe response, got {other:?}"),
+        }
     }
 
     #[test]

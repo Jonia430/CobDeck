@@ -18,7 +18,7 @@ use cob_server_protocol::{
     FilesChangedPayload, FilesFindParams, FilesSearchParams, GitBranchDeleteParams,
     GitBranchParams, GitBranchesParams, GitChangedPayload, GitCommitParams, GitDiffParams,
     GitDiscardParams, GitLogParams, GitPathsParams, GitPushParams, GitShowParams, GitStatusParams,
-    ListFilesParams, ListWorkspacesResult, METHOD_EVENTS_SINCE, METHOD_FILES_COPY,
+    GitStatusResult, ListFilesParams, ListWorkspacesResult, METHOD_EVENTS_SINCE, METHOD_FILES_COPY,
     METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_FIND, METHOD_FILES_LIST,
     METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_SEARCH,
     METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE,
@@ -292,7 +292,9 @@ impl Core {
                 let params: WriteFileParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
-                    files::write(&workspace.id, &workspace.fs, params)
+                    let result = files::write(&workspace.id, &workspace.fs, params)?;
+                    workspace.state.invalidate_git_status();
+                    Ok(result)
                 })?;
                 to_value(&result)
             }
@@ -300,7 +302,9 @@ impl Core {
                 let params: CreateFileParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
-                    files::create(&workspace.id, &workspace.fs, params)
+                    let result = files::create(&workspace.id, &workspace.fs, params)?;
+                    workspace.state.invalidate_git_status();
+                    Ok(result)
                 })?;
                 to_value(&result)
             }
@@ -308,7 +312,9 @@ impl Core {
                 let params: TransferFileParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
-                    files::rename(&workspace.fs, params)
+                    let result = files::rename(&workspace.fs, params)?;
+                    workspace.state.invalidate_git_status();
+                    Ok(result)
                 })?;
                 to_value(&result)
             }
@@ -316,7 +322,9 @@ impl Core {
                 let params: TransferFileParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
-                    files::copy(&workspace.fs, params)
+                    let result = files::copy(&workspace.fs, params)?;
+                    workspace.state.invalidate_git_status();
+                    Ok(result)
                 })?;
                 to_value(&result)
             }
@@ -324,7 +332,9 @@ impl Core {
                 let params: DeleteFileParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
-                    files::delete(&workspace.fs, params)
+                    let result = files::delete(&workspace.fs, params)?;
+                    workspace.state.invalidate_git_status();
+                    Ok(result)
                 })?;
                 to_value(&result)
             }
@@ -346,9 +356,8 @@ impl Core {
             }
             METHOD_GIT_STATUS => {
                 let params: GitStatusParams = parse_params(params)?;
-                let result = self.with_workspace(&params.workspace_id, |workspace| {
-                    git::status(&workspace.id, &workspace.root, workspace.state.generation())
-                })?;
+                let result =
+                    self.with_workspace(&params.workspace_id, WorkspaceHandle::cached_git_status)?;
                 to_value(&result)
             }
             METHOD_GIT_DIFF => {
@@ -512,7 +521,14 @@ impl Core {
                 .clone()
         };
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        run(&workspace).map_err(ProtocolError::from)
+        let outcome = run(&workspace);
+        if outcome.is_ok() {
+            // A successful mutation changes repository state immediately;
+            // publish the event instead of waiting for the file watcher.
+            let events = workspace.state.publish_git_change();
+            self.broadcast.publish(events);
+        }
+        outcome.map_err(ProtocolError::from)
     }
 
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -557,11 +573,24 @@ impl Workspace {
     }
 }
 
+impl WorkspaceHandle {
+    /// Return `git status` for the current workspace generation, reusing the
+    /// cached result until a watcher batch or mutation invalidates it.
+    fn cached_git_status(&self) -> Result<GitStatusResult, CoreError> {
+        let generation = self.state.generation();
+        self.state
+            .cached_git_status(generation, || git::status(&self.id, &self.root, generation))
+    }
+}
+
 struct WorkspaceState {
     id: String,
     generation: AtomicU64,
     seq: AtomicU64,
     log: Mutex<VecDeque<RecordPayload>>,
+    /// Cached `git status` keyed by workspace generation. Watcher batches
+    /// advance the generation; direct file mutations clear the entry.
+    git_status: Mutex<Option<(u64, GitStatusResult)>>,
 }
 
 impl WorkspaceState {
@@ -571,6 +600,7 @@ impl WorkspaceState {
             generation: AtomicU64::new(0),
             seq: AtomicU64::new(0),
             log: Mutex::new(VecDeque::new()),
+            git_status: Mutex::new(None),
         }
     }
 
@@ -582,31 +612,40 @@ impl WorkspaceState {
         self.seq.load(Ordering::Acquire)
     }
 
-    fn publish_batch(&self, batch: &WatchBatch) -> Vec<CoreEvent> {
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let files_payload = FilesChangedPayload {
-            workspace_id: self.id.clone(),
-            generation,
-            paths: batch.paths.clone(),
-            tree_paths: batch.tree_paths.clone(),
-            overflow: batch.overflow,
-            git_changed: batch.git_changed,
-        };
-        let mut pending = vec![(
-            TOPIC_FILES_CHANGED,
-            serde_json::to_value(files_payload).unwrap_or(Value::Null),
-        )];
-        if batch.git_changed {
-            let git_payload = GitChangedPayload {
-                workspace_id: self.id.clone(),
-                generation,
-            };
-            pending.push((
-                TOPIC_GIT_CHANGED,
-                serde_json::to_value(git_payload).unwrap_or(Value::Null),
-            ));
+    fn cached_git_status(
+        &self,
+        generation: u64,
+        compute: impl FnOnce() -> Result<GitStatusResult, CoreError>,
+    ) -> Result<GitStatusResult, CoreError> {
+        {
+            let cache = self
+                .git_status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((cached_generation, result)) = cache.as_ref()
+                && *cached_generation == generation
+            {
+                return Ok(result.clone());
+            }
         }
+        let result = compute()?;
+        let mut cache = self
+            .git_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = Some((generation, result.clone()));
+        Ok(result)
+    }
 
+    fn invalidate_git_status(&self) {
+        let mut cache = self
+            .git_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = None;
+    }
+
+    fn append_events(&self, pending: Vec<(String, Value)>) -> Vec<CoreEvent> {
         let mut log = self
             .log
             .lock()
@@ -615,7 +654,7 @@ impl WorkspaceState {
         for (topic, payload) in pending {
             let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
             let record = RecordPayload {
-                topic: topic.to_string(),
+                topic,
                 seq,
                 payload,
             };
@@ -629,6 +668,48 @@ impl WorkspaceState {
             });
         }
         events
+    }
+
+    fn publish_batch(&self, batch: &WatchBatch) -> Vec<CoreEvent> {
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let files_payload = FilesChangedPayload {
+            workspace_id: self.id.clone(),
+            generation,
+            paths: batch.paths.clone(),
+            tree_paths: batch.tree_paths.clone(),
+            overflow: batch.overflow,
+            git_changed: batch.git_changed,
+        };
+        let mut pending = vec![(
+            TOPIC_FILES_CHANGED.to_string(),
+            serde_json::to_value(files_payload).unwrap_or(Value::Null),
+        )];
+        if batch.git_changed {
+            let git_payload = GitChangedPayload {
+                workspace_id: self.id.clone(),
+                generation,
+            };
+            pending.push((
+                TOPIC_GIT_CHANGED.to_string(),
+                serde_json::to_value(git_payload).unwrap_or(Value::Null),
+            ));
+        }
+        self.append_events(pending)
+    }
+
+    /// Publish a `git.changed` event immediately after a successful Git
+    /// mutation, advancing the generation so caches invalidate without waiting
+    /// for the debounced file watcher batch.
+    fn publish_git_change(&self) -> Vec<CoreEvent> {
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let payload = GitChangedPayload {
+            workspace_id: self.id.clone(),
+            generation,
+        };
+        self.append_events(vec![(
+            TOPIC_GIT_CHANGED.to_string(),
+            serde_json::to_value(payload).unwrap_or(Value::Null),
+        )])
     }
 
     fn events_since(&self, after_seq: u64, topics: &[String]) -> EventsSinceResult {
@@ -1006,6 +1087,125 @@ mod tests {
         assert_eq!(files.events[0].topic, TOPIC_FILES_CHANGED);
         let unknown = state.events_since(0, &["unknown".to_string()]);
         assert!(unknown.events.is_empty());
+    }
+
+    #[test]
+    fn git_status_cache_reuses_generation_and_invalidates() {
+        let state = WorkspaceState::new("ws-1".into());
+        let calls = std::cell::Cell::new(0);
+        let compute = |generation| {
+            calls.set(calls.get() + 1);
+            Ok(GitStatusResult {
+                workspace_id: "ws-1".into(),
+                generation,
+                is_repo: true,
+                root: "/repo".into(),
+                branch: "main".into(),
+                upstream: None,
+                ahead: 0,
+                behind: 0,
+                operation: "none".into(),
+                files: Vec::new(),
+                ignored: Vec::new(),
+                error: None,
+            })
+        };
+
+        let first = state.cached_git_status(3, || compute(3)).unwrap();
+        let second = state.cached_git_status(3, || compute(3)).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(calls.get(), 1, "same generation must reuse the cache");
+
+        let next = state.cached_git_status(4, || compute(4)).unwrap();
+        assert_eq!(next.generation, 4);
+        assert_eq!(calls.get(), 2, "a new generation must recompute");
+
+        state.invalidate_git_status();
+        let _ = state.cached_git_status(4, || compute(4)).unwrap();
+        assert_eq!(calls.get(), 3, "a mutation must clear the cache");
+    }
+
+    #[test]
+    fn git_write_publishes_event_immediately_and_refreshes_status() {
+        fn run_git(dir: &Path, args: &[&str]) {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        run_git(root, &["config", "core.autocrlf", "false"]);
+        std::fs::write(root.join("tracked.txt"), "one\n").unwrap();
+        run_git(root, &["add", "tracked.txt"]);
+        run_git(root, &["commit", "-m", "initial"]);
+
+        let core = Core::new();
+        let info = core.open_workspace(&root.to_string_lossy()).unwrap();
+        let status_params = serde_json::json!({"workspace_id": info.id});
+        let initial: GitStatusResult =
+            serde_json::from_value(core.call(METHOD_GIT_STATUS, &status_params).unwrap()).unwrap();
+        assert!(initial.files.is_empty());
+
+        // A file mutation invalidates the cached status without waiting for
+        // the debounced watcher batch.
+        let _: Value = core
+            .call(
+                METHOD_FILES_WRITE,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "path": "tracked.txt",
+                    "text": "one\ntwo\n",
+                    "force": false
+                }),
+            )
+            .unwrap();
+        let after_write: GitStatusResult =
+            serde_json::from_value(core.call(METHOD_GIT_STATUS, &status_params).unwrap()).unwrap();
+        assert!(
+            after_write
+                .files
+                .iter()
+                .any(|file| file.path == "tracked.txt" && file.worktree == 'M')
+        );
+
+        let events = core.event_stream();
+        core.call(
+            METHOD_GIT_STAGE,
+            &serde_json::json!({
+                "workspace_id": info.id,
+                "paths": ["tracked.txt"]
+            }),
+        )
+        .unwrap();
+        // The event is broadcast synchronously before the RPC response.
+        let event = events
+            .try_recv()
+            .expect("git write must publish git.changed immediately");
+        assert_eq!(event.record.topic, TOPIC_GIT_CHANGED);
+        let payload: GitChangedPayload = serde_json::from_value(event.record.payload).unwrap();
+        assert_eq!(payload.workspace_id, info.id);
+
+        let staged: GitStatusResult =
+            serde_json::from_value(core.call(METHOD_GIT_STATUS, &status_params).unwrap()).unwrap();
+        assert_eq!(staged.generation, payload.generation);
+        assert!(
+            staged
+                .files
+                .iter()
+                .any(|file| file.path == "tracked.txt" && file.staged && file.index == 'M')
+        );
     }
 
     #[test]

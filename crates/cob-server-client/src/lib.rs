@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use cob_server_protocol::{
     ClientMessage, ErrorCode, HealthResult, MAX_FRAME_BYTES, METHOD_EVENTS_SUBSCRIBE,
-    PROTOCOL_VERSION, ProtocolError, ServerMessage, SubscribeEventsParams, SubscribeEventsResult,
+    METHOD_EVENTS_UNSUBSCRIBE, PROTOCOL_VERSION, ProtocolError, ServerMessage,
+    SubscribeEventsParams, SubscribeEventsResult, UnsubscribeEventsParams, UnsubscribeEventsResult,
     decode, echo_params, echo_payload, encode,
 };
 use serde::Serialize;
@@ -308,6 +309,20 @@ impl Client {
             &SubscribeEventsParams {
                 workspace_id: workspace_id.to_string(),
                 topics,
+            },
+        )
+        .await
+    }
+
+    /// Remove this connection's subscription for one workspace.
+    pub async fn unsubscribe_events(
+        &self,
+        workspace_id: &str,
+    ) -> Result<UnsubscribeEventsResult, ClientError> {
+        self.request_typed(
+            METHOD_EVENTS_UNSUBSCRIBE,
+            &UnsubscribeEventsParams {
+                workspace_id: workspace_id.to_string(),
             },
         )
         .await
