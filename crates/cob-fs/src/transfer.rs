@@ -136,6 +136,28 @@ impl FileUpload {
         Ok(self.received)
     }
 
+    /// Return true when `bytes` exactly match the staged bytes already
+    /// received at `offset`, allowing a transport retry of an accepted chunk
+    /// to be treated as a no-op. Ranges beyond `received` return false.
+    pub fn matches_received(&self, offset: u64, bytes: &[u8]) -> Result<bool, FsError> {
+        let Some(end) = offset.checked_add(bytes.len() as u64) else {
+            return Ok(false);
+        };
+        if end > self.received {
+            return Ok(false);
+        }
+        let Some(temp) = self.temp.as_ref() else {
+            return Ok(false);
+        };
+        let mut file = File::open(temp)?;
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        let mut existing = vec![0u8; bytes.len()];
+        file.read_exact(&mut existing)?;
+        Ok(existing == bytes)
+    }
+
     /// Atomically replace the target with the staged bytes. Any failure leaves
     /// the original file untouched and removes the staged temp file.
     pub fn finish(mut self) -> Result<WriteResult, FsError> {
@@ -387,6 +409,24 @@ mod tests {
         assert_eq!(written.size, 11);
         assert_eq!(written.line_count, 2);
         assert_eq!(fs::read(root.join("data.bin")).unwrap(), b"hello\nworld");
+    }
+
+    #[test]
+    fn upload_matches_already_received_ranges() {
+        let root = temp_dir("matches");
+        let fs_api = LocalFs::new(&root).unwrap();
+        let mut upload = fs_api
+            .start_upload("data.bin", None, false, Some(10))
+            .unwrap();
+        assert_eq!(upload.append(b"hello").unwrap(), 5);
+        assert!(upload.matches_received(0, b"hello").unwrap());
+        assert!(upload.matches_received(0, b"he").unwrap());
+        assert!(upload.matches_received(1, b"ell").unwrap());
+        assert!(upload.matches_received(5, b"").unwrap());
+        assert!(!upload.matches_received(0, b"world").unwrap());
+        assert!(!upload.matches_received(3, b"world").unwrap());
+        assert!(!upload.matches_received(0, b"hello!").unwrap());
+        assert!(!upload.matches_received(6, b"").unwrap());
     }
 
     #[test]

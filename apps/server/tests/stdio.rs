@@ -19,8 +19,8 @@ use cob_server_protocol::{
     METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE,
     METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, PROTOCOL_VERSION,
     PlatformInfo, SearchOptionsParams, ServerInfo, ServerMessage, TOPIC_FILES_CHANGED,
-    TOPIC_GIT_CHANGED, TransferFileParams, WorkspaceInfo, WriteFileParams, decode,
-    decode_file_bytes, encode,
+    TOPIC_GIT_CHANGED, TransferFileParams, UploadBeginParams, UploadStatusResult, WorkspaceInfo,
+    WriteFileParams, decode, decode_file_bytes, encode,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -364,6 +364,98 @@ async fn chunked_file_transfer_over_stdio() {
     let empty_download = client.download_bytes(&info.id, "empty.bin").await.unwrap();
     assert_eq!(empty_download.size, 0);
     assert!(decode_file_bytes(&empty_download.data).unwrap().is_empty());
+
+    connection.client.close().await;
+    assert!(wait_exit(&mut connection.child).await.success());
+}
+
+#[tokio::test]
+async fn resumable_and_idempotent_upload_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let state_dir = dir.path().join(".cobdeck");
+    let mut connection = connect_command(
+        &mut server_command(&state_dir, 2000),
+        ClientIdentity::default(),
+    )
+    .await
+    .expect("handshake");
+    let client = &connection.client;
+    let info: WorkspaceInfo = client
+        .request_typed(
+            METHOD_WORKSPACE_OPEN,
+            &OpenWorkspaceParams {
+                root: workspace.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let payload = b"resumable upload bytes";
+    let begin_params = UploadBeginParams {
+        workspace_id: info.id.clone(),
+        path: "resume.txt".into(),
+        size: Some(payload.len() as u64),
+        expected_etag: None,
+        force: false,
+        idempotency_key: Some("resume-begin-1".into()),
+    };
+    let begin = client.upload_begin(&begin_params).await.unwrap();
+    let replay = client.upload_begin(&begin_params).await.unwrap();
+    assert_eq!(replay, begin);
+
+    let first = client
+        .upload_chunk(&begin.upload_id, 0, &payload[..5], Some("resume-chunk-1"))
+        .await
+        .unwrap();
+    assert_eq!(first.received, 5);
+    let replay_chunk = client
+        .upload_chunk(&begin.upload_id, 0, &payload[..5], Some("resume-chunk-1"))
+        .await
+        .unwrap();
+    assert_eq!(replay_chunk, first);
+    let duplicate = client
+        .upload_chunk(&begin.upload_id, 0, &payload[..5], None)
+        .await
+        .unwrap();
+    assert_eq!(duplicate.received, 5);
+
+    let mismatch = client
+        .upload_chunk(&begin.upload_id, 0, b"different", None)
+        .await;
+    match mismatch {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::InvalidParams),
+        other => panic!("expected invalid_params, got {other:?}"),
+    }
+
+    let status: UploadStatusResult = client.upload_status(&begin.upload_id).await.unwrap();
+    assert_eq!(status.received, 5);
+    assert_eq!(status.path, "resume.txt");
+    assert_eq!(status.size, Some(payload.len() as u64));
+
+    let too_small = client.resume_upload(&begin.upload_id, &payload[..3]).await;
+    match too_small {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::InvalidParams),
+        other => panic!("expected invalid_params, got {other:?}"),
+    }
+
+    let resumed = client
+        .resume_upload(&begin.upload_id, payload)
+        .await
+        .unwrap();
+    assert_eq!(resumed.path, "resume.txt");
+    assert_eq!(resumed.size, payload.len() as u64);
+    assert_eq!(
+        std::fs::read(workspace.join("resume.txt")).unwrap(),
+        payload
+    );
+
+    let gone = client.upload_status(&begin.upload_id).await;
+    match gone {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::NotFound),
+        other => panic!("expected not_found, got {other:?}"),
+    }
 
     connection.client.close().await;
     assert!(wait_exit(&mut connection.child).await.success());

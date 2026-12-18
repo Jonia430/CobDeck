@@ -24,13 +24,14 @@ use cob_server_protocol::{
     METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH, METHOD_FILES_FIND,
     METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME,
     METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL,
-    METHOD_FILES_UPLOAD_CHUNK, METHOD_FILES_UPLOAD_FINISH, METHOD_FILES_WRITE,
-    METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH,
-    METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG,
-    METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE,
-    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams,
-    OperationResult, ProtocolError, TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED, TransferFileParams,
-    UploadBeginParams, UploadCancelParams, UploadChunkParams, UploadFinishParams, WorkspaceInfo,
+    METHOD_FILES_UPLOAD_CHUNK, METHOD_FILES_UPLOAD_FINISH, METHOD_FILES_UPLOAD_STATUS,
+    METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE,
+    METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
+    METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE,
+    METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
+    METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, OperationResult, ProtocolError,
+    TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED, TransferFileParams, UploadBeginParams,
+    UploadCancelParams, UploadChunkParams, UploadFinishParams, UploadStatusParams, WorkspaceInfo,
     WriteFileParams,
 };
 use notify::{RecursiveMode, Watcher};
@@ -62,6 +63,8 @@ const IDEMPOTENT_METHODS: &[&str] = &[
     METHOD_FILES_RENAME,
     METHOD_FILES_COPY,
     METHOD_FILES_DELETE,
+    METHOD_FILES_UPLOAD_BEGIN,
+    METHOD_FILES_UPLOAD_CHUNK,
     METHOD_FILES_UPLOAD_FINISH,
     METHOD_GIT_STAGE,
     METHOD_GIT_UNSTAGE,
@@ -524,6 +527,7 @@ impl Core {
             }
             METHOD_FILES_UPLOAD_BEGIN => self.upload_begin(parse_params(params)?),
             METHOD_FILES_UPLOAD_CHUNK => self.upload_chunk(params),
+            METHOD_FILES_UPLOAD_STATUS => self.upload_status(params),
             METHOD_FILES_UPLOAD_FINISH => self.upload_finish(params),
             METHOD_FILES_UPLOAD_CANCEL => self.upload_cancel(params),
             METHOD_FILES_DOWNLOAD_BEGIN => self.download_begin(parse_params(params)?),
@@ -686,11 +690,36 @@ impl Core {
         to_value(&result)
     }
 
+    fn upload_status(&self, params: &Value) -> Result<Value, ProtocolError> {
+        let params: UploadStatusParams = parse_params(params)?;
+        let mut transfers = self.lock_transfers();
+        transfers.cleanup_expired(Instant::now());
+        let Some(session) = transfers.upload_mut(&params.upload_id) else {
+            return Err(not_found_transfer("upload", &params.upload_id).into());
+        };
+        let result = transfer::upload_status(session, &params.upload_id);
+        to_value(&result)
+    }
+
     fn upload_finish(&self, params: &Value) -> Result<Value, ProtocolError> {
         let params: UploadFinishParams = parse_params(params)?;
         let session = {
             let mut transfers = self.lock_transfers();
             transfers.cleanup_expired(Instant::now());
+            let Some(open) = transfers.upload_mut(&params.upload_id) else {
+                return Err(not_found_transfer("upload", &params.upload_id).into());
+            };
+            open.last_used = Instant::now();
+            if let Some(declared) = open.upload.declared_size()
+                && open.upload.received() != declared
+            {
+                let received = open.upload.received();
+                // Keep the session open so the client can resume and finish.
+                return Err(CoreError::invalid_params(format!(
+                    "upload is incomplete: received {received} of {declared} bytes"
+                ))
+                .into());
+            }
             transfers.take_upload(&params.upload_id)
         }
         .ok_or_else(|| not_found_transfer("upload", &params.upload_id))?;
@@ -1083,11 +1112,20 @@ fn idempotency_key(method: &str, params: &Value) -> Result<Option<String>, Proto
 }
 
 fn request_fingerprint(params: &Value) -> String {
+    use sha1::{Digest, Sha1};
+
     let mut value = params.clone();
     if let Some(object) = value.as_object_mut() {
         object.remove("idempotency_key");
     }
-    serde_json::to_string(&value).unwrap_or_default()
+    let serialized = serde_json::to_vec(&value).unwrap_or_default();
+    let digest = Sha1::digest(&serialized);
+    let mut fingerprint = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(fingerprint, "{byte:02x}");
+    }
+    fingerprint
 }
 
 fn not_found_transfer(kind: &str, id: &str) -> CoreError {
@@ -1936,6 +1974,172 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(reused.code, ErrorCode::InvalidParams);
+    }
+
+    #[test]
+    fn idempotent_upload_begin_chunk_and_resume() {
+        use cob_server_protocol::{
+            FileWriteResult, UploadBeginResult, UploadProgress, UploadStatusResult,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new();
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let payload = b"0123456789ab";
+
+        let begin_params = serde_json::json!({
+            "workspace_id": info.id,
+            "path": "resume.txt",
+            "size": payload.len() as u64,
+            "idempotency_key": "upload-begin-1"
+        });
+        let begin: UploadBeginResult =
+            serde_json::from_value(core.call(METHOD_FILES_UPLOAD_BEGIN, &begin_params).unwrap())
+                .unwrap();
+        let upload_id = begin.upload_id.clone();
+        let replay: UploadBeginResult =
+            serde_json::from_value(core.call(METHOD_FILES_UPLOAD_BEGIN, &begin_params).unwrap())
+                .unwrap();
+        assert_eq!(replay, begin);
+        let mismatch = core
+            .call(
+                METHOD_FILES_UPLOAD_BEGIN,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "path": "other.txt",
+                    "size": payload.len() as u64,
+                    "idempotency_key": "upload-begin-1"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(mismatch.code, ErrorCode::InvalidParams);
+
+        let first_chunk = serde_json::json!({
+            "upload_id": upload_id,
+            "offset": 0,
+            "data": cob_server_protocol::encode_file_bytes(&payload[..5]),
+            "idempotency_key": "upload-chunk-1"
+        });
+        let progress: UploadProgress =
+            serde_json::from_value(core.call(METHOD_FILES_UPLOAD_CHUNK, &first_chunk).unwrap())
+                .unwrap();
+        assert_eq!(progress.received, 5);
+        let replay_progress: UploadProgress =
+            serde_json::from_value(core.call(METHOD_FILES_UPLOAD_CHUNK, &first_chunk).unwrap())
+                .unwrap();
+        assert_eq!(replay_progress, progress);
+
+        // Re-sending the same bytes with another key is an idempotent no-op.
+        let duplicate: UploadProgress = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": upload_id,
+                    "offset": 0,
+                    "data": cob_server_protocol::encode_file_bytes(&payload[..5]),
+                    "idempotency_key": "upload-chunk-retry"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(duplicate.received, 5);
+
+        // Different bytes for an already-received range are rejected.
+        let conflict = core
+            .call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": upload_id,
+                    "offset": 0,
+                    "data": cob_server_protocol::encode_file_bytes(b"XXXXX")
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(conflict.code, ErrorCode::InvalidParams);
+        // Overlapping past the received end is rejected as well.
+        let overlap = core
+            .call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": upload_id,
+                    "offset": 3,
+                    "data": cob_server_protocol::encode_file_bytes(&payload[3..8])
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(overlap.code, ErrorCode::InvalidParams);
+
+        let status: UploadStatusResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_STATUS,
+                &serde_json::json!({"upload_id": upload_id}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status.upload_id, upload_id);
+        assert_eq!(status.workspace_id, info.id);
+        assert_eq!(status.path, "resume.txt");
+        assert_eq!(status.received, 5);
+        assert_eq!(status.size, Some(payload.len() as u64));
+
+        // Finishing early fails without discarding the open session, so the
+        // same key can succeed once the remaining bytes arrive.
+        let finish_params = serde_json::json!({
+            "upload_id": upload_id,
+            "idempotency_key": "finish-resume-1"
+        });
+        let incomplete = core
+            .call(METHOD_FILES_UPLOAD_FINISH, &finish_params)
+            .unwrap_err();
+        assert_eq!(incomplete.code, ErrorCode::InvalidParams);
+        let still_open: UploadStatusResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_STATUS,
+                &serde_json::json!({"upload_id": upload_id}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(still_open.received, 5);
+
+        let rest: UploadProgress = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": upload_id,
+                    "offset": status.received,
+                    "data": cob_server_protocol::encode_file_bytes(&payload[5..])
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rest.received, payload.len() as u64);
+        let written: FileWriteResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_FINISH,
+                &serde_json::json!({
+                    "upload_id": upload_id,
+                    "idempotency_key": "finish-resume-1"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written.size, payload.len() as u64);
+        assert_eq!(
+            std::fs::read(dir.path().join("resume.txt")).unwrap(),
+            payload
+        );
+        let gone = core
+            .call(
+                METHOD_FILES_UPLOAD_STATUS,
+                &serde_json::json!({"upload_id": upload_id}),
+            )
+            .unwrap_err();
+        assert_eq!(gone.code, ErrorCode::NotFound);
     }
 
     #[test]

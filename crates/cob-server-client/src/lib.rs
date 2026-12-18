@@ -20,10 +20,11 @@ use cob_server_protocol::{
     MAX_FRAME_BYTES, METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE,
     METHOD_FILES_DOWNLOAD_BEGIN, METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH,
     METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL, METHOD_FILES_UPLOAD_CHUNK,
-    METHOD_FILES_UPLOAD_FINISH, OperationResult, PROTOCOL_VERSION, ProtocolError, ServerMessage,
-    SubscribeEventsParams, SubscribeEventsResult, UnsubscribeEventsParams, UnsubscribeEventsResult,
-    UploadBeginParams, UploadBeginResult, UploadCancelParams, UploadChunkParams,
-    UploadFinishParams, decode, decode_file_bytes, echo_params, echo_payload, encode,
+    METHOD_FILES_UPLOAD_FINISH, METHOD_FILES_UPLOAD_STATUS, OperationResult, PROTOCOL_VERSION,
+    ProtocolError, ServerMessage, SubscribeEventsParams, SubscribeEventsResult,
+    UnsubscribeEventsParams, UnsubscribeEventsResult, UploadBeginParams, UploadBeginResult,
+    UploadCancelParams, UploadChunkParams, UploadFinishParams, UploadProgress, UploadStatusParams,
+    UploadStatusResult, decode, decode_file_bytes, echo_params, echo_payload, encode,
     encode_file_bytes,
 };
 use serde::Serialize;
@@ -320,6 +321,65 @@ impl Client {
         .await
     }
 
+    /// Open a chunked upload session. Repeating the same parameters with the same
+    /// `idempotency_key` returns the original session instead of opening a new
+    /// one; use [`Self::upload_status`] to read its current progress.
+    pub async fn upload_begin(
+        &self,
+        params: &UploadBeginParams,
+    ) -> Result<UploadBeginResult, ClientError> {
+        self.request_typed(METHOD_FILES_UPLOAD_BEGIN, params).await
+    }
+
+    /// Read the current received offset of an open upload session.
+    pub async fn upload_status(&self, upload_id: &str) -> Result<UploadStatusResult, ClientError> {
+        self.request_typed(
+            METHOD_FILES_UPLOAD_STATUS,
+            &UploadStatusParams {
+                upload_id: upload_id.to_string(),
+            },
+        )
+        .await
+    }
+
+    /// Append bytes at `offset`; an identical retry of already-received bytes
+    /// is accepted as a no-op by the server. The optional idempotency key
+    /// replays the cached progress for an identical chunk request.
+    pub async fn upload_chunk(
+        &self,
+        upload_id: &str,
+        offset: u64,
+        bytes: &[u8],
+        idempotency_key: Option<&str>,
+    ) -> Result<UploadProgress, ClientError> {
+        self.request_typed(
+            METHOD_FILES_UPLOAD_CHUNK,
+            &UploadChunkParams {
+                upload_id: upload_id.to_string(),
+                offset,
+                data: encode_file_bytes(bytes),
+                idempotency_key: idempotency_key.map(str::to_string),
+            },
+        )
+        .await
+    }
+
+    /// Finish an upload session and return its write metadata.
+    pub async fn upload_finish(
+        &self,
+        upload_id: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<FileWriteResult, ClientError> {
+        self.request_typed(
+            METHOD_FILES_UPLOAD_FINISH,
+            &UploadFinishParams {
+                upload_id: upload_id.to_string(),
+                idempotency_key: idempotency_key.map(str::to_string),
+            },
+        )
+        .await
+    }
+
     /// Upload raw bytes with the chunked transfer RPCs and return the final
     /// write metadata. A failed transfer cancels its server-side session.
     pub async fn upload_bytes(
@@ -330,17 +390,15 @@ impl Client {
         expected_etag: Option<&str>,
         force: bool,
     ) -> Result<FileWriteResult, ClientError> {
-        let begin: UploadBeginResult = self
-            .request_typed(
-                METHOD_FILES_UPLOAD_BEGIN,
-                &UploadBeginParams {
-                    workspace_id: workspace_id.to_string(),
-                    path: path.to_string(),
-                    size: Some(bytes.len() as u64),
-                    expected_etag: expected_etag.map(str::to_string),
-                    force,
-                },
-            )
+        let begin = self
+            .upload_begin(&UploadBeginParams {
+                workspace_id: workspace_id.to_string(),
+                path: path.to_string(),
+                size: Some(bytes.len() as u64),
+                expected_etag: expected_etag.map(str::to_string),
+                force,
+                idempotency_key: None,
+            })
             .await?;
         let chunk_size = usize::try_from(begin.chunk_size)
             .unwrap_or(usize::MAX)
@@ -348,14 +406,7 @@ impl Client {
         let mut offset = 0usize;
         for chunk in bytes.chunks(chunk_size) {
             let result = self
-                .request_typed::<_, cob_server_protocol::UploadProgress>(
-                    METHOD_FILES_UPLOAD_CHUNK,
-                    &UploadChunkParams {
-                        upload_id: begin.upload_id.clone(),
-                        offset: offset as u64,
-                        data: encode_file_bytes(chunk),
-                    },
-                )
+                .upload_chunk(&begin.upload_id, offset as u64, chunk, None)
                 .await;
             if let Err(error) = result {
                 let _ = self
@@ -370,14 +421,57 @@ impl Client {
             }
             offset += chunk.len();
         }
-        self.request_typed(
-            METHOD_FILES_UPLOAD_FINISH,
-            &UploadFinishParams {
-                upload_id: begin.upload_id,
-                idempotency_key: None,
-            },
-        )
-        .await
+        self.upload_finish(&begin.upload_id, None).await
+    }
+
+    /// Continue an open upload session using the complete `bytes` payload,
+    /// starting at the server's reported `received` offset, then finish it.
+    /// Unlike [`Self::upload_bytes`], errors leave the session open so a later
+    /// call can resume again.
+    pub async fn resume_upload(
+        &self,
+        upload_id: &str,
+        bytes: &[u8],
+    ) -> Result<FileWriteResult, ClientError> {
+        let status = self.upload_status(upload_id).await?;
+        let mut offset = usize::try_from(status.received).map_err(|_| {
+            ClientError::Protocol(ProtocolError::new(
+                ErrorCode::InvalidParams,
+                "received byte count exceeds the local buffer",
+            ))
+        })?;
+        if offset > bytes.len() {
+            return Err(ClientError::Protocol(ProtocolError::new(
+                ErrorCode::InvalidParams,
+                format!(
+                    "upload already received {offset} bytes, more than the supplied {}",
+                    bytes.len()
+                ),
+            )));
+        }
+        let chunk_size = usize::try_from(status.chunk_size)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        while offset < bytes.len() {
+            let end = offset.saturating_add(chunk_size).min(bytes.len());
+            let previous = offset;
+            let progress = self
+                .upload_chunk(upload_id, offset as u64, &bytes[offset..end], None)
+                .await?;
+            offset = usize::try_from(progress.received).map_err(|_| {
+                ClientError::Protocol(ProtocolError::new(
+                    ErrorCode::Internal,
+                    "server reported an invalid upload offset",
+                ))
+            })?;
+            if offset <= previous {
+                return Err(ClientError::Protocol(ProtocolError::new(
+                    ErrorCode::Internal,
+                    "server did not advance the upload offset",
+                )));
+            }
+        }
+        self.upload_finish(upload_id, None).await
     }
 
     /// Download one file in chunks and return its raw bytes with the

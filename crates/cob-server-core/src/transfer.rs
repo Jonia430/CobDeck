@@ -11,7 +11,7 @@ use cob_fs::{FileDownload, FileUpload, LocalFs};
 use cob_server_protocol::{
     DownloadBeginParams, DownloadBeginResult, DownloadChunkParams, FileChunk, FileWriteResult,
     MAX_FILE_CHUNK_BYTES, MAX_UPLOAD_BYTES, UploadBeginParams, UploadBeginResult,
-    UploadChunkParams, UploadProgress, decode_file_bytes, encode_file_bytes,
+    UploadChunkParams, UploadProgress, UploadStatusResult, decode_file_bytes, encode_file_bytes,
 };
 
 use crate::error::CoreError;
@@ -149,6 +149,30 @@ pub(crate) fn upload_chunk(
         ));
     }
     let received = session.upload.received();
+    if params.offset < received {
+        // A transport retry of an already-accepted chunk is a no-op when the
+        // resent bytes match what was staged; any other overlap is rejected.
+        let within = params
+            .offset
+            .checked_add(bytes.len() as u64)
+            .is_some_and(|end| end <= received);
+        let matches = within
+            && session
+                .upload
+                .matches_received(params.offset, &bytes)
+                .map_err(CoreError::from_fs)?;
+        if matches {
+            session.last_used = Instant::now();
+            return Ok(UploadProgress {
+                upload_id: params.upload_id.clone(),
+                received,
+            });
+        }
+        return Err(CoreError::invalid_params(format!(
+            "upload chunk at offset {} does not match received bytes (received {received})",
+            params.offset
+        )));
+    }
     if params.offset != received {
         return Err(CoreError::invalid_params(format!(
             "upload chunk offset {} does not match received {received}",
@@ -170,6 +194,18 @@ pub(crate) fn upload_chunk(
         upload_id: params.upload_id.clone(),
         received,
     })
+}
+
+pub(crate) fn upload_status(session: &mut UploadSession, upload_id: &str) -> UploadStatusResult {
+    session.last_used = Instant::now();
+    UploadStatusResult {
+        upload_id: upload_id.to_string(),
+        workspace_id: session.workspace_id.clone(),
+        path: session.upload.path().to_string(),
+        received: session.upload.received(),
+        chunk_size: MAX_FILE_CHUNK_BYTES as u32,
+        size: session.upload.declared_size(),
+    }
 }
 
 pub(crate) fn finish_upload(session: UploadSession) -> Result<FileWriteResult, CoreError> {

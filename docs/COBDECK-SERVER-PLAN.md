@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前十个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载 → 文件写操作幂等键 → 有界事件队列/按 topic 取消订阅/重复 Git 事件抑制 → Git 写操作幂等键）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20、§21、§22、§23）。
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前十一个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载 → 文件写操作幂等键 → 有界事件队列/按 topic 取消订阅/重复 Git 事件抑制 → Git 写操作幂等键 → 上传 begin/chunk 幂等与断点续传）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20、§21、§22、§23、§24）。
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -722,9 +722,43 @@ Desktop (cobdeck)
 
 ### 23.3 M1 尚未完成
 
+> `files.upload.begin/chunk` 幂等与断点续传已在 §24 第十一阶段完成。
+
 - 幂等缓存仅保存在进程内，server 重启后不保留；key 命名空间是 `(method, key)` 全局表，跨 workspace 复用同一 key 且参数不同会返回 `invalid_params`，客户端应生成全局唯一 key。
 - `files.upload.begin/chunk` 仍无幂等 key；整段上传网络重试仍需要客户端复用同一 `upload_id` 或自行恢复 offset。
 - 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
 - Files：长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消；上传会话尚无进度事件。
+- Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。
+- 事件队列满时直接丢弃新事件并累计滞后计数，暂无按 topic 合并/压缩策略。
+
+
+## 24. M1 第十一阶段落地记录（2026-12-18）
+
+范围：为 `files.upload.begin`/`files.upload.chunk` 补齐幂等键与基于当前 `received` 的断点续传，并新增 `files.upload.status` 查询进度；仍不包含桌面端 Backend 切换和打包内置 server。
+
+### 24.1 新增与调整
+
+- **`cob-server-protocol`**：
+  - 新增 `files.upload.status` 方法、`UploadStatusParams { upload_id }` 与 `UploadStatusResult { upload_id, workspace_id, path, received, chunk_size, size }`。
+  - `UploadBeginParams`、`UploadChunkParams` 新增可选 `idempotency_key`（`#[serde(default, skip_serializing_if = "Option::is_none")]`）。
+- **`cob-server-core`**：
+  - `IDEMPOTENT_METHODS` 扩展至 `files.upload.begin` 与 `files.upload.chunk`：begin 同 key 同参数重放原 `UploadBeginResult`（同一 `upload_id`，不新建会话/临时文件），chunk 同 key 同参数重放缓存 `UploadProgress`，不同参数返回 `invalid_params`。
+  - `files.upload.chunk` 的自动幂等：当 `offset < received` 且重发字节与暂存文件对应区间完全一致时按无操作处理并返回当前 `received`；字节不一致、跨过 `received` 的部分重叠或 `offset > received` 均返回 `invalid_params`。
+  - `files.upload.status` 返回当前 `received`、声明 `size`、`chunk_size` 并刷新空闲计时。
+  - 提前调用 `files.upload.finish`（声明大小未收齐）返回 `invalid_params` 但保留会话，补齐后可继续 `finish`（同一幂等 key 也可重试成功）。
+  - 幂等参数指纹改为 SHA-1 摘要（`cob-server-core` 新增 `sha1` 依赖），避免大块 base64 数据在 256 条缓存中按原文占用内存。
+- **`cob-fs`**：新增 `FileUpload::matches_received(offset, bytes)`，校验已暂存区间内容，供 chunk 重发去重使用。
+- **`cob-server-client`**：新增 `upload_begin`、`upload_status`、`upload_chunk`、`upload_finish` 与 `resume_upload`（读取 `received` 后从该 offset 续传并 finish，失败不取消会话）；`upload_bytes` 改为复用这些基础方法。
+- **测试**：`cob-fs` 59 个（新增 `matches_received` 区间校验）、`cob-server-protocol` 13 个（更新传输 DTO 默认值与 `UploadStatusResult` 往返）、`cob-server-client` 2 个、`cob-server-core` 29 个（新增 begin/chunk 重放、相同字节重复无操作、不同字节/重叠拒绝、status、提前 finish 保留会话后补传完成）、`cobdeck-server` 单元 14 个、`ssh_attach` 2 个、`stdio` 11 个（新增跨 stdio 的 begin/chunk 幂等与 `resume_upload` 端到端用例）。
+
+### 24.2 测试
+
+- `cargo test -p cob-fs -p cob-server-protocol -p cob-server-client -p cob-server-core`、`cargo test -p cobdeck-server` 通过；`cargo fmt` 与 `scripts/check-layers.ps1` 通过。
+
+### 24.3 M1 尚未完成
+
+- 上传会话仍只在内存中保存：server 进程退出/重启后丢失，空闲 10 分钟回收；断点续传适用于会话存活期间（含临时网络重试）。begin 幂等缓存重放的 `upload_id` 若对应会话已结束会得到 `not_found`，客户端此时应以新 key 重新 begin；幂等缓存本身也不跨进程持久化。
+- 上传取消/进度事件尚未推送；长操作取消、服务端回收站语义、错误细分仍未做；搜索仍在连接线程同步执行。
+- 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
 - Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。
 - 事件队列满时直接丢弃新事件并累计滞后计数，暂无按 topic 合并/压缩策略。

@@ -77,6 +77,7 @@ pub const METHOD_FILES_SEARCH: &str = "files.search";
 pub const METHOD_FILES_FIND: &str = "files.find";
 pub const METHOD_FILES_UPLOAD_BEGIN: &str = "files.upload.begin";
 pub const METHOD_FILES_UPLOAD_CHUNK: &str = "files.upload.chunk";
+pub const METHOD_FILES_UPLOAD_STATUS: &str = "files.upload.status";
 pub const METHOD_FILES_UPLOAD_FINISH: &str = "files.upload.finish";
 pub const METHOD_FILES_UPLOAD_CANCEL: &str = "files.upload.cancel";
 pub const METHOD_FILES_DOWNLOAD_BEGIN: &str = "files.download.begin";
@@ -537,6 +538,11 @@ pub struct UploadBeginParams {
     /// Bypass `expected_etag` and replace an existing target.
     #[serde(default)]
     pub force: bool,
+    /// Optional idempotency key: retrying begin with the same key and
+    /// parameters returns the same `upload_id` instead of starting a second
+    /// session. Use `files.upload.status` to read the current progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Result of `files.upload.begin`.
@@ -550,14 +556,20 @@ pub struct UploadBeginResult {
     pub size: Option<u64>,
 }
 
-/// Parameters of `files.upload.chunk`. Chunks must arrive in order at
+/// Parameters of `files.upload.chunk`. Chunks normally arrive in order at
 /// `offset == received` and carry at most [`MAX_FILE_CHUNK_BYTES`] raw bytes.
+/// Re-sending an already-received range whose bytes match the staged data is
+/// accepted as an idempotent no-op and returns the current `received` offset.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadChunkParams {
     pub upload_id: String,
     pub offset: u64,
     /// Standard base64 raw bytes.
     pub data: String,
+    /// Optional idempotency key: retrying a chunk with the same key and
+    /// parameters replays its cached `UploadProgress`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Result of `files.upload.chunk`.
@@ -565,6 +577,26 @@ pub struct UploadChunkParams {
 pub struct UploadProgress {
     pub upload_id: String,
     pub received: u64,
+}
+
+/// Parameters of `files.upload.status`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadStatusParams {
+    pub upload_id: String,
+}
+
+/// Result of `files.upload.status`: current progress of an open upload
+/// session, used to resume after a dropped connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadStatusResult {
+    pub upload_id: String,
+    pub workspace_id: String,
+    pub path: String,
+    /// Bytes already accepted and staged for this upload.
+    pub received: u64,
+    pub chunk_size: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 /// Parameters of `files.upload.finish`.
@@ -1607,6 +1639,7 @@ mod tests {
         assert_eq!(begin.size, None);
         assert_eq!(begin.expected_etag, None);
         assert!(!begin.force);
+        assert_eq!(begin.idempotency_key, None);
 
         let result = UploadBeginResult {
             upload_id: "upload-1".into(),
@@ -1620,6 +1653,28 @@ mod tests {
             serde_json::from_value::<UploadBeginResult>(value).unwrap(),
             result
         );
+
+        let uploaded_chunk: UploadChunkParams = serde_json::from_value(serde_json::json!({
+            "upload_id": "upload-1",
+            "offset": 0,
+            "data": encode_file_bytes(b"abc")
+        }))
+        .unwrap();
+        assert_eq!(uploaded_chunk.idempotency_key, None);
+        let status = UploadStatusResult {
+            upload_id: "upload-1".into(),
+            workspace_id: "ws-1".into(),
+            path: "blob.bin".into(),
+            received: 3,
+            chunk_size: MAX_FILE_CHUNK_BYTES as u32,
+            size: Some(10),
+        };
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            serde_json::from_value::<UploadStatusResult>(value).unwrap(),
+            status
+        );
+        assert_eq!(METHOD_FILES_UPLOAD_STATUS, "files.upload.status");
 
         let chunk_params: DownloadChunkParams = serde_json::from_value(serde_json::json!({
             "download_id": "download-1",
