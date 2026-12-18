@@ -1,35 +1,35 @@
 # CobDeck
 
-> 原生、GPU 加速的终端工作台：本地 shell，或直接 SSH 到远程 Linux 上的 AI Agent。每个会话只有一个终端状态机，AI 输出再快、窗口随便拖，也不会重复或错乱。
+简体中文 · [English](README.en.md)
 
-产品目标见 [docs/PRD.md](docs/PRD.md)，产品意图与架构取舍见 [docs/PRODUCT.md](docs/PRODUCT.md)。
+用 GPUI 打造的原生终端工作台，专为 Agent CLI 设计：一个窗口管理多个工作区，支持 Agent 状态跟踪、终端分屏、文件与 Git 管理，并可切换到 SSH 模式连接多台远程主机。
 
+本地通过 PTY 运行，远程通过 SSH 直连；文件、Git、搜索、编辑器和 Agent 检测在远程与本地保持一致，无需部署服务端。产品定位与架构取舍见 [docs/PRODUCT.md](docs/PRODUCT.md)，最初的需求梳理见 [docs/PRD.md](docs/PRD.md)（历史文档）。
 
-## 特性
+## 核心优势
 
-- **终端**：单一原生 Rust 进程，无 Node、浏览器或 WebView；每个会话只有一个 `Terminal`，UI 只渲染完整快照帧，输出与 resize 同队列，帧可丢、字节不丢。
-- **工作区**：tabs、递归分屏、窗格缩放/交换；左侧工作区与会话列表，支持分组、拖拽排序与状态灯。
-- **SSH**：本地与远程永不混用；SSH 打开远程窗口，多主机窗口默认开启，也可把主机移到新窗口而不中断会话。
-- **编辑与文件**：FILES / SEARCH / GIT 跟随工作区后端；编辑器抽屉、语法着色、自动保存、Markdown 预览、行内 diff 暂存。
-- **Agent**：按进程树归属，状态来自可热重载的 TOML 屏幕清单与 OSC 7501/133，不采集 token 或工具调用历史。
-- **外观**：默认 Dusk，内置 12 套主题；Windows 毛玻璃；中英双语。
-
-## 技术栈
-
-| 层 | 现在 |
-| --- | --- |
-| UI | gpui-fast 0.1.19（Zed GPUI fork） |
-| 终端内核 | libghostty-vt 1.0.1 |
-| PTY / SSH | portable-pty 0.9 / russh 0.64 |
-| 异步 | Tokio |
+- **轻量原生**：单一 Rust 进程，无 Node、Electron、浏览器或 WebView；GPU 加速，终端内核为 libghostty-vt。
+- **稳定的 Agent 输出**：每个会话只有一个 `Terminal`，UI 只渲染完整快照帧；输出、输入与 resize 同队列有序处理，字节不丢、不重放、不乱序，高速输出或拖动窗口时画面不重复、不错位。
+- **Agent 状态追踪**：按进程树归属识别 Agent，结合屏幕清单与 OSC 判断工作、等待确认、空闲、出错等状态并显示状态灯；内置适配 Claude Code、Codex、Gemini CLI、OpenCode、Cursor Agent、Amp 等，可注册自定义 Agent。
+- **多工作区与分屏**：tabs、递归分屏、窗格缩放与交换、侧栏分组与拖拽排序；布局与会话可随工作区恢复。FILES / GIT 中的文件可直接拖入终端，将路径插入 shell 或 Agent 输入行。
+- **多 SSH 连接**：原生 SSH / SFTP，支持多主机窗口同时连接多台远程 Linux 主机；本地与远程窗口严格分离，known_hosts 校验，凭据经 DPAPI 加密保存。
+- **文件编辑与预览**：工作区级 FILES / SEARCH / GIT；编辑器支持语法着色、自动保存、查找替换、并排 diff 编辑与暂存；Markdown 支持渲染预览（`Ctrl+Shift+V`）。
+- **外观**：默认 Dusk，内置 12 套主题；支持 Windows 毛玻璃 / Acrylic 与中英双语界面。
 
 ## 终端模型
 
-- 一个会话一个 actor 线程，只有它持有 VT 状态；UI 只接收完整快照帧，从不解析 ANSI、从不重放字节；
-- resize 和输出进入同一个有序队列：先消化已到达的输出，再 reflow，最后通知 PTY/SSH；
-- 帧发布 latest-wins，中间帧可丢，字节不丢不重放。
+- 一个会话一个 actor 线程，独占 VT 状态；UI 只消费完整快照帧，不解析 ANSI、不重放字节。
+- 输出与 resize 共用一个有序队列：先处理已到达输出，再 reflow，最后通知 PTY / SSH。
+- 帧发布 latest-wins，中间帧可丢；字节不丢、不重放。详见 [架构](docs/ARCHITECTURE.md)、[resize](docs/RESIZE.md)。
 
-详见 [架构](docs/ARCHITECTURE.md)、[resize](docs/RESIZE.md)。
+## 技术栈
+
+| 层 | 实现 |
+| --- | --- |
+| UI | gpui-kit 0.11 / gpui-fast 0.1.19（Zed GPUI fork） |
+| 终端内核 | libghostty-vt 1.0.1 |
+| PTY / SSH | portable-pty 0.9 / russh 0.64 |
+| 异步 | Tokio |
 
 ## 构建与运行
 
@@ -42,38 +42,33 @@ C:\msys64\usr\bin\pacman.exe -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-b
 .\scripts\build.ps1 -Run      # 或 scripts\dev.ps1
 ```
 
-发布 0.2.0（gpui-kit 壳）：`.\scripts\build.ps1 -Release -Package`，产物在 `target\dist\CobDeck-win64-0.2.0.zip`；平台支持矩阵、Ghostty 原生库要求与完整依赖见 [docs/BUILD.md](docs/BUILD.md)。
+发布 0.2.3：`.\scripts\build.ps1 -Release -Package`，产物为 `target\dist\CobDeck-win64-0.2.3.zip`。依赖与平台要求见 [docs/BUILD.md](docs/BUILD.md)。
 
-测试：`cargo test --workspace`（`scripts/test.ps1` 还会跑 crate 边界检查）。
-
-## 源码仓库
-
-- [GitHub 仓库](https://github.com/Jonia430/CobDeck)
-- [Gitee 仓库](https://gitee.com/jonia430/cob-deck)
-
-设置页的“检查更新”可以从 GitHub 或 Gitee 检索最新版本，并可在两种更新源之间切换。
+测试：`cargo test --workspace`；`scripts/test.ps1` 还会执行 crate 边界检查。
 
 ## 使用
 
-完整功能与快捷键见 [docs/USAGE.md](docs/USAGE.md)：`Ctrl+B c` 新建 tab，`Ctrl+B %` / `Ctrl+B "` 分屏，`Ctrl+Shift+P` 命令面板，`Ctrl+,` 设置；SSH 入口在工作区 `+` 菜单、空白处右键和命令面板。
+`Ctrl+B c` 新建 tab，`Ctrl+B %` / `Ctrl+B "` 分屏，`Ctrl+Shift+P` 命令面板，`Ctrl+,` 设置。SSH 入口位于工作区 `+` 菜单、空白处右键及命令面板。完整功能与快捷键见 [docs/USAGE.md](docs/USAGE.md)。
 
-## 当前边界
+仓库地址：[GitHub](https://github.com/Jonia430/CobDeck) · [Gitee](https://gitee.com/jonia430/cob-deck)。设置页可从两个更新源检查更新并切换。
 
-完整列表见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)：编辑器选择仍较基础；远程 tab/分屏布局和 pane 目录会恢复（目录来自周期探测，可能滞后几秒）；ProxyJump / `Match` 未支持；SSH 不支持 SSH Agent；远程删除不可恢复；SFTP 批量上传/下载入口已移除。
+## 已知边界
+
+ProxyJump、编辑器选择较基础；远程 pane 目录来自周期探测，可能滞后几秒；远程删除不可恢复。完整列表见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)。
 
 ## 路线图
 
-见 [docs/VSCODE-PARITY-TODO.md](docs/VSCODE-PARITY-TODO.md)；下一步包括编辑器选择、ProxyJump / 端口转发、持久会话（[docs/SESSION-SERVER.md](docs/SESSION-SERVER.md)）、Linux 包与自动更新。FILES 路径索引与超大仓库策略见 [docs/FILE-INDEX-PLAN.md](docs/FILE-INDEX-PLAN.md)。
+见 [docs/VSCODE-PARITY-TODO.md](docs/VSCODE-PARITY-TODO.md)，包括编辑器选择、ProxyJump / 端口转发、持久会话（[docs/SESSION-SERVER.md](docs/SESSION-SERVER.md)）、Linux 包与自动更新。
 
 ## 文档
 
 | 文档 | 内容 |
 | --- | --- |
-| [docs/USAGE.md](docs/USAGE.md) | 完整功能、快捷键与鼠标行为 |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | crate 边界、会话数据流、SSH 与线程模型 |
-| [docs/BUILD.md](docs/BUILD.md) | 依赖、脚本、测试、签名与发布 |
-| [docs/AGENT-STATUS.md](docs/AGENT-STATUS.md) | 进程归属、远程探测与状态判定 |
-| [docs/LIMITATIONS.md](docs/LIMITATIONS.md) | 已知限制与未实现项 |
+| [docs/USAGE.md](docs/USAGE.md) | 功能、快捷键与鼠标行为 |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | crate 边界、数据流与线程模型 |
+| [docs/BUILD.md](docs/BUILD.md) | 依赖、构建、测试与发布 |
+| [docs/AGENT-STATUS.md](docs/AGENT-STATUS.md) | Agent 进程归属与状态判定 |
+| [docs/LIMITATIONS.md](docs/LIMITATIONS.md) | 已知限制 |
 
 ## License
 

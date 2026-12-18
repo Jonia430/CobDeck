@@ -1,5 +1,7 @@
 # AI Agent 编程工具需求梳理
 
+> **状态说明（2026-12-18）**：本文是最初的需求梳理，保留作历史背景。文中的 Linux Server、浏览器 / 桌面壳、WebSocket + REST、xterm.js、Electron / Tauri 等方案已在重构中放弃；Agent 状态也不采集 token 消耗与工具调用历史。当前产品定位、架构决策与需求映射以 [PRODUCT.md](PRODUCT.md) 为准。
+
 ## 一、背景与约束
 
 - 参考产品：Tervia（太新，目标公司 Linux 版本较旧，可能无法运行）
