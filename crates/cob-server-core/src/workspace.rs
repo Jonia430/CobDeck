@@ -63,6 +63,14 @@ const IDEMPOTENT_METHODS: &[&str] = &[
     METHOD_FILES_COPY,
     METHOD_FILES_DELETE,
     METHOD_FILES_UPLOAD_FINISH,
+    METHOD_GIT_STAGE,
+    METHOD_GIT_UNSTAGE,
+    METHOD_GIT_DISCARD,
+    METHOD_GIT_COMMIT,
+    METHOD_GIT_PUSH,
+    METHOD_GIT_BRANCH_CREATE,
+    METHOD_GIT_BRANCH_SWITCH,
+    METHOD_GIT_BRANCH_DELETE,
 ];
 
 /// Event pushed by the core to transports for live subscribers.
@@ -1928,6 +1936,150 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(reused.code, ErrorCode::InvalidParams);
+    }
+
+    #[test]
+    fn idempotent_git_mutations_replay() {
+        use cob_server_protocol::GitCommitResult;
+
+        fn run_git(dir: &Path, args: &[&str]) -> String {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        run_git(root, &["config", "core.autocrlf", "false"]);
+        std::fs::write(root.join("tracked.txt"), "one\n").unwrap();
+        run_git(root, &["add", "tracked.txt"]);
+        run_git(root, &["commit", "-m", "initial"]);
+
+        let core = Core::new();
+        let info = core.open_workspace(&root.to_string_lossy()).unwrap();
+
+        std::fs::write(root.join("tracked.txt"), "one\ntwo\n").unwrap();
+        let stage_params = serde_json::json!({
+            "workspace_id": info.id,
+            "paths": ["tracked.txt"],
+            "idempotency_key": "stage-1"
+        });
+        let staged: OperationResult =
+            serde_json::from_value(core.call(METHOD_GIT_STAGE, &stage_params).unwrap()).unwrap();
+        assert!(staged.ok);
+        assert_eq!(run_git(root, &["show", ":tracked.txt"]), "one\ntwo");
+
+        // Replaying the stage call does not stage a later worktree edit.
+        std::fs::write(root.join("tracked.txt"), "one\nthree\n").unwrap();
+        let replay: OperationResult =
+            serde_json::from_value(core.call(METHOD_GIT_STAGE, &stage_params).unwrap()).unwrap();
+        assert_eq!(replay, staged);
+        assert_eq!(run_git(root, &["show", ":tracked.txt"]), "one\ntwo");
+
+        // The same key with different parameters is rejected.
+        let mismatch = core
+            .call(
+                METHOD_GIT_STAGE,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "all": true,
+                    "idempotency_key": "stage-1"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(mismatch.code, ErrorCode::InvalidParams);
+
+        // Replaying a commit returns the cached hash and creates no new commit.
+        let commit_params = serde_json::json!({
+            "workspace_id": info.id,
+            "message": "second",
+            "idempotency_key": "commit-1"
+        });
+        let commit: GitCommitResult =
+            serde_json::from_value(core.call(METHOD_GIT_COMMIT, &commit_params).unwrap()).unwrap();
+        let replay_commit: GitCommitResult =
+            serde_json::from_value(core.call(METHOD_GIT_COMMIT, &commit_params).unwrap()).unwrap();
+        assert_eq!(replay_commit, commit);
+        assert_eq!(run_git(root, &["rev-list", "--count", "HEAD"]), "2");
+
+        // Branch creation replays its cached success for the same key.
+        let initial_branch = run_git(root, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        let branch_params = serde_json::json!({
+            "workspace_id": info.id,
+            "name": "feature",
+            "idempotency_key": "branch-1"
+        });
+        let created: OperationResult =
+            serde_json::from_value(core.call(METHOD_GIT_BRANCH_CREATE, &branch_params).unwrap())
+                .unwrap();
+        assert!(created.ok);
+        let replay_branch: OperationResult =
+            serde_json::from_value(core.call(METHOD_GIT_BRANCH_CREATE, &branch_params).unwrap())
+                .unwrap();
+        assert_eq!(replay_branch, created);
+        let switched: OperationResult = serde_json::from_value(
+            core.call(
+                METHOD_GIT_BRANCH_SWITCH,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "name": initial_branch
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(switched.ok);
+
+        // A failed branch creation is not cached: retrying the same key after
+        // the branch is deleted succeeds.
+        let retry_params = serde_json::json!({
+            "workspace_id": info.id,
+            "name": "feature",
+            "idempotency_key": "branch-2"
+        });
+        assert_eq!(
+            core.call(METHOD_GIT_BRANCH_CREATE, &retry_params)
+                .unwrap_err()
+                .code,
+            ErrorCode::AlreadyExists
+        );
+        let deleted: OperationResult = serde_json::from_value(
+            core.call(
+                METHOD_GIT_BRANCH_DELETE,
+                &serde_json::json!({ "workspace_id": info.id, "name": "feature" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(deleted.ok);
+        let recreated: OperationResult =
+            serde_json::from_value(core.call(METHOD_GIT_BRANCH_CREATE, &retry_params).unwrap())
+                .unwrap();
+        assert!(recreated.ok);
+
+        // Invalid keys are rejected for Git writes before dispatch.
+        let bad_key = core
+            .call(
+                METHOD_GIT_PUSH,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "idempotency_key": ""
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(bad_key.code, ErrorCode::InvalidParams);
     }
 
     #[test]

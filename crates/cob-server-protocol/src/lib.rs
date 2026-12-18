@@ -998,6 +998,9 @@ pub struct GitPathsParams {
     pub paths: Vec<String>,
     #[serde(default)]
     pub all: bool,
+    /// Optional idempotency key for safe retries of this mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Parameters of `git.discard`.
@@ -1010,6 +1013,9 @@ pub struct GitDiscardParams {
     /// working-tree changes.
     #[serde(default)]
     pub staged: bool,
+    /// Optional idempotency key for safe retries of this mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Parameters of `git.commit`.
@@ -1027,6 +1033,9 @@ pub struct GitCommitParams {
     pub no_verify: bool,
     #[serde(default)]
     pub allow_empty: bool,
+    /// Optional idempotency key for safe retries of this mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Result of `git.commit` with the new commit hash.
@@ -1040,6 +1049,9 @@ pub struct GitCommitResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitPushParams {
     pub workspace_id: String,
+    /// Optional idempotency key for safe retries of this mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Parameters of `git.branch.create` and `git.branch.switch`.
@@ -1048,6 +1060,9 @@ pub struct GitPushParams {
 pub struct GitBranchParams {
     pub workspace_id: String,
     pub name: String,
+    /// Optional idempotency key for safe retries of this mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Parameters of `git.branch.delete`.
@@ -1057,6 +1072,9 @@ pub struct GitBranchDeleteParams {
     pub name: String,
     #[serde(default)]
     pub force: bool,
+    /// Optional idempotency key for safe retries of this mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// Parameters of `events.subscribe`. Repeating a subscription for the same
@@ -1520,6 +1538,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"workspace_id": "ws-1"})).unwrap();
         assert!(stage.paths.is_empty());
         assert!(!stage.all);
+        assert_eq!(stage.idempotency_key, None);
 
         let delete: GitBranchDeleteParams = serde_json::from_value(serde_json::json!({
             "workspace_id": "ws-1",
@@ -1527,6 +1546,7 @@ mod tests {
         }))
         .unwrap();
         assert!(!delete.force);
+        assert_eq!(delete.idempotency_key, None);
 
         let commit: GitCommitParams = serde_json::from_value(serde_json::json!({
             "workspace_id": "ws-1",
@@ -1535,6 +1555,24 @@ mod tests {
         .unwrap();
         assert!(!commit.amend && !commit.all && !commit.sign_off);
         assert!(!commit.no_verify && !commit.allow_empty);
+        assert_eq!(commit.idempotency_key, None);
+
+        let push: GitPushParams = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws-1"
+        }))
+        .unwrap();
+        assert_eq!(push.idempotency_key, None);
+        let branch: GitBranchParams = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws-1",
+            "name": "main"
+        }))
+        .unwrap();
+        assert_eq!(branch.idempotency_key, None);
+        let discard: GitDiscardParams = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws-1"
+        }))
+        .unwrap();
+        assert_eq!(discard.idempotency_key, None);
 
         let diff: GitDiffParams = serde_json::from_value(serde_json::json!({
             "workspace_id": "ws-1",

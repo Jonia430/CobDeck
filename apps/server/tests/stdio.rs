@@ -704,6 +704,7 @@ async fn workspace_files_git_and_events_over_stdio() {
             METHOD_GIT_PUSH,
             &GitPushParams {
                 workspace_id: "missing-workspace".into(),
+                idempotency_key: None,
             },
         )
         .await;
@@ -916,6 +917,7 @@ async fn files_search_and_git_mutations_over_stdio() {
                 workspace_id: info.id.clone(),
                 paths: Vec::new(),
                 all: true,
+                idempotency_key: None,
             },
         )
         .await
@@ -950,6 +952,7 @@ async fn files_search_and_git_mutations_over_stdio() {
                 workspace_id: info.id.clone(),
                 paths: vec!["note.txt".into()],
                 all: false,
+                idempotency_key: None,
             },
         )
         .await
@@ -982,6 +985,7 @@ async fn files_search_and_git_mutations_over_stdio() {
                 sign_off: false,
                 no_verify: false,
                 allow_empty: false,
+                idempotency_key: None,
             },
         )
         .await;
@@ -990,23 +994,27 @@ async fn files_search_and_git_mutations_over_stdio() {
         other => panic!("expected invalid_params, got {other:?}"),
     }
 
+    let commit_params = GitCommitParams {
+        workspace_id: info.id.clone(),
+        message: "update readme".into(),
+        amend: false,
+        all: false,
+        sign_off: false,
+        no_verify: false,
+        allow_empty: false,
+        idempotency_key: Some("commit-1".into()),
+    };
     let commit: GitCommitResult = client
-        .request_typed(
-            METHOD_GIT_COMMIT,
-            &GitCommitParams {
-                workspace_id: info.id.clone(),
-                message: "update readme".into(),
-                amend: false,
-                all: false,
-                sign_off: false,
-                no_verify: false,
-                allow_empty: false,
-            },
-        )
+        .request_typed(METHOD_GIT_COMMIT, &commit_params)
         .await
         .unwrap();
     assert_eq!(commit.workspace_id, info.id);
     assert!(!commit.hash.is_empty());
+    let replay: GitCommitResult = client
+        .request_typed(METHOD_GIT_COMMIT, &commit_params)
+        .await
+        .unwrap();
+    assert_eq!(replay, commit);
     let log_result: cob_server_protocol::GitLogResult = client
         .request_typed(
             METHOD_GIT_LOG,
@@ -1017,6 +1025,7 @@ async fn files_search_and_git_mutations_over_stdio() {
         )
         .await
         .unwrap();
+    assert_eq!(log_result.commits.len(), 2);
     assert_eq!(log_result.commits[0].subject, "update readme");
 
     let discarded: cob_server_protocol::OperationResult = client
@@ -1026,6 +1035,7 @@ async fn files_search_and_git_mutations_over_stdio() {
                 workspace_id: info.id.clone(),
                 paths: vec!["note.txt".into()],
                 staged: false,
+                idempotency_key: None,
             },
         )
         .await
@@ -1034,17 +1044,21 @@ async fn files_search_and_git_mutations_over_stdio() {
     assert!(!workspace.join("note.txt").exists());
 
     let initial_branch = status.branch.clone();
+    let branch_params = GitBranchParams {
+        workspace_id: info.id.clone(),
+        name: "feature".into(),
+        idempotency_key: Some("branch-1".into()),
+    };
     let created: cob_server_protocol::OperationResult = client
-        .request_typed(
-            METHOD_GIT_BRANCH_CREATE,
-            &GitBranchParams {
-                workspace_id: info.id.clone(),
-                name: "feature".into(),
-            },
-        )
+        .request_typed(METHOD_GIT_BRANCH_CREATE, &branch_params)
         .await
         .unwrap();
     assert!(created.ok);
+    let replay_branch: cob_server_protocol::OperationResult = client
+        .request_typed(METHOD_GIT_BRANCH_CREATE, &branch_params)
+        .await
+        .unwrap();
+    assert_eq!(replay_branch, created);
     let status: cob_server_protocol::GitStatusResult = client
         .request_typed(
             METHOD_GIT_STATUS,
@@ -1062,6 +1076,7 @@ async fn files_search_and_git_mutations_over_stdio() {
             &GitBranchParams {
                 workspace_id: info.id.clone(),
                 name: initial_branch.clone(),
+                idempotency_key: None,
             },
         )
         .await
@@ -1074,6 +1089,7 @@ async fn files_search_and_git_mutations_over_stdio() {
                 workspace_id: info.id.clone(),
                 name: "feature".into(),
                 force: false,
+                idempotency_key: None,
             },
         )
         .await
@@ -1086,6 +1102,7 @@ async fn files_search_and_git_mutations_over_stdio() {
             &GitBranchParams {
                 workspace_id: info.id.clone(),
                 name: initial_branch,
+                idempotency_key: None,
             },
         )
         .await;

@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前九个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载 → 文件写操作幂等键 → 有界事件队列/按 topic 取消订阅/重复 Git 事件抑制）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20、§21、§22）。
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前十个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载 → 文件写操作幂等键 → 有界事件队列/按 topic 取消订阅/重复 Git 事件抑制 → Git 写操作幂等键）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20、§21、§22、§23）。
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -693,8 +693,38 @@ Desktop (cobdeck)
 
 ### 22.3 M1 尚未完成
 
+> Git 写操作幂等键已在 §23 第十阶段完成。
+
 - 事件队列满时目前直接丢弃新事件并累计滞后计数，暂无按 topic 合并/压缩策略（例如连续 `files.changed` 合并）；`events.lagged` 仅提示需重同步，不会自动重放日志。
 - 幂等键目前只覆盖 Files 写操作与 `upload.finish`；`upload.begin/chunk`、Git 写操作尚无幂等 key；整段上传网络重试仍需要客户端复用同一 `upload_id` 或自行恢复 offset。
 - 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
 - Files：长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消；上传会话尚无进度事件。
 - Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。
+
+
+## 23. M1 第十阶段落地记录（2026-12-18）
+
+范围：把第八阶段的幂等键机制扩展到 Git 写操作，避免请求成功但响应丢失后重试导致重复提交、重复建分支或切错分支；仍不包含桌面端 Backend 切换和打包内置 server。
+
+### 23.1 新增与调整
+
+- **`cob-server-protocol`**：
+  - `GitPathsParams`（`git.stage`/`git.unstage`）、`GitDiscardParams`、`GitCommitParams`、`GitPushParams`、`GitBranchParams`（`git.branch.create`/`switch`）、`GitBranchDeleteParams` 新增可选 `idempotency_key` 字段（`#[serde(default, skip_serializing_if = "Option::is_none")]`）。
+- **`cob-server-core`**：
+  - `IDEMPOTENT_METHODS` 扩展到 `git.stage`、`git.unstage`、`git.discard`、`git.commit`、`git.push`、`git.branch.create`、`git.branch.switch`、`git.branch.delete`，复用现有 `(method, key)` 结果缓存、参数指纹校验与失败不缓存语义：同 key 同参数重放成功结果（提交返回原 hash、分支创建不再报 `already_exists`），同 key 不同参数返回 `invalid_params`。
+  - 幂等键校验（字符串、1–200 字节、无控制字符）在 Git 写操作分发前同样生效。
+- **测试**：`cob-server-protocol` 13 个（新增 Git 参数 `idempotency_key` 默认值断言）、`cob-server-core` 28 个（新增 `git.stage`/`git.commit`/`git.branch.create` 重放、不同参数冲突、失败不缓存后可重试、Git 写非法 key 拒绝）、`cobdeck-server` stdio 10 个（既有 Git 写操作用例新增提交与建分支的跨 stdio 重放断言）。
+
+### 23.2 测试
+
+- `cargo test -p cob-server-protocol -p cob-server-core`、`cargo test -p cobdeck-server` 通过；`cargo fmt` 与 `scripts/check-layers.ps1` 通过。
+- 与第五阶段相同，`git.push` 成功路径依赖远端仓库，当前沙箱下 MSYS Git 的 `sh.exe` 不可用，未覆盖真实 push 重放；仅验证其键校验与错误分类。
+
+### 23.3 M1 尚未完成
+
+- 幂等缓存仅保存在进程内，server 重启后不保留；key 命名空间是 `(method, key)` 全局表，跨 workspace 复用同一 key 且参数不同会返回 `invalid_params`，客户端应生成全局唯一 key。
+- `files.upload.begin/chunk` 仍无幂等 key；整段上传网络重试仍需要客户端复用同一 `upload_id` 或自行恢复 offset。
+- 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
+- Files：长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消；上传会话尚无进度事件。
+- Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。
+- 事件队列满时直接丢弃新事件并累计滞后计数，暂无按 topic 合并/压缩策略。

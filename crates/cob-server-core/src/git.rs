@@ -816,6 +816,7 @@ mod tests {
             workspace_id: "ws-1".into(),
             paths: paths.iter().map(|path| path.to_string()).collect(),
             all,
+            idempotency_key: None,
         };
 
         std::fs::write(path.join("tracked.txt"), "one\ntwo\n").unwrap();
@@ -847,6 +848,7 @@ mod tests {
                 workspace_id: "ws-1".into(),
                 paths: vec!["tracked.txt".into()],
                 staged: true,
+                idempotency_key: None,
             },
         )
         .unwrap();
@@ -865,6 +867,7 @@ mod tests {
                 workspace_id: "ws-1".into(),
                 paths: vec!["new.txt".into()],
                 staged: false,
+                idempotency_key: None,
             },
         )
         .unwrap();
@@ -883,6 +886,7 @@ mod tests {
                 sign_off: false,
                 no_verify: false,
                 allow_empty: false,
+                idempotency_key: None,
             },
         )
         .unwrap_err();
@@ -899,6 +903,7 @@ mod tests {
                 sign_off: false,
                 no_verify: false,
                 allow_empty: false,
+                idempotency_key: None,
             },
         )
         .unwrap();
@@ -922,6 +927,7 @@ mod tests {
             GitBranchParams {
                 workspace_id: "ws-1".into(),
                 name: "feature".into(),
+                idempotency_key: None,
             },
         )
         .unwrap();
@@ -932,6 +938,7 @@ mod tests {
             GitBranchParams {
                 workspace_id: "ws-1".into(),
                 name: initial_branch.clone(),
+                idempotency_key: None,
             },
         )
         .unwrap();
@@ -941,6 +948,7 @@ mod tests {
                 workspace_id: "ws-1".into(),
                 name: "feature".into(),
                 force: false,
+                idempotency_key: None,
             },
         )
         .unwrap();
@@ -950,6 +958,7 @@ mod tests {
             GitBranchParams {
                 workspace_id: "ws-1".into(),
                 name: initial_branch,
+                idempotency_key: None,
             },
         )
         .unwrap_err();
@@ -963,6 +972,7 @@ mod tests {
             GitBranchParams {
                 workspace_id: "ws-1".into(),
                 name: "no-such-branch".into(),
+                idempotency_key: None,
             },
         )
         .unwrap_err();
