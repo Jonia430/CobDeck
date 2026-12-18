@@ -295,6 +295,24 @@ impl Backend {
         }
     }
 
+    /// Whether an entry exists, without requiring metadata for a missing
+    /// destination. Copy naming probes an absent candidate and only needs to
+    /// distinguish it from an existing entry.
+    pub(crate) fn exists(&self, path: &str) -> FsReply<bool> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(match fs.stat(path) {
+                Ok(_) => Ok(true),
+                Err(FsError::NotFound(_)) => Ok(false),
+                Err(error) => Err(error),
+            }),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move { fs.exists(&path).await.map_err(map_remote_error) })
+            }
+        }
+    }
+
     /// File-name matches for the SEARCH panel. The remote backend compiles the
     /// same `find` pipeline the command palette uses.
     pub(crate) fn find_names(
@@ -939,6 +957,27 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
 
         std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn exists_distinguishes_present_and_missing_local_entries() {
+        let root = temp_dir("exists");
+        std::fs::write(root.join("present.txt"), "present\n").unwrap();
+        let backend = Backend::local(&root).unwrap();
+
+        let present = match backend.exists("present.txt") {
+            FsReply::Ready(result) => result.unwrap(),
+            FsReply::Pending(_) => panic!("a local existence check must complete synchronously"),
+        };
+        let missing = match backend.exists("missing.txt") {
+            FsReply::Ready(result) => result.unwrap(),
+            FsReply::Pending(_) => panic!("a local existence check must complete synchronously"),
+        };
+        assert!(present);
+        assert!(!missing);
+
+        std::fs::remove_file(root.join("present.txt")).unwrap();
         std::fs::remove_dir(root).unwrap();
     }
 

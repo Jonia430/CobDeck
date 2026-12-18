@@ -599,7 +599,17 @@ impl RemoteFs {
     pub async fn stat(&self, relative: &str) -> Result<RemoteStat, RemoteFsError> {
         let (path, abs) = self.resolve_read(relative).await?;
         let sftp = self.sftp().await?;
-        let metadata = sftp.symlink_metadata(&abs).await?;
+        let metadata = sftp
+            .symlink_metadata(&abs)
+            .await
+            .map_err(|error| match error {
+                russh_sftp::client::error::Error::Status(status)
+                    if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
+                {
+                    RemoteFsError::NotFound(path.clone())
+                }
+                error => RemoteFsError::Sftp(error.to_string()),
+            })?;
         let file_type = metadata.file_type();
         let kind = match file_type {
             FileType::Dir => RemoteKind::Dir,

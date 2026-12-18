@@ -587,6 +587,8 @@ async fn sftp_list_read_write_rename_delete() {
 
     let file = fs.read_file("hello.txt").await.expect("read");
     assert_eq!(file.text, "hello remote\n");
+    assert!(fs.exists("hello.txt").await.expect("existing entry"));
+    assert!(!fs.exists("missing.txt").await.expect("missing entry"));
 
     fs.write_file("new.txt", b"new content\n")
         .await

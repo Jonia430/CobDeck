@@ -3443,6 +3443,34 @@ fn file_location_directory(root: &Path, path: &str, is_dir: bool) -> PathBuf {
     root.join(file_paste_dir(path, is_dir))
 }
 
+/// Directories whose listings are needed to reveal a newly created file,
+/// ordered parent before child. The starting directory is always included
+/// because creating the file invalidated its cached listing.
+fn dirs_to_reveal_file(start_dir: &str, file_path: &str) -> Vec<String> {
+    let mut directories = vec![start_dir.to_string()];
+    let parent = parent_of(file_path);
+    let remainder = if start_dir.is_empty() {
+        parent
+    } else {
+        let Some(rest) = parent.strip_prefix(start_dir) else {
+            return directories;
+        };
+        rest.strip_prefix('/').unwrap_or("")
+    };
+    let mut current = start_dir.to_string();
+    for component in remainder
+        .split('/')
+        .filter(|component| !component.is_empty())
+    {
+        if !current.is_empty() {
+            current.push('/');
+        }
+        current.push_str(component);
+        directories.push(current.clone());
+    }
+    directories
+}
+
 #[cfg(test)]
 mod file_shortcut_tests {
     use std::path::{Path, PathBuf};
@@ -3452,8 +3480,8 @@ mod file_shortcut_tests {
     use gpui_kit::TestAppContext;
 
     use super::{
-        FileRowActivation, FileSelection, FileTree, FileTreeRow, file_location_directory,
-        file_paste_dir, normalized_file_paths,
+        FileRowActivation, FileSelection, FileTree, FileTreeRow, dirs_to_reveal_file,
+        file_location_directory, file_paste_dir, normalized_file_paths,
     };
 
     fn row(path: &str, is_dir: bool) -> FileTreeRow {
@@ -3481,6 +3509,18 @@ mod file_shortcut_tests {
             size: None,
             mtime: None,
             has_children: true,
+        }
+    }
+
+    fn file_entry(path: &str) -> Entry {
+        Entry {
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            path: path.to_string(),
+            abs_path: PathBuf::from(path),
+            kind: EntryKind::File,
+            size: Some(0),
+            mtime: None,
+            has_children: false,
         }
     }
 
@@ -3533,6 +3573,46 @@ mod file_shortcut_tests {
             root.join("src")
         );
         assert_eq!(file_location_directory(root, "src", true), root.join("src"));
+    }
+
+    #[test]
+    fn reveal_directories_follow_the_created_file_path() {
+        assert_eq!(dirs_to_reveal_file("", "notes.txt"), vec![String::new()]);
+        assert_eq!(
+            dirs_to_reveal_file("src", "src/main.rs"),
+            vec!["src".to_string()]
+        );
+        assert_eq!(
+            dirs_to_reveal_file("src", "src/components/button.rs"),
+            vec!["src".to_string(), "src/components".to_string()]
+        );
+        assert_eq!(
+            dirs_to_reveal_file("", "a/b/c.txt"),
+            vec![String::new(), "a".to_string(), "a/b".to_string()]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn revealing_a_created_file_expands_ancestors_and_selects_it(cx: &mut TestAppContext) {
+        let mut tree = cx.update(|cx| {
+            gpui_kit::init(cx);
+            FileTree::new(cx, "root".into(), "/workspace", false)
+        });
+        tree.insert_children("", vec![dir_entry("src")]);
+        tree.insert_children("src", vec![dir_entry("src/nested")]);
+        tree.insert_children("src/nested", vec![file_entry("src/nested/new.txt")]);
+        tree.expanded.clear();
+        tree.rebuild_rows();
+
+        assert!(tree.reveal_file("src/nested/new.txt"));
+        assert!(tree.expanded.contains(""));
+        assert!(tree.expanded.contains("src"));
+        assert!(tree.expanded.contains("src/nested"));
+        assert_eq!(
+            tree.selected_paths(),
+            vec!["src/nested/new.txt".to_string()]
+        );
+        assert_eq!(tree.active_path(), Some("src/nested/new.txt"));
     }
 
     #[test]
@@ -4188,6 +4268,36 @@ impl FileTree {
         self.rebuild_rows();
     }
 
+    fn expand_ancestors(&mut self, file_path: &str) {
+        self.expanded.insert(String::new());
+        let mut directory = String::new();
+        for component in parent_of(file_path)
+            .split('/')
+            .filter(|component| !component.is_empty())
+        {
+            if !directory.is_empty() {
+                directory.push('/');
+            }
+            directory.push_str(component);
+            self.expanded.insert(directory.clone());
+        }
+    }
+
+    /// Expand every ancestor, select the file once it is visible, and scroll
+    /// it into view. Returns false when the row is unavailable, such as for a
+    /// hidden file while dotfiles are disabled.
+    fn reveal_file(&mut self, file_path: &str) -> bool {
+        self.expand_ancestors(file_path);
+        self.rebuild_rows();
+        let Some(index) = self.row_index(file_path) else {
+            return false;
+        };
+        self.selection.select_only(file_path);
+        self.scroll_handle
+            .scroll_to_item(index, gpui_kit::ScrollStrategy::Nearest);
+        true
+    }
+
     fn toggle_directory(&mut self, path: &str) -> Option<bool> {
         if !path.is_empty() && !self.dirs.contains(path) {
             return None;
@@ -4747,9 +4857,9 @@ async fn unique_copy_destination(
         } else {
             join_rel(dir, &copy_name(name, attempt - 1))
         };
-        match backend.stat(&candidate).resolve().await {
-            Ok(_) => continue,
-            Err(FsError::NotFound(_)) => return Ok(candidate),
+        match backend.exists(&candidate).resolve().await {
+            Ok(false) => return Ok(candidate),
+            Ok(true) => continue,
             Err(error) => return Err(error),
         }
     }
@@ -12246,6 +12356,67 @@ impl DeckApp {
         self.load_children(ws_id.to_string(), dir.to_string(), window, cx);
     }
 
+    /// Refresh the directory containing a newly created file, load any
+    /// intermediate directories from a sub-path, then reveal and open it.
+    fn reload_dir_and_reveal_file(
+        &mut self,
+        ws_id: &str,
+        dir: &str,
+        file_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.workspace_backend(ws_id) else {
+            return;
+        };
+        if let Some(space) = self.spaces.get_mut(ws_id) {
+            space.files.clear_children(dir);
+            space.files.expand_ancestors(file_path);
+        }
+        let directories = dirs_to_reveal_file(dir, file_path);
+        let host_generation = self.host_generation;
+        let show_hidden_files = cx.global::<Prefs>().show_hidden_files;
+        let ws_id = ws_id.to_string();
+        let file_path = file_path.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut listings = Vec::with_capacity(directories.len());
+            let mut list_error = None;
+            for directory in directories {
+                match backend.list(&directory, show_hidden_files).resolve().await {
+                    Ok(listing) => listings.push((directory, listing.entries)),
+                    Err(error) if list_error.is_none() => {
+                        list_error = Some((directory, error));
+                    }
+                    Err(_) => {}
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                if let Some(space) = this.spaces.get_mut(&ws_id) {
+                    for (directory, entries) in listings {
+                        space.files.insert_children(&directory, entries);
+                    }
+                    space.files.reveal_file(&file_path);
+                }
+                this.refresh_tool_panels(cx);
+                if let Some((directory, error)) = list_error {
+                    window.push_notification(
+                        Notification::error(tr_args(
+                            "无法列出 {path}：{error}",
+                            &[("path", directory), ("error", error.to_string())],
+                        )),
+                        cx,
+                    );
+                }
+                this.open_file(&ws_id, &file_path, window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn workspace_backend(&self, ws_id: &str) -> Option<Backend> {
         self.spaces.get(ws_id).and_then(Space::backend).cloned()
     }
@@ -13065,7 +13236,11 @@ impl DeckApp {
                                 ),
                             },
                         );
-                        this.reload_dir(&ws, &reload, window, cx);
+                        if is_dir {
+                            this.reload_dir(&ws, &reload, window, cx);
+                        } else {
+                            this.reload_dir_and_reveal_file(&ws, &reload, &path, window, cx);
+                        }
                         this.refresh_git(cx);
                         cx.notify();
                     }
