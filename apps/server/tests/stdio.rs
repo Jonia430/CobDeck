@@ -10,15 +10,17 @@ use cob_server_protocol::{
     DeleteFileParams, ErrorCode, EventsSinceParams, EventsSinceResult, FilePathParams,
     FilesChangedPayload, FilesFindParams, FilesFindResult, FilesSearchParams, FilesSearchResult,
     GitBranchDeleteParams, GitBranchParams, GitCommitParams, GitCommitResult, GitDiscardParams,
-    GitPathsParams, ListFilesParams, METHOD_FILES_COPY, METHOD_FILES_CREATE, METHOD_FILES_DELETE,
-    METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_RENAME,
+    GitPathsParams, GitPushParams, GitShowParams, GitShowResult, ListFilesParams,
+    METHOD_FILES_COPY, METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_FIND,
+    METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME,
     METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE,
     METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT,
-    METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_STAGE, METHOD_GIT_STATUS,
-    METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
-    OpenWorkspaceParams, PROTOCOL_VERSION, PlatformInfo, SearchOptionsParams, ServerInfo,
-    ServerMessage, TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED, TransferFileParams, WorkspaceInfo,
-    WriteFileParams, decode, encode,
+    METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW,
+    METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE,
+    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, PROTOCOL_VERSION,
+    PlatformInfo, SearchOptionsParams, ServerInfo, ServerMessage, TOPIC_FILES_CHANGED,
+    TOPIC_GIT_CHANGED, TransferFileParams, WorkspaceInfo, WriteFileParams, decode,
+    decode_file_bytes, encode,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -404,6 +406,19 @@ async fn workspace_files_git_and_events_over_stdio() {
     assert_eq!(read.text, "hello\n");
     let first_etag = read.etag.clone();
 
+    let raw: cob_server_protocol::FileBytes = client
+        .request_typed(
+            METHOD_FILES_READ_BYTES,
+            &FilePathParams {
+                workspace_id: info.id.clone(),
+                path: "readme.txt".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(raw.etag, first_etag);
+    assert_eq!(decode_file_bytes(&raw.data).unwrap(), b"hello\n");
+
     let received = client.event_receiver().await;
     let subscribed = client
         .subscribe_events_topics(&info.id, vec![TOPIC_FILES_CHANGED.to_string()])
@@ -516,6 +531,7 @@ async fn workspace_files_git_and_events_over_stdio() {
             &cob_server_protocol::GitDiffParams {
                 workspace_id: info.id.clone(),
                 path: "readme.txt".into(),
+                orig_path: None,
                 staged: false,
             },
         )
@@ -534,6 +550,34 @@ async fn workspace_files_git_and_events_over_stdio() {
         .await
         .unwrap();
     assert_eq!(log_result.commits[0].subject, "initial");
+
+    let shown: GitShowResult = client
+        .request_typed(
+            METHOD_GIT_SHOW,
+            &GitShowParams {
+                workspace_id: info.id.clone(),
+                revision: log_result.commits[0].hash.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(shown.hash.starts_with(&log_result.commits[0].hash));
+    assert!(shown.message.contains("initial"));
+    assert!(shown.patch.contains("readme.txt"));
+    assert!(!shown.truncated);
+
+    let push_missing = client
+        .request_typed::<_, cob_server_protocol::OperationResult>(
+            METHOD_GIT_PUSH,
+            &GitPushParams {
+                workspace_id: "missing-workspace".into(),
+            },
+        )
+        .await;
+    match push_missing {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::NotFound),
+        other => panic!("expected not_found, got {other:?}"),
+    }
 
     let branches: cob_server_protocol::GitBranchesResult = client
         .request_typed(

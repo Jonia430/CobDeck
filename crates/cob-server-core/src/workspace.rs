@@ -17,15 +17,16 @@ use cob_server_protocol::{
     EventsSinceParams, EventsSinceResult, FilePathParams as FilePathParamsAlias,
     FilesChangedPayload, FilesFindParams, FilesSearchParams, GitBranchDeleteParams,
     GitBranchParams, GitBranchesParams, GitChangedPayload, GitCommitParams, GitDiffParams,
-    GitDiscardParams, GitLogParams, GitPathsParams, GitStatusParams, ListFilesParams,
-    ListWorkspacesResult, METHOD_EVENTS_SINCE, METHOD_FILES_COPY, METHOD_FILES_CREATE,
-    METHOD_FILES_DELETE, METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ,
-    METHOD_FILES_RENAME, METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_WRITE,
-    METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH,
-    METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG,
-    METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE,
-    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, ProtocolError,
-    TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED, TransferFileParams, WorkspaceInfo, WriteFileParams,
+    GitDiscardParams, GitLogParams, GitPathsParams, GitPushParams, GitShowParams, GitStatusParams,
+    ListFilesParams, ListWorkspacesResult, METHOD_EVENTS_SINCE, METHOD_FILES_COPY,
+    METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_FIND, METHOD_FILES_LIST,
+    METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_SEARCH,
+    METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE,
+    METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
+    METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE,
+    METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
+    METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, ProtocolError, TOPIC_FILES_CHANGED,
+    TOPIC_GIT_CHANGED, TransferFileParams, WorkspaceInfo, WriteFileParams,
 };
 use notify::{RecursiveMode, Watcher};
 use serde::Serialize;
@@ -280,6 +281,13 @@ impl Core {
                 })?;
                 to_value(&result)
             }
+            METHOD_FILES_READ_BYTES => {
+                let params: FilePathParamsAlias = parse_params(params)?;
+                let result = self.with_workspace(&params.workspace_id, |workspace| {
+                    files::read_bytes(&workspace.id, &workspace.fs, &params.path)
+                })?;
+                to_value(&result)
+            }
             METHOD_FILES_WRITE => {
                 let params: WriteFileParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
@@ -369,6 +377,19 @@ impl Core {
                 })?;
                 to_value(&result)
             }
+            METHOD_GIT_SHOW => {
+                let params: GitShowParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_workspace(&workspace_id, |workspace| {
+                    git::show(
+                        &workspace.id,
+                        &workspace.root,
+                        workspace.state.generation(),
+                        params,
+                    )
+                })?;
+                to_value(&result)
+            }
             METHOD_GIT_BRANCHES => {
                 let params: GitBranchesParams = parse_params(params)?;
                 let result = self.with_workspace(&params.workspace_id, |workspace| {
@@ -405,6 +426,14 @@ impl Core {
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_git_write(&workspace_id, |workspace| {
                     git::commit(&workspace.id, &workspace.root, params)
+                })?;
+                to_value(&result)
+            }
+            METHOD_GIT_PUSH => {
+                let params: GitPushParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_git_write(&workspace_id, |workspace| {
+                    git::push(&workspace.root, params)
                 })?;
                 to_value(&result)
             }

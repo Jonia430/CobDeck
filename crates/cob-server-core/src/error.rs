@@ -142,6 +142,22 @@ fn classify_git_message(message: &str) -> Option<ErrorCode> {
     if lower.contains("already exists") || lower.contains("already been created") {
         return Some(ErrorCode::AlreadyExists);
     }
+    if lower.contains("permission denied") || lower.contains("authentication failed") {
+        return Some(ErrorCode::PermissionDenied);
+    }
+    if lower.contains("no upstream branch")
+        || lower.contains("has no upstream branch")
+        || lower.contains("no configured push destination")
+    {
+        return Some(ErrorCode::InvalidParams);
+    }
+    if lower.contains("non-fast-forward")
+        || lower.contains("fetch first")
+        || lower.contains("failed to push some refs")
+        || lower.contains("rejected")
+    {
+        return Some(ErrorCode::Conflict);
+    }
     if lower.contains("nothing to commit")
         || lower.contains("nothing added to commit")
         || lower.contains("no changes added to commit")

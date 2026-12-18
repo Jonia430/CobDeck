@@ -184,6 +184,16 @@ pub struct FileContent {
     pub eol: LineEnding,
 }
 
+/// Raw file bytes plus the same revision metadata [`FileContent`] reports.
+#[derive(Clone, Debug)]
+pub struct FileBytes {
+    pub path: String,
+    pub bytes: Vec<u8>,
+    pub etag: String,
+    pub mtime: u64,
+    pub size: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct WriteResult {
     pub etag: String,
@@ -505,6 +515,32 @@ impl LocalFs {
         let mut bytes = Vec::new();
         File::open(&abs)?.read_to_end(&mut bytes)?;
         Ok(bytes)
+    }
+
+    /// Read raw file bytes together with the same etag and metadata that
+    /// [`Self::read_file`] reports. Follows the same containment and size
+    /// rules as [`Self::read_bytes`].
+    pub fn read_bytes_meta(&self, relative: &str) -> Result<FileBytes, FsError> {
+        let (path, abs) = self.resolve_read(relative)?;
+        let metadata = fs::metadata(&abs)?;
+        if metadata.is_dir() {
+            return Err(FsError::IsDirectory(path));
+        }
+        if metadata.len() > READ_LIMIT {
+            return Err(FsError::TooLarge(path));
+        }
+        let mut bytes = Vec::new();
+        File::open(&abs)?.read_to_end(&mut bytes)?;
+        let etag = make_etag(&metadata, &bytes);
+        let mtime = metadata.modified().ok().and_then(to_secs).unwrap_or(0);
+        let size = metadata.len();
+        Ok(FileBytes {
+            path,
+            bytes,
+            etag,
+            mtime,
+            size,
+        })
     }
 
     pub fn write_file(
@@ -1812,6 +1848,10 @@ mod tests {
         let read = fs.read_file("note.txt").unwrap();
         assert_eq!(read.text, "hello\n");
         assert_eq!(fs.read_bytes("note.txt").unwrap(), b"hello\n");
+        let raw = fs.read_bytes_meta("note.txt").unwrap();
+        assert_eq!(raw.bytes, b"hello\n");
+        assert_eq!(raw.etag, read.etag);
+        assert_eq!(raw.size, read.size);
         assert_eq!(read.etag, first.etag);
         let updated = fs
             .write_file("note.txt", "hello world\n", Some(&first.etag), false)

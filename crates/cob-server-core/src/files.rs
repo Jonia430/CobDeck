@@ -9,9 +9,9 @@ use cob_fs::{
     TextEncoding as FsTextEncoding,
 };
 use cob_server_protocol::{
-    CreateFileParams, CreateKind, DeleteFileParams, FileContent, FileEntry, FileKind, FileListing,
-    FileWriteResult, LineEnding, ListFilesParams, OperationResult, TextEncoding,
-    TransferFileParams, WriteFileParams,
+    CreateFileParams, CreateKind, DeleteFileParams, ErrorCode, FileBytes, FileContent, FileEntry,
+    FileKind, FileListing, FileWriteResult, LineEnding, ListFilesParams, MAX_FILE_BYTES,
+    OperationResult, TextEncoding, TransferFileParams, WriteFileParams, encode_file_bytes,
 };
 
 use crate::error::CoreError;
@@ -35,6 +35,36 @@ pub(crate) fn stat(_workspace_id: &str, fs: &LocalFs, path: &str) -> Result<File
 pub(crate) fn read(workspace_id: &str, fs: &LocalFs, path: &str) -> Result<FileContent, CoreError> {
     let content = fs.read_file(path).map_err(CoreError::from_fs)?;
     Ok(file_content(workspace_id, content))
+}
+
+pub(crate) fn read_bytes(
+    workspace_id: &str,
+    fs: &LocalFs,
+    path: &str,
+) -> Result<FileBytes, CoreError> {
+    let entry = fs.stat(path).map_err(CoreError::from_fs)?;
+    if entry.size.is_some_and(|size| size > MAX_FILE_BYTES) {
+        return Err(too_large_for_inline(path));
+    }
+    let raw = fs.read_bytes_meta(path).map_err(CoreError::from_fs)?;
+    if raw.size > MAX_FILE_BYTES || raw.bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(too_large_for_inline(path));
+    }
+    Ok(FileBytes {
+        workspace_id: workspace_id.to_string(),
+        path: raw.path,
+        etag: raw.etag,
+        mtime: raw.mtime,
+        size: raw.size,
+        data: encode_file_bytes(&raw.bytes),
+    })
+}
+
+fn too_large_for_inline(path: &str) -> CoreError {
+    CoreError::new(
+        ErrorCode::TooLarge,
+        format!("file exceeds the {MAX_FILE_BYTES}-byte inline limit: {path}"),
+    )
 }
 
 pub(crate) fn write(
@@ -189,7 +219,38 @@ fn eol_from_protocol(eol: LineEnding) -> FsLineEnding {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cob_server_protocol::{METHOD_FILES_WRITE, WriteFileParams};
+    use cob_server_protocol::{METHOD_FILES_WRITE, WriteFileParams, decode_file_bytes};
+
+    #[test]
+    fn read_bytes_returns_raw_payload_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = b"\x00\x01binary\xff\n";
+        std::fs::write(dir.path().join("blob.bin"), payload).unwrap();
+        let fs = LocalFs::new(dir.path()).unwrap();
+
+        let result = read_bytes("ws-1", &fs, "blob.bin").unwrap();
+        assert_eq!(result.workspace_id, "ws-1");
+        assert_eq!(result.path, "blob.bin");
+        assert_eq!(result.size, payload.len() as u64);
+        assert_eq!(decode_file_bytes(&result.data).unwrap(), payload);
+        assert_eq!(result.etag, read("ws-1", &fs, "blob.bin").unwrap().etag);
+
+        let missing = read_bytes("ws-1", &fs, "missing.bin").unwrap_err();
+        assert_eq!(missing.code, ErrorCode::NotFound);
+        let escape = read_bytes("ws-1", &fs, "../outside.bin").unwrap_err();
+        assert_eq!(escape.code, ErrorCode::InvalidParams);
+    }
+
+    #[test]
+    fn read_bytes_rejects_files_over_the_inline_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("huge.bin")).unwrap();
+        file.set_len(MAX_FILE_BYTES + 1).unwrap();
+        drop(file);
+        let fs = LocalFs::new(dir.path()).unwrap();
+        let error = read_bytes("ws-1", &fs, "huge.bin").unwrap_err();
+        assert_eq!(error.code, ErrorCode::TooLarge);
+    }
 
     #[test]
     fn write_preserves_declared_encoding_and_eol() {

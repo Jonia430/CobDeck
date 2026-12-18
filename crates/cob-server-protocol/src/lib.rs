@@ -28,6 +28,14 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Largest accepted JSON frame, excluding the trailing newline.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+/// Largest raw file payload returned inline by `files.read_bytes`. Base64
+/// expansion keeps the resulting JSON frame below [`MAX_FRAME_BYTES`].
+pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Largest unified patch text returned by `git.show` (after which the patch
+/// is truncated).
+pub const MAX_PATCH_BYTES: usize = 2 * 1024 * 1024;
+
 /// Default interval between server-initiated heartbeat pings.
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 15_000;
 
@@ -52,6 +60,7 @@ pub const METHOD_WORKSPACE_CLOSE: &str = "workspace.close";
 pub const METHOD_FILES_LIST: &str = "files.list";
 pub const METHOD_FILES_STAT: &str = "files.stat";
 pub const METHOD_FILES_READ: &str = "files.read";
+pub const METHOD_FILES_READ_BYTES: &str = "files.read_bytes";
 pub const METHOD_FILES_WRITE: &str = "files.write";
 pub const METHOD_FILES_CREATE: &str = "files.create";
 pub const METHOD_FILES_RENAME: &str = "files.rename";
@@ -62,11 +71,13 @@ pub const METHOD_FILES_FIND: &str = "files.find";
 pub const METHOD_GIT_STATUS: &str = "git.status";
 pub const METHOD_GIT_DIFF: &str = "git.diff";
 pub const METHOD_GIT_LOG: &str = "git.log";
+pub const METHOD_GIT_SHOW: &str = "git.show";
 pub const METHOD_GIT_BRANCHES: &str = "git.branches";
 pub const METHOD_GIT_STAGE: &str = "git.stage";
 pub const METHOD_GIT_UNSTAGE: &str = "git.unstage";
 pub const METHOD_GIT_DISCARD: &str = "git.discard";
 pub const METHOD_GIT_COMMIT: &str = "git.commit";
+pub const METHOD_GIT_PUSH: &str = "git.push";
 pub const METHOD_GIT_BRANCH_CREATE: &str = "git.branch.create";
 pub const METHOD_GIT_BRANCH_SWITCH: &str = "git.branch.switch";
 pub const METHOD_GIT_BRANCH_DELETE: &str = "git.branch.delete";
@@ -461,6 +472,37 @@ pub struct FileContent {
     pub text: String,
 }
 
+/// Result of `files.read_bytes`: raw file bytes carried as base64.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileBytes {
+    pub workspace_id: String,
+    pub path: String,
+    pub etag: String,
+    pub mtime: u64,
+    pub size: u64,
+    /// Standard base64 of the raw file bytes.
+    pub data: String,
+}
+
+/// Encode raw bytes as standard base64 for [`FileBytes`].
+pub fn encode_file_bytes(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Decode the base64 payload of a [`FileBytes`] result.
+pub fn decode_file_bytes(data: &str) -> Result<Vec<u8>, ProtocolError> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|error| {
+            ProtocolError::new(
+                ErrorCode::InvalidParams,
+                format!("invalid base64 file data: {error}"),
+            )
+        })
+}
+
 /// Parameters of `files.write`. `expected_etag` makes the write conditional;
 /// `force` bypasses the check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -718,6 +760,10 @@ pub struct GitStatusResult {
 pub struct GitDiffParams {
     pub workspace_id: String,
     pub path: String,
+    /// Original path for a renamed entry, so Git compares both endpoints in
+    /// one patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orig_path: Option<String>,
     #[serde(default)]
     pub staged: bool,
 }
@@ -761,6 +807,28 @@ pub struct GitLogResult {
     pub workspace_id: String,
     pub generation: u64,
     pub commits: Vec<GitCommitEntry>,
+}
+
+/// Parameters of `git.show`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitShowParams {
+    pub workspace_id: String,
+    pub revision: String,
+}
+
+/// Result of `git.show`: commit metadata plus its unified patch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitShowResult {
+    pub workspace_id: String,
+    pub generation: u64,
+    pub hash: String,
+    pub author: String,
+    pub date: String,
+    /// Full commit message: subject, blank line, body.
+    pub message: String,
+    pub patch: String,
+    /// The patch was cut at [`MAX_PATCH_BYTES`].
+    pub truncated: bool,
 }
 
 /// Parameters of `git.branches`.
@@ -833,6 +901,12 @@ pub struct GitCommitParams {
 pub struct GitCommitResult {
     pub workspace_id: String,
     pub hash: String,
+}
+
+/// Parameters of `git.push`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPushParams {
+    pub workspace_id: String,
 }
 
 /// Parameters of `git.branch.create` and `git.branch.switch`.
@@ -1249,6 +1323,48 @@ mod tests {
         .unwrap();
         assert!(!commit.amend && !commit.all && !commit.sign_off);
         assert!(!commit.no_verify && !commit.allow_empty);
+
+        let diff: GitDiffParams = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws-1",
+            "path": "src/lib.rs"
+        }))
+        .unwrap();
+        assert_eq!(diff.orig_path, None);
+        assert!(!diff.staged);
+
+        let show: GitShowResult = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws-1",
+            "generation": 2,
+            "hash": "abc",
+            "author": "A",
+            "date": "D",
+            "message": "m",
+            "patch": "p",
+            "truncated": false
+        }))
+        .unwrap();
+        assert_eq!(show.hash, "abc");
+        assert!(!show.truncated);
+    }
+
+    #[test]
+    fn file_bytes_helpers_round_trip_base64() {
+        let bytes = b"\x00hello\xff\n";
+        let encoded = encode_file_bytes(bytes);
+        assert_eq!(decode_file_bytes(&encoded).unwrap(), bytes);
+        let error = decode_file_bytes("not base64!").unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+
+        let result = FileBytes {
+            workspace_id: "ws-1".into(),
+            path: "img.png".into(),
+            etag: "1-2-abc".into(),
+            mtime: 3,
+            size: bytes.len() as u64,
+            data: encoded,
+        };
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(serde_json::from_value::<FileBytes>(value).unwrap(), result);
     }
 
     #[test]

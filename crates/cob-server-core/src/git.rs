@@ -13,7 +13,8 @@ use cob_git::{CommitOptions, GitError, GitOperation, GitRepo, GitStatus};
 use cob_server_protocol::{
     GitBranchDeleteParams, GitBranchEntry, GitBranchParams, GitBranchesResult, GitCommitEntry,
     GitCommitParams, GitCommitResult, GitDiffParams, GitDiffResult, GitDiscardParams, GitFileEntry,
-    GitLogParams, GitLogResult, GitPathsParams, GitStatusResult, OperationResult,
+    GitLogParams, GitLogResult, GitPathsParams, GitPushParams, GitShowParams, GitShowResult,
+    GitStatusResult, MAX_PATCH_BYTES, OperationResult,
 };
 use gix::bstr::{BStr, ByteSlice};
 
@@ -46,17 +47,18 @@ pub(crate) fn diff(
         return Err(CoreError::invalid_params("diff path is empty"));
     }
     let repo = open_repo(root)?;
-    let diff = repo
-        .diff(&params.path, params.staged)
+    let file_diff = repo
+        .file_diff(&params.path, params.orig_path.as_deref(), params.staged)
         .map_err(CoreError::from_git)?;
+    let text = cob_git::unified_patch(&file_diff).unwrap_or_default();
     Ok(GitDiffResult {
         workspace_id: workspace_id.to_string(),
         generation,
         path: params.path,
         staged: params.staged,
-        text: diff.text,
-        binary: diff.binary,
-        truncated: diff.truncated,
+        text,
+        binary: file_diff.binary,
+        truncated: file_diff.truncated,
     })
 }
 
@@ -86,6 +88,44 @@ pub(crate) fn log(
         generation,
         commits,
     })
+}
+
+pub(crate) fn show(
+    workspace_id: &str,
+    root: &Path,
+    generation: u64,
+    params: GitShowParams,
+) -> Result<GitShowResult, CoreError> {
+    let revision = params.revision.trim();
+    if revision.is_empty() {
+        return Err(CoreError::invalid_params("revision is empty"));
+    }
+    let repo = open_repo(root)?;
+    let detail = repo.commit_detail(revision).map_err(CoreError::from_git)?;
+    let (patch, truncated) = truncate_patch(detail.patch);
+    Ok(GitShowResult {
+        workspace_id: workspace_id.to_string(),
+        generation,
+        hash: detail.hash,
+        author: detail.author,
+        date: detail.date,
+        message: detail.message,
+        patch,
+        truncated,
+    })
+}
+
+fn truncate_patch(patch: String) -> (String, bool) {
+    if patch.len() <= MAX_PATCH_BYTES {
+        return (patch, false);
+    }
+    let mut end = MAX_PATCH_BYTES;
+    while end > 0 && !patch.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = patch;
+    truncated.truncate(end);
+    (truncated, true)
 }
 
 pub(crate) fn branches(
@@ -178,6 +218,12 @@ pub(crate) fn commit(
         workspace_id: workspace_id.to_string(),
         hash,
     })
+}
+
+pub(crate) fn push(root: &Path, _params: GitPushParams) -> Result<OperationResult, CoreError> {
+    let repo = open_repo(root)?;
+    repo.push().map_err(CoreError::from_git)?;
+    Ok(OperationResult::ok())
 }
 
 pub(crate) fn branch_create(
@@ -706,6 +752,7 @@ mod tests {
             GitDiffParams {
                 workspace_id: "ws-1".into(),
                 path: "a.txt".into(),
+                orig_path: None,
                 staged: false,
             },
         )
@@ -724,6 +771,7 @@ mod tests {
             GitDiffParams {
                 workspace_id: "ws-1".into(),
                 path: "tracked.txt".into(),
+                orig_path: None,
                 staged: false,
             },
         )
@@ -925,6 +973,93 @@ mod tests {
             empty_path.code,
             cob_server_protocol::ErrorCode::InvalidParams
         );
+    }
+
+    #[test]
+    fn diff_handles_untracked_and_renamed_paths() {
+        let (_dir, path) = temp_repo();
+        std::fs::write(path.join("new.txt"), "brand new\n").unwrap();
+        let untracked = diff(
+            "ws-1",
+            &path,
+            0,
+            GitDiffParams {
+                workspace_id: "ws-1".into(),
+                path: "new.txt".into(),
+                orig_path: None,
+                staged: false,
+            },
+        )
+        .unwrap();
+        assert!(untracked.text.contains("+brand new"));
+
+        run_git(&path, &["mv", "tracked.txt", "renamed.txt"]);
+        std::fs::write(path.join("renamed.txt"), "one\nrenamed\n").unwrap();
+        run_git(&path, &["add", "renamed.txt"]);
+        let renamed = diff(
+            "ws-1",
+            &path,
+            0,
+            GitDiffParams {
+                workspace_id: "ws-1".into(),
+                path: "renamed.txt".into(),
+                orig_path: Some("tracked.txt".into()),
+                staged: true,
+            },
+        )
+        .unwrap();
+        assert!(renamed.text.contains("a/tracked.txt"));
+        assert!(renamed.text.contains("b/renamed.txt"));
+        assert!(renamed.text.contains("+renamed"));
+    }
+
+    #[test]
+    fn show_commit_detail_and_patch_limit() {
+        let (_dir, path) = temp_repo();
+        let shown = show(
+            "ws-1",
+            &path,
+            3,
+            GitShowParams {
+                workspace_id: "ws-1".into(),
+                revision: "HEAD".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(shown.generation, 3);
+        assert!(!shown.hash.is_empty());
+        assert!(shown.message.contains("initial"));
+        assert!(shown.patch.contains("tracked.txt"));
+        assert!(!shown.truncated);
+
+        let empty = show(
+            "ws-1",
+            &path,
+            0,
+            GitShowParams {
+                workspace_id: "ws-1".into(),
+                revision: "   ".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(empty.code, cob_server_protocol::ErrorCode::InvalidParams);
+        let invalid = show(
+            "ws-1",
+            &path,
+            0,
+            GitShowParams {
+                workspace_id: "ws-1".into(),
+                revision: "--evil".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(invalid.code, cob_server_protocol::ErrorCode::InvalidParams);
+
+        let oversized = "é".repeat(MAX_PATCH_BYTES / 2 + 16);
+        let (patch, truncated) = truncate_patch(oversized);
+        assert!(truncated);
+        assert!(patch.len() <= MAX_PATCH_BYTES);
+        assert!(std::str::from_utf8(patch.as_bytes()).is_ok());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前四个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17）。
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前五个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18）。
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -542,7 +542,39 @@ Desktop (cobdeck)
 
 ### 17.3 M1 尚未完成
 
+> Files 原始字节读取、Git 提交详情/push 与重命名/未跟踪 diff 已在 §18 第五阶段完成。
+
 - 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
 - Files：字节上传/下载流、大文件/二进制读取（`read_bytes`）、写操作 idempotency key、长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消。
 - Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；状态缓存按 generation 失效尚未实现。
+- 事件：每连接事件队列仍为无界 `mpsc`（按连接轮询排空），尚无显式反压/丢弃策略；没有单独的 `events.unsubscribe`（订阅随连接关闭释放）；Git 写操作不立即发布事件，依赖共享 watcher 的下一批变化。
+
+## 18. M1 第五阶段落地记录（2026-12-18）
+
+范围：补齐桌面端远程 Files/Git 面板迁移所需的协议与核心能力——原始文件字节读取、提交详情、push，以及支持重命名与未跟踪文件的 diff；仍不包含桌面端 Backend 切换和打包内置 server。
+
+### 18.1 新增与调整
+
+- **`cob-fs`**：新增 `FileBytes` 与 `LocalFs::read_bytes_meta`，一次读取返回原始字节及与 `read_file` 一致的 `etag`/`mtime`/`size`。
+- **`cob-server-protocol`**：
+  - 新增 `files.read_bytes`（`FileBytes`，标准 base64 载荷，`MAX_FILE_BYTES = 8 MiB`，`encode_file_bytes`/`decode_file_bytes` 辅助函数）。
+  - 新增 `git.show`（`GitShowParams`/`GitShowResult`：hash/author/date/message/patch 与 `MAX_PATCH_BYTES = 2 MiB` 截断标记）。
+  - 新增 `git.push`（`GitPushParams`，返回 `OperationResult`）。
+  - `GitDiffParams` 增加 `orig_path`，用于重命名条目的双端 diff。
+- **`cob-server-core`**：
+  - `files::read_bytes` 在读取前按大小上限拒绝超大文件，返回原始载荷与元数据。
+  - `git::diff` 改用 `GitRepo::file_diff` + `unified_patch`，未跟踪文件与重命名路径都生成与桌面本地一致的 unified patch；`binary`/`truncated` 来自同一 `FileDiff` 模型。
+  - `git::show` 使用 `GitRepo::commit_detail` 并返回截断后的提交详情；`git::push` 委托 `GitRepo::push`，经仓库写锁串行化。
+  - `error::from_git` 补充 push 失败分类：无上游/无推送目标 → `invalid_params`，rejected/non-fast-forward → `conflict`，鉴权失败 → `permission_denied`。
+- **测试**：`cob-server-protocol` 12 个、`cob-server-core` 21 个（新增原始字节读取与上限、未跟踪/重命名 diff、提交详情与 patch 截断）、`cobdeck-server` stdio 8 个（新增 `files.read_bytes`、`git.show`、`git.push` 分发覆盖）。
+
+### 18.2 测试
+
+- `cargo test -p cob-server-protocol -p cob-fs -p cob-server-core`、`cargo test -p cobdeck-server` 通过；`cargo fmt` 与 `scripts/check-layers.ps1` 通过。
+
+### 18.3 M1 尚未完成
+
+- 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
+- Files：上传/下载流（大文件分块）、写操作 idempotency key、长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消。
+- Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；状态缓存按 generation 失效尚未实现；push 的凭据交互、超时与进度流未建模。
 - 事件：每连接事件队列仍为无界 `mpsc`（按连接轮询排空），尚无显式反压/丢弃策略；没有单独的 `events.unsubscribe`（订阅随连接关闭释放）；Git 写操作不立即发布事件，依赖共享 watcher 的下一批变化。
