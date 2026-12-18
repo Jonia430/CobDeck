@@ -15,13 +15,14 @@ use std::time::{Duration, Instant};
 use cob_agent::{
     AgentHealth, AgentView, DiscoveryOptions, discover_local, resolve_registry, searchable_bins,
 };
+use cob_connections::{RecentEntry, RecentStore};
 use cob_fs::{Cancellation, DeleteOutcome, Entry, EntryKind, FindHit, FsError};
 use cob_git::{CommitOptions, GitCommit, GitRepo, GitStatus, parse_log, parse_status};
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use cob_search::SearchOptions;
 use cob_secret::SecretString;
 use cob_ssh::{ConnectionState, SshAuth, SshConfig, SshControl, SshSession};
-use cob_workspace::{SidebarNode, WorkspaceSet};
+use cob_workspace::{SidebarNode, Workspace, WorkspaceSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Collapsible, Disableable as _, Icon, IndexPath, Selectable as _,
@@ -5416,6 +5417,207 @@ fn host_children_visible(
     host_sidebar_collapsible(connection, ever_connected) && !collapsed
 }
 
+/// Recent workspace history lives beside `workspaces.json` in the state
+/// directory of the active host, so the local window and each remote host keep
+/// their own list without a separate preference.
+fn recent_workspaces_path(workspaces_path: &Path) -> PathBuf {
+    workspaces_path.with_file_name("recents.json")
+}
+
+/// The text a recent entry puts into the add-workspace input. `None` means
+/// the entry carries no usable path.
+fn recent_entry_input(entry: &RecentEntry) -> Option<String> {
+    match entry {
+        RecentEntry::Local { root } => {
+            (!root.as_os_str().is_empty()).then(|| root.to_string_lossy().into_owned())
+        }
+        RecentEntry::Ssh { path, .. } => (!path.is_empty()).then(|| path.clone()),
+    }
+}
+
+/// Whether an entry belongs to the active host's scope: local entries only in
+/// a local window, SSH entries only on the host they were recorded for.
+fn recent_entry_matches_scope(
+    entry: &RecentEntry,
+    is_remote: bool,
+    host: Option<&HostIdentity>,
+) -> bool {
+    if !is_remote {
+        return matches!(entry, RecentEntry::Local { .. });
+    }
+    let Some(host) = host else {
+        return false;
+    };
+    matches!(
+        entry,
+        RecentEntry::Ssh {
+            user,
+            host: entry_host,
+            port,
+            ..
+        } if user == &host.user
+            && entry_host.eq_ignore_ascii_case(&host.host)
+            && *port == host.port
+    )
+}
+
+fn load_recent_store(path: &Path) -> RecentStore {
+    let loaded = RecentStore::load(path);
+    for warning in &loaded.warnings {
+        log::warn!("1.0 recent workspaces: {}", warning.message);
+    }
+    loaded.store
+}
+
+/// Load the history file for one scope. A state directory that has never
+/// written one is seeded with the workspaces that are already open; an
+/// existing file is authoritative even when it lists nothing, so deleting
+/// every entry sticks across dialogs.
+fn load_recent_workspaces_for_scope(
+    path: &Path,
+    workspaces: &[Workspace],
+    is_remote: bool,
+    host: Option<&HostIdentity>,
+) -> RecentStore {
+    let file_existed = match std::fs::metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    };
+    let mut store = load_recent_store(path);
+    if !file_existed {
+        // `record_*` inserts at the front, so walk backwards to keep the
+        // sidebar's order.
+        for workspace in workspaces.iter().rev() {
+            if is_remote {
+                if let (Some(host), Some(root)) = (host, workspace.remote_root()) {
+                    store.record_ssh(&host.user, &host.host, host.port, root, None);
+                }
+            } else if let Some(root) = workspace.local_root() {
+                store.record_local(root.to_path_buf());
+            }
+        }
+        if !store.is_empty() {
+            if let Err(error) = store.save(path) {
+                log::warn!("1.0 recent workspaces: save failed: {error}");
+            }
+        }
+    }
+    store
+}
+
+#[cfg(test)]
+mod recent_workspace_tests {
+    use std::path::{Path, PathBuf};
+
+    use cob_connections::{RecentEntry, RecentStore};
+    use cob_workspace::WorkspaceSet;
+
+    use super::{
+        HostIdentity, load_recent_workspaces_for_scope, recent_entry_input,
+        recent_entry_matches_scope, recent_workspaces_path,
+    };
+
+    #[test]
+    fn recent_history_lives_beside_workspaces_json() {
+        assert_eq!(
+            recent_workspaces_path(Path::new("/state/workspaces.json")),
+            PathBuf::from("/state/recents.json")
+        );
+        assert_eq!(
+            recent_workspaces_path(Path::new("/state/remote/u@h-22/workspaces.json")),
+            PathBuf::from("/state/remote/u@h-22/recents.json")
+        );
+    }
+
+    #[test]
+    fn recent_entries_match_only_their_own_scope() {
+        let local = RecentEntry::Local {
+            root: PathBuf::from("/work/app"),
+        };
+        let remote = RecentEntry::Ssh {
+            user: "alice".into(),
+            host: "Example.COM".into(),
+            port: 2222,
+            path: "/srv/app".into(),
+            ip: None,
+        };
+        let host = HostIdentity::new("alice", "example.com", 2222);
+
+        assert!(recent_entry_matches_scope(&local, false, None));
+        assert!(!recent_entry_matches_scope(&local, true, Some(&host)));
+        assert!(!recent_entry_matches_scope(&remote, false, None));
+        assert!(recent_entry_matches_scope(&remote, true, Some(&host)));
+        assert!(!recent_entry_matches_scope(&remote, true, None));
+        assert!(!recent_entry_matches_scope(
+            &remote,
+            true,
+            Some(&HostIdentity::new("alice", "example.com", 22))
+        ));
+        assert!(!recent_entry_matches_scope(
+            &remote,
+            true,
+            Some(&HostIdentity::new("bob", "example.com", 2222))
+        ));
+
+        assert_eq!(recent_entry_input(&local).as_deref(), Some("/work/app"));
+        assert_eq!(recent_entry_input(&remote).as_deref(), Some("/srv/app"));
+        let empty_remote = RecentEntry::Ssh {
+            user: "alice".into(),
+            host: "example.com".into(),
+            port: 22,
+            path: String::new(),
+            ip: None,
+        };
+        assert_eq!(recent_entry_input(&empty_remote), None);
+    }
+
+    #[test]
+    fn missing_history_seeds_from_open_workspaces_and_is_never_reseeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_dir = dir.path().join("alpha");
+        let second_dir = dir.path().join("beta");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+
+        let mut set = WorkspaceSet::default();
+        let first = set.add_local(first_dir).unwrap();
+        let second = set.add_local(second_dir).unwrap();
+
+        let path = dir.path().join("recents.json");
+        let seeded = load_recent_workspaces_for_scope(&path, set.workspaces(), false, None);
+        assert_eq!(seeded.entries().len(), 2);
+        // The store lists newest first; seeding keeps the sidebar's order.
+        assert_eq!(seeded.entries()[0].local_root(), first.local_root());
+        assert_eq!(seeded.entries()[1].local_root(), second.local_root());
+        assert!(path.exists());
+
+        RecentStore::default().save(&path).unwrap();
+        let reloaded = load_recent_workspaces_for_scope(&path, set.workspaces(), false, None);
+        assert!(reloaded.is_empty());
+    }
+
+    #[test]
+    fn missing_remote_history_seeds_remote_workspaces_for_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut set = WorkspaceSet::default();
+        set.add_remote("/srv/app").unwrap();
+        let host = HostIdentity::new("alice", "example.com", 22);
+        let path = dir.path().join("recents.json");
+
+        let seeded = load_recent_workspaces_for_scope(&path, set.workspaces(), true, Some(&host));
+        assert_eq!(seeded.entries().len(), 1);
+        assert_eq!(seeded.entries()[0].display(), "alice@example.com:/srv/app");
+
+        // The shared loader keeps every entry; the dialog filters by scope.
+        let local_scope: Vec<_> = seeded
+            .entries()
+            .iter()
+            .filter(|entry| recent_entry_matches_scope(entry, false, None))
+            .collect();
+        assert!(local_scope.is_empty());
+    }
+}
+
 /// Everything a window remembers for one host that is not the active host.
 /// The active host's copies live in the flat `DeckApp` fields, exactly as in a
 /// single-host window; switching takes this struct out and installs the next
@@ -5738,6 +5940,9 @@ pub struct DeckApp {
     shell_overlay: Option<Overlay>,
     add_ws_open: bool,
     add_ws_input: Option<Entity<InputState>>,
+    /// Recent workspace targets for the add-workspace dialog in the active
+    /// host's scope. Loaded on demand from a file beside `workspaces.json`.
+    add_ws_recent: RecentStore,
     remote_picker: RemotePicker,
     ssh_form: Option<SshForm>,
     /// Guards a late SSH connection result from opening a window after the
@@ -5989,6 +6194,7 @@ impl DeckApp {
         self.host_generation = self.host_generation.wrapping_add(1);
         self.git_generation = self.git_generation.wrapping_add(1);
         self.cancel_search();
+        self.add_ws_recent = RecentStore::default();
         self.persist_layouts(cx);
         // Background hosts keep their sessions alive but stop painting; the
         // next `sync_pane_visibility` only sees the host that is installed.
@@ -7397,6 +7603,7 @@ impl DeckApp {
             shell_overlay: None,
             add_ws_open: false,
             add_ws_input: None,
+            add_ws_recent: RecentStore::default(),
             remote_picker: RemotePicker::default(),
             ssh_form: None,
             ssh_generation: 0,
@@ -12779,6 +12986,7 @@ impl DeckApp {
         self.settings_open = false;
         self.add_ws_open = false;
         self.add_ws_input = None;
+        self.add_ws_recent = RecentStore::default();
         self.remote_picker = RemotePicker::default();
         self._add_ws_sub = None;
         self.dismiss_ssh(cx);
@@ -13836,6 +14044,7 @@ impl DeckApp {
         self.settings_open = false;
         self.add_ws_open = false;
         self.add_ws_input = None;
+        self.add_ws_recent = RecentStore::default();
         self._add_ws_sub = None;
         self.show_overlay(Overlay::Palette, window, cx);
         window.defer(cx, move |window, cx| {
@@ -14313,6 +14522,7 @@ impl DeckApp {
         self.palette = None;
         self.add_ws_open = false;
         self.add_ws_input = None;
+        self.add_ws_recent = RecentStore::default();
         self.remote_picker = RemotePicker::default();
         self._add_ws_sub = None;
         self.scan_agents(cx);
@@ -14584,7 +14794,68 @@ impl DeckApp {
         false
     }
 
+    fn recent_workspaces_path(&self) -> PathBuf {
+        recent_workspaces_path(&self.workspaces_path)
+    }
+
+    /// Load the active host's recent-workspace store for the add dialog.
+    fn load_recent_workspaces(&mut self) {
+        let path = self.recent_workspaces_path();
+        self.add_ws_recent = load_recent_workspaces_for_scope(
+            &path,
+            self.workspaces.workspaces(),
+            self.is_remote(),
+            self.active_host.as_ref(),
+        );
+    }
+
+    /// Record a workspace that was just opened or added. The store is re-read
+    /// before saving so another window's entries survive.
+    fn remember_recent_workspace(&mut self, workspace: &Workspace) {
+        let path = self.recent_workspaces_path();
+        let mut store = load_recent_workspaces_for_scope(
+            &path,
+            self.workspaces.workspaces(),
+            self.is_remote(),
+            self.active_host.as_ref(),
+        );
+        let changed = if workspace.is_remote() {
+            match (self.active_host.as_ref(), workspace.remote_root()) {
+                (Some(host), Some(root)) => {
+                    store.record_ssh(&host.user, &host.host, host.port, root, None)
+                }
+                _ => false,
+            }
+        } else if let Some(root) = workspace.local_root() {
+            store.record_local(root.to_path_buf())
+        } else {
+            false
+        };
+        if changed {
+            if let Err(error) = store.save(&path) {
+                log::warn!("1.0 recent workspaces: save failed: {error}");
+            }
+        }
+        if self.add_ws_open {
+            self.add_ws_recent = store;
+        }
+    }
+
+    /// Drop one entry from the active host's recent list.
+    fn forget_recent_workspace(&mut self, entry: RecentEntry, cx: &mut Context<Self>) {
+        let path = self.recent_workspaces_path();
+        let mut store = load_recent_store(&path);
+        if store.forget(&entry) {
+            if let Err(error) = store.save(&path) {
+                log::warn!("1.0 recent workspaces: save failed: {error}");
+            }
+        }
+        self.add_ws_recent = store;
+        cx.notify();
+    }
+
     fn open_add_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_recent_workspaces();
         let placeholder = if self.is_remote() {
             tr("远程目录的绝对路径（例如 /srv/app）…")
         } else {
@@ -14818,6 +15089,7 @@ impl DeckApp {
         self.palette = None;
         self.add_ws_open = false;
         self.add_ws_input = None;
+        self.add_ws_recent = RecentStore::default();
         self.remote_picker = RemotePicker::default();
         self._add_ws_sub = None;
         self.show_overlay(Overlay::SshForm, window, cx);
@@ -15534,6 +15806,7 @@ impl DeckApp {
         self.reset_remote_palette_path();
         self.add_ws_open = false;
         self.add_ws_input = None;
+        self.add_ws_recent = RecentStore::default();
         self.remote_picker = RemotePicker::default();
         self._add_ws_sub = None;
         self.prompt = None;
@@ -15611,6 +15884,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let id = workspace.id.clone();
+        self.remember_recent_workspace(&workspace);
         // A workspace created from a group's row joins that group.
         if let Some(group) = self.pending_workspace_group.take() {
             self.workspaces.move_workspace_into_group(&id, &group);
@@ -15677,9 +15951,22 @@ impl DeckApp {
                 .find_local(&cwd)
                 .map(|workspace| workspace.id.clone()),
         };
-        match workspace_action(existing, self.workspaces.active_id()) {
-            WorkspaceAction::Noop => {}
-            WorkspaceAction::Switch(id) => self.activate_workspace(&id, window, cx),
+        match workspace_action(existing.clone(), self.workspaces.active_id()) {
+            WorkspaceAction::Noop => {
+                if let Some(workspace) = existing
+                    .as_deref()
+                    .and_then(|id| self.workspaces.get(id))
+                    .cloned()
+                {
+                    self.remember_recent_workspace(&workspace);
+                }
+            }
+            WorkspaceAction::Switch(id) => {
+                if let Some(workspace) = self.workspaces.get(&id).cloned() {
+                    self.remember_recent_workspace(&workspace);
+                }
+                self.activate_workspace(&id, window, cx);
+            }
             WorkspaceAction::Create => {
                 self.pending_workspace_group = None;
                 let added = match remote_root {
@@ -15688,6 +15975,7 @@ impl DeckApp {
                 };
                 match added {
                     Ok(workspace) => {
+                        self.remember_recent_workspace(&workspace);
                         let id = workspace.id.clone();
                         self.save_workspaces();
                         self.activate_workspace(&id, window, cx);
@@ -20417,6 +20705,7 @@ impl DeckApp {
             Overlay::AddWorkspace => {
                 self.add_ws_open = false;
                 self.add_ws_input = None;
+                self.add_ws_recent = RecentStore::default();
                 self.remote_picker = RemotePicker::default();
                 self._add_ws_sub = None;
                 self.pending_workspace_group = None;
@@ -20676,6 +20965,103 @@ impl DeckApp {
                     .text_color(cx.theme().danger)
                 }))
         });
+        let muted = cx.theme().muted_foreground;
+        let recent_entries: Vec<RecentEntry> = self
+            .add_ws_recent
+            .entries()
+            .iter()
+            .filter(|entry| {
+                recent_entry_matches_scope(entry, self.is_remote(), self.active_host.as_ref())
+            })
+            .cloned()
+            .collect();
+        let recent_empty = recent_entries.is_empty();
+        let recent_rows: Vec<AnyElement> = recent_entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let is_ssh = entry.is_ssh();
+                let display = entry.display();
+                let can_open = recent_entry_input(&entry).is_some();
+                let (open_entry, remove_entry) = (entry.clone(), entry);
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(("v1-add-ws-recent-open", index))
+                            .ghost()
+                            .small()
+                            .flex_1()
+                            .min_w_0()
+                            .disabled(!can_open)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(if is_ssh {
+                                            IconName::Server
+                                        } else {
+                                            IconName::FolderClock
+                                        })
+                                        .xsmall(),
+                                    )
+                                    .child(
+                                        div().flex_1().min_w_0().truncate().child(
+                                            Label::new(display)
+                                                .id(("v1-add-ws-recent-label", index))
+                                                .text_sm(),
+                                        ),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let Some(path) = recent_entry_input(&open_entry) else {
+                                    return;
+                                };
+                                let Some(input) = this.add_ws_input.clone() else {
+                                    return;
+                                };
+                                input.update(cx, |state, cx| state.set_value(path, window, cx));
+                                this.add_workspace_from_input(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(("v1-add-ws-recent-remove", index))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Trash)
+                            .text_color(muted)
+                            .tooltip(tr("从历史中移除"))
+                            .accessibility_label(tr("从历史中移除"))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.forget_recent_workspace(remove_entry.clone(), cx);
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        let recent_view = v_flex()
+            .items_start()
+            .w_full()
+            .gap_1()
+            .child(Label::new(tr("最近打开")).text_xs().text_color(muted))
+            .when(recent_empty, |this| {
+                this.child(
+                    Label::new(tr("还没有最近打开的工作区"))
+                        .text_xs()
+                        .text_color(muted),
+                )
+            })
+            .children((!recent_empty).then(|| {
+                v_flex()
+                    .items_start()
+                    .w_full()
+                    .max_h(px(150.0))
+                    .overflow_y_scrollbar()
+                    .children(recent_rows)
+            }));
         v_flex()
             .id("v1-add-workspace-card")
             .occlude()
@@ -20684,6 +21070,7 @@ impl DeckApp {
             .pt_4()
             .child(Input::new(&input))
             .children(picker_view)
+            .child(recent_view)
             .child(
                 h_flex().justify_end().child(
                     Button::new("v1-add-ws-confirm")

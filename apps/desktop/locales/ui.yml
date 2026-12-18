@@ -145,6 +145,15 @@ _version: 2
 "删除历史主机":
   en: "Delete saved host"
   zh-CN: "删除历史主机"
+"最近打开":
+  en: "Recent"
+  zh-CN: "最近打开"
+"还没有最近打开的工作区":
+  en: "No recent workspaces yet"
+  zh-CN: "还没有最近打开的工作区"
+"从历史中移除":
+  en: "Remove from history"
+  zh-CN: "从历史中移除"
 "确定删除「{label}」？":
   en: "Delete “{label}”?"
   zh-CN: "确定删除「{label}」？"
