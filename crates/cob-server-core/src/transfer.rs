@@ -26,6 +26,9 @@ pub(crate) struct UploadSession {
     pub workspace_id: String,
     pub upload: FileUpload,
     pub last_used: Instant,
+    /// When the last `progress` event was published for this upload. `None`
+    /// until the first advancing chunk emits one immediately.
+    pub last_progress_event: Option<Instant>,
 }
 
 pub(crate) struct DownloadSession {
@@ -132,6 +135,7 @@ pub(crate) fn begin_upload(
         workspace_id: workspace_id.to_string(),
         upload,
         last_used: Instant::now(),
+        last_progress_event: None,
     };
     Ok((session, result))
 }

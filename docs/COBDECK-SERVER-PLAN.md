@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前十二个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载 → 文件写操作幂等键 → 有界事件队列/按 topic 取消订阅/重复 Git 事件抑制 → Git 写操作幂等键 → 上传 begin/chunk 幂等与断点续传 → 上传取消/进度事件）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20、§21、§22、§23、§24、§25）。
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前十三个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载 → 文件写操作幂等键 → 有界事件队列/按 topic 取消订阅/重复 Git 事件抑制 → Git 写操作幂等键 → 上传 begin/chunk 幂等与断点续传 → 上传取消/进度事件 → 上传进度事件节流与合并）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20、§21、§22、§23、§24、§25、§26）。
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -787,8 +787,34 @@ Desktop (cobdeck)
 ### 25.3 M1 尚未完成
 
 - 上传会话仍只在内存中保存，server 重启丢失；空闲 10 分钟过期回收与关闭 workspace 时直接丢弃会话，不发布 `cancelled` 事件；`files.upload.finish` 在最终条件替换阶段失败（如 `expected_etag` 冲突）也不发布终态事件。
-- 每个推进的 chunk 都会产生一条 `progress` 事件并写入事件日志：大文件传输可能挤占 256 条的 `events.since` 日志与每连接事件队列，尚未按上传合并/节流；上传取消仅按 `upload_id` 生效，没有按连接/workspace 批量取消。
+- 每个推进的 chunk 都产生一条 `progress` 事件的问题已在 §26 第十三阶段通过节流与实时队列合并处理；上传取消仅按 `upload_id` 生效，没有按连接/workspace 批量取消。
 - 长操作取消（搜索/Git/下载）、服务端回收站语义、错误细分仍未做；搜索仍在连接线程同步执行。
 - 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
 - Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。
 - 事件队列满时直接丢弃新事件并累计滞后计数，暂无按 topic 合并/压缩策略。
+
+
+## 26. M1 第十三阶段落地记录（2026-12-18）
+
+范围：为上传 `progress` 事件加上源头节流与实时队列合并，避免高频小分块上传把 `files.upload.progress` 刷满 256 条事件日志、每连接事件队列或被慢消费者拖成滞后；仍不包含桌面端 Backend 切换和打包内置 server。
+
+### 26.1 新增与调整
+
+- **`cob-server-core`**：
+  - 新增 `UPLOAD_PROGRESS_EVENT_INTERVAL = 100 ms`（每上传会话的 `progress` 最小间隔）及 `Core::with_upload_progress_interval(interval)` 覆盖入口（测试与后续调参用）。
+  - `UploadSession` 记录 `last_progress_event: Option<Instant>`：首个推进 `received` 的 chunk 立即发布 `progress`（leading edge），之后同一会话的 `progress` 在间隔内节流；`started`/`completed`/`cancelled` 永不节流。被节流的 chunk 不写事件日志，但服务端 `received`、`files.upload.status` 与最终 `completed`/`cancelled` 事件仍带最新进度。
+  - 实时事件队列 `StreamState::push` 对尚未被消费者取走的 `progress` 快照按 `(workspace_id, upload_id)` 合并：新快照替换旧快照并移到队尾，保持队列内 `seq` 升序；`started`/`completed`/`cancelled` 不参与合并。合并不触发 drop/lag，因此单个上传的高频进度不会填满实时队列；事件日志仍保留每条已实际发出的进度事件供 `events.since` 回放。
+- **测试**：`cob-server-core` 32 个（新增节流测试：首个 chunk 立即发、间隔内后续 chunk 被节流且不占日志、`upload.status` 仍最新、`completed` 带最终大小、间隔过后恢复发送；新增实时队列合并测试：同上传旧快照被替换并保序、终态不合并、高频突发不占满队列也不报 lag）、其余包计数不变（`cob-server-protocol` 13、`cob-server-client` 2、`cobdeck-server` 单元 14、`ssh_attach` 2、`stdio` 12）。
+
+### 26.2 测试
+
+- `cargo test -p cob-server-core`、`cargo test -p cobdeck-server`、`cargo fmt -p cob-server-core -p cobdeck-server -- --check`、`scripts/check-layers.ps1` 通过。
+
+### 26.3 M1 尚未完成
+
+- 节流间隔固定为默认 100 ms，server 尚无 CLI/配置开关；间隔内的最后一个中间进度不会单独补发（由 `completed`/`cancelled` 的最终 `received` 兜底），观测延迟上限约 100 ms。
+- 合并只作用于实时未读队列；每个实际发出（最多约 10 次/秒/上传）的进度事件仍写入 256 条事件日志，多个并发上传或长时间传输仍可能挤占日志，尚无按上传保留单条/log 合并策略；取消上传仅按 `upload_id`，没有按连接/workspace 批量取消。
+- 长操作取消（搜索/Git/下载）、服务端回收站语义、错误细分仍未做；搜索仍在连接线程同步执行。
+- 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
+- Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。
+- 事件队列满时对不可合并事件直接丢弃新事件并累计滞后计数，暂无其他 topic 的合并/压缩策略。

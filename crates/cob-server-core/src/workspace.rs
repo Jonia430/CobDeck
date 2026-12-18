@@ -47,6 +47,11 @@ pub const EVENT_LOG_LIMIT: usize = 256;
 /// Maximum number of live events queued for one connection before older
 /// events are dropped and a lag notice is recorded.
 pub const EVENT_QUEUE_LIMIT: usize = 256;
+/// Minimum interval between `files.upload.progress` progress events for one
+/// upload session. The first advancing chunk emits immediately; later progress
+/// events wait until this interval elapsed. Terminal events (`started`,
+/// `completed`, `cancelled`) are never throttled.
+pub const UPLOAD_PROGRESS_EVENT_INTERVAL: Duration = Duration::from_millis(100);
 /// Quiet window used to merge one filesystem burst into a single batch.
 const WATCH_QUIET_DURATION: Duration = Duration::from_millis(350);
 /// How long an immediate `git.changed` event suppresses a following
@@ -97,6 +102,7 @@ pub struct Core {
     broadcast: Arc<Broadcast>,
     transfers: Mutex<transfer::Transfers>,
     idempotency: Mutex<IdempotencyCache>,
+    upload_progress_interval: Duration,
 }
 
 #[derive(Default)]
@@ -149,6 +155,49 @@ pub struct LaggedEvents {
 struct StreamState {
     queue: VecDeque<CoreEvent>,
     lagged: BTreeMap<String, LaggedState>,
+}
+
+impl StreamState {
+    /// Queue one live event. A newer unread `progress` snapshot for the same
+    /// upload replaces the queued one in place and moves to the back so the
+    /// queue keeps ascending sequence order and slow consumers do not
+    /// accumulate intermediate upload snapshots.
+    fn push(&mut self, event: CoreEvent) {
+        if let Some(key) = progress_coalesce_key(&event)
+            && let Some(index) = self
+                .queue
+                .iter()
+                .position(|queued| progress_coalesce_key(queued) == Some(key))
+        {
+            self.queue.remove(index);
+            self.queue.push_back(event);
+            return;
+        }
+        if self.queue.len() < EVENT_QUEUE_LIMIT {
+            self.queue.push_back(event);
+            return;
+        }
+        let lag = self
+            .lagged
+            .entry(event.workspace_id.clone())
+            .or_insert(LaggedState { dropped: 0, seq: 0 });
+        lag.dropped += 1;
+        lag.seq = event.record.seq;
+    }
+}
+
+/// Key under which an unread queued upload `progress` snapshot may be
+/// coalesced. Only events whose serialized state is `progress` participate;
+/// lifecycle events are always delivered individually.
+fn progress_coalesce_key(event: &CoreEvent) -> Option<(&str, &str)> {
+    if event.record.topic != TOPIC_FILES_UPLOAD_PROGRESS {
+        return None;
+    }
+    if event.record.payload.get("state")?.as_str()? != "progress" {
+        return None;
+    }
+    let upload_id = event.record.payload.get("upload_id")?.as_str()?;
+    Some((event.workspace_id.as_str(), upload_id))
 }
 
 struct LaggedState {
@@ -223,16 +272,7 @@ impl Broadcast {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 for event in &events {
-                    if state.queue.len() < EVENT_QUEUE_LIMIT {
-                        state.queue.push_back(event.clone());
-                    } else {
-                        let lag = state
-                            .lagged
-                            .entry(event.workspace_id.clone())
-                            .or_insert(LaggedState { dropped: 0, seq: 0 });
-                        lag.dropped += 1;
-                        lag.seq = event.record.seq;
-                    }
+                    state.push(event.clone());
                 }
             }
             if let Some(wake) = &subscriber.wake {
@@ -263,7 +303,14 @@ impl Core {
             broadcast: Arc::new(Broadcast::new()),
             transfers: Mutex::new(transfer::Transfers::new()),
             idempotency: Mutex::new(IdempotencyCache::default()),
+            upload_progress_interval: UPLOAD_PROGRESS_EVENT_INTERVAL,
         }
+    }
+
+    /// Override the minimum interval between upload `progress` events.
+    pub fn with_upload_progress_interval(mut self, interval: Duration) -> Self {
+        self.upload_progress_interval = interval;
+        self
     }
 
     /// Create an independent event stream for one connection. Events are
@@ -699,14 +746,23 @@ impl Core {
             };
             let previous = session.upload.received();
             let result = transfer::upload_chunk(session, &params).map_err(ProtocolError::from)?;
-            let event = (result.received > previous).then(|| UploadProgressEvent {
-                workspace_id: session.workspace_id.clone(),
-                upload_id: params.upload_id.clone(),
-                path: session.upload.path().to_string(),
-                state: UploadEventState::Progress,
-                received: result.received,
-                size: session.upload.declared_size(),
+            let now = Instant::now();
+            let due = session.last_progress_event.is_none_or(|last| {
+                now.saturating_duration_since(last) >= self.upload_progress_interval
             });
+            let event = if result.received > previous && due {
+                session.last_progress_event = Some(now);
+                Some(UploadProgressEvent {
+                    workspace_id: session.workspace_id.clone(),
+                    upload_id: params.upload_id.clone(),
+                    path: session.upload.path().to_string(),
+                    state: UploadEventState::Progress,
+                    received: result.received,
+                    size: session.upload.declared_size(),
+                })
+            } else {
+                None
+            };
             (event, result)
         };
         if let Some(event) = event {
@@ -1526,6 +1582,93 @@ mod tests {
     }
 
     #[test]
+    fn live_queue_coalesces_unread_upload_progress_events() {
+        let progress = |workspace: &str, upload: &str, received: u64, seq: u64| CoreEvent {
+            workspace_id: workspace.into(),
+            record: RecordPayload {
+                topic: TOPIC_FILES_UPLOAD_PROGRESS.into(),
+                seq,
+                payload: serde_json::to_value(UploadProgressEvent {
+                    workspace_id: workspace.into(),
+                    upload_id: upload.into(),
+                    path: "f.bin".into(),
+                    state: UploadEventState::Progress,
+                    received,
+                    size: Some(100),
+                })
+                .unwrap(),
+            },
+        };
+        let other = |seq: u64| CoreEvent {
+            workspace_id: "ws-1".into(),
+            record: RecordPayload {
+                topic: TOPIC_FILES_CHANGED.into(),
+                seq,
+                payload: Value::Null,
+            },
+        };
+        let completed = |upload: &str, seq: u64| CoreEvent {
+            workspace_id: "ws-1".into(),
+            record: RecordPayload {
+                topic: TOPIC_FILES_UPLOAD_PROGRESS.into(),
+                seq,
+                payload: serde_json::to_value(UploadProgressEvent {
+                    workspace_id: "ws-1".into(),
+                    upload_id: upload.into(),
+                    path: "f.bin".into(),
+                    state: UploadEventState::Completed,
+                    received: 100,
+                    size: Some(100),
+                })
+                .unwrap(),
+            },
+        };
+
+        let broadcast = Broadcast::new();
+        let stream = broadcast.subscribe(None);
+        broadcast.publish(vec![
+            progress("ws-1", "u-1", 1, 1),
+            progress("ws-1", "u-1", 2, 2),
+            other(3),
+            progress("ws-1", "u-2", 1, 4),
+            progress("ws-1", "u-1", 3, 5),
+        ]);
+        let events = stream.drain().events;
+        let seqs: Vec<u64> = events.iter().map(|event| event.record.seq).collect();
+        // The latest u-1 snapshot replaces the older queued snapshots and
+        // moves to the back, keeping ascending sequence order.
+        assert_eq!(seqs, vec![3, 4, 5]);
+        let latest: UploadProgressEvent =
+            serde_json::from_value(events[2].record.payload.clone()).unwrap();
+        assert_eq!(latest.upload_id, "u-1");
+        assert_eq!(latest.received, 3);
+
+        // Lifecycle events are not coalesced with progress snapshots.
+        broadcast.publish(vec![
+            progress("ws-1", "u-1", 4, 6),
+            completed("u-1", 7),
+            completed("u-1", 8),
+        ]);
+        let events = stream.drain().events;
+        let seqs: Vec<u64> = events.iter().map(|event| event.record.seq).collect();
+        assert_eq!(seqs, vec![6, 7, 8]);
+
+        // A burst of progress events for one upload cannot fill the live
+        // queue, so it never drops events or reports lag.
+        let burst = broadcast.subscribe(None);
+        let total = EVENT_QUEUE_LIMIT as u64 + 10;
+        broadcast.publish(
+            (1..=total)
+                .map(|index| progress("ws-1", "u-3", index, index))
+                .collect(),
+        );
+        let drain = burst.drain();
+        assert_eq!(drain.events.len(), 1);
+        assert_eq!(drain.events[0].record.seq, total);
+        assert!(drain.lagged.is_empty());
+    }
+
+    #[test]
     fn immediate_git_event_suppresses_metadata_only_watcher_duplicate() {
         let state = WorkspaceState::new("ws-1".into());
         assert_eq!(state.publish_git_change().len(), 1);
@@ -2225,7 +2368,7 @@ mod tests {
         };
 
         let dir = tempfile::tempdir().unwrap();
-        let core = Core::new();
+        let core = Core::new().with_upload_progress_interval(Duration::ZERO);
         let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
         let stream = core.event_stream();
 
@@ -2435,6 +2578,166 @@ mod tests {
                 UploadEventState::Cancelled,
             ]
         );
+    }
+
+    #[test]
+    fn upload_progress_events_are_throttled_with_immediate_first_snapshot() {
+        use cob_server_protocol::{
+            FileWriteResult, UploadBeginResult, UploadProgress, UploadStatusResult,
+            encode_file_bytes,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new().with_upload_progress_interval(Duration::from_secs(60));
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let stream = core.event_stream();
+
+        let begin: UploadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_BEGIN,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "path": "throttle.bin",
+                    "size": 4
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let started = drain_upload_events(&stream);
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].state, UploadEventState::Started);
+
+        // The first advancing chunk emits immediately (leading edge).
+        let _: UploadProgress = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": begin.upload_id,
+                    "offset": 0,
+                    "data": encode_file_bytes(b"ab")
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let first = drain_upload_events(&stream);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].state, UploadEventState::Progress);
+        assert_eq!(first[0].received, 2);
+
+        // An immediately following chunk updates the session but is throttled
+        // out of the event stream.
+        let progress: UploadProgress = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": begin.upload_id,
+                    "offset": 2,
+                    "data": encode_file_bytes(b"cd")
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(progress.received, 4);
+        assert!(drain_upload_events(&stream).is_empty());
+
+        // Status still reports the latest received offset.
+        let status: UploadStatusResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_STATUS,
+                &serde_json::json!({ "upload_id": begin.upload_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status.received, 4);
+
+        let written: FileWriteResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_FINISH,
+                &serde_json::json!({ "upload_id": begin.upload_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written.size, 4);
+        let terminal = drain_upload_events(&stream);
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(terminal[0].state, UploadEventState::Completed);
+        assert_eq!(terminal[0].received, 4);
+
+        let since = core
+            .events_since(&info.id, 0, &[TOPIC_FILES_UPLOAD_PROGRESS.to_string()])
+            .unwrap();
+        let states: Vec<UploadEventState> = since
+            .events
+            .iter()
+            .map(|event| {
+                serde_json::from_value::<UploadProgressEvent>(event.payload.clone())
+                    .unwrap()
+                    .state
+            })
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                UploadEventState::Started,
+                UploadEventState::Progress,
+                UploadEventState::Completed,
+            ],
+            "throttled snapshots must not consume event-log slots"
+        );
+
+        // Once the interval elapses, a later advancing chunk emits progress.
+        let dir2 = tempfile::tempdir().unwrap();
+        let core = Core::new().with_upload_progress_interval(Duration::from_millis(20));
+        let info = core.open_workspace(&dir2.path().to_string_lossy()).unwrap();
+        let stream = core.event_stream();
+        let begin: UploadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_BEGIN,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "path": "later.bin",
+                    "size": 4
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(drain_upload_events(&stream).len(), 1);
+        let _: UploadProgress = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": begin.upload_id,
+                    "offset": 0,
+                    "data": encode_file_bytes(b"ab")
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(drain_upload_events(&stream).len(), 1);
+        std::thread::sleep(Duration::from_millis(40));
+        let _: UploadProgress = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": begin.upload_id,
+                    "offset": 2,
+                    "data": encode_file_bytes(b"cd")
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let events = drain_upload_events(&stream);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].state, UploadEventState::Progress);
+        assert_eq!(events[0].received, 4);
     }
 
     #[test]
