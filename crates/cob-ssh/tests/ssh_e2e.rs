@@ -87,6 +87,12 @@ struct SyntheticShell {
     agent: &'static str,
 }
 
+#[derive(Default)]
+struct AuthProbe {
+    in_flight: AtomicUsize,
+    peak: AtomicUsize,
+}
+
 struct EchoServer {
     /// Answer `PS_COMMAND` with [`SYNTHETIC_PS`] instead of the exec stub.
     synthetic_ps: bool,
@@ -100,6 +106,8 @@ struct EchoServer {
     peak_channels: Option<Arc<AtomicUsize>>,
     reject_next_resource: Option<Arc<AtomicBool>>,
     reject_auth: Option<Arc<AtomicBool>>,
+    auth_delay: Option<Duration>,
+    auth_probe: Option<Arc<AuthProbe>>,
     /// Connection ids (0-based in accept order) whose session channels are
     /// rejected with `ConnectFailed`.
     fail_channel_connections: Option<Arc<Mutex<HashSet<usize>>>>,
@@ -121,6 +129,8 @@ impl EchoServer {
             peak_channels: None,
             reject_next_resource: None,
             reject_auth: None,
+            auth_delay: None,
+            auth_probe: None,
             fail_channel_connections: None,
             hang_channel_connections: None,
             exec_requests: None,
@@ -157,6 +167,8 @@ impl russh::server::Server for EchoServer {
             peak_channels: self.peak_channels.clone(),
             reject_next_resource: self.reject_next_resource.clone(),
             reject_auth: self.reject_auth.clone(),
+            auth_delay: self.auth_delay,
+            auth_probe: self.auth_probe.clone(),
             fail_channel_connections: self.fail_channel_connections.clone(),
             hang_channel_connections: self.hang_channel_connections.clone(),
             exec_requests: self.exec_requests.clone(),
@@ -179,6 +191,8 @@ struct EchoHandler {
     peak_channels: Option<Arc<AtomicUsize>>,
     reject_next_resource: Option<Arc<AtomicBool>>,
     reject_auth: Option<Arc<AtomicBool>>,
+    auth_delay: Option<Duration>,
+    auth_probe: Option<Arc<AuthProbe>>,
     fail_channel_connections: Option<Arc<Mutex<HashSet<usize>>>>,
     hang_channel_connections: Option<Arc<Mutex<HashSet<usize>>>>,
     exec_requests: Option<Arc<AtomicUsize>>,
@@ -216,6 +230,19 @@ impl ServerHandler for EchoHandler {
                 proceed_with_methods: None,
                 partial_success: false,
             });
+        }
+        if let Some(delay) = self.auth_delay {
+            let active = self
+                .auth_probe
+                .as_ref()
+                .map(|probe| probe.in_flight.fetch_add(1, Ordering::SeqCst) + 1);
+            if let (Some(active), Some(probe)) = (active, &self.auth_probe) {
+                probe.peak.fetch_max(active, Ordering::SeqCst);
+            }
+            tokio::time::sleep(delay).await;
+            if let Some(probe) = &self.auth_probe {
+                probe.in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
         }
         Ok(Auth::Accept)
     }
@@ -1430,6 +1457,92 @@ async fn plain_shell_open_does_not_wait_for_an_anchor_timeout() {
 
     session.terminal.kill();
     session.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_shell_opens_do_not_serialize_authentication() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let auth_probe = Arc::new(AuthProbe::default());
+    let server = EchoServer {
+        connections: Some(connections.clone()),
+        auth_delay: Some(Duration::from_millis(250)),
+        auth_probe: Some(auth_probe.clone()),
+        ..EchoServer::new()
+    };
+    let (initial, config, _dir) = spawn_and_connect(server, |_| {}).await;
+    let control = initial.control.clone();
+
+    let mut opens = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let control = control.clone();
+        let config = config.clone();
+        opens.spawn(async move { control.open_shell(&config).await });
+    }
+    let mut shells = vec![initial];
+    while let Some(result) = opens.join_next().await {
+        shells.push(
+            result
+                .expect("shell open task panicked")
+                .expect("concurrent shell open failed"),
+        );
+    }
+
+    assert_eq!(connections.load(Ordering::SeqCst), 7);
+    let peak = auth_probe.peak.load(Ordering::SeqCst);
+    assert!(
+        peak >= 2,
+        "overflow shell authentication was serialized (peak in-flight auths: {peak})"
+    );
+    kill_and_shutdown(&control, shells).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_shell_opens_respect_the_transport_limit() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let server = EchoServer {
+        connections: Some(connections.clone()),
+        auth_delay: Some(Duration::from_millis(200)),
+        ..EchoServer::new()
+    };
+    let (initial, config, _dir) = spawn_and_connect(server, |config| {
+        config.max_transports = 2;
+    })
+    .await;
+    let control = initial.control.clone();
+
+    let mut opens = tokio::task::JoinSet::new();
+    for _ in 0..3 {
+        let control = control.clone();
+        let config = config.clone();
+        opens.spawn(async move { control.open_shell(&config).await });
+    }
+    let mut shells = vec![initial];
+    let mut successes = 0;
+    let mut limit_errors = 0;
+    while let Some(result) = opens.join_next().await {
+        match result.expect("shell open task panicked") {
+            Ok(shell) => {
+                successes += 1;
+                shells.push(shell);
+            }
+            Err(error) => {
+                assert!(
+                    format!("{error:#}").contains("transport limit"),
+                    "unexpected error: {error:#}"
+                );
+                limit_errors += 1;
+            }
+        }
+    }
+
+    assert_eq!(successes, 1);
+    assert_eq!(limit_errors, 2);
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "concurrent opens must not overshoot max_transports"
+    );
+    kill_and_shutdown(&control, shells).await;
 }
 
 async fn kill_and_shutdown(control: &cob_ssh::SshControl, shells: Vec<SshSession>) {

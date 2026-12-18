@@ -41,7 +41,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
 const CHANNEL_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
-/// Opening a large restored layout can require several serialized overflow
+/// Opening a large restored layout can require several overflow
 /// authentications before all pane shells have a channel. Keep that bounded,
 /// but separate it from the short per-channel setup deadline.
 const SHELL_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -420,13 +420,17 @@ struct ControlInner {
     /// concurrently; shutdown takes the write side before closing transports,
     /// so no channel can be returned after shutdown completes.
     lifecycle: RwLock<()>,
-    /// One authenticated transport per `MaxSessions` window. The first link is
-    /// created by `connect_session`; more are added when long-lived shells
-    /// exhaust its channel budget. Only brief, non-async critical sections use
-    /// this lock so the UI can inspect transport health synchronously.
-    links: std::sync::Mutex<Vec<Arc<SshLink>>>,
-    /// Serializes overflow authentication so a burst of pane restores reuses
-    /// the capacity of the newly added link instead of opening one each.
+    /// One authenticated transport per `MaxSessions` window plus in-flight
+    /// growth reservations. The first link is created by `connect_session`;
+    /// more are added when long-lived shells exhaust its channel budget. Only
+    /// brief, non-async critical sections use this lock so the UI can inspect
+    /// transport health synchronously.
+    pool: std::sync::Mutex<PoolState>,
+    /// Serializes overflow authentication for shared channel kinds so a burst
+    /// of SFTP/control requests reuses the capacity of the newly added link
+    /// instead of opening one each. Shells need one dedicated transport per
+    /// terminal and reserve slots independently, so they do not hold this
+    /// lock across network authentication.
     grow: Mutex<()>,
     /// Cached SFTP subsystem plus the channel permit that keeps the live-channel
     /// budget reserved while it exists.
@@ -436,6 +440,50 @@ struct ControlInner {
     sftp_open: Mutex<()>,
     /// Backoff after failed overflow authentication.
     auth_backoff: std::sync::Mutex<AuthBackoff>,
+}
+
+#[derive(Default)]
+struct PoolState {
+    links: Vec<Arc<SshLink>>,
+    /// Transport slots reserved by in-flight overflow opens. Counting these
+    /// alongside `links` keeps `max_transports` strict while independent shell
+    /// opens authenticate concurrently.
+    pending_grows: usize,
+}
+
+/// Keeps a reserved transport slot while an overflow transport is connecting.
+/// Dropping it (on failure or cancellation) releases the slot.
+struct TransportReservation {
+    inner: Option<Arc<ControlInner>>,
+}
+
+impl TransportReservation {
+    /// Publish the authenticated link and release its reservation atomically,
+    /// so concurrent opens cannot observe an overshoot or a false limit.
+    fn publish(mut self, link: Arc<SshLink>) {
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        let mut pool = inner
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.links.push(link);
+        pool.pending_grows = pool.pending_grows.saturating_sub(1);
+    }
+}
+
+impl Drop for TransportReservation {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        let mut pool = inner
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.pending_grows = pool.pending_grows.saturating_sub(1);
+    }
 }
 
 #[derive(Default)]
@@ -531,6 +579,17 @@ struct OpenedSessionChannel {
     channel: Channel<russh::client::Msg>,
     lease: ChannelLease,
     link: Arc<SshLink>,
+}
+
+#[derive(Default)]
+struct ExistingLinkScan {
+    opened: Option<OpenedSessionChannel>,
+    last_error: Option<anyhow::Error>,
+}
+
+enum TransportReserveOutcome {
+    Reserved(TransportReservation),
+    LimitReached { growth_in_flight: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -773,7 +832,10 @@ impl SshControl {
             config,
             closed: AtomicBool::new(false),
             lifecycle: RwLock::new(()),
-            links: std::sync::Mutex::new(vec![Arc::new(SshLink::new(handle))]),
+            pool: std::sync::Mutex::new(PoolState {
+                links: vec![Arc::new(SshLink::new(handle))],
+                pending_grows: 0,
+            }),
             grow: Mutex::new(()),
             sftp: Mutex::new(None),
             sftp_open: Mutex::new(()),
@@ -808,11 +870,12 @@ impl SshControl {
     }
 
     fn links_snapshot(&self) -> Vec<Arc<SshLink>> {
-        self.inner
-            .links
+        let pool = self
+            .inner
+            .pool
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.links.clone()
     }
 
     /// Health of the whole pool. Only alive, non-unhealthy links count as
@@ -855,25 +918,36 @@ impl SshControl {
     }
 
     fn live_links(&self) -> Vec<Arc<SshLink>> {
-        let links = self.links_snapshot();
-        let mut live = Vec::with_capacity(links.len());
-        let mut dead = Vec::new();
-        for link in links {
-            if link.is_connected() {
-                live.push(link);
-            } else {
-                dead.push(link);
-            }
+        let mut pool = self
+            .inner
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.links.retain(|link| link.is_connected());
+        pool.links.clone()
+    }
+
+    fn transport_limit(&self) -> usize {
+        self.inner.config.max_transports.max(1)
+    }
+
+    fn try_reserve_transport(&self) -> TransportReserveOutcome {
+        let max_transports = self.transport_limit();
+        let mut pool = self
+            .inner
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.links.retain(|link| link.is_connected());
+        if pool.links.len().saturating_add(pool.pending_grows) >= max_transports {
+            return TransportReserveOutcome::LimitReached {
+                growth_in_flight: pool.pending_grows > 0 && pool.links.len() < max_transports,
+            };
         }
-        if !dead.is_empty() {
-            let mut links = self
-                .inner
-                .links
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            links.retain(|candidate| !dead.iter().any(|dead| Arc::ptr_eq(candidate, dead)));
-        }
-        live
+        pool.pending_grows += 1;
+        TransportReserveOutcome::Reserved(TransportReservation {
+            inner: Some(Arc::clone(&self.inner)),
+        })
     }
 
     async fn open_session_at(
@@ -1021,6 +1095,68 @@ impl SshControl {
         kind: ChannelKind,
         deadline: Instant,
     ) -> anyhow::Result<OpenedSessionChannel> {
+        match kind {
+            ChannelKind::Shell => self.open_overflow_shell_channel(deadline).await,
+            ChannelKind::Sftp | ChannelKind::Control => {
+                self.open_overflow_shared_channel(kind, deadline).await
+            }
+        }
+    }
+
+    /// Interactive shells each require their own transport, so they reserve a
+    /// slot and authenticate without waiting behind a global grow lock. Other
+    /// shell opens make progress in parallel; a shared-capacity grow that was
+    /// already in flight is allowed to finish before reporting the cap so its
+    /// new link can still supply an unused shell slot.
+    async fn open_overflow_shell_channel(
+        &self,
+        deadline: Instant,
+    ) -> anyhow::Result<OpenedSessionChannel> {
+        let kind = ChannelKind::Shell;
+        loop {
+            if self.inner.closed.load(Ordering::SeqCst) {
+                bail!("SSH connection is closed; reconnect required");
+            }
+            if Instant::now() >= deadline {
+                bail!("timed out opening an SSH channel");
+            }
+            let scan = self.scan_existing_links(kind, deadline).await?;
+            if let Some(opened) = scan.opened {
+                return Ok(opened);
+            }
+            let reservation = match self.try_reserve_transport() {
+                TransportReserveOutcome::Reserved(reservation) => reservation,
+                TransportReserveOutcome::LimitReached {
+                    growth_in_flight: true,
+                } => {
+                    sleep(Duration::from_millis(10)).await;
+                    continue;
+                }
+                TransportReserveOutcome::LimitReached {
+                    growth_in_flight: false,
+                } => {
+                    if let Some(error) = scan.last_error {
+                        return Err(error);
+                    }
+                    let max_transports = self.transport_limit();
+                    bail!(
+                        "SSH transport limit reached ({max_transports}); close a shell or raise max_transports"
+                    );
+                }
+            };
+            return self
+                .connect_overflow_transport(kind, deadline, reservation)
+                .await;
+        }
+    }
+
+    /// SFTP and control channels can share a newly grown transport, so keep
+    /// serializing their overflow path and rescan after acquiring the lock.
+    async fn open_overflow_shared_channel(
+        &self,
+        kind: ChannelKind,
+        deadline: Instant,
+    ) -> anyhow::Result<OpenedSessionChannel> {
         let kind_name = match kind {
             ChannelKind::Shell => "shell",
             ChannelKind::Sftp => "SFTP",
@@ -1043,15 +1179,54 @@ impl SshControl {
         if Instant::now() >= deadline {
             bail!("timed out opening an SSH channel");
         }
-        // Another pane may have added a link while this caller waited for the
-        // grow lock. Always rescan every link, including for a server-reported
-        // session limit, so concurrent restores do not authenticate redundant
-        // transports.
-        let mut last_error = None;
+        loop {
+            // Another caller may have added a link while this caller waited
+            // for the grow lock. Always rescan before authenticating.
+            let scan = self.scan_existing_links(kind, deadline).await?;
+            if let Some(opened) = scan.opened {
+                return Ok(opened);
+            }
+            let reservation = match self.try_reserve_transport() {
+                TransportReserveOutcome::Reserved(reservation) => reservation,
+                TransportReserveOutcome::LimitReached {
+                    growth_in_flight: true,
+                } => {
+                    if Instant::now() >= deadline {
+                        bail!("timed out opening an SSH channel");
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                    continue;
+                }
+                TransportReserveOutcome::LimitReached {
+                    growth_in_flight: false,
+                } => {
+                    if let Some(error) = scan.last_error {
+                        return Err(error);
+                    }
+                    let max_transports = self.transport_limit();
+                    bail!(
+                        "SSH transport limit reached ({max_transports}); close a shell or raise max_transports"
+                    );
+                }
+            };
+            return self
+                .connect_overflow_transport(kind, deadline, reservation)
+                .await;
+        }
+    }
+
+    async fn scan_existing_links(
+        &self,
+        kind: ChannelKind,
+        deadline: Instant,
+    ) -> anyhow::Result<ExistingLinkScan> {
+        let mut scan = ExistingLinkScan::default();
         let mut shortage_error = None;
         for link in self.live_links() {
             if Instant::now() >= deadline {
-                return Err(last_error
+                return Err(scan
+                    .last_error
+                    .take()
                     .unwrap_or_else(|| anyhow::anyhow!("timed out opening an SSH channel")));
             }
             if link.at_session_limit() || link.is_unhealthy() {
@@ -1065,11 +1240,12 @@ impl SshControl {
             };
             match link.open_channel(deadline).await {
                 Ok(channel) => {
-                    return Ok(OpenedSessionChannel {
+                    scan.opened = Some(OpenedSessionChannel {
                         channel,
                         lease,
                         link,
                     });
+                    return Ok(scan);
                 }
                 Err(error) => {
                     drop(lease);
@@ -1088,7 +1264,7 @@ impl SshControl {
                             // A broken/refusing link must not stop the rescan
                             // from trying the remaining links or a fresh
                             // transport.
-                            last_error = Some(error);
+                            scan.last_error = Some(error);
                         }
                     }
                 }
@@ -1098,20 +1274,30 @@ impl SshControl {
             return Err(error);
         }
         if Instant::now() >= deadline {
-            return Err(
-                last_error.unwrap_or_else(|| anyhow::anyhow!("timed out opening an SSH channel"))
-            );
+            return Err(scan
+                .last_error
+                .take()
+                .unwrap_or_else(|| anyhow::anyhow!("timed out opening an SSH channel")));
         }
+        Ok(scan)
+    }
 
-        let live_count = self.live_links().len();
-        let max_transports = self.inner.config.max_transports.max(1);
-        if live_count >= max_transports {
-            if let Some(error) = last_error {
-                return Err(error);
-            }
-            bail!(
-                "SSH transport limit reached ({max_transports}); close a shell or raise max_transports"
-            );
+    async fn connect_overflow_transport(
+        &self,
+        kind: ChannelKind,
+        deadline: Instant,
+        reservation: TransportReservation,
+    ) -> anyhow::Result<OpenedSessionChannel> {
+        let kind_name = match kind {
+            ChannelKind::Shell => "shell",
+            ChannelKind::Sftp => "SFTP",
+            ChannelKind::Control => "control",
+        };
+        if self.inner.closed.load(Ordering::SeqCst) {
+            bail!("SSH connection is closed; reconnect required");
+        }
+        if Instant::now() >= deadline {
+            bail!("timed out opening an SSH channel");
         }
         self.wait_for_auth_slot().await?;
         log::info!(
@@ -1180,13 +1366,10 @@ impl SshControl {
             link.shutdown().await;
             bail!("SSH connection is closed; reconnect required");
         }
-        let mut links = self
-            .inner
-            .links
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        links.push(link.clone());
-        drop(links);
+        // Publish the link and release its reservation under one lock so
+        // concurrent opens never observe a transient overshoot or a false
+        // transport-limit result.
+        reservation.publish(link.clone());
         log::info!(
             "SSH {}: opened another transport for {kind_name} capacity after {:?}",
             self.inner.config.label(),
@@ -1253,7 +1436,7 @@ impl SshControl {
         let started = Instant::now();
         let opened = self.open_plain_shell_channel(config, deadline).await?;
         let link = opened.link;
-        log::debug!(
+        log::info!(
             "SSH shell {}: plain shell channel ready after {:?}",
             config.label(),
             started.elapsed(),
@@ -1844,13 +2027,14 @@ impl SshControl {
         // Release the cached channel before closing its transport so the
         // server observes a clean teardown.
         let _ = self.inner.sftp.lock().await.take();
-        let links = std::mem::take(
-            &mut *self
+        let links = {
+            let mut pool = self
                 .inner
-                .links
+                .pool
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut pool.links)
+        };
         for link in links {
             let _ = timeout(LINK_SHUTDOWN_TIMEOUT, link.shutdown()).await;
         }
@@ -1864,11 +2048,13 @@ async fn reap_idle_transports(inner: &Arc<ControlInner>, idle_for: Duration) {
     if inner.closed.load(Ordering::SeqCst) {
         return;
     }
-    let links = inner
-        .links
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
+    let links = {
+        let pool = inner
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pool.links.clone()
+    };
     if links.is_empty() {
         return;
     }
@@ -1929,11 +2115,12 @@ async fn reap_idle_transports(inner: &Arc<ControlInner>, idle_for: Duration) {
         return;
     }
     {
-        let mut links = inner
-            .links
+        let mut pool = inner
+            .pool
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        links.retain(|candidate| !retire.iter().any(|retired| Arc::ptr_eq(candidate, retired)));
+        pool.links
+            .retain(|candidate| !retire.iter().any(|retired| Arc::ptr_eq(candidate, retired)));
     }
     for link in retire {
         log::debug!("retiring an idle SSH transport");
