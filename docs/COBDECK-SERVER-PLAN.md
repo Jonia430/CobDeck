@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前八个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载 → 文件写操作幂等键）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20、§21）。
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前九个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载 → 文件写操作幂等键 → 有界事件队列/按 topic 取消订阅/重复 Git 事件抑制）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20、§21、§22）。
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -660,8 +660,41 @@ Desktop (cobdeck)
 
 ### 21.3 M1 尚未完成
 
+> 事件队列反压、按 topic 取消订阅与 Git 重复事件抑制已在 §22 第九阶段完成。
+
 - 幂等键目前只覆盖 Files 写操作与 `upload.finish`；`upload.begin/chunk`、Git 写操作尚无幂等 key；整段上传网络重试仍需要客户端复用同一 `upload_id` 或自行恢复 offset。
 - 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
 - Files：长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消；上传会话尚无进度事件。
 - Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。
 - 事件：每连接事件队列仍为无界 `mpsc`，尚无显式反压/丢弃策略；`events.unsubscribe` 仅支持按 workspace 整体取消；Git 写后事件与随后的 watcher 批次可能重复。
+
+
+## 22. M1 第九阶段落地记录（2026-12-18）
+
+范围：事件推送从无界 `mpsc` 改为有界队列并显式报告滞后，`events.unsubscribe` 支持移除部分 topic，抑制 Git 写后即时事件与随后 watcher 批次的重复 `git.changed`；仍不包含桌面端 Backend 切换和打包内置 server。
+
+### 22.1 新增与调整
+
+- **`cob-server-protocol`**：
+  - 新增 topic 常量 `events.lagged` 与 `EventsLaggedPayload { workspace_id, dropped, seq }`：连接事件队列满时丢弃后续事件，并在下次排空时提示客户端用 `events.since` 或重新加载快照重同步。
+  - `UnsubscribeEventsParams` 新增可选 `topics`（空表示整 workspace 退订）；`UnsubscribeEventsResult` 新增 `removed_topics`，`unsubscribed` 表示该 workspace 订阅已被完全移除。
+- **`cob-server-core`**：
+  - `Core::event_stream` / `event_stream_with_wake` 改为返回 `EventStream`；每次连接队列上限 `EVENT_QUEUE_LIMIT = 256`，满时按 workspace 累计 `dropped` 与最新 `seq`，通过 `drain()` 的 `EventDrain { events, lagged }` 交给传输层；丢弃流后自动从广播列表移除。
+  - `WorkspaceState` 记录写后即时 `git.changed` 时间（10 秒窗口）：随后仅包含 `.git/` 元数据路径的 watcher 批次不再重复发布 `git.changed`（`files.changed.git_changed` 同步为 false）；包含工作区文件改动、溢出或超时的批次仍发布 `git.changed`。
+- **`cobdeck-server`**：
+  - `Connection` 持有 `EventStream`；`poll_events` 先按订阅与 topic 过滤发送事件，再为仍订阅的 workspace 发送 `events.lagged`。
+  - `TopicFilter` 支持全量模式下的排除集合：按 topic 退订从 catch-all 过滤中排除该 topic 且保留其余/未来 topic；显式模式下移除最后一个 topic 时自动删除 workspace 订阅并在全部为空时释放事件流。
+- **`cob-server-client`**：新增 `unsubscribe_events_topics`，`unsubscribe_events` 保持整 workspace 退订语义并复用新方法。
+- **测试**：`cob-server-protocol` 13 个（新增 `events.lagged` 与 `removed_topics` 断言）、`cob-server-core` 27 个（新增有界队列丢弃/滞后统计、即时 Git 事件抑制元数据批次重复）、`cobdeck-server` 单元 14 个（新增 topic 过滤排除、按 topic 退订、滞后通知输出）、`ssh_attach` 2 个、`stdio` 10 个（新增跨 stdio 的按 topic 退订与整退订组合）。
+
+### 22.2 测试
+
+- `cargo test -p cob-server-protocol -p cob-server-client -p cob-server-core`、`cargo test -p cobdeck-server` 通过；`cargo fmt` 与 `scripts/check-layers.ps1` 通过。
+
+### 22.3 M1 尚未完成
+
+- 事件队列满时目前直接丢弃新事件并累计滞后计数，暂无按 topic 合并/压缩策略（例如连续 `files.changed` 合并）；`events.lagged` 仅提示需重同步，不会自动重放日志。
+- 幂等键目前只覆盖 Files 写操作与 `upload.finish`；`upload.begin/chunk`、Git 写操作尚无幂等 key；整段上传网络重试仍需要客户端复用同一 `upload_id` 或自行恢复 offset。
+- 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
+- Files：长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消；上传会话尚无进度事件。
+- Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。

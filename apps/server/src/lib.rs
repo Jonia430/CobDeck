@@ -8,17 +8,17 @@ pub mod state;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cob_server_core::{Core, CoreEvent};
+use cob_server_core::{Core, EventDrain, EventStream, LaggedEvents};
 use cob_server_protocol::{
     CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH,
     CAPABILITY_SEARCH, CAPABILITY_WORKSPACE, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS,
-    ErrorCode, HealthResult, METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE, PROTOCOL_VERSION,
-    PlatformInfo, ProtocolError, ServerInfo, ServerMessage, SubscribeEventsParams,
-    SubscribeEventsResult, UnsubscribeEventsParams, UnsubscribeEventsResult, decode, echo_payload,
-    write_message,
+    ErrorCode, EventsLaggedPayload, HealthResult, METHOD_EVENTS_SUBSCRIBE,
+    METHOD_EVENTS_UNSUBSCRIBE, PROTOCOL_VERSION, PlatformInfo, ProtocolError, ServerInfo,
+    ServerMessage, SubscribeEventsParams, SubscribeEventsResult, TOPIC_EVENTS_LAGGED,
+    UnsubscribeEventsParams, UnsubscribeEventsResult, decode, echo_payload, write_message,
 };
 
 /// How many heartbeat intervals may pass without a pong before the server
@@ -83,24 +83,60 @@ pub enum Progress {
 }
 
 /// Topic filter of one workspace subscription. Empty topic lists subscribe
-/// to every topic (`all = true`); repeated subscriptions merge filters.
+/// to every topic (`all = true`, with explicit `excluded` topics removed);
+/// repeated subscriptions merge filters.
 #[derive(Default)]
 struct TopicFilter {
     all: bool,
     topics: HashSet<String>,
+    excluded: HashSet<String>,
 }
 
 impl TopicFilter {
     fn matches(&self, topic: &str) -> bool {
-        self.all || self.topics.contains(topic)
+        if topic == TOPIC_EVENTS_LAGGED {
+            return true;
+        }
+        if self.all {
+            !self.excluded.contains(topic)
+        } else {
+            self.topics.contains(topic)
+        }
     }
 
     fn merge(&mut self, topics: Vec<String>) {
         if topics.is_empty() {
             self.all = true;
             self.topics.clear();
-        } else if !self.all {
+            self.excluded.clear();
+        } else if self.all {
+            for topic in topics {
+                self.excluded.remove(&topic);
+            }
+        } else {
             self.topics.extend(topics);
+        }
+    }
+
+    /// Remove listed topics and return the topics actually removed along with
+    /// whether the filter now subscribes to nothing.
+    fn remove(&mut self, topics: &[String]) -> (Vec<String>, bool) {
+        let mut removed = Vec::new();
+        if self.all {
+            for topic in topics {
+                if self.excluded.insert(topic.clone()) {
+                    removed.push(topic.clone());
+                }
+            }
+            (removed, false)
+        } else {
+            for topic in topics {
+                if self.topics.remove(topic) {
+                    removed.push(topic.clone());
+                }
+            }
+            let empty = self.topics.is_empty();
+            (removed, empty)
         }
     }
 }
@@ -110,7 +146,7 @@ pub struct Connection {
     config: ServerConfig,
     core: Arc<Core>,
     subscriptions: HashMap<String, TopicFilter>,
-    events_rx: Option<mpsc::Receiver<CoreEvent>>,
+    events_rx: Option<EventStream>,
     event_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     started: Instant,
     handshaked: bool,
@@ -164,7 +200,18 @@ impl Connection {
         let Some(events_rx) = self.events_rx.as_ref() else {
             return Ok(Progress::Continue);
         };
-        for event in events_rx.try_iter() {
+        let drain = events_rx.drain();
+        self.write_drain(out, drain)
+    }
+
+    /// Write one drained batch: matching events in order, then lag notices for
+    /// subscribed workspaces (regardless of the topic filter).
+    fn write_drain<W: Write>(
+        &self,
+        out: &mut W,
+        drain: EventDrain,
+    ) -> Result<Progress, cob_server_protocol::FrameError> {
+        for event in drain.events {
             let Some(subscription) = self.subscriptions.get(&event.workspace_id) else {
                 continue;
             };
@@ -179,6 +226,12 @@ impl Connection {
                     payload: event.record.payload,
                 },
             )?;
+        }
+        for lag in drain.lagged {
+            if !self.subscriptions.contains_key(&lag.workspace_id) {
+                continue;
+            }
+            write_lagged_event(out, &lag)?;
         }
         Ok(Progress::Continue)
     }
@@ -434,15 +487,33 @@ impl Connection {
                 );
             }
         };
-        let unsubscribed = self.subscriptions.remove(&params.workspace_id).is_some();
+        let (unsubscribed, removed_topics) = if params.topics.is_empty() {
+            (
+                self.subscriptions.remove(&params.workspace_id).is_some(),
+                Vec::new(),
+            )
+        } else {
+            let mut removed = Vec::new();
+            let mut empty = false;
+            if let Some(filter) = self.subscriptions.get_mut(&params.workspace_id) {
+                let outcome = filter.remove(&params.topics);
+                removed = outcome.0;
+                empty = outcome.1;
+            }
+            if empty {
+                self.subscriptions.remove(&params.workspace_id);
+            }
+            (empty, removed)
+        };
         if self.subscriptions.is_empty() {
-            // Drop the event stream so the broadcast sender stops queueing
-            // events (and waking this connection) until it subscribes again.
+            // Drop the event stream so the broadcast stops queueing events
+            // (and waking this connection) until it subscribes again.
             self.events_rx = None;
         }
         let result = UnsubscribeEventsResult {
             workspace_id: params.workspace_id,
             unsubscribed,
+            removed_topics,
         };
         match serde_json::to_value(result) {
             Ok(value) => ServerMessage::response_ok(id, value),
@@ -476,6 +547,26 @@ impl Connection {
     ) -> Result<Progress, cob_server_protocol::FrameError> {
         self.protocol_error(out, code, message)
     }
+}
+
+/// Encode one lag notice as an `events.lagged` event frame.
+fn write_lagged_event<W: Write>(
+    out: &mut W,
+    lag: &LaggedEvents,
+) -> Result<(), cob_server_protocol::FrameError> {
+    let payload = EventsLaggedPayload {
+        workspace_id: lag.workspace_id.clone(),
+        dropped: lag.dropped,
+        seq: lag.seq,
+    };
+    write_message(
+        out,
+        &ServerMessage::Event {
+            topic: TOPIC_EVENTS_LAGGED.to_string(),
+            seq: lag.seq,
+            payload: serde_json::to_value(payload).unwrap_or(serde_json::Value::Null),
+        },
+    )
 }
 
 /// Serve one blocking connection without heartbeat timers. Used by tests and
@@ -788,6 +879,166 @@ mod tests {
         assert!(filter.matches(cob_server_protocol::TOPIC_GIT_CHANGED));
         filter.merge(Vec::new());
         assert!(filter.matches("anything"));
+
+        // Unsubscribing one topic from the catch-all filter excludes it and
+        // keeps other (including future) topics; re-subscribing restores it.
+        let (removed, empty) =
+            filter.remove(&[cob_server_protocol::TOPIC_FILES_CHANGED.to_string()]);
+        assert_eq!(
+            removed,
+            vec![cob_server_protocol::TOPIC_FILES_CHANGED.to_string()]
+        );
+        assert!(!empty);
+        assert!(!filter.matches(cob_server_protocol::TOPIC_FILES_CHANGED));
+        assert!(filter.matches(cob_server_protocol::TOPIC_GIT_CHANGED));
+        assert!(filter.matches(cob_server_protocol::TOPIC_EVENTS_LAGGED));
+        filter.merge(vec![cob_server_protocol::TOPIC_FILES_CHANGED.to_string()]);
+        assert!(filter.matches(cob_server_protocol::TOPIC_FILES_CHANGED));
+
+        // In explicit mode removing the last topic empties the filter.
+        let mut explicit = TopicFilter::default();
+        explicit.merge(vec![cob_server_protocol::TOPIC_GIT_CHANGED.to_string()]);
+        let (removed, empty) =
+            explicit.remove(&[cob_server_protocol::TOPIC_FILES_CHANGED.to_string()]);
+        assert!(removed.is_empty());
+        assert!(!empty);
+        let (removed, empty) =
+            explicit.remove(&[cob_server_protocol::TOPIC_GIT_CHANGED.to_string()]);
+        assert_eq!(
+            removed,
+            vec![cob_server_protocol::TOPIC_GIT_CHANGED.to_string()]
+        );
+        assert!(empty);
+    }
+
+    #[test]
+    fn unsubscribe_topics_keeps_remaining_filter_and_releases_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::new());
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let mut connection = Connection::with_core(config(), core);
+        let mut out = Vec::new();
+        connection.on_message(hello(), &mut out).unwrap();
+        let subscribe = connection.handle_request(
+            1,
+            METHOD_EVENTS_SUBSCRIBE,
+            &json!({
+                "workspace_id": info.id,
+                "topics": [
+                    cob_server_protocol::TOPIC_FILES_CHANGED,
+                    cob_server_protocol::TOPIC_GIT_CHANGED,
+                ],
+            }),
+        );
+        assert!(matches!(
+            subscribe,
+            ServerMessage::Response { error: None, .. }
+        ));
+
+        let partial = connection.handle_request(
+            2,
+            METHOD_EVENTS_UNSUBSCRIBE,
+            &json!({
+                "workspace_id": info.id,
+                "topics": [cob_server_protocol::TOPIC_FILES_CHANGED],
+            }),
+        );
+        match partial {
+            ServerMessage::Response {
+                result: Some(value),
+                error: None,
+                ..
+            } => {
+                let result: UnsubscribeEventsResult = serde_json::from_value(value).unwrap();
+                assert!(!result.unsubscribed);
+                assert_eq!(
+                    result.removed_topics,
+                    vec![cob_server_protocol::TOPIC_FILES_CHANGED.to_string()]
+                );
+            }
+            other => panic!("expected unsubscribe response, got {other:?}"),
+        }
+        assert!(connection.events_rx.is_some());
+        let filter = connection.subscriptions.get(&info.id).unwrap();
+        assert!(!filter.matches(cob_server_protocol::TOPIC_FILES_CHANGED));
+        assert!(filter.matches(cob_server_protocol::TOPIC_GIT_CHANGED));
+
+        let last = connection.handle_request(
+            3,
+            METHOD_EVENTS_UNSUBSCRIBE,
+            &json!({
+                "workspace_id": info.id,
+                "topics": [cob_server_protocol::TOPIC_GIT_CHANGED],
+            }),
+        );
+        match last {
+            ServerMessage::Response {
+                result: Some(value),
+                error: None,
+                ..
+            } => {
+                let result: UnsubscribeEventsResult = serde_json::from_value(value).unwrap();
+                assert!(result.unsubscribed);
+                assert_eq!(
+                    result.removed_topics,
+                    vec![cob_server_protocol::TOPIC_GIT_CHANGED.to_string()]
+                );
+            }
+            other => panic!("expected unsubscribe response, got {other:?}"),
+        }
+        assert!(connection.subscriptions.is_empty());
+        assert!(connection.events_rx.is_none());
+    }
+
+    #[test]
+    fn lagged_notice_writes_event_for_subscribed_workspace() {
+        let mut connection = Connection::new(config());
+        let mut filter = TopicFilter::default();
+        filter.merge(Vec::new());
+        connection.subscriptions.insert("ws-1".into(), filter);
+        let mut out = Vec::new();
+        connection
+            .write_drain(
+                &mut out,
+                EventDrain {
+                    events: Vec::new(),
+                    lagged: vec![
+                        LaggedEvents {
+                            workspace_id: "ws-1".into(),
+                            dropped: 7,
+                            seq: 42,
+                        },
+                        LaggedEvents {
+                            workspace_id: "ws-other".into(),
+                            dropped: 3,
+                            seq: 9,
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+        let replies = messages(&out);
+        assert_eq!(replies.len(), 1);
+        match &replies[0] {
+            ServerMessage::Event {
+                topic,
+                seq,
+                payload,
+            } => {
+                assert_eq!(topic, TOPIC_EVENTS_LAGGED);
+                assert_eq!(*seq, 42);
+                let payload: EventsLaggedPayload = serde_json::from_value(payload.clone()).unwrap();
+                assert_eq!(
+                    payload,
+                    EventsLaggedPayload {
+                        workspace_id: "ws-1".into(),
+                        dropped: 7,
+                        seq: 42,
+                    }
+                );
+            }
+            other => panic!("expected lagged event, got {other:?}"),
+        }
     }
 
     #[test]

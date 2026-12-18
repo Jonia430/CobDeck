@@ -467,15 +467,27 @@ impl Client {
         })
     }
 
-    /// Remove this connection's subscription for one workspace.
+    /// Remove this connection's whole subscription for one workspace.
     pub async fn unsubscribe_events(
         &self,
         workspace_id: &str,
+    ) -> Result<UnsubscribeEventsResult, ClientError> {
+        self.unsubscribe_events_topics(workspace_id, Vec::new())
+            .await
+    }
+
+    /// Remove the listed event topics from this connection's subscription for
+    /// one workspace, keeping any other subscribed topics.
+    pub async fn unsubscribe_events_topics(
+        &self,
+        workspace_id: &str,
+        topics: Vec<String>,
     ) -> Result<UnsubscribeEventsResult, ClientError> {
         self.request_typed(
             METHOD_EVENTS_UNSUBSCRIBE,
             &UnsubscribeEventsParams {
                 workspace_id: workspace_id.to_string(),
+                topics,
             },
         )
         .await

@@ -5,7 +5,7 @@
 //! batches that bump the workspace generation and fan out `files.changed` (and
 //! `git.changed`) events. Files and Git share that single change source.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -43,8 +43,14 @@ use crate::{files, git, search, transfer};
 
 /// Maximum number of events retained per workspace for `events.since`.
 pub const EVENT_LOG_LIMIT: usize = 256;
+/// Maximum number of live events queued for one connection before older
+/// events are dropped and a lag notice is recorded.
+pub const EVENT_QUEUE_LIMIT: usize = 256;
 /// Quiet window used to merge one filesystem burst into a single batch.
 const WATCH_QUIET_DURATION: Duration = Duration::from_millis(350);
+/// How long an immediate `git.changed` event suppresses a following
+/// metadata-only watcher `git.changed` duplicate.
+const GIT_EVENT_DEDUPE_WINDOW: Duration = Duration::from_secs(10);
 /// Cap on distinct paths collected from one burst before signalling overflow.
 const MAX_WATCH_PATHS: usize = 4096;
 /// Number of completed idempotent mutation results retained for retries.
@@ -103,8 +109,64 @@ struct Inner {
 
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
+/// Live event stream for one connection. The queue is bounded: when a slow
+/// consumer lets it fill, further events are dropped and counted per workspace
+/// so the next drain can report a lag notice instead of growing without bound.
+pub struct EventStream {
+    state: Arc<Mutex<StreamState>>,
+}
+
+/// Result of draining a live event stream.
+#[derive(Debug, Default)]
+pub struct EventDrain {
+    /// Queued events in publication order.
+    pub events: Vec<CoreEvent>,
+    /// Per-workspace notice about events dropped since the last drain.
+    pub lagged: Vec<LaggedEvents>,
+}
+
+/// How many events were dropped for one workspace while its stream was full.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaggedEvents {
+    pub workspace_id: String,
+    pub dropped: u64,
+    /// Sequence of the newest dropped event.
+    pub seq: u64,
+}
+
+#[derive(Default)]
+struct StreamState {
+    queue: VecDeque<CoreEvent>,
+    lagged: BTreeMap<String, LaggedState>,
+}
+
+struct LaggedState {
+    dropped: u64,
+    seq: u64,
+}
+
+impl EventStream {
+    /// Remove and return queued events plus the accumulated lag notices.
+    pub fn drain(&self) -> EventDrain {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let events = state.queue.drain(..).collect();
+        let lagged = std::mem::take(&mut state.lagged)
+            .into_iter()
+            .map(|(workspace_id, lag)| LaggedEvents {
+                workspace_id,
+                dropped: lag.dropped,
+                seq: lag.seq,
+            })
+            .collect();
+        EventDrain { events, lagged }
+    }
+}
+
 struct Subscriber {
-    events: mpsc::Sender<CoreEvent>,
+    state: std::sync::Weak<Mutex<StreamState>>,
     wake: Option<WakeCallback>,
 }
 
@@ -119,14 +181,18 @@ impl Broadcast {
         }
     }
 
-    fn subscribe(&self, wake: Option<WakeCallback>) -> mpsc::Receiver<CoreEvent> {
-        let (events, receiver) = mpsc::channel();
+    fn subscribe(&self, wake: Option<WakeCallback>) -> EventStream {
+        let state = Arc::new(Mutex::new(StreamState::default()));
         let mut subscribers = self
             .subscribers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        subscribers.push(Subscriber { events, wake });
-        receiver
+        subscribers.retain(|subscriber| subscriber.state.strong_count() > 0);
+        subscribers.push(Subscriber {
+            state: Arc::downgrade(&state),
+            wake,
+        });
+        EventStream { state }
     }
 
     fn publish(&self, events: Vec<CoreEvent>) {
@@ -138,9 +204,24 @@ impl Broadcast {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         subscribers.retain(|subscriber| {
-            for event in &events {
-                if subscriber.events.send(event.clone()).is_err() {
-                    return false;
+            let Some(state) = subscriber.state.upgrade() else {
+                return false;
+            };
+            {
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for event in &events {
+                    if state.queue.len() < EVENT_QUEUE_LIMIT {
+                        state.queue.push_back(event.clone());
+                    } else {
+                        let lag = state
+                            .lagged
+                            .entry(event.workspace_id.clone())
+                            .or_insert(LaggedState { dropped: 0, seq: 0 });
+                        lag.dropped += 1;
+                        lag.seq = event.record.seq;
+                    }
                 }
             }
             if let Some(wake) = &subscriber.wake {
@@ -176,17 +257,14 @@ impl Core {
 
     /// Create an independent event stream for one connection. Events are
     /// fanned out to every live stream; the caller filters by workspace and
-    /// topic. Dropping the returned receiver removes the stream.
-    pub fn event_stream(&self) -> mpsc::Receiver<CoreEvent> {
+    /// topic. Dropping the returned stream removes it from the broadcast.
+    pub fn event_stream(&self) -> EventStream {
         self.broadcast.subscribe(None)
     }
 
     /// Like [`Self::event_stream`], and also invokes `wake` after events are
     /// queued so a transport loop blocked on input can poll promptly.
-    pub fn event_stream_with_wake(
-        &self,
-        wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> mpsc::Receiver<CoreEvent> {
+    pub fn event_stream_with_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) -> EventStream {
         self.broadcast.subscribe(Some(wake))
     }
 
@@ -776,6 +854,9 @@ struct WorkspaceState {
     /// Cached `git status` keyed by workspace generation. Watcher batches
     /// advance the generation; direct file mutations clear the entry.
     git_status: Mutex<Option<(u64, GitStatusResult)>>,
+    /// Time of the latest immediate `git.changed` event. The next watcher
+    /// batch of `.git/` metadata only suppresses its duplicate `git.changed`.
+    pending_git_notice: Mutex<Option<Instant>>,
 }
 
 impl WorkspaceState {
@@ -786,6 +867,7 @@ impl WorkspaceState {
             seq: AtomicU64::new(0),
             log: Mutex::new(VecDeque::new()),
             git_status: Mutex::new(None),
+            pending_git_notice: Mutex::new(None),
         }
     }
 
@@ -857,19 +939,21 @@ impl WorkspaceState {
 
     fn publish_batch(&self, batch: &WatchBatch) -> Vec<CoreEvent> {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let suppress_git_event = batch.git_changed && self.consume_git_notice(batch);
+        let git_changed = batch.git_changed && !suppress_git_event;
         let files_payload = FilesChangedPayload {
             workspace_id: self.id.clone(),
             generation,
             paths: batch.paths.clone(),
             tree_paths: batch.tree_paths.clone(),
             overflow: batch.overflow,
-            git_changed: batch.git_changed,
+            git_changed,
         };
         let mut pending = vec![(
             TOPIC_FILES_CHANGED.to_string(),
             serde_json::to_value(files_payload).unwrap_or(Value::Null),
         )];
-        if batch.git_changed {
+        if git_changed {
             let git_payload = GitChangedPayload {
                 workspace_id: self.id.clone(),
                 generation,
@@ -882,11 +966,35 @@ impl WorkspaceState {
         self.append_events(pending)
     }
 
+    /// Return true when a recent immediate `git.changed` already covers this
+    /// batch: every changed path is Git metadata and the notice is still fresh.
+    fn consume_git_notice(&self, batch: &WatchBatch) -> bool {
+        let notice = self
+            .pending_git_notice
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let Some(at) = notice else {
+            return false;
+        };
+        if at.elapsed() > GIT_EVENT_DEDUPE_WINDOW || batch.overflow || batch.paths.is_empty() {
+            return false;
+        }
+        batch
+            .paths
+            .iter()
+            .all(|path| path == ".git" || path.starts_with(".git/"))
+    }
+
     /// Publish a `git.changed` event immediately after a successful Git
     /// mutation, advancing the generation so caches invalidate without waiting
     /// for the debounced file watcher batch.
     fn publish_git_change(&self) -> Vec<CoreEvent> {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        *self
+            .pending_git_notice
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
         let payload = GitChangedPayload {
             workspace_id: self.id.clone(),
             generation,
@@ -1167,13 +1275,10 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    fn wait_for_events(receiver: &mpsc::Receiver<CoreEvent>, timeout: Duration) -> Vec<CoreEvent> {
+    fn wait_for_events(stream: &EventStream, timeout: Duration) -> Vec<CoreEvent> {
         let deadline = Instant::now() + timeout;
-        let mut collected = Vec::new();
         loop {
-            while let Ok(event) = receiver.try_recv() {
-                collected.push(event);
-            }
+            let collected = stream.drain().events;
             if !collected.is_empty() || Instant::now() >= deadline {
                 return collected;
             }
@@ -1259,6 +1364,78 @@ mod tests {
             second_events.first().map(|event| event.record.seq)
         );
         assert!(wake_count.load(Ordering::SeqCst) > 0);
+    }
+
+    #[test]
+    fn live_event_queue_is_bounded_and_reports_lag() {
+        let broadcast = Broadcast::new();
+        let stream = broadcast.subscribe(None);
+        let event = |index: u64| CoreEvent {
+            workspace_id: "ws-1".into(),
+            record: RecordPayload {
+                topic: TOPIC_FILES_CHANGED.into(),
+                seq: index,
+                payload: Value::Null,
+            },
+        };
+        let total = EVENT_QUEUE_LIMIT as u64 + 10;
+        broadcast.publish((1..=total).map(event).collect());
+        let drain = stream.drain();
+        assert_eq!(drain.events.len(), EVENT_QUEUE_LIMIT);
+        assert_eq!(drain.events.first().unwrap().record.seq, 1);
+        assert_eq!(
+            drain.events.last().unwrap().record.seq,
+            EVENT_QUEUE_LIMIT as u64
+        );
+        assert_eq!(
+            drain.lagged,
+            vec![LaggedEvents {
+                workspace_id: "ws-1".into(),
+                dropped: 10,
+                seq: total,
+            }]
+        );
+        assert!(stream.drain().events.is_empty());
+        assert!(stream.drain().lagged.is_empty());
+
+        drop(stream);
+        broadcast.publish(vec![event(total + 1)]);
+        assert!(broadcast.subscribers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn immediate_git_event_suppresses_metadata_only_watcher_duplicate() {
+        let state = WorkspaceState::new("ws-1".into());
+        assert_eq!(state.publish_git_change().len(), 1);
+        let metadata_batch = WatchBatch {
+            paths: vec![".git/index".into()],
+            tree_paths: vec![".git/index".into()],
+            overflow: false,
+            git_changed: true,
+        };
+        let events = state.publish_batch(&metadata_batch);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].record.topic, TOPIC_FILES_CHANGED);
+        let payload: FilesChangedPayload =
+            serde_json::from_value(events[0].record.payload.clone()).unwrap();
+        assert!(!payload.git_changed);
+
+        // Worktree changes from the same write still raise `git.changed`.
+        assert_eq!(state.publish_git_change().len(), 1);
+        let worktree_batch = WatchBatch {
+            paths: vec!["src/lib.rs".into()],
+            tree_paths: vec!["src/lib.rs".into()],
+            overflow: false,
+            git_changed: true,
+        };
+        let events = state.publish_batch(&worktree_batch);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].record.topic, TOPIC_GIT_CHANGED);
+
+        // Without a pending immediate notice, metadata batches keep the event.
+        let events = state.publish_batch(&metadata_batch);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].record.topic, TOPIC_GIT_CHANGED);
     }
 
     #[test]
@@ -1417,7 +1594,10 @@ mod tests {
         .unwrap();
         // The event is broadcast synchronously before the RPC response.
         let event = events
-            .try_recv()
+            .drain()
+            .events
+            .into_iter()
+            .next()
             .expect("git write must publish git.changed immediately");
         assert_eq!(event.record.topic, TOPIC_GIT_CHANGED);
         let payload: GitChangedPayload = serde_json::from_value(event.record.payload).unwrap();

@@ -103,6 +103,9 @@ pub const METHOD_EVENTS_SINCE: &str = "events.since";
 pub const TOPIC_FILES_CHANGED: &str = "files.changed";
 /// Topic raised when repository state may have changed.
 pub const TOPIC_GIT_CHANGED: &str = "git.changed";
+/// Topic of a synthetic event emitted when a live subscriber fell behind and
+/// the server dropped events queued for its connection.
+pub const TOPIC_EVENTS_LAGGED: &str = "events.lagged";
 
 /// Target platform reported in the handshake.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1078,19 +1081,26 @@ pub struct SubscribeEventsResult {
     pub seq: u64,
 }
 
-/// Parameters of `events.unsubscribe`. Removes the connection's whole
-/// subscription for one workspace.
+/// Parameters of `events.unsubscribe`. An empty `topics` list removes the
+/// connection's whole subscription for one workspace; otherwise only the
+/// listed topics are removed and the remaining filter is kept.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsubscribeEventsParams {
     pub workspace_id: String,
+    /// Topics to remove; empty removes the whole workspace subscription.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<String>,
 }
 
-/// Result of `events.unsubscribe`. `unsubscribed` is false when the connection
-/// had no subscription for that workspace.
+/// Result of `events.unsubscribe`. `unsubscribed` is true when the connection
+/// no longer has a subscription for that workspace; `removed_topics` lists the
+/// topics actually removed by this call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsubscribeEventsResult {
     pub workspace_id: String,
     pub unsubscribed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_topics: Vec<String>,
 }
 
 /// Parameters of `events.since`.
@@ -1146,6 +1156,18 @@ pub struct FilesChangedPayload {
 pub struct GitChangedPayload {
     pub workspace_id: String,
     pub generation: u64,
+}
+
+/// Payload of an `events.lagged` event. The connection's event queue filled up
+/// and `dropped` events were omitted; the client should resync with
+/// `events.since` (using the last applied sequence) or reload snapshots.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventsLaggedPayload {
+    pub workspace_id: String,
+    /// Number of events omitted since the last delivered event.
+    pub dropped: u64,
+    /// Sequence of the newest omitted event.
+    pub seq: u64,
 }
 
 /// Failure while reading or writing a protocol frame.
@@ -1418,15 +1440,28 @@ mod tests {
         let unsubscribe: UnsubscribeEventsParams =
             serde_json::from_value(serde_json::json!({"workspace_id": "ws-1"})).unwrap();
         assert_eq!(unsubscribe.workspace_id, "ws-1");
+        assert!(unsubscribe.topics.is_empty());
         let result = UnsubscribeEventsResult {
             workspace_id: "ws-1".into(),
             unsubscribed: true,
+            removed_topics: vec!["files.changed".into()],
         };
         let value = serde_json::to_value(&result).unwrap();
         assert_eq!(
             serde_json::from_value::<UnsubscribeEventsResult>(value).unwrap(),
             result
         );
+        let lagged = EventsLaggedPayload {
+            workspace_id: "ws-1".into(),
+            dropped: 12,
+            seq: 40,
+        };
+        let value = serde_json::to_value(&lagged).unwrap();
+        assert_eq!(
+            serde_json::from_value::<EventsLaggedPayload>(value).unwrap(),
+            lagged
+        );
+        assert_eq!(TOPIC_EVENTS_LAGGED, "events.lagged");
     }
 
     #[test]

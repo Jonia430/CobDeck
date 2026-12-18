@@ -768,6 +768,24 @@ async fn workspace_files_git_and_events_over_stdio() {
             .all(|record| record.topic == TOPIC_GIT_CHANGED)
     );
 
+    let topic_removed = client
+        .unsubscribe_events_topics(&info.id, vec![TOPIC_FILES_CHANGED.to_string()])
+        .await
+        .unwrap();
+    assert!(topic_removed.unsubscribed);
+    assert_eq!(
+        topic_removed.removed_topics,
+        vec![TOPIC_FILES_CHANGED.to_string()]
+    );
+
+    let all = client.subscribe_events(&info.id).await.unwrap();
+    assert_eq!(all.workspace_id, info.id);
+    let partial = client
+        .unsubscribe_events_topics(&info.id, vec![TOPIC_GIT_CHANGED.to_string()])
+        .await
+        .unwrap();
+    assert!(!partial.unsubscribed);
+    assert_eq!(partial.removed_topics, vec![TOPIC_GIT_CHANGED.to_string()]);
     let unsubscribed = client.unsubscribe_events(&info.id).await.unwrap();
     assert!(unsubscribed.unsubscribed);
     let repeated = client.unsubscribe_events(&info.id).await.unwrap();
