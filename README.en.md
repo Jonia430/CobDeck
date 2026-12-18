@@ -6,6 +6,8 @@ A native terminal workbench built with GPUI, designed for Agent CLIs: manage mul
 
 Local sessions run over PTY and remote sessions connect directly over SSH. Files, Git, search, the editor, and Agent detection behave the same locally and remotely, with no server-side component to deploy. For product positioning and architecture trade-offs see [docs/PRODUCT.md](docs/PRODUCT.md); for the original requirements document see [docs/PRD.md](docs/PRD.md) (historical).
 
+![CobDeck overview](docs/overview.png)
+
 ## Highlights
 
 - **Lightweight and native**: a single Rust process with no Node, Electron, browser, or WebView; GPU-accelerated rendering on the libghostty-vt terminal kernel.

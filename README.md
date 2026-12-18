@@ -6,6 +6,8 @@
 
 本地通过 PTY 运行，远程通过 SSH 直连；文件、Git、搜索、编辑器和 Agent 检测在远程与本地保持一致，无需部署服务端。产品定位与架构取舍见 [docs/PRODUCT.md](docs/PRODUCT.md)，最初的需求梳理见 [docs/PRD.md](docs/PRD.md)（历史文档）。
 
+![CobDeck 界面概览](docs/overview.png)
+
 ## 核心优势
 
 - **轻量原生**：单一 Rust 进程，无 Node、Electron、浏览器或 WebView；GPU 加速，终端内核为 libghostty-vt。
