@@ -88,10 +88,12 @@ Important crate ownership:
 - `cob-git` / `cob-gitcmd` / `cob-search`: Git operations, command
   construction, and search.
 - `cob-connections` / `cob-secret` / `cob-ssh`: saved SSH sessions, DPAPI
-  secrets, and SSH transport.
+  secrets, and SSH transport (including long-lived exec byte streams for the
+  remote server).
 - `cob-server-protocol` / `cob-server-client` / `cob-server-bootstrap`: wire
   protocol (workspace/files/git/events RPCs), async protocol client, and remote
-  server probing/upload/launch preparation for `cobdeck-server`.
+  server probing/upload/launch preparation for `cobdeck-server` (including
+  opening the stdio stream for a verified install).
 - `cob-server-core`: transport-independent server runtime: opened workspaces,
   shared file watcher and event log, workspace-scoped file RPCs (`cob-fs`),
   content/name search (`cob-search`), and Git queries/mutations (`gix` status

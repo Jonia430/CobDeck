@@ -321,6 +321,29 @@ pub fn launch_stdio_command(binary_path: &str, state_root: &str) -> String {
     )
 }
 
+impl ServerInstall {
+    /// `SSH exec` command that starts this installed server over stdio.
+    pub fn launch_stdio_command(&self) -> String {
+        launch_stdio_command(&self.binary_path, &self.state_root)
+    }
+}
+
+/// Deadline for opening the long-lived server stdio channel.
+const LAUNCH_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Open the bidirectional `SSH exec` stream that carries the framed server
+/// protocol over stdio. The caller performs the `hello`/`welcome` handshake on
+/// the returned stream (for example with `cob-server-client`).
+pub async fn open_stdio_stream(
+    control: &SshControl,
+    install: &ServerInstall,
+) -> Result<cob_ssh::ExecStream, BootstrapError> {
+    control
+        .open_exec_stream(&install.launch_stdio_command(), LAUNCH_STREAM_TIMEOUT)
+        .await
+        .map_err(|error| BootstrapError::Remote(format!("server launch failed: {error:#}")))
+}
+
 /// SHA-256 of `bytes` as lowercase hex.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);

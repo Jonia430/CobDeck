@@ -10,9 +10,12 @@ pub mod ssh_config;
 pub mod test_support;
 
 use std::fmt;
+use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -28,7 +31,7 @@ use russh::keys::known_hosts;
 use russh::keys::{PrivateKeyWithHashAlg, load_secret_key, ssh_key};
 use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use russh_sftp::client::SftpSession;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore, mpsc, watch};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use uuid::Uuid;
@@ -2018,6 +2021,40 @@ impl SshControl {
         Ok(sftp)
     }
 
+    /// Open a long-lived bidirectional exec channel with no PTY.
+    ///
+    /// The returned [`ExecStream`] carries the remote process's stdin/stdout
+    /// as raw bytes; remote stderr is drained and discarded. `timeout` bounds
+    /// opening the channel and sending the exec request, not the lifetime of
+    /// the stream. Dropping the stream closes the channel.
+    pub async fn open_exec_stream(
+        &self,
+        command: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<ExecStream> {
+        let deadline = Instant::now() + timeout;
+        let OpenedSessionChannel {
+            channel, mut lease, ..
+        } = self.open_session_at(ChannelKind::Control, deadline).await?;
+        let request = timeout_at(deadline, channel.exec(true, command));
+        tokio::select! {
+            biased;
+            _ = wait_link_failed(&mut lease.link_failed) => {
+                let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+                bail!("SSH transport became unavailable");
+            }
+            result = request => {
+                result
+                    .map_err(|_| anyhow::anyhow!("timed out requesting remote exec"))?
+                    .context("failed to request remote exec")?;
+            }
+        }
+        Ok(ExecStream {
+            stream: channel.into_stream(),
+            lease,
+        })
+    }
+
     /// Disconnect every pooled transport and drop the cached SFTP subsystem.
     /// Cloning `SshControl` after this opens nothing: `open_session_at` reports
     /// that the connection is closed.
@@ -2038,6 +2075,67 @@ impl SshControl {
         for link in links {
             let _ = timeout(LINK_SHUTDOWN_TIMEOUT, link.shutdown()).await;
         }
+    }
+}
+
+/// Long-lived bidirectional exec channel used to carry a framed protocol such
+/// as `cobdeck-server --stdio` over an SSH exec request.
+///
+/// Holding the stream keeps the channel's budget slot reserved and ties its
+/// lifetime to the pooled transport: when the transport fails, reads and
+/// writes return an I/O error instead of waiting forever.
+pub struct ExecStream {
+    stream: russh::ChannelStream<russh::client::Msg>,
+    lease: ChannelLease,
+}
+
+impl ExecStream {
+    fn link_lost(&self) -> Option<io::Error> {
+        if *self.lease.link_failed.borrow() {
+            Some(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "SSH transport became unavailable",
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+impl AsyncRead for ExecStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Some(error) = self.link_lost() {
+            return Poll::Ready(Err(error));
+        }
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ExecStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if let Some(error) = self.link_lost() {
+            return Poll::Ready(Err(error));
+        }
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(error) = self.link_lost() {
+            return Poll::Ready(Err(error));
+        }
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 

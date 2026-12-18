@@ -32,6 +32,8 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+cob-server-bootstrap.workspace = true
 cob-server-client.workspace = true
+cob-ssh = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 tokio.workspace = true

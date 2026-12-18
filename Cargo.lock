@@ -1450,9 +1450,11 @@ version = "0.2.4"
 dependencies = [
  "anyhow",
  "cob-brand",
+ "cob-server-bootstrap",
  "cob-server-client",
  "cob-server-core",
  "cob-server-protocol",
+ "cob-ssh",
  "dirs 6.0.0",
  "env_logger",
  "libc",

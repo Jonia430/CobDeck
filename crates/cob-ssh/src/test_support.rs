@@ -5,9 +5,11 @@
 //! has handed out, so UI tests can assert that panes are created on demand
 //! rather than all at once.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::keys::ssh_key::LineEnding;
@@ -17,7 +19,9 @@ use russh::server::{
     Auth, ChannelOpenHandle, Handler as ServerHandler, Msg, RunningServerHandle, Server as _,
 };
 use russh::{Channel, ChannelId};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
@@ -62,8 +66,18 @@ struct Counters {
     hang_shells: Arc<AtomicBool>,
 }
 
+/// Local program launched for SSH exec requests, bridging the channel to the
+/// child's stdin/stdout. Used to attach a real `cobdeck-server --stdio` in
+/// end-to-end tests.
+#[derive(Clone, Debug)]
+struct ExecProgram {
+    program: PathBuf,
+    args: Vec<String>,
+}
+
 struct TestServer {
     counters: Counters,
+    exec_program: Arc<Mutex<Option<ExecProgram>>>,
 }
 
 impl russh::server::Server for TestServer {
@@ -74,14 +88,25 @@ impl russh::server::Server for TestServer {
         self.counters
             .active_connections
             .fetch_add(1, Ordering::SeqCst);
+        let exec_program = self
+            .exec_program
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         TestHandler {
             counters: self.counters.clone(),
+            exec_program,
+            exec_inputs: HashMap::new(),
+            stream_channels: HashSet::new(),
         }
     }
 }
 
 struct TestHandler {
     counters: Counters,
+    exec_program: Option<ExecProgram>,
+    exec_inputs: HashMap<ChannelId, mpsc::UnboundedSender<Vec<u8>>>,
+    stream_channels: HashSet<ChannelId>,
 }
 
 impl Drop for TestHandler {
@@ -160,8 +185,69 @@ impl ServerHandler for TestHandler {
         command: &[u8],
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        if let Some(spec) = self.exec_program.clone() {
+            let mut child = match tokio::process::Command::new(&spec.program)
+                .args(&spec.args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(_) => {
+                    session.channel_failure(channel)?;
+                    return Ok(());
+                }
+            };
+            session.channel_success(channel)?;
+            let stdin = child.stdin.take();
+            let stdout = child.stdout.take();
+            let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            self.exec_inputs.insert(channel, input_tx);
+            if let Some(mut stdin) = stdin {
+                tokio::spawn(async move {
+                    while let Some(bytes) = input_rx.recv().await {
+                        if stdin.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = stdin.shutdown().await;
+                });
+            }
+            let handle = session.handle();
+            tokio::spawn(async move {
+                if let Some(mut stdout) = stdout {
+                    let mut chunk = vec![0u8; 16 * 1024];
+                    loop {
+                        match stdout.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(len) => {
+                                if handle.data(channel, chunk[..len].to_vec()).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let status = child
+                    .wait()
+                    .await
+                    .ok()
+                    .and_then(|status| status.code())
+                    .unwrap_or(0) as u32;
+                let _ = handle.exit_status_request(channel, status).await;
+                let _ = handle.eof(channel).await;
+                let _ = handle.close(channel).await;
+            });
+            return Ok(());
+        }
         session.channel_success(channel)?;
         let command = String::from_utf8_lossy(command);
+        if command.trim() == "stream-echo" {
+            self.stream_channels.insert(channel);
+            return Ok(());
+        }
         if command.trim() == "pwd" {
             session.data(channel, b"/srv/work\n".to_vec())?;
             session.exit_status_request(channel, 0)?;
@@ -176,12 +262,43 @@ impl ServerHandler for TestHandler {
         Ok(())
     }
 
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        self.exec_inputs.remove(&channel);
+        if self.stream_channels.remove(&channel) {
+            session.eof(channel)?;
+            session.close(channel)?;
+        }
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        self.exec_inputs.remove(&channel);
+        self.stream_channels.remove(&channel);
+        Ok(())
+    }
+
     async fn data(
         &mut self,
         channel: ChannelId,
         data: &[u8],
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
+        if let Some(input) = self.exec_inputs.get(&channel) {
+            let _ = input.send(data.to_vec());
+            return Ok(());
+        }
+        if self.stream_channels.contains(&channel) {
+            session.data(channel, data.to_vec())?;
+            return Ok(());
+        }
         let text = String::from_utf8_lossy(data);
         let reply = format!("ECHO:{}\r\n", text.trim_end());
         session.data(channel, reply.into_bytes())?;
@@ -199,6 +316,7 @@ pub struct TestSshServer {
     /// While set, shell requests are counted but held unanswered until the
     /// flag is cleared or five seconds pass.
     pub hang_shells: Arc<AtomicBool>,
+    exec_program: Arc<Mutex<Option<ExecProgram>>>,
     handle: Option<RunningServerHandle>,
     task: Option<tokio::task::JoinHandle<TcpListener>>,
     dir: PathBuf,
@@ -226,10 +344,13 @@ impl TestSshServer {
             hang_shells: Arc::new(AtomicBool::new(false)),
         };
         let server_counters = counters.clone();
+        let exec_program = Arc::new(Mutex::new(None));
+        let server_exec_program = exec_program.clone();
         let (handle_tx, handle_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let mut server = TestServer {
                 counters: server_counters,
+                exec_program: server_exec_program,
             };
             let running = server.run_on_socket(server_config, &listener);
             let handle = running.handle();
@@ -269,6 +390,7 @@ impl TestSshServer {
             shell_requests: counters.shell_requests,
             channel_opens: counters.channel_opens,
             hang_shells: counters.hang_shells,
+            exec_program,
             handle: Some(handle),
             task: Some(task),
             dir,
@@ -277,6 +399,19 @@ impl TestSshServer {
 
     pub async fn connect(&self) -> anyhow::Result<SshSession> {
         connect_session(self.config.clone()).await
+    }
+
+    /// Run `program` with `args` for every exec request instead of the
+    /// built-in synthetic replies, bridging the SSH channel to the child's
+    /// stdin/stdout. Call before opening a connection.
+    pub fn set_exec_program(&self, program: impl Into<PathBuf>, args: Vec<String>) {
+        *self
+            .exec_program
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ExecProgram {
+            program: program.into(),
+            args,
+        });
     }
 
     /// Stop accepting connections and disconnect every client.

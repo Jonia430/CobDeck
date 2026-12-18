@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前三个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16）。
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前四个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17）。
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -515,7 +515,34 @@ Desktop (cobdeck)
 
 ### 16.3 M1 尚未完成
 
+> `cob-ssh` 双向 exec 字节通道、bootstrap 启动流与真实 server 经 SSH 附着已在 §17 第四阶段完成；桌面端切换与打包内置 server 仍未完成。
+
 - 桌面端 Backend 尚未切换到 server（依赖 `cob-ssh` 双向 exec 字节通道与打包内置 server；桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径）。
+- Files：字节上传/下载流、大文件/二进制读取（`read_bytes`）、写操作 idempotency key、长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消。
+- Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；状态缓存按 generation 失效尚未实现。
+- 事件：每连接事件队列仍为无界 `mpsc`（按连接轮询排空），尚无显式反压/丢弃策略；没有单独的 `events.unsubscribe`（订阅随连接关闭释放）；Git 写操作不立即发布事件，依赖共享 watcher 的下一批变化。
+
+## 17. M1 第四阶段落地记录（2026-12-18）
+
+范围：补齐远程 server 的传输基础——`cob-ssh` 长连接双向 exec 字节通道、bootstrap 启动流与真实 server 经 SSH 附着的端到端验证；仍不包含桌面端 Backend 切换和打包内置 server。
+
+### 17.1 新增与调整
+
+- **`cob-ssh`**：
+  - 新增 `SshControl::open_exec_stream(command, timeout)` 与 `ExecStream`：打开无 PTY 的 exec 会话通道，以字节流实现 `AsyncRead + AsyncWrite`；持有通道预算租约，传输失效时读写返回 `ConnectionAborted`，远端 stderr 被排空丢弃，drop 关闭通道。
+  - `test_support::TestSshServer` 新增 `set_exec_program(program, args)`：把 exec 请求桥接到本地子进程 stdio（用于真实 `cobdeck-server --stdio` 端到端测试），并保留 `stream-echo` 原始回显模式；`test-support` feature 启用 `tokio/process`。
+- **`cob-server-bootstrap`**：新增 `ServerInstall::launch_stdio_command()` 与 `open_stdio_stream(&SshControl, &ServerInstall)`，在已校验的安装结果上打开承载协议的 SSH exec 流；失败映射为 `BootstrapError::Remote`。
+- **测试**：`apps/server/tests/ssh_attach.rs` 新增 2 个端到端用例：
+  - 通过进程内 SSH 服务器桥接本地 `cobdeck-server --stdio`，经 `open_stdio_stream` 建立 `cob-server-client::Client`，完成握手、能力检查、`health`、`workspace.open`、`files.list` 与关闭；
+  - 直接验证 `ExecStream` 的原始双向字节传输与 EOF 关闭。
+
+### 17.2 测试
+
+- `cobdeck-server --test ssh_attach` 2 个通过；`cob-server-bootstrap` 10 个通过；`cargo fmt` 与 `scripts/check-layers.ps1` 通过。
+
+### 17.3 M1 尚未完成
+
+- 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
 - Files：字节上传/下载流、大文件/二进制读取（`read_bytes`）、写操作 idempotency key、长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消。
 - Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；状态缓存按 generation 失效尚未实现。
 - 事件：每连接事件队列仍为无界 `mpsc`（按连接轮询排空），尚无显式反压/丢弃策略；没有单独的 `events.unsubscribe`（订阅随连接关闭释放）；Git 写操作不立即发布事件，依赖共享 watcher 的下一批变化。
