@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前两个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15）。
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前三个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16）。
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -488,4 +488,34 @@ Desktop (cobdeck)
 - 桌面端 Backend 尚未切换到 server（依赖 `cob-ssh` 双向 exec 字节通道与打包内置 server；桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径）。
 - Files：字节上传/下载流、大文件/二进制读取（`read_bytes`）、写操作 idempotency key、长操作取消、服务端回收站语义、错误细分；搜索当前在连接线程同步执行，超时受 `timeout_ms` 限制，尚未做后台任务与取消。
 - Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；状态缓存按 generation 失效尚未实现（当前每次查询直接计算）。
-- 事件：`events.subscribe` 只按 workspace 订阅全部主题，暂无 topic 过滤与多连接广播；事件推送为 50 ms 轮询，未做独立唤醒；Git 写操作不立即发布事件，依赖共享 watcher 的下一批变化。
+- 事件：topic 过滤、多连接广播与即时唤醒已在 §16 第三阶段完成；Git 写操作仍不立即发布事件，依赖共享 watcher 的下一批变化；暂无单独 `events.unsubscribe`，订阅随连接关闭释放。
+
+## 16. M1 第三阶段落地记录（2026-12-18）
+
+范围：升级事件模型——按主题过滤订阅、多连接独立广播、传输循环即时唤醒；不改变最终桌面端切换和文件流式传输。
+
+### 16.1 新增与调整
+
+- **`cob-server-protocol`**：
+  - `SubscribeEventsParams` 新增 `topics: Vec<String>`（默认空）：空表示订阅全部主题；重复订阅同一 workspace 时合并过滤条件（空列表升级为全部主题）；未知主题不匹配任何事件。
+  - `EventsSinceParams` 新增 `topics: Vec<String>`（默认空）：按主题过滤历史回放；`reset` 仍按整体日志保留窗口保守判断。
+- **`cob-server-core`**：
+  - `Core` 用 `Broadcast` 替换单一事件通道：每个消费者通过 `event_stream()` / `event_stream_with_wake(wake)` 获得独立 `mpsc::Receiver<CoreEvent>`，watcher 每批事件扇出给全部存活订阅者，接收端断开自动移除。
+  - `Core::events_since(workspace_id, after_seq, topics)` 支持主题过滤；`Core` 不再提供抢占式 `drain_events`。
+- **`cobdeck-server`**：
+  - `Connection` 用 `HashMap<String, TopicFilter>` 保存 workspace → 主题过滤；首次订阅时惰性注册事件流，`poll_events` 按 workspace 与 topic 过滤后写出。
+  - 新增 `Connection::set_event_wake`，事件入队后唤醒传输循环；`next_tick_in` 恢复纯心跳/超时计算，不再用 50 ms 上限轮询。
+  - `--stdio` 主循环用有界输入通道同时承载帧与合并后的唤醒信号（`Input::Frame` / `Input::Wake`），唤醒后立即 `poll_events`。
+- **`cob-server-client`**：新增 `subscribe_events_topics(workspace_id, topics)`；`subscribe_events` 等价于空主题列表（全部主题）。
+
+### 16.2 测试
+
+- `cob-server-protocol` 11 个、`cob-server-core` 17 个（新增事件多订阅者扇出/唤醒回调、`events_since` 主题过滤）、`cobdeck-server` 单元 12 个（新增 `TopicFilter` 合并、多连接广播与主题过滤）、stdio 集成 8 个（订阅改为仅 `files.changed` 验证过滤，补充 `events.since` 主题过滤，事件经即时唤醒送达）。
+- 验证 `cargo fmt` 与 `scripts/check-layers.ps1`。
+
+### 16.3 M1 尚未完成
+
+- 桌面端 Backend 尚未切换到 server（依赖 `cob-ssh` 双向 exec 字节通道与打包内置 server；桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径）。
+- Files：字节上传/下载流、大文件/二进制读取（`read_bytes`）、写操作 idempotency key、长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消。
+- Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；状态缓存按 generation 失效尚未实现。
+- 事件：每连接事件队列仍为无界 `mpsc`（按连接轮询排空），尚无显式反压/丢弃策略；没有单独的 `events.unsubscribe`（订阅随连接关闭释放）；Git 写操作不立即发布事件，依赖共享 watcher 的下一批变化。

@@ -60,8 +60,7 @@ pub struct RecordPayload {
 /// Authority over every opened workspace in one server process.
 pub struct Core {
     inner: Mutex<Inner>,
-    events_tx: mpsc::Sender<CoreEvent>,
-    events_rx: Mutex<mpsc::Receiver<CoreEvent>>,
+    broadcast: Arc<Broadcast>,
 }
 
 struct Inner {
@@ -69,6 +68,56 @@ struct Inner {
     next_id: u64,
     /// Serializes Git write operations per repository git directory.
     git_locks: HashMap<PathBuf, Arc<Mutex<()>>>,
+}
+
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct Subscriber {
+    events: mpsc::Sender<CoreEvent>,
+    wake: Option<WakeCallback>,
+}
+
+struct Broadcast {
+    subscribers: Mutex<Vec<Subscriber>>,
+}
+
+impl Broadcast {
+    fn new() -> Self {
+        Self {
+            subscribers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn subscribe(&self, wake: Option<WakeCallback>) -> mpsc::Receiver<CoreEvent> {
+        let (events, receiver) = mpsc::channel();
+        let mut subscribers = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        subscribers.push(Subscriber { events, wake });
+        receiver
+    }
+
+    fn publish(&self, events: Vec<CoreEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let mut subscribers = self
+            .subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        subscribers.retain(|subscriber| {
+            for event in &events {
+                if subscriber.events.send(event.clone()).is_err() {
+                    return false;
+                }
+            }
+            if let Some(wake) = &subscriber.wake {
+                wake();
+            }
+            true
+        });
+    }
 }
 
 struct Workspace {
@@ -82,16 +131,30 @@ struct Workspace {
 
 impl Core {
     pub fn new() -> Self {
-        let (events_tx, events_rx) = mpsc::channel();
         Self {
             inner: Mutex::new(Inner {
                 workspaces: Vec::new(),
                 next_id: 0,
                 git_locks: HashMap::new(),
             }),
-            events_tx,
-            events_rx: Mutex::new(events_rx),
+            broadcast: Arc::new(Broadcast::new()),
         }
+    }
+
+    /// Create an independent event stream for one connection. Events are
+    /// fanned out to every live stream; the caller filters by workspace and
+    /// topic. Dropping the returned receiver removes the stream.
+    pub fn event_stream(&self) -> mpsc::Receiver<CoreEvent> {
+        self.broadcast.subscribe(None)
+    }
+
+    /// Like [`Self::event_stream`], and also invokes `wake` after events are
+    /// queued so a transport loop blocked on input can poll promptly.
+    pub fn event_stream_with_wake(
+        &self,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> mpsc::Receiver<CoreEvent> {
+        self.broadcast.subscribe(Some(wake))
     }
 
     /// Open a workspace root, or return the existing workspace for the same
@@ -119,7 +182,7 @@ impl Core {
             .map(str::to_string)
             .unwrap_or_else(|| canonical.display().to_string());
         let state = Arc::new(WorkspaceState::new(id.clone()));
-        let watcher = start_watcher(&canonical, &id, state.clone(), self.events_tx.clone());
+        let watcher = start_watcher(&canonical, &id, state.clone(), self.broadcast.clone());
         let workspace = Workspace {
             id,
             root: canonical,
@@ -163,27 +226,15 @@ impl Core {
     }
 
     /// Events after `after_seq`; `reset = true` when the log cannot replay
-    /// from that position.
+    /// from that position. `topics` filters retained events; empty means all.
     pub fn events_since(
         &self,
         workspace_id: &str,
         after_seq: u64,
+        topics: &[String],
     ) -> Result<EventsSinceResult, CoreError> {
         let workspace = self.workspace(workspace_id)?;
-        Ok(workspace.state.events_since(after_seq))
-    }
-
-    /// Drain events produced by watchers since the last call.
-    pub fn drain_events(&self) -> Vec<CoreEvent> {
-        let receiver = self
-            .events_rx
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut events = Vec::new();
-        while let Ok(event) = receiver.try_recv() {
-            events.push(event);
-        }
-        events
+        Ok(workspace.state.events_since(after_seq, topics))
     }
 
     /// Dispatch one domain RPC by its wire method name.
@@ -383,7 +434,8 @@ impl Core {
             }
             METHOD_EVENTS_SINCE => {
                 let params: EventsSinceParams = parse_params(params)?;
-                let result = self.events_since(&params.workspace_id, params.after_seq)?;
+                let result =
+                    self.events_since(&params.workspace_id, params.after_seq, &params.topics)?;
                 to_value(&result)
             }
             other => Err(ProtocolError::new(
@@ -550,7 +602,7 @@ impl WorkspaceState {
         events
     }
 
-    fn events_since(&self, after_seq: u64) -> EventsSinceResult {
+    fn events_since(&self, after_seq: u64, topics: &[String]) -> EventsSinceResult {
         let generation = self.generation();
         let current_seq = self.seq();
         let log = self
@@ -563,15 +615,19 @@ impl WorkspaceState {
             && let Some(front) = log.front()
         {
             // `after_seq + 1` must still be retained for a gapless replay.
+            // Retention is checked against the whole log; a topic filter can
+            // still reset conservatively when other topics overflowed.
             if after_seq.checked_add(1).is_none_or(|next| front.seq > next) {
                 reset = true;
             }
         }
+        let wanted: HashSet<&str> = topics.iter().map(String::as_str).collect();
         let events = if reset {
             Vec::new()
         } else {
             log.iter()
                 .filter(|record| record.seq > after_seq)
+                .filter(|record| wanted.is_empty() || wanted.contains(record.topic.as_str()))
                 .map(|record| cob_server_protocol::EventRecord {
                     topic: record.topic.clone(),
                     seq: record.seq,
@@ -633,7 +689,7 @@ fn start_watcher(
     root: &Path,
     workspace_id: &str,
     state: Arc<WorkspaceState>,
-    events_tx: mpsc::Sender<CoreEvent>,
+    broadcast: Arc<Broadcast>,
 ) -> Option<WorkspaceWatcher> {
     let (msg_tx, msg_rx) = mpsc::channel();
     let callback_tx = msg_tx.clone();
@@ -651,11 +707,10 @@ fn start_watcher(
         return None;
     }
     let watch_root = root.to_path_buf();
-    let workspace_id = workspace_id.to_string();
     let spawn = std::thread::Builder::new()
         .name("cobdeck-workspace-watch".to_string())
         .spawn(move || {
-            run_watch_loop(msg_rx, watch_root, workspace_id, state, events_tx);
+            run_watch_loop(msg_rx, watch_root, state, broadcast);
         });
     if let Err(error) = spawn {
         log::warn!("workspace watcher thread: {error}");
@@ -670,9 +725,8 @@ fn start_watcher(
 fn run_watch_loop(
     msg_rx: mpsc::Receiver<WatchMessage>,
     watch_root: PathBuf,
-    workspace_id: String,
     state: Arc<WorkspaceState>,
-    events_tx: mpsc::Sender<CoreEvent>,
+    broadcast: Arc<Broadcast>,
 ) {
     loop {
         let first = match msg_rx.recv() {
@@ -697,12 +751,7 @@ fn run_watch_loop(
         if batch.paths.is_empty() && !batch.overflow {
             continue;
         }
-        let _ = &workspace_id;
-        for event in state.publish_batch(&batch) {
-            if events_tx.send(event).is_err() {
-                return;
-            }
-        }
+        broadcast.publish(state.publish_batch(&batch));
     }
 }
 
@@ -782,11 +831,13 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    fn wait_for_events(core: &Core, timeout: Duration) -> Vec<CoreEvent> {
+    fn wait_for_events(receiver: &mpsc::Receiver<CoreEvent>, timeout: Duration) -> Vec<CoreEvent> {
         let deadline = Instant::now() + timeout;
         let mut collected = Vec::new();
         loop {
-            collected.extend(core.drain_events());
+            while let Ok(event) = receiver.try_recv() {
+                collected.push(event);
+            }
             if !collected.is_empty() || Instant::now() >= deadline {
                 return collected;
             }
@@ -813,9 +864,10 @@ mod tests {
         let core = Core::new();
         let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
         assert_eq!(info.generation, 0);
+        let events_rx = core.event_stream();
 
         std::fs::write(dir.path().join("hello.txt"), b"hi").unwrap();
-        let events = wait_for_events(&core, Duration::from_secs(5));
+        let events = wait_for_events(&events_rx, Duration::from_secs(5));
         assert!(!events.is_empty(), "expected a watcher event");
         let files_event = events
             .iter()
@@ -833,7 +885,7 @@ mod tests {
 
         // Replaying from zero returns the retained events; replaying from the
         // latest position returns none.
-        let replay = core.events_since(&info.id, 0).unwrap();
+        let replay = core.events_since(&info.id, 0, &[]).unwrap();
         assert!(!replay.reset);
         assert!(
             replay
@@ -841,12 +893,36 @@ mod tests {
                 .iter()
                 .any(|event| event.seq == files_event.record.seq)
         );
-        let latest = core.events_since(&info.id, replay.seq).unwrap();
+        let latest = core.events_since(&info.id, replay.seq, &[]).unwrap();
         assert!(latest.events.is_empty());
         assert!(!latest.reset);
         // A position in the future forces a reset.
-        let future = core.events_since(&info.id, replay.seq + 10).unwrap();
+        let future = core.events_since(&info.id, replay.seq + 10, &[]).unwrap();
         assert!(future.reset);
+    }
+
+    #[test]
+    fn event_streams_fan_out_and_invoke_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new();
+        let _info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let first = core.event_stream();
+        let wake_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = wake_count.clone();
+        let second = core.event_stream_with_wake(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        std::fs::write(dir.path().join("fanout.txt"), b"x").unwrap();
+        let first_events = wait_for_events(&first, Duration::from_secs(5));
+        let second_events = wait_for_events(&second, Duration::from_secs(5));
+        assert!(!first_events.is_empty());
+        assert!(!second_events.is_empty());
+        assert_eq!(
+            first_events.first().map(|event| event.record.seq),
+            second_events.first().map(|event| event.record.seq)
+        );
+        assert!(wake_count.load(Ordering::SeqCst) > 0);
     }
 
     #[test]
@@ -868,16 +944,39 @@ mod tests {
                 log.pop_front();
             }
         }
-        let result = state.events_since(0);
+        let result = state.events_since(0, &[]);
         assert!(result.reset);
         assert!(result.events.is_empty());
         let front_seq = {
             let log = state.log.lock().unwrap();
             log.front().unwrap().seq
         };
-        let result = state.events_since(front_seq - 1);
+        let result = state.events_since(front_seq - 1, &[]);
         assert!(!result.reset);
         assert_eq!(result.events.first().unwrap().seq, front_seq);
+    }
+
+    #[test]
+    fn events_since_filters_topics() {
+        let state = WorkspaceState::new("ws-1".into());
+        let batch = WatchBatch {
+            paths: vec!["a.txt".into()],
+            tree_paths: vec!["a.txt".into()],
+            overflow: false,
+            git_changed: true,
+        };
+        state.publish_batch(&batch);
+
+        let all = state.events_since(0, &[]);
+        assert_eq!(all.events.len(), 2);
+        let git = state.events_since(0, &[TOPIC_GIT_CHANGED.to_string()]);
+        assert_eq!(git.events.len(), 1);
+        assert_eq!(git.events[0].topic, TOPIC_GIT_CHANGED);
+        let files = state.events_since(0, &[TOPIC_FILES_CHANGED.to_string()]);
+        assert_eq!(files.events.len(), 1);
+        assert_eq!(files.events[0].topic, TOPIC_FILES_CHANGED);
+        let unknown = state.events_since(0, &["unknown".to_string()]);
+        assert!(unknown.events.is_empty());
     }
 
     #[test]

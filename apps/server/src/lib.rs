@@ -6,12 +6,12 @@
 
 pub mod state;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use cob_server_core::Core;
+use cob_server_core::{Core, CoreEvent};
 use cob_server_protocol::{
     CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH,
     CAPABILITY_SEARCH, CAPABILITY_WORKSPACE, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS,
@@ -81,11 +81,36 @@ pub enum Progress {
     Close,
 }
 
+/// Topic filter of one workspace subscription. Empty topic lists subscribe
+/// to every topic (`all = true`); repeated subscriptions merge filters.
+#[derive(Default)]
+struct TopicFilter {
+    all: bool,
+    topics: HashSet<String>,
+}
+
+impl TopicFilter {
+    fn matches(&self, topic: &str) -> bool {
+        self.all || self.topics.contains(topic)
+    }
+
+    fn merge(&mut self, topics: Vec<String>) {
+        if topics.is_empty() {
+            self.all = true;
+            self.topics.clear();
+        } else if !self.all {
+            self.topics.extend(topics);
+        }
+    }
+}
+
 /// State machine for one client connection.
 pub struct Connection {
     config: ServerConfig,
     core: Arc<Core>,
-    subscriptions: HashSet<String>,
+    subscriptions: HashMap<String, TopicFilter>,
+    events_rx: Option<mpsc::Receiver<CoreEvent>>,
+    event_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     started: Instant,
     handshaked: bool,
     awaiting_pong: Option<u64>,
@@ -106,7 +131,9 @@ impl Connection {
         Self {
             config,
             core,
-            subscriptions: HashSet::new(),
+            subscriptions: HashMap::new(),
+            events_rx: None,
+            event_wake: None,
             started: now,
             handshaked: false,
             awaiting_pong: None,
@@ -121,13 +148,26 @@ impl Connection {
         &self.core
     }
 
-    /// Write any pending events for subscribed workspaces.
+    /// Set a callback invoked after new events are queued for this
+    /// connection. Call before the first `events.subscribe`; transports use it
+    /// to wake a loop blocked on input instead of polling.
+    pub fn set_event_wake(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.event_wake = Some(Arc::new(wake));
+    }
+
+    /// Write any pending events for subscribed workspaces and topics.
     pub fn poll_events<W: Write>(
         &mut self,
         out: &mut W,
     ) -> Result<Progress, cob_server_protocol::FrameError> {
-        for event in self.core.drain_events() {
-            if !self.subscriptions.contains(&event.workspace_id) {
+        let Some(events_rx) = self.events_rx.as_ref() else {
+            return Ok(Progress::Continue);
+        };
+        for event in events_rx.try_iter() {
+            let Some(subscription) = self.subscriptions.get(&event.workspace_id) else {
+                continue;
+            };
+            if !subscription.matches(&event.record.topic) {
                 continue;
             }
             write_message(
@@ -140,6 +180,16 @@ impl Connection {
             )?;
         }
         Ok(Progress::Continue)
+    }
+
+    fn ensure_event_stream(&mut self) {
+        if self.events_rx.is_some() {
+            return;
+        }
+        self.events_rx = Some(match &self.event_wake {
+            Some(wake) => self.core.event_stream_with_wake(wake.clone()),
+            None => self.core.event_stream(),
+        });
     }
 
     pub fn is_handshaked(&self) -> bool {
@@ -244,13 +294,11 @@ impl Connection {
     pub fn next_tick_in(&self, now: Instant) -> Duration {
         let interval = self.config.heartbeat_interval;
         if !self.handshaked || interval.is_zero() {
-            // No timer is active; an idle connection waits for frames.
-            if self.subscriptions.is_empty() {
-                return Duration::from_secs(3600);
-            }
-            return Duration::from_millis(50);
+            // No timer is active; an idle connection waits for frames or the
+            // event wake callback.
+            return Duration::from_secs(3600);
         }
-        let next = if self.awaiting_pong.is_some() {
+        if self.awaiting_pong.is_some() {
             let deadline = self
                 .ping_sent_at
                 .checked_add(interval.saturating_mul(HEARTBEAT_MISS_LIMIT))
@@ -258,12 +306,6 @@ impl Connection {
             deadline.saturating_duration_since(now)
         } else {
             self.next_ping_at.saturating_duration_since(now)
-        };
-        if self.subscriptions.is_empty() {
-            next
-        } else {
-            // Wake up regularly so watcher events reach subscribers promptly.
-            next.min(Duration::from_millis(50))
         }
     }
 
@@ -360,7 +402,11 @@ impl Connection {
                 };
                 match serde_json::to_value(result) {
                     Ok(value) => {
-                        self.subscriptions.insert(params.workspace_id);
+                        self.ensure_event_stream();
+                        self.subscriptions
+                            .entry(params.workspace_id)
+                            .or_default()
+                            .merge(params.topics);
                         ServerMessage::response_ok(id, value)
                     }
                     Err(error) => ServerMessage::response_err(
@@ -684,6 +730,102 @@ mod tests {
             ServerMessage::Error { error } => assert_eq!(error.code, ErrorCode::HeartbeatTimeout),
             other => panic!("expected heartbeat timeout, got {other:?}"),
         }
+    }
+
+    fn event_titles(out: &[u8]) -> Vec<(String, u64)> {
+        messages(out)
+            .into_iter()
+            .filter_map(|message| match message {
+                ServerMessage::Event { topic, seq, .. } => Some((topic, seq)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn topic_filter_merges_and_matches() {
+        let mut filter = TopicFilter::default();
+        assert!(!filter.matches(cob_server_protocol::TOPIC_FILES_CHANGED));
+        filter.merge(vec![cob_server_protocol::TOPIC_FILES_CHANGED.to_string()]);
+        assert!(filter.matches(cob_server_protocol::TOPIC_FILES_CHANGED));
+        assert!(!filter.matches(cob_server_protocol::TOPIC_GIT_CHANGED));
+        filter.merge(vec![cob_server_protocol::TOPIC_GIT_CHANGED.to_string()]);
+        assert!(filter.matches(cob_server_protocol::TOPIC_FILES_CHANGED));
+        assert!(filter.matches(cob_server_protocol::TOPIC_GIT_CHANGED));
+        filter.merge(Vec::new());
+        assert!(filter.matches("anything"));
+    }
+
+    #[test]
+    fn subscriptions_filter_topics_and_broadcast_to_multiple_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::new());
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let mut config = config();
+        config.heartbeat_interval = Duration::from_secs(60);
+        let mut files_only = Connection::with_core(config.clone(), core.clone());
+        let mut all_topics = Connection::with_core(config, core);
+        let mut files_out = Vec::new();
+        let mut all_out = Vec::new();
+        files_only.on_message(hello(), &mut files_out).unwrap();
+        all_topics.on_message(hello(), &mut all_out).unwrap();
+
+        let subscribe_files = files_only.handle_request(
+            1,
+            METHOD_EVENTS_SUBSCRIBE,
+            &json!({
+                "workspace_id": info.id,
+                "topics": [cob_server_protocol::TOPIC_FILES_CHANGED],
+            }),
+        );
+        assert!(matches!(
+            subscribe_files,
+            ServerMessage::Response { error: None, .. }
+        ));
+        let subscribe_all = all_topics.handle_request(
+            1,
+            METHOD_EVENTS_SUBSCRIBE,
+            &json!({ "workspace_id": info.id }),
+        );
+        assert!(matches!(
+            subscribe_all,
+            ServerMessage::Response { error: None, .. }
+        ));
+
+        std::fs::write(dir.path().join("event.txt"), "x").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            files_only.poll_events(&mut files_out).unwrap();
+            all_topics.poll_events(&mut all_out).unwrap();
+            let file_events = event_titles(&files_out);
+            let all_events = event_titles(&all_out);
+            let all_seen = all_events
+                .iter()
+                .any(|(topic, _)| topic == cob_server_protocol::TOPIC_FILES_CHANGED)
+                && all_events
+                    .iter()
+                    .any(|(topic, _)| topic == cob_server_protocol::TOPIC_GIT_CHANGED);
+            if !file_events.is_empty() && all_seen {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!("timed out waiting for events: files={file_events:?} all={all_events:?}");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let file_events = event_titles(&files_out);
+        assert!(
+            file_events
+                .iter()
+                .all(|(topic, _)| topic == cob_server_protocol::TOPIC_FILES_CHANGED)
+        );
+        let all_topics: HashSet<String> = event_titles(&all_out)
+            .into_iter()
+            .map(|(topic, _)| topic)
+            .collect();
+        assert!(all_topics.contains(cob_server_protocol::TOPIC_FILES_CHANGED));
+        assert!(all_topics.contains(cob_server_protocol::TOPIC_GIT_CHANGED));
     }
 
     #[test]

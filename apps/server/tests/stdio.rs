@@ -17,8 +17,8 @@ use cob_server_protocol::{
     METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_STAGE, METHOD_GIT_STATUS,
     METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
     OpenWorkspaceParams, PROTOCOL_VERSION, PlatformInfo, SearchOptionsParams, ServerInfo,
-    ServerMessage, TOPIC_FILES_CHANGED, TransferFileParams, WorkspaceInfo, WriteFileParams, decode,
-    encode,
+    ServerMessage, TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED, TransferFileParams, WorkspaceInfo,
+    WriteFileParams, decode, encode,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -405,7 +405,10 @@ async fn workspace_files_git_and_events_over_stdio() {
     let first_etag = read.etag.clone();
 
     let received = client.event_receiver().await;
-    let subscribed = client.subscribe_events(&info.id).await.unwrap();
+    let subscribed = client
+        .subscribe_events_topics(&info.id, vec![TOPIC_FILES_CHANGED.to_string()])
+        .await
+        .unwrap();
     assert_eq!(subscribed.workspace_id, info.id);
 
     let written: cob_server_protocol::FileWriteResult = client
@@ -560,12 +563,33 @@ async fn workspace_files_git_and_events_over_stdio() {
             &EventsSinceParams {
                 workspace_id: info.id.clone(),
                 after_seq: 0,
+                topics: Vec::new(),
             },
         )
         .await
         .unwrap();
     assert!(!since.reset);
     assert!(since.events.iter().any(|record| record.seq == event.seq));
+
+    let git_only: EventsSinceResult = client
+        .request_typed(
+            "events.since",
+            &EventsSinceParams {
+                workspace_id: info.id.clone(),
+                after_seq: 0,
+                topics: vec![TOPIC_GIT_CHANGED.to_string()],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!git_only.reset);
+    assert!(!git_only.events.is_empty());
+    assert!(
+        git_only
+            .events
+            .iter()
+            .all(|record| record.topic == TOPIC_GIT_CHANGED)
+    );
 
     let closed: cob_server_protocol::CloseWorkspaceResult = client
         .request_typed(

@@ -852,10 +852,16 @@ pub struct GitBranchDeleteParams {
     pub force: bool,
 }
 
-/// Parameters of `events.subscribe`.
+/// Parameters of `events.subscribe`. Repeating a subscription for the same
+/// workspace merges the topic filter; an empty `topics` list subscribes to
+/// every topic (including topics introduced later).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscribeEventsParams {
     pub workspace_id: String,
+    /// Topics to receive; empty means all topics. Unknown topics simply match
+    /// no events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<String>,
 }
 
 /// Result of `events.subscribe`: the workspace position the client starts from.
@@ -875,6 +881,9 @@ pub struct EventsSinceParams {
     /// Last sequence the client already applied.
     #[serde(default)]
     pub after_seq: u64,
+    /// Optional topic filter; empty means every retained topic.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<String>,
 }
 
 /// One retained event record returned by `events.since`.
@@ -1156,6 +1165,17 @@ mod tests {
         assert_eq!(encoding, serde_json::json!("utf16-le"));
         let eol = serde_json::to_value(LineEnding::Crlf).unwrap();
         assert_eq!(eol, serde_json::json!("crlf"));
+    }
+
+    #[test]
+    fn event_subscription_params_default_to_all_topics() {
+        let subscribe: SubscribeEventsParams =
+            serde_json::from_value(serde_json::json!({"workspace_id": "ws-1"})).unwrap();
+        assert!(subscribe.topics.is_empty());
+        let since: EventsSinceParams =
+            serde_json::from_value(serde_json::json!({"workspace_id": "ws-1"})).unwrap();
+        assert_eq!(since.after_seq, 0);
+        assert!(since.topics.is_empty());
     }
 
     #[test]

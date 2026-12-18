@@ -287,15 +287,27 @@ impl Client {
         rx
     }
 
-    /// Subscribe this connection to events for one workspace.
+    /// Subscribe this connection to every event topic for one workspace.
+    /// Repeating a subscription merges its topic filter on the server.
     pub async fn subscribe_events(
         &self,
         workspace_id: &str,
+    ) -> Result<SubscribeEventsResult, ClientError> {
+        self.subscribe_events_topics(workspace_id, Vec::new()).await
+    }
+
+    /// Subscribe this connection to the listed event topics for one
+    /// workspace; an empty list means all topics.
+    pub async fn subscribe_events_topics(
+        &self,
+        workspace_id: &str,
+        topics: Vec<String>,
     ) -> Result<SubscribeEventsResult, ClientError> {
         self.request_typed(
             METHOD_EVENTS_SUBSCRIBE,
             &SubscribeEventsParams {
                 workspace_id: workspace_id.to_string(),
+                topics,
             },
         )
         .await

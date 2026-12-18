@@ -98,8 +98,8 @@ Important crate ownership:
   with `cob-git` fallback; repository writes serialized per git directory).
 - `apps/server` (bin: `cobdeck-server`): remote workspace server (stdio
   transport, `~/.cobdeck` state layout, single-instance lock, connection
-  handshake/heartbeat and event delivery; domain logic lives in
-  `cob-server-core`).
+  handshake/heartbeat, topic-filtered event subscriptions and push delivery;
+  domain logic lives in `cob-server-core`).
 - `cob-brand` / `cob-persist` / `cob-theme`: product identity, atomic JSON
   persistence, and display-only theme data.
 

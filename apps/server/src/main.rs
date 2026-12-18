@@ -10,7 +10,7 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use cob_server_protocol::{
@@ -127,6 +127,11 @@ fn main() -> ExitCode {
     }
 }
 
+enum Input {
+    Frame(Result<Option<Vec<u8>>, FrameError>),
+    Wake,
+}
+
 fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let layout = match args.state_dir {
         Some(root) => StateLayout::new(root),
@@ -157,14 +162,22 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut connection = Connection::new(ServerConfig::new().with_heartbeat_interval(heartbeat));
     let mut out = io::stdout().lock();
 
-    let (frame_tx, frame_rx) = channel::<Result<Option<Vec<u8>>, FrameError>>();
+    // Frames and event wake-ups share one bounded channel. Wake-ups are
+    // coalesced: if the channel is full the loop already has pending work and
+    // will poll events before blocking again.
+    let (input_tx, input_rx) = sync_channel::<Input>(16);
+    let wake_input = input_tx.clone();
+    connection.set_event_wake(move || {
+        let _ = wake_input.try_send(Input::Wake);
+    });
+    let frame_tx: SyncSender<Input> = input_tx;
     std::thread::spawn(move || {
         let stdin = io::stdin();
         let mut reader = io::BufReader::new(stdin.lock());
         loop {
             let item = read_frame(&mut reader);
             let finished = !matches!(item, Ok(Some(_)));
-            if frame_tx.send(item).is_err() || finished {
+            if frame_tx.send(Input::Frame(item)).is_err() || finished {
                 break;
             }
         }
@@ -172,8 +185,8 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     loop {
         let wait = connection.next_tick_in(Instant::now());
-        match frame_rx.recv_timeout(wait) {
-            Ok(Ok(Some(frame))) => {
+        match input_rx.recv_timeout(wait) {
+            Ok(Input::Frame(Ok(Some(frame)))) => {
                 let message = match decode::<ClientMessage>(&frame) {
                     Ok(message) => message,
                     Err(error) => {
@@ -188,8 +201,8 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 }
             }
-            Ok(Ok(None)) => break,
-            Ok(Err(FrameError::TooLarge { limit })) => {
+            Ok(Input::Frame(Ok(None))) => break,
+            Ok(Input::Frame(Err(FrameError::TooLarge { limit }))) => {
                 let _ = write_message(
                     &mut out,
                     &ServerMessage::Error {
@@ -201,7 +214,12 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 );
                 break;
             }
-            Ok(Err(error)) => return Err(Box::new(error)),
+            Ok(Input::Frame(Err(error))) => return Err(Box::new(error)),
+            Ok(Input::Wake) => {
+                if connection.poll_events(&mut out)? == Progress::Close {
+                    break;
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {
                 if connection.on_tick(Instant::now(), &mut out)? == Progress::Close {
                     break;
