@@ -90,11 +90,15 @@ Important crate ownership:
 - `cob-connections` / `cob-secret` / `cob-ssh`: saved SSH sessions, DPAPI
   secrets, and SSH transport.
 - `cob-server-protocol` / `cob-server-client` / `cob-server-bootstrap`: wire
-  protocol, async protocol client, and remote server probing/upload/launch
-  preparation for `cobdeck-server`.
-- `apps/server` (bin: `cobdeck-server`): remote workspace server (M0 skeleton:
-  stdio handshake/health/echo, `~/.cobdeck` state layout and single-instance
-  lock).
+  protocol (workspace/files/git/events RPCs), async protocol client, and remote
+  server probing/upload/launch preparation for `cobdeck-server`.
+- `cob-server-core`: transport-independent server runtime: opened workspaces,
+  shared file watcher and event log, workspace-scoped file RPCs (`cob-fs`) and
+  Git queries (`gix` status with `cob-git` fallback).
+- `apps/server` (bin: `cobdeck-server`): remote workspace server (stdio
+  transport, `~/.cobdeck` state layout, single-instance lock, connection
+  handshake/heartbeat and event delivery; domain logic lives in
+  `cob-server-core`).
 - `cob-brand` / `cob-persist` / `cob-theme`: product identity, atomic JSON
   persistence, and display-only theme data.
 

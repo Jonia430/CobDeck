@@ -5,8 +5,15 @@ use std::time::Duration;
 
 use cob_server_client::{ClientError, ClientIdentity, connect_command};
 use cob_server_protocol::{
-    CAPABILITY_ECHO, CAPABILITY_HEALTH, ClientMessage, ErrorCode, PROTOCOL_VERSION, PlatformInfo,
-    ServerInfo, ServerMessage, decode, encode,
+    CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH,
+    CAPABILITY_WORKSPACE, ClientMessage, CreateFileParams, CreateKind, DeleteFileParams, ErrorCode,
+    EventsSinceParams, EventsSinceResult, FilePathParams, FilesChangedPayload, ListFilesParams,
+    METHOD_FILES_COPY, METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_LIST,
+    METHOD_FILES_READ, METHOD_FILES_RENAME, METHOD_FILES_STAT, METHOD_FILES_WRITE,
+    METHOD_GIT_BRANCHES, METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_STATUS,
+    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams,
+    PROTOCOL_VERSION, PlatformInfo, ServerInfo, ServerMessage, TOPIC_FILES_CHANGED,
+    TransferFileParams, WorkspaceInfo, WriteFileParams, decode, encode,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -260,6 +267,13 @@ async fn info_and_version_one_shot_modes() {
     assert_eq!(info.platform, PlatformInfo::current());
     assert!(info.capabilities.contains(&CAPABILITY_HEALTH.to_string()));
     assert!(info.capabilities.contains(&CAPABILITY_ECHO.to_string()));
+    assert!(
+        info.capabilities
+            .contains(&CAPABILITY_WORKSPACE.to_string())
+    );
+    assert!(info.capabilities.contains(&CAPABILITY_FILES.to_string()));
+    assert!(info.capabilities.contains(&CAPABILITY_GIT.to_string()));
+    assert!(info.capabilities.contains(&CAPABILITY_EVENTS.to_string()));
 
     let output = Command::new(env!("CARGO_BIN_EXE_cobdeck-server"))
         .arg("--version")
@@ -270,4 +284,308 @@ async fn info_and_version_one_shot_modes() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("cobdeck-server"));
     assert!(text.contains(env!("CARGO_PKG_VERSION")));
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("cannot run git {args:?}: {error}"));
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn workspace_files_git_and_events_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("readme.txt"), "hello\n").unwrap();
+    run_git(&workspace, &["init"]);
+    run_git(&workspace, &["config", "user.email", "test@example.com"]);
+    run_git(&workspace, &["config", "user.name", "Test"]);
+    run_git(&workspace, &["config", "core.autocrlf", "false"]);
+    run_git(&workspace, &["add", "readme.txt"]);
+    run_git(&workspace, &["commit", "-m", "initial"]);
+
+    let state_dir = dir.path().join(".cobdeck");
+    let mut connection = connect_command(
+        &mut server_command(&state_dir, 1000),
+        ClientIdentity::default(),
+    )
+    .await
+    .expect("handshake");
+    let client = &connection.client;
+
+    for capability in [
+        CAPABILITY_WORKSPACE,
+        CAPABILITY_FILES,
+        CAPABILITY_GIT,
+        CAPABILITY_EVENTS,
+    ] {
+        assert!(
+            connection
+                .welcome
+                .capabilities
+                .contains(&capability.to_string())
+        );
+    }
+
+    let info: WorkspaceInfo = client
+        .request_typed(
+            METHOD_WORKSPACE_OPEN,
+            &OpenWorkspaceParams {
+                root: workspace.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(info.name, "project");
+    assert_eq!(info.generation, 0);
+
+    let listed: cob_server_protocol::ListWorkspacesResult = client
+        .request_typed(METHOD_WORKSPACE_LIST, &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed.workspaces.len(), 1);
+
+    let listing: cob_server_protocol::FileListing = client
+        .request_typed(
+            METHOD_FILES_LIST,
+            &ListFilesParams {
+                workspace_id: info.id.clone(),
+                path: String::new(),
+                show_hidden: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        listing
+            .entries
+            .iter()
+            .any(|entry| entry.name == "readme.txt")
+    );
+
+    let entry: cob_server_protocol::FileEntry = client
+        .request_typed(
+            METHOD_FILES_STAT,
+            &FilePathParams {
+                workspace_id: info.id.clone(),
+                path: "readme.txt".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(entry.size, Some(6));
+
+    let read: cob_server_protocol::FileContent = client
+        .request_typed(
+            METHOD_FILES_READ,
+            &FilePathParams {
+                workspace_id: info.id.clone(),
+                path: "readme.txt".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(read.text, "hello\n");
+    let first_etag = read.etag.clone();
+
+    let received = client.event_receiver().await;
+    let subscribed = client.subscribe_events(&info.id).await.unwrap();
+    assert_eq!(subscribed.workspace_id, info.id);
+
+    let written: cob_server_protocol::FileWriteResult = client
+        .request_typed(
+            METHOD_FILES_WRITE,
+            &WriteFileParams {
+                workspace_id: info.id.clone(),
+                path: "readme.txt".into(),
+                text: "hello\nworld\n".into(),
+                encoding: Some(read.encoding),
+                eol: Some(read.eol),
+                expected_etag: Some(first_etag.clone()),
+                force: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(written.etag, first_etag);
+
+    let stale = client
+        .request_typed::<_, cob_server_protocol::FileWriteResult>(
+            METHOD_FILES_WRITE,
+            &WriteFileParams {
+                workspace_id: info.id.clone(),
+                path: "readme.txt".into(),
+                text: "stale\n".into(),
+                encoding: None,
+                eol: None,
+                expected_etag: Some(first_etag),
+                force: false,
+            },
+        )
+        .await;
+    match stale {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::Conflict),
+        other => panic!("expected conflict, got {other:?}"),
+    }
+
+    let created: cob_server_protocol::FileEntry = client
+        .request_typed(
+            METHOD_FILES_CREATE,
+            &CreateFileParams {
+                workspace_id: info.id.clone(),
+                path: "draft.txt".into(),
+                kind: CreateKind::File,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.path, "draft.txt");
+    client
+        .request_typed::<_, cob_server_protocol::OperationResult>(
+            METHOD_FILES_RENAME,
+            &TransferFileParams {
+                workspace_id: info.id.clone(),
+                from: "draft.txt".into(),
+                to: "final.txt".into(),
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .request_typed::<_, cob_server_protocol::OperationResult>(
+            METHOD_FILES_COPY,
+            &TransferFileParams {
+                workspace_id: info.id.clone(),
+                from: "final.txt".into(),
+                to: "copy.txt".into(),
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .request_typed::<_, cob_server_protocol::OperationResult>(
+            METHOD_FILES_DELETE,
+            &DeleteFileParams {
+                workspace_id: info.id.clone(),
+                path: "copy.txt".into(),
+                recursive: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let status: cob_server_protocol::GitStatusResult = client
+        .request_typed(
+            METHOD_GIT_STATUS,
+            &cob_server_protocol::GitStatusParams {
+                workspace_id: info.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(status.is_repo);
+    assert!(
+        status
+            .files
+            .iter()
+            .any(|file| file.path == "readme.txt" && file.worktree == 'M')
+    );
+
+    let diff: cob_server_protocol::GitDiffResult = client
+        .request_typed(
+            METHOD_GIT_DIFF,
+            &cob_server_protocol::GitDiffParams {
+                workspace_id: info.id.clone(),
+                path: "readme.txt".into(),
+                staged: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(diff.text.contains("+world"));
+
+    let log_result: cob_server_protocol::GitLogResult = client
+        .request_typed(
+            METHOD_GIT_LOG,
+            &cob_server_protocol::GitLogParams {
+                workspace_id: info.id.clone(),
+                limit: 5,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(log_result.commits[0].subject, "initial");
+
+    let branches: cob_server_protocol::GitBranchesResult = client
+        .request_typed(
+            METHOD_GIT_BRANCHES,
+            &cob_server_protocol::GitBranchesParams {
+                workspace_id: info.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(branches.branches.iter().any(|branch| branch.current));
+
+    // The watcher pushes a files.changed event for the write burst.
+    let mut received = received;
+    let event = timeout(Duration::from_secs(5), received.recv())
+        .await
+        .expect("watcher event timed out")
+        .expect("event channel closed");
+    assert_eq!(event.topic, TOPIC_FILES_CHANGED);
+    let payload: FilesChangedPayload = serde_json::from_value(event.payload).unwrap();
+    assert_eq!(payload.workspace_id, info.id);
+    assert!(!payload.paths.is_empty());
+
+    let since: EventsSinceResult = client
+        .request_typed(
+            "events.since",
+            &EventsSinceParams {
+                workspace_id: info.id.clone(),
+                after_seq: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!since.reset);
+    assert!(since.events.iter().any(|record| record.seq == event.seq));
+
+    let closed: cob_server_protocol::CloseWorkspaceResult = client
+        .request_typed(
+            METHOD_WORKSPACE_CLOSE,
+            &cob_server_protocol::CloseWorkspaceParams {
+                workspace_id: info.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(closed.closed);
+
+    let missing = client
+        .request_typed::<_, cob_server_protocol::FileListing>(
+            METHOD_FILES_LIST,
+            &ListFilesParams {
+                workspace_id: info.id,
+                path: String::new(),
+                show_hidden: false,
+            },
+        )
+        .await;
+    match missing {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::NotFound),
+        other => panic!("expected not_found, got {other:?}"),
+    }
+
+    connection.client.close().await;
+    assert!(wait_exit(&mut connection.child).await.success());
 }

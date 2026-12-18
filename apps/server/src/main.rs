@@ -90,6 +90,7 @@ fn set_mode(slot: &mut Option<Mode>, mode: Mode) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    let _ = env_logger::try_init();
     let args = match parse_args() {
         Ok(args) => args,
         Err(message) => {
@@ -183,6 +184,9 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 if connection.on_message(message, &mut out)? == Progress::Close {
                     break;
                 }
+                if connection.poll_events(&mut out)? == Progress::Close {
+                    break;
+                }
             }
             Ok(Ok(None)) => break,
             Ok(Err(FrameError::TooLarge { limit })) => {
@@ -200,6 +204,9 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             Ok(Err(error)) => return Err(Box::new(error)),
             Err(RecvTimeoutError::Timeout) => {
                 if connection.on_tick(Instant::now(), &mut out)? == Progress::Close {
+                    break;
+                }
+                if connection.poll_events(&mut out)? == Progress::Close {
                     break;
                 }
             }

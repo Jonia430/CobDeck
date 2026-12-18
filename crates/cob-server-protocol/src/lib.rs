@@ -35,6 +35,37 @@ pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 15_000;
 pub const CAPABILITY_HEALTH: &str = "health";
 /// Capability advertised by servers that answer the `echo` RPC.
 pub const CAPABILITY_ECHO: &str = "echo";
+/// Capability advertised by servers that manage opened workspaces.
+pub const CAPABILITY_WORKSPACE: &str = "workspace";
+/// Capability advertised by servers that host workspace file RPCs.
+pub const CAPABILITY_FILES: &str = "files";
+/// Capability advertised by servers that host repository Git RPCs.
+pub const CAPABILITY_GIT: &str = "git";
+/// Capability advertised by servers that push workspace change events.
+pub const CAPABILITY_EVENTS: &str = "events";
+
+pub const METHOD_WORKSPACE_OPEN: &str = "workspace.open";
+pub const METHOD_WORKSPACE_LIST: &str = "workspace.list";
+pub const METHOD_WORKSPACE_CLOSE: &str = "workspace.close";
+pub const METHOD_FILES_LIST: &str = "files.list";
+pub const METHOD_FILES_STAT: &str = "files.stat";
+pub const METHOD_FILES_READ: &str = "files.read";
+pub const METHOD_FILES_WRITE: &str = "files.write";
+pub const METHOD_FILES_CREATE: &str = "files.create";
+pub const METHOD_FILES_RENAME: &str = "files.rename";
+pub const METHOD_FILES_COPY: &str = "files.copy";
+pub const METHOD_FILES_DELETE: &str = "files.delete";
+pub const METHOD_GIT_STATUS: &str = "git.status";
+pub const METHOD_GIT_DIFF: &str = "git.diff";
+pub const METHOD_GIT_LOG: &str = "git.log";
+pub const METHOD_GIT_BRANCHES: &str = "git.branches";
+pub const METHOD_EVENTS_SUBSCRIBE: &str = "events.subscribe";
+pub const METHOD_EVENTS_SINCE: &str = "events.since";
+
+/// Topic of a workspace file change batch.
+pub const TOPIC_FILES_CHANGED: &str = "files.changed";
+/// Topic raised when repository state may have changed.
+pub const TOPIC_GIT_CHANGED: &str = "git.changed";
 
 /// Target platform reported in the handshake.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +153,26 @@ pub enum ErrorCode {
     AlreadyRunning,
     /// The client did not answer heartbeat pings.
     HeartbeatTimeout,
+    /// A workspace, file or repository entry does not exist.
+    NotFound,
+    /// A create or rename target already exists.
+    AlreadyExists,
+    /// A write lost an optimistic-concurrency check.
+    Conflict,
+    /// The path names a directory where a file was required.
+    IsDirectory,
+    /// The path names a non-directory where a directory was required.
+    NotADirectory,
+    /// A non-recursive delete found a non-empty directory.
+    NotEmpty,
+    /// The request exceeded a server size limit.
+    TooLarge,
+    /// The operating system denied access.
+    PermissionDenied,
+    /// The requested operation is not supported for this entry.
+    Unsupported,
+    /// The workspace has no Git repository.
+    NotARepository,
     /// Unexpected server-side failure.
     Internal,
 }
@@ -139,6 +190,16 @@ impl ErrorCode {
             Self::Cancelled => "cancelled",
             Self::AlreadyRunning => "already_running",
             Self::HeartbeatTimeout => "heartbeat_timeout",
+            Self::NotFound => "not_found",
+            Self::AlreadyExists => "already_exists",
+            Self::Conflict => "conflict",
+            Self::IsDirectory => "is_directory",
+            Self::NotADirectory => "not_a_directory",
+            Self::NotEmpty => "not_empty",
+            Self::TooLarge => "too_large",
+            Self::PermissionDenied => "permission_denied",
+            Self::Unsupported => "unsupported",
+            Self::NotARepository => "not_a_repository",
             Self::Internal => "internal",
         }
     }
@@ -260,6 +321,389 @@ pub fn echo_payload(value: &Value) -> Result<Value, ProtocolError> {
         .get("payload")
         .cloned()
         .ok_or_else(|| ProtocolError::new(ErrorCode::InvalidParams, "missing echo payload"))
+}
+
+/// Parameters of the `workspace.open` RPC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenWorkspaceParams {
+    /// Absolute path of the workspace root on the server host.
+    pub root: String,
+}
+
+/// Public identity and version of one opened workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceInfo {
+    /// Server-assigned id used by every workspace-scoped RPC.
+    pub id: String,
+    /// Canonical root path on the server host.
+    pub root: String,
+    /// Display name (the root directory name).
+    pub name: String,
+    /// Monotonic change generation; bumped by every watched batch.
+    pub generation: u64,
+}
+
+/// Result of `workspace.list`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListWorkspacesResult {
+    pub workspaces: Vec<WorkspaceInfo>,
+}
+
+/// Parameters of `workspace.close`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseWorkspaceParams {
+    pub workspace_id: String,
+}
+
+/// Result of `workspace.close`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseWorkspaceResult {
+    pub closed: bool,
+}
+
+/// Kind of a directory entry returned by the file RPCs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// One directory entry or stat result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    /// Workspace-relative path with `/` separators.
+    pub path: String,
+    pub kind: FileKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<u64>,
+    pub has_children: bool,
+}
+
+/// One directory listing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileListing {
+    pub workspace_id: String,
+    pub path: String,
+    pub entries: Vec<FileEntry>,
+    pub truncated: bool,
+}
+
+/// Parameters of `files.list`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListFilesParams {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub show_hidden: bool,
+}
+
+/// Parameters of `files.stat` and `files.read`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePathParams {
+    pub workspace_id: String,
+    pub path: String,
+}
+
+/// Text encoding preserved across read/write. Mirrors `cob-fs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TextEncoding {
+    #[default]
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+
+/// Dominant line ending preserved across read/write. Mirrors `cob-fs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LineEnding {
+    #[default]
+    Lf,
+    Crlf,
+    Cr,
+}
+
+/// Result of `files.read`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileContent {
+    pub workspace_id: String,
+    pub path: String,
+    pub etag: String,
+    pub mtime: u64,
+    pub size: u64,
+    pub language: String,
+    pub binary: bool,
+    pub image: bool,
+    pub truncated: bool,
+    pub line_count: usize,
+    pub encoding: TextEncoding,
+    pub eol: LineEnding,
+    pub text: String,
+}
+
+/// Parameters of `files.write`. `expected_etag` makes the write conditional;
+/// `force` bypasses the check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteFileParams {
+    pub workspace_id: String,
+    pub path: String,
+    pub text: String,
+    #[serde(default)]
+    pub encoding: Option<TextEncoding>,
+    #[serde(default)]
+    pub eol: Option<LineEnding>,
+    #[serde(default)]
+    pub expected_etag: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result of `files.write`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWriteResult {
+    pub workspace_id: String,
+    pub path: String,
+    pub etag: String,
+    pub mtime: u64,
+    pub size: u64,
+    pub line_count: usize,
+}
+
+/// Kind created by `files.create`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CreateKind {
+    File,
+    Dir,
+}
+
+/// Parameters of `files.create`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateFileParams {
+    pub workspace_id: String,
+    pub path: String,
+    pub kind: CreateKind,
+}
+
+/// Parameters of `files.rename` and `files.copy`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferFileParams {
+    pub workspace_id: String,
+    pub from: String,
+    pub to: String,
+}
+
+/// Parameters of `files.delete`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteFileParams {
+    pub workspace_id: String,
+    pub path: String,
+    #[serde(default)]
+    pub recursive: bool,
+}
+
+/// Generic success result for mutations that return no payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationResult {
+    pub ok: bool,
+}
+
+impl OperationResult {
+    pub fn ok() -> Self {
+        Self { ok: true }
+    }
+}
+
+/// Parameters of workspace-scoped Git queries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStatusParams {
+    pub workspace_id: String,
+}
+
+/// One changed path in the Git status.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitFileEntry {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orig_path: Option<String>,
+    pub index: char,
+    pub worktree: char,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub kind: String,
+    pub label: String,
+}
+
+/// Result of `git.status`. A non-repository workspace returns
+/// `is_repo = false` with empty fields instead of an error.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStatusResult {
+    pub workspace_id: String,
+    pub generation: u64,
+    pub is_repo: bool,
+    pub root: String,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub operation: String,
+    pub files: Vec<GitFileEntry>,
+    pub ignored: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Parameters of `git.diff`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiffParams {
+    pub workspace_id: String,
+    pub path: String,
+    #[serde(default)]
+    pub staged: bool,
+}
+
+/// Result of `git.diff`: unified patch for one file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiffResult {
+    pub workspace_id: String,
+    pub generation: u64,
+    pub path: String,
+    pub staged: bool,
+    pub text: String,
+    pub binary: bool,
+    pub truncated: bool,
+}
+
+fn default_git_log_limit() -> u32 {
+    50
+}
+
+/// Parameters of `git.log`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLogParams {
+    pub workspace_id: String,
+    #[serde(default = "default_git_log_limit")]
+    pub limit: u32,
+}
+
+/// One commit summary from `git.log`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommitEntry {
+    pub hash: String,
+    pub author: String,
+    pub date: String,
+    pub subject: String,
+}
+
+/// Result of `git.log`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLogResult {
+    pub workspace_id: String,
+    pub generation: u64,
+    pub commits: Vec<GitCommitEntry>,
+}
+
+/// Parameters of `git.branches`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchesParams {
+    pub workspace_id: String,
+}
+
+/// One branch row from `git.branches`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchEntry {
+    pub name: String,
+    pub current: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+/// Result of `git.branches`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchesResult {
+    pub workspace_id: String,
+    pub generation: u64,
+    pub branches: Vec<GitBranchEntry>,
+}
+
+/// Parameters of `events.subscribe`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscribeEventsParams {
+    pub workspace_id: String,
+}
+
+/// Result of `events.subscribe`: the workspace position the client starts from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscribeEventsResult {
+    pub workspace_id: String,
+    pub generation: u64,
+    /// Sequence of the newest event at subscription time; later events have
+    /// higher sequence numbers.
+    pub seq: u64,
+}
+
+/// Parameters of `events.since`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventsSinceParams {
+    pub workspace_id: String,
+    /// Last sequence the client already applied.
+    #[serde(default)]
+    pub after_seq: u64,
+}
+
+/// One retained event record returned by `events.since`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventRecord {
+    pub topic: String,
+    pub seq: u64,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+/// Result of `events.since`. When `reset` is true the requested position is
+/// no longer retained and the client must reload snapshots (list directories,
+/// re-query Git status).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventsSinceResult {
+    pub workspace_id: String,
+    pub generation: u64,
+    pub seq: u64,
+    pub events: Vec<EventRecord>,
+    pub reset: bool,
+}
+
+/// Payload of a `files.changed` event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesChangedPayload {
+    pub workspace_id: String,
+    pub generation: u64,
+    /// All changed workspace-relative paths in the batch, sorted.
+    pub paths: Vec<String>,
+    /// Subset of `paths` from structural events (create/remove/rename).
+    pub tree_paths: Vec<String>,
+    /// The burst exceeded the server path cap; reload loaded directories.
+    pub overflow: bool,
+    /// Repository state may have changed with this batch.
+    pub git_changed: bool,
+}
+
+/// Payload of a `git.changed` event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitChangedPayload {
+    pub workspace_id: String,
+    pub generation: u64,
 }
 
 /// Failure while reading or writing a protocol frame.
@@ -477,5 +921,86 @@ mod tests {
         let value = serde_json::to_value(&health).unwrap();
         let decoded: HealthResult = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, health);
+    }
+
+    #[test]
+    fn workspace_and_file_params_apply_serde_defaults() {
+        let list: ListFilesParams = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws-1"
+        }))
+        .unwrap();
+        assert_eq!(list.path, "");
+        assert!(!list.show_hidden);
+
+        let log: GitLogParams = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws-1"
+        }))
+        .unwrap();
+        assert_eq!(log.limit, 50);
+
+        let encoding = serde_json::to_value(TextEncoding::Utf16Le).unwrap();
+        assert_eq!(encoding, serde_json::json!("utf16-le"));
+        let eol = serde_json::to_value(LineEnding::Crlf).unwrap();
+        assert_eq!(eol, serde_json::json!("crlf"));
+    }
+
+    #[test]
+    fn domain_error_codes_are_snake_case() {
+        assert_eq!(ErrorCode::NotFound.as_str(), "not_found");
+        assert_eq!(ErrorCode::AlreadyExists.as_str(), "already_exists");
+        assert_eq!(ErrorCode::NotARepository.as_str(), "not_a_repository");
+        let encoded = serde_json::to_value(ErrorCode::PermissionDenied).unwrap();
+        assert_eq!(encoded, serde_json::json!("permission_denied"));
+    }
+
+    #[test]
+    fn file_and_git_results_round_trip() {
+        let listing = FileListing {
+            workspace_id: "ws-1".into(),
+            path: "src".into(),
+            entries: vec![FileEntry {
+                name: "lib.rs".into(),
+                path: "src/lib.rs".into(),
+                kind: FileKind::File,
+                size: Some(12),
+                mtime: Some(34),
+                has_children: false,
+            }],
+            truncated: false,
+        };
+        let value = serde_json::to_value(&listing).unwrap();
+        assert_eq!(
+            serde_json::from_value::<FileListing>(value).unwrap(),
+            listing
+        );
+
+        let status = GitStatusResult {
+            workspace_id: "ws-1".into(),
+            generation: 3,
+            is_repo: true,
+            root: "/tmp/ws".into(),
+            branch: "main".into(),
+            upstream: Some("origin/main".into()),
+            ahead: 1,
+            behind: 0,
+            operation: "none".into(),
+            files: vec![GitFileEntry {
+                path: "a.txt".into(),
+                orig_path: None,
+                index: 'M',
+                worktree: '.',
+                staged: true,
+                unstaged: false,
+                kind: "modified".into(),
+                label: "M".into(),
+            }],
+            ignored: vec!["target/".into()],
+            error: None,
+        };
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            serde_json::from_value::<GitStatusResult>(value).unwrap(),
+            status
+        );
     }
 }

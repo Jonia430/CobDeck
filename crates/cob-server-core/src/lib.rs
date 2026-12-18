@@ -1,0 +1,18 @@
+//! Transport-independent workspace runtime for `cobdeck-server`.
+//!
+//! `cob-server-core` owns the authoritative server-side state: opened
+//! workspaces, the shared file watcher and event log, workspace-scoped file
+//! operations and Git queries. It has no GPUI or transport dependency; the
+//! `cobdeck-server` binary only moves protocol frames and pushes events.
+//!
+//! The crate is intentionally synchronous. Transports may call [`Core`] from a
+//! worker thread or wrap calls in their own async runtime; the watcher runs on
+//! its own thread and publishes batches into the per-workspace event log.
+
+mod error;
+mod files;
+mod git;
+mod workspace;
+
+pub use error::CoreError;
+pub use workspace::{Core, CoreEvent, EVENT_LOG_LIMIT, RecordPayload};

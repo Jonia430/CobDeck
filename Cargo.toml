@@ -21,6 +21,7 @@ members = [
     "crates/cob-search",
     "crates/cob-server-client",
     "crates/cob-server-bootstrap",
+    "crates/cob-server-core",
     "crates/cob-server-protocol",
     "crates/cob-secret",
     "crates/cob-session",
@@ -60,6 +61,8 @@ dirs = "6.0"
 # component copy and the 1.0 shell's catalog through one store.
 rust-i18n = "4.2"
 notify = "8"
+# 0.90 is the newest gix that keeps the workspace MSRV of 1.90.
+gix = { version = "0.90", default-features = false, features = ["status", "revision", "sha1", "parallel"] }
 trash = "5"
 ignore = "0.4"
 windows-sys = { version = "0.61", features = [
@@ -93,6 +96,7 @@ cob-remote = { path = "crates/cob-remote" }
 cob-secret = { path = "crates/cob-secret" }
 cob-connections = { path = "crates/cob-connections" }
 cob-server-protocol = { path = "crates/cob-server-protocol" }
+cob-server-core = { path = "crates/cob-server-core" }
 cob-server-client = { path = "crates/cob-server-client" }
 cob-server-bootstrap = { path = "crates/cob-server-bootstrap" }
 

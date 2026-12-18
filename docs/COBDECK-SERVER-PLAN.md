@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架已部分实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13）。  
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 第一阶段（workspace/Files/监控/Git 只读）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14）。  
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -430,3 +430,32 @@ Desktop (cobdeck)
 - **`apps/server`**：只保留 CLI、状态目录/锁、stdio 或 socket 传输、多连接与升级、生命周期；不写领域逻辑。
 - **桌面 `backend.rs`**：从当前只有文件层的 `Local`/`Remote` 枚举扩展为统一 Backend 接口；迁移期旧路径可作 fallback，但同一功能只能有一个权威（例如启用 server Files 后，桌面不再同时运行自己的 watcher 或 SFTP 文件轮询）。
 - **顺序（对应 §7）**：M1 引入 `cob-server-core` + Files/监控/Git；M2 Terminal/PTY/Session/进程探测；M3 Agent 通信/状态/任务保持；M4 清理桌面按功能拆分的 remote exec/SFTP 路径与旧双实现，本地切到同一 core（先进程内 host，后独立进程）。
+
+## 14. M1 第一阶段落地记录（2026-12-18）
+
+范围：引入 `cob-server-core`，把 workspace 运行时、Files 读写/监控和 Git 只读查询接入协议 v1；桌面端迁移、流式传输和 Git 写操作尚未开始。
+
+### 14.1 新增与调整
+
+- **`crates/cob-server-core`**（无 GPUI、无传输依赖，同步 API）：
+  - `workspace`：`Core` 管理已打开 workspace；按 canonical root 幂等 open，id 为 `ws-N`；每个 workspace 持有一个 `LocalFs`、一个 `notify` 递归 watcher（350 ms 静默窗口合并、4096 路径上限与 overflow 标记）、递增 generation/seq 和 256 条环形事件日志；`events_since` 返回增量或在越界时 `reset=true`。
+  - 共享观察者：一个 workspace 只有一个 watcher；每批变化生成 `files.changed`（paths/tree_paths/overflow/git_changed），有变化时同一批再追加 `git.changed`；Files 与 Git 共用同一变化源。
+  - `files`：包装 `cob-fs` 的 list/stat/read/write/create/rename/copy/delete；保留 UTF-8 BOM/UTF-16 LE/BE 与 LF/CRLF/CR；`write` 支持 `expected_etag`/`force` 冲突检测。`files.delete` 当前为永久删除（服务端回收站语义待定）。
+  - `git`：使用 `gix` 0.90（`status`/`revision`/`sha1`/`parallel`）做仓库发现与 worktree status（staged/unstaged/untracked/ignored、branch/upstream/ahead/behind、进行中操作），失败回退 `cob-git` 系统 Git；`git.diff`/`git.log`/`git.branches` 当前由 `cob-git` 提供，对上层只暴露统一结果模型；非仓库的 `git.status` 返回 `is_repo=false`。
+  - `error`：`FsError`/`GitError` 统一映射为协议错误码。
+- **`cob-server-protocol`**：`protocol_version` 保持 1；capabilities 新增 `workspace`/`files`/`git`/`events`；新增方法常量与类型（`workspace.open/list/close`、`files.list/stat/read/write/create/rename/copy/delete`、`git.status/diff/log/branches`、`events.subscribe/since`）；错误码新增 `not_found`/`already_exists`/`conflict`/`is_directory`/`not_a_directory`/`not_empty`/`too_large`/`permission_denied`/`unsupported`/`not_a_repository`；事件主题 `files.changed`/`git.changed` 与类型化 payload。
+- **`cobdeck-server`**：`Connection` 持有 `Arc<Core>` 与 workspace 订阅集合；`events.subscribe` 记录订阅并返回起始 `(generation, seq)`；其余非 health/echo 请求委托 `Core::call`；有订阅时主循环以 50 ms 上限唤醒并 `poll_events` 推送 `ServerMessage::Event`；新增 `Connection::with_core` 供测试/多连接复用。
+- **`cob-server-client`**：新增 `request_typed`、`event_receiver`、`subscribe_events`；读取任务把 `event` 广播给事件接收者。
+
+### 14.2 测试
+
+- `cob-server-protocol` 9 个、`cob-server-core` 12 个（文件编码/EOL/冲突/逃逸、watcher 事件与 generation/seq、`events_since` reset、gix status 与系统 Git fallback、子目录 workspace 路径、diff/log/branches）。
+- `cobdeck-server` 单元 10 个、stdio 集成 7 个（新增真实子进程端到端：workspace open/list/close、files 全套读写与冲突、Git status/diff/log/branches、订阅与 watcher 事件、`events.since`）。
+- `scripts/check-layers.ps1` 通过。
+
+### 14.3 M1 尚未完成
+
+- 桌面端 Backend 尚未切换到 server：依赖 M0 遗留的 `cob-ssh` 双向 exec 字节通道与打包内置 server；桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径。
+- Files：字节上传/下载流、大文件/二进制读取（`read_bytes`）、内容与名称搜索（`cob-search`）、写操作 idempotency key、长操作取消、服务端回收站语义、错误细分。
+- Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；stage/unstage/discard/commit/branch/merge/rebase 等写操作与同仓库串行化未接入；状态缓存按 generation 失效尚未实现（当前每次查询直接计算）。
+- 事件：`events.subscribe` 只按 workspace 订阅全部主题，暂无 topic 过滤与多连接广播；事件推送为 50 ms 轮询，未做独立唤醒。

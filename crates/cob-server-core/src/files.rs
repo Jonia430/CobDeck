@@ -1,0 +1,336 @@
+//! Workspace-scoped file RPCs backed by `cob-fs`.
+//!
+//! Every path is workspace-relative; containment, atomic saves, encoding and
+//! line-ending preservation stay in `cob-fs` so local and server behaviour
+//! cannot drift.
+
+use cob_fs::{
+    Entry, EntryKind, FileContent as FsFileContent, LineEnding as FsLineEnding, Listing, LocalFs,
+    TextEncoding as FsTextEncoding,
+};
+use cob_server_protocol::{
+    CreateFileParams, CreateKind, DeleteFileParams, FileContent, FileEntry, FileKind, FileListing,
+    FileWriteResult, LineEnding, ListFilesParams, OperationResult, TextEncoding,
+    TransferFileParams, WriteFileParams,
+};
+
+use crate::error::CoreError;
+
+pub(crate) fn list(
+    workspace_id: &str,
+    fs: &LocalFs,
+    params: ListFilesParams,
+) -> Result<FileListing, CoreError> {
+    let listing = fs
+        .list(&params.path, params.show_hidden)
+        .map_err(CoreError::from_fs)?;
+    Ok(file_listing(workspace_id, listing))
+}
+
+pub(crate) fn stat(_workspace_id: &str, fs: &LocalFs, path: &str) -> Result<FileEntry, CoreError> {
+    let entry = fs.stat(path).map_err(CoreError::from_fs)?;
+    Ok(file_entry(entry))
+}
+
+pub(crate) fn read(workspace_id: &str, fs: &LocalFs, path: &str) -> Result<FileContent, CoreError> {
+    let content = fs.read_file(path).map_err(CoreError::from_fs)?;
+    Ok(file_content(workspace_id, content))
+}
+
+pub(crate) fn write(
+    workspace_id: &str,
+    fs: &LocalFs,
+    params: WriteFileParams,
+) -> Result<FileWriteResult, CoreError> {
+    let encoding = params
+        .encoding
+        .map(encoding_from_protocol)
+        .unwrap_or_default();
+    let eol = params.eol.map(eol_from_protocol).unwrap_or_default();
+    let result = fs
+        .write_file_encoded(
+            &params.path,
+            &params.text,
+            encoding,
+            eol,
+            params.expected_etag.as_deref(),
+            params.force,
+        )
+        .map_err(CoreError::from_fs)?;
+    Ok(FileWriteResult {
+        workspace_id: workspace_id.to_string(),
+        path: params.path,
+        etag: result.etag,
+        mtime: result.mtime,
+        size: result.size,
+        line_count: result.line_count,
+    })
+}
+
+pub(crate) fn create(
+    workspace_id: &str,
+    fs: &LocalFs,
+    params: CreateFileParams,
+) -> Result<FileEntry, CoreError> {
+    let _ = workspace_id;
+    let entry = match params.kind {
+        CreateKind::File => fs.create_file(&params.path),
+        CreateKind::Dir => fs.create_dir(&params.path),
+    }
+    .map_err(CoreError::from_fs)?;
+    Ok(file_entry(entry))
+}
+
+pub(crate) fn rename(
+    fs: &LocalFs,
+    params: TransferFileParams,
+) -> Result<OperationResult, CoreError> {
+    let _ = &params.workspace_id;
+    fs.rename(&params.from, &params.to)
+        .map_err(CoreError::from_fs)?;
+    Ok(OperationResult::ok())
+}
+
+pub(crate) fn copy(fs: &LocalFs, params: TransferFileParams) -> Result<OperationResult, CoreError> {
+    let _ = &params.workspace_id;
+    fs.copy(&params.from, &params.to)
+        .map_err(CoreError::from_fs)?;
+    Ok(OperationResult::ok())
+}
+
+pub(crate) fn delete(fs: &LocalFs, params: DeleteFileParams) -> Result<OperationResult, CoreError> {
+    let _ = &params.workspace_id;
+    fs.delete(&params.path, params.recursive)
+        .map_err(CoreError::from_fs)?;
+    Ok(OperationResult::ok())
+}
+
+fn file_listing(workspace_id: &str, listing: Listing) -> FileListing {
+    FileListing {
+        workspace_id: workspace_id.to_string(),
+        path: listing.path,
+        entries: listing.entries.into_iter().map(file_entry).collect(),
+        truncated: listing.truncated,
+    }
+}
+
+fn file_entry(entry: Entry) -> FileEntry {
+    FileEntry {
+        name: entry.name,
+        path: entry.path,
+        kind: file_kind(entry.kind),
+        size: entry.size,
+        mtime: entry.mtime,
+        has_children: entry.has_children,
+    }
+}
+
+fn file_kind(kind: EntryKind) -> FileKind {
+    match kind {
+        EntryKind::File => FileKind::File,
+        EntryKind::Dir => FileKind::Dir,
+        EntryKind::Symlink => FileKind::Symlink,
+        EntryKind::Other => FileKind::Other,
+    }
+}
+
+fn file_content(workspace_id: &str, content: FsFileContent) -> FileContent {
+    FileContent {
+        workspace_id: workspace_id.to_string(),
+        path: content.path,
+        etag: content.etag,
+        mtime: content.mtime,
+        size: content.size,
+        language: content.language,
+        binary: content.binary,
+        image: content.image,
+        truncated: content.truncated,
+        line_count: content.line_count,
+        encoding: encoding_to_protocol(content.encoding),
+        eol: eol_to_protocol(content.eol),
+        text: content.text,
+    }
+}
+
+fn encoding_to_protocol(encoding: FsTextEncoding) -> TextEncoding {
+    match encoding {
+        FsTextEncoding::Utf8 => TextEncoding::Utf8,
+        FsTextEncoding::Utf8Bom => TextEncoding::Utf8Bom,
+        FsTextEncoding::Utf16Le => TextEncoding::Utf16Le,
+        FsTextEncoding::Utf16Be => TextEncoding::Utf16Be,
+    }
+}
+
+fn encoding_from_protocol(encoding: TextEncoding) -> FsTextEncoding {
+    match encoding {
+        TextEncoding::Utf8 => FsTextEncoding::Utf8,
+        TextEncoding::Utf8Bom => FsTextEncoding::Utf8Bom,
+        TextEncoding::Utf16Le => FsTextEncoding::Utf16Le,
+        TextEncoding::Utf16Be => FsTextEncoding::Utf16Be,
+    }
+}
+
+fn eol_to_protocol(eol: FsLineEnding) -> LineEnding {
+    match eol {
+        FsLineEnding::Lf => LineEnding::Lf,
+        FsLineEnding::Crlf => LineEnding::Crlf,
+        FsLineEnding::Cr => LineEnding::Cr,
+    }
+}
+
+fn eol_from_protocol(eol: LineEnding) -> FsLineEnding {
+    match eol {
+        LineEnding::Lf => FsLineEnding::Lf,
+        LineEnding::Crlf => FsLineEnding::Crlf,
+        LineEnding::Cr => FsLineEnding::Cr,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cob_server_protocol::{METHOD_FILES_WRITE, WriteFileParams};
+
+    #[test]
+    fn write_preserves_declared_encoding_and_eol() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"one\r\ntwo\r\n").unwrap();
+        let fs = LocalFs::new(dir.path()).unwrap();
+        let read = read("ws-1", &fs, "a.txt").unwrap();
+        assert_eq!(read.encoding, TextEncoding::Utf8);
+        assert_eq!(read.eol, LineEnding::Crlf);
+        assert!(read.text.contains('\n'));
+
+        let _ = METHOD_FILES_WRITE;
+        let written = write(
+            "ws-1",
+            &fs,
+            WriteFileParams {
+                workspace_id: "ws-1".into(),
+                path: "a.txt".into(),
+                text: "one\ntwo\nthree\n".into(),
+                encoding: Some(read.encoding),
+                eol: Some(read.eol),
+                expected_etag: Some(read.etag),
+                force: false,
+            },
+        )
+        .unwrap();
+        let bytes = std::fs::read(dir.path().join("a.txt")).unwrap();
+        assert_eq!(bytes, b"one\r\ntwo\r\nthree\r\n");
+        assert_eq!(written.path, "a.txt");
+        assert_eq!(written.line_count, 3);
+    }
+
+    #[test]
+    fn stale_etag_maps_to_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"old").unwrap();
+        let fs = LocalFs::new(dir.path()).unwrap();
+        let error = write(
+            "ws-1",
+            &fs,
+            WriteFileParams {
+                workspace_id: "ws-1".into(),
+                path: "a.txt".into(),
+                text: "new".into(),
+                encoding: None,
+                eol: None,
+                expected_etag: Some("stale".into()),
+                force: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, cob_server_protocol::ErrorCode::Conflict);
+        assert!(error.retryable);
+    }
+
+    #[test]
+    fn create_rename_copy_and_delete_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = LocalFs::new(dir.path()).unwrap();
+        let created = create(
+            "ws-1",
+            &fs,
+            CreateFileParams {
+                workspace_id: "ws-1".into(),
+                path: "notes.txt".into(),
+                kind: CreateKind::File,
+            },
+        )
+        .unwrap();
+        assert_eq!(created.kind, FileKind::File);
+        let folder = create(
+            "ws-1",
+            &fs,
+            CreateFileParams {
+                workspace_id: "ws-1".into(),
+                path: "docs".into(),
+                kind: CreateKind::Dir,
+            },
+        )
+        .unwrap();
+        assert_eq!(folder.kind, FileKind::Dir);
+        assert_eq!(folder.path, "docs");
+
+        rename(
+            &fs,
+            TransferFileParams {
+                workspace_id: "ws-1".into(),
+                from: "notes.txt".into(),
+                to: "docs/notes.txt".into(),
+            },
+        )
+        .unwrap();
+        copy(
+            &fs,
+            TransferFileParams {
+                workspace_id: "ws-1".into(),
+                from: "docs/notes.txt".into(),
+                to: "docs/copy.txt".into(),
+            },
+        )
+        .unwrap();
+        let listing = list(
+            "ws-1",
+            &fs,
+            ListFilesParams {
+                workspace_id: "ws-1".into(),
+                path: "docs".into(),
+                show_hidden: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(listing.entries.len(), 2);
+
+        // Recursive flag is enforced for directories.
+        let error = delete(
+            &fs,
+            DeleteFileParams {
+                workspace_id: "ws-1".into(),
+                path: "docs".into(),
+                recursive: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, cob_server_protocol::ErrorCode::NotEmpty);
+        delete(
+            &fs,
+            DeleteFileParams {
+                workspace_id: "ws-1".into(),
+                path: "docs".into(),
+                recursive: true,
+            },
+        )
+        .unwrap();
+        assert!(!dir.path().join("docs").exists());
+    }
+
+    #[test]
+    fn workspace_escape_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = LocalFs::new(dir.path()).unwrap();
+        let error = read("ws-1", &fs, "../outside.txt").unwrap_err();
+        assert_eq!(error.code, cob_server_protocol::ErrorCode::InvalidParams);
+    }
+}

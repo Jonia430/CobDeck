@@ -6,13 +6,18 @@
 
 pub mod state;
 
+use std::collections::HashSet;
 use std::io::{BufRead, Write};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cob_server_core::Core;
 use cob_server_protocol::{
-    CAPABILITY_ECHO, CAPABILITY_HEALTH, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode,
-    HealthResult, PROTOCOL_VERSION, PlatformInfo, ProtocolError, ServerInfo, ServerMessage, decode,
-    echo_payload, write_message,
+    CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH,
+    CAPABILITY_WORKSPACE, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode, HealthResult,
+    METHOD_EVENTS_SUBSCRIBE, PROTOCOL_VERSION, PlatformInfo, ProtocolError, ServerInfo,
+    ServerMessage, SubscribeEventsParams, SubscribeEventsResult, decode, echo_payload,
+    write_message,
 };
 
 /// How many heartbeat intervals may pass without a pong before the server
@@ -34,7 +39,14 @@ impl ServerConfig {
         Self {
             server_version: env!("CARGO_PKG_VERSION").to_string(),
             platform: PlatformInfo::current(),
-            capabilities: vec![CAPABILITY_HEALTH.to_string(), CAPABILITY_ECHO.to_string()],
+            capabilities: vec![
+                CAPABILITY_HEALTH.to_string(),
+                CAPABILITY_ECHO.to_string(),
+                CAPABILITY_WORKSPACE.to_string(),
+                CAPABILITY_FILES.to_string(),
+                CAPABILITY_GIT.to_string(),
+                CAPABILITY_EVENTS.to_string(),
+            ],
             heartbeat_interval: Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL_MS),
         }
     }
@@ -69,9 +81,10 @@ pub enum Progress {
 }
 
 /// State machine for one client connection.
-#[derive(Debug)]
 pub struct Connection {
     config: ServerConfig,
+    core: Arc<Core>,
+    subscriptions: HashSet<String>,
     started: Instant,
     handshaked: bool,
     awaiting_pong: Option<u64>,
@@ -82,10 +95,17 @@ pub struct Connection {
 
 impl Connection {
     pub fn new(config: ServerConfig) -> Self {
+        Self::with_core(config, Arc::new(Core::new()))
+    }
+
+    /// Build a connection over an existing workspace core.
+    pub fn with_core(config: ServerConfig, core: Arc<Core>) -> Self {
         let now = Instant::now();
         let interval = config.heartbeat_interval;
         Self {
             config,
+            core,
+            subscriptions: HashSet::new(),
             started: now,
             handshaked: false,
             awaiting_pong: None,
@@ -93,6 +113,32 @@ impl Connection {
             next_ping_at: now + interval,
             next_ping_id: 0,
         }
+    }
+
+    /// Workspace core backing this connection.
+    pub fn core(&self) -> &Arc<Core> {
+        &self.core
+    }
+
+    /// Write any pending events for subscribed workspaces.
+    pub fn poll_events<W: Write>(
+        &mut self,
+        out: &mut W,
+    ) -> Result<Progress, cob_server_protocol::FrameError> {
+        for event in self.core.drain_events() {
+            if !self.subscriptions.contains(&event.workspace_id) {
+                continue;
+            }
+            write_message(
+                out,
+                &ServerMessage::Event {
+                    topic: event.record.topic,
+                    seq: event.record.seq,
+                    payload: event.record.payload,
+                },
+            )?;
+        }
+        Ok(Progress::Continue)
     }
 
     pub fn is_handshaked(&self) -> bool {
@@ -131,8 +177,8 @@ impl Connection {
                         "send hello first",
                     );
                 }
-                // M0 methods are synchronous and short-lived, so a cancel can
-                // only arrive after the response has already been written.
+                // RPCs are processed synchronously on the connection thread, so
+                // a cancel can only arrive after its response was written.
                 Ok(Progress::Continue)
             }
             ClientMessage::Ping { id } => {
@@ -198,16 +244,26 @@ impl Connection {
         let interval = self.config.heartbeat_interval;
         if !self.handshaked || interval.is_zero() {
             // No timer is active; an idle connection waits for frames.
-            return Duration::from_secs(3600);
+            if self.subscriptions.is_empty() {
+                return Duration::from_secs(3600);
+            }
+            return Duration::from_millis(50);
         }
-        if self.awaiting_pong.is_some() {
+        let next = if self.awaiting_pong.is_some() {
             let deadline = self
                 .ping_sent_at
                 .checked_add(interval.saturating_mul(HEARTBEAT_MISS_LIMIT))
                 .unwrap_or(now);
-            return deadline.saturating_duration_since(now);
+            deadline.saturating_duration_since(now)
+        } else {
+            self.next_ping_at.saturating_duration_since(now)
+        };
+        if self.subscriptions.is_empty() {
+            next
+        } else {
+            // Wake up regularly so watcher events reach subscribers promptly.
+            next.min(Duration::from_millis(50))
         }
-        self.next_ping_at.saturating_duration_since(now)
     }
 
     fn on_hello<W: Write>(
@@ -245,7 +301,12 @@ impl Connection {
         Ok(Progress::Continue)
     }
 
-    fn handle_request(&self, id: u64, method: &str, params: &serde_json::Value) -> ServerMessage {
+    fn handle_request(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> ServerMessage {
         match method {
             CAPABILITY_HEALTH => {
                 let uptime_ms = self.started.elapsed().as_millis() as u64;
@@ -268,10 +329,46 @@ impl Connection {
                 }
                 Err(error) => ServerMessage::response_err(id, error),
             },
-            other => ServerMessage::response_err(
-                id,
-                ProtocolError::new(ErrorCode::UnknownMethod, format!("unknown method: {other}")),
-            ),
+            METHOD_EVENTS_SUBSCRIBE => self.subscribe_events(id, params),
+            other => match self.core.call(other, params) {
+                Ok(value) => ServerMessage::response_ok(id, value),
+                Err(error) => ServerMessage::response_err(id, error),
+            },
+        }
+    }
+
+    fn subscribe_events(&mut self, id: u64, params: &serde_json::Value) -> ServerMessage {
+        let params: SubscribeEventsParams = match serde_json::from_value(params.clone()) {
+            Ok(params) => params,
+            Err(error) => {
+                return ServerMessage::response_err(
+                    id,
+                    ProtocolError::new(
+                        ErrorCode::InvalidParams,
+                        format!("invalid subscribe parameters: {error}"),
+                    ),
+                );
+            }
+        };
+        match self.core.workspace_position(&params.workspace_id) {
+            Ok((generation, seq)) => {
+                let result = SubscribeEventsResult {
+                    workspace_id: params.workspace_id.clone(),
+                    generation,
+                    seq,
+                };
+                match serde_json::to_value(result) {
+                    Ok(value) => {
+                        self.subscriptions.insert(params.workspace_id);
+                        ServerMessage::response_ok(id, value)
+                    }
+                    Err(error) => ServerMessage::response_err(
+                        id,
+                        ProtocolError::new(ErrorCode::Internal, error.to_string()),
+                    ),
+                }
+            }
+            Err(error) => ServerMessage::response_err(id, error.into_protocol()),
         }
     }
 
@@ -322,6 +419,9 @@ pub fn run_blocking<R: BufRead, W: Write>(
             }
         };
         if connection.on_message(message, writer)? == Progress::Close {
+            break;
+        }
+        if connection.poll_events(writer)? == Progress::Close {
             break;
         }
     }

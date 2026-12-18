@@ -15,12 +15,16 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use cob_server_protocol::{
-    ClientMessage, ErrorCode, HealthResult, MAX_FRAME_BYTES, PROTOCOL_VERSION, ProtocolError,
-    ServerMessage, decode, echo_params, echo_payload, encode,
+    ClientMessage, ErrorCode, HealthResult, MAX_FRAME_BYTES, METHOD_EVENTS_SUBSCRIBE,
+    PROTOCOL_VERSION, ProtocolError, ServerMessage, SubscribeEventsParams, SubscribeEventsResult,
+    decode, echo_params, echo_payload, encode,
 };
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 /// Default deadline for one RPC request.
@@ -95,6 +99,22 @@ struct Shared {
     writer: Mutex<Box<dyn AsyncWrite + Unpin + Send>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, RequestError>>>>,
     pings: Mutex<HashMap<u64, oneshot::Sender<()>>>,
+    events: Mutex<Vec<mpsc::UnboundedSender<EventView>>>,
+}
+
+/// One server-pushed event delivered to a subscriber.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EventView {
+    pub topic: String,
+    pub seq: u64,
+    pub payload: Value,
+}
+
+impl Shared {
+    async fn broadcast_event(&self, event: EventView) {
+        let mut senders = self.events.lock().await;
+        senders.retain(|sender| sender.send(event.clone()).is_ok());
+    }
 }
 
 impl Shared {
@@ -149,6 +169,7 @@ impl Client {
             writer: Mutex::new(Box::new(write_half)),
             pending: Mutex::new(HashMap::new()),
             pings: Mutex::new(HashMap::new()),
+            events: Mutex::new(Vec::new()),
         });
         let closed = Arc::new(AtomicBool::new(false));
         let (welcome_tx, welcome_rx) = oneshot::channel();
@@ -242,6 +263,42 @@ impl Client {
                 Err(ClientError::Timeout)
             }
         }
+    }
+
+    /// Send one typed RPC request and decode its typed result.
+    pub async fn request_typed<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, ClientError> {
+        let params = serde_json::to_value(params)
+            .map_err(|error| ClientError::Malformed(format!("invalid {method} params: {error}")))?;
+        let value = self.request(method, params).await?;
+        serde_json::from_value(value)
+            .map_err(|error| ClientError::Malformed(format!("invalid {method} result: {error}")))
+    }
+
+    /// Receive server-pushed events. Each call registers an additional
+    /// receiver; events start arriving after the next successful
+    /// `events.subscribe`.
+    pub async fn event_receiver(&self) -> mpsc::UnboundedReceiver<EventView> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.shared.events.lock().await.push(tx);
+        rx
+    }
+
+    /// Subscribe this connection to events for one workspace.
+    pub async fn subscribe_events(
+        &self,
+        workspace_id: &str,
+    ) -> Result<SubscribeEventsResult, ClientError> {
+        self.request_typed(
+            METHOD_EVENTS_SUBSCRIBE,
+            &SubscribeEventsParams {
+                workspace_id: workspace_id.to_string(),
+            },
+        )
+        .await
     }
 
     /// `health` RPC.
@@ -493,8 +550,18 @@ where
                         let _ = sender.send(outcome);
                     }
                 }
-                ServerMessage::Event { .. } => {
-                    // Subscriptions are not implemented in M0.
+                ServerMessage::Event {
+                    topic,
+                    seq,
+                    payload,
+                } => {
+                    shared
+                        .broadcast_event(EventView {
+                            topic,
+                            seq,
+                            payload,
+                        })
+                        .await;
                 }
                 ServerMessage::Error { error } => {
                     if !handshaked {

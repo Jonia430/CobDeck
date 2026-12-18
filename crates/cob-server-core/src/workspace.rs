@@ -1,0 +1,791 @@
+//! Workspace runtime, shared file watcher and RPC dispatch.
+//!
+//! Each opened workspace owns one `cob-fs` root, one `notify` watcher and one
+//! monotonic event log. The watcher debounces filesystem bursts into change
+//! batches that bump the workspace generation and fan out `files.changed` (and
+//! `git.changed`) events. Files and Git share that single change source.
+
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use cob_fs::LocalFs;
+use cob_server_protocol::{
+    CloseWorkspaceParams, CloseWorkspaceResult, CreateFileParams, DeleteFileParams, ErrorCode,
+    EventsSinceParams, EventsSinceResult, FilePathParams as FilePathParamsAlias,
+    FilesChangedPayload, GitBranchesParams, GitChangedPayload, GitDiffParams, GitLogParams,
+    GitStatusParams, ListFilesParams, ListWorkspacesResult, METHOD_EVENTS_SINCE, METHOD_FILES_COPY,
+    METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_LIST, METHOD_FILES_READ,
+    METHOD_FILES_RENAME, METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCHES,
+    METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_STATUS, METHOD_WORKSPACE_CLOSE,
+    METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, ProtocolError,
+    TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED, TransferFileParams, WorkspaceInfo, WriteFileParams,
+};
+use notify::{RecursiveMode, Watcher};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::error::CoreError;
+use crate::{files, git};
+
+/// Maximum number of events retained per workspace for `events.since`.
+pub const EVENT_LOG_LIMIT: usize = 256;
+/// Quiet window used to merge one filesystem burst into a single batch.
+const WATCH_QUIET_DURATION: Duration = Duration::from_millis(350);
+/// Cap on distinct paths collected from one burst before signalling overflow.
+const MAX_WATCH_PATHS: usize = 4096;
+
+/// Event pushed by the core to transports for live subscribers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoreEvent {
+    pub workspace_id: String,
+    pub record: RecordPayload,
+}
+
+/// One event record with a typed JSON payload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordPayload {
+    pub topic: String,
+    pub seq: u64,
+    pub payload: Value,
+}
+
+/// Authority over every opened workspace in one server process.
+pub struct Core {
+    inner: Mutex<Inner>,
+    events_tx: mpsc::Sender<CoreEvent>,
+    events_rx: Mutex<mpsc::Receiver<CoreEvent>>,
+}
+
+struct Inner {
+    workspaces: Vec<Workspace>,
+    next_id: u64,
+}
+
+struct Workspace {
+    id: String,
+    root: PathBuf,
+    name: String,
+    fs: LocalFs,
+    state: Arc<WorkspaceState>,
+    _watcher: Option<WorkspaceWatcher>,
+}
+
+impl Core {
+    pub fn new() -> Self {
+        let (events_tx, events_rx) = mpsc::channel();
+        Self {
+            inner: Mutex::new(Inner {
+                workspaces: Vec::new(),
+                next_id: 0,
+            }),
+            events_tx,
+            events_rx: Mutex::new(events_rx),
+        }
+    }
+
+    /// Open a workspace root, or return the existing workspace for the same
+    /// canonical directory.
+    pub fn open_workspace(&self, root: &str) -> Result<WorkspaceInfo, CoreError> {
+        if root.trim().is_empty() {
+            return Err(CoreError::invalid_params("workspace root is empty"));
+        }
+        let fs = LocalFs::new(root).map_err(CoreError::from_fs)?;
+        let canonical = fs.root().to_path_buf();
+        let mut inner = self.lock_inner();
+        if let Some(existing) = inner
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.root == canonical)
+        {
+            return Ok(existing.info());
+        }
+        inner.next_id += 1;
+        let id = format!("ws-{}", inner.next_id);
+        let name = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| canonical.display().to_string());
+        let state = Arc::new(WorkspaceState::new(id.clone()));
+        let watcher = start_watcher(&canonical, &id, state.clone(), self.events_tx.clone());
+        let workspace = Workspace {
+            id,
+            root: canonical,
+            name,
+            fs,
+            state,
+            _watcher: watcher,
+        };
+        let info = workspace.info();
+        inner.workspaces.push(workspace);
+        Ok(info)
+    }
+
+    pub fn list_workspaces(&self) -> Vec<WorkspaceInfo> {
+        let inner = self.lock_inner();
+        inner.workspaces.iter().map(Workspace::info).collect()
+    }
+
+    /// Close one workspace. Returns `false` when the id is not open.
+    pub fn close_workspace(&self, workspace_id: &str) -> bool {
+        let removed = {
+            let mut inner = self.lock_inner();
+            let Some(index) = inner
+                .workspaces
+                .iter()
+                .position(|workspace| workspace.id == workspace_id)
+            else {
+                return false;
+            };
+            inner.workspaces.remove(index)
+        };
+        // Drop the watcher outside the registry lock.
+        drop(removed);
+        true
+    }
+
+    /// Current `(generation, seq)` position of an open workspace.
+    pub fn workspace_position(&self, workspace_id: &str) -> Result<(u64, u64), CoreError> {
+        let workspace = self.workspace(workspace_id)?;
+        Ok((workspace.state.generation(), workspace.state.seq()))
+    }
+
+    /// Events after `after_seq`; `reset = true` when the log cannot replay
+    /// from that position.
+    pub fn events_since(
+        &self,
+        workspace_id: &str,
+        after_seq: u64,
+    ) -> Result<EventsSinceResult, CoreError> {
+        let workspace = self.workspace(workspace_id)?;
+        Ok(workspace.state.events_since(after_seq))
+    }
+
+    /// Drain events produced by watchers since the last call.
+    pub fn drain_events(&self) -> Vec<CoreEvent> {
+        let receiver = self
+            .events_rx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    /// Dispatch one domain RPC by its wire method name.
+    pub fn call(&self, method: &str, params: &Value) -> Result<Value, ProtocolError> {
+        match method {
+            METHOD_WORKSPACE_OPEN => {
+                let params: OpenWorkspaceParams = parse_params(params)?;
+                let info = self
+                    .open_workspace(&params.root)
+                    .map_err(ProtocolError::from)?;
+                to_value(&info)
+            }
+            METHOD_WORKSPACE_LIST => {
+                let result = ListWorkspacesResult {
+                    workspaces: self.list_workspaces(),
+                };
+                to_value(&result)
+            }
+            METHOD_WORKSPACE_CLOSE => {
+                let params: CloseWorkspaceParams = parse_params(params)?;
+                let closed = self.close_workspace(&params.workspace_id);
+                to_value(&CloseWorkspaceResult { closed })
+            }
+            METHOD_FILES_LIST => {
+                let params: ListFilesParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_workspace(&workspace_id, |workspace| {
+                    files::list(&workspace.id, &workspace.fs, params)
+                })?;
+                to_value(&result)
+            }
+            METHOD_FILES_STAT => {
+                let params: FilePathParamsAlias = parse_params(params)?;
+                let result = self.with_workspace(&params.workspace_id, |workspace| {
+                    files::stat(&workspace.id, &workspace.fs, &params.path)
+                })?;
+                to_value(&result)
+            }
+            METHOD_FILES_READ => {
+                let params: FilePathParamsAlias = parse_params(params)?;
+                let result = self.with_workspace(&params.workspace_id, |workspace| {
+                    files::read(&workspace.id, &workspace.fs, &params.path)
+                })?;
+                to_value(&result)
+            }
+            METHOD_FILES_WRITE => {
+                let params: WriteFileParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_workspace(&workspace_id, |workspace| {
+                    files::write(&workspace.id, &workspace.fs, params)
+                })?;
+                to_value(&result)
+            }
+            METHOD_FILES_CREATE => {
+                let params: CreateFileParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_workspace(&workspace_id, |workspace| {
+                    files::create(&workspace.id, &workspace.fs, params)
+                })?;
+                to_value(&result)
+            }
+            METHOD_FILES_RENAME => {
+                let params: TransferFileParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_workspace(&workspace_id, |workspace| {
+                    files::rename(&workspace.fs, params)
+                })?;
+                to_value(&result)
+            }
+            METHOD_FILES_COPY => {
+                let params: TransferFileParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_workspace(&workspace_id, |workspace| {
+                    files::copy(&workspace.fs, params)
+                })?;
+                to_value(&result)
+            }
+            METHOD_FILES_DELETE => {
+                let params: DeleteFileParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_workspace(&workspace_id, |workspace| {
+                    files::delete(&workspace.fs, params)
+                })?;
+                to_value(&result)
+            }
+            METHOD_GIT_STATUS => {
+                let params: GitStatusParams = parse_params(params)?;
+                let result = self.with_workspace(&params.workspace_id, |workspace| {
+                    git::status(&workspace.id, &workspace.root, workspace.state.generation())
+                })?;
+                to_value(&result)
+            }
+            METHOD_GIT_DIFF => {
+                let params: GitDiffParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_workspace(&workspace_id, |workspace| {
+                    git::diff(
+                        &workspace.id,
+                        &workspace.root,
+                        workspace.state.generation(),
+                        params,
+                    )
+                })?;
+                to_value(&result)
+            }
+            METHOD_GIT_LOG => {
+                let params: GitLogParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_workspace(&workspace_id, |workspace| {
+                    git::log(
+                        &workspace.id,
+                        &workspace.root,
+                        workspace.state.generation(),
+                        params,
+                    )
+                })?;
+                to_value(&result)
+            }
+            METHOD_GIT_BRANCHES => {
+                let params: GitBranchesParams = parse_params(params)?;
+                let result = self.with_workspace(&params.workspace_id, |workspace| {
+                    git::branches(&workspace.id, &workspace.root, workspace.state.generation())
+                })?;
+                to_value(&result)
+            }
+            METHOD_EVENTS_SINCE => {
+                let params: EventsSinceParams = parse_params(params)?;
+                let result = self.events_since(&params.workspace_id, params.after_seq)?;
+                to_value(&result)
+            }
+            other => Err(ProtocolError::new(
+                ErrorCode::UnknownMethod,
+                format!("unknown method: {other}"),
+            )),
+        }
+    }
+
+    fn workspace(&self, workspace_id: &str) -> Result<WorkspaceHandle, CoreError> {
+        let inner = self.lock_inner();
+        let workspace = inner
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == workspace_id)
+            .ok_or_else(|| CoreError::workspace_not_found(workspace_id))?;
+        Ok(workspace.handle())
+    }
+
+    fn with_workspace<T>(
+        &self,
+        workspace_id: &str,
+        run: impl FnOnce(&WorkspaceHandle) -> Result<T, CoreError>,
+    ) -> Result<T, ProtocolError> {
+        let workspace = self.workspace(workspace_id).map_err(ProtocolError::from)?;
+        run(&workspace).map_err(ProtocolError::from)
+    }
+
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Default for Core {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A cheap snapshot of one workspace that runs filesystem or Git work without
+/// holding the registry lock.
+struct WorkspaceHandle {
+    id: String,
+    root: PathBuf,
+    fs: LocalFs,
+    state: Arc<WorkspaceState>,
+}
+
+impl Workspace {
+    fn info(&self) -> WorkspaceInfo {
+        WorkspaceInfo {
+            id: self.id.clone(),
+            root: self.root.to_string_lossy().into_owned(),
+            name: self.name.clone(),
+            generation: self.state.generation(),
+        }
+    }
+
+    fn handle(&self) -> WorkspaceHandle {
+        WorkspaceHandle {
+            id: self.id.clone(),
+            root: self.root.clone(),
+            fs: self.fs.clone(),
+            state: self.state.clone(),
+        }
+    }
+}
+
+struct WorkspaceState {
+    id: String,
+    generation: AtomicU64,
+    seq: AtomicU64,
+    log: Mutex<VecDeque<RecordPayload>>,
+}
+
+impl WorkspaceState {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            generation: AtomicU64::new(0),
+            seq: AtomicU64::new(0),
+            log: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    fn publish_batch(&self, batch: &WatchBatch) -> Vec<CoreEvent> {
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let files_payload = FilesChangedPayload {
+            workspace_id: self.id.clone(),
+            generation,
+            paths: batch.paths.clone(),
+            tree_paths: batch.tree_paths.clone(),
+            overflow: batch.overflow,
+            git_changed: batch.git_changed,
+        };
+        let mut pending = vec![(
+            TOPIC_FILES_CHANGED,
+            serde_json::to_value(files_payload).unwrap_or(Value::Null),
+        )];
+        if batch.git_changed {
+            let git_payload = GitChangedPayload {
+                workspace_id: self.id.clone(),
+                generation,
+            };
+            pending.push((
+                TOPIC_GIT_CHANGED,
+                serde_json::to_value(git_payload).unwrap_or(Value::Null),
+            ));
+        }
+
+        let mut log = self
+            .log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut events = Vec::with_capacity(pending.len());
+        for (topic, payload) in pending {
+            let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let record = RecordPayload {
+                topic: topic.to_string(),
+                seq,
+                payload,
+            };
+            log.push_back(record.clone());
+            while log.len() > EVENT_LOG_LIMIT {
+                log.pop_front();
+            }
+            events.push(CoreEvent {
+                workspace_id: self.id.clone(),
+                record,
+            });
+        }
+        events
+    }
+
+    fn events_since(&self, after_seq: u64) -> EventsSinceResult {
+        let generation = self.generation();
+        let current_seq = self.seq();
+        let log = self
+            .log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut reset = after_seq > current_seq;
+        if !reset
+            && after_seq < current_seq
+            && let Some(front) = log.front()
+        {
+            // `after_seq + 1` must still be retained for a gapless replay.
+            if after_seq.checked_add(1).is_none_or(|next| front.seq > next) {
+                reset = true;
+            }
+        }
+        let events = if reset {
+            Vec::new()
+        } else {
+            log.iter()
+                .filter(|record| record.seq > after_seq)
+                .map(|record| cob_server_protocol::EventRecord {
+                    topic: record.topic.clone(),
+                    seq: record.seq,
+                    payload: record.payload.clone(),
+                })
+                .collect()
+        };
+        EventsSinceResult {
+            workspace_id: self.id.clone(),
+            generation,
+            seq: current_seq,
+            events,
+            reset,
+        }
+    }
+}
+
+fn parse_params<T: DeserializeOwned>(params: &Value) -> Result<T, ProtocolError> {
+    serde_json::from_value(params.clone()).map_err(|error| {
+        ProtocolError::new(
+            ErrorCode::InvalidParams,
+            format!("invalid request parameters: {error}"),
+        )
+    })
+}
+
+fn to_value<T: Serialize>(value: &T) -> Result<Value, ProtocolError> {
+    serde_json::to_value(value)
+        .map_err(|error| ProtocolError::new(ErrorCode::Internal, error.to_string()))
+}
+
+enum WatchMessage {
+    Event(notify::Result<notify::Event>),
+    Stop,
+}
+
+struct WorkspaceWatcher {
+    stop_tx: Option<mpsc::Sender<WatchMessage>>,
+    _watcher: notify::RecommendedWatcher,
+}
+
+impl Drop for WorkspaceWatcher {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop_tx.take() {
+            let _ = stop.send(WatchMessage::Stop);
+        }
+    }
+}
+
+fn start_watcher(
+    root: &Path,
+    workspace_id: &str,
+    state: Arc<WorkspaceState>,
+    events_tx: mpsc::Sender<CoreEvent>,
+) -> Option<WorkspaceWatcher> {
+    let (msg_tx, msg_rx) = mpsc::channel();
+    let callback_tx = msg_tx.clone();
+    let mut watcher = match notify::recommended_watcher(move |result| {
+        let _ = callback_tx.send(WatchMessage::Event(result));
+    }) {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            log::warn!("workspace watcher for {workspace_id}: {error}");
+            return None;
+        }
+    };
+    if let Err(error) = watcher.watch(root, RecursiveMode::Recursive) {
+        log::warn!("workspace watcher {}: {error}", root.display());
+        return None;
+    }
+    let watch_root = root.to_path_buf();
+    let workspace_id = workspace_id.to_string();
+    let spawn = std::thread::Builder::new()
+        .name("cobdeck-workspace-watch".to_string())
+        .spawn(move || {
+            run_watch_loop(msg_rx, watch_root, workspace_id, state, events_tx);
+        });
+    if let Err(error) = spawn {
+        log::warn!("workspace watcher thread: {error}");
+        return None;
+    }
+    Some(WorkspaceWatcher {
+        stop_tx: Some(msg_tx),
+        _watcher: watcher,
+    })
+}
+
+fn run_watch_loop(
+    msg_rx: mpsc::Receiver<WatchMessage>,
+    watch_root: PathBuf,
+    workspace_id: String,
+    state: Arc<WorkspaceState>,
+    events_tx: mpsc::Sender<CoreEvent>,
+) {
+    loop {
+        let first = match msg_rx.recv() {
+            Ok(WatchMessage::Event(event)) => event,
+            Ok(WatchMessage::Stop) | Err(_) => return,
+        };
+        let mut paths = HashSet::new();
+        let mut tree_paths = HashSet::new();
+        let mut overflow = false;
+        collect_watch_event(first, &mut paths, &mut tree_paths, &mut overflow);
+        loop {
+            match msg_rx.recv_timeout(WATCH_QUIET_DURATION) {
+                Ok(WatchMessage::Event(event)) => {
+                    collect_watch_event(event, &mut paths, &mut tree_paths, &mut overflow);
+                }
+                Ok(WatchMessage::Stop) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        let batch = prepare_watch_batch(&watch_root, paths, tree_paths, overflow);
+        if batch.paths.is_empty() && !batch.overflow {
+            continue;
+        }
+        let _ = &workspace_id;
+        for event in state.publish_batch(&batch) {
+            if events_tx.send(event).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WatchBatch {
+    paths: Vec<String>,
+    tree_paths: Vec<String>,
+    overflow: bool,
+    git_changed: bool,
+}
+
+fn collect_watch_event(
+    result: notify::Result<notify::Event>,
+    paths: &mut HashSet<PathBuf>,
+    tree_paths: &mut HashSet<PathBuf>,
+    overflow: &mut bool,
+) {
+    match result {
+        Ok(event) if !matches!(event.kind, notify::EventKind::Access(_)) => {
+            let structural = !matches!(
+                event.kind,
+                notify::EventKind::Modify(notify::event::ModifyKind::Data(_))
+            );
+            for path in event.paths {
+                if paths.len() < MAX_WATCH_PATHS {
+                    paths.insert(path.clone());
+                    if structural && tree_paths.len() < MAX_WATCH_PATHS {
+                        tree_paths.insert(path);
+                    }
+                } else {
+                    *overflow = true;
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            log::debug!("workspace watcher event error: {error}");
+        }
+    }
+}
+
+fn prepare_watch_batch(
+    root: &Path,
+    paths: HashSet<PathBuf>,
+    tree_paths: HashSet<PathBuf>,
+    overflow: bool,
+) -> WatchBatch {
+    fn relative_paths(root: &Path, paths: HashSet<PathBuf>) -> Vec<String> {
+        let mut relative = Vec::new();
+        for path in paths {
+            let Ok(stripped) = path.strip_prefix(root) else {
+                continue;
+            };
+            let relative_path = stripped.to_string_lossy().replace('\\', "/");
+            if relative_path.is_empty() {
+                continue;
+            }
+            relative.push(relative_path);
+        }
+        relative.sort_unstable();
+        relative.dedup();
+        relative
+    }
+    let paths = relative_paths(root, paths);
+    let tree_paths = relative_paths(root, tree_paths);
+    let git_changed = !paths.is_empty() || overflow;
+    WatchBatch {
+        paths,
+        tree_paths,
+        overflow,
+        git_changed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn wait_for_events(core: &Core, timeout: Duration) -> Vec<CoreEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut collected = Vec::new();
+        loop {
+            collected.extend(core.drain_events());
+            if !collected.is_empty() || Instant::now() >= deadline {
+                return collected;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn open_is_idempotent_and_lists_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new();
+        let first = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let second = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(core.list_workspaces().len(), 1);
+        assert!(core.close_workspace(&first.id));
+        assert!(!core.close_workspace(&first.id));
+        assert!(core.list_workspaces().is_empty());
+    }
+
+    #[test]
+    fn watcher_batches_paths_bump_generation_and_log_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new();
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        assert_eq!(info.generation, 0);
+
+        std::fs::write(dir.path().join("hello.txt"), b"hi").unwrap();
+        let events = wait_for_events(&core, Duration::from_secs(5));
+        assert!(!events.is_empty(), "expected a watcher event");
+        let files_event = events
+            .iter()
+            .find(|event| event.record.topic == TOPIC_FILES_CHANGED)
+            .expect("files.changed event");
+        let payload: FilesChangedPayload =
+            serde_json::from_value(files_event.record.payload.clone()).unwrap();
+        assert!(payload.paths.iter().any(|path| path == "hello.txt"));
+        assert_eq!(payload.generation, 1);
+        assert!(payload.git_changed);
+
+        let (generation, seq) = core.workspace_position(&info.id).unwrap();
+        assert_eq!(generation, 1);
+        assert!(seq >= 1);
+
+        // Replaying from zero returns the retained events; replaying from the
+        // latest position returns none.
+        let replay = core.events_since(&info.id, 0).unwrap();
+        assert!(!replay.reset);
+        assert!(
+            replay
+                .events
+                .iter()
+                .any(|event| event.seq == files_event.record.seq)
+        );
+        let latest = core.events_since(&info.id, replay.seq).unwrap();
+        assert!(latest.events.is_empty());
+        assert!(!latest.reset);
+        // A position in the future forces a reset.
+        let future = core.events_since(&info.id, replay.seq + 10).unwrap();
+        assert!(future.reset);
+    }
+
+    #[test]
+    fn events_since_resets_when_log_is_too_old() {
+        let state = WorkspaceState::new("ws-1".into());
+        for index in 0..4 {
+            let batch = WatchBatch {
+                paths: vec![format!("f{index}.txt")],
+                tree_paths: vec![format!("f{index}.txt")],
+                overflow: false,
+                git_changed: true,
+            };
+            state.publish_batch(&batch);
+        }
+        // Shrink the log to simulate an overflow beyond retention.
+        {
+            let mut log = state.log.lock().unwrap();
+            while log.len() > 2 {
+                log.pop_front();
+            }
+        }
+        let result = state.events_since(0);
+        assert!(result.reset);
+        assert!(result.events.is_empty());
+        let front_seq = {
+            let log = state.log.lock().unwrap();
+            log.front().unwrap().seq
+        };
+        let result = state.events_since(front_seq - 1);
+        assert!(!result.reset);
+        assert_eq!(result.events.first().unwrap().seq, front_seq);
+    }
+
+    #[test]
+    fn dispatch_rejects_unknown_methods_and_bad_params() {
+        let core = Core::new();
+        let error = core.call("nope", &serde_json::json!({})).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnknownMethod);
+        let error = core
+            .call(METHOD_FILES_LIST, &serde_json::json!({"workspace_id": 3}))
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        let error = core
+            .call(
+                METHOD_FILES_LIST,
+                &serde_json::json!({"workspace_id": "ws-404"}),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
+    }
+}
