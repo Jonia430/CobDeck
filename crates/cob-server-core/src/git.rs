@@ -9,10 +9,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use cob_git::{GitError, GitOperation, GitRepo, GitStatus};
+use cob_git::{CommitOptions, GitError, GitOperation, GitRepo, GitStatus};
 use cob_server_protocol::{
-    GitBranchEntry, GitBranchesResult, GitCommitEntry, GitDiffParams, GitDiffResult, GitFileEntry,
-    GitLogParams, GitLogResult, GitStatusResult,
+    GitBranchDeleteParams, GitBranchEntry, GitBranchParams, GitBranchesResult, GitCommitEntry,
+    GitCommitParams, GitCommitResult, GitDiffParams, GitDiffResult, GitDiscardParams, GitFileEntry,
+    GitLogParams, GitLogResult, GitPathsParams, GitStatusResult, OperationResult,
 };
 use gix::bstr::{BStr, ByteSlice};
 
@@ -110,6 +111,110 @@ pub(crate) fn branches(
         generation,
         branches,
     })
+}
+
+pub(crate) fn stage(root: &Path, params: GitPathsParams) -> Result<OperationResult, CoreError> {
+    validate_paths(&params.paths)?;
+    let repo = open_repo(root)?;
+    if params.all {
+        repo.stage_all().map_err(CoreError::from_git)?;
+    } else {
+        repo.stage(&params.paths).map_err(CoreError::from_git)?;
+    }
+    Ok(OperationResult::ok())
+}
+
+pub(crate) fn unstage(root: &Path, params: GitPathsParams) -> Result<OperationResult, CoreError> {
+    validate_paths(&params.paths)?;
+    let repo = open_repo(root)?;
+    if params.all {
+        repo.unstage_all().map_err(CoreError::from_git)?;
+    } else {
+        repo.unstage(&params.paths).map_err(CoreError::from_git)?;
+    }
+    Ok(OperationResult::ok())
+}
+
+pub(crate) fn discard(root: &Path, params: GitDiscardParams) -> Result<OperationResult, CoreError> {
+    validate_paths(&params.paths)?;
+    if params.paths.is_empty() {
+        return Ok(OperationResult::ok());
+    }
+    let repo = open_repo(root)?;
+    if params.staged {
+        repo.discard_staged(&params.paths)
+            .map_err(CoreError::from_git)?;
+    } else {
+        repo.discard(&params.paths).map_err(CoreError::from_git)?;
+    }
+    Ok(OperationResult::ok())
+}
+
+pub(crate) fn commit(
+    workspace_id: &str,
+    root: &Path,
+    params: GitCommitParams,
+) -> Result<GitCommitResult, CoreError> {
+    if params.message.trim().is_empty() && !params.amend {
+        return Err(CoreError::invalid_params("commit message is empty"));
+    }
+    if params.message.chars().count() > 10_000 {
+        return Err(CoreError::invalid_params("commit message is too long"));
+    }
+    let repo = open_repo(root)?;
+    repo.commit_with(
+        &params.message,
+        CommitOptions {
+            amend: params.amend,
+            sign_off: params.sign_off,
+            all: params.all,
+            no_verify: params.no_verify,
+            allow_empty: params.allow_empty,
+        },
+    )
+    .map_err(CoreError::from_git)?;
+    let hash = repo.head_hash().map_err(CoreError::from_git)?;
+    Ok(GitCommitResult {
+        workspace_id: workspace_id.to_string(),
+        hash,
+    })
+}
+
+pub(crate) fn branch_create(
+    root: &Path,
+    params: GitBranchParams,
+) -> Result<OperationResult, CoreError> {
+    let repo = open_repo(root)?;
+    repo.create_branch(&params.name)
+        .map_err(CoreError::from_git)?;
+    Ok(OperationResult::ok())
+}
+
+pub(crate) fn branch_switch(
+    root: &Path,
+    params: GitBranchParams,
+) -> Result<OperationResult, CoreError> {
+    let repo = open_repo(root)?;
+    repo.switch_branch(&params.name)
+        .map_err(CoreError::from_git)?;
+    Ok(OperationResult::ok())
+}
+
+pub(crate) fn branch_delete(
+    root: &Path,
+    params: GitBranchDeleteParams,
+) -> Result<OperationResult, CoreError> {
+    let repo = open_repo(root)?;
+    repo.delete_branch(&params.name, params.force)
+        .map_err(CoreError::from_git)?;
+    Ok(OperationResult::ok())
+}
+
+fn validate_paths(paths: &[String]) -> Result<(), CoreError> {
+    if paths.iter().any(|path| path.is_empty()) {
+        return Err(CoreError::invalid_params("git path is empty"));
+    }
+    Ok(())
 }
 
 fn open_repo(root: &Path) -> Result<GitRepo, CoreError> {
@@ -654,6 +759,172 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, cob_server_protocol::ErrorCode::InvalidParams);
+    }
+
+    #[test]
+    fn mutations_stage_unstage_discard_commit_and_branches() {
+        let (_dir, path) = temp_repo();
+        let staged_params = |paths: &[&str], all: bool| GitPathsParams {
+            workspace_id: "ws-1".into(),
+            paths: paths.iter().map(|path| path.to_string()).collect(),
+            all,
+        };
+
+        std::fs::write(path.join("tracked.txt"), "one\ntwo\n").unwrap();
+        stage(&path, staged_params(&["tracked.txt"], false)).unwrap();
+        let current = status("ws-1", &path, 0).unwrap();
+        let tracked = current
+            .files
+            .iter()
+            .find(|file| file.path == "tracked.txt")
+            .unwrap();
+        assert_eq!(tracked.index, 'M');
+        assert!(tracked.staged);
+
+        unstage(&path, staged_params(&["tracked.txt"], false)).unwrap();
+        let current = status("ws-1", &path, 0).unwrap();
+        let tracked = current
+            .files
+            .iter()
+            .find(|file| file.path == "tracked.txt")
+            .unwrap();
+        assert_eq!(tracked.index, '.');
+        assert_eq!(tracked.worktree, 'M');
+
+        // Discarding the staged copy restores both index and working tree.
+        stage(&path, staged_params(&["tracked.txt"], false)).unwrap();
+        discard(
+            &path,
+            GitDiscardParams {
+                workspace_id: "ws-1".into(),
+                paths: vec!["tracked.txt".into()],
+                staged: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path.join("tracked.txt")).unwrap(),
+            "one\n"
+        );
+        let current = status("ws-1", &path, 0).unwrap();
+        assert!(current.files.iter().all(|file| file.path != "tracked.txt"));
+
+        // Discarding an untracked path removes it.
+        std::fs::write(path.join("new.txt"), "new\n").unwrap();
+        discard(
+            &path,
+            GitDiscardParams {
+                workspace_id: "ws-1".into(),
+                paths: vec!["new.txt".into()],
+                staged: false,
+            },
+        )
+        .unwrap();
+        assert!(!path.join("new.txt").exists());
+
+        std::fs::write(path.join("tracked.txt"), "one\nthree\n").unwrap();
+        stage(&path, staged_params(&[], true)).unwrap();
+        let error = commit(
+            "ws-1",
+            &path,
+            GitCommitParams {
+                workspace_id: "ws-1".into(),
+                message: "   ".into(),
+                amend: false,
+                all: false,
+                sign_off: false,
+                no_verify: false,
+                allow_empty: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, cob_server_protocol::ErrorCode::InvalidParams);
+
+        let result = commit(
+            "ws-1",
+            &path,
+            GitCommitParams {
+                workspace_id: "ws-1".into(),
+                message: "second".into(),
+                amend: false,
+                all: false,
+                sign_off: false,
+                no_verify: false,
+                allow_empty: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.workspace_id, "ws-1");
+        assert!(!result.hash.is_empty());
+        let log_result = log(
+            "ws-1",
+            &path,
+            0,
+            GitLogParams {
+                workspace_id: "ws-1".into(),
+                limit: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(log_result.commits[0].subject, "second");
+
+        let initial_branch = status("ws-1", &path, 0).unwrap().branch;
+        branch_create(
+            &path,
+            GitBranchParams {
+                workspace_id: "ws-1".into(),
+                name: "feature".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(status("ws-1", &path, 0).unwrap().branch, "feature");
+
+        branch_switch(
+            &path,
+            GitBranchParams {
+                workspace_id: "ws-1".into(),
+                name: initial_branch.clone(),
+            },
+        )
+        .unwrap();
+        branch_delete(
+            &path,
+            GitBranchDeleteParams {
+                workspace_id: "ws-1".into(),
+                name: "feature".into(),
+                force: false,
+            },
+        )
+        .unwrap();
+
+        let duplicate = branch_create(
+            &path,
+            GitBranchParams {
+                workspace_id: "ws-1".into(),
+                name: initial_branch,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            duplicate.code,
+            cob_server_protocol::ErrorCode::AlreadyExists
+        );
+
+        let missing = branch_switch(
+            &path,
+            GitBranchParams {
+                workspace_id: "ws-1".into(),
+                name: "no-such-branch".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(missing.code, cob_server_protocol::ErrorCode::NotFound);
+
+        let empty_path = stage(&path, staged_params(&[""], false)).unwrap_err();
+        assert_eq!(
+            empty_path.code,
+            cob_server_protocol::ErrorCode::InvalidParams
+        );
     }
 
     #[test]

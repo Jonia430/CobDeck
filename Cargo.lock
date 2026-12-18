@@ -1304,6 +1304,7 @@ version = "0.2.4"
 dependencies = [
  "cob-fs",
  "cob-git",
+ "cob-search",
  "cob-server-protocol",
  "gix",
  "log",

@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 use cob_server_core::Core;
 use cob_server_protocol::{
     CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH,
-    CAPABILITY_WORKSPACE, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode, HealthResult,
-    METHOD_EVENTS_SUBSCRIBE, PROTOCOL_VERSION, PlatformInfo, ProtocolError, ServerInfo,
-    ServerMessage, SubscribeEventsParams, SubscribeEventsResult, decode, echo_payload,
-    write_message,
+    CAPABILITY_SEARCH, CAPABILITY_WORKSPACE, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS,
+    ErrorCode, HealthResult, METHOD_EVENTS_SUBSCRIBE, PROTOCOL_VERSION, PlatformInfo,
+    ProtocolError, ServerInfo, ServerMessage, SubscribeEventsParams, SubscribeEventsResult, decode,
+    echo_payload, write_message,
 };
 
 /// How many heartbeat intervals may pass without a pong before the server
@@ -46,6 +46,7 @@ impl ServerConfig {
                 CAPABILITY_FILES.to_string(),
                 CAPABILITY_GIT.to_string(),
                 CAPABILITY_EVENTS.to_string(),
+                CAPABILITY_SEARCH.to_string(),
             ],
             heartbeat_interval: Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL_MS),
         }

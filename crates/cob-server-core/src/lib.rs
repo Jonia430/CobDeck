@@ -12,6 +12,7 @@
 mod error;
 mod files;
 mod git;
+mod search;
 mod workspace;
 
 pub use error::CoreError;

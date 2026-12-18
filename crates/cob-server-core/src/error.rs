@@ -85,10 +85,17 @@ impl CoreError {
             GitErrorKind::UnknownRevision => {
                 Self::new(ErrorCode::InvalidParams, error.message().to_string())
             }
-            _ if is_not_repository_message(error.message()) => {
-                Self::new(ErrorCode::NotARepository, error.message().to_string())
+            GitErrorKind::Git => {
+                let message = error.message();
+                if is_not_repository_message(message) {
+                    Self::new(ErrorCode::NotARepository, message.to_string())
+                } else if let Some(code) = classify_git_message(message) {
+                    Self::new(code, message.to_string())
+                } else {
+                    Self::new(ErrorCode::Internal, message.to_string())
+                }
             }
-            _ => Self::new(ErrorCode::Internal, error.message().to_string()),
+            GitErrorKind::Io => Self::new(ErrorCode::Internal, error.message().to_string()),
         }
     }
 
@@ -125,4 +132,42 @@ pub(crate) fn is_not_repository_message(message: &str) -> bool {
     lower.contains("not a git")
         || lower.contains("not a repository")
         || lower.contains("could not find repository")
+}
+
+/// Map the common system-Git failure messages onto protocol error codes.
+/// Git has no machine-readable failure channel, so this mirrors the message
+/// classification `cob-git` already uses for a few capabilities.
+fn classify_git_message(message: &str) -> Option<ErrorCode> {
+    let lower = message.to_lowercase();
+    if lower.contains("already exists") || lower.contains("already been created") {
+        return Some(ErrorCode::AlreadyExists);
+    }
+    if lower.contains("nothing to commit")
+        || lower.contains("nothing added to commit")
+        || lower.contains("no changes added to commit")
+        || lower.contains("not fully merged")
+        || lower.contains("would be overwritten")
+        || lower.contains("would be removed by checkout")
+        || (lower.contains("local changes")
+            && (lower.contains("overwritten") || lower.contains("removed")))
+    {
+        return Some(ErrorCode::Conflict);
+    }
+    if lower.contains("did not match any file")
+        || (lower.contains("pathspec") && lower.contains("did not match"))
+        || lower.contains("invalid reference")
+    {
+        return Some(ErrorCode::NotFound);
+    }
+    if lower.contains("invalid branch")
+        || lower.contains("invalid revision")
+        || lower.contains("unsafe git path")
+        || lower.contains("commit message is")
+        || lower.contains("not something we can merge")
+        || lower.contains("bad revision")
+        || lower.contains("unknown revision")
+    {
+        return Some(ErrorCode::InvalidParams);
+    }
+    None
 }

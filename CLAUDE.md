@@ -93,8 +93,9 @@ Important crate ownership:
   protocol (workspace/files/git/events RPCs), async protocol client, and remote
   server probing/upload/launch preparation for `cobdeck-server`.
 - `cob-server-core`: transport-independent server runtime: opened workspaces,
-  shared file watcher and event log, workspace-scoped file RPCs (`cob-fs`) and
-  Git queries (`gix` status with `cob-git` fallback).
+  shared file watcher and event log, workspace-scoped file RPCs (`cob-fs`),
+  content/name search (`cob-search`), and Git queries/mutations (`gix` status
+  with `cob-git` fallback; repository writes serialized per git directory).
 - `apps/server` (bin: `cobdeck-server`): remote workspace server (stdio
   transport, `~/.cobdeck` state layout, single-instance lock, connection
   handshake/heartbeat and event delivery; domain logic lives in

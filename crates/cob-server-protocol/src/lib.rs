@@ -43,6 +43,8 @@ pub const CAPABILITY_FILES: &str = "files";
 pub const CAPABILITY_GIT: &str = "git";
 /// Capability advertised by servers that push workspace change events.
 pub const CAPABILITY_EVENTS: &str = "events";
+/// Capability advertised by servers that host workspace search RPCs.
+pub const CAPABILITY_SEARCH: &str = "search";
 
 pub const METHOD_WORKSPACE_OPEN: &str = "workspace.open";
 pub const METHOD_WORKSPACE_LIST: &str = "workspace.list";
@@ -55,10 +57,19 @@ pub const METHOD_FILES_CREATE: &str = "files.create";
 pub const METHOD_FILES_RENAME: &str = "files.rename";
 pub const METHOD_FILES_COPY: &str = "files.copy";
 pub const METHOD_FILES_DELETE: &str = "files.delete";
+pub const METHOD_FILES_SEARCH: &str = "files.search";
+pub const METHOD_FILES_FIND: &str = "files.find";
 pub const METHOD_GIT_STATUS: &str = "git.status";
 pub const METHOD_GIT_DIFF: &str = "git.diff";
 pub const METHOD_GIT_LOG: &str = "git.log";
 pub const METHOD_GIT_BRANCHES: &str = "git.branches";
+pub const METHOD_GIT_STAGE: &str = "git.stage";
+pub const METHOD_GIT_UNSTAGE: &str = "git.unstage";
+pub const METHOD_GIT_DISCARD: &str = "git.discard";
+pub const METHOD_GIT_COMMIT: &str = "git.commit";
+pub const METHOD_GIT_BRANCH_CREATE: &str = "git.branch.create";
+pub const METHOD_GIT_BRANCH_SWITCH: &str = "git.branch.switch";
+pub const METHOD_GIT_BRANCH_DELETE: &str = "git.branch.delete";
 pub const METHOD_EVENTS_SUBSCRIBE: &str = "events.subscribe";
 pub const METHOD_EVENTS_SINCE: &str = "events.since";
 
@@ -523,6 +534,145 @@ impl OperationResult {
     }
 }
 
+fn default_search_limit() -> usize {
+    100
+}
+
+fn default_search_timeout_ms() -> u64 {
+    2000
+}
+
+fn default_search_max_files() -> usize {
+    5000
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Search flags mirroring `cob_search::SearchOptions`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchOptionsParams {
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub whole_word: bool,
+    #[serde(default)]
+    pub smart_case: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    /// Maximum number of matches returned; `0` means unlimited.
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+    #[serde(default = "default_search_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_search_max_files")]
+    pub max_files: usize,
+    /// Extra gitignore-style exclude globs.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Search-specific include globs; empty means every file.
+    #[serde(default)]
+    pub include: Vec<String>,
+    #[serde(default)]
+    pub preserve_case: bool,
+    #[serde(default)]
+    pub context_lines: usize,
+    #[serde(default)]
+    pub multiline: bool,
+    #[serde(default = "default_true")]
+    pub use_gitignore: bool,
+}
+
+impl Default for SearchOptionsParams {
+    fn default() -> Self {
+        Self {
+            case_sensitive: false,
+            regex: false,
+            whole_word: false,
+            smart_case: false,
+            hidden: false,
+            limit: default_search_limit(),
+            timeout_ms: default_search_timeout_ms(),
+            max_files: default_search_max_files(),
+            exclude: Vec::new(),
+            include: Vec::new(),
+            preserve_case: false,
+            context_lines: 0,
+            multiline: false,
+            use_gitignore: true,
+        }
+    }
+}
+
+/// Parameters of `files.search` (content search).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesSearchParams {
+    pub workspace_id: String,
+    pub query: String,
+    #[serde(default)]
+    pub options: SearchOptionsParams,
+}
+
+/// Parameters of `files.find` (file-name search).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesFindParams {
+    pub workspace_id: String,
+    pub query: String,
+    #[serde(default)]
+    pub options: SearchOptionsParams,
+}
+
+/// One content-search match. Byte offsets are relative to the decoded file
+/// buffer returned by `files.read`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSearchHit {
+    pub path: String,
+    pub line: usize,
+    pub column: usize,
+    pub preview: String,
+    pub match_start: usize,
+    pub match_len: usize,
+    pub start: usize,
+    pub end: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_before: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_after: Vec<String>,
+}
+
+/// Result of `files.search`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesSearchResult {
+    pub workspace_id: String,
+    pub hits: Vec<FileSearchHit>,
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub files_scanned: usize,
+    pub files_skipped: usize,
+    pub elapsed_ms: u64,
+}
+
+/// One file-name search match.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileFindHit {
+    pub path: String,
+    pub name: String,
+    pub kind: FileKind,
+    pub score: i32,
+}
+
+/// Result of `files.find`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesFindResult {
+    pub workspace_id: String,
+    pub hits: Vec<FileFindHit>,
+    pub truncated: bool,
+    pub timed_out: bool,
+}
+
 /// Parameters of workspace-scoped Git queries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitStatusParams {
@@ -636,6 +786,70 @@ pub struct GitBranchesResult {
     pub workspace_id: String,
     pub generation: u64,
     pub branches: Vec<GitBranchEntry>,
+}
+
+/// Parameters of `git.stage` and `git.unstage`. With `all = true` every
+/// change is staged/unstaged and `paths` is ignored.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitPathsParams {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// Parameters of `git.discard`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitDiscardParams {
+    pub workspace_id: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Discard the staged copy (index + working tree) instead of only the
+    /// working-tree changes.
+    #[serde(default)]
+    pub staged: bool,
+}
+
+/// Parameters of `git.commit`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommitParams {
+    pub workspace_id: String,
+    pub message: String,
+    #[serde(default)]
+    pub amend: bool,
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default)]
+    pub sign_off: bool,
+    #[serde(default)]
+    pub no_verify: bool,
+    #[serde(default)]
+    pub allow_empty: bool,
+}
+
+/// Result of `git.commit` with the new commit hash.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommitResult {
+    pub workspace_id: String,
+    pub hash: String,
+}
+
+/// Parameters of `git.branch.create` and `git.branch.switch`.
+/// `git.branch.create` creates the branch and checks it out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchParams {
+    pub workspace_id: String,
+    pub name: String,
+}
+
+/// Parameters of `git.branch.delete`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitBranchDeleteParams {
+    pub workspace_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Parameters of `events.subscribe`.
@@ -951,6 +1165,70 @@ mod tests {
         assert_eq!(ErrorCode::NotARepository.as_str(), "not_a_repository");
         let encoded = serde_json::to_value(ErrorCode::PermissionDenied).unwrap();
         assert_eq!(encoded, serde_json::json!("permission_denied"));
+    }
+
+    #[test]
+    fn search_and_git_mutation_params_apply_defaults_and_round_trip() {
+        let options: SearchOptionsParams = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(options, SearchOptionsParams::default());
+        assert_eq!(options.limit, 100);
+        assert_eq!(options.timeout_ms, 2000);
+        assert_eq!(options.max_files, 5000);
+        assert!(options.use_gitignore);
+
+        let find: FilesFindParams = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws-1",
+            "query": "main"
+        }))
+        .unwrap();
+        assert_eq!(find.options, SearchOptionsParams::default());
+
+        let hit = FileSearchHit {
+            path: "src/main.rs".into(),
+            line: 2,
+            column: 5,
+            preview: "hello".into(),
+            match_start: 4,
+            match_len: 5,
+            start: 11,
+            end: 16,
+            context_before: vec!["fn main() {".into()],
+            context_after: vec![],
+        };
+        let result = FilesSearchResult {
+            workspace_id: "ws-1".into(),
+            hits: vec![hit],
+            truncated: false,
+            timed_out: false,
+            files_scanned: 1,
+            files_skipped: 0,
+            elapsed_ms: 3,
+        };
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            serde_json::from_value::<FilesSearchResult>(value).unwrap(),
+            result
+        );
+
+        let stage: GitPathsParams =
+            serde_json::from_value(serde_json::json!({"workspace_id": "ws-1"})).unwrap();
+        assert!(stage.paths.is_empty());
+        assert!(!stage.all);
+
+        let delete: GitBranchDeleteParams = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws-1",
+            "name": "old"
+        }))
+        .unwrap();
+        assert!(!delete.force);
+
+        let commit: GitCommitParams = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws-1",
+            "message": "msg"
+        }))
+        .unwrap();
+        assert!(!commit.amend && !commit.all && !commit.sign_off);
+        assert!(!commit.no_verify && !commit.allow_empty);
     }
 
     #[test]

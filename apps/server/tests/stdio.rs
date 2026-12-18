@@ -6,14 +6,19 @@ use std::time::Duration;
 use cob_server_client::{ClientError, ClientIdentity, connect_command};
 use cob_server_protocol::{
     CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH,
-    CAPABILITY_WORKSPACE, ClientMessage, CreateFileParams, CreateKind, DeleteFileParams, ErrorCode,
-    EventsSinceParams, EventsSinceResult, FilePathParams, FilesChangedPayload, ListFilesParams,
-    METHOD_FILES_COPY, METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_LIST,
-    METHOD_FILES_READ, METHOD_FILES_RENAME, METHOD_FILES_STAT, METHOD_FILES_WRITE,
-    METHOD_GIT_BRANCHES, METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_STATUS,
-    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams,
-    PROTOCOL_VERSION, PlatformInfo, ServerInfo, ServerMessage, TOPIC_FILES_CHANGED,
-    TransferFileParams, WorkspaceInfo, WriteFileParams, decode, encode,
+    CAPABILITY_SEARCH, CAPABILITY_WORKSPACE, ClientMessage, CreateFileParams, CreateKind,
+    DeleteFileParams, ErrorCode, EventsSinceParams, EventsSinceResult, FilePathParams,
+    FilesChangedPayload, FilesFindParams, FilesFindResult, FilesSearchParams, FilesSearchResult,
+    GitBranchDeleteParams, GitBranchParams, GitCommitParams, GitCommitResult, GitDiscardParams,
+    GitPathsParams, ListFilesParams, METHOD_FILES_COPY, METHOD_FILES_CREATE, METHOD_FILES_DELETE,
+    METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_RENAME,
+    METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE,
+    METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT,
+    METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_STAGE, METHOD_GIT_STATUS,
+    METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN,
+    OpenWorkspaceParams, PROTOCOL_VERSION, PlatformInfo, SearchOptionsParams, ServerInfo,
+    ServerMessage, TOPIC_FILES_CHANGED, TransferFileParams, WorkspaceInfo, WriteFileParams, decode,
+    encode,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -274,6 +279,7 @@ async fn info_and_version_one_shot_modes() {
     assert!(info.capabilities.contains(&CAPABILITY_FILES.to_string()));
     assert!(info.capabilities.contains(&CAPABILITY_GIT.to_string()));
     assert!(info.capabilities.contains(&CAPABILITY_EVENTS.to_string()));
+    assert!(info.capabilities.contains(&CAPABILITY_SEARCH.to_string()));
 
     let output = Command::new(env!("CARGO_BIN_EXE_cobdeck-server"))
         .arg("--version")
@@ -327,6 +333,7 @@ async fn workspace_files_git_and_events_over_stdio() {
         CAPABILITY_FILES,
         CAPABILITY_GIT,
         CAPABILITY_EVENTS,
+        CAPABILITY_SEARCH,
     ] {
         assert!(
             connection
@@ -584,6 +591,283 @@ async fn workspace_files_git_and_events_over_stdio() {
     match missing {
         Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::NotFound),
         other => panic!("expected not_found, got {other:?}"),
+    }
+
+    connection.client.close().await;
+    assert!(wait_exit(&mut connection.child).await.success());
+}
+
+#[tokio::test]
+async fn files_search_and_git_mutations_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(workspace.join("src")).unwrap();
+    std::fs::write(
+        workspace.join("src/main.rs"),
+        "fn main() {\n    let greeting = \"hello\";\n}\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.join("readme.md"), "Hello\n").unwrap();
+    run_git(&workspace, &["init"]);
+    run_git(&workspace, &["config", "user.email", "test@example.com"]);
+    run_git(&workspace, &["config", "user.name", "Test"]);
+    run_git(&workspace, &["config", "core.autocrlf", "false"]);
+    run_git(&workspace, &["add", "."]);
+    run_git(&workspace, &["commit", "-m", "initial"]);
+
+    let state_dir = dir.path().join(".cobdeck");
+    let mut connection = connect_command(
+        &mut server_command(&state_dir, 1000),
+        ClientIdentity::default(),
+    )
+    .await
+    .expect("handshake");
+    let client = &connection.client;
+    let info: WorkspaceInfo = client
+        .request_typed(
+            METHOD_WORKSPACE_OPEN,
+            &OpenWorkspaceParams {
+                root: workspace.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let search: FilesSearchResult = client
+        .request_typed(
+            METHOD_FILES_SEARCH,
+            &FilesSearchParams {
+                workspace_id: info.id.clone(),
+                query: "hello".into(),
+                options: SearchOptionsParams::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        search
+            .hits
+            .iter()
+            .any(|hit| hit.path == "src/main.rs" && hit.line == 2)
+    );
+    assert!(search.hits.iter().any(|hit| hit.path == "readme.md"));
+
+    let mut regex_options = SearchOptionsParams::default();
+    regex_options.regex = true;
+    let invalid = client
+        .request_typed::<_, FilesSearchResult>(
+            METHOD_FILES_SEARCH,
+            &FilesSearchParams {
+                workspace_id: info.id.clone(),
+                query: "(".into(),
+                options: regex_options,
+            },
+        )
+        .await;
+    match invalid {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::InvalidParams),
+        other => panic!("expected invalid_params, got {other:?}"),
+    }
+
+    let find: FilesFindResult = client
+        .request_typed(
+            METHOD_FILES_FIND,
+            &FilesFindParams {
+                workspace_id: info.id.clone(),
+                query: "main".into(),
+                options: SearchOptionsParams::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(find.hits.iter().any(|hit| hit.path == "src/main.rs"));
+
+    std::fs::write(workspace.join("readme.md"), "Hello\nworld\n").unwrap();
+    std::fs::write(workspace.join("note.txt"), "note\n").unwrap();
+
+    let staged: cob_server_protocol::OperationResult = client
+        .request_typed(
+            METHOD_GIT_STAGE,
+            &GitPathsParams {
+                workspace_id: info.id.clone(),
+                paths: Vec::new(),
+                all: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(staged.ok);
+    let status: cob_server_protocol::GitStatusResult = client
+        .request_typed(
+            METHOD_GIT_STATUS,
+            &cob_server_protocol::GitStatusParams {
+                workspace_id: info.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        status
+            .files
+            .iter()
+            .any(|file| file.path == "readme.md" && file.index == 'M' && file.staged)
+    );
+    assert!(
+        status
+            .files
+            .iter()
+            .any(|file| file.path == "note.txt" && file.index == 'A' && file.staged)
+    );
+
+    let unstaged: cob_server_protocol::OperationResult = client
+        .request_typed(
+            METHOD_GIT_UNSTAGE,
+            &GitPathsParams {
+                workspace_id: info.id.clone(),
+                paths: vec!["note.txt".into()],
+                all: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(unstaged.ok);
+    let status: cob_server_protocol::GitStatusResult = client
+        .request_typed(
+            METHOD_GIT_STATUS,
+            &cob_server_protocol::GitStatusParams {
+                workspace_id: info.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        status
+            .files
+            .iter()
+            .any(|file| file.path == "note.txt" && file.kind == "untracked")
+    );
+
+    let empty_message = client
+        .request_typed::<_, GitCommitResult>(
+            METHOD_GIT_COMMIT,
+            &GitCommitParams {
+                workspace_id: info.id.clone(),
+                message: "   ".into(),
+                amend: false,
+                all: false,
+                sign_off: false,
+                no_verify: false,
+                allow_empty: false,
+            },
+        )
+        .await;
+    match empty_message {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::InvalidParams),
+        other => panic!("expected invalid_params, got {other:?}"),
+    }
+
+    let commit: GitCommitResult = client
+        .request_typed(
+            METHOD_GIT_COMMIT,
+            &GitCommitParams {
+                workspace_id: info.id.clone(),
+                message: "update readme".into(),
+                amend: false,
+                all: false,
+                sign_off: false,
+                no_verify: false,
+                allow_empty: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(commit.workspace_id, info.id);
+    assert!(!commit.hash.is_empty());
+    let log_result: cob_server_protocol::GitLogResult = client
+        .request_typed(
+            METHOD_GIT_LOG,
+            &cob_server_protocol::GitLogParams {
+                workspace_id: info.id.clone(),
+                limit: 5,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(log_result.commits[0].subject, "update readme");
+
+    let discarded: cob_server_protocol::OperationResult = client
+        .request_typed(
+            METHOD_GIT_DISCARD,
+            &GitDiscardParams {
+                workspace_id: info.id.clone(),
+                paths: vec!["note.txt".into()],
+                staged: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(discarded.ok);
+    assert!(!workspace.join("note.txt").exists());
+
+    let initial_branch = status.branch.clone();
+    let created: cob_server_protocol::OperationResult = client
+        .request_typed(
+            METHOD_GIT_BRANCH_CREATE,
+            &GitBranchParams {
+                workspace_id: info.id.clone(),
+                name: "feature".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(created.ok);
+    let status: cob_server_protocol::GitStatusResult = client
+        .request_typed(
+            METHOD_GIT_STATUS,
+            &cob_server_protocol::GitStatusParams {
+                workspace_id: info.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(status.branch, "feature");
+
+    let switched: cob_server_protocol::OperationResult = client
+        .request_typed(
+            METHOD_GIT_BRANCH_SWITCH,
+            &GitBranchParams {
+                workspace_id: info.id.clone(),
+                name: initial_branch.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(switched.ok);
+    let deleted: cob_server_protocol::OperationResult = client
+        .request_typed(
+            METHOD_GIT_BRANCH_DELETE,
+            &GitBranchDeleteParams {
+                workspace_id: info.id.clone(),
+                name: "feature".into(),
+                force: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(deleted.ok);
+
+    let duplicate = client
+        .request_typed::<_, cob_server_protocol::OperationResult>(
+            METHOD_GIT_BRANCH_CREATE,
+            &GitBranchParams {
+                workspace_id: info.id.clone(),
+                name: initial_branch,
+            },
+        )
+        .await;
+    match duplicate {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::AlreadyExists),
+        other => panic!("expected already_exists, got {other:?}"),
     }
 
     connection.client.close().await;

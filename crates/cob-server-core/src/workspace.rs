@@ -5,7 +5,7 @@
 //! batches that bump the workspace generation and fan out `files.changed` (and
 //! `git.changed`) events. Files and Git share that single change source.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -15,11 +15,15 @@ use cob_fs::LocalFs;
 use cob_server_protocol::{
     CloseWorkspaceParams, CloseWorkspaceResult, CreateFileParams, DeleteFileParams, ErrorCode,
     EventsSinceParams, EventsSinceResult, FilePathParams as FilePathParamsAlias,
-    FilesChangedPayload, GitBranchesParams, GitChangedPayload, GitDiffParams, GitLogParams,
-    GitStatusParams, ListFilesParams, ListWorkspacesResult, METHOD_EVENTS_SINCE, METHOD_FILES_COPY,
-    METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_LIST, METHOD_FILES_READ,
-    METHOD_FILES_RENAME, METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCHES,
-    METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_STATUS, METHOD_WORKSPACE_CLOSE,
+    FilesChangedPayload, FilesFindParams, FilesSearchParams, GitBranchDeleteParams,
+    GitBranchParams, GitBranchesParams, GitChangedPayload, GitCommitParams, GitDiffParams,
+    GitDiscardParams, GitLogParams, GitPathsParams, GitStatusParams, ListFilesParams,
+    ListWorkspacesResult, METHOD_EVENTS_SINCE, METHOD_FILES_COPY, METHOD_FILES_CREATE,
+    METHOD_FILES_DELETE, METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ,
+    METHOD_FILES_RENAME, METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_WRITE,
+    METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH,
+    METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG,
+    METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE,
     METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, ProtocolError,
     TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED, TransferFileParams, WorkspaceInfo, WriteFileParams,
 };
@@ -29,7 +33,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::error::CoreError;
-use crate::{files, git};
+use crate::{files, git, search};
 
 /// Maximum number of events retained per workspace for `events.since`.
 pub const EVENT_LOG_LIMIT: usize = 256;
@@ -63,6 +67,8 @@ pub struct Core {
 struct Inner {
     workspaces: Vec<Workspace>,
     next_id: u64,
+    /// Serializes Git write operations per repository git directory.
+    git_locks: HashMap<PathBuf, Arc<Mutex<()>>>,
 }
 
 struct Workspace {
@@ -81,6 +87,7 @@ impl Core {
             inner: Mutex::new(Inner {
                 workspaces: Vec::new(),
                 next_id: 0,
+                git_locks: HashMap::new(),
             }),
             events_tx,
             events_rx: Mutex::new(events_rx),
@@ -262,6 +269,22 @@ impl Core {
                 })?;
                 to_value(&result)
             }
+            METHOD_FILES_SEARCH => {
+                let params: FilesSearchParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_workspace(&workspace_id, |workspace| {
+                    search::search(&workspace.id, &workspace.root, params)
+                })?;
+                to_value(&result)
+            }
+            METHOD_FILES_FIND => {
+                let params: FilesFindParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_workspace(&workspace_id, |workspace| {
+                    search::find(&workspace.id, &workspace.root, params)
+                })?;
+                to_value(&result)
+            }
             METHOD_GIT_STATUS => {
                 let params: GitStatusParams = parse_params(params)?;
                 let result = self.with_workspace(&params.workspace_id, |workspace| {
@@ -302,6 +325,62 @@ impl Core {
                 })?;
                 to_value(&result)
             }
+            METHOD_GIT_STAGE => {
+                let params: GitPathsParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_git_write(&workspace_id, |workspace| {
+                    git::stage(&workspace.root, params)
+                })?;
+                to_value(&result)
+            }
+            METHOD_GIT_UNSTAGE => {
+                let params: GitPathsParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_git_write(&workspace_id, |workspace| {
+                    git::unstage(&workspace.root, params)
+                })?;
+                to_value(&result)
+            }
+            METHOD_GIT_DISCARD => {
+                let params: GitDiscardParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_git_write(&workspace_id, |workspace| {
+                    git::discard(&workspace.root, params)
+                })?;
+                to_value(&result)
+            }
+            METHOD_GIT_COMMIT => {
+                let params: GitCommitParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_git_write(&workspace_id, |workspace| {
+                    git::commit(&workspace.id, &workspace.root, params)
+                })?;
+                to_value(&result)
+            }
+            METHOD_GIT_BRANCH_CREATE => {
+                let params: GitBranchParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_git_write(&workspace_id, |workspace| {
+                    git::branch_create(&workspace.root, params)
+                })?;
+                to_value(&result)
+            }
+            METHOD_GIT_BRANCH_SWITCH => {
+                let params: GitBranchParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_git_write(&workspace_id, |workspace| {
+                    git::branch_switch(&workspace.root, params)
+                })?;
+                to_value(&result)
+            }
+            METHOD_GIT_BRANCH_DELETE => {
+                let params: GitBranchDeleteParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_git_write(&workspace_id, |workspace| {
+                    git::branch_delete(&workspace.root, params)
+                })?;
+                to_value(&result)
+            }
             METHOD_EVENTS_SINCE => {
                 let params: EventsSinceParams = parse_params(params)?;
                 let result = self.events_since(&params.workspace_id, params.after_seq)?;
@@ -330,6 +409,28 @@ impl Core {
         run: impl FnOnce(&WorkspaceHandle) -> Result<T, CoreError>,
     ) -> Result<T, ProtocolError> {
         let workspace = self.workspace(workspace_id).map_err(ProtocolError::from)?;
+        run(&workspace).map_err(ProtocolError::from)
+    }
+
+    /// Run one Git mutation while holding the per-repository write lock. The
+    /// lock is keyed by the repository's git directory so two workspace roots
+    /// inside the same repository serialize their index writes.
+    fn with_git_write<T>(
+        &self,
+        workspace_id: &str,
+        run: impl FnOnce(&WorkspaceHandle) -> Result<T, CoreError>,
+    ) -> Result<T, ProtocolError> {
+        let workspace = self.workspace(workspace_id).map_err(ProtocolError::from)?;
+        let lock = {
+            let key = git_repository_key(&workspace.root);
+            let mut inner = self.lock_inner();
+            inner
+                .git_locks
+                .entry(key)
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         run(&workspace).map_err(ProtocolError::from)
     }
 
@@ -486,6 +587,14 @@ impl WorkspaceState {
             reset,
         }
     }
+}
+
+fn git_repository_key(root: &Path) -> PathBuf {
+    let key = gix::discover(root)
+        .ok()
+        .map(|repo| repo.git_dir().to_path_buf())
+        .unwrap_or_else(|| root.to_path_buf());
+    std::fs::canonicalize(&key).unwrap_or(key)
 }
 
 fn parse_params<T: DeserializeOwned>(params: &Value) -> Result<T, ProtocolError> {
@@ -784,6 +893,22 @@ mod tests {
             .call(
                 METHOD_FILES_LIST,
                 &serde_json::json!({"workspace_id": "ws-404"}),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
+
+        let error = core
+            .call(
+                METHOD_FILES_SEARCH,
+                &serde_json::json!({"workspace_id": "ws-404", "query": "x"}),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
+
+        let error = core
+            .call(
+                METHOD_GIT_STAGE,
+                &serde_json::json!({"workspace_id": "ws-404", "all": true}),
             )
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::NotFound);

@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 第一阶段（workspace/Files/监控/Git 只读）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14）。  
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前两个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15）。
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -455,7 +455,37 @@ Desktop (cobdeck)
 
 ### 14.3 M1 尚未完成
 
+> Files 内容/名称搜索、Git stage/unstage/discard/commit 与分支写操作已在 §15 第二阶段完成。
+
 - 桌面端 Backend 尚未切换到 server：依赖 M0 遗留的 `cob-ssh` 双向 exec 字节通道与打包内置 server；桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径。
-- Files：字节上传/下载流、大文件/二进制读取（`read_bytes`）、内容与名称搜索（`cob-search`）、写操作 idempotency key、长操作取消、服务端回收站语义、错误细分。
-- Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；stage/unstage/discard/commit/branch/merge/rebase 等写操作与同仓库串行化未接入；状态缓存按 generation 失效尚未实现（当前每次查询直接计算）。
+- Files：字节上传/下载流、大文件/二进制读取（`read_bytes`）、写操作 idempotency key、长操作取消、服务端回收站语义、错误细分。
+- Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick 等复杂写操作未接入；状态缓存按 generation 失效尚未实现（当前每次查询直接计算）。
 - 事件：`events.subscribe` 只按 workspace 订阅全部主题，暂无 topic 过滤与多连接广播；事件推送为 50 ms 轮询，未做独立唤醒。
+
+## 15. M1 第二阶段落地记录（2026-12-18）
+
+范围：在 M1 第一阶段基础上补齐 Files 搜索与 Git 写操作，仍不包含桌面端切换、流式文件传输和事件模型升级。
+
+### 15.1 新增与调整
+
+- **`cob-server-protocol`**：capabilities 新增 `search`；新增方法常量与 DTO：
+  - `files.search`（内容搜索，`FilesSearchParams`/`FilesSearchResult`/`FileSearchHit`，选项模型 `SearchOptionsParams` 镜像 `cob_search::SearchOptions`）、`files.find`（文件名搜索，`FilesFindParams`/`FilesFindResult`/`FileFindHit`）；
+  - `git.stage`/`git.unstage`（`GitPathsParams`，支持 `all` 整仓操作）、`git.discard`（`GitDiscardParams`，`staged` 选择丢弃暂存副本或工作区改动）、`git.commit`（`GitCommitParams`/`GitCommitResult`，支持 amend/all/sign_off/no_verify/allow_empty，返回新提交 hash）、`git.branch.create`/`git.branch.switch`/`git.branch.delete`（`GitBranchParams`/`GitBranchDeleteParams`）。
+- **`cob-server-core`**：
+  - 新增 `search` 模块：直接调用 `cob-search` 在 workspace 主机搜索，映射选项、命中字段和错误（非法正则 → `invalid_params`，根目录失效 → `not_found`，过期 → `conflict`）；结果路径为 workspace 相对路径，字节偏移与 `files.read` 的解码文本一致。
+  - `git` 新增 stage/unstage/discard/commit/branch 写操作，继续通过 `cob-git` 调用系统 Git；`Core` 按仓库 git 目录维护写锁，同一仓库的写操作串行化（同一仓库下的不同 workspace 子目录共享锁）。
+  - `error::from_git` 补充常见系统 Git 失败消息分类：已存在 → `already_exists`，dirty worktree/未合并/无可提交 → `conflict`，路径或引用不存在 → `not_found`，非法参数 → `invalid_params`。
+  - `cob-git` 新增 `GitRepo::head_hash()`，`git.commit` 用它返回新提交 hash（系统 Git `--quiet` 不输出 hash）。
+- **`cobdeck-server`**：capabilities 增加 `search`；新方法经 `Core::call` 分发，连接/心跳/事件路径不变。
+
+### 15.2 测试
+
+- `cob-server-protocol` 10 个、`cob-server-core` 15 个（搜索选项/命中/非法正则、Git 写操作与错误分类、workspace 分发）、`cobdeck-server` 单元 10 个、stdio 集成 8 个（新增端到端：内容/名称搜索、stage all/unstage/discard/commit、分支创建/切换/删除及 `already_exists` 错误）。
+- 验证 `cargo fmt` 与 `scripts/check-layers.ps1`。
+
+### 15.3 M1 尚未完成
+
+- 桌面端 Backend 尚未切换到 server（依赖 `cob-ssh` 双向 exec 字节通道与打包内置 server；桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径）。
+- Files：字节上传/下载流、大文件/二进制读取（`read_bytes`）、写操作 idempotency key、长操作取消、服务端回收站语义、错误细分；搜索当前在连接线程同步执行，超时受 `timeout_ms` 限制，尚未做后台任务与取消。
+- Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；状态缓存按 generation 失效尚未实现（当前每次查询直接计算）。
+- 事件：`events.subscribe` 只按 workspace 订阅全部主题，暂无 topic 过滤与多连接广播；事件推送为 50 ms 轮询，未做独立唤醒；Git 写操作不立即发布事件，依赖共享 watcher 的下一批变化。

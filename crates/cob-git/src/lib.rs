@@ -2175,6 +2175,12 @@ impl GitRepo {
         self.commit_with(message, CommitOptions::default())
     }
 
+    /// Full object id of the commit `HEAD` currently points at.
+    pub fn head_hash(&self) -> Result<String, GitError> {
+        self.run(&["rev-parse", "HEAD"])
+            .map(|output| output.trim().to_string())
+    }
+
     /// Commit with the same option set VS Code's Git extension supports.
     /// `amend` without a message reuses the previous commit message.
     pub fn commit_with(&self, message: &str, options: CommitOptions) -> Result<String, GitError> {
