@@ -7,6 +7,9 @@
 
 pub mod image;
 pub mod json_format;
+mod transfer;
+
+pub use transfer::{DownloadChunk, FileDownload, FileUpload};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};

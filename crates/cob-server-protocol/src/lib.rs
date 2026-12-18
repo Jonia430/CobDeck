@@ -36,6 +36,13 @@ pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// is truncated).
 pub const MAX_PATCH_BYTES: usize = 2 * 1024 * 1024;
 
+/// Largest raw payload carried by one file transfer chunk. Base64 expansion
+/// keeps one JSON frame comfortably below [`MAX_FRAME_BYTES`].
+pub const MAX_FILE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Largest total size accepted by a chunked upload session.
+pub const MAX_UPLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 /// Default interval between server-initiated heartbeat pings.
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 15_000;
 
@@ -68,6 +75,13 @@ pub const METHOD_FILES_COPY: &str = "files.copy";
 pub const METHOD_FILES_DELETE: &str = "files.delete";
 pub const METHOD_FILES_SEARCH: &str = "files.search";
 pub const METHOD_FILES_FIND: &str = "files.find";
+pub const METHOD_FILES_UPLOAD_BEGIN: &str = "files.upload.begin";
+pub const METHOD_FILES_UPLOAD_CHUNK: &str = "files.upload.chunk";
+pub const METHOD_FILES_UPLOAD_FINISH: &str = "files.upload.finish";
+pub const METHOD_FILES_UPLOAD_CANCEL: &str = "files.upload.cancel";
+pub const METHOD_FILES_DOWNLOAD_BEGIN: &str = "files.download.begin";
+pub const METHOD_FILES_DOWNLOAD_CHUNK: &str = "files.download.chunk";
+pub const METHOD_FILES_DOWNLOAD_FINISH: &str = "files.download.finish";
 pub const METHOD_GIT_STATUS: &str = "git.status";
 pub const METHOD_GIT_DIFF: &str = "git.diff";
 pub const METHOD_GIT_LOG: &str = "git.log";
@@ -502,6 +516,107 @@ pub fn decode_file_bytes(data: &str) -> Result<Vec<u8>, ProtocolError> {
                 format!("invalid base64 file data: {error}"),
             )
         })
+}
+
+/// Parameters of `files.upload.begin`. The upload writes raw bytes and
+/// replaces the target atomically on `files.upload.finish`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadBeginParams {
+    pub workspace_id: String,
+    pub path: String,
+    /// Total byte length when known up front; finishing with a different
+    /// length is rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Conditional replace, matching [`WriteFileParams::expected_etag`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_etag: Option<String>,
+    /// Bypass `expected_etag` and replace an existing target.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result of `files.upload.begin`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadBeginResult {
+    pub upload_id: String,
+    pub workspace_id: String,
+    pub path: String,
+    pub chunk_size: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+/// Parameters of `files.upload.chunk`. Chunks must arrive in order at
+/// `offset == received` and carry at most [`MAX_FILE_CHUNK_BYTES`] raw bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadChunkParams {
+    pub upload_id: String,
+    pub offset: u64,
+    /// Standard base64 raw bytes.
+    pub data: String,
+}
+
+/// Result of `files.upload.chunk`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadProgress {
+    pub upload_id: String,
+    pub received: u64,
+}
+
+/// Parameters of `files.upload.finish`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadFinishParams {
+    pub upload_id: String,
+}
+
+/// Parameters of `files.upload.cancel`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadCancelParams {
+    pub upload_id: String,
+}
+
+/// Parameters of `files.download.begin`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadBeginParams {
+    pub workspace_id: String,
+    pub path: String,
+}
+
+/// Result of `files.download.begin`: immutable revision and size of the file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadBeginResult {
+    pub download_id: String,
+    pub workspace_id: String,
+    pub path: String,
+    pub size: u64,
+    pub mtime: u64,
+    pub etag: String,
+    pub chunk_size: u32,
+}
+
+/// Parameters of `files.download.chunk`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadChunkParams {
+    pub download_id: String,
+    pub offset: u64,
+    pub length: u32,
+}
+
+/// Result of `files.download.chunk`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChunk {
+    pub download_id: String,
+    pub offset: u64,
+    /// Standard base64 raw bytes.
+    pub data: String,
+    pub eof: bool,
+}
+
+/// Parameters of `files.download.finish`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadFinishParams {
+    pub download_id: String,
 }
 
 /// Parameters of `files.write`. `expected_etag` makes the write conditional;
@@ -1374,6 +1489,47 @@ mod tests {
         .unwrap();
         assert_eq!(show.hash, "abc");
         assert!(!show.truncated);
+    }
+
+    #[test]
+    fn file_transfer_params_round_trip() {
+        let begin: UploadBeginParams = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws-1",
+            "path": "blob.bin"
+        }))
+        .unwrap();
+        assert_eq!(begin.size, None);
+        assert_eq!(begin.expected_etag, None);
+        assert!(!begin.force);
+
+        let result = UploadBeginResult {
+            upload_id: "upload-1".into(),
+            workspace_id: "ws-1".into(),
+            path: "blob.bin".into(),
+            chunk_size: MAX_FILE_CHUNK_BYTES as u32,
+            size: Some(10),
+        };
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            serde_json::from_value::<UploadBeginResult>(value).unwrap(),
+            result
+        );
+
+        let chunk_params: DownloadChunkParams = serde_json::from_value(serde_json::json!({
+            "download_id": "download-1",
+            "offset": 4,
+            "length": 16
+        }))
+        .unwrap();
+        assert_eq!(chunk_params.offset, 4);
+        let chunk = FileChunk {
+            download_id: "download-1".into(),
+            offset: 4,
+            data: encode_file_bytes(b"data"),
+            eof: true,
+        };
+        let value = serde_json::to_value(&chunk).unwrap();
+        assert_eq!(serde_json::from_value::<FileChunk>(value).unwrap(), chunk);
     }
 
     #[test]

@@ -1,0 +1,248 @@
+//! Chunked upload and range-download sessions.
+//!
+//! Upload sessions stage bytes outside the workspace and replace the target
+//! atomically on finish; download sessions pin a file revision so every chunk
+//! is checked against the same size, mtime and etag.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use cob_fs::{FileDownload, FileUpload, LocalFs};
+use cob_server_protocol::{
+    DownloadBeginParams, DownloadBeginResult, DownloadChunkParams, FileChunk, FileWriteResult,
+    MAX_FILE_CHUNK_BYTES, MAX_UPLOAD_BYTES, UploadBeginParams, UploadBeginResult,
+    UploadChunkParams, UploadProgress, decode_file_bytes, encode_file_bytes,
+};
+
+use crate::error::CoreError;
+
+/// Maximum number of upload and download sessions kept open at once.
+pub(crate) const MAX_OPEN_TRANSFERS: usize = 32;
+/// Idle time after which a transfer session is discarded (and its upload temp
+/// file removed).
+pub(crate) const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+pub(crate) struct UploadSession {
+    pub workspace_id: String,
+    pub upload: FileUpload,
+    pub last_used: Instant,
+}
+
+pub(crate) struct DownloadSession {
+    pub workspace_id: String,
+    download: FileDownload,
+    pub last_used: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct Transfers {
+    uploads: HashMap<String, UploadSession>,
+    downloads: HashMap<String, DownloadSession>,
+    next_id: u64,
+}
+
+impl Transfers {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn cleanup_expired(&mut self, now: Instant) {
+        self.uploads
+            .retain(|_, session| now.duration_since(session.last_used) < TRANSFER_IDLE_TIMEOUT);
+        self.downloads
+            .retain(|_, session| now.duration_since(session.last_used) < TRANSFER_IDLE_TIMEOUT);
+    }
+
+    pub(crate) fn remove_workspace(&mut self, workspace_id: &str) {
+        self.uploads
+            .retain(|_, session| session.workspace_id != workspace_id);
+        self.downloads
+            .retain(|_, session| session.workspace_id != workspace_id);
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.uploads.len() + self.downloads.len() >= MAX_OPEN_TRANSFERS
+    }
+
+    pub(crate) fn next_id(&mut self, prefix: &str) -> String {
+        self.next_id += 1;
+        format!("{prefix}-{}", self.next_id)
+    }
+
+    pub(crate) fn insert_upload(&mut self, upload_id: String, session: UploadSession) {
+        self.uploads.insert(upload_id, session);
+    }
+
+    pub(crate) fn upload_mut(&mut self, upload_id: &str) -> Option<&mut UploadSession> {
+        self.uploads.get_mut(upload_id)
+    }
+
+    pub(crate) fn take_upload(&mut self, upload_id: &str) -> Option<UploadSession> {
+        self.uploads.remove(upload_id)
+    }
+
+    pub(crate) fn cancel_upload(&mut self, upload_id: &str) -> bool {
+        self.uploads.remove(upload_id).is_some()
+    }
+
+    pub(crate) fn insert_download(&mut self, download_id: String, session: DownloadSession) {
+        self.downloads.insert(download_id, session);
+    }
+
+    pub(crate) fn download_mut(&mut self, download_id: &str) -> Option<&mut DownloadSession> {
+        self.downloads.get_mut(download_id)
+    }
+
+    pub(crate) fn remove_download(&mut self, download_id: &str) -> bool {
+        self.downloads.remove(download_id).is_some()
+    }
+}
+
+pub(crate) fn begin_upload(
+    upload_id: String,
+    workspace_id: &str,
+    fs: &LocalFs,
+    params: UploadBeginParams,
+) -> Result<(UploadSession, UploadBeginResult), CoreError> {
+    if let Some(size) = params.size
+        && size > MAX_UPLOAD_BYTES
+    {
+        return Err(CoreError::new(
+            cob_server_protocol::ErrorCode::TooLarge,
+            format!("upload exceeds the {MAX_UPLOAD_BYTES}-byte limit"),
+        ));
+    }
+    let upload = fs
+        .start_upload(
+            &params.path,
+            params.expected_etag.as_deref(),
+            params.force,
+            params.size,
+        )
+        .map_err(CoreError::from_fs)?;
+    let path = upload.path().to_string();
+    let result = UploadBeginResult {
+        upload_id,
+        workspace_id: workspace_id.to_string(),
+        path,
+        chunk_size: MAX_FILE_CHUNK_BYTES as u32,
+        size: params.size,
+    };
+    let session = UploadSession {
+        workspace_id: workspace_id.to_string(),
+        upload,
+        last_used: Instant::now(),
+    };
+    Ok((session, result))
+}
+
+pub(crate) fn upload_chunk(
+    session: &mut UploadSession,
+    params: &UploadChunkParams,
+) -> Result<UploadProgress, CoreError> {
+    let bytes = decode_file_bytes(&params.data)
+        .map_err(|error| CoreError::new(error.code, error.message))?;
+    if bytes.len() > MAX_FILE_CHUNK_BYTES {
+        return Err(CoreError::new(
+            cob_server_protocol::ErrorCode::TooLarge,
+            format!("upload chunk exceeds {MAX_FILE_CHUNK_BYTES} bytes"),
+        ));
+    }
+    let received = session.upload.received();
+    if params.offset != received {
+        return Err(CoreError::invalid_params(format!(
+            "upload chunk offset {} does not match received {received}",
+            params.offset
+        )));
+    }
+    let new_total = received
+        .checked_add(bytes.len() as u64)
+        .ok_or_else(|| CoreError::invalid_params("upload size overflow"))?;
+    if new_total > MAX_UPLOAD_BYTES {
+        return Err(CoreError::new(
+            cob_server_protocol::ErrorCode::TooLarge,
+            format!("upload exceeds the {MAX_UPLOAD_BYTES}-byte limit"),
+        ));
+    }
+    let received = session.upload.append(&bytes).map_err(CoreError::from_fs)?;
+    session.last_used = Instant::now();
+    Ok(UploadProgress {
+        upload_id: params.upload_id.clone(),
+        received,
+    })
+}
+
+pub(crate) fn finish_upload(session: UploadSession) -> Result<FileWriteResult, CoreError> {
+    if let Some(declared) = session.upload.declared_size()
+        && session.upload.received() != declared
+    {
+        return Err(CoreError::invalid_params(format!(
+            "upload is incomplete: received {} of {declared} bytes",
+            session.upload.received()
+        )));
+    }
+    let workspace_id = session.workspace_id;
+    let path = session.upload.path().to_string();
+    let written = session.upload.finish().map_err(CoreError::from_fs)?;
+    Ok(FileWriteResult {
+        workspace_id,
+        path,
+        etag: written.etag,
+        mtime: written.mtime,
+        size: written.size,
+        line_count: written.line_count,
+    })
+}
+
+pub(crate) fn begin_download(
+    download_id: String,
+    workspace_id: &str,
+    fs: &LocalFs,
+    params: DownloadBeginParams,
+) -> Result<(DownloadSession, DownloadBeginResult), CoreError> {
+    let download = fs.open_download(&params.path).map_err(CoreError::from_fs)?;
+    let result = DownloadBeginResult {
+        download_id,
+        workspace_id: workspace_id.to_string(),
+        path: params.path,
+        size: download.size(),
+        mtime: download.mtime(),
+        etag: download.etag().to_string(),
+        chunk_size: MAX_FILE_CHUNK_BYTES as u32,
+    };
+    let session = DownloadSession {
+        workspace_id: workspace_id.to_string(),
+        download,
+        last_used: Instant::now(),
+    };
+    Ok((session, result))
+}
+
+pub(crate) fn download_chunk(
+    session: &mut DownloadSession,
+    params: &DownloadChunkParams,
+) -> Result<FileChunk, CoreError> {
+    if params.length == 0 || params.length as usize > MAX_FILE_CHUNK_BYTES {
+        return Err(CoreError::invalid_params(format!(
+            "download chunk length must be between 1 and {MAX_FILE_CHUNK_BYTES}"
+        )));
+    }
+    if params.offset > session.download.size() {
+        return Err(CoreError::invalid_params(format!(
+            "download offset {} is past the file size {}",
+            params.offset,
+            session.download.size()
+        )));
+    }
+    let chunk = session
+        .download
+        .read_chunk(params.offset, params.length as usize)
+        .map_err(CoreError::from_fs)?;
+    session.last_used = Instant::now();
+    Ok(FileChunk {
+        download_id: params.download_id.clone(),
+        offset: chunk.offset,
+        data: encode_file_bytes(&chunk.bytes),
+        eof: chunk.eof,
+    })
+}

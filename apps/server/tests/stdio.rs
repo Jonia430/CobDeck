@@ -309,6 +309,67 @@ fn run_git(dir: &Path, args: &[&str]) {
 }
 
 #[tokio::test]
+async fn chunked_file_transfer_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let state_dir = dir.path().join(".cobdeck");
+    let mut connection = connect_command(
+        &mut server_command(&state_dir, 2000),
+        ClientIdentity::default(),
+    )
+    .await
+    .expect("handshake");
+    let client = &connection.client;
+    let info: WorkspaceInfo = client
+        .request_typed(
+            METHOD_WORKSPACE_OPEN,
+            &OpenWorkspaceParams {
+                root: workspace.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Larger than one 4 MiB chunk frame, so the helper must send two chunks.
+    let payload: Vec<u8> = (0..5 * 1024 * 1024 + 123u32)
+        .map(|value| (value % 251) as u8)
+        .collect();
+    let written = client
+        .upload_bytes(&info.id, "blob.bin", &payload, None, false)
+        .await
+        .unwrap();
+    assert_eq!(written.size, payload.len() as u64);
+    assert_eq!(std::fs::read(workspace.join("blob.bin")).unwrap(), payload);
+
+    let downloaded = client.download_bytes(&info.id, "blob.bin").await.unwrap();
+    assert_eq!(downloaded.etag, written.etag);
+    assert_eq!(downloaded.size, payload.len() as u64);
+    assert_eq!(decode_file_bytes(&downloaded.data).unwrap(), payload);
+
+    let stale = client
+        .upload_bytes(&info.id, "blob.bin", b"replacement", Some("stale"), false)
+        .await;
+    match stale {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::Conflict),
+        other => panic!("expected conflict, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(workspace.join("blob.bin")).unwrap(), payload);
+
+    let empty = client
+        .upload_bytes(&info.id, "empty.bin", b"", None, false)
+        .await
+        .unwrap();
+    assert_eq!(empty.size, 0);
+    let empty_download = client.download_bytes(&info.id, "empty.bin").await.unwrap();
+    assert_eq!(empty_download.size, 0);
+    assert!(decode_file_bytes(&empty_download.data).unwrap().is_empty());
+
+    connection.client.close().await;
+    assert!(wait_exit(&mut connection.child).await.success());
+}
+
+#[tokio::test]
 async fn workspace_files_git_and_events_over_stdio() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("project");

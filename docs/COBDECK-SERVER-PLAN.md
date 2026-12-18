@@ -1,6 +1,6 @@
 # CobDeck Server 长期方案（草案）
 
-> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前六个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19）。
+> 状态：**方向记录；目标架构与本地模式已确定，M0 骨架与 M1 前七个阶段（workspace/Files/监控/Git 只读 → Files 搜索/Git 写操作 → 事件过滤/多连接广播/即时唤醒 → SSH exec 双向字节通道与远程附着 → 原始字节读取/提交详情/push/完整 diff → Git 状态缓存/写后即时事件/取消订阅 → Files 分块上传/范围下载）已实现**（2026-12-16 记录，2026-12-18 更新，见 §11、§12、§13、§14、§15、§16、§17、§18、§19、§20）。
 > 目标版本：下一个大版本。  
 > 一句话：远程工作区不再由桌面端逐项执行 SFTP / SSH exec，而是在服务器上运行与桌面端同版本的 `cobdeck-server`，由它统一托管文件、Git、终端、会话和 Agent 状态。
 
@@ -605,3 +605,34 @@ Desktop (cobdeck)
 - Files：上传/下载流（大文件分块）、写操作 idempotency key、长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消。
 - Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。
 - 事件：每连接事件队列仍为无界 `mpsc`，尚无显式反压/丢弃策略；`events.unsubscribe` 仅支持按 workspace 整体取消，不支持移除部分 topic；Git 写后事件与随后的 watcher 批次可能重复。
+
+
+## 20. M1 第七阶段落地记录（2026-12-18）
+
+范围：补齐 Files 大文件/二进制传输——分块上传会话与按修订范围下载；仍不包含写操作 idempotency key、桌面端 Backend 切换和打包内置 server。
+
+### 20.1 新增与调整
+
+- **`cob-fs`**：新增 `transfer` 模块：
+  - `LocalFs::start_upload` / `FileUpload`：分块追加原始字节，临时文件放在系统临时目录（避免长上传在工作区留下半成品和 watcher 噪声）；`finish` 把暂存内容复制到目标同目录的临时文件、同步、保留目标权限并原子重命名；支持 `expected_etag`/`force` 条件替换，冲突时目标不变；`Drop` 清理暂存文件。
+  - `LocalFs::open_download` / `FileDownload`：打开时以流式 SHA-1 计算与现有 `etag` 同格式的修订标识；每块读取前重新校验路径、大小和 mtime，文件变化时返回 `Conflict` 与最新修订；支持随机偏移范围读取。
+  - 附带上传/下载往返、越界大小、过期 etag、临时文件位置测试。
+- **`cob-server-protocol`**：
+  - 新增常量 `MAX_FILE_CHUNK_BYTES = 4 MiB`、`MAX_UPLOAD_BYTES = 4 GiB`。
+  - 新增 RPC：`files.upload.begin/chunk/finish/cancel`（`UploadBeginParams`/`UploadBeginResult`、`UploadChunkParams`/`UploadProgress`、`UploadFinishParams`、`UploadCancelParams`）与 `files.download.begin/chunk/finish`（`DownloadBeginParams`/`DownloadBeginResult`、`DownloadChunkParams`/`FileChunk`、`DownloadFinishParams`）；载荷沿用标准 base64 辅助函数。
+- **`cob-server-core`**：
+  - 新增 `transfer` 模块管理上传/下载会话：上传 offset 必须等于已接收字节数；声明大小、单块上限和总量上限在追加前校验；finish 校验声明大小后原子替换并清空 `git status` 缓存；取消和 workspace 关闭会释放会话与暂存文件。
+  - 会话总数上限 32、空闲 10 分钟自动回收；下载块长限制 1..=4 MiB，offset 不允许越过文件大小。
+- **`cob-server-client`**：新增 `upload_bytes` 与 `download_bytes` 便捷方法，自动按服务端 `chunk_size` 循环并在失败时清理会话。
+
+### 20.2 测试
+
+- `cob-fs` 58 个（新增 transfer 4 个）、`cob-server-protocol` 13 个（新增传输 DTO 往返）、`cob-server-client` 2 个、`cob-server-core` 24 个（新增完整 RPC 上传/下载往返、offset 校验、过期 etag、取消与会话结束）、`cobdeck-server` 单元 12 个、ssh_attach 2 个、stdio 9 个（新增 5 MiB 跨块上传/下载、空文件、过期 etag 的端到端用例）。
+- `cargo fmt` 与 `scripts/check-layers.ps1` 通过。
+
+### 20.3 M1 尚未完成
+
+- 桌面端 Backend 尚未切换到 server：桌面 Files/GIT 面板及 diff 仍走现有 Local/SFTP/remote exec 路径；桌面打包尚未内置各目标 server 二进制，也未在远程窗口流程中调用 `ensure_server` + `open_stdio_stream`。
+- Files：写操作（write/create/rename/copy/delete/upload）idempotency key、长操作取消、服务端回收站语义、错误细分；搜索在连接线程同步执行，尚未后台化与取消；上传会话尚无进度事件。
+- Git：diff/log/branches 仍走系统 Git，gix diff/log 尚未替换；merge/rebase/cherry-pick/resolve-continue 等复杂写操作未接入；push 的凭据交互、超时与进度流未建模。
+- 事件：每连接事件队列仍为无界 `mpsc`，尚无显式反压/丢弃策略；`events.unsubscribe` 仅支持按 workspace 整体取消；Git 写后事件与随后的 watcher 批次可能重复。

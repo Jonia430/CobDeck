@@ -9,24 +9,29 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cob_fs::LocalFs;
 use cob_server_protocol::{
-    CloseWorkspaceParams, CloseWorkspaceResult, CreateFileParams, DeleteFileParams, ErrorCode,
-    EventsSinceParams, EventsSinceResult, FilePathParams as FilePathParamsAlias,
-    FilesChangedPayload, FilesFindParams, FilesSearchParams, GitBranchDeleteParams,
-    GitBranchParams, GitBranchesParams, GitChangedPayload, GitCommitParams, GitDiffParams,
-    GitDiscardParams, GitLogParams, GitPathsParams, GitPushParams, GitShowParams, GitStatusParams,
-    GitStatusResult, ListFilesParams, ListWorkspacesResult, METHOD_EVENTS_SINCE, METHOD_FILES_COPY,
-    METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_FIND, METHOD_FILES_LIST,
-    METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_SEARCH,
-    METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE,
-    METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
-    METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE,
-    METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
-    METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, ProtocolError, TOPIC_FILES_CHANGED,
-    TOPIC_GIT_CHANGED, TransferFileParams, WorkspaceInfo, WriteFileParams,
+    CloseWorkspaceParams, CloseWorkspaceResult, CreateFileParams, DeleteFileParams,
+    DownloadBeginParams, DownloadChunkParams, DownloadFinishParams, ErrorCode, EventsSinceParams,
+    EventsSinceResult, FilePathParams as FilePathParamsAlias, FilesChangedPayload, FilesFindParams,
+    FilesSearchParams, GitBranchDeleteParams, GitBranchParams, GitBranchesParams,
+    GitChangedPayload, GitCommitParams, GitDiffParams, GitDiscardParams, GitLogParams,
+    GitPathsParams, GitPushParams, GitShowParams, GitStatusParams, GitStatusResult,
+    ListFilesParams, ListWorkspacesResult, METHOD_EVENTS_SINCE, METHOD_FILES_COPY,
+    METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_DOWNLOAD_BEGIN,
+    METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH, METHOD_FILES_FIND,
+    METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME,
+    METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL,
+    METHOD_FILES_UPLOAD_CHUNK, METHOD_FILES_UPLOAD_FINISH, METHOD_FILES_WRITE,
+    METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH,
+    METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG,
+    METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE,
+    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams,
+    OperationResult, ProtocolError, TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED, TransferFileParams,
+    UploadBeginParams, UploadCancelParams, UploadChunkParams, UploadFinishParams, WorkspaceInfo,
+    WriteFileParams,
 };
 use notify::{RecursiveMode, Watcher};
 use serde::Serialize;
@@ -34,7 +39,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::error::CoreError;
-use crate::{files, git, search};
+use crate::{files, git, search, transfer};
 
 /// Maximum number of events retained per workspace for `events.since`.
 pub const EVENT_LOG_LIMIT: usize = 256;
@@ -62,6 +67,7 @@ pub struct RecordPayload {
 pub struct Core {
     inner: Mutex<Inner>,
     broadcast: Arc<Broadcast>,
+    transfers: Mutex<transfer::Transfers>,
 }
 
 struct Inner {
@@ -139,6 +145,7 @@ impl Core {
                 git_locks: HashMap::new(),
             }),
             broadcast: Arc::new(Broadcast::new()),
+            transfers: Mutex::new(transfer::Transfers::new()),
         }
     }
 
@@ -215,8 +222,10 @@ impl Core {
             };
             inner.workspaces.remove(index)
         };
-        // Drop the watcher outside the registry lock.
+        // Drop the watcher and any transfer sessions outside the registry
+        // lock; dropping upload sessions removes their staged temp files.
         drop(removed);
+        self.lock_transfers().remove_workspace(workspace_id);
         true
     }
 
@@ -354,6 +363,13 @@ impl Core {
                 })?;
                 to_value(&result)
             }
+            METHOD_FILES_UPLOAD_BEGIN => self.upload_begin(parse_params(params)?),
+            METHOD_FILES_UPLOAD_CHUNK => self.upload_chunk(params),
+            METHOD_FILES_UPLOAD_FINISH => self.upload_finish(params),
+            METHOD_FILES_UPLOAD_CANCEL => self.upload_cancel(params),
+            METHOD_FILES_DOWNLOAD_BEGIN => self.download_begin(parse_params(params)?),
+            METHOD_FILES_DOWNLOAD_CHUNK => self.download_chunk(params),
+            METHOD_FILES_DOWNLOAD_FINISH => self.download_finish(params),
             METHOD_GIT_STATUS => {
                 let params: GitStatusParams = parse_params(params)?;
                 let result =
@@ -481,6 +497,102 @@ impl Core {
                 format!("unknown method: {other}"),
             )),
         }
+    }
+
+    fn upload_begin(&self, params: UploadBeginParams) -> Result<Value, ProtocolError> {
+        let workspace = self
+            .workspace(&params.workspace_id)
+            .map_err(ProtocolError::from)?;
+        let mut transfers = self.lock_transfers();
+        transfers.cleanup_expired(Instant::now());
+        if transfers.is_full() {
+            return Err(CoreError::new(ErrorCode::TooLarge, "too many open file transfers").into());
+        }
+        let upload_id = transfers.next_id("upload");
+        let (session, result) =
+            transfer::begin_upload(upload_id.clone(), &workspace.id, &workspace.fs, params)
+                .map_err(ProtocolError::from)?;
+        transfers.insert_upload(upload_id, session);
+        to_value(&result)
+    }
+
+    fn upload_chunk(&self, params: &Value) -> Result<Value, ProtocolError> {
+        let params: UploadChunkParams = parse_params(params)?;
+        let mut transfers = self.lock_transfers();
+        transfers.cleanup_expired(Instant::now());
+        let Some(session) = transfers.upload_mut(&params.upload_id) else {
+            return Err(not_found_transfer("upload", &params.upload_id).into());
+        };
+        let result = transfer::upload_chunk(session, &params).map_err(ProtocolError::from)?;
+        to_value(&result)
+    }
+
+    fn upload_finish(&self, params: &Value) -> Result<Value, ProtocolError> {
+        let params: UploadFinishParams = parse_params(params)?;
+        let session = {
+            let mut transfers = self.lock_transfers();
+            transfers.cleanup_expired(Instant::now());
+            transfers.take_upload(&params.upload_id)
+        }
+        .ok_or_else(|| not_found_transfer("upload", &params.upload_id))?;
+        let workspace = self
+            .workspace(&session.workspace_id)
+            .map_err(ProtocolError::from)?;
+        let result = transfer::finish_upload(session).map_err(ProtocolError::from)?;
+        workspace.state.invalidate_git_status();
+        to_value(&result)
+    }
+
+    fn upload_cancel(&self, params: &Value) -> Result<Value, ProtocolError> {
+        let params: UploadCancelParams = parse_params(params)?;
+        let mut transfers = self.lock_transfers();
+        transfers.cleanup_expired(Instant::now());
+        transfers.cancel_upload(&params.upload_id);
+        to_value(&OperationResult::ok())
+    }
+
+    fn download_begin(&self, params: DownloadBeginParams) -> Result<Value, ProtocolError> {
+        let workspace = self
+            .workspace(&params.workspace_id)
+            .map_err(ProtocolError::from)?;
+        let mut transfers = self.lock_transfers();
+        transfers.cleanup_expired(Instant::now());
+        if transfers.is_full() {
+            return Err(CoreError::new(ErrorCode::TooLarge, "too many open file transfers").into());
+        }
+        let download_id = transfers.next_id("download");
+        let (session, result) =
+            transfer::begin_download(download_id.clone(), &workspace.id, &workspace.fs, params)
+                .map_err(ProtocolError::from)?;
+        transfers.insert_download(download_id, session);
+        to_value(&result)
+    }
+
+    fn download_chunk(&self, params: &Value) -> Result<Value, ProtocolError> {
+        let params: DownloadChunkParams = parse_params(params)?;
+        let mut transfers = self.lock_transfers();
+        transfers.cleanup_expired(Instant::now());
+        let Some(session) = transfers.download_mut(&params.download_id) else {
+            return Err(not_found_transfer("download", &params.download_id).into());
+        };
+        let result = transfer::download_chunk(session, &params).map_err(ProtocolError::from)?;
+        to_value(&result)
+    }
+
+    fn download_finish(&self, params: &Value) -> Result<Value, ProtocolError> {
+        let params: DownloadFinishParams = parse_params(params)?;
+        let mut transfers = self.lock_transfers();
+        transfers.cleanup_expired(Instant::now());
+        if !transfers.remove_download(&params.download_id) {
+            return Err(not_found_transfer("download", &params.download_id).into());
+        }
+        to_value(&OperationResult::ok())
+    }
+
+    fn lock_transfers(&self) -> std::sync::MutexGuard<'_, transfer::Transfers> {
+        self.transfers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn workspace(&self, workspace_id: &str) -> Result<WorkspaceHandle, CoreError> {
@@ -753,6 +865,13 @@ impl WorkspaceState {
             reset,
         }
     }
+}
+
+fn not_found_transfer(kind: &str, id: &str) -> CoreError {
+    CoreError::new(
+        ErrorCode::NotFound,
+        format!("{kind} session not found: {id}"),
+    )
 }
 
 fn git_repository_key(root: &Path) -> PathBuf {
@@ -1206,6 +1325,202 @@ mod tests {
                 .iter()
                 .any(|file| file.path == "tracked.txt" && file.staged && file.index == 'M')
         );
+    }
+
+    #[test]
+    fn chunked_upload_and_download_round_trip() {
+        use cob_server_protocol::{
+            DownloadBeginResult, FileChunk, FileWriteResult, UploadBeginResult, UploadProgress,
+            decode_file_bytes, encode_file_bytes,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new();
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let payload: Vec<u8> = (0..5000u32).map(|value| (value % 251) as u8).collect();
+
+        let begin: UploadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_BEGIN,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "path": "upload.bin",
+                    "size": payload.len()
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(begin.workspace_id, info.id);
+        assert_eq!(begin.path, "upload.bin");
+        assert_eq!(
+            begin.chunk_size as usize,
+            cob_server_protocol::MAX_FILE_CHUNK_BYTES
+        );
+
+        let progress: UploadProgress = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": begin.upload_id,
+                    "offset": 0,
+                    "data": encode_file_bytes(&payload[..3000])
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(progress.received, 3000);
+
+        // A wrong offset is rejected without consuming the session.
+        let mismatch = core
+            .call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": begin.upload_id,
+                    "offset": 10,
+                    "data": encode_file_bytes(&payload[3000..])
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(mismatch.code, ErrorCode::InvalidParams);
+
+        let progress: UploadProgress = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": begin.upload_id,
+                    "offset": 3000,
+                    "data": encode_file_bytes(&payload[3000..])
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(progress.received, payload.len() as u64);
+
+        let written: FileWriteResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_FINISH,
+                &serde_json::json!({ "upload_id": begin.upload_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written.path, "upload.bin");
+        assert_eq!(written.size, payload.len() as u64);
+        assert_eq!(
+            std::fs::read(dir.path().join("upload.bin")).unwrap(),
+            payload
+        );
+
+        // A conditional upload with a stale etag fails before accepting chunks.
+        let conflict = core
+            .call(
+                METHOD_FILES_UPLOAD_BEGIN,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "path": "upload.bin",
+                    "expected_etag": "stale"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(conflict.code, ErrorCode::Conflict);
+
+        // Cancelling removes the session.
+        let cancelled_begin: UploadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_BEGIN,
+                &serde_json::json!({ "workspace_id": info.id, "path": "cancelled.bin" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let cancelled: OperationResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_UPLOAD_CANCEL,
+                &serde_json::json!({ "upload_id": cancelled_begin.upload_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(cancelled.ok);
+        let gone = core
+            .call(
+                METHOD_FILES_UPLOAD_CHUNK,
+                &serde_json::json!({
+                    "upload_id": cancelled_begin.upload_id,
+                    "offset": 0,
+                    "data": encode_file_bytes(b"x")
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(gone.code, ErrorCode::NotFound);
+
+        // Download the uploaded bytes in ranges and verify revision metadata.
+        let download: DownloadBeginResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_BEGIN,
+                &serde_json::json!({ "workspace_id": info.id, "path": "upload.bin" }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(download.etag, written.etag);
+        assert_eq!(download.size, payload.len() as u64);
+
+        let first: FileChunk = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": download.download_id,
+                    "offset": 0,
+                    "length": 2000
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first.offset, 0);
+        assert!(!first.eof);
+        assert_eq!(decode_file_bytes(&first.data).unwrap(), payload[..2000]);
+
+        let rest: FileChunk = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": download.download_id,
+                    "offset": 4000,
+                    "length": 2000
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rest.offset, 4000);
+        assert!(rest.eof);
+        assert_eq!(decode_file_bytes(&rest.data).unwrap(), payload[4000..]);
+
+        let finished: OperationResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DOWNLOAD_FINISH,
+                &serde_json::json!({ "download_id": download.download_id }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(finished.ok);
+        let after_finish = core
+            .call(
+                METHOD_FILES_DOWNLOAD_CHUNK,
+                &serde_json::json!({
+                    "download_id": download.download_id,
+                    "offset": 0,
+                    "length": 10
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(after_finish.code, ErrorCode::NotFound);
     }
 
     #[test]

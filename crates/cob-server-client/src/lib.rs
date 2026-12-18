@@ -15,10 +15,16 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use cob_server_protocol::{
-    ClientMessage, ErrorCode, HealthResult, MAX_FRAME_BYTES, METHOD_EVENTS_SUBSCRIBE,
-    METHOD_EVENTS_UNSUBSCRIBE, PROTOCOL_VERSION, ProtocolError, ServerMessage,
+    ClientMessage, DownloadBeginParams, DownloadBeginResult, DownloadChunkParams,
+    DownloadFinishParams, ErrorCode, FileBytes, FileChunk, FileWriteResult, HealthResult,
+    MAX_FRAME_BYTES, METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE,
+    METHOD_FILES_DOWNLOAD_BEGIN, METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH,
+    METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL, METHOD_FILES_UPLOAD_CHUNK,
+    METHOD_FILES_UPLOAD_FINISH, OperationResult, PROTOCOL_VERSION, ProtocolError, ServerMessage,
     SubscribeEventsParams, SubscribeEventsResult, UnsubscribeEventsParams, UnsubscribeEventsResult,
-    decode, echo_params, echo_payload, encode,
+    UploadBeginParams, UploadBeginResult, UploadCancelParams, UploadChunkParams,
+    UploadFinishParams, decode, decode_file_bytes, echo_params, echo_payload, encode,
+    encode_file_bytes,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -312,6 +318,152 @@ impl Client {
             },
         )
         .await
+    }
+
+    /// Upload raw bytes with the chunked transfer RPCs and return the final
+    /// write metadata. A failed transfer cancels its server-side session.
+    pub async fn upload_bytes(
+        &self,
+        workspace_id: &str,
+        path: &str,
+        bytes: &[u8],
+        expected_etag: Option<&str>,
+        force: bool,
+    ) -> Result<FileWriteResult, ClientError> {
+        let begin: UploadBeginResult = self
+            .request_typed(
+                METHOD_FILES_UPLOAD_BEGIN,
+                &UploadBeginParams {
+                    workspace_id: workspace_id.to_string(),
+                    path: path.to_string(),
+                    size: Some(bytes.len() as u64),
+                    expected_etag: expected_etag.map(str::to_string),
+                    force,
+                },
+            )
+            .await?;
+        let chunk_size = usize::try_from(begin.chunk_size)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let mut offset = 0usize;
+        for chunk in bytes.chunks(chunk_size) {
+            let result = self
+                .request_typed::<_, cob_server_protocol::UploadProgress>(
+                    METHOD_FILES_UPLOAD_CHUNK,
+                    &UploadChunkParams {
+                        upload_id: begin.upload_id.clone(),
+                        offset: offset as u64,
+                        data: encode_file_bytes(chunk),
+                    },
+                )
+                .await;
+            if let Err(error) = result {
+                let _ = self
+                    .request_typed::<_, OperationResult>(
+                        METHOD_FILES_UPLOAD_CANCEL,
+                        &UploadCancelParams {
+                            upload_id: begin.upload_id,
+                        },
+                    )
+                    .await;
+                return Err(error);
+            }
+            offset += chunk.len();
+        }
+        self.request_typed(
+            METHOD_FILES_UPLOAD_FINISH,
+            &UploadFinishParams {
+                upload_id: begin.upload_id,
+            },
+        )
+        .await
+    }
+
+    /// Download one file in chunks and return its raw bytes with the
+    /// revision metadata of the opened download session.
+    pub async fn download_bytes(
+        &self,
+        workspace_id: &str,
+        path: &str,
+    ) -> Result<FileBytes, ClientError> {
+        let begin: DownloadBeginResult = self
+            .request_typed(
+                METHOD_FILES_DOWNLOAD_BEGIN,
+                &DownloadBeginParams {
+                    workspace_id: workspace_id.to_string(),
+                    path: path.to_string(),
+                },
+            )
+            .await?;
+        let chunk_size = u64::from(begin.chunk_size.max(1));
+        let mut offset = 0u64;
+        let mut bytes = Vec::new();
+        loop {
+            let length = if offset < begin.size {
+                (begin.size - offset).min(chunk_size)
+            } else {
+                chunk_size
+            };
+            let chunk = match self
+                .request_typed::<_, FileChunk>(
+                    METHOD_FILES_DOWNLOAD_CHUNK,
+                    &DownloadChunkParams {
+                        download_id: begin.download_id.clone(),
+                        offset,
+                        length: u32::try_from(length).unwrap_or(u32::MAX),
+                    },
+                )
+                .await
+            {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    let _ = self
+                        .request_typed::<_, OperationResult>(
+                            METHOD_FILES_DOWNLOAD_FINISH,
+                            &DownloadFinishParams {
+                                download_id: begin.download_id,
+                            },
+                        )
+                        .await;
+                    return Err(error);
+                }
+            };
+            let data = match decode_file_bytes(&chunk.data) {
+                Ok(data) => data,
+                Err(error) => {
+                    let _ = self
+                        .request_typed::<_, OperationResult>(
+                            METHOD_FILES_DOWNLOAD_FINISH,
+                            &DownloadFinishParams {
+                                download_id: begin.download_id,
+                            },
+                        )
+                        .await;
+                    return Err(ClientError::Protocol(error));
+                }
+            };
+            let received = data.len() as u64;
+            bytes.extend_from_slice(&data);
+            offset = offset.saturating_add(received);
+            if chunk.eof || received == 0 {
+                break;
+            }
+        }
+        self.request_typed::<_, OperationResult>(
+            METHOD_FILES_DOWNLOAD_FINISH,
+            &DownloadFinishParams {
+                download_id: begin.download_id,
+            },
+        )
+        .await?;
+        Ok(FileBytes {
+            workspace_id: begin.workspace_id,
+            path: begin.path,
+            etag: begin.etag,
+            mtime: begin.mtime,
+            size: begin.size,
+            data: encode_file_bytes(&bytes),
+        })
     }
 
     /// Remove this connection's subscription for one workspace.
