@@ -1,19 +1,31 @@
-//! Desktop adapter for the workspace file RPCs of `cobdeck-server`.
+//! Desktop adapter for the workspace file, search and Git RPCs of
+//! `cobdeck-server`.
 //!
 //! The server is the authority for remote workspace files. This module only
-//! translates between the desktop `cob-fs` model and the protocol DTOs and
-//! returns results through [`FsReply`], mirroring the local/SFTP backends so a
-//! later change can dispatch one more backend variant without moving file
-//! logic into the UI. `Backend` itself still exposes only `Local` and
-//! `Remote`.
+//! translates between the desktop `cob-fs`/`cob-search` models and the
+//! protocol DTOs and returns results through [`FsReply`], mirroring the
+//! local/SFTP backends so a later change can dispatch one more backend variant
+//! without moving file logic into the UI. `Backend` itself still exposes only
+//! `Local` and `Remote`.
+//!
+//! Search cancellation is client-side only: the desktop protocol client has
+//! no public per-request cancel call, and the server runs `files.search` /
+//! `files.find` synchronously without observing protocol `Cancel`. A cancelled
+//! search therefore stops waiting immediately, but the server-side walk keeps
+//! running until it finishes or its own `timeout_ms` expires; its late reply
+//! is discarded.
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use cob_fs::{
-    DeleteOutcome, Entry, EntryKind, FileBytes as FsFileBytes, FileContent as FsFileContent,
-    FsError, LineEnding as FsLineEnding, Listing, TextEncoding as FsTextEncoding, WriteResult,
+    Cancellation, DeleteOutcome, Entry, EntryKind, FileBytes as FsFileBytes,
+    FileContent as FsFileContent, FindHit, FsError, LineEnding as FsLineEnding, Listing,
+    TextEncoding as FsTextEncoding, WriteResult,
 };
+use cob_search::SearchOptions;
+use cob_search::plan::RemoteContentHit;
 use cob_server_bootstrap::{
     BootstrapError, ServerInstall, ServerTarget, SshServerTransport, ensure_server,
     open_stdio_stream,
@@ -21,20 +33,25 @@ use cob_server_bootstrap::{
 use cob_server_client::{Client, ClientError, ClientIdentity};
 use cob_server_protocol::{
     CreateFileParams, CreateKind, DeleteFileParams, ErrorCode, FileBytes as ProtocolFileBytes,
-    FileContent as ProtocolFileContent, FileEntry as ProtocolFileEntry, FileKind, FileListing,
-    FilePathParams, FileWriteResult, LineEnding as ProtocolLineEnding, ListFilesParams,
-    METHOD_FILES_COPY, METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_LIST,
-    METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_STAT,
-    METHOD_FILES_WRITE, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, OperationResult, ProtocolError,
-    TextEncoding as ProtocolTextEncoding, TransferFileParams, WorkspaceInfo, WriteFileParams,
-    decode_file_bytes,
+    FileContent as ProtocolFileContent, FileEntry as ProtocolFileEntry, FileFindHit, FileKind,
+    FileListing, FilePathParams, FileSearchHit, FileWriteResult, FilesFindParams, FilesFindResult,
+    FilesSearchParams, FilesSearchResult, GitBranchesParams, GitBranchesResult, GitDiffParams,
+    GitDiffResult, GitLogParams, GitLogResult, GitShowParams, GitShowResult, GitStatusParams,
+    GitStatusResult, LineEnding as ProtocolLineEnding, ListFilesParams, METHOD_FILES_COPY,
+    METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_FIND, METHOD_FILES_LIST,
+    METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_SEARCH,
+    METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCHES, METHOD_GIT_DIFF, METHOD_GIT_LOG,
+    METHOD_GIT_SHOW, METHOD_GIT_STATUS, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams,
+    OperationResult, ProtocolError, SearchOptionsParams, TextEncoding as ProtocolTextEncoding,
+    TransferFileParams, WorkspaceInfo, WriteFileParams, decode_file_bytes,
 };
 use cob_ssh::SshControl;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::backend::{FsReply, remote_abs_path};
+use crate::backend::{FsReply, NameSearchResult, RemoteContentResult, remote_abs_path};
 use crate::runtime;
+use crate::search_model::group_remote_hits;
 
 /// A workspace opened on a `cobdeck-server` connection.
 ///
@@ -327,6 +344,180 @@ impl ServerFs {
             Ok(DeleteOutcome::Permanent)
         })
     }
+
+    /// File-name search through the server's `files.find` RPC.
+    ///
+    /// Covers the same outcome flags as the local/SFTP backends: a cancelled
+    /// search returns an empty result, a client-side RPC timeout returns an
+    /// empty result with `timed_out` set, and a server-returned `timed_out` /
+    /// `truncated` flag is preserved. As noted in the module docs, cancel
+    /// stops the wait but cannot abort the server-side walk.
+    pub(crate) fn find_names(
+        &self,
+        query: &str,
+        options: SearchOptions,
+        timeout: Duration,
+        cancel: Option<Cancellation>,
+    ) -> FsReply<NameSearchResult> {
+        let backend = self.clone();
+        let query = query.to_string();
+        pending(async move {
+            if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+                return Ok(NameSearchResult::default());
+            }
+            let params = FilesFindParams {
+                workspace_id: backend.workspace.id.clone(),
+                query: query.clone(),
+                options: search_options_to_protocol(options),
+            };
+            let request = request_typed_with_timeout::<_, FilesFindResult>(
+                &backend.client,
+                METHOD_FILES_FIND,
+                &params,
+                timeout,
+            );
+            match wait_for_request(request, cancel.as_ref()).await {
+                None => Ok(NameSearchResult::default()),
+                Some(Ok(result)) => Ok(name_search_result_from_protocol(result)),
+                Some(Err(ClientError::Timeout)) => Ok(NameSearchResult {
+                    timed_out: true,
+                    ..NameSearchResult::default()
+                }),
+                Some(Err(error)) => Err(map_search_client_error(error, &query)),
+            }
+        })
+    }
+
+    /// Content search through the server's `files.search` RPC.
+    ///
+    /// Hits are grouped into the same [`ContentFileRow`] model as the remote
+    /// grep backend, keeping first-seen file order and each file's line order.
+    /// Cancellation and timeout semantics match [`Self::find_names`].
+    ///
+    /// [`ContentFileRow`]: crate::search_model::ContentFileRow
+    pub(crate) fn search_content(
+        &self,
+        query: &str,
+        options: SearchOptions,
+        timeout: Duration,
+        cancel: Option<Cancellation>,
+    ) -> FsReply<RemoteContentResult> {
+        let backend = self.clone();
+        let query = query.to_string();
+        pending(async move {
+            if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+                return Ok(RemoteContentResult::default());
+            }
+            let params = FilesSearchParams {
+                workspace_id: backend.workspace.id.clone(),
+                query: query.clone(),
+                options: search_options_to_protocol(options),
+            };
+            let request = request_typed_with_timeout::<_, FilesSearchResult>(
+                &backend.client,
+                METHOD_FILES_SEARCH,
+                &params,
+                timeout,
+            );
+            match wait_for_request(request, cancel.as_ref()).await {
+                None => Ok(RemoteContentResult::default()),
+                Some(Ok(result)) => Ok(remote_content_result_from_protocol(result)),
+                Some(Err(ClientError::Timeout)) => Ok(RemoteContentResult {
+                    timed_out: true,
+                    ..RemoteContentResult::default()
+                }),
+                Some(Err(error)) => Err(map_search_client_error(error, &query)),
+            }
+        })
+    }
+
+    /// `git.status` for the bound workspace.
+    pub(crate) fn git_status(&self) -> FsReply<GitStatusResult> {
+        let backend = self.clone();
+        pending(async move {
+            backend
+                .request(
+                    METHOD_GIT_STATUS,
+                    &GitStatusParams {
+                        workspace_id: backend.workspace.id.clone(),
+                    },
+                    &backend.workspace.root,
+                )
+                .await
+        })
+    }
+
+    /// `git.diff` for one workspace-relative path.
+    pub(crate) fn git_diff(
+        &self,
+        path: &str,
+        orig_path: Option<&str>,
+        staged: bool,
+    ) -> FsReply<GitDiffResult> {
+        let backend = self.clone();
+        let path = path.to_string();
+        let orig_path = orig_path.map(str::to_string);
+        pending(async move {
+            let params = GitDiffParams {
+                workspace_id: backend.workspace.id.clone(),
+                path: path.clone(),
+                orig_path,
+                staged,
+            };
+            backend.request(METHOD_GIT_DIFF, &params, &path).await
+        })
+    }
+
+    /// `git.log` limited to `limit` commits.
+    pub(crate) fn git_log(&self, limit: u32) -> FsReply<GitLogResult> {
+        let backend = self.clone();
+        pending(async move {
+            backend
+                .request(
+                    METHOD_GIT_LOG,
+                    &GitLogParams {
+                        workspace_id: backend.workspace.id.clone(),
+                        limit,
+                    },
+                    &backend.workspace.root,
+                )
+                .await
+        })
+    }
+
+    /// `git.show` for one revision.
+    pub(crate) fn git_show(&self, revision: &str) -> FsReply<GitShowResult> {
+        let backend = self.clone();
+        let revision = revision.to_string();
+        pending(async move {
+            backend
+                .request(
+                    METHOD_GIT_SHOW,
+                    &GitShowParams {
+                        workspace_id: backend.workspace.id.clone(),
+                        revision: revision.clone(),
+                    },
+                    &revision,
+                )
+                .await
+        })
+    }
+
+    /// `git.branches` for the bound workspace.
+    pub(crate) fn git_branches(&self) -> FsReply<GitBranchesResult> {
+        let backend = self.clone();
+        pending(async move {
+            backend
+                .request(
+                    METHOD_GIT_BRANCHES,
+                    &GitBranchesParams {
+                        workspace_id: backend.workspace.id.clone(),
+                    },
+                    &backend.workspace.root,
+                )
+                .await
+        })
+    }
 }
 
 /// Run one server RPC on the desktop Tokio runtime and return its channel.
@@ -341,6 +532,119 @@ where
         let _ = tx.send(result).await;
     });
     FsReply::Pending(rx)
+}
+
+/// Send one typed RPC with an explicit client deadline. A timeout sends the
+/// protocol `Cancel` message through the client, but server search handlers
+/// are synchronous and do not observe it.
+async fn request_typed_with_timeout<P: Serialize, R: DeserializeOwned>(
+    client: &Client,
+    method: &str,
+    params: &P,
+    timeout: Duration,
+) -> Result<R, ClientError> {
+    let params = serde_json::to_value(params)
+        .map_err(|error| ClientError::Malformed(format!("invalid {method} params: {error}")))?;
+    let value = client.request_with_timeout(method, params, timeout).await?;
+    serde_json::from_value(value)
+        .map_err(|error| ClientError::Malformed(format!("invalid {method} result: {error}")))
+}
+
+/// Await `future` while polling the cooperative cancellation token; returns
+/// `None` as soon as the token is cancelled. The client protocol has no
+/// public per-request cancel call, so dropping the future only stops the local
+/// wait.
+async fn wait_for_request<F: std::future::Future>(
+    future: F,
+    cancel: Option<&Cancellation>,
+) -> Option<F::Output> {
+    tokio::pin!(future);
+    let Some(cancel) = cancel else {
+        return Some(future.await);
+    };
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let mut poll = tokio::time::interval(Duration::from_millis(10));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            output = &mut future => return Some(output),
+            _ = poll.tick() => {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn search_options_to_protocol(options: SearchOptions) -> SearchOptionsParams {
+    SearchOptionsParams {
+        case_sensitive: options.case_sensitive,
+        regex: options.regex,
+        whole_word: options.whole_word,
+        smart_case: options.smart_case,
+        hidden: options.hidden,
+        limit: options.limit,
+        timeout_ms: options.timeout_ms,
+        max_files: options.max_files,
+        exclude: options.exclude,
+        include: options.include,
+        preserve_case: options.preserve_case,
+        context_lines: options.context_lines,
+        multiline: options.multiline,
+        use_gitignore: options.use_gitignore,
+    }
+}
+
+fn name_search_result_from_protocol(result: FilesFindResult) -> NameSearchResult {
+    NameSearchResult {
+        hits: result
+            .hits
+            .into_iter()
+            .map(|hit: FileFindHit| FindHit {
+                path: hit.path,
+                name: hit.name,
+                kind: entry_kind_from_protocol(hit.kind),
+                score: hit.score,
+            })
+            .collect(),
+        truncated: result.truncated,
+        timed_out: result.timed_out,
+    }
+}
+
+fn remote_content_result_from_protocol(result: FilesSearchResult) -> RemoteContentResult {
+    let hits: Vec<RemoteContentHit> = result
+        .hits
+        .into_iter()
+        .map(|hit: FileSearchHit| RemoteContentHit {
+            path: hit.path,
+            line: hit.line,
+            preview: hit.preview,
+            context_before: hit.context_before,
+            context_after: hit.context_after,
+        })
+        .collect();
+    RemoteContentResult {
+        files: group_remote_hits(&hits),
+        truncated: result.truncated,
+        timed_out: result.timed_out,
+    }
+}
+
+/// Search invalid-parameter errors carry the query error text (for example
+/// `invalid regex: ...`); keep it intact instead of rewriting it into a bad
+/// path.
+fn map_search_client_error(error: ClientError, query: &str) -> FsError {
+    match error {
+        ClientError::Protocol(error) if error.code == ErrorCode::InvalidParams => {
+            FsError::Io(error.message)
+        }
+        other => map_client_error(other, query),
+    }
 }
 
 fn listing_from_protocol(root: &str, listing: FileListing) -> Listing {
@@ -551,11 +855,12 @@ fn parse_conflict_details(message: &str) -> Option<(String, u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::sync::Mutex;
 
     use cob_server_protocol::{
-        ClientMessage, PROTOCOL_VERSION, PlatformInfo, ServerMessage, decode, encode,
-        encode_file_bytes,
+        ClientMessage, GitBranchEntry, GitCommitEntry, GitFileEntry, PROTOCOL_VERSION,
+        PlatformInfo, ServerMessage, decode, encode, encode_file_bytes,
     };
     use serde_json::Value;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
@@ -866,15 +1171,19 @@ mod tests {
         }
     }
 
-    fn handle_request(
+    async fn handle_request(
         method: &str,
         params: Value,
         requests: &RequestLog,
+        failures: &HashMap<String, ProtocolError>,
     ) -> Result<Value, ProtocolError> {
         requests
             .lock()
             .unwrap()
             .push((method.to_string(), params.clone()));
+        if let Some(error) = failures.get(method) {
+            return Err(error.clone());
+        }
         match method {
             METHOD_WORKSPACE_OPEN => {
                 let params: OpenWorkspaceParams = serde_json::from_value(params).unwrap();
@@ -1111,6 +1420,234 @@ mod tests {
                 }
                 to_value(OperationResult::ok())
             }
+            METHOD_FILES_FIND => {
+                let params: FilesFindParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.workspace_id, WORKSPACE_ID);
+                match params.query.as_str() {
+                    "slow" | "cancel" => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        to_value(FilesFindResult {
+                            workspace_id: params.workspace_id,
+                            hits: vec![FileFindHit {
+                                path: "src/slow.rs".into(),
+                                name: "slow.rs".into(),
+                                kind: FileKind::File,
+                                score: 100,
+                            }],
+                            truncated: false,
+                            timed_out: false,
+                        })
+                    }
+                    "bad" => Err(ProtocolError::new(
+                        ErrorCode::InvalidParams,
+                        "invalid regex: unclosed group",
+                    )),
+                    "missing" => Err(ProtocolError::new(
+                        ErrorCode::NotFound,
+                        "not found: missing",
+                    )),
+                    "malformed" => Ok(serde_json::json!({
+                        "workspace_id": params.workspace_id
+                    })),
+                    _ => to_value(FilesFindResult {
+                        workspace_id: params.workspace_id,
+                        hits: vec![
+                            FileFindHit {
+                                path: "src/main.rs".into(),
+                                name: "main.rs".into(),
+                                kind: FileKind::File,
+                                score: 1200,
+                            },
+                            FileFindHit {
+                                path: "src/assets".into(),
+                                name: "assets".into(),
+                                kind: FileKind::Dir,
+                                score: 3000,
+                            },
+                        ],
+                        truncated: true,
+                        timed_out: true,
+                    }),
+                }
+            }
+            METHOD_FILES_SEARCH => {
+                let params: FilesSearchParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.workspace_id, WORKSPACE_ID);
+                match params.query.as_str() {
+                    "slow" | "cancel" => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        to_value(FilesSearchResult {
+                            workspace_id: params.workspace_id,
+                            hits: vec![FileSearchHit {
+                                path: "src/slow.rs".into(),
+                                line: 1,
+                                column: 1,
+                                preview: "slow".into(),
+                                match_start: 0,
+                                match_len: 4,
+                                start: 0,
+                                end: 4,
+                                context_before: Vec::new(),
+                                context_after: Vec::new(),
+                            }],
+                            truncated: false,
+                            timed_out: false,
+                            files_scanned: 1,
+                            files_skipped: 0,
+                            elapsed_ms: 200,
+                        })
+                    }
+                    "bad" => Err(ProtocolError::new(
+                        ErrorCode::InvalidParams,
+                        "invalid regex: unclosed group",
+                    )),
+                    "missing" => Err(ProtocolError::new(
+                        ErrorCode::NotFound,
+                        "not found: missing",
+                    )),
+                    "malformed" => Ok(serde_json::json!({
+                        "workspace_id": params.workspace_id
+                    })),
+                    _ => to_value(FilesSearchResult {
+                        workspace_id: params.workspace_id,
+                        hits: vec![
+                            FileSearchHit {
+                                path: "src/a.rs".into(),
+                                line: 1,
+                                column: 3,
+                                preview: "alpha needle".into(),
+                                match_start: 6,
+                                match_len: 6,
+                                start: 6,
+                                end: 12,
+                                context_before: vec!["before".into()],
+                                context_after: vec!["after".into()],
+                            },
+                            FileSearchHit {
+                                path: "src/b.rs".into(),
+                                line: 2,
+                                column: 1,
+                                preview: "needle".into(),
+                                match_start: 0,
+                                match_len: 6,
+                                start: 8,
+                                end: 14,
+                                context_before: Vec::new(),
+                                context_after: Vec::new(),
+                            },
+                            FileSearchHit {
+                                path: "src/a.rs".into(),
+                                line: 7,
+                                column: 2,
+                                preview: "second needle".into(),
+                                match_start: 7,
+                                match_len: 6,
+                                start: 70,
+                                end: 76,
+                                context_before: Vec::new(),
+                                context_after: Vec::new(),
+                            },
+                        ],
+                        truncated: true,
+                        timed_out: true,
+                        files_scanned: 4,
+                        files_skipped: 1,
+                        elapsed_ms: 12,
+                    }),
+                }
+            }
+            METHOD_GIT_STATUS => {
+                let params: GitStatusParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.workspace_id, WORKSPACE_ID);
+                to_value(GitStatusResult {
+                    workspace_id: params.workspace_id,
+                    generation: 9,
+                    is_repo: true,
+                    root: WORKSPACE_ROOT.into(),
+                    branch: "main".into(),
+                    upstream: Some("origin/main".into()),
+                    ahead: 2,
+                    behind: 1,
+                    operation: "merge".into(),
+                    files: vec![GitFileEntry {
+                        path: "src/lib.rs".into(),
+                        orig_path: Some("src/old.rs".into()),
+                        index: 'M',
+                        worktree: 'M',
+                        staged: true,
+                        unstaged: true,
+                        kind: "modified".into(),
+                        label: "MM".into(),
+                    }],
+                    ignored: vec!["target/".into()],
+                    error: None,
+                })
+            }
+            METHOD_GIT_DIFF => {
+                let params: GitDiffParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.workspace_id, WORKSPACE_ID);
+                to_value(GitDiffResult {
+                    workspace_id: params.workspace_id,
+                    generation: 9,
+                    path: params.path,
+                    staged: params.staged,
+                    text: "@@ -1 +1 @@\n-old\n+new\n".into(),
+                    binary: true,
+                    truncated: true,
+                })
+            }
+            METHOD_GIT_LOG => {
+                let params: GitLogParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.workspace_id, WORKSPACE_ID);
+                to_value(GitLogResult {
+                    workspace_id: params.workspace_id,
+                    generation: 9,
+                    commits: vec![GitCommitEntry {
+                        hash: "abc1234".into(),
+                        author: "Ada".into(),
+                        date: "2026-12-19".into(),
+                        subject: "initial".into(),
+                    }],
+                })
+            }
+            METHOD_GIT_SHOW => {
+                let params: GitShowParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.workspace_id, WORKSPACE_ID);
+                to_value(GitShowResult {
+                    workspace_id: params.workspace_id,
+                    generation: 9,
+                    hash: "abc1234".into(),
+                    author: "Ada".into(),
+                    date: "2026-12-19".into(),
+                    message: "initial\n\nbody\n".into(),
+                    patch: "diff --git a/a.txt b/a.txt\n".into(),
+                    truncated: true,
+                })
+            }
+            METHOD_GIT_BRANCHES => {
+                let params: GitBranchesParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.workspace_id, WORKSPACE_ID);
+                to_value(GitBranchesResult {
+                    workspace_id: params.workspace_id,
+                    generation: 9,
+                    branches: vec![
+                        GitBranchEntry {
+                            name: "main".into(),
+                            current: true,
+                            upstream: Some("origin/main".into()),
+                            ahead: 2,
+                            behind: 1,
+                        },
+                        GitBranchEntry {
+                            name: "topic".into(),
+                            current: false,
+                            upstream: None,
+                            ahead: 0,
+                            behind: 0,
+                        },
+                    ],
+                })
+            }
             _ => Err(ProtocolError::new(
                 ErrorCode::UnknownMethod,
                 format!("unknown method {method}"),
@@ -1140,7 +1677,11 @@ mod tests {
         writer.flush().await.unwrap();
     }
 
-    async fn scripted_server(stream: DuplexStream, requests: RequestLog) {
+    async fn scripted_server(
+        stream: DuplexStream,
+        requests: RequestLog,
+        failures: Arc<HashMap<String, ProtocolError>>,
+    ) {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let mut reader = BufReader::new(read_half);
         let hello = read_wire(&mut reader).await.expect("hello frame");
@@ -1159,7 +1700,12 @@ mod tests {
                     os: "linux".into(),
                     arch: "x86_64".into(),
                 },
-                capabilities: vec!["files".into(), "workspace".into()],
+                capabilities: vec![
+                    "files".into(),
+                    "workspace".into(),
+                    "search".into(),
+                    "git".into(),
+                ],
                 heartbeat_interval_ms: 15_000,
             },
         )
@@ -1167,7 +1713,7 @@ mod tests {
         while let Some(frame) = read_wire(&mut reader).await {
             match decode::<ClientMessage>(&frame).unwrap() {
                 ClientMessage::Request { id, method, params } => {
-                    let reply = match handle_request(&method, params, &requests) {
+                    let reply = match handle_request(&method, params, &requests, &failures).await {
                         Ok(result) => ServerMessage::response_ok(id, result),
                         Err(error) => ServerMessage::response_err(id, error),
                     };
@@ -1183,10 +1729,16 @@ mod tests {
         }
     }
 
-    async fn open_test_fs() -> (ServerFs, RequestLog, JoinHandle<()>) {
+    async fn open_fs_with_failures(
+        failures: HashMap<String, ProtocolError>,
+    ) -> (ServerFs, RequestLog, JoinHandle<()>) {
         let (client_side, server_side) = duplex(256 * 1024);
         let requests: RequestLog = Arc::new(Mutex::new(Vec::new()));
-        let server = tokio::spawn(scripted_server(server_side, requests.clone()));
+        let server = tokio::spawn(scripted_server(
+            server_side,
+            requests.clone(),
+            Arc::new(failures),
+        ));
         let (client, welcome) = Client::connect(client_side, ClientIdentity::default())
             .await
             .unwrap();
@@ -1195,6 +1747,10 @@ mod tests {
             .await
             .unwrap();
         (fs, requests, server)
+    }
+
+    async fn open_test_fs() -> (ServerFs, RequestLog, JoinHandle<()>) {
+        open_fs_with_failures(HashMap::new()).await
     }
 
     fn last_params(requests: &RequestLog, method: &str) -> Value {
@@ -1283,7 +1839,11 @@ mod tests {
     async fn open_reports_missing_root_as_not_found() {
         let (client_side, server_side) = duplex(64 * 1024);
         let requests: RequestLog = Arc::new(Mutex::new(Vec::new()));
-        let _server = tokio::spawn(scripted_server(server_side, requests));
+        let _server = tokio::spawn(scripted_server(
+            server_side,
+            requests,
+            Arc::new(HashMap::new()),
+        ));
         let (client, _welcome) = Client::connect(client_side, ClientIdentity::default())
             .await
             .unwrap();
@@ -1494,5 +2054,408 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(missing, FsError::NotFound(path) if path == "missing"));
+    }
+
+    fn sample_search_options() -> SearchOptions {
+        SearchOptions {
+            case_sensitive: true,
+            regex: true,
+            whole_word: true,
+            smart_case: true,
+            hidden: true,
+            limit: 7,
+            timeout_ms: 1234,
+            max_files: 55,
+            exclude: vec!["dist/**".into()],
+            include: vec!["*.rs".into()],
+            preserve_case: true,
+            context_lines: 3,
+            multiline: true,
+            use_gitignore: false,
+        }
+    }
+
+    fn expected_search_options() -> SearchOptionsParams {
+        SearchOptionsParams {
+            case_sensitive: true,
+            regex: true,
+            whole_word: true,
+            smart_case: true,
+            hidden: true,
+            limit: 7,
+            timeout_ms: 1234,
+            max_files: 55,
+            exclude: vec!["dist/**".into()],
+            include: vec!["*.rs".into()],
+            preserve_case: true,
+            context_lines: 3,
+            multiline: true,
+            use_gitignore: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn find_names_round_trips_options_and_hits() {
+        let (fs, requests, _server) = open_test_fs().await;
+        let result = fs
+            .find_names(
+                "main",
+                sample_search_options(),
+                Duration::from_secs(5),
+                None,
+            )
+            .resolve()
+            .await
+            .unwrap();
+        assert_eq!(result.hits.len(), 2);
+        assert_eq!(result.hits[0].path, "src/main.rs");
+        assert_eq!(result.hits[0].name, "main.rs");
+        assert_eq!(result.hits[0].kind, EntryKind::File);
+        assert_eq!(result.hits[0].score, 1200);
+        assert_eq!(result.hits[1].path, "src/assets");
+        assert_eq!(result.hits[1].name, "assets");
+        assert_eq!(result.hits[1].kind, EntryKind::Dir);
+        assert_eq!(result.hits[1].score, 3000);
+        assert!(result.truncated);
+        assert!(result.timed_out);
+
+        let params: FilesFindParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_FIND)).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+        assert_eq!(params.query, "main");
+        assert_eq!(params.options, expected_search_options());
+    }
+
+    #[tokio::test]
+    async fn search_content_groups_hits_and_preserves_flags() {
+        let (fs, requests, _server) = open_test_fs().await;
+        let result = fs
+            .search_content(
+                "needle",
+                sample_search_options(),
+                Duration::from_secs(5),
+                None,
+            )
+            .resolve()
+            .await
+            .unwrap();
+        assert_eq!(result.files.len(), 2);
+        assert_eq!(result.files[0].path, "src/a.rs");
+        assert_eq!(result.files[0].name(), "a.rs");
+        assert_eq!(result.files[0].folder(), "src");
+        assert_eq!(result.files[0].hits.len(), 2);
+        assert_eq!(result.files[0].hits[0].line, 1);
+        assert_eq!(result.files[0].hits[0].preview, "alpha needle");
+        assert_eq!(result.files[0].hits[1].line, 7);
+        assert_eq!(result.files[0].hits[1].preview, "second needle");
+        assert_eq!(result.files[1].path, "src/b.rs");
+        assert_eq!(result.files[1].hits.len(), 1);
+        assert_eq!(result.files[1].hits[0].line, 2);
+        assert_eq!(result.files[1].hits[0].preview, "needle");
+        assert!(result.truncated);
+        assert!(result.timed_out);
+
+        let params: FilesSearchParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_SEARCH)).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+        assert_eq!(params.query, "needle");
+        assert_eq!(params.options, expected_search_options());
+    }
+
+    #[tokio::test]
+    async fn search_protocol_errors_map_to_fs_errors() {
+        let (fs, requests, _server) = open_test_fs().await;
+
+        let bad_find = fs
+            .find_names(
+                "bad",
+                SearchOptions::default(),
+                Duration::from_secs(5),
+                None,
+            )
+            .resolve()
+            .await
+            .err()
+            .expect("find error");
+        assert!(
+            matches!(bad_find, FsError::Io(message) if message == "invalid regex: unclosed group")
+        );
+        let bad_search = fs
+            .search_content(
+                "bad",
+                SearchOptions::default(),
+                Duration::from_secs(5),
+                None,
+            )
+            .resolve()
+            .await
+            .err()
+            .expect("search error");
+        assert!(
+            matches!(bad_search, FsError::Io(message) if message == "invalid regex: unclosed group")
+        );
+
+        let missing_find = fs
+            .find_names(
+                "missing",
+                SearchOptions::default(),
+                Duration::from_secs(5),
+                None,
+            )
+            .resolve()
+            .await
+            .err()
+            .expect("find error");
+        assert!(matches!(missing_find, FsError::NotFound(path) if path == "missing"));
+        let missing_search = fs
+            .search_content(
+                "missing",
+                SearchOptions::default(),
+                Duration::from_secs(5),
+                None,
+            )
+            .resolve()
+            .await
+            .err()
+            .expect("search error");
+        assert!(matches!(missing_search, FsError::NotFound(path) if path == "missing"));
+
+        let malformed_find = fs
+            .find_names(
+                "malformed",
+                SearchOptions::default(),
+                Duration::from_secs(5),
+                None,
+            )
+            .resolve()
+            .await
+            .err()
+            .expect("find error");
+        assert!(
+            matches!(malformed_find, FsError::Io(message) if message.contains("invalid files.find result"))
+        );
+        let malformed_search = fs
+            .search_content(
+                "malformed",
+                SearchOptions::default(),
+                Duration::from_secs(5),
+                None,
+            )
+            .resolve()
+            .await
+            .err()
+            .expect("search error");
+        assert!(
+            matches!(malformed_search, FsError::Io(message) if message.contains("invalid files.search result"))
+        );
+
+        let methods: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(method, _)| method.clone())
+            .collect();
+        assert!(methods.iter().any(|method| method == METHOD_FILES_FIND));
+        assert!(methods.iter().any(|method| method == METHOD_FILES_SEARCH));
+    }
+
+    #[tokio::test]
+    async fn search_timeout_and_cancellation_return_empty_results() {
+        let (fs, requests, _server) = open_test_fs().await;
+
+        let cancelled = Cancellation::new();
+        cancelled.cancel();
+        let pre_cancelled = fs
+            .find_names(
+                "main",
+                SearchOptions::default(),
+                Duration::from_secs(5),
+                Some(cancelled),
+            )
+            .resolve()
+            .await
+            .unwrap();
+        assert!(pre_cancelled.hits.is_empty());
+        assert!(!pre_cancelled.truncated);
+        assert!(!pre_cancelled.timed_out);
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(method, _)| method != METHOD_FILES_FIND)
+        );
+
+        let timed_out = fs
+            .search_content(
+                "slow",
+                SearchOptions::default(),
+                Duration::from_millis(20),
+                None,
+            )
+            .resolve()
+            .await
+            .unwrap();
+        assert!(timed_out.files.is_empty());
+        assert!(timed_out.timed_out);
+        assert!(!timed_out.truncated);
+
+        let token = Cancellation::new();
+        let canceller = token.clone();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            canceller.cancel();
+        });
+        let cancelled_find = fs
+            .find_names(
+                "cancel",
+                SearchOptions::default(),
+                Duration::from_secs(5),
+                Some(token),
+            )
+            .resolve()
+            .await
+            .unwrap();
+        trigger.await.unwrap();
+        assert!(cancelled_find.hits.is_empty());
+        assert!(!cancelled_find.truncated);
+        assert!(!cancelled_find.timed_out);
+    }
+
+    #[tokio::test]
+    async fn git_read_only_queries_round_trip() {
+        let (fs, requests, _server) = open_test_fs().await;
+
+        let status = fs.git_status().resolve().await.unwrap();
+        assert_eq!(status.workspace_id, WORKSPACE_ID);
+        assert_eq!(status.generation, 9);
+        assert!(status.is_repo);
+        assert_eq!(status.root, WORKSPACE_ROOT);
+        assert_eq!(status.branch, "main");
+        assert_eq!(status.upstream.as_deref(), Some("origin/main"));
+        assert_eq!(status.ahead, 2);
+        assert_eq!(status.behind, 1);
+        assert_eq!(status.operation, "merge");
+        assert_eq!(status.files.len(), 1);
+        assert_eq!(status.files[0].path, "src/lib.rs");
+        assert_eq!(status.files[0].orig_path.as_deref(), Some("src/old.rs"));
+        assert_eq!(status.files[0].index, 'M');
+        assert_eq!(status.files[0].worktree, 'M');
+        assert!(status.files[0].staged);
+        assert!(status.files[0].unstaged);
+        assert_eq!(status.files[0].kind, "modified");
+        assert_eq!(status.files[0].label, "MM");
+        assert_eq!(status.ignored, vec!["target/".to_string()]);
+        assert_eq!(status.error, None);
+        let params: GitStatusParams =
+            serde_json::from_value(last_params(&requests, METHOD_GIT_STATUS)).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+
+        let diff = fs
+            .git_diff("src/lib.rs", Some("src/old.rs"), true)
+            .resolve()
+            .await
+            .unwrap();
+        assert_eq!(diff.workspace_id, WORKSPACE_ID);
+        assert_eq!(diff.generation, 9);
+        assert_eq!(diff.path, "src/lib.rs");
+        assert!(diff.staged);
+        assert_eq!(diff.text, "@@ -1 +1 @@\n-old\n+new\n");
+        assert!(diff.binary);
+        assert!(diff.truncated);
+        let params: GitDiffParams =
+            serde_json::from_value(last_params(&requests, METHOD_GIT_DIFF)).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+        assert_eq!(params.path, "src/lib.rs");
+        assert_eq!(params.orig_path.as_deref(), Some("src/old.rs"));
+        assert!(params.staged);
+
+        let log = fs.git_log(7).resolve().await.unwrap();
+        assert_eq!(log.workspace_id, WORKSPACE_ID);
+        assert_eq!(log.generation, 9);
+        assert_eq!(log.commits.len(), 1);
+        assert_eq!(log.commits[0].hash, "abc1234");
+        assert_eq!(log.commits[0].author, "Ada");
+        assert_eq!(log.commits[0].date, "2026-12-19");
+        assert_eq!(log.commits[0].subject, "initial");
+        let params: GitLogParams =
+            serde_json::from_value(last_params(&requests, METHOD_GIT_LOG)).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+        assert_eq!(params.limit, 7);
+
+        let show = fs.git_show("HEAD~1").resolve().await.unwrap();
+        assert_eq!(show.workspace_id, WORKSPACE_ID);
+        assert_eq!(show.generation, 9);
+        assert_eq!(show.hash, "abc1234");
+        assert_eq!(show.author, "Ada");
+        assert_eq!(show.date, "2026-12-19");
+        assert_eq!(show.message, "initial\n\nbody\n");
+        assert_eq!(show.patch, "diff --git a/a.txt b/a.txt\n");
+        assert!(show.truncated);
+        let params: GitShowParams =
+            serde_json::from_value(last_params(&requests, METHOD_GIT_SHOW)).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+        assert_eq!(params.revision, "HEAD~1");
+
+        let branches = fs.git_branches().resolve().await.unwrap();
+        assert_eq!(branches.workspace_id, WORKSPACE_ID);
+        assert_eq!(branches.generation, 9);
+        assert_eq!(branches.branches.len(), 2);
+        assert_eq!(branches.branches[0].name, "main");
+        assert!(branches.branches[0].current);
+        assert_eq!(
+            branches.branches[0].upstream.as_deref(),
+            Some("origin/main")
+        );
+        assert_eq!(branches.branches[0].ahead, 2);
+        assert_eq!(branches.branches[0].behind, 1);
+        assert_eq!(branches.branches[1].name, "topic");
+        assert!(!branches.branches[1].current);
+        assert_eq!(branches.branches[1].upstream, None);
+        let params: GitBranchesParams =
+            serde_json::from_value(last_params(&requests, METHOD_GIT_BRANCHES)).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+    }
+
+    #[tokio::test]
+    async fn git_read_only_errors_map_to_fs_errors() {
+        let failures = HashMap::from([
+            (
+                METHOD_GIT_STATUS.to_string(),
+                ProtocolError::new(ErrorCode::NotARepository, "not a git repository"),
+            ),
+            (
+                METHOD_GIT_DIFF.to_string(),
+                ProtocolError::new(ErrorCode::NotFound, "not found: src/lib.rs"),
+            ),
+            (
+                METHOD_GIT_LOG.to_string(),
+                ProtocolError::new(ErrorCode::InvalidParams, "log limit must be at least 1"),
+            ),
+            (
+                METHOD_GIT_SHOW.to_string(),
+                ProtocolError::new(ErrorCode::PermissionDenied, "permission denied"),
+            ),
+            (
+                METHOD_GIT_BRANCHES.to_string(),
+                ProtocolError::new(ErrorCode::Internal, "boom"),
+            ),
+        ]);
+        let (fs, _requests, _server) = open_fs_with_failures(failures).await;
+
+        let status = fs.git_status().resolve().await.unwrap_err();
+        assert!(matches!(status, FsError::Io(message) if message == "not a git repository"));
+        let diff = fs
+            .git_diff("src/lib.rs", None, false)
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(diff, FsError::NotFound(path) if path == "src/lib.rs"));
+        let log = fs.git_log(0).resolve().await.unwrap_err();
+        assert!(matches!(log, FsError::BadPath(path) if path == WORKSPACE_ROOT));
+        let show = fs.git_show("abc1234").resolve().await.unwrap_err();
+        assert!(matches!(show, FsError::Io(message) if message == "permission denied"));
+        let branches = fs.git_branches().resolve().await.unwrap_err();
+        assert!(matches!(branches, FsError::Io(message) if message == "boom"));
     }
 }
