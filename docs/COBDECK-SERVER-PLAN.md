@@ -235,16 +235,16 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ## 10. 下一步与当前待办
 
-> 2026-12-19 第十八阶段后更新。M0 与 M1 前十八个阶段均已实现；具体落地记录见 §11–§31，各阶段限制见对应 `x.3` 小节。并行任务 T1（桌面端 server 适配层）、T2（下载状态/空闲回收取消）、T3（Git gix 查询）均已合入（§29–§31）。当前待办按优先级排列：
+> 2026-12-19 第十九阶段后更新。M0 与 M1 前十九个阶段均已实现；具体落地记录见 §11–§32，各阶段限制见对应 `x.3` 小节。并行任务 T4（桌面端适配层第二切片：搜索与 Git 只读封装）、T5（5 个桌面 focus/reconnect 测试与 backend.rs 格式修复）、T6（传输进度 quota 配置化、server CLI 开关与 flaky 测试稳定化）均已合入（§32）。当前待办按优先级排列：
 
 1. **桌面端接入 server（M1 收口的关键缺口）**
-   - Files 适配层第一切片已在 `apps/desktop/src/server_backend.rs` 完成（§30，当前 `#[allow(dead_code)]`）；下一步把 `Backend` 枚举及 Files/GIT 面板、diff 从现有 Local/SFTP/remote exec 路径切到该适配层，并补齐 search/find、Git RPC 与事件订阅的桌面封装，保证同一能力只有一个权威实现。
+   - Files 适配层已完成文件读写/搜索/Git 只读封装（§30、§32，当前 `#[allow(dead_code)]`）；下一步补齐事件订阅与分块上传/下载封装，再把 `Backend` 枚举及 Files/GIT 面板、diff 从现有 Local/SFTP/remote exec 路径切到该适配层，保证同一能力只有一个权威实现。
    - 将 `ServerFs::open_via_ssh`（已封装 `ensure_server` + `open_stdio_stream` + 握手）接入远程窗口流程，并打包内置各目标平台的 server 二进制（Linux/macOS 目前尚未接入构建）。
-   - 迁移期保留旧路径回退，但设置明确的切换与验收顺序；先修复 5 个在 `develop` 上即失败的既有桌面 focus/reconnect 测试（见 §30.3）。
+   - 迁移期保留旧路径回退，但设置明确的切换与验收顺序；5 个既有 focus/reconnect 测试失败与 `backend.rs` 格式差异已在 §32 修复。
 2. **传输与事件收尾**
    - 评估断线后的范围续传辅助（基于 `files.download.status` 的 `transferred`/`size`）；传输会话目前仅保存在内存中，服务重启即丢失。
-   - 上传/下载的节流间隔与 `TRANSFER_PROGRESS_LOG_LIMIT` 通过 server CLI/配置可调；`download.finish` 是否应强制读完范围待定。
-   - 评估其他高频 topic（如 `files.changed`）的日志配额/合并策略，以及事件日志 `started`/终态占用普通容量的隔离方案。
+   - 上传/下载进度节流间隔与进度日志配额已通过 `Core` 构造器与 server CLI 开关可调（§32）；`download.finish` 是否应强制读完范围待定。
+   - 评估其他高频 topic（如 `files.changed`）的日志配额/合并策略，以及将 `started`/终态事件从普通事件容量中隔离的配额方案。
 3. **长操作与 Files 语义**
    - 搜索与文件名搜索、长 Git 查询改为后台任务，接入可用的服务端取消机制（当前协议 `Cancel` 只取消客户端等待，不中止服务端执行）。
    - `files.delete` 的服务端回收站语义与更细分的错误码（权限、路径、冲突等）。
