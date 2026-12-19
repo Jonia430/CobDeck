@@ -30,13 +30,18 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 fn server_command(state_dir: &Path, heartbeat_ms: u64) -> Command {
+    server_command_with_args(state_dir, heartbeat_ms, &[])
+}
+
+fn server_command_with_args(state_dir: &Path, heartbeat_ms: u64, extra: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cobdeck-server"));
     command
         .arg("--stdio")
         .arg("--state-dir")
         .arg(state_dir)
         .arg("--heartbeat-ms")
-        .arg(heartbeat_ms.to_string());
+        .arg(heartbeat_ms.to_string())
+        .args(extra);
     command
 }
 
@@ -755,6 +760,199 @@ async fn download_progress_and_cancel_events_over_stdio() {
             DownloadEventState::Cancelled,
             DownloadEventState::Started,
             DownloadEventState::Completed,
+        ]
+    );
+
+    connection.client.close().await;
+    assert!(wait_exit(&mut connection.child).await.success());
+}
+
+#[tokio::test]
+async fn transfer_progress_config_flags_override_throttle_and_log_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("blob.bin"), b"0123456789").unwrap();
+    let state_dir = dir.path().join(".cobdeck");
+    let mut connection = connect_command(
+        &mut server_command_with_args(
+            &state_dir,
+            2000,
+            &[
+                "--upload-progress-ms",
+                "0",
+                "--download-progress-ms",
+                "0",
+                "--transfer-progress-log-limit",
+                "1",
+            ],
+        ),
+        ClientIdentity::default(),
+    )
+    .await
+    .expect("handshake");
+    let client = &connection.client;
+    let info: WorkspaceInfo = client
+        .request_typed(
+            METHOD_WORKSPACE_OPEN,
+            &OpenWorkspaceParams {
+                root: workspace.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut events = client.event_receiver().await;
+    client
+        .subscribe_events_topics(
+            &info.id,
+            vec![
+                TOPIC_FILES_UPLOAD_PROGRESS.to_string(),
+                TOPIC_FILES_DOWNLOAD_PROGRESS.to_string(),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // With a zero throttle interval every advancing chunk emits a progress
+    // event, even when chunks are sent back-to-back.
+    let first_upload = client
+        .upload_begin(&UploadBeginParams {
+            workspace_id: info.id.clone(),
+            path: "first.bin".into(),
+            size: Some(4),
+            expected_etag: None,
+            force: false,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        next_upload_event(&mut events).await.state,
+        UploadEventState::Started
+    );
+    client
+        .upload_chunk(&first_upload.upload_id, 0, b"ab", None)
+        .await
+        .unwrap();
+    let first_progress = next_upload_event(&mut events).await;
+    assert_eq!(first_progress.state, UploadEventState::Progress);
+    assert_eq!(first_progress.received, 2);
+    client
+        .upload_chunk(&first_upload.upload_id, 2, b"cd", None)
+        .await
+        .unwrap();
+    let second_progress = next_upload_event(&mut events).await;
+    assert_eq!(second_progress.state, UploadEventState::Progress);
+    assert_eq!(second_progress.received, 4);
+
+    // A second upload retains its progress snapshot; with a quota of one it
+    // evicts the first upload's retained snapshot.
+    let second_upload = client
+        .upload_begin(&UploadBeginParams {
+            workspace_id: info.id.clone(),
+            path: "second.bin".into(),
+            size: Some(2),
+            expected_etag: None,
+            force: false,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        next_upload_event(&mut events).await.state,
+        UploadEventState::Started
+    );
+    client
+        .upload_chunk(&second_upload.upload_id, 0, b"xy", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        next_upload_event(&mut events).await.state,
+        UploadEventState::Progress
+    );
+
+    // Download progress also advances on every chunk and shares the same
+    // quota: retaining the download progress snapshot evicts the upload one.
+    let download = client
+        .download_begin(&DownloadBeginParams {
+            workspace_id: info.id.clone(),
+            path: "blob.bin".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        next_download_event(&mut events).await.state,
+        DownloadEventState::Started
+    );
+    client
+        .download_chunk(&download.download_id, 0, 3)
+        .await
+        .unwrap();
+    let download_progress = next_download_event(&mut events).await;
+    assert_eq!(download_progress.state, DownloadEventState::Progress);
+    assert_eq!(download_progress.transferred, 3);
+    client
+        .download_chunk(&download.download_id, 3, 3)
+        .await
+        .unwrap();
+    let download_progress = next_download_event(&mut events).await;
+    assert_eq!(download_progress.state, DownloadEventState::Progress);
+    assert_eq!(download_progress.transferred, 6);
+
+    let upload_since: EventsSinceResult = client
+        .request_typed(
+            "events.since",
+            &EventsSinceParams {
+                workspace_id: info.id.clone(),
+                after_seq: 0,
+                topics: vec![TOPIC_FILES_UPLOAD_PROGRESS.to_string()],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!upload_since.reset);
+    let upload_states: Vec<UploadEventState> = upload_since
+        .events
+        .iter()
+        .map(|event| {
+            serde_json::from_value::<UploadProgressEvent>(event.payload.clone())
+                .unwrap()
+                .state
+        })
+        .collect();
+    assert_eq!(
+        upload_states,
+        vec![UploadEventState::Started, UploadEventState::Started],
+        "the shared quota of one must evict the upload progress snapshot"
+    );
+
+    let download_since: EventsSinceResult = client
+        .request_typed(
+            "events.since",
+            &EventsSinceParams {
+                workspace_id: info.id.clone(),
+                after_seq: 0,
+                topics: vec![TOPIC_FILES_DOWNLOAD_PROGRESS.to_string()],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!download_since.reset);
+    let download_states: Vec<(DownloadEventState, u64)> = download_since
+        .events
+        .iter()
+        .map(|event| {
+            let event: DownloadProgressEvent =
+                serde_json::from_value(event.payload.clone()).unwrap();
+            (event.state, event.transferred)
+        })
+        .collect();
+    assert_eq!(
+        download_states,
+        vec![
+            (DownloadEventState::Started, 0),
+            (DownloadEventState::Progress, 6)
         ]
     );
 

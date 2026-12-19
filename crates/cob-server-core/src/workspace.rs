@@ -46,11 +46,12 @@ use crate::{files, git, search, transfer};
 
 /// Maximum number of events retained per workspace for `events.since`.
 pub const EVENT_LOG_LIMIT: usize = 256;
-/// Maximum number of transfer `progress` snapshots (`files.upload.progress`
-/// and `files.download.progress` together) retained in one workspace event log
-/// for `events.since` replay. Retained snapshots are also coalesced to one per
-/// active transfer, so this quota bounds progress entries left behind by
-/// unusual event streams.
+/// Default maximum number of transfer `progress` snapshots
+/// (`files.upload.progress` and `files.download.progress` together) retained
+/// in one workspace event log for `events.since` replay. Retained snapshots are
+/// also coalesced to one per active transfer, so this quota bounds progress
+/// entries left behind by unusual event streams. Override with
+/// [`Core::with_transfer_progress_log_limit`].
 pub const TRANSFER_PROGRESS_LOG_LIMIT: usize = 32;
 /// Maximum number of live events queued for one connection before older
 /// events are dropped and a lag notice is recorded.
@@ -117,6 +118,7 @@ pub struct Core {
     idempotency: Mutex<IdempotencyCache>,
     upload_progress_interval: Duration,
     download_progress_interval: Duration,
+    transfer_progress_log_limit: usize,
     transfer_idle_timeout: Duration,
 }
 
@@ -249,14 +251,15 @@ fn oldest_progress_index(log: &VecDeque<RecordPayload>) -> Option<usize> {
 }
 
 /// Drop the oldest retained transfer progress snapshots until the per-workspace
-/// quota is met again.
-fn trim_progress_log(log: &mut VecDeque<RecordPayload>) {
+/// quota `limit` is met again. Upload and download progress snapshots share the
+/// same quota.
+fn trim_progress_log(log: &mut VecDeque<RecordPayload>, limit: usize) {
     let mut count = log
         .iter()
         .filter(|record| is_retained_progress(record))
         .count();
     let mut index = 0;
-    while index < log.len() && count > TRANSFER_PROGRESS_LOG_LIMIT {
+    while index < log.len() && count > limit {
         if is_retained_progress(&log[index]) {
             log.remove(index);
             count -= 1;
@@ -371,6 +374,7 @@ impl Core {
             idempotency: Mutex::new(IdempotencyCache::default()),
             upload_progress_interval: UPLOAD_PROGRESS_EVENT_INTERVAL,
             download_progress_interval: DOWNLOAD_PROGRESS_EVENT_INTERVAL,
+            transfer_progress_log_limit: TRANSFER_PROGRESS_LOG_LIMIT,
             transfer_idle_timeout: transfer::TRANSFER_IDLE_TIMEOUT,
         }
     }
@@ -384,6 +388,21 @@ impl Core {
     /// Override the minimum interval between download `progress` events.
     pub fn with_download_progress_interval(mut self, interval: Duration) -> Self {
         self.download_progress_interval = interval;
+        self
+    }
+
+    /// Override the maximum number of transfer `progress` snapshots retained
+    /// per workspace event log. Upload and download progress share the quota.
+    ///
+    /// A limit of `0` is treated as omitted and keeps
+    /// [`TRANSFER_PROGRESS_LOG_LIMIT`]. Values larger than [`EVENT_LOG_LIMIT`]
+    /// are accepted but cannot retain more than the bounded event log holds.
+    pub fn with_transfer_progress_log_limit(mut self, limit: usize) -> Self {
+        self.transfer_progress_log_limit = if limit == 0 {
+            TRANSFER_PROGRESS_LOG_LIMIT
+        } else {
+            limit
+        };
         self
     }
 
@@ -431,7 +450,10 @@ impl Core {
             .filter(|name| !name.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| canonical.display().to_string());
-        let state = Arc::new(WorkspaceState::new(id.clone()));
+        let state = Arc::new(WorkspaceState::with_transfer_progress_log_limit(
+            id.clone(),
+            self.transfer_progress_log_limit,
+        ));
         let watcher = start_watcher(&canonical, &id, state.clone(), self.broadcast.clone());
         let workspace = Workspace {
             id,
@@ -1221,6 +1243,8 @@ struct WorkspaceState {
     generation: AtomicU64,
     seq: AtomicU64,
     log: Mutex<VecDeque<RecordPayload>>,
+    /// Shared upload/download progress snapshot quota for this workspace.
+    transfer_progress_log_limit: usize,
     /// Cached `git status` keyed by workspace generation. Watcher batches
     /// advance the generation; direct file mutations clear the entry.
     git_status: Mutex<Option<(u64, GitStatusResult)>>,
@@ -1230,12 +1254,22 @@ struct WorkspaceState {
 }
 
 impl WorkspaceState {
+    #[cfg(test)]
     fn new(id: String) -> Self {
+        Self::with_transfer_progress_log_limit(id, TRANSFER_PROGRESS_LOG_LIMIT)
+    }
+
+    fn with_transfer_progress_log_limit(id: String, limit: usize) -> Self {
         Self {
             id,
             generation: AtomicU64::new(0),
             seq: AtomicU64::new(0),
             log: Mutex::new(VecDeque::new()),
+            transfer_progress_log_limit: if limit == 0 {
+                TRANSFER_PROGRESS_LOG_LIMIT
+            } else {
+                limit
+            },
             git_status: Mutex::new(None),
             pending_git_notice: Mutex::new(None),
         }
@@ -1323,7 +1357,7 @@ impl WorkspaceState {
             if retain_in_log {
                 log.push_back(record.clone());
                 if is_progress {
-                    trim_progress_log(&mut log);
+                    trim_progress_log(&mut log, self.transfer_progress_log_limit);
                 }
                 while log.len() > EVENT_LOG_LIMIT {
                     log.pop_front();
@@ -1692,6 +1726,26 @@ mod tests {
                 return collected;
             }
             std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Drain events until one matches `predicate` or `timeout` elapses, and
+    /// return everything collected so far.
+    fn wait_for_matching_event(
+        stream: &EventStream,
+        timeout: Duration,
+        mut predicate: impl FnMut(&CoreEvent) -> bool,
+    ) -> Vec<CoreEvent> {
+        let deadline = Instant::now() + timeout;
+        let mut collected = Vec::new();
+        loop {
+            let drained = stream.drain().events;
+            let matched = drained.iter().any(&mut predicate);
+            collected.extend(drained);
+            if matched || Instant::now() >= deadline {
+                return collected;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -2082,7 +2136,11 @@ mod tests {
         assert!(initial.files.is_empty());
 
         // A file mutation invalidates the cached status without waiting for
-        // the debounced watcher batch.
+        // the debounced watcher batch. Subscribe before the write so the
+        // watcher batch published for that write can be awaited
+        // deterministically before staging; otherwise that delayed batch can
+        // race with the git write's immediate event and generation.
+        let watcher_events = core.event_stream();
         let _: Value = core
             .call(
                 METHOD_FILES_WRITE,
@@ -2102,6 +2160,19 @@ mod tests {
                 .iter()
                 .any(|file| file.path == "tracked.txt" && file.worktree == 'M')
         );
+        let is_tracked_batch = |event: &CoreEvent| {
+            event.record.topic == TOPIC_FILES_CHANGED
+                && serde_json::from_value::<FilesChangedPayload>(event.record.payload.clone())
+                    .is_ok_and(|payload| payload.paths.iter().any(|path| path == "tracked.txt"))
+        };
+        let settled =
+            wait_for_matching_event(&watcher_events, Duration::from_secs(5), is_tracked_batch);
+        assert!(
+            settled.iter().any(is_tracked_batch),
+            "expected the write's watcher batch before staging"
+        );
+        drop(watcher_events);
+        let (generation_before, _) = core.workspace_position(&info.id).unwrap();
 
         let events = core.event_stream();
         core.call(
@@ -2112,20 +2183,24 @@ mod tests {
             }),
         )
         .unwrap();
-        // The event is broadcast synchronously before the RPC response.
-        let event = events
-            .drain()
-            .events
-            .into_iter()
-            .next()
+        // The event is broadcast synchronously before the RPC response; do not
+        // wait for the watcher here.
+        let drained = events.drain().events;
+        let event = drained
+            .iter()
+            .find(|event| event.record.topic == TOPIC_GIT_CHANGED)
+            .cloned()
             .expect("git write must publish git.changed immediately");
-        assert_eq!(event.record.topic, TOPIC_GIT_CHANGED);
         let payload: GitChangedPayload = serde_json::from_value(event.record.payload).unwrap();
         assert_eq!(payload.workspace_id, info.id);
+        assert!(payload.generation > generation_before);
 
         let staged: GitStatusResult =
             serde_json::from_value(core.call(METHOD_GIT_STATUS, &status_params).unwrap()).unwrap();
-        assert_eq!(staged.generation, payload.generation);
+        // The watcher may publish its own metadata batch for `.git/index` after
+        // the immediate event; the status call must still see at least the
+        // immediate generation and reflect the staged state.
+        assert!(staged.generation >= payload.generation);
         assert!(
             staged
                 .files
@@ -3645,6 +3720,151 @@ mod tests {
         assert!(log.iter().any(|record| {
             transfer_event_identity(&record.topic, &record.payload) == Some(("progress", "d-new"))
         }));
+    }
+
+    #[test]
+    fn transfer_progress_log_limit_configures_quota_and_protects_full_log() {
+        let upload_progress = |upload_id: &str, received: u64| {
+            (
+                TOPIC_FILES_UPLOAD_PROGRESS.to_string(),
+                serde_json::to_value(UploadProgressEvent {
+                    workspace_id: "ws-1".into(),
+                    upload_id: upload_id.into(),
+                    path: "f.bin".into(),
+                    state: UploadEventState::Progress,
+                    received,
+                    size: Some(100),
+                })
+                .unwrap(),
+            )
+        };
+        let download_progress = |download_id: &str, transferred: u64| {
+            (
+                TOPIC_FILES_DOWNLOAD_PROGRESS.to_string(),
+                serde_json::to_value(DownloadProgressEvent {
+                    workspace_id: "ws-1".into(),
+                    download_id: download_id.into(),
+                    path: "f.bin".into(),
+                    state: DownloadEventState::Progress,
+                    transferred,
+                    size: 100,
+                })
+                .unwrap(),
+            )
+        };
+        let files_event = || (TOPIC_FILES_CHANGED.to_string(), Value::Null);
+        let retained_progress_ids = |state: &WorkspaceState| -> Vec<String> {
+            let log = state.log.lock().unwrap();
+            log.iter()
+                .filter_map(|record| {
+                    transfer_event_identity(&record.topic, &record.payload)
+                        .map(|(_, id)| id.to_string())
+                })
+                .collect()
+        };
+
+        // Default quota is preserved when no override is configured.
+        let default_dir = tempfile::tempdir().unwrap();
+        let default_core = Core::new();
+        let default_info = default_core
+            .open_workspace(&default_dir.path().to_string_lossy())
+            .unwrap();
+        let default_state = default_core.workspace(&default_info.id).unwrap().state;
+        assert_eq!(
+            default_state.transfer_progress_log_limit,
+            TRANSFER_PROGRESS_LOG_LIMIT
+        );
+
+        // Core propagates a custom limit to opened workspaces, and upload and
+        // download progress share that quota while non-progress events stay.
+        let custom_dir = tempfile::tempdir().unwrap();
+        let custom_core = Core::new().with_transfer_progress_log_limit(3);
+        let custom_info = custom_core
+            .open_workspace(&custom_dir.path().to_string_lossy())
+            .unwrap();
+        let state = custom_core.workspace(&custom_info.id).unwrap().state;
+        assert_eq!(state.transfer_progress_log_limit, 3);
+        state.append_events(vec![
+            upload_progress("u-0", 1),
+            download_progress("d-0", 1),
+            files_event(),
+            upload_progress("u-1", 2),
+            download_progress("d-1", 2),
+            upload_progress("u-2", 3),
+        ]);
+        assert_eq!(retained_progress_ids(&state), vec!["u-1", "d-1", "u-2"]);
+        {
+            let log = state.log.lock().unwrap();
+            assert_eq!(
+                log.iter()
+                    .filter(|record| record.topic == TOPIC_FILES_CHANGED)
+                    .count(),
+                1,
+                "non-progress events are never removed by the progress quota"
+            );
+        }
+
+        // A zero limit falls back to the default quota and is documented on
+        // the builder; the workspace state never sees an unbounded quota.
+        let zero_dir = tempfile::tempdir().unwrap();
+        let zero_core = Core::new().with_transfer_progress_log_limit(0);
+        let zero_info = zero_core
+            .open_workspace(&zero_dir.path().to_string_lossy())
+            .unwrap();
+        let zero_state = zero_core.workspace(&zero_info.id).unwrap().state;
+        assert_eq!(
+            zero_state.transfer_progress_log_limit,
+            TRANSFER_PROGRESS_LOG_LIMIT
+        );
+        let total = TRANSFER_PROGRESS_LOG_LIMIT + 2;
+        zero_state.append_events(
+            (0..total)
+                .map(|index| upload_progress(&format!("z-{index}"), index as u64 + 1))
+                .collect(),
+        );
+        let retained = retained_progress_ids(&zero_state);
+        assert_eq!(retained.len(), TRANSFER_PROGRESS_LOG_LIMIT);
+        let expected_first = format!("z-{}", total - TRANSFER_PROGRESS_LOG_LIMIT);
+        assert_eq!(
+            retained.first().map(String::as_str),
+            Some(expected_first.as_str())
+        );
+        assert_eq!(retained.last().map(String::as_str), Some("z-33"));
+        assert!(!retained.iter().any(|id| id == "z-0" || id == "z-1"));
+
+        // When the event log is full of non-progress events, a progress event
+        // is broadcast but not retained even under a custom quota.
+        let full = WorkspaceState::with_transfer_progress_log_limit("ws-full".into(), 1);
+        full.append_events(
+            (0..EVENT_LOG_LIMIT)
+                .map(|_| files_event())
+                .collect::<Vec<_>>(),
+        );
+        let broadcasted = full.append_events(vec![upload_progress("u-1", 1)]);
+        assert_eq!(broadcasted.len(), 1);
+        assert_eq!(broadcasted[0].record.topic, TOPIC_FILES_UPLOAD_PROGRESS);
+        {
+            let log = full.log.lock().unwrap();
+            assert_eq!(log.len(), EVENT_LOG_LIMIT);
+            assert!(log.iter().all(|record| record.topic == TOPIC_FILES_CHANGED));
+        }
+
+        // In a mixed full log, evicting an old progress snapshot still
+        // protects non-progress events, then the custom quota is enforced.
+        let mixed = WorkspaceState::with_transfer_progress_log_limit("ws-mixed".into(), 1);
+        let mut seed: Vec<_> = (0..EVENT_LOG_LIMIT - 2).map(|_| files_event()).collect();
+        seed.push(upload_progress("u-a", 1));
+        seed.push(download_progress("d-b", 1));
+        mixed.append_events(seed);
+        mixed.append_events(vec![upload_progress("u-c", 1)]);
+        assert_eq!(retained_progress_ids(&mixed), vec!["u-c"]);
+        let log = mixed.log.lock().unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|record| record.topic == TOPIC_FILES_CHANGED)
+                .count(),
+            EVENT_LOG_LIMIT - 2
+        );
     }
 
     #[test]

@@ -6,13 +6,23 @@
 //!   --version        print the version and exit
 //!   --state-dir DIR  override the state root (default `~/.cobdeck`)
 //!   --heartbeat-ms N override the heartbeat interval (default 15000)
+//!   --upload-progress-ms N  minimum interval between upload progress events
+//!                           in ms (0 = every advancing chunk; default 100)
+//!   --download-progress-ms N  minimum interval between download progress
+//!                             events in ms (0 = every advancing chunk;
+//!                             default 100)
+//!   --transfer-progress-log-limit N  maximum retained upload/download
+//!                                    progress snapshots per workspace log
+//!                                    (must be > 0; default 32)
 
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
+use cob_server_core::Core;
 use cob_server_protocol::{
     ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode, FrameError, ProtocolError,
     ServerMessage, decode, read_frame, write_message,
@@ -25,10 +35,18 @@ cobdeck-server — remote workspace server for CobDeck
 
 USAGE:
     cobdeck-server --stdio [--state-dir PATH] [--heartbeat-ms N]
+                   [--upload-progress-ms N] [--download-progress-ms N]
+                   [--transfer-progress-log-limit N]
     cobdeck-server --info
     cobdeck-server --version
+
+OPTIONS:
+    --upload-progress-ms N         upload progress throttle in ms (0 = every chunk, default 100)
+    --download-progress-ms N       download progress throttle in ms (0 = every chunk, default 100)
+    --transfer-progress-log-limit N  retained progress snapshots per workspace log (> 0, default 32)
 ";
 
+#[derive(Debug, PartialEq, Eq)]
 enum Mode {
     Stdio,
     Info,
@@ -36,17 +54,38 @@ enum Mode {
     Help,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct Args {
     mode: Mode,
     state_dir: Option<PathBuf>,
     heartbeat_ms: Option<u64>,
+    upload_progress_ms: Option<u64>,
+    download_progress_ms: Option<u64>,
+    transfer_progress_log_limit: Option<usize>,
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_u64_flag(flag: &str, value: Option<String>) -> Result<u64, String> {
+    let value = value.ok_or_else(|| format!("{flag} needs a number"))?;
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("invalid {flag} value: {value}"))
+}
+
+fn parse_args_from<I>(args: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut mode = None;
     let mut state_dir = None;
     let mut heartbeat_ms = None;
-    let mut iter = std::env::args().skip(1);
+    let mut upload_progress_ms = None;
+    let mut download_progress_ms = None;
+    let mut transfer_progress_log_limit = None;
+    let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--stdio" => set_mode(&mut mode, Mode::Stdio)?,
@@ -60,16 +99,31 @@ fn parse_args() -> Result<Args, String> {
                 state_dir = Some(PathBuf::from(value));
             }
             "--heartbeat-ms" => {
-                let value = iter
-                    .next()
-                    .ok_or_else(|| "--heartbeat-ms needs a number".to_string())?;
-                let parsed = value
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid --heartbeat-ms value: {value}"))?;
+                let parsed = parse_u64_flag("--heartbeat-ms", iter.next())?;
                 if parsed == 0 {
                     return Err("--heartbeat-ms must be greater than zero".to_string());
                 }
                 heartbeat_ms = Some(parsed);
+            }
+            "--upload-progress-ms" => {
+                upload_progress_ms = Some(parse_u64_flag("--upload-progress-ms", iter.next())?);
+            }
+            "--download-progress-ms" => {
+                download_progress_ms = Some(parse_u64_flag("--download-progress-ms", iter.next())?);
+            }
+            "--transfer-progress-log-limit" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--transfer-progress-log-limit needs a number".to_string())?;
+                let parsed = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --transfer-progress-log-limit value: {value}"))?;
+                if parsed == 0 {
+                    return Err(
+                        "--transfer-progress-log-limit must be greater than zero".to_string()
+                    );
+                }
+                transfer_progress_log_limit = Some(parsed);
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -78,6 +132,9 @@ fn parse_args() -> Result<Args, String> {
         mode: mode.unwrap_or(Mode::Help),
         state_dir,
         heartbeat_ms,
+        upload_progress_ms,
+        download_progress_ms,
+        transfer_progress_log_limit,
     })
 }
 
@@ -159,7 +216,18 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     let heartbeat =
         Duration::from_millis(args.heartbeat_ms.unwrap_or(DEFAULT_HEARTBEAT_INTERVAL_MS));
-    let mut connection = Connection::new(ServerConfig::new().with_heartbeat_interval(heartbeat));
+    let mut core = Core::new();
+    if let Some(ms) = args.upload_progress_ms {
+        core = core.with_upload_progress_interval(Duration::from_millis(ms));
+    }
+    if let Some(ms) = args.download_progress_ms {
+        core = core.with_download_progress_interval(Duration::from_millis(ms));
+    }
+    if let Some(limit) = args.transfer_progress_log_limit {
+        core = core.with_transfer_progress_log_limit(limit);
+    }
+    let config = ServerConfig::new().with_heartbeat_interval(heartbeat);
+    let mut connection = Connection::with_core(config, Arc::new(core));
     let mut out = io::stdout().lock();
 
     // Frames and event wake-ups share one bounded channel. Wake-ups are
@@ -233,4 +301,90 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        parse_args_from(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn parses_transfer_flags_and_keeps_defaults_optional() {
+        let defaults = parse(&["--stdio"]).unwrap();
+        assert_eq!(defaults.mode, Mode::Stdio);
+        assert_eq!(defaults.heartbeat_ms, None);
+        assert_eq!(defaults.upload_progress_ms, None);
+        assert_eq!(defaults.download_progress_ms, None);
+        assert_eq!(defaults.transfer_progress_log_limit, None);
+
+        let parsed = parse(&[
+            "--stdio",
+            "--state-dir",
+            "state",
+            "--heartbeat-ms",
+            "250",
+            "--upload-progress-ms",
+            "0",
+            "--download-progress-ms",
+            "1500",
+            "--transfer-progress-log-limit",
+            "8",
+        ])
+        .unwrap();
+        assert_eq!(parsed.mode, Mode::Stdio);
+        assert_eq!(parsed.state_dir, Some(PathBuf::from("state")));
+        assert_eq!(parsed.heartbeat_ms, Some(250));
+        assert_eq!(parsed.upload_progress_ms, Some(0));
+        assert_eq!(parsed.download_progress_ms, Some(1500));
+        assert_eq!(parsed.transfer_progress_log_limit, Some(8));
+
+        let help = parse(&["--help"]).unwrap();
+        assert_eq!(help.mode, Mode::Help);
+    }
+
+    #[test]
+    fn rejects_invalid_transfer_flags() {
+        assert_eq!(
+            parse(&["--stdio", "--transfer-progress-log-limit", "0"]).unwrap_err(),
+            "--transfer-progress-log-limit must be greater than zero"
+        );
+        assert!(
+            parse(&["--stdio", "--transfer-progress-log-limit", "-1"])
+                .unwrap_err()
+                .contains("invalid --transfer-progress-log-limit value")
+        );
+        assert!(
+            parse(&["--stdio", "--transfer-progress-log-limit", "many"])
+                .unwrap_err()
+                .contains("invalid --transfer-progress-log-limit value")
+        );
+        assert_eq!(
+            parse(&["--stdio", "--transfer-progress-log-limit"]).unwrap_err(),
+            "--transfer-progress-log-limit needs a number"
+        );
+        assert!(
+            parse(&["--stdio", "--upload-progress-ms", "later"])
+                .unwrap_err()
+                .contains("invalid --upload-progress-ms value")
+        );
+        assert_eq!(
+            parse(&["--stdio", "--download-progress-ms"]).unwrap_err(),
+            "--download-progress-ms needs a number"
+        );
+        assert!(
+            parse(&["--stdio", "--download-progress-ms", "-5"])
+                .unwrap_err()
+                .contains("invalid --download-progress-ms value")
+        );
+    }
+
+    #[test]
+    fn usage_documents_transfer_flags() {
+        assert!(USAGE.contains("--upload-progress-ms"));
+        assert!(USAGE.contains("--download-progress-ms"));
+        assert!(USAGE.contains("--transfer-progress-log-limit"));
+    }
 }
