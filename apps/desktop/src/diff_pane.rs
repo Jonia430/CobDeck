@@ -512,7 +512,7 @@ impl DiffPane {
                     })
                     .detach();
             }
-            Backend::Remote(_) => {
+            Backend::Remote(_) | Backend::Server(_) => {
                 let backend = self.backend.clone();
                 runtime::runtime().spawn(async move {
                     let result = if let Some(revision) = commit {

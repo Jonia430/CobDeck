@@ -12210,7 +12210,7 @@ impl DeckApp {
                 })
                 .detach();
             }
-            Backend::Remote(_) => {
+            Backend::Remote(_) | Backend::Server(_) => {
                 let ws_id_for_task = ws_id.clone();
                 let query_for_task = query.clone();
                 let cancel_for_task = cancel.clone();

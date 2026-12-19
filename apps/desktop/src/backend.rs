@@ -26,11 +26,14 @@ use cob_search::ignore_rules::IgnoreRules;
 use cob_search::plan::{
     MARKER, ParseCaps, RemoteSearchOutput, SearchMode, SearchPlan, parse_grep_lines,
 };
+use cob_server_bootstrap::ServerTarget;
+use cob_server_client::ClientIdentity;
 use cob_ssh::SshControl;
 
 use crate::i18n::tr;
 use crate::runtime;
 use crate::search_model::{ContentFileRow, group_remote_hits};
+use crate::server_backend::ServerFs;
 
 /// Remote content hits plus the walk caps the local backend also reports.
 #[derive(Default)]
@@ -79,6 +82,7 @@ impl<T> FsReply<T> {
 pub(crate) enum Backend {
     Local(LocalFs),
     Remote(RemoteFs),
+    Server(ServerFs),
 }
 
 impl Backend {
@@ -128,6 +132,30 @@ impl Backend {
         RemoteFs::connect(control, root).await.map(Self::Remote)
     }
 
+    /// Bootstrap, launch and handshake `cobdeck-server` over SSH, then open
+    /// `root` as a server workspace. Mirrors [`Self::connect_remote`] but
+    /// delegates filesystem RPCs to the server instead of SFTP.
+    pub(crate) async fn connect_server(
+        control: SshControl,
+        root: String,
+        home: String,
+        version: String,
+        server_binary: &[u8],
+        expected_target: Option<ServerTarget>,
+    ) -> anyhow::Result<Self> {
+        let (fs, _install) = ServerFs::open_via_ssh(
+            &control,
+            &root,
+            &home,
+            &version,
+            server_binary,
+            expected_target,
+            ClientIdentity::default(),
+        )
+        .await?;
+        Ok(Self::Server(fs))
+    }
+
     /// Check whether an absolute remote path names a readable file. This runs
     /// on the SSH runtime so the command palette can probe a path outside the
     /// active workspace without blocking the render thread.
@@ -164,16 +192,27 @@ impl Backend {
     }
 
     pub(crate) fn is_remote(&self) -> bool {
-        matches!(self, Self::Remote(_))
+        matches!(self, Self::Remote(_) | Self::Server(_))
     }
 
-    /// The remote filesystem when this backend drives one. Callers that need
+    /// The SFTP filesystem when this backend drives one. Callers that need
+    /// SFTP (raw `SshControl`, remote exec) must branch on [`Self::is_remote`]
+    /// and check [`Self::server`] separately: a `Server` backend reaches the
+    /// host through server RPCs and has no `RemoteFs`. Callers that need
     /// containment must branch on [`Self::is_remote`] first: a remote root is
     /// not a local path.
     pub(crate) fn remote(&self) -> Option<&RemoteFs> {
         match self {
-            Self::Local(_) => None,
+            Self::Local(_) | Self::Server(_) => None,
             Self::Remote(fs) => Some(fs),
+        }
+    }
+
+    /// The `cobdeck-server` filesystem when this backend drives one.
+    pub(crate) fn server(&self) -> Option<&ServerFs> {
+        match self {
+            Self::Local(_) | Self::Remote(_) => None,
+            Self::Server(fs) => Some(fs),
         }
     }
 
@@ -197,6 +236,7 @@ impl Backend {
                         .map_err(map_remote_error)
                 })
             }
+            Self::Server(fs) => fs.list(path, show_hidden),
         }
     }
 
@@ -213,6 +253,7 @@ impl Backend {
                         .map_err(map_remote_error)
                 })
             }
+            Self::Server(fs) => fs.read_file(path),
         }
     }
 
@@ -234,6 +275,19 @@ impl Backend {
                             etag: file.etag,
                         })
                         .map_err(map_remote_error)
+                })
+            }
+            Self::Server(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move {
+                    fs.read_bytes(&path)
+                        .resolve()
+                        .await
+                        .map(|file| RemoteImage {
+                            bytes: file.bytes,
+                            etag: file.etag,
+                        })
                 })
             }
         }
@@ -276,6 +330,9 @@ impl Backend {
                         .map_err(map_remote_error)
                 })
             }
+            Self::Server(fs) => {
+                fs.write_file_encoded(path, text, encoding, eol, expected_etag, force)
+            }
         }
     }
 
@@ -292,6 +349,7 @@ impl Backend {
                         .map_err(map_remote_error)
                 })
             }
+            Self::Server(fs) => fs.stat(path),
         }
     }
 
@@ -310,6 +368,7 @@ impl Backend {
                 let path = path.to_string();
                 pending(async move { fs.exists(&path).await.map_err(map_remote_error) })
             }
+            Self::Server(fs) => fs.exists(path),
         }
     }
 
@@ -415,6 +474,7 @@ impl Backend {
                     Ok(result)
                 })
             }
+            Self::Server(fs) => fs.find_names(query, options, timeout, cancel),
         }
     }
 
@@ -422,7 +482,7 @@ impl Backend {
     pub(crate) fn can_recycle(&self) -> bool {
         match self {
             Self::Local(fs) => fs.can_recycle(),
-            Self::Remote(_) => false,
+            Self::Remote(_) | Self::Server(_) => false,
         }
     }
 
@@ -434,6 +494,7 @@ impl Backend {
                 let path = path.to_string();
                 pending(async move { fs.create_file(&path).await.map_err(map_remote_error) })
             }
+            Self::Server(fs) => fs.create_file(path),
         }
     }
 
@@ -445,6 +506,7 @@ impl Backend {
                 let path = path.to_string();
                 pending(async move { fs.create_dir(&path).await.map_err(map_remote_error) })
             }
+            Self::Server(fs) => fs.create_dir(path),
         }
     }
 
@@ -457,6 +519,7 @@ impl Backend {
                 let to = to.to_string();
                 pending(async move { fs.rename(&from, &to).await.map_err(map_remote_error) })
             }
+            Self::Server(fs) => fs.rename(from, to),
         }
     }
 
@@ -469,6 +532,7 @@ impl Backend {
                 let to = to.to_string();
                 pending(async move { fs.copy(&from, &to).await.map_err(map_remote_error) })
             }
+            Self::Server(fs) => fs.copy(from, to),
         }
     }
 
@@ -511,6 +575,7 @@ impl Backend {
                         .map_err(map_remote_error)
                 })
             }
+            Self::Server(fs) => fs.delete(path, recursive, trash),
         }
     }
 
@@ -519,7 +584,7 @@ impl Backend {
     pub(crate) fn restore_trash(&self, path: &str) -> FsReply<()> {
         match self {
             Self::Local(fs) => FsReply::Ready(fs.restore_from_trash(path)),
-            Self::Remote(_) => FsReply::Ready(Err(FsError::Unsupported(
+            Self::Remote(_) | Self::Server(_) => FsReply::Ready(Err(FsError::Unsupported(
                 "a remote delete cannot be undone".to_string(),
             ))),
         }
@@ -616,6 +681,7 @@ impl Backend {
                     ))
                 })
             }
+            Self::Server(fs) => fs.search_content(query, options, timeout, cancel),
         }
     }
 }
@@ -911,6 +977,16 @@ pub(crate) fn content_from_remote(root: &str, file: cob_remote::RemoteFile) -> F
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    use cob_server_protocol::{
+        ClientMessage, ErrorCode, FileBytes as ProtocolFileBytes, FileEntry as ProtocolFileEntry,
+        FileKind, FilePathParams, METHOD_FILES_READ_BYTES, METHOD_FILES_STAT,
+        METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, PROTOCOL_VERSION, PlatformInfo, ProtocolError,
+        ServerMessage, WorkspaceInfo, decode, encode, encode_file_bytes,
+    };
+    use serde_json::Value;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
     fn temp_dir(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -1048,5 +1124,212 @@ mod tests {
         );
         assert!(split_remote_absolute("relative.txt").is_err());
         assert!(split_remote_absolute("/srv/app/").is_err());
+    }
+
+    const SERVER_WS: &str = "ws-backend";
+    const SERVER_ROOT: &str = "/srv/project";
+
+    async fn read_frame<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Option<Vec<u8>> {
+        let mut frame = Vec::new();
+        let read = reader.read_until(b'\n', &mut frame).await.unwrap();
+        if read == 0 {
+            return None;
+        }
+        while matches!(frame.last(), Some(b'\n' | b'\r')) {
+            frame.pop();
+        }
+        Some(frame)
+    }
+
+    async fn write_frame<W: AsyncWriteExt + Unpin>(writer: &mut W, message: &ServerMessage) {
+        let mut bytes = encode(message).unwrap();
+        bytes.push(b'\n');
+        writer.write_all(&bytes).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+
+    async fn scripted_backend_server(
+        stream: DuplexStream,
+        requests: Arc<Mutex<Vec<(String, Value)>>>,
+    ) {
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+        let hello = read_frame(&mut reader).await.expect("hello frame");
+        match decode::<ClientMessage>(&hello).unwrap() {
+            ClientMessage::Hello {
+                protocol_version, ..
+            } => assert_eq!(protocol_version, PROTOCOL_VERSION),
+            other => panic!("expected Hello, got {other:?}"),
+        }
+        write_frame(
+            &mut write_half,
+            &ServerMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                server_version: "0.2.4".into(),
+                platform: PlatformInfo {
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                },
+                capabilities: vec!["files".into(), "workspace".into()],
+                heartbeat_interval_ms: 15_000,
+            },
+        )
+        .await;
+        while let Some(frame) = read_frame(&mut reader).await {
+            match decode::<ClientMessage>(&frame).unwrap() {
+                ClientMessage::Request { id, method, params } => {
+                    requests
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), params.clone()));
+                    let reply = match method.as_str() {
+                        METHOD_WORKSPACE_OPEN => {
+                            let params: OpenWorkspaceParams =
+                                serde_json::from_value(params).unwrap();
+                            assert_eq!(params.root, SERVER_ROOT);
+                            ServerMessage::response_ok(
+                                id,
+                                serde_json::to_value(WorkspaceInfo {
+                                    id: SERVER_WS.into(),
+                                    root: SERVER_ROOT.into(),
+                                    name: "project".into(),
+                                    generation: 1,
+                                })
+                                .unwrap(),
+                            )
+                        }
+                        METHOD_FILES_STAT => {
+                            let params: FilePathParams = serde_json::from_value(params).unwrap();
+                            assert_eq!(params.workspace_id, SERVER_WS);
+                            if params.path == "missing.txt" {
+                                ServerMessage::response_err(
+                                    id,
+                                    ProtocolError::new(
+                                        ErrorCode::NotFound,
+                                        "not found: missing.txt",
+                                    ),
+                                )
+                            } else {
+                                ServerMessage::response_ok(
+                                    id,
+                                    serde_json::to_value(ProtocolFileEntry {
+                                        name: "note.txt".into(),
+                                        path: params.path,
+                                        kind: FileKind::File,
+                                        size: Some(5),
+                                        mtime: Some(7),
+                                        has_children: false,
+                                    })
+                                    .unwrap(),
+                                )
+                            }
+                        }
+                        METHOD_FILES_READ_BYTES => {
+                            let params: FilePathParams = serde_json::from_value(params).unwrap();
+                            assert_eq!(params.workspace_id, SERVER_WS);
+                            ServerMessage::response_ok(
+                                id,
+                                serde_json::to_value(ProtocolFileBytes {
+                                    workspace_id: params.workspace_id,
+                                    path: params.path,
+                                    etag: "image-etag".into(),
+                                    mtime: 42,
+                                    size: 4,
+                                    data: encode_file_bytes(b"\x89PNG"),
+                                })
+                                .unwrap(),
+                            )
+                        }
+                        _ => ServerMessage::response_err(
+                            id,
+                            ProtocolError::new(
+                                ErrorCode::UnknownMethod,
+                                format!("unknown method {method}"),
+                            ),
+                        ),
+                    };
+                    write_frame(&mut write_half, &reply).await;
+                }
+                ClientMessage::Ping { id } => {
+                    write_frame(&mut write_half, &ServerMessage::Pong { id }).await;
+                }
+                ClientMessage::Pong { .. } | ClientMessage::Cancel { .. } => {}
+                ClientMessage::Goodbye => break,
+                ClientMessage::Hello { .. } => panic!("duplicate hello"),
+            }
+        }
+    }
+
+    async fn open_backend_server() -> (Backend, Arc<Mutex<Vec<(String, Value)>>>) {
+        use cob_server_client::Client;
+
+        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        tokio::spawn(scripted_backend_server(server_side, requests.clone()));
+        let (client, welcome) = Client::connect(client_side, ClientIdentity::default())
+            .await
+            .unwrap();
+        assert_eq!(welcome.protocol_version, PROTOCOL_VERSION);
+        let fs = ServerFs::open(Arc::new(client), SERVER_ROOT).await.unwrap();
+        (Backend::Server(fs), requests)
+    }
+
+    #[tokio::test]
+    async fn server_backend_is_remote_without_sftp_or_trash_restore() {
+        let (backend, requests) = open_backend_server().await;
+        assert!(backend.is_remote());
+        assert!(backend.remote().is_none());
+        assert!(backend.server().is_some());
+        assert!(!backend.can_recycle());
+
+        let restore = match backend.restore_trash("note.txt") {
+            FsReply::Ready(result) => result,
+            FsReply::Pending(_) => panic!("restore_trash must answer synchronously"),
+        };
+        assert!(matches!(
+            restore,
+            Err(FsError::Unsupported(message)) if message == "a remote delete cannot be undone"
+        ));
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, METHOD_WORKSPACE_OPEN);
+    }
+
+    #[tokio::test]
+    async fn server_backend_forwards_exists_and_image_bytes() {
+        let (backend, requests) = open_backend_server().await;
+        assert!(backend.exists("note.txt").resolve().await.unwrap());
+        assert!(!backend.exists("missing.txt").resolve().await.unwrap());
+
+        let image = backend
+            .read_remote_image("preview.bin")
+            .resolve()
+            .await
+            .unwrap();
+        assert_eq!(image.bytes, b"\x89PNG");
+        assert_eq!(image.etag, "image-etag");
+
+        let recorded = requests.lock().unwrap();
+        let stat_paths: Vec<String> = recorded
+            .iter()
+            .filter(|(method, _)| method == METHOD_FILES_STAT)
+            .map(|(_, params)| {
+                serde_json::from_value::<FilePathParams>(params.clone())
+                    .unwrap()
+                    .path
+            })
+            .collect();
+        assert_eq!(
+            stat_paths,
+            vec!["note.txt".to_string(), "missing.txt".to_string()]
+        );
+        let bytes_params = recorded
+            .iter()
+            .find(|(method, _)| method == METHOD_FILES_READ_BYTES)
+            .map(|(_, params)| serde_json::from_value::<FilePathParams>(params.clone()).unwrap())
+            .expect("read_bytes request");
+        assert_eq!(bytes_params.workspace_id, SERVER_WS);
+        assert_eq!(bytes_params.path, "preview.bin");
     }
 }
