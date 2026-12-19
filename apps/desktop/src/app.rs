@@ -16956,6 +16956,18 @@ mod deferred_restore_tests {
         cx.run_until_parked();
     }
 
+    /// Wait for the SSH server to receive `expected` shell requests without
+    /// parking the GPUI executor. `open_shell` returns after sending the shell
+    /// request rather than waiting for the server's reply, so leaving the
+    /// foreground result undriven keeps the pane in its connecting placeholder
+    /// while a test arranges focus.
+    fn wait_for_shell_requests(server: &TestSshServer, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.shell_requests.load(Ordering::SeqCst) < expected && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn click_deferred_pane(
         app: &Entity<DeckApp>,
         cx: &mut gpui_kit::VisualTestContext,
@@ -17201,7 +17213,7 @@ mod deferred_restore_tests {
         cx.run_until_parked();
         server.hang_shells.store(true, Ordering::SeqCst);
         click_deferred_pane(&app, cx, "t1", "p1");
-        wait_for_shells(&server, 2, cx);
+        wait_for_shell_requests(&server, 2);
         assert_eq!(server.shell_requests.load(Ordering::SeqCst), 2);
 
         let placeholder = cx.update(|window, cx| {
@@ -17264,7 +17276,7 @@ mod deferred_restore_tests {
         cx.run_until_parked();
         server.hang_shells.store(true, Ordering::SeqCst);
         click_deferred_pane(&app, cx, "t1", "p1");
-        wait_for_shells(&server, 2, cx);
+        wait_for_shell_requests(&server, 2);
         assert_eq!(server.shell_requests.load(Ordering::SeqCst), 2);
 
         let placeholder = cx.update(|window, cx| {
@@ -17275,6 +17287,7 @@ mod deferred_restore_tests {
                         .and_then(|space| space.panes.get("p1"))
                         .and_then(PaneItem::terminal)
                         .expect("p1 terminal");
+                    assert!(!pane.read(cx).is_connected());
                     pane.read(cx).focus_handle(cx)
                 };
                 assert_eq!(window.focused(cx), Some(placeholder.clone()));
@@ -17322,7 +17335,7 @@ mod deferred_restore_tests {
         cx.run_until_parked();
         server.hang_shells.store(true, Ordering::SeqCst);
         click_deferred_pane(&app, cx, "t1", "p1");
-        wait_for_shells(&server, 2, cx);
+        wait_for_shell_requests(&server, 2);
         assert_eq!(server.shell_requests.load(Ordering::SeqCst), 2);
 
         // Fail the pending connection so the pane shows the retry placeholder.
@@ -17351,7 +17364,7 @@ mod deferred_restore_tests {
                 pane.update(cx, |pane, cx| pane.restart_from_ui(window, cx));
             });
         });
-        wait_for_shells(&server, 3, cx);
+        wait_for_shell_requests(&server, 3);
         assert_eq!(
             server.shell_requests.load(Ordering::SeqCst),
             3,

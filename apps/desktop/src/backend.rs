@@ -410,8 +410,7 @@ impl Backend {
                     }
                     let over_limit = parsed.files.len() > limit;
                     parsed.files.truncate(limit);
-                    let mut result =
-                        name_search_result(parsed, output.truncated, output.timed_out);
+                    let mut result = name_search_result(parsed, output.truncated, output.timed_out);
                     result.truncated |= over_limit;
                     Ok(result)
                 })
@@ -668,9 +667,7 @@ async fn load_remote_ignore_rules(
     paths.sort_by(|left, right| {
         let left_depth = left.matches('/').count();
         let right_depth = right.matches('/').count();
-        left_depth
-            .cmp(&right_depth)
-            .then_with(|| left.cmp(right))
+        left_depth.cmp(&right_depth).then_with(|| left.cmp(right))
     });
     paths.dedup();
     for path in paths {

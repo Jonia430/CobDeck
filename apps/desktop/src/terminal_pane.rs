@@ -1485,11 +1485,13 @@ mod tests {
         });
         let pane = slot.borrow_mut().take().expect("pane entity");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // `open_shell` returns after sending the shell request, not after the
+        // server answers. Do not park the GPUI executor here, so the connect
+        // result stays pending and the pane remains in its connecting state.
         while server.shell_requests.load(Ordering::SeqCst) < 2
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(20));
-            cx.run_until_parked();
         }
         assert_eq!(
             server.shell_requests.load(Ordering::SeqCst),
@@ -1592,10 +1594,21 @@ mod tests {
             pane.update(cx, |pane, cx| {
                 pane.set_visible(true, cx);
                 pane.grab_focus(window, cx);
-                assert!(pane.focus_on_ready);
+                let focus = pane.focus_handle(cx);
+                assert_eq!(window.focused(cx), Some(focus));
+                assert!(
+                    !pane.focus_on_ready,
+                    "a connected terminal does not arm connect focus"
+                );
                 pane.exit = Some(Some(0));
             });
         });
+        // `set_visible(true)` schedules a short frame refresh that keeps a
+        // clone of the current terminal view alive. Advance the test clock
+        // past it so the reconnect really drops the old view and clears its
+        // focus handle.
+        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.run_until_parked();
 
         // First Enter arms the confirm prompt; the second restarts the pane
         // and destroys the old terminal view.
