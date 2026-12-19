@@ -235,18 +235,19 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ## 10. 下一步与当前待办
 
-> 2026-12-19 第二十阶段后更新。M0 与 M1 前二十个阶段均已实现；具体落地记录见 §11–§33，各阶段限制见对应 `x.3` 小节。并行任务 T7（事件订阅与分块上传/下载适配）、T8（gix 与 Git CLI 兼容测试与差异修复）、T9（传输生命周期日志配额隔离与 CLI 开关）、T10（客户端下载断点续传）均已合入（§33）。当前待办按优先级排列：
+> 2026-12-20 第二十一阶段后更新。M0 与 M1 前二十一个阶段均已实现；具体落地记录见 §11–§34，各阶段限制见对应 `x.3` 小节。并行任务 T11（桌面 `Backend::Server` 变体与委托）、T12（服务端 Git 协议结果转换模块）、T13（`ServerFs` Git 写操作封装与搜索超时对齐）、T14（服务端搜索/文件名搜索协作式取消）均已合入（§34）。当前待办按优先级排列：
 
 1. **桌面端接入 server（M1 收口的关键缺口）**
-   - Files 适配层已完成文件读写、搜索、Git 只读、事件订阅与分块上传/下载封装（§30、§32、§33，当前 `#[allow(dead_code)]`）；下一步把 `Backend` 枚举及 Files/GIT 面板、diff 从现有 Local/SFTP/remote exec 路径切到该适配层，保证同一能力只有一个权威实现。
-   - 将 `ServerFs::open_via_ssh`（已封装 `ensure_server` + `open_stdio_stream` + 握手）接入远程窗口流程，并打包内置各目标平台的 server 二进制（Linux/macOS 目前尚未接入构建）。
+   - `Backend` 已有 `Server(ServerFs)` 变体并委托文件读写、搜索、事件与分块传输、Git 读写（§34）；Files/GIT 面板与 diff 尚未整体切到该变体，`app.rs::connect_remote_backend` 仍先建 SFTP `RemoteFs`。
+   - 将 `Backend::connect_server`（内部 `ServerFs::open_via_ssh`：`ensure_server` + `open_stdio_stream` + 握手）接入远程窗口流程，并打包内置各目标平台的 server 二进制（Linux/macOS 目前尚未接入构建）。
+   - `diff_pane.rs` 的 `Backend::Server` 分支暂并走 `load_remote_*`（`remote()` 为 `None` 时返回既有错误文案），需改用 `ServerFs::git_diff`/`git_show` 与现有 patch/commit 文档渲染接入；`server_git.rs` 的协议模型转换尚未接入 app 的 GIT 面板。
    - 服务端事件订阅/unsubscribe 为连接级共享，重连与断线生命周期需统一处理；T7 下载适配尚未接入 T10 的 `resume_download`（`partial` 仅校验长度、不含 etag/mtime）。
 2. **传输与事件收尾**
    - `Client::resume_download` 已完成（§33），可基于 `files.download.status` 的 `size`/`chunk_size` 续传缺失分片，错误保持会话打开；下载适配层后续按需接入续传。传输会话仍仅保存在内存中，服务重启即丢失。
    - 上传/下载进度节流间隔、进度日志配额与生命周期日志配额均已通过 `Core` 构造器与 server CLI 开关可调（§32、§33）；`download.finish` 是否应强制读完范围待定。
    - 评估其他高频 topic（如 `files.changed`）的日志配额/合并策略。
 3. **长操作与 Files 语义**
-   - 搜索与文件名搜索、长 Git 查询改为后台任务，接入可用的服务端取消机制（当前协议 `Cancel` 只取消客户端等待，不中止服务端执行）。
+   - 服务端 `files.search`/`files.find` 已支持协作式取消（读取线程翻转 token，Core 返回 `cancelled`，§34）；长 Git 查询仍同步不可取消，搜索仍在连接线程执行（未后台化，取消前阻塞其他请求/心跳）。
    - `files.delete` 的服务端回收站语义与更细分的错误码（权限、路径、冲突等）。
 4. **Git 深化**
    - `diff`/`log`/`branches` 已切到 gix 主路径并保留系统 Git fallback（§31），filters/LFS pointer/submodule/异常仓库/等时间戳排序等兼容测试与差异修复已完成（§33）；后续扩展到 hooks、真实 LFS 进程与更复杂仓库布局。
@@ -1055,3 +1056,38 @@ Desktop (cobdeck)
 - 搜索/长 Git 查询仍阻塞连接线程，协议 `Cancel` 仅取消客户端等待；服务端取消与后台任务化仍未做。
 - 传输会话仍仅在内存中，服务重启即丢失；`download.finish` 可提前结束部分范围下载；其他高频 topic（如 `files.changed`）的日志配额/合并策略未做。
 - gix 兼容测试尚未覆盖 hooks、真实 LFS 过滤进程与所有异常仓库配置；Git 复杂写操作、push 凭据/超时/进度流仍未建模。
+
+## 34. M1 第二十一阶段落地记录（2026-12-20）
+
+范围：并行交付桌面 `Backend::Server` 变体与全量委托、服务端 Git 协议结果到 `cob_git` 模型转换、`ServerFs` Git 写操作封装与搜索超时对齐、服务端搜索/文件名搜索协作式取消；经集成分支 `integration/m1-wave-3`（提交 `d3c37b7`、`86a4f62`、`504c7b1`、`441fcfb`、`081cfbf`）合入 `develop`。
+
+### 34.1 新增与调整
+
+- **桌面端 `apps/desktop/src/backend.rs` / `app.rs` / `diff_pane.rs`（T11，`feat/desktop-backend-server-variant`）**：
+  - `Backend` 新增 `Server(ServerFs)` 分支：`is_remote()` 对 `Remote`/`Server` 均为 `true`；`remote()` 仍只返回 SFTP `RemoteFs`（`Server` 返回 `None`，注释说明需要 `SshControl`/remote exec 的调用方应区分）；新增 `server() -> Option<&ServerFs>` 访问器与 `Backend::connect_server(control, root, home, version, server_binary, expected_target)`（复用 `ServerFs::open_via_ssh` + `ClientIdentity::default()`）。
+  - 全量委托 `list`、`read_file`、`read_remote_image`（`ServerFs::read_bytes` 的 bytes/etag）、`write_file_encoded`、`stat`、`exists`、`find_names`、`search_content`、`create_file`、`create_dir`、`rename`、`copy`、`delete`；`can_recycle` 返回 `false`、`restore_trash` 返回 `FsError::Unsupported`，与 `Remote` 语义一致。
+  - `app.rs` 搜索任务与 `diff_pane.rs` `load` 的 `Backend` 匹配以 `Backend::Remote(_) | Backend::Server(_)` 合并分支，不复制逻辑、不新增文案。
+  - 测试：`backend.rs` 共 8 个通过（新增 2 个脚本化 duplex 用例：`is_remote`/`remote`/`server`/`can_recycle`/`restore_trash` 语义，以及 `exists` 与 `read_remote_image` 转发及参数/结果转换）。
+- **桌面端 `apps/desktop/src/server_git.rs`（T12，`feat/desktop-server-git-models`）**：
+  - 新增纯转换模块（`main.rs` 声明 `mod server_git`）：`status_from_protocol(GitStatusResult) -> GitStatus`（`operation` 映射 `merge`/`rebase`/`cherry-pick`/`revert`，空串与未知值回退 `None`；`root` 转 `PathBuf`；文件全字段、`ignored`、`error`）、`commits_from_protocol(GitLogResult) -> Vec<GitCommit>`、`commit_detail_from_protocol(GitShowResult) -> CommitDetail`（`truncated` 由调用方先行处理）、`branches_from_protocol(GitBranchesResult) -> Vec<GitBranch>`；复用 `cob_git` 既有模型，不新增平行类型。
+  - 测试：新增 8 个，覆盖全字段映射、非仓库、各 `operation` 取值与未知值、重命名/非 UTF-8/C-quoted 路径透传、commit/branch 保序与 upstream/ahead/behind、show 多行 message/patch。
+- **桌面端 `apps/desktop/src/server_backend.rs`（T13，`feat/desktop-server-adapter-git-writes`）**：
+  - 新增 Git 写 RPC 薄封装：`git_stage`/`git_unstage(paths, all)`、`git_discard(paths, staged)`、`git_commit(message, amend, all, sign_off, no_verify, allow_empty)`、`git_push`、`git_branch_create`/`git_branch_switch(name)`、`git_branch_delete(name, force)`，复用既有 request 通道、协议参数类型与 `FsError` 映射，`idempotency_key` 传 `None`。
+  - `find_names`/`search_content` 将调用方 `timeout` 写入 `options.timeout_ms`（与 Local/SFTP 后端一致），服务端按该预算执行，客户端超时仍返回空结果并标记 `timed_out`。
+  - 测试：模块内共 27 个通过（新增 3 个：stage/unstage/discard、commit/push/分支写操作、写错误映射），保留第一至三切片既有测试。
+- **`crates/cob-server-core` / `apps/server`（T14，`feat/server-search-cancel`）**：
+  - Core 新增 `Core::call_cancellable(method, params, Option<&Cancellation>)`（`call` 等价于 `None`）：仅 `files.search`/`files.find` 将 token 传入 `cob_search::search_cancellable`/`find_files_cancellable`，预取消或遍历中取消返回 `ErrorCode::Cancelled`（即使 walker 已得到结果也以取消优先）；其他方法行为不变。
+  - Server 新增线程安全 `CancelRegistry`（`active: id -> Cancellation`、`early: 提前到达的 id`）：`serve_stdio` 的 stdin 读取线程解码到 `ClientMessage::Cancel { id }` 时立即调用 `cancel(id)` 翻转活动 token 或记录 early，不等待主循环；`Connection::handle_request` 对 `files.search`/`files.find` 先 `register` 再调用 `call_cancellable`，结束后 `finish`；普通请求与 `Cancel` 消息处理后也 `finish` 清理 early，未知/已完成 id 不滞留（`441fcfb` 修正）。
+  - 测试：`cob-server-core` 新增预取消、遍历中取消优先于成功结果、`call_cancellable` 仅对搜索生效等用例（集成者报告 62 passed）；`apps/server/src/lib.rs` 新增 `CancelRegistry` 共享/一次性翻转单测（`cobdeck-server` 共 16+3+2 个通过）；`apps/server/tests/stdio.rs` 新增端到端用例（共 17 个）：握手后连续写入 `files.search`/`files.find` 请求与 `Cancel`，断言返回 `cancelled`、连接继续可用且不取消时仍返回命中。
+
+### 34.2 测试
+
+- 集成门禁（`integration/m1-wave-3 @ 081cfbf`）：`cargo fmt --all -- --check` 通过；`cargo test --workspace` 通过（集成者报告 passed / 0 failed）；`scripts/check-layers.ps1` 通过；release/package 未跑。
+- 切片测试：`cargo test -p cobdeck server_git` 8 passed；`cargo test -p cobdeck server_backend` 27 passed；`cargo test -p cob-server-core` 62 passed；`cargo test -p cobdeck-server` 16+3+2+17 passed。
+
+### 34.3 M1 尚未完成
+
+- `Backend::connect_server` 尚未接入 `app.rs` 远程窗口流程（`connect_remote_backend` 仍建 SFTP `RemoteFs`）；`diff_pane.rs` 的 `Server` 分支暂走 `load_remote_*`，`remote()` 为 `None` 时显示既有“缺少 SFTP 后端”错误，服务端 diff 渲染需后续接入 `ServerFs::git_diff`/`git_show`；`server_git.rs` 与 Git 写封装尚未接入 GIT 面板；桌面端 server 模块仍为 `#[allow(dead_code)]`。
+- 打包内置各目标平台（Linux musl / macOS）server 二进制与远程窗口安装/升级流程仍未做；服务端事件订阅重连生命周期、T7 下载接入 T10 续传仍未做。
+- 服务端取消仅覆盖 `files.search`/`files.find`，长 Git 查询仍同步不可取消；搜索仍在连接线程执行（无后台任务化），返回/取消前阻塞其他请求与心跳；`CancelRegistry` 为每连接实例，取消语义依赖同连接读取线程。
+- 传输会话仍仅在内存中；`files.delete` 服务端回收站语义与细分错误码、Git 复杂写操作、push 凭据/超时/进度流、hooks/真实 LFS 进程兼容测试仍未做。
