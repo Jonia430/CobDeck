@@ -324,6 +324,59 @@ async fn info_and_version_one_shot_modes() {
     assert!(text.contains(env!("CARGO_PKG_VERSION")));
 }
 
+type ServerLines = tokio::io::Lines<BufReader<tokio::process::ChildStdout>>;
+
+fn frame_line(message: &ClientMessage) -> Vec<u8> {
+    let mut bytes = encode(message).unwrap();
+    bytes.push(b'\n');
+    bytes
+}
+
+async fn read_server_message(lines: &mut ServerLines) -> ServerMessage {
+    let line = timeout(Duration::from_secs(10), lines.next_line())
+        .await
+        .expect("server stalled")
+        .expect("stdout read failed")
+        .expect("server closed stdout");
+    decode(line.as_bytes()).expect("invalid server frame")
+}
+
+async fn read_response(
+    lines: &mut ServerLines,
+    id: u64,
+) -> Result<serde_json::Value, cob_server_protocol::ProtocolError> {
+    match read_server_message(lines).await {
+        ServerMessage::Response {
+            id: response_id,
+            result,
+            error,
+        } => {
+            assert_eq!(response_id, id, "unexpected response id");
+            match (result, error) {
+                (Some(value), None) => Ok(value),
+                (None, Some(error)) => Err(error),
+                other => panic!("malformed response: {other:?}"),
+            }
+        }
+        other => panic!("expected response {id}, got {other:?}"),
+    }
+}
+
+fn write_cancel_search_fixture(root: &Path, buckets: usize, files_per_bucket: usize) {
+    for bucket in 0..buckets {
+        let dir = root.join(format!("bucket{bucket:02}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in 0..files_per_bucket {
+            std::fs::write(
+                dir.join(format!("file{file:02}.txt")),
+                "alpha beta gamma delta epsilon\n",
+            )
+            .unwrap();
+        }
+    }
+    std::fs::write(root.join("target.txt"), "needle marker\n").unwrap();
+}
+
 fn run_git(dir: &Path, args: &[&str]) {
     let output = std::process::Command::new("git")
         .arg("-C")
@@ -1624,6 +1677,168 @@ async fn workspace_files_git_and_events_over_stdio() {
 
     connection.client.close().await;
     assert!(wait_exit(&mut connection.child).await.success());
+}
+
+#[tokio::test]
+async fn files_search_and_find_cancellation_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    // Enough files that a full walk is still running when the reader thread
+    // flips the token for the Cancel frame written right after the request.
+    write_cancel_search_fixture(&workspace, 60, 50);
+    let state_dir = dir.path().join(".cobdeck");
+    let mut command = server_command(&state_dir, 60_000);
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+
+    let hello = ClientMessage::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_version: "0.0.0".into(),
+        capabilities: vec![],
+    };
+    stdin.write_all(&frame_line(&hello)).await.unwrap();
+    stdin.flush().await.unwrap();
+    assert!(matches!(
+        read_server_message(&mut lines).await,
+        ServerMessage::Welcome { .. }
+    ));
+
+    let open = ClientMessage::Request {
+        id: 1,
+        method: METHOD_WORKSPACE_OPEN.into(),
+        params: serde_json::to_value(OpenWorkspaceParams {
+            root: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap(),
+    };
+    stdin.write_all(&frame_line(&open)).await.unwrap();
+    stdin.flush().await.unwrap();
+    let info: WorkspaceInfo =
+        serde_json::from_value(read_response(&mut lines, 1).await.unwrap()).unwrap();
+
+    // Request + Cancel back-to-back without waiting for the response.
+    let search = ClientMessage::Request {
+        id: 2,
+        method: METHOD_FILES_SEARCH.into(),
+        params: serde_json::to_value(FilesSearchParams {
+            workspace_id: info.id.clone(),
+            query: "zzz_absent_token".into(),
+            options: SearchOptionsParams::default(),
+        })
+        .unwrap(),
+    };
+    let mut batch = frame_line(&search);
+    batch.extend(frame_line(&ClientMessage::Cancel { id: 2 }));
+    stdin.write_all(&batch).await.unwrap();
+    stdin.flush().await.unwrap();
+    let error = read_response(&mut lines, 2).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+
+    // The connection keeps serving after a cancelled search.
+    let health = ClientMessage::Request {
+        id: 3,
+        method: "health".into(),
+        params: serde_json::json!({}),
+    };
+    stdin.write_all(&frame_line(&health)).await.unwrap();
+    stdin.flush().await.unwrap();
+    let health = read_response(&mut lines, 3).await.unwrap();
+    assert_eq!(health["status"], "ok");
+
+    let echo = ClientMessage::Request {
+        id: 4,
+        method: "echo".into(),
+        params: cob_server_protocol::echo_params(serde_json::json!({"k": 1})),
+    };
+    stdin.write_all(&frame_line(&echo)).await.unwrap();
+    stdin.flush().await.unwrap();
+    let echo = read_response(&mut lines, 4).await.unwrap();
+    assert_eq!(echo["payload"], serde_json::json!({"k": 1}));
+
+    // Cancelling an unknown id has no effect on the connection.
+    stdin
+        .write_all(&frame_line(&ClientMessage::Cancel { id: 777 }))
+        .await
+        .unwrap();
+    let health = ClientMessage::Request {
+        id: 5,
+        method: "health".into(),
+        params: serde_json::json!({}),
+    };
+    stdin.write_all(&frame_line(&health)).await.unwrap();
+    stdin.flush().await.unwrap();
+    let health = read_response(&mut lines, 5).await.unwrap();
+    assert_eq!(health["status"], "ok");
+
+    // An uncancelled search still returns hits.
+    let search = ClientMessage::Request {
+        id: 6,
+        method: METHOD_FILES_SEARCH.into(),
+        params: serde_json::to_value(FilesSearchParams {
+            workspace_id: info.id.clone(),
+            query: "needle marker".into(),
+            options: SearchOptionsParams::default(),
+        })
+        .unwrap(),
+    };
+    stdin.write_all(&frame_line(&search)).await.unwrap();
+    stdin.flush().await.unwrap();
+    let search: FilesSearchResult =
+        serde_json::from_value(read_response(&mut lines, 6).await.unwrap()).unwrap();
+    assert!(search.hits.iter().any(|hit| hit.path == "target.txt"));
+
+    // files.find behaves the same way.
+    let find = ClientMessage::Request {
+        id: 7,
+        method: METHOD_FILES_FIND.into(),
+        params: serde_json::to_value(FilesFindParams {
+            workspace_id: info.id.clone(),
+            query: "zzz_absent_token".into(),
+            options: SearchOptionsParams::default(),
+        })
+        .unwrap(),
+    };
+    let mut batch = frame_line(&find);
+    batch.extend(frame_line(&ClientMessage::Cancel { id: 7 }));
+    stdin.write_all(&batch).await.unwrap();
+    stdin.flush().await.unwrap();
+    let error = read_response(&mut lines, 7).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+
+    let find = ClientMessage::Request {
+        id: 8,
+        method: METHOD_FILES_FIND.into(),
+        params: serde_json::to_value(FilesFindParams {
+            workspace_id: info.id.clone(),
+            query: "target".into(),
+            options: SearchOptionsParams::default(),
+        })
+        .unwrap(),
+    };
+    stdin.write_all(&frame_line(&find)).await.unwrap();
+    stdin.flush().await.unwrap();
+    let find: FilesFindResult =
+        serde_json::from_value(read_response(&mut lines, 8).await.unwrap()).unwrap();
+    assert!(find.hits.iter().any(|hit| hit.path == "target.txt"));
+
+    stdin
+        .write_all(&frame_line(&ClientMessage::Goodbye))
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    assert_eq!(
+        read_server_message(&mut lines).await,
+        ServerMessage::Goodbye
+    );
+    drop(stdin);
+    let status = wait_exit(&mut child).await;
+    assert!(status.success());
 }
 
 #[tokio::test]

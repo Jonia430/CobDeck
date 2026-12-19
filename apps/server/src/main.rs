@@ -31,7 +31,7 @@ use cob_server_protocol::{
     ServerMessage, decode, read_frame, write_message,
 };
 use cobdeck_server::state::{LockError, ServerLock, StateLayout};
-use cobdeck_server::{Connection, Progress, ServerConfig};
+use cobdeck_server::{CancelRegistry, Connection, Progress, ServerConfig};
 
 const USAGE: &str = "\
 cobdeck-server — remote workspace server for CobDeck
@@ -207,7 +207,10 @@ fn main() -> ExitCode {
 }
 
 enum Input {
-    Frame(Result<Option<Vec<u8>>, FrameError>),
+    Message(ClientMessage),
+    DecodeError(ProtocolError),
+    FrameError(FrameError),
+    Eof,
     Wake,
 }
 
@@ -263,15 +266,49 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     connection.set_event_wake(move || {
         let _ = wake_input.try_send(Input::Wake);
     });
+    // The reader thread decodes frames so a `Cancel` flips its token as soon
+    // as the bytes arrive, even while the main loop is blocked inside a
+    // synchronous search. Everything else is forwarded to the main loop.
+    //
+    // Limits of this transport:
+    // - Only `files.search` and `files.find` are cancellable; long Git queries
+    //   still run synchronously on the main loop and ignore `Cancel`.
+    // - Searches still run on the connection thread; cancellation works only
+    //   because the reader thread flips the token while the loop is busy.
+    // - While a search runs, the main loop does not answer other requests,
+    //   pongs or heartbeat ticks until the walk returns.
+    let cancel_registry = CancelRegistry::new();
+    connection.set_cancel_registry(cancel_registry.clone());
+    let reader_registry = cancel_registry;
     let frame_tx: SyncSender<Input> = input_tx;
     std::thread::spawn(move || {
         let stdin = io::stdin();
         let mut reader = io::BufReader::new(stdin.lock());
         loop {
-            let item = read_frame(&mut reader);
-            let finished = !matches!(item, Ok(Some(_)));
-            if frame_tx.send(Input::Frame(item)).is_err() || finished {
-                break;
+            match read_frame(&mut reader) {
+                Ok(Some(frame)) => match decode::<ClientMessage>(&frame) {
+                    Ok(message) => {
+                        if let ClientMessage::Cancel { id } = &message {
+                            reader_registry.cancel(*id);
+                        }
+                        if frame_tx.send(Input::Message(message)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        if frame_tx.send(Input::DecodeError(error)).is_err() {
+                            break;
+                        }
+                    }
+                },
+                Ok(None) => {
+                    let _ = frame_tx.send(Input::Eof);
+                    break;
+                }
+                Err(error) => {
+                    let _ = frame_tx.send(Input::FrameError(error));
+                    break;
+                }
             }
         }
     });
@@ -279,14 +316,7 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let wait = connection.next_tick_in(Instant::now());
         match input_rx.recv_timeout(wait) {
-            Ok(Input::Frame(Ok(Some(frame)))) => {
-                let message = match decode::<ClientMessage>(&frame) {
-                    Ok(message) => message,
-                    Err(error) => {
-                        write_message(&mut out, &ServerMessage::Error { error })?;
-                        continue;
-                    }
-                };
+            Ok(Input::Message(message)) => {
                 if connection.on_message(message, &mut out)? == Progress::Close {
                     break;
                 }
@@ -294,8 +324,11 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 }
             }
-            Ok(Input::Frame(Ok(None))) => break,
-            Ok(Input::Frame(Err(FrameError::TooLarge { limit }))) => {
+            Ok(Input::DecodeError(error)) => {
+                write_message(&mut out, &ServerMessage::Error { error })?;
+            }
+            Ok(Input::Eof) => break,
+            Ok(Input::FrameError(FrameError::TooLarge { limit })) => {
                 let _ = write_message(
                     &mut out,
                     &ServerMessage::Error {
@@ -307,7 +340,7 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 );
                 break;
             }
-            Ok(Input::Frame(Err(error))) => return Err(Box::new(error)),
+            Ok(Input::FrameError(error)) => return Err(Box::new(error)),
             Ok(Input::Wake) => {
                 if connection.poll_events(&mut out)? == Progress::Close {
                     break;

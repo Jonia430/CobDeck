@@ -42,6 +42,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::error::CoreError;
+use crate::search::CancelSignal;
 use crate::{files, git, search, transfer};
 
 /// Maximum number of events retained per workspace for `events.since`.
@@ -565,10 +566,37 @@ impl Core {
     /// that carry an `idempotency_key` replay the cached successful result for
     /// a repeated key with identical parameters.
     pub fn call(&self, method: &str, params: &Value) -> Result<Value, ProtocolError> {
+        self.call_with_cancel(method, params, None)
+    }
+
+    /// [`Core::call`] with cooperative cancellation for the walkers behind
+    /// `files.search` and `files.find`.
+    ///
+    /// `cancel` is a shared slot `(cancelled, callback)`: when `cancelled` is
+    /// already true the search fails with `ErrorCode::Cancelled` before
+    /// walking, and while the walk runs the slot holds a callback that flips
+    /// the walker's token when invoked from another thread. Every other
+    /// method ignores `cancel` and behaves exactly like [`Core::call`]. Git
+    /// queries stay synchronous and uncancellable.
+    pub fn call_cancellable(
+        &self,
+        method: &str,
+        params: &Value,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<Value, ProtocolError> {
+        self.call_with_cancel(method, params, cancel)
+    }
+
+    fn call_with_cancel(
+        &self,
+        method: &str,
+        params: &Value,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<Value, ProtocolError> {
         if let Some(key) = idempotency_key(method, params)? {
-            return self.call_idempotent(method, params, &key);
+            return self.call_idempotent(method, params, &key, cancel);
         }
-        self.dispatch(method, params)
+        self.dispatch(method, params, cancel)
     }
 
     fn call_idempotent(
@@ -576,6 +604,7 @@ impl Core {
         method: &str,
         params: &Value,
         key: &str,
+        cancel: Option<&CancelSignal>,
     ) -> Result<Value, ProtocolError> {
         let fingerprint = request_fingerprint(params);
         // Hold the cache lock across the operation so two connections retrying
@@ -597,7 +626,7 @@ impl Core {
             }
             return Ok(entry.result.clone());
         }
-        let result = self.dispatch(method, params)?;
+        let result = self.dispatch(method, params, cancel)?;
         cache.entries.push_back(IdempotencyEntry {
             method: method.to_string(),
             key: key.to_string(),
@@ -610,7 +639,12 @@ impl Core {
         Ok(result)
     }
 
-    fn dispatch(&self, method: &str, params: &Value) -> Result<Value, ProtocolError> {
+    fn dispatch(
+        &self,
+        method: &str,
+        params: &Value,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<Value, ProtocolError> {
         match method {
             METHOD_WORKSPACE_OPEN => {
                 let params: OpenWorkspaceParams = parse_params(params)?;
@@ -713,7 +747,7 @@ impl Core {
                 let params: FilesSearchParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
-                    search::search(&workspace.id, &workspace.root, params)
+                    search::search(&workspace.id, &workspace.root, params, cancel)
                 })?;
                 to_value(&result)
             }
@@ -721,7 +755,7 @@ impl Core {
                 let params: FilesFindParams = parse_params(params)?;
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
-                    search::find(&workspace.id, &workspace.root, params)
+                    search::find(&workspace.id, &workspace.root, params, cancel)
                 })?;
                 to_value(&result)
             }
@@ -4640,6 +4674,67 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(bad_key.code, ErrorCode::InvalidParams);
+    }
+
+    #[test]
+    fn call_cancellable_cancels_search_and_find_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hit.txt"), "needle\n").unwrap();
+        let core = Core::new();
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+
+        let search_params = serde_json::json!({"workspace_id": info.id, "query": "needle"});
+        let find_params = serde_json::json!({"workspace_id": info.id, "query": "hit"});
+        let cancelled = CancelSignal::new((true, None));
+        assert_eq!(
+            core.call_cancellable(METHOD_FILES_SEARCH, &search_params, Some(&cancelled))
+                .unwrap_err()
+                .code,
+            ErrorCode::Cancelled
+        );
+        assert_eq!(
+            core.call_cancellable(METHOD_FILES_FIND, &find_params, Some(&cancelled))
+                .unwrap_err()
+                .code,
+            ErrorCode::Cancelled
+        );
+
+        // An uncancelled call returns the same result as Core::call.
+        let live = CancelSignal::new((false, None));
+        let via_call = core.call(METHOD_FILES_SEARCH, &search_params).unwrap();
+        let via_cancellable = core
+            .call_cancellable(METHOD_FILES_SEARCH, &search_params, Some(&live))
+            .unwrap();
+        let expected: cob_server_protocol::FilesSearchResult =
+            serde_json::from_value(via_call).unwrap();
+        let result: cob_server_protocol::FilesSearchResult =
+            serde_json::from_value(via_cancellable).unwrap();
+        assert_eq!(result.hits, expected.hits);
+        assert_eq!(result.truncated, expected.truncated);
+        assert_eq!(result.timed_out, expected.timed_out);
+        assert_eq!(result.files_scanned, expected.files_scanned);
+        assert_eq!(result.files_skipped, expected.files_skipped);
+        assert!(result.hits.iter().any(|hit| hit.path == "hit.txt"));
+        let found: cob_server_protocol::FilesFindResult = serde_json::from_value(
+            core.call_cancellable(METHOD_FILES_FIND, &find_params, Some(&live))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(found.hits.iter().any(|hit| hit.path == "hit.txt"));
+
+        // Other methods ignore a cancelled signal.
+        let listed = core
+            .call_cancellable(
+                METHOD_WORKSPACE_LIST,
+                &serde_json::json!({}),
+                Some(&cancelled),
+            )
+            .unwrap();
+        assert_eq!(
+            listed,
+            core.call(METHOD_WORKSPACE_LIST, &serde_json::json!({}))
+                .unwrap()
+        );
     }
 
     #[test]

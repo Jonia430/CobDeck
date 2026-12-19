@@ -8,7 +8,7 @@ pub mod state;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cob_server_core::{Core, EventDrain, EventStream, LaggedEvents};
@@ -16,9 +16,10 @@ use cob_server_protocol::{
     CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH,
     CAPABILITY_SEARCH, CAPABILITY_WORKSPACE, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS,
     ErrorCode, EventsLaggedPayload, HealthResult, METHOD_EVENTS_SUBSCRIBE,
-    METHOD_EVENTS_UNSUBSCRIBE, PROTOCOL_VERSION, PlatformInfo, ProtocolError, ServerInfo,
-    ServerMessage, SubscribeEventsParams, SubscribeEventsResult, TOPIC_EVENTS_LAGGED,
-    UnsubscribeEventsParams, UnsubscribeEventsResult, decode, echo_payload, write_message,
+    METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_FIND, METHOD_FILES_SEARCH, PROTOCOL_VERSION,
+    PlatformInfo, ProtocolError, ServerInfo, ServerMessage, SubscribeEventsParams,
+    SubscribeEventsResult, TOPIC_EVENTS_LAGGED, UnsubscribeEventsParams, UnsubscribeEventsResult,
+    decode, echo_payload, write_message,
 };
 
 /// How many heartbeat intervals may pass without a pong before the server
@@ -141,6 +142,107 @@ impl TopicFilter {
     }
 }
 
+/// Shared cancellation slot understood by `cob_server_core`: a flag and an
+/// optional callback installed while a cancellable search runs.
+type CancelSlot = (bool, Option<Box<dyn FnOnce() + Send>>);
+
+/// Cooperative cancellation token for one in-flight search request.
+#[derive(Clone, Default)]
+struct Cancellation(Arc<Mutex<CancelSlot>>);
+
+impl Cancellation {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn signal(&self) -> &Mutex<CancelSlot> {
+        &self.0
+    }
+
+    /// Mark the token cancelled and wake any search waiting on it.
+    fn cancel(&self) {
+        let callback = {
+            let mut state = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.0 = true;
+            state.1.take()
+        };
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+}
+
+/// Thread-safe cancellation table shared between a connection and its
+/// transport reader.
+///
+/// In-flight `files.search` and `files.find` requests register a token by
+/// request id. A `Cancel` message decoded on the reader thread flips that
+/// token immediately instead of waiting for the connection loop to finish
+/// the synchronous search. Cancels for ids that have not registered yet are
+/// remembered and applied when the request reaches the loop; cancels for
+/// unknown or already finished ids have no effect on the connection.
+#[derive(Clone, Default)]
+pub struct CancelRegistry {
+    inner: Arc<Mutex<CancelRegistryState>>,
+}
+
+#[derive(Default)]
+struct CancelRegistryState {
+    active: HashMap<u64, Cancellation>,
+    early: HashSet<u64>,
+}
+
+impl CancelRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Request cancellation of request `id`. Safe to call from any thread.
+    pub fn cancel(&self, id: u64) {
+        let token = {
+            let mut state = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match state.active.get(&id) {
+                Some(token) => Some(token.clone()),
+                None => {
+                    state.early.insert(id);
+                    None
+                }
+            }
+        };
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    fn register(&self, id: u64) -> Cancellation {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let token = Cancellation::new();
+        if state.early.remove(&id) {
+            token.cancel();
+        }
+        state.active.insert(id, token.clone());
+        token
+    }
+
+    fn finish(&self, id: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active.remove(&id);
+        state.early.remove(&id);
+    }
+}
+
 /// State machine for one client connection.
 pub struct Connection {
     config: ServerConfig,
@@ -148,6 +250,7 @@ pub struct Connection {
     subscriptions: HashMap<String, TopicFilter>,
     events_rx: Option<EventStream>,
     event_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    cancel_registry: CancelRegistry,
     started: Instant,
     handshaked: bool,
     awaiting_pong: Option<u64>,
@@ -171,6 +274,7 @@ impl Connection {
             subscriptions: HashMap::new(),
             events_rx: None,
             event_wake: None,
+            cancel_registry: CancelRegistry::new(),
             started: now,
             handshaked: false,
             awaiting_pong: None,
@@ -190,6 +294,14 @@ impl Connection {
     /// to wake a loop blocked on input instead of polling.
     pub fn set_event_wake(&mut self, wake: impl Fn() + Send + Sync + 'static) {
         self.event_wake = Some(Arc::new(wake));
+    }
+
+    /// Share the cancellation table that connects a transport reader to this
+    /// connection. The reader calls [`CancelRegistry::cancel`] as soon as it
+    /// decodes `Cancel` so an in-flight search can stop while the connection
+    /// loop is still blocked in it.
+    pub fn set_cancel_registry(&mut self, registry: CancelRegistry) {
+        self.cancel_registry = registry;
     }
 
     /// Write any pending events for subscribed workspaces and topics.
@@ -282,8 +394,11 @@ impl Connection {
                         "send hello first",
                     );
                 }
-                // RPCs are processed synchronously on the connection thread, so
-                // a cancel can only arrive after its response was written.
+                // The transport reader already flipped the token (if any)
+                // when it decoded this message; the connection loop only
+                // enforces the handshake rule here. RPCs still execute
+                // synchronously on the connection thread, so a cancel that
+                // arrives after the response is written is a no-op.
                 Ok(Progress::Continue)
             }
             ClientMessage::Ping { id } => {
@@ -428,6 +543,20 @@ impl Connection {
             },
             METHOD_EVENTS_SUBSCRIBE => self.subscribe_events(id, params),
             METHOD_EVENTS_UNSUBSCRIBE => self.unsubscribe_events(id, params),
+            other if other == METHOD_FILES_SEARCH || other == METHOD_FILES_FIND => {
+                // Register before calling so a cancel already seen by the
+                // reader thread is observed as pre-cancelled; the call runs
+                // on this thread while the reader flips the token.
+                let token = self.cancel_registry.register(id);
+                let result = self
+                    .core
+                    .call_cancellable(other, params, Some(token.signal()));
+                self.cancel_registry.finish(id);
+                match result {
+                    Ok(value) => ServerMessage::response_ok(id, value),
+                    Err(error) => ServerMessage::response_err(id, error),
+                }
+            }
             other => match self.core.call(other, params) {
                 Ok(value) => ServerMessage::response_ok(id, value),
                 Err(error) => ServerMessage::response_err(id, error),
@@ -1150,6 +1279,96 @@ mod tests {
             }
             other => panic!("expected unsubscribe response, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn files_search_and_find_use_shared_cancel_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hit.txt"), "needle\n").unwrap();
+        let core = Arc::new(Core::new());
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let registry = CancelRegistry::new();
+        let mut connection = Connection::with_core(config(), core);
+        connection.set_cancel_registry(registry.clone());
+        let mut out = Vec::new();
+        connection.on_message(hello(), &mut out).unwrap();
+
+        // A cancel recorded before the request registers stops the walk.
+        registry.cancel(7);
+        connection
+            .on_message(
+                ClientMessage::Request {
+                    id: 7,
+                    method: METHOD_FILES_SEARCH.into(),
+                    params: json!({"workspace_id": info.id, "query": "needle"}),
+                },
+                &mut out,
+            )
+            .unwrap();
+        // Cancelling an unknown id does not disturb the connection.
+        registry.cancel(404);
+        connection
+            .on_message(
+                ClientMessage::Request {
+                    id: 8,
+                    method: "health".into(),
+                    params: json!({}),
+                },
+                &mut out,
+            )
+            .unwrap();
+        connection
+            .on_message(
+                ClientMessage::Request {
+                    id: 9,
+                    method: METHOD_FILES_FIND.into(),
+                    params: json!({"workspace_id": info.id, "query": "hit"}),
+                },
+                &mut out,
+            )
+            .unwrap();
+        let replies = messages(&out);
+        match &replies[1] {
+            ServerMessage::Response {
+                id: 7,
+                result: None,
+                error: Some(error),
+            } => assert_eq!(error.code, ErrorCode::Cancelled),
+            other => panic!("expected cancelled error, got {other:?}"),
+        }
+        assert!(matches!(
+            &replies[2],
+            ServerMessage::Response {
+                id: 8,
+                error: None,
+                ..
+            }
+        ));
+        match &replies[3] {
+            ServerMessage::Response {
+                id: 9,
+                result: Some(value),
+                error: None,
+            } => {
+                let result: cob_server_protocol::FilesFindResult =
+                    serde_json::from_value(value.clone()).unwrap();
+                assert!(result.hits.iter().any(|hit| hit.path == "hit.txt"));
+            }
+            other => panic!("expected find response, got {other:?}"),
+        }
+        assert!(registry.inner.lock().unwrap().active.is_empty());
+    }
+
+    #[test]
+    fn cancel_registry_flips_an_active_token_once() {
+        let registry = CancelRegistry::new();
+        let token = registry.register(5);
+        registry.cancel(5);
+        assert!(token.signal().lock().unwrap().0);
+        // A second cancel for the same id is a no-op while it stays active.
+        registry.cancel(5);
+        registry.finish(5);
+        assert!(registry.inner.lock().unwrap().active.is_empty());
     }
 
     #[test]
