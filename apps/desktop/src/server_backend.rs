@@ -13,7 +13,14 @@
 //! `files.find` synchronously without observing protocol `Cancel`. A cancelled
 //! search therefore stops waiting immediately, but the server-side walk keeps
 //! running until it finishes or its own `timeout_ms` expires; its late reply
-//! is discarded.
+//! is discarded. The desktop `timeout` argument is written into
+//! `options.timeout_ms` before the request, matching the local and SFTP
+//! backends.
+//!
+//! Git write wrappers send the existing `git.*` mutation RPCs through the
+//! same request/error channel. They always send `idempotency_key: None` (the
+//! field is omitted on the wire), so the server cannot replay a cached result
+//! for a retried mutation.
 //!
 //! Chunked uploads and downloads report `(done, total)` byte progress and
 //! honor a cooperative [`Cancellation`] between chunks and while a chunk
@@ -35,6 +42,7 @@ use cob_fs::{
     FileContent as FsFileContent, FindHit, FsError, LineEnding as FsLineEnding, Listing,
     TextEncoding as FsTextEncoding, WriteResult,
 };
+use cob_git::CommitOptions;
 use cob_search::SearchOptions;
 use cob_search::plan::RemoteContentHit;
 use cob_server_bootstrap::{
@@ -47,16 +55,20 @@ use cob_server_protocol::{
     EventsSinceParams, EventsSinceResult, FileBytes as ProtocolFileBytes,
     FileContent as ProtocolFileContent, FileEntry as ProtocolFileEntry, FileFindHit, FileKind,
     FileListing, FilePathParams, FileSearchHit, FileWriteResult, FilesFindParams, FilesFindResult,
-    FilesSearchParams, FilesSearchResult, GitBranchesParams, GitBranchesResult, GitDiffParams,
-    GitDiffResult, GitLogParams, GitLogResult, GitShowParams, GitShowResult, GitStatusParams,
-    GitStatusResult, LineEnding as ProtocolLineEnding, ListFilesParams, METHOD_EVENTS_SINCE,
-    METHOD_FILES_COPY, METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_FIND,
-    METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME,
-    METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCHES,
-    METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_SHOW, METHOD_GIT_STATUS, METHOD_WORKSPACE_OPEN,
-    OpenWorkspaceParams, OperationResult, ProtocolError, SearchOptionsParams,
-    TextEncoding as ProtocolTextEncoding, TransferFileParams, UnsubscribeEventsResult,
-    UploadBeginParams, WorkspaceInfo, WriteFileParams, decode_file_bytes,
+    FilesSearchParams, FilesSearchResult, GitBranchDeleteParams, GitBranchParams,
+    GitBranchesParams, GitBranchesResult, GitCommitParams, GitCommitResult, GitDiffParams,
+    GitDiffResult, GitDiscardParams, GitLogParams, GitLogResult, GitPathsParams, GitPushParams,
+    GitShowParams, GitShowResult, GitStatusParams, GitStatusResult,
+    LineEnding as ProtocolLineEnding, ListFilesParams, METHOD_EVENTS_SINCE, METHOD_FILES_COPY,
+    METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_FIND, METHOD_FILES_LIST,
+    METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_SEARCH,
+    METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE,
+    METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
+    METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE,
+    METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams,
+    OperationResult, ProtocolError, SearchOptionsParams, TextEncoding as ProtocolTextEncoding,
+    TransferFileParams, UnsubscribeEventsResult, UploadBeginParams, WorkspaceInfo, WriteFileParams,
+    decode_file_bytes,
 };
 use cob_ssh::SshControl;
 use serde::Serialize;
@@ -378,10 +390,14 @@ impl ServerFs {
             if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
                 return Ok(NameSearchResult::default());
             }
+            let mut options = search_options_to_protocol(options);
+            // Match the local/SFTP backends: the desktop deadline is also the
+            // server-side search budget in `options.timeout_ms`.
+            options.timeout_ms = timeout_millis(timeout);
             let params = FilesFindParams {
                 workspace_id: backend.workspace.id.clone(),
                 query: query.clone(),
-                options: search_options_to_protocol(options),
+                options,
             };
             let request = request_typed_with_timeout::<_, FilesFindResult>(
                 &backend.client,
@@ -421,10 +437,14 @@ impl ServerFs {
             if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
                 return Ok(RemoteContentResult::default());
             }
+            let mut options = search_options_to_protocol(options);
+            // Match the local/SFTP backends: the desktop deadline is also the
+            // server-side search budget in `options.timeout_ms`.
+            options.timeout_ms = timeout_millis(timeout);
             let params = FilesSearchParams {
                 workspace_id: backend.workspace.id.clone(),
                 query: query.clone(),
-                options: search_options_to_protocol(options),
+                options,
             };
             let request = request_typed_with_timeout::<_, FilesSearchResult>(
                 &backend.client,
@@ -529,6 +549,165 @@ impl ServerFs {
                     &backend.workspace.root,
                 )
                 .await
+        })
+    }
+
+    /// `git.stage` for `paths`, or every change when `all` is set.
+    ///
+    /// Sends no idempotency key (`idempotency_key: None`, omitted on the wire).
+    pub(crate) fn git_stage(&self, paths: Vec<String>, all: bool) -> FsReply<()> {
+        let backend = self.clone();
+        pending(async move {
+            let params = GitPathsParams {
+                workspace_id: backend.workspace.id.clone(),
+                paths,
+                all,
+                idempotency_key: None,
+            };
+            let result: OperationResult = backend
+                .request(METHOD_GIT_STAGE, &params, &backend.workspace.root)
+                .await?;
+            ensure_operation(result, "stage")
+        })
+    }
+
+    /// `git.unstage` for `paths`, or every staged change when `all` is set.
+    ///
+    /// Sends no idempotency key (`idempotency_key: None`, omitted on the wire).
+    pub(crate) fn git_unstage(&self, paths: Vec<String>, all: bool) -> FsReply<()> {
+        let backend = self.clone();
+        pending(async move {
+            let params = GitPathsParams {
+                workspace_id: backend.workspace.id.clone(),
+                paths,
+                all,
+                idempotency_key: None,
+            };
+            let result: OperationResult = backend
+                .request(METHOD_GIT_UNSTAGE, &params, &backend.workspace.root)
+                .await?;
+            ensure_operation(result, "unstage")
+        })
+    }
+
+    /// `git.discard` for `paths`; `staged` also resets the index copy.
+    ///
+    /// Sends no idempotency key (`idempotency_key: None`, omitted on the wire).
+    pub(crate) fn git_discard(&self, paths: Vec<String>, staged: bool) -> FsReply<()> {
+        let backend = self.clone();
+        pending(async move {
+            let params = GitDiscardParams {
+                workspace_id: backend.workspace.id.clone(),
+                paths,
+                staged,
+                idempotency_key: None,
+            };
+            let result: OperationResult = backend
+                .request(METHOD_GIT_DISCARD, &params, &backend.workspace.root)
+                .await?;
+            ensure_operation(result, "discard")
+        })
+    }
+
+    /// `git.commit` with `message` and the shared commit flags.
+    ///
+    /// Sends no idempotency key (`idempotency_key: None`, omitted on the wire).
+    pub(crate) fn git_commit(
+        &self,
+        message: &str,
+        options: CommitOptions,
+    ) -> FsReply<GitCommitResult> {
+        let backend = self.clone();
+        let message = message.to_string();
+        pending(async move {
+            let params = GitCommitParams {
+                workspace_id: backend.workspace.id.clone(),
+                message,
+                amend: options.amend,
+                all: options.all,
+                sign_off: options.sign_off,
+                no_verify: options.no_verify,
+                allow_empty: options.allow_empty,
+                idempotency_key: None,
+            };
+            backend
+                .request(METHOD_GIT_COMMIT, &params, &backend.workspace.root)
+                .await
+        })
+    }
+
+    /// `git.push` for the bound workspace.
+    ///
+    /// Sends no idempotency key (`idempotency_key: None`, omitted on the wire).
+    pub(crate) fn git_push(&self) -> FsReply<()> {
+        let backend = self.clone();
+        pending(async move {
+            let params = GitPushParams {
+                workspace_id: backend.workspace.id.clone(),
+                idempotency_key: None,
+            };
+            let result: OperationResult = backend
+                .request(METHOD_GIT_PUSH, &params, &backend.workspace.root)
+                .await?;
+            ensure_operation(result, "push")
+        })
+    }
+
+    /// `git.branch.create` for `name` (creates and checks out the branch).
+    ///
+    /// Sends no idempotency key (`idempotency_key: None`, omitted on the wire).
+    pub(crate) fn git_branch_create(&self, name: &str) -> FsReply<()> {
+        let backend = self.clone();
+        let name = name.to_string();
+        pending(async move {
+            let params = GitBranchParams {
+                workspace_id: backend.workspace.id.clone(),
+                name,
+                idempotency_key: None,
+            };
+            let result: OperationResult = backend
+                .request(METHOD_GIT_BRANCH_CREATE, &params, &backend.workspace.root)
+                .await?;
+            ensure_operation(result, "branch create")
+        })
+    }
+
+    /// `git.branch.switch` to `name`.
+    ///
+    /// Sends no idempotency key (`idempotency_key: None`, omitted on the wire).
+    pub(crate) fn git_branch_switch(&self, name: &str) -> FsReply<()> {
+        let backend = self.clone();
+        let name = name.to_string();
+        pending(async move {
+            let params = GitBranchParams {
+                workspace_id: backend.workspace.id.clone(),
+                name,
+                idempotency_key: None,
+            };
+            let result: OperationResult = backend
+                .request(METHOD_GIT_BRANCH_SWITCH, &params, &backend.workspace.root)
+                .await?;
+            ensure_operation(result, "branch switch")
+        })
+    }
+
+    /// `git.branch.delete` for `name`; `force` allows deleting unmerged branches.
+    ///
+    /// Sends no idempotency key (`idempotency_key: None`, omitted on the wire).
+    pub(crate) fn git_branch_delete(&self, name: &str, force: bool) -> FsReply<()> {
+        let backend = self.clone();
+        let name = name.to_string();
+        pending(async move {
+            let params = GitBranchDeleteParams {
+                workspace_id: backend.workspace.id.clone(),
+                name,
+                force,
+                idempotency_key: None,
+            };
+            let result: OperationResult = backend
+                .request(METHOD_GIT_BRANCH_DELETE, &params, &backend.workspace.root)
+                .await?;
+            ensure_operation(result, "branch delete")
         })
     }
 
@@ -1010,6 +1189,10 @@ async fn wait_for_request<F: std::future::Future>(
             }
         }
     }
+}
+
+fn timeout_millis(timeout: Duration) -> u64 {
+    u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn search_options_to_protocol(options: SearchOptions) -> SearchOptionsParams {
@@ -2088,6 +2271,47 @@ mod tests {
                     ],
                 })
             }
+            METHOD_GIT_STAGE => {
+                let params: GitPathsParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.workspace_id, WORKSPACE_ID);
+                if params.paths == ["reject"] {
+                    return to_value(OperationResult { ok: false });
+                }
+                to_value(OperationResult::ok())
+            }
+            METHOD_GIT_UNSTAGE => {
+                let params: GitPathsParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.workspace_id, WORKSPACE_ID);
+                to_value(OperationResult::ok())
+            }
+            METHOD_GIT_DISCARD => {
+                let params: GitDiscardParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.workspace_id, WORKSPACE_ID);
+                to_value(OperationResult::ok())
+            }
+            METHOD_GIT_COMMIT => {
+                let params: GitCommitParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.workspace_id, WORKSPACE_ID);
+                to_value(GitCommitResult {
+                    workspace_id: params.workspace_id,
+                    hash: "def5678".into(),
+                })
+            }
+            METHOD_GIT_PUSH => {
+                let params: GitPushParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.workspace_id, WORKSPACE_ID);
+                to_value(OperationResult::ok())
+            }
+            METHOD_GIT_BRANCH_CREATE | METHOD_GIT_BRANCH_SWITCH => {
+                let params: GitBranchParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.workspace_id, WORKSPACE_ID);
+                to_value(OperationResult::ok())
+            }
+            METHOD_GIT_BRANCH_DELETE => {
+                let params: GitBranchDeleteParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.workspace_id, WORKSPACE_ID);
+                to_value(OperationResult::ok())
+            }
             _ => Err(ProtocolError::new(
                 ErrorCode::UnknownMethod,
                 format!("unknown method {method}"),
@@ -2972,7 +3196,9 @@ mod tests {
             smart_case: true,
             hidden: true,
             limit: 7,
-            timeout_ms: 1234,
+            // The explicit desktop timeout (5s in these tests) replaces the
+            // caller's `SearchOptions::timeout_ms` (1234), like Local/Remote.
+            timeout_ms: 5_000,
             max_files: 55,
             exclude: vec!["dist/**".into()],
             include: vec!["*.rs".into()],
@@ -3013,6 +3239,7 @@ mod tests {
         assert_eq!(params.workspace_id, WORKSPACE_ID);
         assert_eq!(params.query, "main");
         assert_eq!(params.options, expected_search_options());
+        assert_eq!(params.options.timeout_ms, 5_000);
     }
 
     #[tokio::test]
@@ -3049,6 +3276,7 @@ mod tests {
         assert_eq!(params.workspace_id, WORKSPACE_ID);
         assert_eq!(params.query, "needle");
         assert_eq!(params.options, expected_search_options());
+        assert_eq!(params.options.timeout_ms, 5_000);
     }
 
     #[tokio::test]
@@ -3188,6 +3416,12 @@ mod tests {
         assert!(timed_out.files.is_empty());
         assert!(timed_out.timed_out);
         assert!(!timed_out.truncated);
+        let slow: Vec<FilesSearchParams> = params_for(&requests, METHOD_FILES_SEARCH);
+        assert_eq!(slow.len(), 1);
+        assert_eq!(slow[0].query, "slow");
+        // SearchOptions::default() has timeout_ms 2000; the explicit 20ms
+        // desktop timeout replaces it on the wire.
+        assert_eq!(slow[0].options.timeout_ms, 20);
 
         let token = Cancellation::new();
         let canceller = token.clone();
@@ -3346,6 +3580,260 @@ mod tests {
         assert!(matches!(show, FsError::Io(message) if message == "permission denied"));
         let branches = fs.git_branches().resolve().await.unwrap_err();
         assert!(matches!(branches, FsError::Io(message) if message == "boom"));
+    }
+
+    #[tokio::test]
+    async fn git_stage_unstage_and_discard_round_trip() {
+        let (fs, requests, _server) = open_test_fs().await;
+
+        fs.git_stage(vec!["src/a.rs".into(), "src/b.rs".into()], false)
+            .resolve()
+            .await
+            .unwrap();
+        fs.git_stage(Vec::new(), true).resolve().await.unwrap();
+        fs.git_unstage(vec!["src/a.rs".into()], false)
+            .resolve()
+            .await
+            .unwrap();
+        fs.git_unstage(Vec::new(), true).resolve().await.unwrap();
+        fs.git_discard(vec!["src/a.rs".into()], false)
+            .resolve()
+            .await
+            .unwrap();
+        fs.git_discard(vec!["src/a.rs".into(), "src/b.rs".into()], true)
+            .resolve()
+            .await
+            .unwrap();
+
+        assert_eq!(method_count(&requests, "git.stage"), 2);
+        assert_eq!(method_count(&requests, "git.unstage"), 2);
+        assert_eq!(method_count(&requests, "git.discard"), 2);
+
+        let stages: Vec<GitPathsParams> = params_for(&requests, "git.stage");
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0].workspace_id, WORKSPACE_ID);
+        assert_eq!(stages[0].paths, vec!["src/a.rs", "src/b.rs"]);
+        assert!(!stages[0].all);
+        assert_eq!(stages[0].idempotency_key, None);
+        assert!(stages[1].paths.is_empty());
+        assert!(stages[1].all);
+        let raw_stage = last_params(&requests, METHOD_GIT_STAGE);
+        assert_eq!(raw_stage["paths"], serde_json::json!([]));
+        assert_eq!(raw_stage["all"], serde_json::json!(true));
+        assert!(raw_stage.get("idempotency_key").is_none());
+
+        let unstages: Vec<GitPathsParams> = params_for(&requests, "git.unstage");
+        assert_eq!(unstages.len(), 2);
+        assert_eq!(unstages[0].paths, vec!["src/a.rs"]);
+        assert!(!unstages[0].all);
+        assert!(unstages[1].paths.is_empty());
+        assert!(unstages[1].all);
+        assert_eq!(unstages[0].idempotency_key, None);
+
+        let discards: Vec<GitDiscardParams> = params_for(&requests, "git.discard");
+        assert_eq!(discards.len(), 2);
+        assert_eq!(discards[0].paths, vec!["src/a.rs"]);
+        assert!(!discards[0].staged);
+        assert_eq!(discards[1].paths, vec!["src/a.rs", "src/b.rs"]);
+        assert!(discards[1].staged);
+        let raw_discard = last_params(&requests, METHOD_GIT_DISCARD);
+        assert_eq!(raw_discard["staged"], serde_json::json!(true));
+        assert!(raw_discard.get("idempotency_key").is_none());
+
+        let rejected = fs
+            .git_stage(vec!["reject".into()], false)
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(rejected, FsError::Io(message) if message == "server did not complete stage")
+        );
+        assert_eq!(method_count(&requests, "git.stage"), 3);
+    }
+
+    #[tokio::test]
+    async fn git_commit_push_and_branch_writes_round_trip() {
+        let (fs, requests, _server) = open_test_fs().await;
+
+        let commit = fs
+            .git_commit(
+                "feat: add git writes",
+                CommitOptions {
+                    amend: true,
+                    all: true,
+                    sign_off: true,
+                    no_verify: true,
+                    allow_empty: true,
+                },
+            )
+            .resolve()
+            .await
+            .unwrap();
+        assert_eq!(commit.workspace_id, WORKSPACE_ID);
+        assert_eq!(commit.hash, "def5678");
+        let plain = fs
+            .git_commit("plain", CommitOptions::default())
+            .resolve()
+            .await
+            .unwrap();
+        assert_eq!(plain.workspace_id, WORKSPACE_ID);
+        assert_eq!(plain.hash, "def5678");
+
+        fs.git_push().resolve().await.unwrap();
+        fs.git_branch_create("feature/x").resolve().await.unwrap();
+        fs.git_branch_switch("main").resolve().await.unwrap();
+        fs.git_branch_delete("old", false).resolve().await.unwrap();
+        fs.git_branch_delete("old", true).resolve().await.unwrap();
+
+        assert_eq!(method_count(&requests, "git.commit"), 2);
+        assert_eq!(method_count(&requests, "git.push"), 1);
+        assert_eq!(method_count(&requests, "git.branch.create"), 1);
+        assert_eq!(method_count(&requests, "git.branch.switch"), 1);
+        assert_eq!(method_count(&requests, "git.branch.delete"), 2);
+
+        let commits: Vec<GitCommitParams> = params_for(&requests, "git.commit");
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].workspace_id, WORKSPACE_ID);
+        assert_eq!(commits[0].message, "feat: add git writes");
+        assert!(commits[0].amend);
+        assert!(commits[0].all);
+        assert!(commits[0].sign_off);
+        assert!(commits[0].no_verify);
+        assert!(commits[0].allow_empty);
+        assert_eq!(commits[0].idempotency_key, None);
+        assert_eq!(commits[1].message, "plain");
+        assert!(!commits[1].amend);
+        assert!(!commits[1].all);
+        assert!(!commits[1].sign_off);
+        assert!(!commits[1].no_verify);
+        assert!(!commits[1].allow_empty);
+        let raw_commit = last_params(&requests, METHOD_GIT_COMMIT);
+        assert_eq!(raw_commit["message"], serde_json::json!("plain"));
+        assert_eq!(raw_commit["amend"], serde_json::json!(false));
+        assert!(raw_commit.get("idempotency_key").is_none());
+
+        let pushes: Vec<GitPushParams> = params_for(&requests, "git.push");
+        assert_eq!(pushes.len(), 1);
+        assert_eq!(pushes[0].workspace_id, WORKSPACE_ID);
+        assert_eq!(pushes[0].idempotency_key, None);
+        assert!(
+            last_params(&requests, METHOD_GIT_PUSH)
+                .get("idempotency_key")
+                .is_none()
+        );
+
+        let created: Vec<GitBranchParams> = params_for(&requests, "git.branch.create");
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].workspace_id, WORKSPACE_ID);
+        assert_eq!(created[0].name, "feature/x");
+        assert_eq!(created[0].idempotency_key, None);
+        let switched: Vec<GitBranchParams> = params_for(&requests, "git.branch.switch");
+        assert_eq!(switched.len(), 1);
+        assert_eq!(switched[0].workspace_id, WORKSPACE_ID);
+        assert_eq!(switched[0].name, "main");
+        assert_eq!(switched[0].idempotency_key, None);
+
+        let deleted: Vec<GitBranchDeleteParams> = params_for(&requests, "git.branch.delete");
+        assert_eq!(deleted.len(), 2);
+        assert_eq!(deleted[0].workspace_id, WORKSPACE_ID);
+        assert_eq!(deleted[0].name, "old");
+        assert!(!deleted[0].force);
+        assert_eq!(deleted[0].idempotency_key, None);
+        assert_eq!(deleted[1].name, "old");
+        assert!(deleted[1].force);
+        let raw_delete = last_params(&requests, METHOD_GIT_BRANCH_DELETE);
+        assert_eq!(raw_delete["name"], serde_json::json!("old"));
+        assert_eq!(raw_delete["force"], serde_json::json!(true));
+        assert!(raw_delete.get("idempotency_key").is_none());
+    }
+
+    #[tokio::test]
+    async fn git_write_errors_map_to_fs_errors() {
+        let failures = HashMap::from([
+            (
+                METHOD_GIT_STAGE.to_string(),
+                ProtocolError::new(ErrorCode::NotARepository, "not a git repository"),
+            ),
+            (
+                METHOD_GIT_UNSTAGE.to_string(),
+                ProtocolError::new(ErrorCode::InvalidParams, "git path is empty"),
+            ),
+            (
+                METHOD_GIT_DISCARD.to_string(),
+                ProtocolError::new(ErrorCode::Conflict, "working tree conflict"),
+            ),
+            (
+                METHOD_GIT_COMMIT.to_string(),
+                ProtocolError::new(ErrorCode::InvalidParams, "commit message is empty"),
+            ),
+            (
+                METHOD_GIT_PUSH.to_string(),
+                ProtocolError::new(ErrorCode::Conflict, "non-fast-forward"),
+            ),
+            (
+                METHOD_GIT_BRANCH_CREATE.to_string(),
+                ProtocolError::new(ErrorCode::InvalidParams, "invalid branch name"),
+            ),
+            (
+                METHOD_GIT_BRANCH_SWITCH.to_string(),
+                ProtocolError::new(ErrorCode::NotARepository, "not a git repository"),
+            ),
+            (
+                METHOD_GIT_BRANCH_DELETE.to_string(),
+                ProtocolError::new(ErrorCode::Conflict, "branch is not fully merged"),
+            ),
+        ]);
+        let (fs, _requests, _server) = open_fs_with_failures(failures).await;
+
+        let stage = fs
+            .git_stage(vec!["src/a.rs".into()], false)
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(stage, FsError::Io(message) if message == "not a git repository"));
+        let unstage = fs
+            .git_unstage(Vec::new(), true)
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(unstage, FsError::BadPath(path) if path == WORKSPACE_ROOT));
+        let discard = fs
+            .git_discard(vec!["src/a.rs".into()], false)
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(discard, FsError::Conflict { current_etag, mtime, size }
+                if current_etag == "working tree conflict" && mtime == 0 && size == 0)
+        );
+        let commit = fs
+            .git_commit("", CommitOptions::default())
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(commit, FsError::BadPath(path) if path == WORKSPACE_ROOT));
+        let push = fs.git_push().resolve().await.unwrap_err();
+        assert!(
+            matches!(push, FsError::Conflict { current_etag, mtime, size }
+                if current_etag == "non-fast-forward" && mtime == 0 && size == 0)
+        );
+        let create = fs
+            .git_branch_create("bad name")
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(create, FsError::BadPath(path) if path == WORKSPACE_ROOT));
+        let switch = fs.git_branch_switch("main").resolve().await.unwrap_err();
+        assert!(matches!(switch, FsError::Io(message) if message == "not a git repository"));
+        let delete = fs
+            .git_branch_delete("old", false)
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(delete, FsError::Conflict { current_etag, mtime, size }
+                if current_etag == "branch is not fully merged" && mtime == 0 && size == 0)
+        );
     }
 
     fn method_count(requests: &RequestLog, method: &str) -> usize {
