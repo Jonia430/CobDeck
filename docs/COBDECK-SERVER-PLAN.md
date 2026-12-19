@@ -235,21 +235,21 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ## 10. 下一步与当前待办
 
-> 2026-12-19 第十九阶段后更新。M0 与 M1 前十九个阶段均已实现；具体落地记录见 §11–§32，各阶段限制见对应 `x.3` 小节。并行任务 T4（桌面端适配层第二切片：搜索与 Git 只读封装）、T5（5 个桌面 focus/reconnect 测试与 backend.rs 格式修复）、T6（传输进度 quota 配置化、server CLI 开关与 flaky 测试稳定化）均已合入（§32）。当前待办按优先级排列：
+> 2026-12-19 第二十阶段后更新。M0 与 M1 前二十个阶段均已实现；具体落地记录见 §11–§33，各阶段限制见对应 `x.3` 小节。并行任务 T7（事件订阅与分块上传/下载适配）、T8（gix 与 Git CLI 兼容测试与差异修复）、T9（传输生命周期日志配额隔离与 CLI 开关）、T10（客户端下载断点续传）均已合入（§33）。当前待办按优先级排列：
 
 1. **桌面端接入 server（M1 收口的关键缺口）**
-   - Files 适配层已完成文件读写/搜索/Git 只读封装（§30、§32，当前 `#[allow(dead_code)]`）；下一步补齐事件订阅与分块上传/下载封装，再把 `Backend` 枚举及 Files/GIT 面板、diff 从现有 Local/SFTP/remote exec 路径切到该适配层，保证同一能力只有一个权威实现。
+   - Files 适配层已完成文件读写、搜索、Git 只读、事件订阅与分块上传/下载封装（§30、§32、§33，当前 `#[allow(dead_code)]`）；下一步把 `Backend` 枚举及 Files/GIT 面板、diff 从现有 Local/SFTP/remote exec 路径切到该适配层，保证同一能力只有一个权威实现。
    - 将 `ServerFs::open_via_ssh`（已封装 `ensure_server` + `open_stdio_stream` + 握手）接入远程窗口流程，并打包内置各目标平台的 server 二进制（Linux/macOS 目前尚未接入构建）。
-   - 迁移期保留旧路径回退，但设置明确的切换与验收顺序；5 个既有 focus/reconnect 测试失败与 `backend.rs` 格式差异已在 §32 修复。
+   - 服务端事件订阅/unsubscribe 为连接级共享，重连与断线生命周期需统一处理；T7 下载适配尚未接入 T10 的 `resume_download`（`partial` 仅校验长度、不含 etag/mtime）。
 2. **传输与事件收尾**
-   - 评估断线后的范围续传辅助（基于 `files.download.status` 的 `transferred`/`size`）；传输会话目前仅保存在内存中，服务重启即丢失。
-   - 上传/下载进度节流间隔与进度日志配额已通过 `Core` 构造器与 server CLI 开关可调（§32）；`download.finish` 是否应强制读完范围待定。
-   - 评估其他高频 topic（如 `files.changed`）的日志配额/合并策略，以及将 `started`/终态事件从普通事件容量中隔离的配额方案。
+   - `Client::resume_download` 已完成（§33），可基于 `files.download.status` 的 `size`/`chunk_size` 续传缺失分片，错误保持会话打开；下载适配层后续按需接入续传。传输会话仍仅保存在内存中，服务重启即丢失。
+   - 上传/下载进度节流间隔、进度日志配额与生命周期日志配额均已通过 `Core` 构造器与 server CLI 开关可调（§32、§33）；`download.finish` 是否应强制读完范围待定。
+   - 评估其他高频 topic（如 `files.changed`）的日志配额/合并策略。
 3. **长操作与 Files 语义**
    - 搜索与文件名搜索、长 Git 查询改为后台任务，接入可用的服务端取消机制（当前协议 `Cancel` 只取消客户端等待，不中止服务端执行）。
    - `files.delete` 的服务端回收站语义与更细分的错误码（权限、路径、冲突等）。
 4. **Git 深化**
-   - `diff`/`log`/`branches` 已切到 gix 主路径并保留系统 Git fallback（§31）；补充 filters/LFS/submodule 与异常仓库的 gix/CLI 兼容验证并修复差异。
+   - `diff`/`log`/`branches` 已切到 gix 主路径并保留系统 Git fallback（§31），filters/LFS pointer/submodule/异常仓库/等时间戳排序等兼容测试与差异修复已完成（§33）；后续扩展到 hooks、真实 LFS 进程与更复杂仓库布局。
    - 接入 merge/rebase/cherry-pick/abort/continue/resolve 等复杂写操作。
    - push 的凭据交互、超时与进度流建模。
 5. **后续里程碑**
@@ -1018,3 +1018,40 @@ Desktop (cobdeck)
 - `with_transfer_progress_log_limit` 对 `> EVENT_LOG_LIMIT` 的值不做截断（受日志总容量约束）；`transfer.rs` 未改动，进度节流间隔配置沿用既有构造器；长操作取消（搜索/Git）、服务端回收站语义、错误细分仍未做。
 - gix 与 Git CLI 在 filters/LFS/submodule/异常仓库上的兼容测试、Git 复杂写操作、push 凭据/超时/进度流仍未覆盖。
 - 事件队列满时不可合并事件的丢弃/滞后计数、其他 topic 的日志配额与合并、`started`/终态容量隔离仍未做。
+
+## 33. M1 第二十阶段落地记录（2026-12-19）
+
+范围：并行交付桌面端适配层第三切片（事件订阅与分块传输）、gix/Git CLI 兼容测试与修复、传输生命周期事件日志配额隔离与 CLI 开关、客户端下载断点续传；经集成分支 `integration/m1-wave-2`（提交 `720c264`、`925db6a`、`46e31b9`、`af9e0dd`）合入 `develop`。`34dce0b` 已将 `cob-worker-delivery`/`cob-integration` 两份 skill 提交入库。
+
+### 33.1 新增与调整
+
+- **桌面端 `apps/desktop/src/server_backend.rs`（T7，`feat/desktop-server-adapter-3`）**：
+  - 事件订阅：新增 `ServerFs::subscribe_events(topics)`（空列表=全部）、`unsubscribe_events`、`events_since` 与 `EventSubscription` 句柄（`workspace_id`/`generation`/`topics`/`last_seq`、`recv`/`try_recv`/`unsubscribe`）；先注册 `event_receiver` 再发送 `events.subscribe`，避免漏收首个推送事件；错误按现有 `ClientError -> FsError` 风格映射。订阅为连接级共享，drop 不隐式退订。
+  - 分块上传 `upload_bytes`：按 `files.upload.begin` 返回的 `chunk_size` 分块调用 `files.upload.chunk`，支持进度回调与 `Cancellation`；取消/失败调用 `files.upload.cancel` 清理会话；结果复用既有 `WriteResult` 转换。
+  - 分块下载 `download_bytes`：基于 `files.download.begin/chunk/finish/cancel` 按修订范围下载，返回 `FsFileBytes`，支持进度回调与取消，失败/取消调用 `files.download.cancel`；校验 `chunk.offset`/eof/空 chunk，避免死循环。
+  - 测试：新增 5 个（模块内共 24 个）；脚本化 duplex 服务端覆盖 `events.subscribe/unsubscribe/since`、上传/下载分块参数序列化、进度回调、取消路径确实发送 cancel RPC、错误映射，并保留第一/二切片既有测试。
+- **`crates/cob-server-core/src/git.rs`（T8，`test/git-gix-compat`）**：
+  - 补 11 个仓库级兼容测试：`.gitattributes` text/eol、filter/LFS pointer、submodule gitlink、unborn/detached HEAD、linked worktree、特殊路径（空格/Unicode/控制字符）、非法/损坏仓库、等时间戳 merge 的 log 顺序、log limit 边界（1/100/101）、status 路径转义与条目排序。
+  - 修复 gix 主路径差异：`discover_gix_repo` 处理无法打开的 `.git` 标记并回退系统 Git（不向上误发现父仓库）；detached 分支名对齐 `(detached)`；status 条目改为已跟踪在前、未跟踪在后，`ignored` 排序对齐 CLI；log 改为带显式队列序的按提交时间遍历以稳定等时间戳顺序；路径输出按 Git `core.quotePath` 规则转义。
+- **`crates/cob-server-core/src/workspace.rs` / `apps/server/src/main.rs` / `apps/server/tests/stdio.rs`（T9，`feat/server-transfer-lifecycle-log`）**：
+  - 新增 `TRANSFER_LIFECYCLE_LOG_LIMIT = 64`（上传/下载共享）与 `Core::with_transfer_lifecycle_log_limit(usize)`（`0` 回退默认；大值受 `EVENT_LOG_LIMIT` 约束）；`WorkspaceState` 保存独立进度/生命周期配额，进度与生命周期淘汰统一走 `trim_transfer_log`。
+  - 满日志隔离：插入进度快照时优先淘汰最旧进度快照，无则只广播不保留；插入生命周期事件时优先淘汰最旧保留生命周期事件，无则只广播不保留。普通事件不再被任何传输事件挤出保留日志；普通事件满日志中的传输事件仍分配 `seq` 并实时广播（`events.since` best-effort 语义保持）。
+  - CLI 新增 `--transfer-lifecycle-log-limit N`（必须 > 0，默认 64）并传入 Core；更新 `--help`/模块注释与参数解析断言。
+  - 测试：`cob-server-core` 新增 1 个（默认值、自定义配额、上传/下载共享、终态覆盖进度、满日志仅普通事件、混合满日志、`0` 回退）；`stdio` 新增 1 个端到端用例（共 16 个）。
+- **`crates/cob-server-client/src/lib.rs`（T10，`feat/client-download-resume`）**：
+  - 新增 `Client::resume_download(download_id, partial)` 与 `ResumedDownload { workspace_id, path, size, bytes }`：查询 `files.download.status`，要求 `partial.len() <= size`，从 `partial.len()` 偏移按 `chunk_size` 续传缺失范围，校验 `chunk.offset`、空 chunk、越界与提前 eof；分片/协议错误保持会话打开（不 `finish`/`cancel`），成功后 `download_finish`。`etag`/`mtime` 不在 status 中，需调用方保留 `download_begin` 结果。
+  - `download_bytes` 与 `resume_download` 共用 `decode_download_chunk`，既有失败取消语义不变。
+  - 测试：新增 8 个脚本化 duplex 用例（非空/空 partial、零字节文件、超长 partial、chunk 错误后再次续传成功、空 chunk 不推进、非法 base64、offset 不匹配），保留既有握手测试。
+
+### 33.2 测试
+
+- 集成门禁（`integration/m1-wave-2 @ af9e0dd`）：`cargo fmt --all -- --check` 通过；`cargo test --workspace` 通过（集成者报告 passed / 0 failed）；`scripts/check-layers.ps1` 通过；release/package 未跑。
+- 切片测试：`cargo test -p cobdeck server_backend` 24 passed；`cargo test -p cob-server-core`、`cargo test -p cob-server-client`、`cargo test -p cobdeck-server` 通过。
+
+### 33.3 M1 尚未完成
+
+- 桌面端 `Backend` 枚举、Files/GIT 面板、diff 与远程窗口流程尚未切换到 `ServerFs`；`server_backend` 新方法尚未接入 UI，模块仍为 `#[allow(dead_code)]`；Git 只读结果尚未转换为 app 模型。
+- 服务端事件订阅/`unsubscribe` 为连接级共享；重连、断线后重新订阅与 `events.since` 衔接、T7 下载适配接入 T10 续传（`partial` 仅校验长度、目标不含 etag/mtime）、`open_via_ssh` 自动化测试与远程窗口接入、打包内置各目标 server 二进制仍未做。
+- 搜索/长 Git 查询仍阻塞连接线程，协议 `Cancel` 仅取消客户端等待；服务端取消与后台任务化仍未做。
+- 传输会话仍仅在内存中，服务重启即丢失；`download.finish` 可提前结束部分范围下载；其他高频 topic（如 `files.changed`）的日志配额/合并策略未做。
+- gix 兼容测试尚未覆盖 hooks、真实 LFS 过滤进程与所有异常仓库配置；Git 复杂写操作、push 凭据/超时/进度流仍未建模。
