@@ -1,5 +1,5 @@
-//! Desktop adapter for the workspace file, search and Git RPCs of
-//! `cobdeck-server`.
+//! Desktop adapter for the workspace file, search, Git, event and chunked
+//! transfer RPCs of `cobdeck-server`.
 //!
 //! The server is the authority for remote workspace files. This module only
 //! translates between the desktop `cob-fs`/`cob-search` models and the
@@ -14,6 +14,17 @@
 //! search therefore stops waiting immediately, but the server-side walk keeps
 //! running until it finishes or its own `timeout_ms` expires; its late reply
 //! is discarded.
+//!
+//! Chunked uploads and downloads report `(done, total)` byte progress and
+//! honor a cooperative [`Cancellation`] between chunks and while a chunk
+//! request is in flight. Any failure or cancellation after a session is opened
+//! sends `files.upload.cancel` / `files.download.cancel` so the server drops
+//! its staged session; a pre-cancelled transfer opens no session at all.
+//!
+//! An [`EventSubscription`] wraps one connection's pushed events, filters them
+//! to its workspace, and exposes `events.unsubscribe` / `events.since` through
+//! [`FsReply`]. Server-side topic filters are per connection, so subscribing
+//! again merges topics and unsubscribing affects every handle on that client.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,20 +41,22 @@ use cob_server_bootstrap::{
     BootstrapError, ServerInstall, ServerTarget, SshServerTransport, ensure_server,
     open_stdio_stream,
 };
-use cob_server_client::{Client, ClientError, ClientIdentity};
+use cob_server_client::{Client, ClientError, ClientIdentity, EventView};
 use cob_server_protocol::{
-    CreateFileParams, CreateKind, DeleteFileParams, ErrorCode, FileBytes as ProtocolFileBytes,
+    CreateFileParams, CreateKind, DeleteFileParams, DownloadBeginParams, ErrorCode,
+    EventsSinceParams, EventsSinceResult, FileBytes as ProtocolFileBytes,
     FileContent as ProtocolFileContent, FileEntry as ProtocolFileEntry, FileFindHit, FileKind,
     FileListing, FilePathParams, FileSearchHit, FileWriteResult, FilesFindParams, FilesFindResult,
     FilesSearchParams, FilesSearchResult, GitBranchesParams, GitBranchesResult, GitDiffParams,
     GitDiffResult, GitLogParams, GitLogResult, GitShowParams, GitShowResult, GitStatusParams,
-    GitStatusResult, LineEnding as ProtocolLineEnding, ListFilesParams, METHOD_FILES_COPY,
-    METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_FIND, METHOD_FILES_LIST,
-    METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_SEARCH,
-    METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCHES, METHOD_GIT_DIFF, METHOD_GIT_LOG,
-    METHOD_GIT_SHOW, METHOD_GIT_STATUS, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams,
-    OperationResult, ProtocolError, SearchOptionsParams, TextEncoding as ProtocolTextEncoding,
-    TransferFileParams, WorkspaceInfo, WriteFileParams, decode_file_bytes,
+    GitStatusResult, LineEnding as ProtocolLineEnding, ListFilesParams, METHOD_EVENTS_SINCE,
+    METHOD_FILES_COPY, METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_FIND,
+    METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME,
+    METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCHES,
+    METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_SHOW, METHOD_GIT_STATUS, METHOD_WORKSPACE_OPEN,
+    OpenWorkspaceParams, OperationResult, ProtocolError, SearchOptionsParams,
+    TextEncoding as ProtocolTextEncoding, TransferFileParams, UnsubscribeEventsResult,
+    UploadBeginParams, WorkspaceInfo, WriteFileParams, decode_file_bytes,
 };
 use cob_ssh::SshControl;
 use serde::Serialize;
@@ -518,6 +531,425 @@ impl ServerFs {
                 .await
         })
     }
+
+    /// Subscribe this connection to workspace events and return a handle.
+    ///
+    /// The receiver is registered before `events.subscribe` is sent so an
+    /// event pushed right after the subscribe reply is never missed. An empty
+    /// `topics` list subscribes to every topic; repeating a subscription
+    /// merges topics on the server.
+    pub(crate) fn subscribe_events(&self, topics: Vec<String>) -> FsReply<EventSubscription> {
+        let backend = self.clone();
+        pending(async move {
+            let events = backend.client.event_receiver().await;
+            let subscribed = backend
+                .client
+                .subscribe_events_topics(&backend.workspace.id, topics.clone())
+                .await
+                .map_err(|error| map_client_error(error, &backend.workspace.root))?;
+            Ok(EventSubscription {
+                client: backend.client.clone(),
+                workspace_id: backend.workspace.id.clone(),
+                root: backend.workspace.root.clone(),
+                topics,
+                generation: subscribed.generation,
+                last_seq: subscribed.seq,
+                events,
+            })
+        })
+    }
+
+    /// Remove topics from this connection's subscription for the bound
+    /// workspace. An empty `topics` list removes the whole subscription.
+    pub(crate) fn unsubscribe_events(
+        &self,
+        topics: Vec<String>,
+    ) -> FsReply<UnsubscribeEventsResult> {
+        let backend = self.clone();
+        pending(async move {
+            unsubscribe_client_events(
+                &backend.client,
+                &backend.workspace.id,
+                topics,
+                &backend.workspace.root,
+            )
+            .await
+        })
+    }
+
+    /// Replay retained workspace events after `after_seq`, optionally filtered
+    /// to `topics` (empty means every retained topic).
+    pub(crate) fn events_since(
+        &self,
+        after_seq: u64,
+        topics: Vec<String>,
+    ) -> FsReply<EventsSinceResult> {
+        let backend = self.clone();
+        pending(async move {
+            events_since_request(
+                &backend.client,
+                &backend.workspace.id,
+                after_seq,
+                topics,
+                &backend.workspace.root,
+            )
+            .await
+        })
+    }
+
+    /// Upload raw bytes in chunks with progress and cooperative cancellation.
+    ///
+    /// Progress receives `(received, total)`. A pre-cancelled transfer returns
+    /// [`transfer_cancelled`] without opening a session; a failure or
+    /// cancellation after `files.upload.begin` sends `files.upload.cancel`
+    /// before returning so the server discards its staged upload.
+    pub(crate) fn upload_bytes<P>(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        expected_etag: Option<&str>,
+        force: bool,
+        cancel: Option<Cancellation>,
+        progress: P,
+    ) -> FsReply<WriteResult>
+    where
+        P: FnMut(u64, u64) + Send + 'static,
+    {
+        let backend = self.clone();
+        let path = path.to_string();
+        let bytes = bytes.to_vec();
+        let expected_etag = expected_etag.map(str::to_string);
+        pending(async move {
+            let mut progress = progress;
+            if is_cancelled(&cancel) {
+                return Err(transfer_cancelled());
+            }
+            let total = bytes.len() as u64;
+            let begin = backend
+                .client
+                .upload_begin(&UploadBeginParams {
+                    workspace_id: backend.workspace.id.clone(),
+                    path: path.clone(),
+                    size: Some(total),
+                    expected_etag,
+                    force,
+                    idempotency_key: None,
+                })
+                .await
+                .map_err(|error| map_client_error(error, &path))?;
+            if is_cancelled(&cancel) {
+                let _ = backend.client.upload_cancel(&begin.upload_id).await;
+                return Err(transfer_cancelled());
+            }
+            let chunk_size = usize::try_from(begin.chunk_size)
+                .unwrap_or(usize::MAX)
+                .max(1);
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                if is_cancelled(&cancel) {
+                    let _ = backend.client.upload_cancel(&begin.upload_id).await;
+                    return Err(transfer_cancelled());
+                }
+                let end = offset.saturating_add(chunk_size).min(bytes.len());
+                let chunk = &bytes[offset..end];
+                let uploaded = match wait_for_request(
+                    backend
+                        .client
+                        .upload_chunk(&begin.upload_id, offset as u64, chunk, None),
+                    cancel.as_ref(),
+                )
+                .await
+                {
+                    None => {
+                        let _ = backend.client.upload_cancel(&begin.upload_id).await;
+                        return Err(transfer_cancelled());
+                    }
+                    Some(Ok(progress)) => progress,
+                    Some(Err(error)) => {
+                        let _ = backend.client.upload_cancel(&begin.upload_id).await;
+                        return Err(map_client_error(error, &path));
+                    }
+                };
+                if uploaded.received != end as u64 {
+                    let _ = backend.client.upload_cancel(&begin.upload_id).await;
+                    return Err(FsError::Io(format!(
+                        "server reported {} received bytes after uploading {} bytes",
+                        uploaded.received, end
+                    )));
+                }
+                offset = end;
+                progress(offset as u64, total);
+            }
+            if is_cancelled(&cancel) {
+                let _ = backend.client.upload_cancel(&begin.upload_id).await;
+                return Err(transfer_cancelled());
+            }
+            match backend.client.upload_finish(&begin.upload_id, None).await {
+                Ok(written) => Ok(write_result_from_protocol(written)),
+                Err(error) => {
+                    let _ = backend.client.upload_cancel(&begin.upload_id).await;
+                    Err(map_client_error(error, &path))
+                }
+            }
+        })
+    }
+
+    /// Download a file in chunks with progress and cooperative cancellation.
+    ///
+    /// Progress receives `(transferred, size)` where `size` is the pinned
+    /// revision size from `files.download.begin`. A pre-cancelled download
+    /// returns [`transfer_cancelled`] without opening a session; a failure or
+    /// cancellation after the session is opened sends `files.download.cancel`
+    /// before returning.
+    pub(crate) fn download_bytes<P>(
+        &self,
+        path: &str,
+        cancel: Option<Cancellation>,
+        progress: P,
+    ) -> FsReply<FsFileBytes>
+    where
+        P: FnMut(u64, u64) + Send + 'static,
+    {
+        let backend = self.clone();
+        let path = path.to_string();
+        pending(async move {
+            let mut progress = progress;
+            if is_cancelled(&cancel) {
+                return Err(transfer_cancelled());
+            }
+            let begin = backend
+                .client
+                .download_begin(&DownloadBeginParams {
+                    workspace_id: backend.workspace.id.clone(),
+                    path: path.clone(),
+                })
+                .await
+                .map_err(|error| map_client_error(error, &path))?;
+            let chunk_size = u64::from(begin.chunk_size.max(1));
+            let mut bytes = Vec::new();
+            let mut offset = 0u64;
+            loop {
+                if is_cancelled(&cancel) {
+                    let _ = backend.client.download_cancel(&begin.download_id).await;
+                    return Err(transfer_cancelled());
+                }
+                let length = if offset < begin.size {
+                    (begin.size - offset).min(chunk_size)
+                } else {
+                    chunk_size
+                };
+                let length = u32::try_from(length).unwrap_or(u32::MAX);
+                let chunk = match wait_for_request(
+                    backend
+                        .client
+                        .download_chunk(&begin.download_id, offset, length),
+                    cancel.as_ref(),
+                )
+                .await
+                {
+                    None => {
+                        let _ = backend.client.download_cancel(&begin.download_id).await;
+                        return Err(transfer_cancelled());
+                    }
+                    Some(Ok(chunk)) => chunk,
+                    Some(Err(error)) => {
+                        let _ = backend.client.download_cancel(&begin.download_id).await;
+                        return Err(map_client_error(error, &path));
+                    }
+                };
+                let data = match decode_file_bytes(&chunk.data) {
+                    Ok(data) => data,
+                    Err(error) => {
+                        let _ = backend.client.download_cancel(&begin.download_id).await;
+                        return Err(FsError::Io(error.message));
+                    }
+                };
+                if chunk.offset != offset {
+                    let _ = backend.client.download_cancel(&begin.download_id).await;
+                    return Err(FsError::Io(format!(
+                        "server returned chunk at {} while {} was requested",
+                        chunk.offset, offset
+                    )));
+                }
+                let received = data.len() as u64;
+                if offset.saturating_add(received) > begin.size {
+                    let _ = backend.client.download_cancel(&begin.download_id).await;
+                    return Err(FsError::Io(format!(
+                        "server returned more bytes than the {} byte file",
+                        begin.size
+                    )));
+                }
+                bytes.extend_from_slice(&data);
+                offset = offset.saturating_add(received);
+                if received > 0 {
+                    progress(offset, begin.size);
+                }
+                if chunk.eof || received == 0 {
+                    break;
+                }
+            }
+            if is_cancelled(&cancel) {
+                let _ = backend.client.download_cancel(&begin.download_id).await;
+                return Err(transfer_cancelled());
+            }
+            match backend.client.download_finish(&begin.download_id).await {
+                Ok(result) => {
+                    if let Err(error) = ensure_operation(result, "download") {
+                        let _ = backend.client.download_cancel(&begin.download_id).await;
+                        return Err(error);
+                    }
+                }
+                Err(error) => {
+                    let _ = backend.client.download_cancel(&begin.download_id).await;
+                    return Err(map_client_error(error, &path));
+                }
+            }
+            Ok(FsFileBytes {
+                path: begin.path,
+                bytes,
+                etag: begin.etag,
+                mtime: begin.mtime,
+                size: begin.size,
+            })
+        })
+    }
+}
+
+/// An active subscription to server-pushed events for one workspace.
+///
+/// Events arrive on the connection's shared broadcast channel; [`Self::recv`]
+/// skips events whose payload names a different workspace. Server-side topic
+/// filters apply to the whole connection, so call [`Self::unsubscribe`] when
+/// the subscription is no longer needed. Dropping the handle only stops local
+/// delivery; it does not send `events.unsubscribe`.
+pub(crate) struct EventSubscription {
+    client: Arc<Client>,
+    workspace_id: String,
+    root: String,
+    topics: Vec<String>,
+    generation: u64,
+    last_seq: u64,
+    events: tokio::sync::mpsc::UnboundedReceiver<EventView>,
+}
+
+impl EventSubscription {
+    /// Workspace id this handle was subscribed to.
+    pub(crate) fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+
+    /// Workspace generation reported by `events.subscribe`.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Topics requested in `events.subscribe`; empty means all topics.
+    pub(crate) fn topics(&self) -> &[String] {
+        &self.topics
+    }
+
+    /// Sequence of the subscription position or the newest event received.
+    pub(crate) fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+
+    /// Await the next event for this workspace. Returns `None` once the
+    /// client's event channel is closed.
+    pub(crate) async fn recv(&mut self) -> Option<EventView> {
+        loop {
+            let event = self.events.recv().await?;
+            if self.accepts(&event) {
+                self.last_seq = self.last_seq.max(event.seq);
+                return Some(event);
+            }
+        }
+    }
+
+    /// Return the next already-delivered event for this workspace, if any.
+    pub(crate) fn try_recv(&mut self) -> Option<EventView> {
+        loop {
+            let event = self.events.try_recv().ok()?;
+            if self.accepts(&event) {
+                self.last_seq = self.last_seq.max(event.seq);
+                return Some(event);
+            }
+        }
+    }
+
+    /// Remove topics from the connection's subscription for this workspace.
+    /// An empty `topics` list removes the whole workspace subscription.
+    pub(crate) fn unsubscribe(&self, topics: Vec<String>) -> FsReply<UnsubscribeEventsResult> {
+        let client = self.client.clone();
+        let workspace_id = self.workspace_id.clone();
+        let root = self.root.clone();
+        pending(
+            async move { unsubscribe_client_events(&client, &workspace_id, topics, &root).await },
+        )
+    }
+
+    /// Replay retained workspace events after `after_seq`, optionally filtered
+    /// to `topics` (empty means every retained topic).
+    pub(crate) fn events_since(
+        &self,
+        after_seq: u64,
+        topics: Vec<String>,
+    ) -> FsReply<EventsSinceResult> {
+        let client = self.client.clone();
+        let workspace_id = self.workspace_id.clone();
+        let root = self.root.clone();
+        pending(async move {
+            events_since_request(&client, &workspace_id, after_seq, topics, &root).await
+        })
+    }
+
+    fn accepts(&self, event: &EventView) -> bool {
+        match event
+            .payload
+            .get("workspace_id")
+            .and_then(|value| value.as_str())
+        {
+            Some(workspace) => workspace == self.workspace_id,
+            None => true,
+        }
+    }
+}
+
+async fn unsubscribe_client_events(
+    client: &Client,
+    workspace_id: &str,
+    topics: Vec<String>,
+    path: &str,
+) -> Result<UnsubscribeEventsResult, FsError> {
+    client
+        .unsubscribe_events_topics(workspace_id, topics)
+        .await
+        .map_err(|error| map_client_error(error, path))
+}
+
+async fn events_since_request(
+    client: &Client,
+    workspace_id: &str,
+    after_seq: u64,
+    topics: Vec<String>,
+    path: &str,
+) -> Result<EventsSinceResult, FsError> {
+    let params = EventsSinceParams {
+        workspace_id: workspace_id.to_string(),
+        after_seq,
+        topics,
+    };
+    client
+        .request_typed(METHOD_EVENTS_SINCE, &params)
+        .await
+        .map_err(|error| map_client_error(error, path))
+}
+
+fn is_cancelled(cancel: &Option<Cancellation>) -> bool {
+    cancel.as_ref().is_some_and(|token| token.is_cancelled())
+}
+
+fn transfer_cancelled() -> FsError {
+    FsError::Io("transfer cancelled".to_string())
 }
 
 /// Run one server RPC on the desktop Tokio runtime and return its channel.
@@ -859,8 +1291,16 @@ mod tests {
     use std::sync::Mutex;
 
     use cob_server_protocol::{
-        ClientMessage, GitBranchEntry, GitCommitEntry, GitFileEntry, PROTOCOL_VERSION,
-        PlatformInfo, ServerMessage, decode, encode, encode_file_bytes,
+        ClientMessage, DownloadBeginResult, DownloadCancelParams, DownloadChunkParams,
+        DownloadFinishParams, EventRecord, FileChunk, FilesChangedPayload, GitBranchEntry,
+        GitChangedPayload, GitCommitEntry, GitFileEntry, METHOD_EVENTS_SINCE,
+        METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_DOWNLOAD_BEGIN,
+        METHOD_FILES_DOWNLOAD_CANCEL, METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH,
+        METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL, METHOD_FILES_UPLOAD_CHUNK,
+        METHOD_FILES_UPLOAD_FINISH, PROTOCOL_VERSION, PlatformInfo, ServerMessage,
+        SubscribeEventsParams, SubscribeEventsResult, TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED,
+        UnsubscribeEventsParams, UnsubscribeEventsResult, UploadBeginResult, UploadCancelParams,
+        UploadChunkParams, UploadFinishParams, UploadProgress, decode, encode, encode_file_bytes,
     };
     use serde_json::Value;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
@@ -1677,6 +2117,427 @@ mod tests {
         writer.flush().await.unwrap();
     }
 
+    const UPLOAD_CHUNK_SIZE: u32 = 4;
+    const DOWNLOAD_CHUNK_SIZE: u32 = 5;
+    const DOWNLOAD_DATA: &[u8] = b"0123456789ab";
+
+    type ScriptReply = (Result<Value, ProtocolError>, Vec<(String, u64, Value)>);
+
+    #[derive(Default)]
+    struct ScriptState {
+        next_id: u64,
+        uploads: HashMap<String, ScriptUpload>,
+        downloads: HashMap<String, ScriptDownload>,
+    }
+
+    struct ScriptUpload {
+        path: String,
+        size: Option<u64>,
+        data: Vec<u8>,
+    }
+
+    struct ScriptDownload {
+        path: String,
+        data: Vec<u8>,
+    }
+
+    fn is_extended_method(method: &str) -> bool {
+        matches!(
+            method,
+            METHOD_FILES_UPLOAD_BEGIN
+                | METHOD_FILES_UPLOAD_CHUNK
+                | METHOD_FILES_UPLOAD_FINISH
+                | METHOD_FILES_UPLOAD_CANCEL
+                | METHOD_FILES_DOWNLOAD_BEGIN
+                | METHOD_FILES_DOWNLOAD_CHUNK
+                | METHOD_FILES_DOWNLOAD_FINISH
+                | METHOD_FILES_DOWNLOAD_CANCEL
+                | METHOD_EVENTS_SUBSCRIBE
+                | METHOD_EVENTS_UNSUBSCRIBE
+                | METHOD_EVENTS_SINCE
+        )
+    }
+
+    fn handle_extended_request(
+        method: &str,
+        params: Value,
+        state: &mut ScriptState,
+    ) -> ScriptReply {
+        match method {
+            METHOD_FILES_UPLOAD_BEGIN => script_upload_begin(params, state),
+            METHOD_FILES_UPLOAD_CHUNK => script_upload_chunk(params, state),
+            METHOD_FILES_UPLOAD_FINISH => script_upload_finish(params, state),
+            METHOD_FILES_UPLOAD_CANCEL => script_upload_cancel(params, state),
+            METHOD_FILES_DOWNLOAD_BEGIN => script_download_begin(params, state),
+            METHOD_FILES_DOWNLOAD_CHUNK => script_download_chunk(params, state),
+            METHOD_FILES_DOWNLOAD_FINISH => script_download_finish(params, state),
+            METHOD_FILES_DOWNLOAD_CANCEL => script_download_cancel(params, state),
+            METHOD_EVENTS_SUBSCRIBE => script_events_subscribe(params),
+            METHOD_EVENTS_UNSUBSCRIBE => script_events_unsubscribe(params),
+            METHOD_EVENTS_SINCE => script_events_since(params),
+            _ => unreachable!("not an extended method: {method}"),
+        }
+    }
+
+    fn script_upload_begin(params: Value, state: &mut ScriptState) -> ScriptReply {
+        let params: UploadBeginParams = serde_json::from_value(params).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+        if params.path == "stale.txt" {
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    "file changed on disk (etag cur-etag, mtime 99, size 7)",
+                )
+                .retryable()),
+                Vec::new(),
+            );
+        }
+        state.next_id += 1;
+        let upload_id = format!("upload-{}", state.next_id);
+        let result = UploadBeginResult {
+            upload_id: upload_id.clone(),
+            workspace_id: params.workspace_id,
+            path: params.path.clone(),
+            chunk_size: UPLOAD_CHUNK_SIZE,
+            size: params.size,
+        };
+        state.uploads.insert(
+            upload_id,
+            ScriptUpload {
+                path: params.path,
+                size: params.size,
+                data: Vec::new(),
+            },
+        );
+        (to_value(result), Vec::new())
+    }
+
+    fn script_upload_chunk(params: Value, state: &mut ScriptState) -> ScriptReply {
+        let params: UploadChunkParams = serde_json::from_value(params).unwrap();
+        let Some(upload) = state.uploads.get_mut(&params.upload_id) else {
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::NotFound,
+                    format!("not found: upload session {}", params.upload_id),
+                )),
+                Vec::new(),
+            );
+        };
+        if params.offset != upload.data.len() as u64 {
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::InvalidParams,
+                    format!(
+                        "upload offset {} does not match received {}",
+                        params.offset,
+                        upload.data.len()
+                    ),
+                )),
+                Vec::new(),
+            );
+        }
+        if upload.path == "reject.bin" && !upload.data.is_empty() {
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::Internal,
+                    "upload chunk rejected",
+                )),
+                Vec::new(),
+            );
+        }
+        let bytes = match decode_file_bytes(&params.data) {
+            Ok(bytes) => bytes,
+            Err(error) => return (Err(error), Vec::new()),
+        };
+        upload.data.extend_from_slice(&bytes);
+        if let Some(size) = upload.size
+            && upload.data.len() as u64 > size
+        {
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::TooLarge,
+                    format!("upload exceeds declared size {size}"),
+                )),
+                Vec::new(),
+            );
+        }
+        let received = upload.data.len() as u64;
+        let result = UploadProgress {
+            upload_id: params.upload_id,
+            received,
+        };
+        (to_value(result), Vec::new())
+    }
+
+    fn script_upload_finish(params: Value, state: &mut ScriptState) -> ScriptReply {
+        let params: UploadFinishParams = serde_json::from_value(params).unwrap();
+        assert_eq!(params.idempotency_key, None);
+        let Some(upload) = state.uploads.remove(&params.upload_id) else {
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::NotFound,
+                    format!("not found: upload session {}", params.upload_id),
+                )),
+                Vec::new(),
+            );
+        };
+        if upload.path == "finish-fails.bin" {
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::Internal,
+                    "upload finish failed",
+                )),
+                Vec::new(),
+            );
+        }
+        if upload
+            .size
+            .is_some_and(|size| size != upload.data.len() as u64)
+        {
+            state.uploads.insert(params.upload_id, upload);
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::InvalidParams,
+                    "upload is incomplete",
+                )),
+                Vec::new(),
+            );
+        }
+        let line_count = upload.data.iter().filter(|byte| **byte == b'\n').count() + 1;
+        let result = FileWriteResult {
+            workspace_id: WORKSPACE_ID.into(),
+            path: upload.path,
+            etag: "upload-etag".into(),
+            mtime: 3000,
+            size: upload.data.len() as u64,
+            line_count,
+        };
+        (to_value(result), Vec::new())
+    }
+
+    fn script_upload_cancel(params: Value, state: &mut ScriptState) -> ScriptReply {
+        let params: UploadCancelParams = serde_json::from_value(params).unwrap();
+        state.uploads.remove(&params.upload_id);
+        (to_value(OperationResult::ok()), Vec::new())
+    }
+
+    fn script_download_begin(params: Value, state: &mut ScriptState) -> ScriptReply {
+        let params: DownloadBeginParams = serde_json::from_value(params).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+        if params.path == "missing.bin" {
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::NotFound,
+                    "not found: missing.bin",
+                )),
+                Vec::new(),
+            );
+        }
+        let data = if params.path == "empty.bin" {
+            Vec::new()
+        } else {
+            DOWNLOAD_DATA.to_vec()
+        };
+        let etag = match params.path.as_str() {
+            "broken.bin" => "broken-etag",
+            "bad-data.bin" => "bad-etag",
+            "finish-fails.bin" => "finish-etag",
+            "empty.bin" => "empty-etag",
+            _ => "download-etag",
+        };
+        state.next_id += 1;
+        let download_id = format!("download-{}", state.next_id);
+        let result = DownloadBeginResult {
+            download_id: download_id.clone(),
+            workspace_id: params.workspace_id,
+            path: params.path.clone(),
+            size: data.len() as u64,
+            mtime: 4000,
+            etag: etag.into(),
+            chunk_size: DOWNLOAD_CHUNK_SIZE,
+        };
+        state.downloads.insert(
+            download_id,
+            ScriptDownload {
+                path: params.path,
+                data,
+            },
+        );
+        (to_value(result), Vec::new())
+    }
+
+    fn script_download_chunk(params: Value, state: &mut ScriptState) -> ScriptReply {
+        let params: DownloadChunkParams = serde_json::from_value(params).unwrap();
+        let Some(session) = state.downloads.get_mut(&params.download_id) else {
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::NotFound,
+                    format!("not found: download session {}", params.download_id),
+                )),
+                Vec::new(),
+            );
+        };
+        if session.path == "broken.bin" && params.offset > 0 {
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    "file changed on disk (etag fresh-etag, mtime 5, size 12)",
+                )
+                .retryable()),
+                Vec::new(),
+            );
+        }
+        if session.path == "bad-data.bin" {
+            let chunk = FileChunk {
+                download_id: params.download_id,
+                offset: params.offset,
+                data: "not-base64!!".into(),
+                eof: false,
+            };
+            return (to_value(chunk), Vec::new());
+        }
+        if params.length == 0 || params.offset > session.data.len() as u64 {
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::InvalidParams,
+                    "invalid download range",
+                )),
+                Vec::new(),
+            );
+        }
+        let start = params.offset as usize;
+        let end = start
+            .saturating_add(params.length as usize)
+            .min(session.data.len());
+        let slice = &session.data[start..end];
+        let chunk = FileChunk {
+            download_id: params.download_id,
+            offset: params.offset,
+            data: encode_file_bytes(slice),
+            eof: end >= session.data.len(),
+        };
+        (to_value(chunk), Vec::new())
+    }
+
+    fn script_download_finish(params: Value, state: &mut ScriptState) -> ScriptReply {
+        let params: DownloadFinishParams = serde_json::from_value(params).unwrap();
+        let Some(session) = state.downloads.remove(&params.download_id) else {
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::NotFound,
+                    format!("not found: download session {}", params.download_id),
+                )),
+                Vec::new(),
+            );
+        };
+        if session.path == "finish-fails.bin" {
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::Internal,
+                    "download finish failed",
+                )),
+                Vec::new(),
+            );
+        }
+        (to_value(OperationResult::ok()), Vec::new())
+    }
+
+    fn script_download_cancel(params: Value, state: &mut ScriptState) -> ScriptReply {
+        let params: DownloadCancelParams = serde_json::from_value(params).unwrap();
+        state.downloads.remove(&params.download_id);
+        (to_value(OperationResult::ok()), Vec::new())
+    }
+
+    fn script_events_subscribe(params: Value) -> ScriptReply {
+        let params: SubscribeEventsParams = serde_json::from_value(params).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+        let result = SubscribeEventsResult {
+            workspace_id: params.workspace_id,
+            generation: 11,
+            seq: 40,
+        };
+        let events = vec![
+            (
+                TOPIC_FILES_CHANGED.to_string(),
+                41,
+                serde_json::to_value(FilesChangedPayload {
+                    workspace_id: WORKSPACE_ID.into(),
+                    generation: 11,
+                    paths: vec!["src/lib.rs".into()],
+                    tree_paths: Vec::new(),
+                    overflow: false,
+                    git_changed: true,
+                })
+                .unwrap(),
+            ),
+            (
+                TOPIC_GIT_CHANGED.to_string(),
+                42,
+                serde_json::to_value(GitChangedPayload {
+                    workspace_id: "other-ws".into(),
+                    generation: 1,
+                })
+                .unwrap(),
+            ),
+            (
+                TOPIC_GIT_CHANGED.to_string(),
+                43,
+                serde_json::to_value(GitChangedPayload {
+                    workspace_id: WORKSPACE_ID.into(),
+                    generation: 12,
+                })
+                .unwrap(),
+            ),
+        ];
+        (to_value(result), events)
+    }
+
+    fn script_events_unsubscribe(params: Value) -> ScriptReply {
+        let params: UnsubscribeEventsParams = serde_json::from_value(params).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+        let UnsubscribeEventsParams {
+            workspace_id,
+            topics,
+        } = params;
+        let result = UnsubscribeEventsResult {
+            workspace_id,
+            unsubscribed: topics.is_empty(),
+            removed_topics: topics,
+        };
+        (to_value(result), Vec::new())
+    }
+
+    fn script_events_since(params: Value) -> ScriptReply {
+        let params: EventsSinceParams = serde_json::from_value(params).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+        let reset = params.after_seq < 5;
+        let events = if reset {
+            Vec::new()
+        } else {
+            vec![EventRecord {
+                topic: TOPIC_FILES_CHANGED.into(),
+                seq: 41,
+                payload: serde_json::to_value(FilesChangedPayload {
+                    workspace_id: WORKSPACE_ID.into(),
+                    generation: 11,
+                    paths: vec!["src/lib.rs".into()],
+                    tree_paths: vec!["src/new.rs".into()],
+                    overflow: true,
+                    git_changed: false,
+                })
+                .unwrap(),
+            }]
+        };
+        let result = EventsSinceResult {
+            workspace_id: params.workspace_id,
+            generation: 11,
+            seq: 43,
+            events,
+            reset,
+        };
+        (to_value(result), Vec::new())
+    }
+
     async fn scripted_server(
         stream: DuplexStream,
         requests: RequestLog,
@@ -1710,14 +2571,42 @@ mod tests {
             },
         )
         .await;
+        let mut state = ScriptState::default();
         while let Some(frame) = read_wire(&mut reader).await {
             match decode::<ClientMessage>(&frame).unwrap() {
                 ClientMessage::Request { id, method, params } => {
-                    let reply = match handle_request(&method, params, &requests, &failures).await {
+                    let (result, events) = if is_extended_method(&method) {
+                        requests
+                            .lock()
+                            .unwrap()
+                            .push((method.clone(), params.clone()));
+                        if let Some(error) = failures.get(&method) {
+                            (Err(error.clone()), Vec::new())
+                        } else {
+                            handle_extended_request(&method, params, &mut state)
+                        }
+                    } else {
+                        (
+                            handle_request(&method, params, &requests, &failures).await,
+                            Vec::new(),
+                        )
+                    };
+                    let reply = match result {
                         Ok(result) => ServerMessage::response_ok(id, result),
                         Err(error) => ServerMessage::response_err(id, error),
                     };
                     send_message(&mut write_half, &reply).await;
+                    for (topic, seq, payload) in events {
+                        send_message(
+                            &mut write_half,
+                            &ServerMessage::Event {
+                                topic,
+                                seq,
+                                payload,
+                            },
+                        )
+                        .await;
+                    }
                 }
                 ClientMessage::Ping { id } => {
                     send_message(&mut write_half, &ServerMessage::Pong { id }).await;
@@ -2458,4 +3347,416 @@ mod tests {
         let branches = fs.git_branches().resolve().await.unwrap_err();
         assert!(matches!(branches, FsError::Io(message) if message == "boom"));
     }
+
+    fn method_count(requests: &RequestLog, method: &str) -> usize {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == method)
+            .count()
+    }
+
+    fn params_for<T: for<'de> serde::Deserialize<'de>>(
+        requests: &RequestLog,
+        method: &str,
+    ) -> Vec<T> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == method)
+            .map(|(_, params)| serde_json::from_value(params.clone()).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn event_subscription_filters_and_replays_events() {
+        let (fs, requests, _server) = open_test_fs().await;
+        let topics = vec![
+            TOPIC_FILES_CHANGED.to_string(),
+            TOPIC_GIT_CHANGED.to_string(),
+        ];
+        let mut handle = fs.subscribe_events(topics.clone()).resolve().await.unwrap();
+        assert_eq!(handle.workspace_id(), WORKSPACE_ID);
+        assert_eq!(handle.generation(), 11);
+        assert_eq!(handle.last_seq(), 40);
+        assert_eq!(handle.topics(), topics.as_slice());
+        let params: SubscribeEventsParams =
+            serde_json::from_value(last_params(&requests, METHOD_EVENTS_SUBSCRIBE)).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+        assert_eq!(params.topics, topics);
+
+        let first = handle.recv().await.expect("files.changed event");
+        assert_eq!(first.topic, TOPIC_FILES_CHANGED);
+        assert_eq!(first.seq, 41);
+        let changed: FilesChangedPayload = serde_json::from_value(first.payload).unwrap();
+        assert_eq!(changed.workspace_id, WORKSPACE_ID);
+        assert_eq!(changed.paths, vec!["src/lib.rs".to_string()]);
+        assert!(changed.git_changed);
+        assert_eq!(handle.last_seq(), 41);
+
+        // An event addressed to another workspace on the shared connection is
+        // skipped before the matching git.changed event is delivered.
+        let second = handle.recv().await.expect("git.changed event");
+        assert_eq!(second.topic, TOPIC_GIT_CHANGED);
+        assert_eq!(second.seq, 43);
+        let git: GitChangedPayload = serde_json::from_value(second.payload).unwrap();
+        assert_eq!(git.workspace_id, WORKSPACE_ID);
+        assert_eq!(git.generation, 12);
+        assert_eq!(handle.last_seq(), 43);
+        assert!(handle.try_recv().is_none());
+
+        let unsubscribed = handle
+            .unsubscribe(vec![TOPIC_GIT_CHANGED.to_string()])
+            .resolve()
+            .await
+            .unwrap();
+        assert!(!unsubscribed.unsubscribed);
+        assert_eq!(
+            unsubscribed.removed_topics,
+            vec![TOPIC_GIT_CHANGED.to_string()]
+        );
+        let params: UnsubscribeEventsParams =
+            serde_json::from_value(last_params(&requests, METHOD_EVENTS_UNSUBSCRIBE)).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+        assert_eq!(params.topics, vec![TOPIC_GIT_CHANGED.to_string()]);
+
+        let replay = handle
+            .events_since(40, vec![TOPIC_FILES_CHANGED.to_string()])
+            .resolve()
+            .await
+            .unwrap();
+        assert!(!replay.reset);
+        assert_eq!(replay.generation, 11);
+        assert_eq!(replay.seq, 43);
+        assert_eq!(replay.events.len(), 1);
+        assert_eq!(replay.events[0].topic, TOPIC_FILES_CHANGED);
+        assert_eq!(replay.events[0].seq, 41);
+        let record: FilesChangedPayload =
+            serde_json::from_value(replay.events[0].payload.clone()).unwrap();
+        assert!(record.overflow);
+        assert_eq!(record.tree_paths, vec!["src/new.rs".to_string()]);
+        let params: EventsSinceParams =
+            serde_json::from_value(last_params(&requests, METHOD_EVENTS_SINCE)).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+        assert_eq!(params.after_seq, 40);
+        assert_eq!(params.topics, vec![TOPIC_FILES_CHANGED.to_string()]);
+
+        let reset = handle.events_since(4, Vec::new()).resolve().await.unwrap();
+        assert!(reset.reset);
+        assert!(reset.events.is_empty());
+
+        let all = fs.unsubscribe_events(Vec::new()).resolve().await.unwrap();
+        assert!(all.unsubscribed);
+        assert!(all.removed_topics.is_empty());
+        let direct = fs
+            .events_since(40, vec![TOPIC_FILES_CHANGED.to_string()])
+            .resolve()
+            .await
+            .unwrap();
+        assert_eq!(direct.events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn upload_bytes_streams_chunks_and_reports_progress() {
+        let (fs, requests, _server) = open_test_fs().await;
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let seen = progress.clone();
+        let written = fs
+            .upload_bytes(
+                "data.bin",
+                b"0123456789",
+                Some("old-etag"),
+                false,
+                None,
+                move |done, total| seen.lock().unwrap().push((done, total)),
+            )
+            .resolve()
+            .await
+            .unwrap();
+        assert_eq!(written.etag, "upload-etag");
+        assert_eq!(written.mtime, 3000);
+        assert_eq!(written.size, 10);
+        assert_eq!(written.line_count, 1);
+        assert_eq!(*progress.lock().unwrap(), vec![(4, 10), (8, 10), (10, 10)]);
+
+        let begin: UploadBeginParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_UPLOAD_BEGIN)).unwrap();
+        assert_eq!(begin.workspace_id, WORKSPACE_ID);
+        assert_eq!(begin.path, "data.bin");
+        assert_eq!(begin.size, Some(10));
+        assert_eq!(begin.expected_etag.as_deref(), Some("old-etag"));
+        assert!(!begin.force);
+        assert_eq!(begin.idempotency_key, None);
+
+        let chunks: Vec<UploadChunkParams> = params_for(&requests, METHOD_FILES_UPLOAD_CHUNK);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(
+            chunks.iter().map(|chunk| chunk.offset).collect::<Vec<_>>(),
+            vec![0, 4, 8]
+        );
+        let payloads: Vec<Vec<u8>> = chunks
+            .iter()
+            .map(|chunk| decode_file_bytes(&chunk.data).unwrap())
+            .collect();
+        assert_eq!(
+            payloads,
+            vec![b"0123".to_vec(), b"4567".to_vec(), b"89".to_vec()]
+        );
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk.upload_id == chunks[0].upload_id)
+        );
+        assert!(chunks.iter().all(|chunk| chunk.idempotency_key.is_none()));
+
+        let finish: UploadFinishParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_UPLOAD_FINISH)).unwrap();
+        assert_eq!(finish.upload_id, chunks[0].upload_id);
+        assert_eq!(finish.idempotency_key, None);
+        assert_eq!(method_count(&requests, METHOD_FILES_UPLOAD_CANCEL), 0);
+    }
+
+    #[tokio::test]
+    async fn upload_cancellation_and_failures_cancel_the_session() {
+        let (fs, requests, _server) = open_test_fs().await;
+
+        let pre = Cancellation::new();
+        pre.cancel();
+        let pre_error = fs
+            .upload_bytes("pre.bin", b"abc", None, false, Some(pre), |_, _| {})
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(pre_error, FsError::Io(message) if message == "transfer cancelled"));
+        assert_eq!(method_count(&requests, METHOD_FILES_UPLOAD_BEGIN), 0);
+        assert_eq!(method_count(&requests, METHOD_FILES_UPLOAD_CANCEL), 0);
+
+        let token = Cancellation::new();
+        let callback_token = token.clone();
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let seen = progress.clone();
+        let cancelled = fs
+            .upload_bytes(
+                "cancel.bin",
+                b"0123456789",
+                None,
+                true,
+                Some(token),
+                move |done, total| {
+                    seen.lock().unwrap().push((done, total));
+                    callback_token.cancel();
+                },
+            )
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(cancelled, FsError::Io(message) if message == "transfer cancelled"));
+        assert_eq!(*progress.lock().unwrap(), vec![(4, 10)]);
+        assert_eq!(method_count(&requests, METHOD_FILES_UPLOAD_CHUNK), 1);
+        assert_eq!(method_count(&requests, METHOD_FILES_UPLOAD_FINISH), 0);
+        let chunk: UploadChunkParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_UPLOAD_CHUNK)).unwrap();
+        let cancel: UploadCancelParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_UPLOAD_CANCEL)).unwrap();
+        assert_eq!(cancel.upload_id, chunk.upload_id);
+
+        let rejected = fs
+            .upload_bytes("reject.bin", b"0123456789", None, false, None, |_, _| {})
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(rejected, FsError::Io(message) if message == "upload chunk rejected"));
+        assert_eq!(method_count(&requests, METHOD_FILES_UPLOAD_CHUNK), 3);
+        assert_eq!(method_count(&requests, METHOD_FILES_UPLOAD_FINISH), 0);
+        let chunks: Vec<UploadChunkParams> = params_for(&requests, METHOD_FILES_UPLOAD_CHUNK);
+        assert_ne!(chunks[0].upload_id, chunks[1].upload_id);
+        assert_eq!(chunks[1].upload_id, chunks[2].upload_id);
+        let cancels: Vec<UploadCancelParams> = params_for(&requests, METHOD_FILES_UPLOAD_CANCEL);
+        assert_eq!(cancels.len(), 2);
+        assert_eq!(cancels[1].upload_id, chunks[1].upload_id);
+
+        let finish_failed = fs
+            .upload_bytes("finish-fails.bin", b"done", None, false, None, |_, _| {})
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(finish_failed, FsError::Io(message) if message == "upload finish failed"));
+        assert_eq!(method_count(&requests, METHOD_FILES_UPLOAD_FINISH), 1);
+        assert_eq!(method_count(&requests, METHOD_FILES_UPLOAD_CANCEL), 3);
+
+        let stale = fs
+            .upload_bytes("stale.txt", b"x", Some("old"), false, None, |_, _| {})
+            .resolve()
+            .await
+            .unwrap_err();
+        match stale {
+            FsError::Conflict {
+                current_etag,
+                mtime,
+                size,
+            } => {
+                assert_eq!(current_etag, "cur-etag");
+                assert_eq!(mtime, 99);
+                assert_eq!(size, 7);
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        assert_eq!(method_count(&requests, METHOD_FILES_UPLOAD_CANCEL), 3);
+    }
+
+    #[tokio::test]
+    async fn download_bytes_streams_chunks_and_reports_progress() {
+        let (fs, requests, _server) = open_test_fs().await;
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let seen = progress.clone();
+        let file = fs
+            .download_bytes("blob.bin", None, move |done, total| {
+                seen.lock().unwrap().push((done, total))
+            })
+            .resolve()
+            .await
+            .unwrap();
+        assert_eq!(file.path, "blob.bin");
+        assert_eq!(file.bytes, DOWNLOAD_DATA_FOR_TEST);
+        assert_eq!(file.etag, "download-etag");
+        assert_eq!(file.mtime, 4000);
+        assert_eq!(file.size, 12);
+        assert_eq!(*progress.lock().unwrap(), vec![(5, 12), (10, 12), (12, 12)]);
+
+        let begin: DownloadBeginParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_DOWNLOAD_BEGIN)).unwrap();
+        assert_eq!(begin.workspace_id, WORKSPACE_ID);
+        assert_eq!(begin.path, "blob.bin");
+        let chunks: Vec<DownloadChunkParams> = params_for(&requests, METHOD_FILES_DOWNLOAD_CHUNK);
+        assert_eq!(
+            chunks.iter().map(|chunk| chunk.offset).collect::<Vec<_>>(),
+            vec![0, 5, 10]
+        );
+        assert_eq!(
+            chunks.iter().map(|chunk| chunk.length).collect::<Vec<_>>(),
+            vec![5, 5, 2]
+        );
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk.download_id == chunks[0].download_id)
+        );
+        let finish: DownloadFinishParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_DOWNLOAD_FINISH)).unwrap();
+        assert_eq!(finish.download_id, chunks[0].download_id);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CANCEL), 0);
+
+        let empty_calls = Arc::new(Mutex::new(0usize));
+        let seen_calls = empty_calls.clone();
+        let empty = fs
+            .download_bytes("empty.bin", None, move |_, _| {
+                *seen_calls.lock().unwrap() += 1;
+            })
+            .resolve()
+            .await
+            .unwrap();
+        assert!(empty.bytes.is_empty());
+        assert_eq!(empty.size, 0);
+        assert_eq!(empty.etag, "empty-etag");
+        assert_eq!(*empty_calls.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn download_cancellation_and_failures_cancel_the_session() {
+        let (fs, requests, _server) = open_test_fs().await;
+
+        let pre = Cancellation::new();
+        pre.cancel();
+        let pre_error = fs
+            .download_bytes("pre.bin", Some(pre), |_, _| {})
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(pre_error, FsError::Io(message) if message == "transfer cancelled"));
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_BEGIN), 0);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CANCEL), 0);
+
+        let token = Cancellation::new();
+        let callback_token = token.clone();
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let seen = progress.clone();
+        let cancelled = fs
+            .download_bytes("cancel.bin", Some(token), move |done, total| {
+                seen.lock().unwrap().push((done, total));
+                callback_token.cancel();
+            })
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(cancelled, FsError::Io(message) if message == "transfer cancelled"));
+        assert_eq!(*progress.lock().unwrap(), vec![(5, 12)]);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CHUNK), 1);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_FINISH), 0);
+        let chunk: DownloadChunkParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_DOWNLOAD_CHUNK)).unwrap();
+        let cancel: DownloadCancelParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_DOWNLOAD_CANCEL)).unwrap();
+        assert_eq!(cancel.download_id, chunk.download_id);
+
+        let broken = fs
+            .download_bytes("broken.bin", None, |_, _| {})
+            .resolve()
+            .await
+            .unwrap_err();
+        match broken {
+            FsError::Conflict {
+                current_etag,
+                mtime,
+                size,
+            } => {
+                assert_eq!(current_etag, "fresh-etag");
+                assert_eq!(mtime, 5);
+                assert_eq!(size, 12);
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_FINISH), 0);
+        let broken_chunks: Vec<DownloadChunkParams> =
+            params_for(&requests, METHOD_FILES_DOWNLOAD_CHUNK);
+        assert_eq!(broken_chunks.len(), 3);
+        assert_eq!(broken_chunks[1].download_id, broken_chunks[2].download_id);
+        let cancels: Vec<DownloadCancelParams> =
+            params_for(&requests, METHOD_FILES_DOWNLOAD_CANCEL);
+        assert_eq!(cancels.len(), 2);
+        assert_eq!(cancels[1].download_id, broken_chunks[1].download_id);
+
+        let bad_data = fs
+            .download_bytes("bad-data.bin", None, |_, _| {})
+            .resolve()
+            .await
+            .unwrap_err();
+        match bad_data {
+            FsError::Io(message) => assert!(message.contains("base64")),
+            other => panic!("expected Io error, got {other:?}"),
+        }
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CANCEL), 3);
+
+        let finish_failed = fs
+            .download_bytes("finish-fails.bin", None, |_, _| {})
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(finish_failed, FsError::Io(message) if message == "download finish failed")
+        );
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_FINISH), 1);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CANCEL), 4);
+
+        let missing = fs
+            .download_bytes("missing.bin", None, |_, _| {})
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, FsError::NotFound(path) if path == "missing.bin"));
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CANCEL), 4);
+    }
+
+    const DOWNLOAD_DATA_FOR_TEST: &[u8] = b"0123456789ab";
 }
