@@ -119,6 +119,19 @@ pub struct EventView {
     pub payload: Value,
 }
 
+/// Complete file bytes returned by [`Client::resume_download`].
+///
+/// [`DownloadStatusResult`] does not carry the pinned revision's `etag` or
+/// `mtime`; callers that need them must keep the result of their earlier
+/// [`Client::download_begin`] call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumedDownload {
+    pub workspace_id: String,
+    pub path: String,
+    pub size: u64,
+    pub bytes: Vec<u8>,
+}
+
 impl Shared {
     async fn broadcast_event(&self, event: EventView) {
         let mut senders = self.events.lock().await;
@@ -581,11 +594,11 @@ impl Client {
                     return Err(error);
                 }
             };
-            let data = match decode_file_bytes(&chunk.data) {
+            let data = match decode_download_chunk(&chunk) {
                 Ok(data) => data,
                 Err(error) => {
                     let _ = self.download_cancel(&begin.download_id).await;
-                    return Err(ClientError::Protocol(error));
+                    return Err(error);
                 }
             };
             let received = data.len() as u64;
@@ -603,6 +616,85 @@ impl Client {
             mtime: begin.mtime,
             size: begin.size,
             data: encode_file_bytes(&bytes),
+        })
+    }
+
+    /// Continue an open download session using `partial`, the contiguous
+    /// prefix already received from offset 0, then finish the session and
+    /// return the complete raw file bytes. The pinned revision's `etag` and
+    /// `mtime` are not part of [`DownloadStatusResult`]; callers that need
+    /// them must keep the result of their earlier [`Self::download_begin`]
+    /// call. Unlike [`Self::download_bytes`], errors leave the session open
+    /// so a later call can resume again.
+    pub async fn resume_download(
+        &self,
+        download_id: &str,
+        partial: &[u8],
+    ) -> Result<ResumedDownload, ClientError> {
+        let status = self.download_status(download_id).await?;
+        let partial_len = partial.len() as u64;
+        if partial_len > status.size {
+            return Err(ClientError::Protocol(ProtocolError::new(
+                ErrorCode::InvalidParams,
+                format!(
+                    "partial data has {partial_len} bytes, more than the pinned download size {}",
+                    status.size
+                ),
+            )));
+        }
+        // `status.transferred` counts bytes returned by this session, not
+        // the next file offset; `partial` determines where the missing range
+        // starts.
+        let chunk_size = u64::from(status.chunk_size.max(1));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(partial);
+        let mut offset = partial_len;
+        while offset < status.size {
+            let length = (status.size - offset).min(chunk_size);
+            let chunk = self
+                .download_chunk(
+                    download_id,
+                    offset,
+                    u32::try_from(length).unwrap_or(u32::MAX),
+                )
+                .await?;
+            if chunk.offset != offset {
+                return Err(ClientError::Protocol(ProtocolError::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "download chunk offset {} does not match requested offset {offset}",
+                        chunk.offset
+                    ),
+                )));
+            }
+            let data = decode_download_chunk(&chunk)?;
+            if data.is_empty() {
+                return Err(ClientError::Protocol(ProtocolError::new(
+                    ErrorCode::Internal,
+                    "server returned an empty download chunk before the pinned size",
+                )));
+            }
+            if offset.saturating_add(data.len() as u64) > status.size {
+                return Err(ClientError::Protocol(ProtocolError::new(
+                    ErrorCode::Internal,
+                    "server returned more download bytes than the pinned size",
+                )));
+            }
+            bytes.extend_from_slice(&data);
+            offset += data.len() as u64;
+            if chunk.eof && offset < status.size {
+                return Err(ClientError::Protocol(ProtocolError::new(
+                    ErrorCode::Internal,
+                    "download chunk ended before the pinned size",
+                )));
+            }
+        }
+        self.download_finish(download_id).await?;
+        Ok(ResumedDownload {
+            workspace_id: status.workspace_id,
+            path: status.path,
+            size: status.size,
+            bytes,
         })
     }
 
@@ -775,6 +867,10 @@ impl AsyncWrite for ChildIo {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stdin).poll_shutdown(cx)
     }
+}
+
+fn decode_download_chunk(chunk: &FileChunk) -> Result<Vec<u8>, ClientError> {
+    decode_file_bytes(&chunk.data).map_err(ClientError::Protocol)
 }
 
 fn spawn_reader<R>(
@@ -978,12 +1074,384 @@ async fn read_frame_async<R: AsyncBufRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncWriteExt, duplex};
+    use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
+
+    const DOWNLOAD_ID: &str = "download-1";
+
+    struct ScriptServer {
+        reader: BufReader<tokio::io::ReadHalf<DuplexStream>>,
+        writer: tokio::io::WriteHalf<DuplexStream>,
+    }
+
+    impl ScriptServer {
+        async fn read_client_message(&mut self) -> ClientMessage {
+            let frame = read_frame_async(&mut self.reader)
+                .await
+                .expect("read frame")
+                .expect("stream closed");
+            decode(&frame).expect("decode client message")
+        }
+
+        async fn send_server_message(&mut self, message: &ServerMessage) {
+            let mut bytes = encode(message).unwrap();
+            bytes.push(b'\n');
+            self.writer.write_all(&bytes).await.unwrap();
+            self.writer.flush().await.unwrap();
+        }
+
+        async fn handshake(&mut self) {
+            let hello = self.read_client_message().await;
+            assert!(matches!(hello, ClientMessage::Hello { .. }));
+            let welcome = ServerMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                server_version: "0.2.4".into(),
+                platform: cob_server_protocol::PlatformInfo {
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                },
+                capabilities: Vec::new(),
+                heartbeat_interval_ms: 50,
+            };
+            self.send_server_message(&welcome).await;
+        }
+
+        async fn expect_request(&mut self, method: &str) -> (u64, Value) {
+            match self.read_client_message().await {
+                ClientMessage::Request {
+                    id,
+                    method: actual,
+                    params,
+                } => {
+                    assert_eq!(actual, method);
+                    (id, params)
+                }
+                other => panic!("expected {method} request, got {other:?}"),
+            }
+        }
+
+        async fn reply_ok<T: Serialize>(&mut self, id: u64, result: &T) {
+            let value = serde_json::to_value(result).unwrap();
+            self.send_server_message(&ServerMessage::response_ok(id, value))
+                .await;
+        }
+
+        async fn reply_error(&mut self, id: u64, error: ProtocolError) {
+            self.send_server_message(&ServerMessage::response_err(id, error))
+                .await;
+        }
+
+        async fn drain_until_goodbye(&mut self) -> Vec<String> {
+            let mut methods = Vec::new();
+            loop {
+                let frame = match read_frame_async(&mut self.reader).await {
+                    Ok(Some(frame)) => frame,
+                    _ => break,
+                };
+                match decode::<ClientMessage>(&frame).unwrap() {
+                    ClientMessage::Request { id, method, .. } => {
+                        methods.push(method);
+                        self.reply_error(
+                            id,
+                            ProtocolError::new(ErrorCode::InvalidParams, "unexpected request"),
+                        )
+                        .await;
+                    }
+                    ClientMessage::Goodbye => break,
+                    _ => {}
+                }
+            }
+            methods
+        }
+    }
+
+    async fn scripted_client<F, Fut>(script: F) -> (Client, JoinHandle<()>)
+    where
+        F: FnOnce(ScriptServer) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
+        let (client_side, server_side) = duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let (read_half, write_half) = tokio::io::split(server_side);
+            let mut server = ScriptServer {
+                reader: BufReader::new(read_half),
+                writer: write_half,
+            };
+            server.handshake().await;
+            script(server).await;
+        });
+        let (client, _) = Client::connect(client_side, ClientIdentity::default())
+            .await
+            .unwrap();
+        (client, server)
+    }
+
+    fn download_status_result(
+        size: u64,
+        chunk_size: u32,
+        transferred: u64,
+    ) -> DownloadStatusResult {
+        DownloadStatusResult {
+            download_id: DOWNLOAD_ID.into(),
+            workspace_id: "workspace-1".into(),
+            path: "file.bin".into(),
+            transferred,
+            size,
+            chunk_size,
+        }
+    }
+
+    fn download_chunk_result(offset: u64, bytes: &[u8], eof: bool) -> FileChunk {
+        FileChunk {
+            download_id: DOWNLOAD_ID.into(),
+            offset,
+            data: encode_file_bytes(bytes),
+            eof,
+        }
+    }
+
+    async fn expect_download_status(server: &mut ScriptServer, status: DownloadStatusResult) {
+        let (id, params) = server.expect_request(METHOD_FILES_DOWNLOAD_STATUS).await;
+        let params: DownloadStatusParams = serde_json::from_value(params).unwrap();
+        assert_eq!(params.download_id, DOWNLOAD_ID);
+        server.reply_ok(id, &status).await;
+    }
+
+    async fn expect_download_chunk(server: &mut ScriptServer, offset: u64, length: u32) -> u64 {
+        let (id, params) = server.expect_request(METHOD_FILES_DOWNLOAD_CHUNK).await;
+        let params: DownloadChunkParams = serde_json::from_value(params).unwrap();
+        assert_eq!(params.download_id, DOWNLOAD_ID);
+        assert_eq!(params.offset, offset);
+        assert_eq!(params.length, length);
+        id
+    }
+
+    async fn expect_download_finish(server: &mut ScriptServer) {
+        let (id, params) = server.expect_request(METHOD_FILES_DOWNLOAD_FINISH).await;
+        let params: DownloadFinishParams = serde_json::from_value(params).unwrap();
+        assert_eq!(params.download_id, DOWNLOAD_ID);
+        server.reply_ok(id, &OperationResult::ok()).await;
+    }
 
     #[test]
     fn child_io_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<ChildIo>();
+    }
+
+    #[tokio::test]
+    async fn resume_download_appends_missing_chunks_from_partial() {
+        let payload = b"abcdefghijklmnopqrstuvwxyz";
+        let (client, server) = scripted_client(move |mut server| async move {
+            expect_download_status(
+                &mut server,
+                download_status_result(payload.len() as u64, 10, 0),
+            )
+            .await;
+            let id = expect_download_chunk(&mut server, 7, 10).await;
+            let chunk = download_chunk_result(7, &payload[7..17], false);
+            server.reply_ok(id, &chunk).await;
+            let id = expect_download_chunk(&mut server, 17, 9).await;
+            let chunk = download_chunk_result(17, &payload[17..26], true);
+            server.reply_ok(id, &chunk).await;
+            expect_download_finish(&mut server).await;
+        })
+        .await;
+
+        let resumed = client
+            .resume_download(DOWNLOAD_ID, &payload[..7])
+            .await
+            .unwrap();
+        assert_eq!(resumed.workspace_id, "workspace-1");
+        assert_eq!(resumed.path, "file.bin");
+        assert_eq!(resumed.size, payload.len() as u64);
+        assert_eq!(resumed.bytes, payload.as_slice());
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_download_with_empty_partial_downloads_full_file() {
+        let payload = b"abcde";
+        let (client, server) = scripted_client(move |mut server| async move {
+            expect_download_status(&mut server, download_status_result(5, 4, 0)).await;
+            let id = expect_download_chunk(&mut server, 0, 4).await;
+            let chunk = download_chunk_result(0, &payload[..4], false);
+            server.reply_ok(id, &chunk).await;
+            let id = expect_download_chunk(&mut server, 4, 1).await;
+            let chunk = download_chunk_result(4, &payload[4..], true);
+            server.reply_ok(id, &chunk).await;
+            expect_download_finish(&mut server).await;
+        })
+        .await;
+
+        let resumed = client.resume_download(DOWNLOAD_ID, b"").await.unwrap();
+        assert_eq!(resumed.size, 5);
+        assert_eq!(resumed.bytes, payload.as_slice());
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_download_finishes_zero_byte_file_without_chunks() {
+        let (client, server) = scripted_client(|mut server| async move {
+            expect_download_status(&mut server, download_status_result(0, 8, 0)).await;
+            expect_download_finish(&mut server).await;
+        })
+        .await;
+
+        let resumed = client.resume_download(DOWNLOAD_ID, b"").await.unwrap();
+        assert_eq!(resumed.workspace_id, "workspace-1");
+        assert_eq!(resumed.path, "file.bin");
+        assert_eq!(resumed.size, 0);
+        assert!(resumed.bytes.is_empty());
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_download_rejects_partial_larger_than_size() {
+        let (client, server) = scripted_client(|mut server| async move {
+            expect_download_status(&mut server, download_status_result(3, 8, 0)).await;
+            let methods = server.drain_until_goodbye().await;
+            assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+        })
+        .await;
+
+        let error = client
+            .resume_download(DOWNLOAD_ID, b"abcd")
+            .await
+            .unwrap_err();
+        match error {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::InvalidParams);
+                assert!(error.message.contains("partial"), "{}", error.message);
+                assert!(error.message.contains('3'), "{}", error.message);
+            }
+            other => panic!("expected invalid_params, got {other:?}"),
+        }
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_download_keeps_session_open_after_chunk_error() {
+        let payload = b"0123456789";
+        let (client, server) = scripted_client(move |mut server| async move {
+            expect_download_status(&mut server, download_status_result(10, 4, 0)).await;
+            let id = expect_download_chunk(&mut server, 3, 4).await;
+            server
+                .reply_error(
+                    id,
+                    ProtocolError::new(ErrorCode::Internal, "transient chunk failure"),
+                )
+                .await;
+
+            expect_download_status(&mut server, download_status_result(10, 4, 0)).await;
+            let id = expect_download_chunk(&mut server, 3, 4).await;
+            let chunk = download_chunk_result(3, &payload[3..7], false);
+            server.reply_ok(id, &chunk).await;
+            let id = expect_download_chunk(&mut server, 7, 3).await;
+            let chunk = download_chunk_result(7, &payload[7..10], true);
+            server.reply_ok(id, &chunk).await;
+            expect_download_finish(&mut server).await;
+        })
+        .await;
+
+        let partial = &payload[..3];
+        let first = client.resume_download(DOWNLOAD_ID, partial).await;
+        match first {
+            Err(ClientError::Protocol(error)) => {
+                assert_eq!(error.code, ErrorCode::Internal);
+                assert_eq!(error.message, "transient chunk failure");
+            }
+            other => panic!("expected chunk error, got {other:?}"),
+        }
+        let resumed = client.resume_download(DOWNLOAD_ID, partial).await.unwrap();
+        assert_eq!(resumed.size, 10);
+        assert_eq!(resumed.bytes, payload.as_slice());
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_download_rejects_non_advancing_empty_chunk() {
+        let (client, server) = scripted_client(|mut server| async move {
+            expect_download_status(&mut server, download_status_result(5, 4, 0)).await;
+            let id = expect_download_chunk(&mut server, 0, 4).await;
+            let chunk = download_chunk_result(0, b"", false);
+            server.reply_ok(id, &chunk).await;
+            let methods = server.drain_until_goodbye().await;
+            assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+        })
+        .await;
+
+        let error = client.resume_download(DOWNLOAD_ID, b"").await.unwrap_err();
+        match error {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::Internal);
+                assert!(error.message.contains("empty"), "{}", error.message);
+            }
+            other => panic!("expected empty-chunk error, got {other:?}"),
+        }
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_download_maps_invalid_base64_to_protocol_error() {
+        let (client, server) = scripted_client(|mut server| async move {
+            expect_download_status(&mut server, download_status_result(4, 4, 0)).await;
+            let id = expect_download_chunk(&mut server, 0, 4).await;
+            let chunk = FileChunk {
+                download_id: DOWNLOAD_ID.into(),
+                offset: 0,
+                data: "!!!not-base64!!!".into(),
+                eof: false,
+            };
+            server.reply_ok(id, &chunk).await;
+            let methods = server.drain_until_goodbye().await;
+            assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+        })
+        .await;
+
+        let error = client.resume_download(DOWNLOAD_ID, b"").await.unwrap_err();
+        match error {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::InvalidParams);
+                assert!(
+                    error.message.contains("invalid base64"),
+                    "{}",
+                    error.message
+                );
+            }
+            other => panic!("expected invalid base64 protocol error, got {other:?}"),
+        }
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_download_rejects_mismatched_chunk_offset() {
+        let (client, server) = scripted_client(|mut server| async move {
+            expect_download_status(&mut server, download_status_result(5, 4, 0)).await;
+            let id = expect_download_chunk(&mut server, 0, 4).await;
+            let chunk = download_chunk_result(2, b"abcd", false);
+            server.reply_ok(id, &chunk).await;
+            let methods = server.drain_until_goodbye().await;
+            assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+        })
+        .await;
+
+        let error = client.resume_download(DOWNLOAD_ID, b"").await.unwrap_err();
+        match error {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::Internal);
+                assert!(error.message.contains("offset"), "{}", error.message);
+            }
+            other => panic!("expected offset mismatch error, got {other:?}"),
+        }
+        client.close().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]
