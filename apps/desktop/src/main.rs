@@ -32,6 +32,8 @@ mod runtime;
 mod search_model;
 #[allow(dead_code)]
 mod server_backend;
+#[allow(dead_code)]
+mod server_git;
 mod terminal_pane;
 mod terminal_title_buttons;
 mod theme;
