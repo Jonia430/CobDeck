@@ -1017,10 +1017,7 @@ mod tests {
         paths.sort();
         assert_eq!(
             paths,
-            vec![
-                ".env".to_string(),
-                ".github/workflows/ci.yml".to_string(),
-            ]
+            vec![".env".to_string(), ".github/workflows/ci.yml".to_string(),]
         );
         let _ = fs::remove_dir_all(root);
     }

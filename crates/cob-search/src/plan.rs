@@ -146,11 +146,7 @@ impl SearchPlan {
     /// read them over SFTP and filter remote hits with the same rules as the
     /// local walker. VCS metadata and built-in dependency directories are not
     /// descended.
-    pub fn ignore_files_command(
-        &self,
-        root: &str,
-        quote: impl Fn(&str) -> String,
-    ) -> String {
+    pub fn ignore_files_command(&self, root: &str, quote: impl Fn(&str) -> String) -> String {
         let mut dirs: Vec<String> = VCS_DIRS.iter().map(|name| (*name).to_string()).collect();
         for name in self.effective_exclude_dirs() {
             if !dirs.contains(&name) {
@@ -382,11 +378,7 @@ pub struct RemoteSearchOutput {
 /// Parse `grep -n` output (`./path:line:text`) into content hits, attaching
 /// `grep -C` context (`./path-line-text`) to the neighbouring match. A `--`
 /// line ends one context group; grep emits it when matches are not adjacent.
-pub fn parse_grep_lines(
-    output: &str,
-    limit: usize,
-    include_hidden: bool,
-) -> Vec<RemoteContentHit> {
+pub fn parse_grep_lines(output: &str, limit: usize, include_hidden: bool) -> Vec<RemoteContentHit> {
     let mut hits = Vec::new();
     let mut group: Vec<GrepEntry> = Vec::new();
     for line in output.lines() {
@@ -687,11 +679,8 @@ mod tests {
             hidden: true,
             ..SearchOptions::default()
         };
-        let command = plan(options, SearchMode::Names { limit: 10 }).remote_command(
-            "/srv/app",
-            "github",
-            quote,
-        );
+        let command = plan(options, SearchMode::Names { limit: 10 })
+            .remote_command("/srv/app", "github", quote);
         assert!(!command.contains("*/.*"), "{command}");
         for name in [".git", ".hg", ".svn"] {
             assert!(command.contains(&format!("-name '{name}'")), "{command}");
