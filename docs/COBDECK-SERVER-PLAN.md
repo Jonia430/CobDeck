@@ -982,3 +982,39 @@ Desktop (cobdeck)
 - gix 与 Git CLI 在 filters/LFS/submodule/异常仓库上的行为差异尚缺兼容测试；log 同时间提交的遍历顺序与签名/标签等细节未与所有 Git 配置组合验证。
 - merge/rebase/cherry-pick/abort/continue/resolve 等复杂写操作仍未接入；push 的凭据交互、超时与进度流未建模。
 - 长 Git 查询仍同步执行，协议 `Cancel` 只取消客户端等待，不中止服务端执行。
+
+## 32. M1 第十九阶段落地记录（2026-12-19）
+
+范围：并行交付桌面端适配层第二切片、桌面端焦点/回连测试修复、传输进度配置化与 CLI 开关及 flaky 测试稳定化；经集成分支 `integration/m1-wave-1`（提交 `9c2f6f5`、`14f05ae`、`ee8c6eb`）合入 `develop`，另以 `b1593a1` 修复 `cob-search` 既有 rustfmt 差异。
+
+### 32.1 新增与调整
+
+- **桌面端 `apps/desktop/src/server_backend.rs`（T4，`feat/desktop-server-adapter-2`）**：
+  - 新增 `find_names`（`files.find`）与 `search_content`（`files.search`）：把桌面 `SearchOptions` 映射为协议 `SearchOptionsParams`，将 `FilesFindResult`/`FilesSearchResult` 转为 `NameSearchResult`/`RemoteContentResult`（保留 `truncated`、`timed_out` 与命中字段）；支持客户端截止时间（`request_with_timeout`）与协作式 `Cancellation` 轮询，超时/取消返回空结果。
+  - 新增 Git 只读 RPC 封装：`git_status`、`git_diff(path, orig_path, staged)`、`git_log(limit)`、`git_show(revision)`、`git_branches`，走现有 request 通道并返回协议结果类型（`GitStatusResult` 等），错误映射沿用 `FsError`。
+  - 模块注释明确限制：当前 `cob-server-client` 无公开逐请求取消接口，服务端同步执行，取消仅停止本地等待，迟到响应由客户端丢弃。
+  - 测试：新增 6 个（模块内共 19 个）；脚本化 `tokio::io::duplex` 服务端覆盖 method 名、参数序列化、响应解析、错误映射，以及搜索超时/取消返回空结果。
+- **桌面端焦点/回连测试与格式（T5，`fix/desktop-focus-reconnect-tests`）**：
+  - `app.rs` 的 `deferred_restore_tests` 改用 `wait_for_shell_requests`（只等待服务端收到 shell 请求，不 `run_until_parked` 驱动连接结果），并新增断言确认占位面板处于未连接状态；3 个失败用例恢复通过。
+  - `terminal_pane.rs` 回连测试去除等待循环中的 `run_until_parked`，用 `cx.executor().advance_clock(60ms)` 释放 `set_visible(true)` 调度的旧 view 刷新帧，并断言焦点句柄与已连接终端不 arm `focus_on_ready`；2 个失败用例恢复通过。
+  - 修复 `apps/desktop/src/backend.rs` 既有 2 处 rustfmt 差异。
+- **`cob-server-core` / `cobdeck-server`（T6，`feat/server-transfer-config`）**：
+  - `Core::with_transfer_progress_log_limit(usize)` 覆盖每 workspace 的传输进度日志配额；`0` 回退默认 `TRANSFER_PROGRESS_LOG_LIMIT = 32`；`WorkspaceState::append_events`/`trim_progress_log` 使用配置值，上传与下载共享配额，满日志保护与非进度事件语义不变。
+  - 新增 CLI 开关并与现有 `--heartbeat-ms` 风格一致：`--upload-progress-ms N`、`--download-progress-ms N`（允许 `0` 表示每个推进 chunk 都发，默认 100）、`--transfer-progress-log-limit N`（必须 > 0）；更新 `--help`/模块注释，`serve_stdio` 构造 `Core` 并传入 `Connection::with_core`。
+  - 稳定化 `workspace::tests::git_write_publishes_event_immediately_and_refreshes_status`：写入前订阅事件并等待该写入的 watcher `files.changed` 批次落定再记录 `generation_before`；断言即时 `git.changed` 的 `generation > generation_before`，状态查询 `generation >= payload.generation`（允许 watcher 随后因 `.git/index` 发布元数据批次）且暂存结果正确。
+  - 测试：`cob-server-core` 新增 1 个（自定义配额、0 回退默认、上传/下载共享配额、满日志保护、混合满日志）；`cobdeck-server` 新增 3 个单元参数解析测试（共 3 个）与 1 个 `stdio` 端到端测试（共 15 个）。
+- **格式修复**：`crates/cob-search/src/lib.rs` 与 `plan.rs` 的 4 处既有 rustfmt 差异已修正，`cargo fmt --all -- --check` 通过。
+
+### 32.2 测试
+
+- 集成门禁（`integration/m1-wave-1 @ ee8c6eb`）：`cargo test --workspace` 1177 passed / 0 failed（7 ignored）；`scripts/check-layers.ps1` 通过；`cargo fmt --all -- --check` 在 `b1593a1` 后通过；release/package 未跑。
+- 切片测试：`cargo test -p cobdeck server_backend` 19 passed；`cargo test -p cobdeck` 通过（含 5 个修复用例）；`cargo test -p cob-server-core -p cob-server-protocol -p cobdeck-server` 通过。
+
+### 32.3 M1 尚未完成
+
+- 桌面端 `Backend` 枚举、Files/GIT 面板、diff（`diff_pane.rs`）与远程窗口流程尚未切换到 `ServerFs`；`server_backend` 新方法尚未接入 UI，模块仍为 `#[allow(dead_code)]`；Git 只读结果尚未转换为 app 旧模型。
+- 事件订阅（`events.subscribe`/`events.since`）与连接关闭/重连生命周期、分块上传/下载适配层、`open_via_ssh` 自动化测试与远程窗口接入、打包内置各目标 server 二进制仍未做。
+- 搜索超时/取消仅客户端语义，服务端仍同步执行；协议无逐请求取消能力。
+- `with_transfer_progress_log_limit` 对 `> EVENT_LOG_LIMIT` 的值不做截断（受日志总容量约束）；`transfer.rs` 未改动，进度节流间隔配置沿用既有构造器；长操作取消（搜索/Git）、服务端回收站语义、错误细分仍未做。
+- gix 与 Git CLI 在 filters/LFS/submodule/异常仓库上的兼容测试、Git 复杂写操作、push 凭据/超时/进度流仍未覆盖。
+- 事件队列满时不可合并事件的丢弃/滞后计数、其他 topic 的日志配额与合并、`started`/终态容量隔离仍未做。
