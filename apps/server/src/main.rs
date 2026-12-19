@@ -14,6 +14,9 @@
 //!   --transfer-progress-log-limit N  maximum retained upload/download
 //!                                    progress snapshots per workspace log
 //!                                    (must be > 0; default 32)
+//!   --transfer-lifecycle-log-limit N  maximum retained upload/download
+//!                                     lifecycle events per workspace log
+//!                                     (must be > 0; default 64)
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -37,6 +40,7 @@ USAGE:
     cobdeck-server --stdio [--state-dir PATH] [--heartbeat-ms N]
                    [--upload-progress-ms N] [--download-progress-ms N]
                    [--transfer-progress-log-limit N]
+                   [--transfer-lifecycle-log-limit N]
     cobdeck-server --info
     cobdeck-server --version
 
@@ -44,6 +48,7 @@ OPTIONS:
     --upload-progress-ms N         upload progress throttle in ms (0 = every chunk, default 100)
     --download-progress-ms N       download progress throttle in ms (0 = every chunk, default 100)
     --transfer-progress-log-limit N  retained progress snapshots per workspace log (> 0, default 32)
+    --transfer-lifecycle-log-limit N retained lifecycle events per workspace log (> 0, default 64)
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -62,6 +67,7 @@ struct Args {
     upload_progress_ms: Option<u64>,
     download_progress_ms: Option<u64>,
     transfer_progress_log_limit: Option<usize>,
+    transfer_lifecycle_log_limit: Option<usize>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -85,6 +91,7 @@ where
     let mut upload_progress_ms = None;
     let mut download_progress_ms = None;
     let mut transfer_progress_log_limit = None;
+    let mut transfer_lifecycle_log_limit = None;
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -125,6 +132,20 @@ where
                 }
                 transfer_progress_log_limit = Some(parsed);
             }
+            "--transfer-lifecycle-log-limit" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--transfer-lifecycle-log-limit needs a number".to_string())?;
+                let parsed = value.parse::<usize>().map_err(|_| {
+                    format!("invalid --transfer-lifecycle-log-limit value: {value}")
+                })?;
+                if parsed == 0 {
+                    return Err(
+                        "--transfer-lifecycle-log-limit must be greater than zero".to_string()
+                    );
+                }
+                transfer_lifecycle_log_limit = Some(parsed);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -135,6 +156,7 @@ where
         upload_progress_ms,
         download_progress_ms,
         transfer_progress_log_limit,
+        transfer_lifecycle_log_limit,
     })
 }
 
@@ -225,6 +247,9 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(limit) = args.transfer_progress_log_limit {
         core = core.with_transfer_progress_log_limit(limit);
+    }
+    if let Some(limit) = args.transfer_lifecycle_log_limit {
+        core = core.with_transfer_lifecycle_log_limit(limit);
     }
     let config = ServerConfig::new().with_heartbeat_interval(heartbeat);
     let mut connection = Connection::with_core(config, Arc::new(core));
@@ -319,6 +344,7 @@ mod tests {
         assert_eq!(defaults.upload_progress_ms, None);
         assert_eq!(defaults.download_progress_ms, None);
         assert_eq!(defaults.transfer_progress_log_limit, None);
+        assert_eq!(defaults.transfer_lifecycle_log_limit, None);
 
         let parsed = parse(&[
             "--stdio",
@@ -332,6 +358,8 @@ mod tests {
             "1500",
             "--transfer-progress-log-limit",
             "8",
+            "--transfer-lifecycle-log-limit",
+            "16",
         ])
         .unwrap();
         assert_eq!(parsed.mode, Mode::Stdio);
@@ -340,6 +368,7 @@ mod tests {
         assert_eq!(parsed.upload_progress_ms, Some(0));
         assert_eq!(parsed.download_progress_ms, Some(1500));
         assert_eq!(parsed.transfer_progress_log_limit, Some(8));
+        assert_eq!(parsed.transfer_lifecycle_log_limit, Some(16));
 
         let help = parse(&["--help"]).unwrap();
         assert_eq!(help.mode, Mode::Help);
@@ -365,6 +394,24 @@ mod tests {
             parse(&["--stdio", "--transfer-progress-log-limit"]).unwrap_err(),
             "--transfer-progress-log-limit needs a number"
         );
+        assert_eq!(
+            parse(&["--stdio", "--transfer-lifecycle-log-limit", "0"]).unwrap_err(),
+            "--transfer-lifecycle-log-limit must be greater than zero"
+        );
+        assert!(
+            parse(&["--stdio", "--transfer-lifecycle-log-limit", "-1"])
+                .unwrap_err()
+                .contains("invalid --transfer-lifecycle-log-limit value")
+        );
+        assert!(
+            parse(&["--stdio", "--transfer-lifecycle-log-limit", "many"])
+                .unwrap_err()
+                .contains("invalid --transfer-lifecycle-log-limit value")
+        );
+        assert_eq!(
+            parse(&["--stdio", "--transfer-lifecycle-log-limit"]).unwrap_err(),
+            "--transfer-lifecycle-log-limit needs a number"
+        );
         assert!(
             parse(&["--stdio", "--upload-progress-ms", "later"])
                 .unwrap_err()
@@ -386,5 +433,6 @@ mod tests {
         assert!(USAGE.contains("--upload-progress-ms"));
         assert!(USAGE.contains("--download-progress-ms"));
         assert!(USAGE.contains("--transfer-progress-log-limit"));
+        assert!(USAGE.contains("--transfer-lifecycle-log-limit"));
     }
 }

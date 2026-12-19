@@ -53,6 +53,13 @@ pub const EVENT_LOG_LIMIT: usize = 256;
 /// entries left behind by unusual event streams. Override with
 /// [`Core::with_transfer_progress_log_limit`].
 pub const TRANSFER_PROGRESS_LOG_LIMIT: usize = 32;
+/// Default maximum number of transfer lifecycle events (`started`, `completed`
+/// and `cancelled` for uploads and downloads together) retained in one
+/// workspace event log for `events.since` replay. Lifecycle events are never
+/// coalesced, so this quota bounds them independently from retained progress
+/// snapshots and non-transfer events. Override with
+/// [`Core::with_transfer_lifecycle_log_limit`].
+pub const TRANSFER_LIFECYCLE_LOG_LIMIT: usize = 64;
 /// Maximum number of live events queued for one connection before older
 /// events are dropped and a lag notice is recorded.
 pub const EVENT_QUEUE_LIMIT: usize = 256;
@@ -119,6 +126,7 @@ pub struct Core {
     upload_progress_interval: Duration,
     download_progress_interval: Duration,
     transfer_progress_log_limit: usize,
+    transfer_lifecycle_log_limit: usize,
     transfer_idle_timeout: Duration,
 }
 
@@ -203,7 +211,7 @@ impl StreamState {
     }
 }
 
-/// Extract `(state, transfer_id)` from an upload or download progress event
+/// Extract `(state, transfer_id)` from an upload or download transfer event
 /// payload.
 fn transfer_event_identity<'a>(topic: &str, payload: &'a Value) -> Option<(&'a str, &'a str)> {
     let id_field = match topic {
@@ -246,21 +254,44 @@ fn is_retained_progress_for(record: &RecordPayload, topic: &str, transfer_id: &s
         )
 }
 
+fn is_retained_lifecycle(record: &RecordPayload) -> bool {
+    matches!(
+        transfer_event_identity(&record.topic, &record.payload),
+        Some((state, _)) if state != "progress"
+    )
+}
+
 fn oldest_progress_index(log: &VecDeque<RecordPayload>) -> Option<usize> {
     log.iter().position(is_retained_progress)
+}
+
+fn oldest_lifecycle_index(log: &VecDeque<RecordPayload>) -> Option<usize> {
+    log.iter().position(is_retained_lifecycle)
 }
 
 /// Drop the oldest retained transfer progress snapshots until the per-workspace
 /// quota `limit` is met again. Upload and download progress snapshots share the
 /// same quota.
 fn trim_progress_log(log: &mut VecDeque<RecordPayload>, limit: usize) {
-    let mut count = log
-        .iter()
-        .filter(|record| is_retained_progress(record))
-        .count();
+    trim_transfer_log(log, limit, is_retained_progress);
+}
+
+/// Drop the oldest retained transfer lifecycle events until the per-workspace
+/// quota `limit` is met again. Upload and download lifecycle events share the
+/// same quota, independent from progress snapshots and non-transfer events.
+fn trim_lifecycle_log(log: &mut VecDeque<RecordPayload>, limit: usize) {
+    trim_transfer_log(log, limit, is_retained_lifecycle);
+}
+
+fn trim_transfer_log(
+    log: &mut VecDeque<RecordPayload>,
+    limit: usize,
+    is_retained: fn(&RecordPayload) -> bool,
+) {
+    let mut count = log.iter().filter(|record| is_retained(record)).count();
     let mut index = 0;
     while index < log.len() && count > limit {
-        if is_retained_progress(&log[index]) {
+        if is_retained(&log[index]) {
             log.remove(index);
             count -= 1;
         } else {
@@ -375,6 +406,7 @@ impl Core {
             upload_progress_interval: UPLOAD_PROGRESS_EVENT_INTERVAL,
             download_progress_interval: DOWNLOAD_PROGRESS_EVENT_INTERVAL,
             transfer_progress_log_limit: TRANSFER_PROGRESS_LOG_LIMIT,
+            transfer_lifecycle_log_limit: TRANSFER_LIFECYCLE_LOG_LIMIT,
             transfer_idle_timeout: transfer::TRANSFER_IDLE_TIMEOUT,
         }
     }
@@ -400,6 +432,23 @@ impl Core {
     pub fn with_transfer_progress_log_limit(mut self, limit: usize) -> Self {
         self.transfer_progress_log_limit = if limit == 0 {
             TRANSFER_PROGRESS_LOG_LIMIT
+        } else {
+            limit
+        };
+        self
+    }
+
+    /// Override the maximum number of transfer lifecycle events (`started`,
+    /// `completed`, `cancelled`) retained per workspace event log. Upload and
+    /// download lifecycle events share this quota independently from the
+    /// progress snapshot quota and non-transfer events.
+    ///
+    /// A limit of `0` is treated as omitted and keeps
+    /// [`TRANSFER_LIFECYCLE_LOG_LIMIT`]. Values larger than [`EVENT_LOG_LIMIT`]
+    /// are accepted but cannot retain more than the bounded event log holds.
+    pub fn with_transfer_lifecycle_log_limit(mut self, limit: usize) -> Self {
+        self.transfer_lifecycle_log_limit = if limit == 0 {
+            TRANSFER_LIFECYCLE_LOG_LIMIT
         } else {
             limit
         };
@@ -450,9 +499,10 @@ impl Core {
             .filter(|name| !name.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| canonical.display().to_string());
-        let state = Arc::new(WorkspaceState::with_transfer_progress_log_limit(
+        let state = Arc::new(WorkspaceState::with_transfer_log_limits(
             id.clone(),
             self.transfer_progress_log_limit,
+            self.transfer_lifecycle_log_limit,
         ));
         let watcher = start_watcher(&canonical, &id, state.clone(), self.broadcast.clone());
         let workspace = Workspace {
@@ -1245,6 +1295,8 @@ struct WorkspaceState {
     log: Mutex<VecDeque<RecordPayload>>,
     /// Shared upload/download progress snapshot quota for this workspace.
     transfer_progress_log_limit: usize,
+    /// Shared upload/download lifecycle event quota for this workspace.
+    transfer_lifecycle_log_limit: usize,
     /// Cached `git status` keyed by workspace generation. Watcher batches
     /// advance the generation; direct file mutations clear the entry.
     git_status: Mutex<Option<(u64, GitStatusResult)>>,
@@ -1256,19 +1308,38 @@ struct WorkspaceState {
 impl WorkspaceState {
     #[cfg(test)]
     fn new(id: String) -> Self {
-        Self::with_transfer_progress_log_limit(id, TRANSFER_PROGRESS_LOG_LIMIT)
+        Self::with_transfer_log_limits(
+            id,
+            TRANSFER_PROGRESS_LOG_LIMIT,
+            TRANSFER_LIFECYCLE_LOG_LIMIT,
+        )
     }
 
+    #[cfg(test)]
     fn with_transfer_progress_log_limit(id: String, limit: usize) -> Self {
+        Self::with_transfer_log_limits(id, limit, TRANSFER_LIFECYCLE_LOG_LIMIT)
+    }
+
+    #[cfg(test)]
+    fn with_transfer_lifecycle_log_limit(id: String, limit: usize) -> Self {
+        Self::with_transfer_log_limits(id, TRANSFER_PROGRESS_LOG_LIMIT, limit)
+    }
+
+    fn with_transfer_log_limits(id: String, progress_limit: usize, lifecycle_limit: usize) -> Self {
         Self {
             id,
             generation: AtomicU64::new(0),
             seq: AtomicU64::new(0),
             log: Mutex::new(VecDeque::new()),
-            transfer_progress_log_limit: if limit == 0 {
+            transfer_progress_log_limit: if progress_limit == 0 {
                 TRANSFER_PROGRESS_LOG_LIMIT
             } else {
-                limit
+                progress_limit
+            },
+            transfer_lifecycle_log_limit: if lifecycle_limit == 0 {
+                TRANSFER_LIFECYCLE_LOG_LIMIT
+            } else {
+                lifecycle_limit
             },
             git_status: Mutex::new(None),
             pending_git_notice: Mutex::new(None),
@@ -1332,6 +1403,7 @@ impl WorkspaceState {
             });
             let is_progress = transfer_meta.as_ref().is_some_and(|meta| meta.0);
             let is_terminal = transfer_meta.as_ref().is_some_and(|meta| meta.1);
+            let is_lifecycle = transfer_meta.is_some() && !is_progress;
             if is_progress || is_terminal {
                 let transfer_id = &transfer_meta.as_ref().expect("transfer event").2;
                 // Keep at most one retained progress snapshot per transfer; a
@@ -1339,12 +1411,20 @@ impl WorkspaceState {
                 log.retain(|record| !is_retained_progress_for(record, &topic, transfer_id));
             }
             let mut retain_in_log = true;
-            if (is_progress || is_terminal) && log.len() >= EVENT_LOG_LIMIT {
+            if is_progress && log.len() >= EVENT_LOG_LIMIT {
                 if let Some(index) = oldest_progress_index(&log) {
                     log.remove(index);
-                } else if is_progress {
+                } else {
                     // Keep the log full of non-progress events instead of
                     // evicting them for a best-effort progress snapshot.
+                    retain_in_log = false;
+                }
+            } else if is_lifecycle && log.len() >= EVENT_LOG_LIMIT {
+                if let Some(index) = oldest_lifecycle_index(&log) {
+                    log.remove(index);
+                } else {
+                    // A full log of ordinary or progress events is never
+                    // evicted for a transfer lifecycle event.
                     retain_in_log = false;
                 }
             }
@@ -1358,6 +1438,8 @@ impl WorkspaceState {
                 log.push_back(record.clone());
                 if is_progress {
                     trim_progress_log(&mut log, self.transfer_progress_log_limit);
+                } else if is_lifecycle {
+                    trim_lifecycle_log(&mut log, self.transfer_lifecycle_log_limit);
                 }
                 while log.len() > EVENT_LOG_LIMIT {
                     log.pop_front();
@@ -3865,6 +3947,243 @@ mod tests {
                 .count(),
             EVENT_LOG_LIMIT - 2
         );
+    }
+
+    #[test]
+    fn transfer_lifecycle_log_limit_is_isolated_and_protects_full_log() {
+        let upload_event = |upload_id: &str, state: UploadEventState, received: u64| {
+            (
+                TOPIC_FILES_UPLOAD_PROGRESS.to_string(),
+                serde_json::to_value(UploadProgressEvent {
+                    workspace_id: "ws-1".into(),
+                    upload_id: upload_id.into(),
+                    path: "f.bin".into(),
+                    state,
+                    received,
+                    size: Some(100),
+                })
+                .unwrap(),
+            )
+        };
+        let download_event = |download_id: &str, state: DownloadEventState, transferred: u64| {
+            (
+                TOPIC_FILES_DOWNLOAD_PROGRESS.to_string(),
+                serde_json::to_value(DownloadProgressEvent {
+                    workspace_id: "ws-1".into(),
+                    download_id: download_id.into(),
+                    path: "f.bin".into(),
+                    state,
+                    transferred,
+                    size: 100,
+                })
+                .unwrap(),
+            )
+        };
+        let upload_progress = |upload_id: &str, received: u64| {
+            upload_event(upload_id, UploadEventState::Progress, received)
+        };
+        let files_event = || (TOPIC_FILES_CHANGED.to_string(), Value::Null);
+        let records_of = |state: &WorkspaceState,
+                          predicate: fn(&RecordPayload) -> bool|
+         -> Vec<(String, String)> {
+            let log = state.log.lock().unwrap();
+            log.iter()
+                .filter(|record| predicate(record))
+                .filter_map(|record| {
+                    let (kind, id) = transfer_event_identity(&record.topic, &record.payload)?;
+                    Some((id.to_string(), kind.to_string()))
+                })
+                .collect()
+        };
+        let lifecycle_records = |state: &WorkspaceState| records_of(state, is_retained_lifecycle);
+        let progress_records = |state: &WorkspaceState| records_of(state, is_retained_progress);
+
+        assert_eq!(TRANSFER_LIFECYCLE_LOG_LIMIT, 64);
+        let default_dir = tempfile::tempdir().unwrap();
+        let default_core = Core::new();
+        let default_info = default_core
+            .open_workspace(&default_dir.path().to_string_lossy())
+            .unwrap();
+        let default_state = default_core.workspace(&default_info.id).unwrap().state;
+        assert_eq!(
+            default_state.transfer_lifecycle_log_limit,
+            TRANSFER_LIFECYCLE_LOG_LIMIT
+        );
+
+        // Lifecycle and progress quotas are configured independently; upload
+        // and download lifecycle events share their quota without evicting
+        // progress snapshots or non-transfer events, and vice versa.
+        let custom_dir = tempfile::tempdir().unwrap();
+        let custom_core = Core::new()
+            .with_transfer_progress_log_limit(2)
+            .with_transfer_lifecycle_log_limit(2);
+        let custom_info = custom_core
+            .open_workspace(&custom_dir.path().to_string_lossy())
+            .unwrap();
+        let state = custom_core.workspace(&custom_info.id).unwrap().state;
+        assert_eq!(state.transfer_lifecycle_log_limit, 2);
+        state.append_events(vec![
+            upload_event("u-0", UploadEventState::Started, 0),
+            download_event("d-0", DownloadEventState::Started, 0),
+            upload_progress("u-p0", 1),
+            upload_event("u-1", UploadEventState::Started, 0),
+            download_event("d-1", DownloadEventState::Cancelled, 3),
+            files_event(),
+            download_event("d-p0", DownloadEventState::Progress, 3),
+        ]);
+        assert_eq!(
+            lifecycle_records(&state),
+            vec![
+                ("u-1".to_string(), "started".to_string()),
+                ("d-1".to_string(), "cancelled".to_string()),
+            ]
+        );
+        assert_eq!(
+            progress_records(&state),
+            vec![
+                ("u-p0".to_string(), "progress".to_string()),
+                ("d-p0".to_string(), "progress".to_string()),
+            ]
+        );
+        assert_eq!(
+            state
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|record| record.topic == TOPIC_FILES_CHANGED)
+                .count(),
+            1,
+            "transfer quotas never remove non-transfer events"
+        );
+
+        // A terminal lifecycle event still supersedes its own progress
+        // snapshot, and the two quotas trim only their own class.
+        state.append_events(vec![
+            upload_event("u-2", UploadEventState::Started, 0),
+            upload_progress("u-2", 2),
+            upload_event("u-2", UploadEventState::Completed, 100),
+        ]);
+        assert_eq!(
+            lifecycle_records(&state),
+            vec![
+                ("u-2".to_string(), "started".to_string()),
+                ("u-2".to_string(), "completed".to_string()),
+            ]
+        );
+        assert_eq!(
+            progress_records(&state),
+            vec![("d-p0".to_string(), "progress".to_string())]
+        );
+
+        // A zero lifecycle limit falls back to the default quota.
+        let zero_dir = tempfile::tempdir().unwrap();
+        let zero_core = Core::new().with_transfer_lifecycle_log_limit(0);
+        let zero_info = zero_core
+            .open_workspace(&zero_dir.path().to_string_lossy())
+            .unwrap();
+        let zero_state = zero_core.workspace(&zero_info.id).unwrap().state;
+        assert_eq!(
+            zero_state.transfer_lifecycle_log_limit,
+            TRANSFER_LIFECYCLE_LOG_LIMIT
+        );
+        let total = TRANSFER_LIFECYCLE_LOG_LIMIT + 2;
+        zero_state.append_events(
+            (0..total)
+                .map(|index| upload_event(&format!("z-{index}"), UploadEventState::Started, 0))
+                .collect(),
+        );
+        let retained = lifecycle_records(&zero_state);
+        assert_eq!(retained.len(), TRANSFER_LIFECYCLE_LOG_LIMIT);
+        assert_eq!(retained.first().unwrap().0, "z-2");
+        assert_eq!(retained.last().unwrap().0, "z-65");
+
+        // A full log of non-transfer events keeps them: a lifecycle event is
+        // broadcast but not retained, exactly like a progress snapshot.
+        let full = WorkspaceState::with_transfer_lifecycle_log_limit("ws-full".into(), 1);
+        full.append_events(
+            (0..EVENT_LOG_LIMIT)
+                .map(|_| files_event())
+                .collect::<Vec<_>>(),
+        );
+        let broadcasted = full.append_events(vec![
+            upload_event("l-1", UploadEventState::Started, 0),
+            upload_progress("p-1", 1),
+        ]);
+        assert_eq!(broadcasted.len(), 2);
+        assert_eq!(broadcasted[0].record.topic, TOPIC_FILES_UPLOAD_PROGRESS);
+        assert_eq!(broadcasted[1].record.topic, TOPIC_FILES_UPLOAD_PROGRESS);
+        {
+            let log = full.log.lock().unwrap();
+            assert_eq!(log.len(), EVENT_LOG_LIMIT);
+            assert!(log.iter().all(|record| record.topic == TOPIC_FILES_CHANGED));
+        }
+
+        // In a mixed full log, a lifecycle event evicts the oldest lifecycle
+        // event and a progress event evicts the oldest progress snapshot;
+        // neither evicts the other class or non-transfer events.
+        let mixed = WorkspaceState::with_transfer_lifecycle_log_limit("ws-mixed".into(), 1);
+        let mut seed: Vec<_> = (0..EVENT_LOG_LIMIT - 2).map(|_| files_event()).collect();
+        seed.push(upload_progress("u-a", 1));
+        seed.push(upload_event("l-a", UploadEventState::Started, 0));
+        mixed.append_events(seed);
+        mixed.append_events(vec![upload_event("l-b", UploadEventState::Completed, 100)]);
+        assert_eq!(
+            lifecycle_records(&mixed),
+            vec![("l-b".to_string(), "completed".to_string())]
+        );
+        assert_eq!(
+            progress_records(&mixed),
+            vec![("u-a".to_string(), "progress".to_string())]
+        );
+        mixed.append_events(vec![upload_progress("u-c", 1)]);
+        assert_eq!(
+            lifecycle_records(&mixed),
+            vec![("l-b".to_string(), "completed".to_string())]
+        );
+        assert_eq!(
+            progress_records(&mixed),
+            vec![("u-c".to_string(), "progress".to_string())]
+        );
+        {
+            let log = mixed.log.lock().unwrap();
+            assert_eq!(log.len(), EVENT_LOG_LIMIT);
+            assert_eq!(
+                log.iter()
+                    .filter(|record| record.topic == TOPIC_FILES_CHANGED)
+                    .count(),
+                EVENT_LOG_LIMIT - 2
+            );
+        }
+
+        // A full log with progress but no lifecycle events keeps the progress
+        // snapshot and drops the new lifecycle event from the retained log.
+        let progress_only =
+            WorkspaceState::with_transfer_lifecycle_log_limit("ws-progress".into(), 1);
+        let mut seed: Vec<_> = (0..EVENT_LOG_LIMIT - 1).map(|_| files_event()).collect();
+        seed.push(upload_progress("u-a", 1));
+        progress_only.append_events(seed);
+        let broadcasted =
+            progress_only.append_events(vec![upload_event("l-x", UploadEventState::Started, 0)]);
+        assert_eq!(broadcasted.len(), 1);
+        assert_eq!(
+            lifecycle_records(&progress_only),
+            Vec::<(String, String)>::new()
+        );
+        assert_eq!(
+            progress_records(&progress_only),
+            vec![("u-a".to_string(), "progress".to_string())]
+        );
+        {
+            let log = progress_only.log.lock().unwrap();
+            assert_eq!(log.len(), EVENT_LOG_LIMIT);
+            assert_eq!(
+                log.iter()
+                    .filter(|record| record.topic == TOPIC_FILES_CHANGED)
+                    .count(),
+                EVENT_LOG_LIMIT - 1
+            );
+        }
     }
 
     #[test]

@@ -961,6 +961,148 @@ async fn transfer_progress_config_flags_override_throttle_and_log_quota() {
 }
 
 #[tokio::test]
+async fn transfer_lifecycle_config_flag_isolates_quota_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let state_dir = dir.path().join(".cobdeck");
+    let mut connection = connect_command(
+        &mut server_command_with_args(
+            &state_dir,
+            2000,
+            &[
+                "--upload-progress-ms",
+                "0",
+                "--transfer-progress-log-limit",
+                "1",
+                "--transfer-lifecycle-log-limit",
+                "1",
+            ],
+        ),
+        ClientIdentity::default(),
+    )
+    .await
+    .expect("handshake");
+    let client = &connection.client;
+    let info: WorkspaceInfo = client
+        .request_typed(
+            METHOD_WORKSPACE_OPEN,
+            &OpenWorkspaceParams {
+                root: workspace.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut events = client.event_receiver().await;
+    client
+        .subscribe_events_topics(&info.id, vec![TOPIC_FILES_UPLOAD_PROGRESS.to_string()])
+        .await
+        .unwrap();
+
+    // A finished upload leaves its completed lifecycle event until the next
+    // started event trims it under the configured lifecycle quota of one.
+    let first = client
+        .upload_bytes(&info.id, "first.txt", b"ab", None, false)
+        .await
+        .unwrap();
+    assert_eq!(first.size, 2);
+    let second = client
+        .upload_begin(&UploadBeginParams {
+            workspace_id: info.id.clone(),
+            path: "second.txt".into(),
+            size: Some(2),
+            expected_etag: None,
+            force: false,
+            idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    let started_seq = loop {
+        let event = timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("upload event timed out")
+            .expect("event channel closed");
+        if event.topic != TOPIC_FILES_UPLOAD_PROGRESS {
+            continue;
+        }
+        let payload: UploadProgressEvent = serde_json::from_value(event.payload).unwrap();
+        if payload.upload_id == second.upload_id && payload.state == UploadEventState::Started {
+            break event.seq;
+        }
+    };
+    let progress = client
+        .upload_chunk(&second.upload_id, 0, b"a", None)
+        .await
+        .unwrap();
+    assert_eq!(progress.received, 1);
+    let progressed = next_upload_event(&mut events).await;
+    assert_eq!(progressed.upload_id, second.upload_id);
+    assert_eq!(progressed.state, UploadEventState::Progress);
+
+    let retained_upload_events = |since: &EventsSinceResult| -> Vec<(String, UploadEventState)> {
+        since
+            .events
+            .iter()
+            .filter(|event| event.topic == TOPIC_FILES_UPLOAD_PROGRESS)
+            .map(|event| {
+                let payload: UploadProgressEvent =
+                    serde_json::from_value(event.payload.clone()).unwrap();
+                (payload.upload_id, payload.state)
+            })
+            .collect()
+    };
+
+    // If the overall log still starts at an earlier event, the filtered replay
+    // proves the old lifecycle and progress entries were evicted.
+    let since: EventsSinceResult = client
+        .request_typed(
+            "events.since",
+            &EventsSinceParams {
+                workspace_id: info.id.clone(),
+                after_seq: 0,
+                topics: vec![TOPIC_FILES_UPLOAD_PROGRESS.to_string()],
+            },
+        )
+        .await
+        .unwrap();
+    if !since.reset {
+        assert_eq!(
+            retained_upload_events(&since),
+            vec![
+                (second.upload_id.clone(), UploadEventState::Started),
+                (second.upload_id.clone(), UploadEventState::Progress),
+            ]
+        );
+    }
+
+    // The latest lifecycle event and the latest progress snapshot are retained
+    // independently, each within its own quota of one.
+    let from_started: EventsSinceResult = client
+        .request_typed(
+            "events.since",
+            &EventsSinceParams {
+                workspace_id: info.id.clone(),
+                after_seq: started_seq - 1,
+                topics: vec![TOPIC_FILES_UPLOAD_PROGRESS.to_string()],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!from_started.reset);
+    assert_eq!(
+        retained_upload_events(&from_started),
+        vec![
+            (second.upload_id.clone(), UploadEventState::Started),
+            (second.upload_id.clone(), UploadEventState::Progress),
+        ]
+    );
+
+    connection.client.close().await;
+    assert!(wait_exit(&mut connection.child).await.success());
+}
+
+#[tokio::test]
 async fn download_status_over_stdio() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("project");
