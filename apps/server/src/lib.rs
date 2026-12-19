@@ -383,10 +383,20 @@ impl Connection {
                     );
                 }
                 let response = self.handle_request(id, &method, &params);
+                // Any early-cancel entry for this id has either been consumed
+                // by a cancellable search or is stale after a normal request;
+                // drop it so the registry never retains finished/unknown ids.
+                self.cancel_registry.finish(id);
                 write_message(out, &response)?;
                 Ok(Progress::Continue)
             }
-            ClientMessage::Cancel { id: _ } => {
+            ClientMessage::Cancel { id } => {
+                // The reader thread already flipped any active token. The
+                // request frame for this id (if any) preceded this message in
+                // stream order and has been handled synchronously above, so
+                // any leftover early entry is for an unknown or finished id;
+                // discard it to keep the registry bounded.
+                self.cancel_registry.finish(id);
                 if !self.handshaked {
                     return self.protocol_error(
                         out,
@@ -1305,8 +1315,12 @@ mod tests {
                 &mut out,
             )
             .unwrap();
-        // Cancelling an unknown id does not disturb the connection.
+        // Cancelling an unknown id does not disturb the connection, and the
+        // early entry is discarded once the transport delivers the Cancel.
         registry.cancel(404);
+        connection
+            .on_message(ClientMessage::Cancel { id: 404 }, &mut out)
+            .unwrap();
         connection
             .on_message(
                 ClientMessage::Request {
@@ -1356,7 +1370,9 @@ mod tests {
             }
             other => panic!("expected find response, got {other:?}"),
         }
-        assert!(registry.inner.lock().unwrap().active.is_empty());
+        let state = registry.inner.lock().unwrap();
+        assert!(state.active.is_empty());
+        assert!(state.early.is_empty());
     }
 
     #[test]
