@@ -235,11 +235,11 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ## 10. 下一步与当前待办
 
-> 2026-12-20 第二十七阶段后更新。M0 与 M1 已收口（M1 共二十四个阶段），M2 第一、二、三波 T22–T25、T28–T31、T32–T34 已合入（§38、§39、§40）；具体落地记录见 §11–§40，各阶段限制见对应 `x.3` 小节。M1 按 §7 验收口径收口：工作区文件树/事件/文件操作、搜索与传输协议/ServerFs、gix 监控与 Git 状态/diff/写操作、桌面 GIT 面板与 diff 走 Server、必要系统 Git fallback 均已实现并测试。M2 第一波交付协议契约/帧模型/投影句柄/持久 daemon 传输/`SessionHost`；第二波交付服务端会话权威 RPC 与推送、客户端会话 API 与 `AttachedSession`、`cob-term-gpui` 手工 resize 策略与显式 resize、bootstrap `--attach` 持久启动；第三波交付 `AttachedSession` 消费 `terminal.snapshot` 推送重同步、桌面端服务端会话投影适配模块 `server_session.rs` 与真实 daemon/attach 会话生命周期端到端验收（编号 token/resize 快照/detach/close）。桌面端尚未把适配层接入 `terminal_pane.rs`/`app.rs`，也未在真实窗口与真实主机验收。桌面下载续传 UI **不属于 M1 验收口径**，列为后续可选增强。当前待办按优先级排列：
+> 2026-12-21 第二十八阶段后更新。M0 与 M1 已收口（M1 共二十四个阶段），M2 第一、二、三、四波 T22–T25、T28–T31、T32–T34、T35 已合入（§38、§39、§40、§41）；具体落地记录见 §11–§41，各阶段限制见对应 `x.3` 小节。M1 按 §7 验收口径收口：工作区文件树/事件/文件操作、搜索与传输协议/ServerFs、gix 监控与 Git 状态/diff/写操作、桌面 GIT 面板与 diff 走 Server、必要系统 Git fallback 均已实现并测试。M2 第一波交付协议契约/帧模型/投影句柄/持久 daemon 传输/`SessionHost`；第二波交付服务端会话权威 RPC 与推送、客户端会话 API 与 `AttachedSession`、`cob-term-gpui` 手工 resize 策略与显式 resize、bootstrap `--attach` 持久启动；第三波交付 `AttachedSession` 消费 `terminal.snapshot` 推送重同步、桌面端服务端会话投影适配模块 `server_session.rs` 与真实 daemon/attach 会话生命周期端到端验收（编号 token/resize 快照/detach/close）；第四波完成桌面端接线：远程 pane 走服务端权威投影会话、共享 Client、Manual 几何与显式 resize API、detach/close、断线按 `resume_state()` 新 Client resume、移除 `server_session` 的 `#[allow(dead_code)]`。真实桌面窗口 + 真实 SSH 主机的端到端验收仍为外部阻塞项。桌面下载续传 UI **不属于 M1 验收口径**，列为后续可选增强。当前待办按优先级排列：
 
-1. **M2 终端与会话（下一波优先）**
-   - 已合入（§38–§40）：`cob-server-protocol::session`（含 `TerminalSnapshotEnvelope`/`TOPIC_TERMINAL_SNAPSHOT`）、`cob-term-core::projection`、`cob-session::spawn_projection`、`apps/server` 的 `--daemon`/`--attach` 与 `session.*`/`terminal.*` RPC/推送、`cob-server-core::SessionHost` 权威帧/seq/generation/增量保留/ack/推送流、`cob-server-client` typed 会话 API 与 `AttachedSession`（快照/续传增量回放、seq/generation 校验、`terminal.snapshot` 重同步与 `SessionUpdate::Snapshot`）、`cob-term-gpui` `ResizePolicy::{Auto,Manual}` 与 `TerminalView::resize_session`、`cob-server-bootstrap` 启动命令切 `--attach`、桌面端 `server_session.rs` 适配层（`spawn_server_session`/`ServerSessionControl`：帧发布/事件/ack/命令映射/resume 状态/detach→close）、`apps/server/tests/session_lifecycle.rs` 真实 daemon/attach 编号 token 端到端验收。
-   - 下一波优先：① 桌面端接线：Remote pane 切换到服务端投影会话（从 `ServerFs`/远程连接取得共享 `Arc<Client>`，`session.create`/`attach`/`resume` + `spawn_server_session`，`TerminalView` 设 `ResizePolicy::Manual` + 显式 resize，detach/close 语义，断线后按 `resume_state()` 用新 Client 重连，移除 `server_session` 的 `#[allow(dead_code)]`）；② 真实桌面窗口 + 真实 SSH 主机上的关闭/重启/断网不影响远端会话与 Agent 的端到端验收（编号 token）；③ 清理/补全桌面投影接线后的未覆盖 UI 路径（`session.event`、Meta/Clipboard/Bell、编号 token 桌面验证）。
+1. **M2 终端与会话（桌面接线已完成；余真实主机验收与重启重附着）**
+   - 已合入（§38–§41）：`cob-server-protocol::session`（含 `TerminalSnapshotEnvelope`/`TOPIC_TERMINAL_SNAPSHOT`）、`cob-term-core::projection`、`cob-session::spawn_projection`、`apps/server` 的 `--daemon`/`--attach` 与 `session.*`/`terminal.*` RPC/推送、`cob-server-core::SessionHost` 权威帧/seq/generation/增量保留/ack/推送流、`cob-server-client` typed 会话 API 与 `AttachedSession`（快照/续传增量回放、seq/generation 校验、`terminal.snapshot` 重同步与 `SessionUpdate::Snapshot`）、`cob-term-gpui` `ResizePolicy::{Auto,Manual}` 与 `TerminalView::resize_session`、`cob-server-bootstrap` 启动命令切 `--attach`、桌面端 `server_session.rs` 适配层（`spawn_server_session`/`ServerSessionControl`：帧发布/事件/ack/命令映射/resume 状态/detach→close）、`apps/server/tests/session_lifecycle.rs` 真实 daemon/attach 编号 token 端到端验收；桌面端远程 pane 已接入该投影会话（共享 `ServerFs::client()`、backend 解析前占位/SFTP 回退、`ResizePolicy::Manual` + 显式 `resize_server_session` API、普通关闭 detach/侧栏关闭会话 `session.close`、运行时 `ServerSessionRegistry` 与断线/主机重建后新 Client resume、移除 `#[allow(dead_code)]`）。
+   - 下一步优先：① 真实桌面窗口 + 真实 SSH 主机上的关闭/重启/断网不影响远端会话与 Agent 的端到端验收（编号 token；需用户提供真实 SSH 主机与交互式桌面环境）；② 桌面重启重附着：session_id/resume 状态目前仅运行时注册表（不写 layouts），跨桌面进程重启重新附着旧远端会话与 registry 记录回收策略待做；③ 桌面显式 resize 的 UI 入口（`resize_server_session` 目前仅作窄范围 API 保留/测试覆盖）及侧栏关闭服务端会话的运行中终端确认语义待产品确认。
    - 未验证/外部阻塞：Windows `--daemon`/`--attach` 已本机测试（含 §40 编号 token 端到端用例），Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产仍由外部构建/CI 提供；daemon 重启恢复/长期会话持久化不在当前波次。
 2. **桌面端接入 server（M1 已完成，保留部署阻塞）**
    - `Backend` 已有 `Server(ServerFs)` 变体并委托文件读写、搜索、事件与分块传输、Git 读写（§34）；`diff_pane.rs` 与 `app.rs` GIT 面板已接入 `ServerFs` 查询/写操作（§35）；远程窗口连接已按 `remote_server::connect_backend` 先探测远端目标并优先选择随包 server 二进制，探测失败或缺少对应资产时回退 SFTP（§36）；Server 工作区已接入服务端事件订阅（`files.changed`/`git.changed`/`events.lagged`，含 lag 回补、reset 全量刷新、通道关闭清理与重连重新订阅）驱动 FILES/GIT 自动刷新（§37）。
@@ -265,7 +265,7 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
    - 推进顺序：控制面 + CLI（MVP）→ MCP → tmux shim → 指令/配置安装；本地桌面优先，远程 pane 的控制面复用经 `cobdeck-server` 协议扩展作为后续阶段。与 M3 相关但不由 M3 验收口径约束，暂列独立待办。
 8. **后续里程碑**
    - M1 已于 2026-12-20 第二十四阶段后按 §7 验收口径收口（§34–§37）；剩余外部阻塞为跨平台 `cobdeck-server` 二进制资产与真实 SSH 主机端到端验证；桌面下载续传 UI 作为后续可选增强，不阻塞 M1。
-   - M2 第一、二、三波 T22–T25、T28–T31、T32–T34 已合入（§38、§39、§40），按 §7 继续推进桌面投影接入（`server_session` 接入 `terminal_pane.rs`/`app.rs`）与真实主机断线恢复端到端；M3（Agent 状态与任务保持）依赖 M2；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。
+   - M2 第一、二、三、四波 T22–T25、T28–T31、T32–T34、T35 已合入（§38–§41），桌面端投影接线已完成；按 §7 剩余真实主机断线恢复端到端（外部阻塞）与桌面重启重附着；M3（Agent 状态与任务保持）依赖 M2；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。
 
 按切片推进时仍遵循“每个切片可独立测试、先协议/core 后桌面”，并同步更新对应落地记录与本待办列表。
 
@@ -1284,3 +1284,28 @@ Desktop (cobdeck)
 - 桌面端尚未接入 ServerSession 投影：`server_session.rs` 适配层已就绪但未接入 `terminal_pane.rs`/`app.rs`（仍为 `#[allow(dead_code)]`）；Remote 窗口需从 `ServerFs`/远程连接取得共享 `Arc<Client>`（当前 `ServerFs::client` 私有，需提供访问器或由远程窗口持有），实现远程 pane 的会话创建/附着/恢复、`TerminalView` 设 `ResizePolicy::Manual`、显式 resize、detach/close 语义、断线后按 `resume_state()` 用新 Client 重新 `spawn_server_session`；`session.event` 与编号 token 尚未在真实桌面窗口 + 真实主机上验收。
 - 桌面关闭/重启/断网不影响远端会话与 Agent 的真实主机端到端验证未做；`--attach`/daemon 已在本机 Windows 测试（含 §40 编号 token 端到端用例），Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产为外部阻塞。
 - 历史 T24 遗留 worktree 保留（branch 未判定合入），待后续确认/清理。
+
+## 41. M2 第四阶段落地记录（2026-12-21）
+
+范围：M2 第四波（桌面端远程终端 pane 接入服务端权威投影会话）；经集成分支 `integration/m2-wave-4`（提交 `177debc`，cherry-pick 自 worker `e852327`；基于 `develop 524ef68`）合入 `develop`。
+
+### 41.1 新增与调整
+
+- **`apps/desktop/src/server_backend.rs`（T35，`feat/desktop-server-session-wiring`）**：`ServerFs::client()` 暴露工作区共享的 `Arc<Client>`；抽出 `ServerFs::handshake_client`（`ensure_server` + `open_stdio_stream` + `Client::connect`）供 `open_via_ssh` 与断线重连共用，不复制握手/启动逻辑；新增 1 个测试断言克隆的 `ServerFs` 共享同一协议 Client。
+- **`apps/desktop/src/remote_server.rs`（T35）**：新增 `has_server_asset_in`/`server_assets_possible`，远程 pane 在无可用 server 资产时直接走 SFTP shell 而不等待 backend；`ConnectBackendError::{Server,Sftp}` 区分失败计划（server 计划失败不再静默回退新会话）；抽 `probe_plan` 共享探测/资产选择；新增 `connect_server_client(control, home)` 为断线重连建立新握手 Client；新增 1 个资产探测测试。
+- **`apps/desktop/src/server_session.rs`（T35）**：新增运行时 `ServerSessionRegistry`/`ServerSessionScope`/`ServerSessionKey`/`ServerSessionRecord`，按 workspace+pane 保存 session_id/label/resume（不写 layouts）；`ServerSessionControl::mark_closing` 并在 `close()` RPC 前标记 closing、失败回滚，避免并发 drop 误走 detach；测试 harness 抽为 `#[cfg(test)] pub(crate) mod test_support` 并支持 `session.create` 与 `disconnect`，既有 7 个测试断言不变。
+- **`apps/desktop/src/terminal_pane.rs`（T35）**：`Transport` 新增 `PendingRemote`/`Server`，`new_remote_pending` 在 backend 解析前保持占位，`new_server`/`attach_server_backend` 以共享 Client `session.create` + `spawn_server_session` 启动投影会话，`attach_sftp_backend` 保留 `open_shell` 回退；服务端会话视图设 `ResizePolicy::Manual`，`resize_server_session` 经 `TerminalView::resize_session` 显式发 `session.resize`（幂等、零尺寸忽略），普通关闭/drop 只 `session.detach`，`close_server_session` 显式 `session.close`；处理 `ServerSessionEnd::{Exited{code},Detached,Closed,Disconnected}` 与 `session.event`（Meta/Clipboard/Bell/Error），断线后保留 resume_state 并经新 Client resume attach；新增 5 个 GPUI 测试（Manual 几何/有序输入/事件、kill detach、显式 close、disconnect 新 Client resume、pending 回退 SFTP），既有远程测试保留。
+- **`apps/desktop/src/app.rs` / `main.rs`（T35）**：新增 `RemotePaneContext`/`RemotePaneBackend` 统一远程 pane 传输决策；`connect_remote_backend` 解析为 Server 后把共享 Client 分发给 pending pane、解析为 SFTP 后沿用旧 shell；backend 失败展示错误并允许 `PaneEvent::BackendRetryRequested` 重试；`HostState`/`DeckApp` 持 `ServerSessionRegistry` 并在主机切换/重连前 `capture_server_session_states`；`close_session_pane` 让侧栏“关闭会话”对服务端 pane 显式 `session.close`；新建 tab/split/deferred restore/layout restore 均改走 `RemotePaneContext`；`main.rs` 移除 `server_session` 的 `#[allow(dead_code)]`。
+
+### 41.2 测试
+
+- 集成门禁（`integration/m2-wave-4 @ 177debc`，基于 `develop 524ef68`）：`cargo fmt --all -- --check` 通过；`cargo test --workspace` 通过；`scripts/check-layers.ps1` 通过；release/package 未跑。
+- 切片测试：T35 报告 `cargo test -p cobdeck server_session -- --test-threads=2` 8/0（过滤命中 `server_session` 模块 7 个既有测试 + `terminal_pane` 中 1 个以 `server_session` 命名的新测试）、`cargo test -p cobdeck terminal_pane -- --test-threads=2` 11/0（新增 5）、`cargo test -p cobdeck server_backend -- --test-threads=2` 37/0（新增 1）、`cargo test -p cobdeck -- --test-threads=2` 372/0；`remote_server` 新增 1 个测试随全包用例运行。
+- 清理：集成后按 `cob-worktree-cleanup` 以 `reference=integration/m2-wave-4` 清理 T35-desktop-server-session-wiring（补丁等价）与 I9-integration（已并入），保留 T24-server-daemon（分支仍有未合入提交）、I10-integration（受保护）与 reports 目录；保留本地分支。
+
+### 41.3 M2 尚未完成
+
+- 真实桌面窗口 + 真实 SSH 主机的端到端验收未做：桌面关闭/重启/断网不影响远端会话与 Agent 的编号 token 实测仍需真实 SSH 主机与交互式桌面（本机仅用脚本化 Client/TestSshServer GPUI 测试与 `apps/server` 真实 daemon/attach 测试覆盖）。
+- `resize_server_session` 以窄范围 `#[cfg_attr(not(test), allow(dead_code))]` 保留为显式 resize API，未新增桌面 UI 控件；侧栏“关闭会话”对服务端 pane 直接 `session.close` 并移除 pane，跳过运行中终端确认；普通关闭写入 registry 的 resume 记录尚无重附着/回收策略。
+- session_id/resume 状态仅存于进程内 `ServerSessionRegistry`，未持久化到 `layouts.json`：跨桌面进程重启重新附着既有远端会话未实现（重启后新 pane 新建会话，旧会话仍在 daemon 存活）。
+- 外部阻塞/未验证：Windows `--daemon`/`--attach` 已本机测试，Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产仍由外部构建/CI 提供；daemon 重启恢复/长期会话持久化不在当前范围。
