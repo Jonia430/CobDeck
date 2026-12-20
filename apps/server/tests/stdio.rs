@@ -377,6 +377,39 @@ fn write_cancel_search_fixture(root: &Path, buckets: usize, files_per_bucket: us
     std::fs::write(root.join("target.txt"), "needle marker\n").unwrap();
 }
 
+fn write_cancel_git_status_fixture(root: &Path, buckets: usize, files_per_bucket: usize) {
+    for bucket in 0..buckets {
+        let dir = root.join(format!("bucket{bucket:02}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in 0..files_per_bucket {
+            std::fs::write(
+                dir.join(format!("file{file:02}.txt")),
+                "alpha beta gamma delta epsilon\n",
+            )
+            .unwrap();
+        }
+    }
+    run_git(root, &["init"]);
+    run_git(root, &["config", "user.email", "test@example.com"]);
+    run_git(root, &["config", "user.name", "Test"]);
+    run_git(root, &["config", "core.autocrlf", "false"]);
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "initial"]);
+    // Dirty every tracked file and add an untracked one so `git.status` has to
+    // inspect a large working tree before it can answer.
+    for bucket in 0..buckets {
+        let dir = root.join(format!("bucket{bucket:02}"));
+        for file in 0..files_per_bucket {
+            std::fs::write(
+                dir.join(format!("file{file:02}.txt")),
+                "changed alpha beta gamma delta epsilon\n",
+            )
+            .unwrap();
+        }
+    }
+    std::fs::write(root.join("untracked.txt"), "new\n").unwrap();
+}
+
 fn run_git(dir: &Path, args: &[&str]) {
     let output = std::process::Command::new("git")
         .arg("-C")
@@ -2386,4 +2419,123 @@ async fn files_delete_to_trash_and_restore_over_stdio() {
 
     connection.client.close().await;
     assert!(wait_exit(&mut connection.child).await.success());
+}
+
+#[tokio::test]
+async fn long_git_status_cancel_and_followup_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    // Large dirty repository: `git.status` cannot finish before the Cancel
+    // frame that follows its Request in the same write is handled.
+    write_cancel_git_status_fixture(&workspace, 60, 50);
+
+    let state_dir = dir.path().join(".cobdeck");
+    let mut command = server_command(&state_dir, 60_000);
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+
+    let hello = ClientMessage::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_version: "0.0.0".into(),
+        capabilities: vec![],
+    };
+    stdin.write_all(&frame_line(&hello)).await.unwrap();
+    stdin.flush().await.unwrap();
+    assert!(matches!(
+        read_server_message(&mut lines).await,
+        ServerMessage::Welcome { .. }
+    ));
+
+    let open = ClientMessage::Request {
+        id: 1,
+        method: METHOD_WORKSPACE_OPEN.into(),
+        params: serde_json::to_value(OpenWorkspaceParams {
+            root: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap(),
+    };
+    stdin.write_all(&frame_line(&open)).await.unwrap();
+    stdin.flush().await.unwrap();
+    let info: WorkspaceInfo =
+        serde_json::from_value(read_response(&mut lines, 1).await.unwrap()).unwrap();
+
+    // Request followed by Cancel in one write: stream order lets the reader
+    // flag the cancel while the background Git query is still running.
+    let mut batch = frame_line(&ClientMessage::Request {
+        id: 10,
+        method: METHOD_GIT_STATUS.into(),
+        params: serde_json::to_value(cob_server_protocol::GitStatusParams {
+            workspace_id: info.id.clone(),
+        })
+        .unwrap(),
+    });
+    batch.extend(frame_line(&ClientMessage::Cancel { id: 10 }));
+    stdin.write_all(&batch).await.unwrap();
+    stdin.flush().await.unwrap();
+    let error = read_response(&mut lines, 10).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+
+    // Cancelling an unknown id leaves the connection serving normally.
+    let mut batch = frame_line(&ClientMessage::Cancel { id: 999 });
+    batch.extend(frame_line(&ClientMessage::Request {
+        id: 11,
+        method: METHOD_GIT_STATUS.into(),
+        params: serde_json::to_value(cob_server_protocol::GitStatusParams {
+            workspace_id: info.id.clone(),
+        })
+        .unwrap(),
+    }));
+    stdin.write_all(&batch).await.unwrap();
+    stdin.flush().await.unwrap();
+    let status: cob_server_protocol::GitStatusResult =
+        serde_json::from_value(read_response(&mut lines, 11).await.unwrap()).unwrap();
+    assert!(status.is_repo);
+    assert!(status.files.iter().any(|file| {
+        file.path.ends_with("file00.txt")
+            && file.path.starts_with("bucket00")
+            && file.worktree == 'M'
+    }));
+    assert!(
+        status
+            .files
+            .iter()
+            .any(|file| file.path == "untracked.txt" && file.kind == "untracked")
+    );
+
+    let log_request = frame_line(&ClientMessage::Request {
+        id: 12,
+        method: METHOD_GIT_LOG.into(),
+        params: serde_json::to_value(cob_server_protocol::GitLogParams {
+            workspace_id: info.id.clone(),
+            limit: 5,
+        })
+        .unwrap(),
+    });
+    stdin.write_all(&log_request).await.unwrap();
+    stdin.flush().await.unwrap();
+    let log: cob_server_protocol::GitLogResult =
+        serde_json::from_value(read_response(&mut lines, 12).await.unwrap()).unwrap();
+    assert_eq!(log.commits.len(), 1);
+    assert_eq!(log.commits[0].subject, "initial");
+
+    // No late second response for the cancelled id 10 is left in the stream:
+    // the next frame is the Goodbye reply.
+    stdin
+        .write_all(&frame_line(&ClientMessage::Goodbye))
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    assert_eq!(
+        read_server_message(&mut lines).await,
+        ServerMessage::Goodbye
+    );
+    drop(stdin);
+    let status = wait_exit(&mut child).await;
+    assert!(status.success());
 }
