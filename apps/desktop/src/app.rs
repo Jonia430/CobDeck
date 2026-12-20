@@ -8468,6 +8468,7 @@ impl DeckApp {
             return;
         }
         let control = remote.control.clone();
+        let home = remote.home.clone();
         let Some(space) = self.spaces.get_mut(&ws_id) else {
             return;
         };
@@ -8476,14 +8477,15 @@ impl DeckApp {
         }
         space.backend_connecting = true;
         let host_generation = self.host_generation;
-        // `RemoteFs::connect` opens an SFTP channel with `tokio::time::timeout`,
-        // which panics on GPUI's executor (no Tokio reactor). The connect runs
-        // on the process runtime and only its result comes back here.
+        // Connecting opens an SSH probe or SFTP channel with
+        // `tokio::time::timeout`, which panics on GPUI's executor (no Tokio
+        // reactor). The connect runs on the process runtime and only its
+        // result comes back here.
         let connect_root = root.clone();
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
             let _ = tx
-                .send(Backend::connect_remote(control, connect_root).await)
+                .send(crate::remote_server::connect_backend(control, connect_root, home).await)
                 .await;
         });
         cx.spawn_in(window, async move |this, cx| {

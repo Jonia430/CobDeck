@@ -115,6 +115,13 @@ if ($Package) {
         Copy-Item (Join-Path $conptySource $name) (Join-Path $dist $name)
     }
 
+    # Bundle the remote server assets when present; without them the desktop
+    # falls back to SFTP when connecting to a remote host.
+    $serverAssets = Join-Path $root 'apps\desktop\resources\server'
+    if (Test-Path $serverAssets -PathType Container) {
+        Copy-Item -Path $serverAssets -Destination (Join-Path $dist 'server') -Recurse -Force
+    }
+
     Copy-Item (Join-Path $root 'LICENSE') (Join-Path $dist 'LICENSE')
     Copy-Item (Join-Path $root 'THIRD-PARTY-NOTICES.md') (
         Join-Path $dist 'THIRD-PARTY-NOTICES.md'

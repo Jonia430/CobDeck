@@ -28,6 +28,7 @@ mod pane_dock;
 mod platform;
 mod prefs;
 mod remote;
+mod remote_server;
 mod runtime;
 mod search_model;
 #[allow(dead_code)]
