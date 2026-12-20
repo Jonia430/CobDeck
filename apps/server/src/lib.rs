@@ -17,7 +17,8 @@ use cob_server_protocol::{
     CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH,
     CAPABILITY_SEARCH, CAPABILITY_WORKSPACE, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS,
     ErrorCode, EventsLaggedPayload, HealthResult, METHOD_EVENTS_SUBSCRIBE,
-    METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_FIND, METHOD_FILES_SEARCH, PROTOCOL_VERSION,
+    METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_FIND, METHOD_FILES_SEARCH, METHOD_GIT_BRANCHES,
+    METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_SHOW, METHOD_GIT_STATUS, PROTOCOL_VERSION,
     PlatformInfo, ProtocolError, ServerInfo, ServerMessage, SubscribeEventsParams,
     SubscribeEventsResult, TOPIC_EVENTS_LAGGED, UnsubscribeEventsParams, UnsubscribeEventsResult,
     decode, echo_payload, write_message,
@@ -28,10 +29,10 @@ use cob_server_protocol::{
 pub const HEARTBEAT_MISS_LIMIT: u32 = 3;
 
 /// Upper bound on how long a connection waits between drains while at least
-/// one `files.search` or `files.find` request runs on a worker thread. Keeping
-/// the wait short lets completed responses reach the client promptly without
-/// delaying heartbeats.
-const SEARCH_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// one background request (search or read-only Git query) runs on a worker
+/// thread. Keeping the wait short lets completed responses reach the client
+/// promptly without delaying heartbeats.
+const PENDING_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Static configuration of one server process.
 #[derive(Clone, Debug)]
@@ -166,6 +167,14 @@ impl Cancellation {
         &self.0
     }
 
+    /// Whether cancellation was already requested.
+    fn is_cancelled(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0
+    }
+
     /// Mark the token cancelled and wake any search waiting on it.
     fn cancel(&self) {
         let callback = {
@@ -185,10 +194,10 @@ impl Cancellation {
 /// Thread-safe cancellation table shared between a connection and its
 /// transport reader.
 ///
-/// In-flight `files.search` and `files.find` requests register a token by
-/// request id. A `Cancel` message decoded on the reader thread flips that
-/// token immediately instead of waiting for the connection loop to finish
-/// the synchronous search. Cancels for ids that have not registered yet are
+/// In-flight background requests (`files.search`, `files.find`, and read-only
+/// Git queries) register a token by request id. A `Cancel` message decoded on
+/// the reader thread flips that token immediately instead of waiting for the
+/// connection loop. Cancels for ids that have not registered yet are
 /// remembered and applied when the request reaches the loop; cancels for
 /// unknown or already finished ids have no effect on the connection.
 #[derive(Clone, Default)]
@@ -249,9 +258,10 @@ impl CancelRegistry {
         state.early.remove(&id);
     }
 
-    /// Drop a remembered early cancel for an id that has no active search.
-    /// In-flight searches keep their entry until the worker thread finishes
-    /// and calls [`Self::finish`].
+    /// Drop a remembered early cancel for an id that has no active background
+    /// job. In-flight searches keep their entry until the worker thread
+    /// finishes and calls [`Self::finish`]; cancelled pending Git queries have
+    /// their entry cleared by the connection loop.
     fn discard_early(&self, id: u64) {
         let mut state = self
             .inner
@@ -263,13 +273,126 @@ impl CancelRegistry {
     }
 }
 
-/// One `files.search` or `files.find` request running on a worker thread.
-/// The response is written only by the connection loop, in the order tasks
-/// are observed as finished. Dropping the receiver lets the worker finish its
-/// current step and exit without panicking when the connection closes.
-struct PendingSearch {
+/// Kind of background work tracked by [`PendingJobs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobKind {
+    /// `files.search` or `files.find`: the worker cooperates through the
+    /// cancellation token and reports `ErrorCode::Cancelled` when stopped.
+    Search,
+    /// Read-only Git query: Core has no cancellation hook, so the connection
+    /// loop answers `Cancel` itself and discards the worker's late result.
+    GitQuery,
+}
+
+/// One request running on a worker thread. The response is written only by
+/// the connection loop, in the order tasks are observed as finished. Dropping
+/// the receiver lets the worker finish its current step and exit without
+/// panicking when the connection closes.
+struct PendingJob {
     id: u64,
+    kind: JobKind,
     receiver: Receiver<Result<serde_json::Value, ProtocolError>>,
+}
+
+/// Table of background jobs owned by one connection.
+#[derive(Default)]
+struct PendingJobs {
+    jobs: Vec<PendingJob>,
+}
+
+impl PendingJobs {
+    fn push(&mut self, job: PendingJob) {
+        self.jobs.push(job);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    /// Write responses for finished workers and keep still-running jobs.
+    fn drain_ready<W: Write>(
+        &mut self,
+        out: &mut W,
+    ) -> Result<(), cob_server_protocol::FrameError> {
+        let jobs = std::mem::take(&mut self.jobs);
+        for job in jobs {
+            match job.receiver.try_recv() {
+                Ok(Ok(value)) => {
+                    write_message(out, &ServerMessage::response_ok(job.id, value))?;
+                }
+                Ok(Err(error)) => {
+                    write_message(out, &ServerMessage::response_err(job.id, error))?;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.jobs.push(job);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    write_message(
+                        out,
+                        &ServerMessage::response_err(
+                            job.id,
+                            ProtocolError::new(
+                                ErrorCode::Internal,
+                                "background worker terminated without a response",
+                            ),
+                        ),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Cancel one pending job. A pending Git query is answered immediately
+    /// with `cancelled` because Core cannot interrupt it; the job and its
+    /// cancellation entry are removed so the worker's late result is dropped
+    /// and never produces a second response. Pending searches stay with their
+    /// cooperatively cancelled worker, and unknown or finished ids are a
+    /// no-op returning `false`.
+    fn cancel<W: Write>(
+        &mut self,
+        id: u64,
+        cancel_registry: &CancelRegistry,
+        out: &mut W,
+    ) -> Result<bool, cob_server_protocol::FrameError> {
+        let Some(position) = self
+            .jobs
+            .iter()
+            .position(|job| job.id == id && job.kind == JobKind::GitQuery)
+        else {
+            return Ok(false);
+        };
+        let job = self.jobs.remove(position);
+        cancel_registry.finish(id);
+        // Drop the receiver explicitly so a late worker send fails rather
+        // than queueing a result nobody will write.
+        drop(job.receiver);
+        write_message(
+            out,
+            &ServerMessage::response_err(
+                id,
+                ProtocolError::new(ErrorCode::Cancelled, "request cancelled"),
+            ),
+        )?;
+        Ok(true)
+    }
+}
+
+/// Whether `method` is a read-only Git query that runs on a worker thread.
+fn is_git_query(method: &str) -> bool {
+    matches!(
+        method,
+        METHOD_GIT_STATUS
+            | METHOD_GIT_DIFF
+            | METHOD_GIT_LOG
+            | METHOD_GIT_SHOW
+            | METHOD_GIT_BRANCHES
+    )
 }
 
 /// State machine for one client connection.
@@ -280,7 +403,7 @@ pub struct Connection {
     events_rx: Option<EventStream>,
     event_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     cancel_registry: CancelRegistry,
-    pending_searches: Vec<PendingSearch>,
+    pending: PendingJobs,
     started: Instant,
     handshaked: bool,
     awaiting_pong: Option<u64>,
@@ -305,7 +428,7 @@ impl Connection {
             events_rx: None,
             event_wake: None,
             cancel_registry: CancelRegistry::new(),
-            pending_searches: Vec::new(),
+            pending: PendingJobs::default(),
             started: now,
             handshaked: false,
             awaiting_pong: None,
@@ -330,7 +453,8 @@ impl Connection {
     /// Share the cancellation table that connects a transport reader to this
     /// connection. The reader calls [`CancelRegistry::cancel`] as soon as it
     /// decodes `Cancel` so an in-flight search can stop while the connection
-    /// loop is still blocked in it.
+    /// loop is still blocked in it, and a pending Git query is answered when
+    /// the loop processes the frame.
     pub fn set_cancel_registry(&mut self, registry: CancelRegistry) {
         self.cancel_registry = registry;
     }
@@ -393,7 +517,7 @@ impl Connection {
         self.handshaked
     }
 
-    /// Handle one decoded client message, then write any background search
+    /// Handle one decoded client message, then write any background job
     /// responses that are already ready.
     pub fn on_message<W: Write>(
         &mut self,
@@ -402,7 +526,7 @@ impl Connection {
     ) -> Result<Progress, cob_server_protocol::FrameError> {
         let progress = self.handle_message(message, out)?;
         if progress == Progress::Continue {
-            self.drain_completed_searches(out)?;
+            self.pending.drain_ready(out)?;
         }
         Ok(progress)
     }
@@ -430,29 +554,31 @@ impl Connection {
                     // Any early-cancel entry for this id is stale once the
                     // request has finished synchronously; drop it so the
                     // registry never retains finished/unknown ids. Deferred
-                    // searches are cleaned up by their worker thread.
+                    // jobs are cleaned up by their worker thread.
                     self.cancel_registry.finish(id);
                     write_message(out, &response)?;
                 }
                 Ok(Progress::Continue)
             }
             ClientMessage::Cancel { id } => {
-                // The reader thread already flipped any active token. The
-                // request frame for this id (if any) preceded this message in
-                // stream order, so an entry with no active search is for an
-                // unknown or finished id; discard it to keep the registry
-                // bounded while leaving in-flight searches to their worker.
-                self.cancel_registry.discard_early(id);
                 if !self.handshaked {
+                    self.cancel_registry.discard_early(id);
                     return self.protocol_error(
                         out,
                         ErrorCode::HandshakeRequired,
                         "send hello first",
                     );
                 }
-                // The transport reader flips the token as soon as it decodes
-                // the cancel; a cancel for an unknown, finished transition,
-                // or completed search has no further effect.
+                // The reader thread already flipped any active token. A
+                // pending Git query cannot be interrupted inside Core, so the
+                // loop writes `cancelled` now and drops the job; its late
+                // worker result is discarded. Other ids are a no-op here.
+                self.pending.cancel(id, &self.cancel_registry, out)?;
+                // The request frame for this id (if any) preceded this message
+                // in stream order, so an entry with no active job belongs to
+                // an unknown or finished id; discard it to keep the registry
+                // bounded while leaving in-flight searches to their worker.
+                self.cancel_registry.discard_early(id);
                 Ok(Progress::Continue)
             }
             ClientMessage::Ping { id } => {
@@ -481,14 +607,14 @@ impl Connection {
         }
     }
 
-    /// Periodic work: write finished background search responses, send
+    /// Periodic work: write finished background job responses, send
     /// heartbeat pings, and detect missed pongs.
     pub fn on_tick<W: Write>(
         &mut self,
         now: Instant,
         out: &mut W,
     ) -> Result<Progress, cob_server_protocol::FrameError> {
-        self.drain_completed_searches(out)?;
+        self.pending.drain_ready(out)?;
         let interval = self.config.heartbeat_interval;
         if !self.handshaked || interval.is_zero() {
             return Ok(Progress::Continue);
@@ -515,42 +641,6 @@ impl Connection {
         Ok(Progress::Continue)
     }
 
-    /// Write responses for background searches that have already finished.
-    /// Only the connection loop calls this, so stdout writes stay on one
-    /// thread; tasks still running remain queued for a later drain.
-    fn drain_completed_searches<W: Write>(
-        &mut self,
-        out: &mut W,
-    ) -> Result<(), cob_server_protocol::FrameError> {
-        let pending = std::mem::take(&mut self.pending_searches);
-        for task in pending {
-            match task.receiver.try_recv() {
-                Ok(Ok(value)) => {
-                    write_message(out, &ServerMessage::response_ok(task.id, value))?;
-                }
-                Ok(Err(error)) => {
-                    write_message(out, &ServerMessage::response_err(task.id, error))?;
-                }
-                Err(TryRecvError::Empty) => {
-                    self.pending_searches.push(task);
-                }
-                Err(TryRecvError::Disconnected) => {
-                    write_message(
-                        out,
-                        &ServerMessage::response_err(
-                            task.id,
-                            ProtocolError::new(
-                                ErrorCode::Internal,
-                                "search worker terminated without a response",
-                            ),
-                        ),
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// How long a transport loop may wait before calling [`Self::on_tick`].
     pub fn next_tick_in(&self, now: Instant) -> Duration {
         let interval = self.config.heartbeat_interval;
@@ -567,12 +657,12 @@ impl Connection {
         } else {
             self.next_ping_at.saturating_duration_since(now)
         };
-        if self.pending_searches.is_empty() {
+        if self.pending.is_empty() {
             heartbeat
         } else {
-            // Poll for finished background searches promptly; this also lets
-            // the loop serve heartbeats while a search is still running.
-            heartbeat.min(SEARCH_POLL_INTERVAL)
+            // Poll for finished background jobs promptly; this also lets the
+            // loop serve heartbeats while a job is still running.
+            heartbeat.min(PENDING_POLL_INTERVAL)
         }
     }
 
@@ -612,8 +702,8 @@ impl Connection {
     }
 
     /// Dispatch one request. Returns `None` when the work was handed to a
-    /// background search worker; the response is written later when the
-    /// worker finishes.
+    /// background worker; the response is written later when the worker
+    /// finishes.
     fn handle_request(
         &mut self,
         id: u64,
@@ -648,6 +738,10 @@ impl Connection {
                 self.spawn_search(id, other, params);
                 None
             }
+            other if is_git_query(other) => {
+                self.spawn_git_query(id, other, params);
+                None
+            }
             other => Some(match self.core.call(other, params) {
                 Ok(value) => ServerMessage::response_ok(id, value),
                 Err(error) => ServerMessage::response_err(id, error),
@@ -657,26 +751,59 @@ impl Connection {
 
     /// Run a cancellable search on its own worker thread. The connection
     /// thread stays free to serve other requests, pings, and heartbeats.
-    /// There is deliberately no cap on concurrent search workers; each is a
-    /// plain OS thread that exits once its search completes or is cancelled.
     fn spawn_search(&mut self, id: u64, method: &str, params: &serde_json::Value) {
-        // Register before spawning so a cancel already seen by the reader
-        // thread is observed as pre-cancelled by the worker.
-        let token = self.cancel_registry.register(id);
-        let registry = self.cancel_registry.clone();
         let core = Arc::clone(&self.core);
         let method = method.to_string();
         let params = params.clone();
+        self.spawn_job(id, JobKind::Search, move |token| {
+            core.call_cancellable(&method, &params, Some(token.signal()))
+        });
+    }
+
+    /// Run a read-only Git query on its own worker thread. Core has no
+    /// cancellation hook for Git, so a cancel that arrived before the worker
+    /// started skips the query; a cancel while it runs is answered by the
+    /// connection loop and the late result is dropped.
+    fn spawn_git_query(&mut self, id: u64, method: &str, params: &serde_json::Value) {
+        let core = Arc::clone(&self.core);
+        let method = method.to_string();
+        let params = params.clone();
+        self.spawn_job(id, JobKind::GitQuery, move |token| {
+            if token.is_cancelled() {
+                return Err(ProtocolError::new(
+                    ErrorCode::Cancelled,
+                    "request cancelled",
+                ));
+            }
+            core.call(&method, &params)
+        });
+    }
+
+    /// Spawn one background worker. Registration happens before spawning so a
+    /// cancel already seen by the reader thread is observed as pre-cancelled.
+    /// The worker clears its registry entry when done; only the connection
+    /// loop writes responses. There is deliberately no cap on concurrent
+    /// workers; each is a plain OS thread that exits once its work completes.
+    fn spawn_job<F>(&mut self, id: u64, kind: JobKind, run: F)
+    where
+        F: FnOnce(Cancellation) -> Result<serde_json::Value, ProtocolError> + Send + 'static,
+    {
+        let token = self.cancel_registry.register(id);
+        let registry = self.cancel_registry.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = core.call_cancellable(&method, &params, Some(token.signal()));
+            let result = run(token);
             registry.finish(id);
-            // The connection may already be gone; dropping the receiver is
-            // the normal way a search is abandoned on close.
+            // The connection may already be gone or have answered Cancelled
+            // itself; dropping the receiver is the normal way a job is
+            // abandoned on close or cancel.
             let _ = tx.send(result);
         });
-        self.pending_searches
-            .push(PendingSearch { id, receiver: rx });
+        self.pending.push(PendingJob {
+            id,
+            kind,
+            receiver: rx,
+        });
     }
 
     fn subscribe_events(&mut self, id: u64, params: &serde_json::Value) -> ServerMessage {
@@ -838,11 +965,11 @@ pub fn run_blocking<R: BufRead, W: Write>(
             break;
         }
         // `run_blocking` has no selector to wake on worker completion, so it
-        // finishes pending searches before reading the next frame; this keeps
-        // its responses ordered like the former synchronous execution.
-        while !connection.pending_searches.is_empty() {
+        // finishes pending background jobs before reading the next frame; this
+        // keeps its responses ordered like the former synchronous execution.
+        while !connection.pending.is_empty() {
             std::thread::sleep(Duration::from_millis(2));
-            connection.drain_completed_searches(writer)?;
+            connection.pending.drain_ready(writer)?;
         }
         if connection.poll_events(writer)? == Progress::Close {
             break;
@@ -1439,17 +1566,16 @@ mod tests {
         std::fs::write(root.join("target.txt"), "needle marker\n").unwrap();
     }
 
-    /// Poll `on_tick` until every pending background search wrote its
-    /// response. Bounded so a stalled worker fails the test instead of
-    /// hanging.
-    fn wait_for_searches<W: Write>(connection: &mut Connection, out: &mut W) {
+    /// Poll `on_tick` until every pending background job wrote its response.
+    /// Bounded so a stalled worker fails the test instead of hanging.
+    fn wait_for_jobs<W: Write>(connection: &mut Connection, out: &mut W) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !connection.pending_searches.is_empty() {
+        while !connection.pending.is_empty() {
             connection.on_tick(Instant::now(), out).unwrap();
             if Instant::now() >= deadline {
                 panic!(
-                    "timed out waiting for {} background search(es)",
-                    connection.pending_searches.len()
+                    "timed out waiting for {} background job(s)",
+                    connection.pending.len()
                 );
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -1522,7 +1648,7 @@ mod tests {
                 &mut out,
             )
             .unwrap();
-        wait_for_searches(&mut connection, &mut out);
+        wait_for_jobs(&mut connection, &mut out);
         let replies = messages(&out);
         let search_index = response_index(&replies, 7).expect("search response");
         match &replies[search_index] {
@@ -1599,7 +1725,7 @@ mod tests {
                 &mut out,
             )
             .unwrap();
-        assert_eq!(connection.pending_searches.len(), 1);
+        assert_eq!(connection.pending.len(), 1);
         assert!(response_index(&messages(&out), 20).is_none());
 
         // While the search is pending, ping and health are answered right away.
@@ -1630,7 +1756,7 @@ mod tests {
             );
         }
 
-        wait_for_searches(&mut connection, &mut out);
+        wait_for_jobs(&mut connection, &mut out);
         let replies = messages(&out);
         let health_index = response_index(&replies, 21).expect("health response");
         let search_index = response_index(&replies, 20).expect("search response");
@@ -1666,7 +1792,7 @@ mod tests {
             )
             .unwrap();
         registry.cancel(22);
-        wait_for_searches(&mut connection, &mut out);
+        wait_for_jobs(&mut connection, &mut out);
         let replies = messages(&out);
         let cancel_index = response_index(&replies, 22).expect("cancelled response");
         match &replies[cancel_index] {
@@ -1722,7 +1848,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        wait_for_searches(&mut connection, &mut out);
+        wait_for_jobs(&mut connection, &mut out);
         let replies = messages(&out);
         for (id, method, _) in &requests {
             let index = response_index(&replies, *id).expect("search response");
@@ -1758,6 +1884,349 @@ mod tests {
                 other => panic!("unexpected response for id {id}: {other:?}"),
             }
         }
+        assert_registry_empty(&registry);
+    }
+
+    #[test]
+    fn pending_git_cancel_writes_once_and_ignores_late_results() {
+        // Controlled channels make both late-result orderings deterministic.
+        for send_before_cancel in [false, true] {
+            let registry = CancelRegistry::new();
+            let token = registry.register(41);
+            let (tx, rx) = mpsc::channel();
+            let mut jobs = PendingJobs::default();
+            jobs.push(PendingJob {
+                id: 41,
+                kind: JobKind::GitQuery,
+                receiver: rx,
+            });
+            let mut out = Vec::new();
+            if send_before_cancel {
+                tx.send(Ok(json!({"stale": true}))).unwrap();
+            }
+            registry.cancel(41);
+            assert!(token.is_cancelled());
+            assert!(jobs.cancel(41, &registry, &mut out).unwrap());
+            assert!(jobs.is_empty());
+            assert_registry_empty(&registry);
+
+            let replies = messages(&out);
+            assert_eq!(replies.len(), 1);
+            match &replies[0] {
+                ServerMessage::Response {
+                    id: 41,
+                    result: None,
+                    error: Some(error),
+                } => assert_eq!(error.code, ErrorCode::Cancelled),
+                other => panic!("expected cancelled response, got {other:?}"),
+            }
+
+            // A result sent after the cancelled response has nowhere to go.
+            if !send_before_cancel {
+                assert!(tx.send(Ok(json!({"late": true}))).is_err());
+            }
+            jobs.drain_ready(&mut out).unwrap();
+            assert_eq!(messages(&out).len(), 1);
+            assert!(jobs.is_empty());
+            assert_registry_empty(&registry);
+
+            // A pending search is left to its cooperatively cancelled worker;
+            // unknown ids are a no-op.
+            let _search_token = registry.register(42);
+            let (_search_tx, search_rx) = mpsc::channel();
+            jobs.push(PendingJob {
+                id: 42,
+                kind: JobKind::Search,
+                receiver: search_rx,
+            });
+            assert!(!jobs.cancel(42, &registry, &mut out).unwrap());
+            assert_eq!(jobs.len(), 1);
+            assert!(!jobs.cancel(999, &registry, &mut out).unwrap());
+            assert_eq!(messages(&out).len(), 1);
+            registry.finish(42);
+            assert_registry_empty(&registry);
+        }
+    }
+
+    #[test]
+    fn connection_cancels_pending_git_query_while_health_and_ping_are_answered() {
+        let registry = CancelRegistry::new();
+        let mut connection = Connection::new(config_with_heartbeat(Duration::from_secs(60)));
+        connection.set_cancel_registry(registry.clone());
+        let mut out = Vec::new();
+        connection.on_message(hello(), &mut out).unwrap();
+
+        // Install a pending Git query backed by a test-controlled channel, in
+        // the same shape `spawn_git_query` produces.
+        let token = connection.cancel_registry.register(70);
+        let (tx, rx) = mpsc::channel();
+        connection.pending.push(PendingJob {
+            id: 70,
+            kind: JobKind::GitQuery,
+            receiver: rx,
+        });
+        let now = Instant::now();
+        assert!(
+            connection.next_tick_in(now) <= PENDING_POLL_INTERVAL,
+            "pending jobs must cap the wait at 10ms"
+        );
+
+        // Health and ping are answered while the Git query stays pending.
+        connection
+            .on_message(ClientMessage::Ping { id: 55 }, &mut out)
+            .unwrap();
+        connection
+            .on_message(
+                ClientMessage::Request {
+                    id: 71,
+                    method: "health".into(),
+                    params: json!({}),
+                },
+                &mut out,
+            )
+            .unwrap();
+        let replies = messages(&out);
+        assert!(
+            replies
+                .iter()
+                .any(|message| matches!(message, ServerMessage::Pong { id: 55 }))
+        );
+        let health = response_index(&replies, 71).expect("health response");
+        assert!(matches!(
+            &replies[health],
+            ServerMessage::Response {
+                id: 71,
+                error: None,
+                ..
+            }
+        ));
+        assert!(response_index(&replies, 70).is_none());
+        assert_eq!(connection.pending.len(), 1);
+
+        // The reader thread flips the token when it decodes Cancel; the loop
+        // must answer Cancelled immediately and drop the job.
+        registry.cancel(70);
+        assert!(token.is_cancelled());
+        connection
+            .on_message(ClientMessage::Cancel { id: 70 }, &mut out)
+            .unwrap();
+        let replies = messages(&out);
+        let cancelled = response_index(&replies, 70).expect("cancelled response");
+        match &replies[cancelled] {
+            ServerMessage::Response {
+                id: 70,
+                result: None,
+                error: Some(error),
+            } => assert_eq!(error.code, ErrorCode::Cancelled),
+            other => panic!("expected cancelled error, got {other:?}"),
+        }
+        assert!(connection.pending.is_empty());
+        assert_registry_empty(&registry);
+        assert!(connection.next_tick_in(Instant::now()) > PENDING_POLL_INTERVAL);
+
+        // The worker finishes the query afterwards; its result is dropped and
+        // no second response is ever written.
+        assert!(tx.send(Ok(json!({"late": true}))).is_err());
+        connection.on_tick(Instant::now(), &mut out).unwrap();
+        assert_eq!(
+            messages(&out)
+                .iter()
+                .filter(|message| matches!(message, ServerMessage::Response { id: 70, .. }))
+                .count(),
+            1
+        );
+        assert_eq!(messages(&out).len(), replies.len());
+
+        // Cancelling an unknown or already completed synchronous id stays a
+        // no-op and cleans up any early entry.
+        registry.cancel(999);
+        connection
+            .on_message(ClientMessage::Cancel { id: 999 }, &mut out)
+            .unwrap();
+        registry.cancel(71);
+        connection
+            .on_message(ClientMessage::Cancel { id: 71 }, &mut out)
+            .unwrap();
+        assert_eq!(messages(&out).len(), replies.len());
+        assert_registry_empty(&registry);
+    }
+
+    #[test]
+    fn precancelled_git_query_returns_cancelled_without_running() {
+        let core = Arc::new(Core::new());
+        let registry = CancelRegistry::new();
+        let mut connection =
+            Connection::with_core(config_with_heartbeat(Duration::from_secs(60)), core);
+        connection.set_cancel_registry(registry.clone());
+        let mut out = Vec::new();
+        connection.on_message(hello(), &mut out).unwrap();
+
+        // No workspace is open: running the query would fail with NotFound.
+        // Remembering the cancel before the request must short-circuit it.
+        registry.cancel(11);
+        connection
+            .on_message(
+                ClientMessage::Request {
+                    id: 11,
+                    method: METHOD_GIT_STATUS.into(),
+                    params: json!({"workspace_id": "missing-workspace"}),
+                },
+                &mut out,
+            )
+            .unwrap();
+        wait_for_jobs(&mut connection, &mut out);
+        let replies = messages(&out);
+        let index = response_index(&replies, 11).expect("git status response");
+        match &replies[index] {
+            ServerMessage::Response {
+                id: 11,
+                result: None,
+                error: Some(error),
+            } => assert_eq!(error.code, ErrorCode::Cancelled),
+            other => panic!("expected cancelled error, got {other:?}"),
+        }
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|message| matches!(message, ServerMessage::Response { .. }))
+                .count(),
+            1
+        );
+        assert_registry_empty(&registry);
+    }
+
+    fn run_git(root: &std::path::Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn git_status_and_log_run_in_background_and_serve_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init"]);
+        run_git(root, &["config", "user.email", "test@example.com"]);
+        run_git(root, &["config", "user.name", "Test"]);
+        run_git(root, &["config", "core.autocrlf", "false"]);
+        std::fs::write(root.join("tracked.txt"), "one\n").unwrap();
+        run_git(root, &["add", "tracked.txt"]);
+        run_git(root, &["commit", "-m", "initial"]);
+        std::fs::write(root.join("tracked.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(root.join("untracked.txt"), "new\n").unwrap();
+
+        let core = Arc::new(Core::new());
+        let info = core.open_workspace(&root.to_string_lossy()).unwrap();
+        let registry = CancelRegistry::new();
+        let mut connection =
+            Connection::with_core(config_with_heartbeat(Duration::from_secs(60)), core);
+        connection.set_cancel_registry(registry.clone());
+        let mut out = Vec::new();
+        connection.on_message(hello(), &mut out).unwrap();
+
+        connection
+            .on_message(
+                ClientMessage::Request {
+                    id: 50,
+                    method: METHOD_GIT_STATUS.into(),
+                    params: json!({"workspace_id": info.id}),
+                },
+                &mut out,
+            )
+            .unwrap();
+        connection
+            .on_message(
+                ClientMessage::Request {
+                    id: 51,
+                    method: METHOD_GIT_LOG.into(),
+                    params: json!({"workspace_id": info.id, "limit": 5}),
+                },
+                &mut out,
+            )
+            .unwrap();
+        // While Git runs off-thread, ping and health are answered immediately.
+        connection
+            .on_message(ClientMessage::Ping { id: 56 }, &mut out)
+            .unwrap();
+        connection
+            .on_message(
+                ClientMessage::Request {
+                    id: 52,
+                    method: "health".into(),
+                    params: json!({}),
+                },
+                &mut out,
+            )
+            .unwrap();
+        wait_for_jobs(&mut connection, &mut out);
+        let replies = messages(&out);
+        assert!(
+            replies
+                .iter()
+                .any(|message| matches!(message, ServerMessage::Pong { id: 56 }))
+        );
+        assert!(matches!(
+            &replies[response_index(&replies, 52).expect("health response")],
+            ServerMessage::Response {
+                id: 52,
+                error: None,
+                ..
+            }
+        ));
+        let status_index = response_index(&replies, 50).expect("git status response");
+        match &replies[status_index] {
+            ServerMessage::Response {
+                result: Some(value),
+                error: None,
+                ..
+            } => {
+                let status: cob_server_protocol::GitStatusResult =
+                    serde_json::from_value(value.clone()).unwrap();
+                assert!(status.is_repo);
+                assert!(
+                    status
+                        .files
+                        .iter()
+                        .any(|file| file.path == "tracked.txt" && file.worktree == 'M')
+                );
+                assert!(
+                    status
+                        .files
+                        .iter()
+                        .any(|file| file.path == "untracked.txt" && file.kind == "untracked")
+                );
+            }
+            other => panic!("expected git status response, got {other:?}"),
+        }
+        let log_index = response_index(&replies, 51).expect("git log response");
+        match &replies[log_index] {
+            ServerMessage::Response {
+                result: Some(value),
+                error: None,
+                ..
+            } => {
+                let log: cob_server_protocol::GitLogResult =
+                    serde_json::from_value(value.clone()).unwrap();
+                assert_eq!(log.commits.len(), 1);
+                assert_eq!(log.commits[0].subject, "initial");
+            }
+            other => panic!("expected git log response, got {other:?}"),
+        }
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|message| matches!(message, ServerMessage::Response { .. }))
+                .count(),
+            3
+        );
         assert_registry_empty(&registry);
     }
 
