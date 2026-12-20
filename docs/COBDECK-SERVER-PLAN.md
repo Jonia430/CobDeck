@@ -235,12 +235,12 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ## 10. 下一步与当前待办
 
-> 2026-12-20 第二十六阶段后更新。M0 与 M1 已收口（M1 共二十四个阶段），M2 第一、二波 T22–T25、T28–T31 已合入（§38、§39）；具体落地记录见 §11–§39，各阶段限制见对应 `x.3` 小节。M1 按 §7 验收口径收口：工作区文件树/事件/文件操作、搜索与传输协议/ServerFs、gix 监控与 Git 状态/diff/写操作、桌面 GIT 面板与 diff 走 Server、必要系统 Git fallback 均已实现并测试。M2 第一波交付协议契约/帧模型/投影句柄/持久 daemon 传输/`SessionHost`；第二波交付服务端会话权威 RPC 与推送、客户端会话 API 与 `AttachedSession`、`cob-term-gpui` 手工 resize 策略与显式 resize、bootstrap `--attach` 持久启动。桌面端尚未接入 ServerSession 投影；`AttachedSession` 尚未消费 `terminal.snapshot` 推送（维度变化/队列溢出后需 re-attach，下一波优先补齐）。桌面下载续传 UI **不属于 M1 验收口径**，列为后续可选增强。当前待办按优先级排列：
+> 2026-12-20 第二十七阶段后更新。M0 与 M1 已收口（M1 共二十四个阶段），M2 第一、二、三波 T22–T25、T28–T31、T32–T34 已合入（§38、§39、§40）；具体落地记录见 §11–§40，各阶段限制见对应 `x.3` 小节。M1 按 §7 验收口径收口：工作区文件树/事件/文件操作、搜索与传输协议/ServerFs、gix 监控与 Git 状态/diff/写操作、桌面 GIT 面板与 diff 走 Server、必要系统 Git fallback 均已实现并测试。M2 第一波交付协议契约/帧模型/投影句柄/持久 daemon 传输/`SessionHost`；第二波交付服务端会话权威 RPC 与推送、客户端会话 API 与 `AttachedSession`、`cob-term-gpui` 手工 resize 策略与显式 resize、bootstrap `--attach` 持久启动；第三波交付 `AttachedSession` 消费 `terminal.snapshot` 推送重同步、桌面端服务端会话投影适配模块 `server_session.rs` 与真实 daemon/attach 会话生命周期端到端验收（编号 token/resize 快照/detach/close）。桌面端尚未把适配层接入 `terminal_pane.rs`/`app.rs`，也未在真实窗口与真实主机验收。桌面下载续传 UI **不属于 M1 验收口径**，列为后续可选增强。当前待办按优先级排列：
 
 1. **M2 终端与会话（下一波优先）**
-   - 已合入（§38–§39）：`cob-server-protocol::session`（含 `TerminalSnapshotEnvelope`/`TOPIC_TERMINAL_SNAPSHOT`）、`cob-term-core::projection`、`cob-session::spawn_projection`、`apps/server` 的 `--daemon`/`--attach` 与 `session.*`/`terminal.*` RPC/推送、`cob-server-core::SessionHost` 权威帧/seq/generation/增量保留/ack/推送流、`cob-server-client` typed 会话 API 与 `AttachedSession`（快照/续传增量回放、seq/generation 校验、事件）、`cob-term-gpui` `ResizePolicy::{Auto,Manual}` 与 `TerminalView::resize_session`、`cob-server-bootstrap` 启动命令切 `--attach`。
-   - 下一波优先：① 补齐 `AttachedSession` 消费 `terminal.snapshot` 推送（维度变化/推送队列丢包后重同步，避免以 sequence gap 报错要求 re-attach）；② 桌面端 ServerSession 适配与 `terminal_pane.rs` 切换到服务端投影会话（`AttachedSession` ↔ `ProjectionPeer`/`SessionHandle`、attach 快照+resume、ack、输入/调色板命令转发、`session.event`、显式 resize/固定几何策略与断线重连）；③ 桌面关闭/重启/断网不影响远端会话与 Agent 的端到端验收（编号 token 测试等）。
-   - 未验证/外部阻塞：Windows `--daemon`/`--attach` 已本机测试，Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产仍由外部构建/CI 提供；daemon 重启恢复/长期会话持久化不在当前波次。
+   - 已合入（§38–§40）：`cob-server-protocol::session`（含 `TerminalSnapshotEnvelope`/`TOPIC_TERMINAL_SNAPSHOT`）、`cob-term-core::projection`、`cob-session::spawn_projection`、`apps/server` 的 `--daemon`/`--attach` 与 `session.*`/`terminal.*` RPC/推送、`cob-server-core::SessionHost` 权威帧/seq/generation/增量保留/ack/推送流、`cob-server-client` typed 会话 API 与 `AttachedSession`（快照/续传增量回放、seq/generation 校验、`terminal.snapshot` 重同步与 `SessionUpdate::Snapshot`）、`cob-term-gpui` `ResizePolicy::{Auto,Manual}` 与 `TerminalView::resize_session`、`cob-server-bootstrap` 启动命令切 `--attach`、桌面端 `server_session.rs` 适配层（`spawn_server_session`/`ServerSessionControl`：帧发布/事件/ack/命令映射/resume 状态/detach→close）、`apps/server/tests/session_lifecycle.rs` 真实 daemon/attach 编号 token 端到端验收。
+   - 下一波优先：① 桌面端接线：Remote pane 切换到服务端投影会话（从 `ServerFs`/远程连接取得共享 `Arc<Client>`，`session.create`/`attach`/`resume` + `spawn_server_session`，`TerminalView` 设 `ResizePolicy::Manual` + 显式 resize，detach/close 语义，断线后按 `resume_state()` 用新 Client 重连，移除 `server_session` 的 `#[allow(dead_code)]`）；② 真实桌面窗口 + 真实 SSH 主机上的关闭/重启/断网不影响远端会话与 Agent 的端到端验收（编号 token）；③ 清理/补全桌面投影接线后的未覆盖 UI 路径（`session.event`、Meta/Clipboard/Bell、编号 token 桌面验证）。
+   - 未验证/外部阻塞：Windows `--daemon`/`--attach` 已本机测试（含 §40 编号 token 端到端用例），Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产仍由外部构建/CI 提供；daemon 重启恢复/长期会话持久化不在当前波次。
 2. **桌面端接入 server（M1 已完成，保留部署阻塞）**
    - `Backend` 已有 `Server(ServerFs)` 变体并委托文件读写、搜索、事件与分块传输、Git 读写（§34）；`diff_pane.rs` 与 `app.rs` GIT 面板已接入 `ServerFs` 查询/写操作（§35）；远程窗口连接已按 `remote_server::connect_backend` 先探测远端目标并优先选择随包 server 二进制，探测失败或缺少对应资产时回退 SFTP（§36）；Server 工作区已接入服务端事件订阅（`files.changed`/`git.changed`/`events.lagged`，含 lag 回补、reset 全量刷新、通道关闭清理与重连重新订阅）驱动 FILES/GIT 自动刷新（§37）。
    - 打包内置各目标平台（Linux musl x86_64/aarch64、macOS x86_64/aarch64）的 `cobdeck-server` 二进制仍是外部阻塞：本机仅有 Windows GNU 目标，`build.ps1 -Package` 已能在 `apps/desktop/resources/server/<target>/cobdeck-server` 存在时复制到发行目录，但资产产物需由外部构建环境/CI 提供；真实 SSH 主机上的探测、上传权限与打包验证尚未实测。
@@ -265,7 +265,7 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
    - 推进顺序：控制面 + CLI（MVP）→ MCP → tmux shim → 指令/配置安装；本地桌面优先，远程 pane 的控制面复用经 `cobdeck-server` 协议扩展作为后续阶段。与 M3 相关但不由 M3 验收口径约束，暂列独立待办。
 8. **后续里程碑**
    - M1 已于 2026-12-20 第二十四阶段后按 §7 验收口径收口（§34–§37）；剩余外部阻塞为跨平台 `cobdeck-server` 二进制资产与真实 SSH 主机端到端验证；桌面下载续传 UI 作为后续可选增强，不阻塞 M1。
-   - M2 第一、二波 T22–T25、T28–T31 已合入（§38、§39），按 §7 继续推进桌面投影接入、`terminal.snapshot` 重同步与断线恢复端到端；M3（Agent 状态与任务保持）依赖 M2；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。
+   - M2 第一、二、三波 T22–T25、T28–T31、T32–T34 已合入（§38、§39、§40），按 §7 继续推进桌面投影接入（`server_session` 接入 `terminal_pane.rs`/`app.rs`）与真实主机断线恢复端到端；M3（Agent 状态与任务保持）依赖 M2；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。
 
 按切片推进时仍遵循“每个切片可独立测试、先协议/core 后桌面”，并同步更新对应落地记录与本待办列表。
 
@@ -1261,4 +1261,26 @@ Desktop (cobdeck)
 - 桌面端尚未接入 ServerSession 投影：`terminal_pane.rs` 仍走本地 `spawn_local`/SSH `open_shell`，未使用 `AttachedSession`/`spawn_projection`/`ProjectionPeer`；远程 attach/detach、重连快照+resume、ack、输入/调色板命令转发、显式 resize 与固定几何策略、`session.event`（Exited/Clipboard/Bell/Meta）及编号 token 端到端验收未做。
 - 桌面关闭/重启/断网不影响远端会话与 Agent 的真实主机端到端验证未做；`--attach`/daemon 已在本机 Windows 测试，Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产为外部阻塞。
 - 与任务书清单/API 的已知偏差：T28 额外修改 `crates/cob-session/src/shell.rs`；T29 新增 `cob-server-client/Cargo.toml` 依赖 `cob-term-core`；T30 使用 `ResizePolicy`（而非任务书的 `SessionResizePolicy`）并把 `resize_session` 返回 `bool`（零尺寸忽略而非 clamp），新模块为 `resize.rs`；后续桌面接入需按实际 API 调用。
+- 历史 T24 遗留 worktree 保留（branch 未判定合入），待后续确认/清理。
+
+## 40. M2 第三阶段落地记录（2026-12-20）
+
+范围：M2 第三波（`AttachedSession` 消费 `terminal.snapshot` 推送重同步、桌面端服务端会话投影适配模块、真实 daemon/attach 会话生命周期端到端验收测试）；经集成分支 `integration/m2-wave-3`（提交 `f3e3238`、`12ab298`、`9e49e96`；基于 `develop 265420a`）合入 `develop`。
+
+### 40.1 新增与调整
+
+- **`crates/cob-server-client/src/session.rs` / `lib.rs`（T32，`feat/client-snapshot-resync`）**：`AttachedSession::recv` 消费 `TOPIC_TERMINAL_SNAPSHOT`（`TerminalSnapshotEnvelope`），忽略他会话、旧 generation 及同 generation 且 `seq <= 当前` 的陈旧快照；其余快照原子替换 mirror `Frame` 并更新 generation/seq，返回新变体 `SessionUpdate::Snapshot { generation, seq }`，后续 delta 从 `seq + 1` 继续；无快照的新 generation delta、sequence gap 与畸形 payload 仍报协议错误；更新 `AttachedSession`/`SessionUpdate` 文档。新增 5 个测试（跨 generation 快照重同步并继续应用 delta、忽略陈旧快照、同 generation 更高 seq 快照重同步、忽略他会话快照、畸形快照 payload），既有测试保留（该 crate 共 28 个测试通过）。
+- **`apps/desktop/src/server_session.rs`（新增） / `main.rs`（T33，`feat/desktop-server-session-adapter`）**：新增桌面端服务端会话投影适配模块，`main.rs` 仅添加 `#[allow(dead_code)] mod server_session;`（尚未接入 UI）。`spawn_server_session(client, session_id, label, resume)` 调用 `spawn_projection` 并在 `crate::runtime::runtime()` 启动驱动，驱动仅持 `Weak<SessionHandle>`，不阻止 handle Drop→`Kill`；attach（快照或 `SessionResume` 续传）后发布初始帧，随后把 `AttachedSession` 的非事件更新（含通配兼容 T32 的 `SessionUpdate::Snapshot`）发布到 `ProjectionPeer`、维护 `resume_state`（frame/generation/seq）并在发布后 `session.ack`；`session.event` 映射 `Exited`（更新 meta status/exit_code 并以 `ServerSessionEnd::Exited{code}` 结束）、`Error`、`Clipboard`、`Bell`、`Meta`（title 与 `report_cwd`）；`ProjectionCommand` 按序 await 映射为 `session.input`（bytes/pointer/text/paste）、`session.resize`（零尺寸忽略）、`session.set_palette`、`Kill`→`session.detach`（远端会话存活）或 close 状态结束；本地 UI 命令忽略并在模块文档列出；`ServerSessionControl` 提供 `wait()`、`resume_state()` 与 `close()`（`session.close` 成功后以 `Closed` 结束）。新增 7 个脚本化 `duplex` 服务端测试（快照 attach 帧/ack/事件、resume 重放、出站命令顺序、drop→detach、close、Exited、attach 失败）。
+- **`apps/server/tests/common/mod.rs`（新增） / `transport.rs` / `session_lifecycle.rs`（新增）（T34，`test/server-daemon-session-e2e`）**：将 `transport.rs` 的 daemon/attach 共享测试 helper（daemon 启动、lock PID、端点等待、精确 PID 清理等）原样抽取到 `common/mod.rs`，既有 6 个 transport 测试与断言不变；新增真实 `--daemon`/`--attach` 会话生命周期端到端测试：编号 token A 经 `session.input` 输出并出现在 attach mirror 帧，客户端断开后 daemon PID 不变且会话仍在 `session.list`，新连接 reattach/resume 保留 token A 并继续输出 token B，显式 `session.resize(100, 30)` 触发 `terminal.snapshot` 推送且新快照保留 token B，ack/detach（会话保留、可再 attach 输出 token C）/close（列表移除）语义正确，测试结束仅按精确 child PID 清理（不按进程名杀进程）。
+
+### 40.2 测试
+
+- 集成门禁（`integration/m2-wave-3 @ 9e49e96`，基于 `develop 265420a`）：`cargo fmt --all -- --check` 通过；`cargo test --workspace` 通过（69 个测试目标全 ok，含新增 5+7+1 个用例）；`scripts/check-layers.ps1` 通过；release/package 未跑。
+- 切片测试：T32 `cargo test -p cob-server-client -- --test-threads=4` 28/0（新增 5）；T33 `cargo test -p cobdeck server_session -- --test-threads=2` 7/0（新增 7）；T34 `cargo test -p cobdeck-server --test transport --test session_lifecycle -- --test-threads=2` 7/0（新增 1）。
+- 清理：集成后按 `cob-worktree-cleanup` 以 `reference=integration/m2-wave-3` 清理 T32/T33/T34 与旧 I8-integration（PATCH_EQ/MERGED 且工作区干净），保留 I9（protect）、T24（分支仍有未合入提交）与 reports 目录；保留本地分支；D: 剩余约 235G。
+
+### 40.3 M2 尚未完成
+
+- 桌面端尚未接入 ServerSession 投影：`server_session.rs` 适配层已就绪但未接入 `terminal_pane.rs`/`app.rs`（仍为 `#[allow(dead_code)]`）；Remote 窗口需从 `ServerFs`/远程连接取得共享 `Arc<Client>`（当前 `ServerFs::client` 私有，需提供访问器或由远程窗口持有），实现远程 pane 的会话创建/附着/恢复、`TerminalView` 设 `ResizePolicy::Manual`、显式 resize、detach/close 语义、断线后按 `resume_state()` 用新 Client 重新 `spawn_server_session`；`session.event` 与编号 token 尚未在真实桌面窗口 + 真实主机上验收。
+- 桌面关闭/重启/断网不影响远端会话与 Agent 的真实主机端到端验证未做；`--attach`/daemon 已在本机 Windows 测试（含 §40 编号 token 端到端用例），Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产为外部阻塞。
 - 历史 T24 遗留 worktree 保留（branch 未判定合入），待后续确认/清理。
