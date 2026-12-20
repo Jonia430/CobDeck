@@ -1,7 +1,9 @@
 //! `cobdeck-server`: remote workspace server for CobDeck.
 //!
 //! Modes:
-//!   --stdio          serve the protocol on stdin/stdout
+//!   --stdio          serve the protocol on stdin/stdout (standalone process)
+//!   --daemon         run a persistent daemon holding the shared workspace core
+//!   --attach         bridge stdin/stdout to a daemon, starting one when absent
 //!   --info           print a one-line JSON description and exit
 //!   --version        print the version and exit
 //!   --state-dir DIR  override the state root (default `~/.cobdeck`)
@@ -18,20 +20,18 @@
 //!                                     lifecycle events per workspace log
 //!                                     (must be > 0; default 64)
 
-use std::io::{self, Write};
+use std::ffi::OsString;
+use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cob_server_core::Core;
 use cob_server_protocol::{
-    ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode, FrameError, ProtocolError,
-    ServerMessage, decode, read_frame, write_message,
+    DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode, ProtocolError, ServerMessage, write_message,
 };
 use cobdeck_server::state::{LockError, ServerLock, StateLayout};
-use cobdeck_server::{CancelRegistry, Connection, Progress, ServerConfig};
+use cobdeck_server::{ServerConfig, transport};
 
 const USAGE: &str = "\
 cobdeck-server — remote workspace server for CobDeck
@@ -41,8 +41,21 @@ USAGE:
                    [--upload-progress-ms N] [--download-progress-ms N]
                    [--transfer-progress-log-limit N]
                    [--transfer-lifecycle-log-limit N]
+    cobdeck-server --daemon [--state-dir PATH] [--heartbeat-ms N]
+                    [--upload-progress-ms N] [--download-progress-ms N]
+                    [--transfer-progress-log-limit N]
+                    [--transfer-lifecycle-log-limit N]
+    cobdeck-server --attach [--state-dir PATH] [--heartbeat-ms N]
+                    [--upload-progress-ms N] [--download-progress-ms N]
+                    [--transfer-progress-log-limit N]
+                    [--transfer-lifecycle-log-limit N]
     cobdeck-server --info
     cobdeck-server --version
+
+MODES:
+    --stdio                        serve one protocol connection on stdin/stdout
+    --daemon                       run a persistent local daemon sharing one workspace core
+    --attach                       bridge stdin/stdout to a daemon, starting one when absent
 
 OPTIONS:
     --upload-progress-ms N         upload progress throttle in ms (0 = every chunk, default 100)
@@ -54,6 +67,8 @@ OPTIONS:
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
     Stdio,
+    Daemon,
+    Attach,
     Info,
     Version,
     Help,
@@ -96,6 +111,8 @@ where
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--stdio" => set_mode(&mut mode, Mode::Stdio)?,
+            "--daemon" => set_mode(&mut mode, Mode::Daemon)?,
+            "--attach" => set_mode(&mut mode, Mode::Attach)?,
             "--info" => set_mode(&mut mode, Mode::Info)?,
             "--version" => set_mode(&mut mode, Mode::Version)?,
             "--help" | "-h" => set_mode(&mut mode, Mode::Help)?,
@@ -162,7 +179,9 @@ where
 
 fn set_mode(slot: &mut Option<Mode>, mode: Mode) -> Result<(), String> {
     if slot.is_some() {
-        return Err("choose exactly one of --stdio, --info or --version".to_string());
+        return Err(
+            "choose exactly one of --stdio, --daemon, --attach, --info or --version".to_string(),
+        );
     }
     *slot = Some(mode);
     Ok(())
@@ -203,20 +222,54 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Mode::Daemon => match serve_daemon(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("cobdeck-server: {error:#}");
+                ExitCode::FAILURE
+            }
+        },
+        Mode::Attach => match serve_attach(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("cobdeck-server: {error:#}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
-enum Input {
-    Message(ClientMessage),
-    DecodeError(ProtocolError),
-    FrameError(FrameError),
-    Eof,
-    Wake,
+fn resolve_layout(args: &Args) -> Result<StateLayout, Box<dyn std::error::Error>> {
+    match &args.state_dir {
+        Some(root) => Ok(StateLayout::new(root.clone())),
+        None => Ok(StateLayout::for_current_user()?),
+    }
+}
+
+fn heartbeat_interval(args: &Args) -> Duration {
+    Duration::from_millis(args.heartbeat_ms.unwrap_or(DEFAULT_HEARTBEAT_INTERVAL_MS))
+}
+
+fn build_core(args: &Args) -> Core {
+    let mut core = Core::new();
+    if let Some(ms) = args.upload_progress_ms {
+        core = core.with_upload_progress_interval(Duration::from_millis(ms));
+    }
+    if let Some(ms) = args.download_progress_ms {
+        core = core.with_download_progress_interval(Duration::from_millis(ms));
+    }
+    if let Some(limit) = args.transfer_progress_log_limit {
+        core = core.with_transfer_progress_log_limit(limit);
+    }
+    if let Some(limit) = args.transfer_lifecycle_log_limit {
+        core = core.with_transfer_lifecycle_log_limit(limit);
+    }
+    core
 }
 
 fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    let layout = match args.state_dir {
-        Some(root) => StateLayout::new(root),
+    let layout = match &args.state_dir {
+        Some(root) => StateLayout::new(root.clone()),
         None => StateLayout::for_current_user()?,
     };
     layout.ensure()?;
@@ -239,128 +292,71 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => return Err(Box::new(error)),
     };
 
-    let heartbeat =
-        Duration::from_millis(args.heartbeat_ms.unwrap_or(DEFAULT_HEARTBEAT_INTERVAL_MS));
-    let mut core = Core::new();
-    if let Some(ms) = args.upload_progress_ms {
-        core = core.with_upload_progress_interval(Duration::from_millis(ms));
-    }
-    if let Some(ms) = args.download_progress_ms {
-        core = core.with_download_progress_interval(Duration::from_millis(ms));
-    }
-    if let Some(limit) = args.transfer_progress_log_limit {
-        core = core.with_transfer_progress_log_limit(limit);
-    }
-    if let Some(limit) = args.transfer_lifecycle_log_limit {
-        core = core.with_transfer_lifecycle_log_limit(limit);
-    }
-    let config = ServerConfig::new().with_heartbeat_interval(heartbeat);
-    let mut connection = Connection::with_core(config, Arc::new(core));
-    let mut out = io::stdout().lock();
+    let config = ServerConfig::new().with_heartbeat_interval(heartbeat_interval(&args));
+    transport::drive_connection(
+        io::stdin(),
+        io::stdout().lock(),
+        config,
+        std::sync::Arc::new(build_core(&args)),
+    )?;
+    Ok(())
+}
 
-    // Frames and event wake-ups share one bounded channel. Wake-ups are
-    // coalesced: if the channel is full the loop already has pending work and
-    // will poll events before blocking again.
-    let (input_tx, input_rx) = sync_channel::<Input>(16);
-    let wake_input = input_tx.clone();
-    connection.set_event_wake(move || {
-        let _ = wake_input.try_send(Input::Wake);
-    });
-    // The reader thread decodes frames so a `Cancel` flips its token as soon
-    // as the bytes arrive. Everything else is forwarded to the main loop.
-    // `files.search`, `files.find`, and read-only Git queries
-    // (`git.status`/`diff`/`log`/`show`/`branches`) run on worker threads; the
-    // main loop keeps serving other requests and heartbeats, then writes
-    // completed responses on its own thread (single writer for stdout).
-    //
-    // Limits of this transport:
-    // - Git queries have no cancellation hook in Core: `Cancel` answers the
-    //   client immediately with `cancelled` and drops the late result, but the
-    //   worker keeps running until the query finishes. Git writes and other
-    //   RPCs still run synchronously on the main loop.
-    // - Concurrent pending worker threads are not capped; each request starts
-    //   one OS thread that exits once its work finishes or is cancelled.
-    let cancel_registry = CancelRegistry::new();
-    connection.set_cancel_registry(cancel_registry.clone());
-    let reader_registry = cancel_registry;
-    let frame_tx: SyncSender<Input> = input_tx;
-    std::thread::spawn(move || {
-        let stdin = io::stdin();
-        let mut reader = io::BufReader::new(stdin.lock());
-        loop {
-            match read_frame(&mut reader) {
-                Ok(Some(frame)) => match decode::<ClientMessage>(&frame) {
-                    Ok(message) => {
-                        if let ClientMessage::Cancel { id } = &message {
-                            reader_registry.cancel(*id);
-                        }
-                        if frame_tx.send(Input::Message(message)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        if frame_tx.send(Input::DecodeError(error)).is_err() {
-                            break;
-                        }
-                    }
-                },
-                Ok(None) => {
-                    let _ = frame_tx.send(Input::Eof);
-                    break;
-                }
-                Err(error) => {
-                    let _ = frame_tx.send(Input::FrameError(error));
-                    break;
-                }
-            }
-        }
-    });
+fn serve_daemon(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let layout = resolve_layout(&args)?;
+    let config = ServerConfig::new().with_heartbeat_interval(heartbeat_interval(&args));
+    transport::run_daemon(&layout, config, build_core(&args))?;
+    Ok(())
+}
 
-    loop {
-        let wait = connection.next_tick_in(Instant::now());
-        match input_rx.recv_timeout(wait) {
-            Ok(Input::Message(message)) => {
-                if connection.on_message(message, &mut out)? == Progress::Close {
-                    break;
-                }
-                if connection.poll_events(&mut out)? == Progress::Close {
-                    break;
-                }
-            }
-            Ok(Input::DecodeError(error)) => {
-                write_message(&mut out, &ServerMessage::Error { error })?;
-            }
-            Ok(Input::Eof) => break,
-            Ok(Input::FrameError(FrameError::TooLarge { limit })) => {
-                let _ = write_message(
-                    &mut out,
-                    &ServerMessage::Error {
-                        error: ProtocolError::new(
-                            ErrorCode::FrameTooLarge,
-                            format!("frame exceeds {limit} bytes"),
-                        ),
-                    },
-                );
-                break;
-            }
-            Ok(Input::FrameError(error)) => return Err(Box::new(error)),
-            Ok(Input::Wake) => {
-                if connection.poll_events(&mut out)? == Progress::Close {
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if connection.on_tick(Instant::now(), &mut out)? == Progress::Close {
-                    break;
-                }
-                if connection.poll_events(&mut out)? == Progress::Close {
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
+fn push_option(args: &mut Vec<OsString>, flag: &str, value: Option<String>) {
+    if let Some(value) = value {
+        args.push(OsString::from(flag));
+        args.push(OsString::from(value));
     }
-    out.flush()?;
+}
+
+fn daemon_launch_args(args: &Args, layout: &StateLayout) -> Vec<OsString> {
+    let mut out = vec![
+        OsString::from("--daemon"),
+        OsString::from("--state-dir"),
+        layout.root().as_os_str().to_os_string(),
+    ];
+    push_option(
+        &mut out,
+        "--heartbeat-ms",
+        args.heartbeat_ms.map(|value| value.to_string()),
+    );
+    push_option(
+        &mut out,
+        "--upload-progress-ms",
+        args.upload_progress_ms.map(|value| value.to_string()),
+    );
+    push_option(
+        &mut out,
+        "--download-progress-ms",
+        args.download_progress_ms.map(|value| value.to_string()),
+    );
+    push_option(
+        &mut out,
+        "--transfer-progress-log-limit",
+        args.transfer_progress_log_limit
+            .map(|value| value.to_string()),
+    );
+    push_option(
+        &mut out,
+        "--transfer-lifecycle-log-limit",
+        args.transfer_lifecycle_log_limit
+            .map(|value| value.to_string()),
+    );
+    out
+}
+
+fn serve_attach(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let layout = resolve_layout(&args)?;
+    let program = std::env::current_exe()?;
+    let launch = transport::DaemonLaunch::new(program, daemon_launch_args(&args, &layout));
+    transport::run_attach(&layout, launch)?;
     Ok(())
 }
 
@@ -470,5 +466,27 @@ mod tests {
         assert!(USAGE.contains("--download-progress-ms"));
         assert!(USAGE.contains("--transfer-progress-log-limit"));
         assert!(USAGE.contains("--transfer-lifecycle-log-limit"));
+    }
+
+    #[test]
+    fn parses_daemon_and_attach_modes_and_rejects_conflicts() {
+        let daemon = parse(&["--daemon", "--state-dir", "s", "--heartbeat-ms", "250"]).unwrap();
+        assert_eq!(daemon.mode, Mode::Daemon);
+        assert_eq!(daemon.state_dir, Some(PathBuf::from("s")));
+        assert_eq!(daemon.heartbeat_ms, Some(250));
+
+        let attach = parse(&["--attach", "--state-dir", "s", "--upload-progress-ms", "0"]).unwrap();
+        assert_eq!(attach.mode, Mode::Attach);
+        assert_eq!(attach.upload_progress_ms, Some(0));
+
+        assert!(parse(&["--daemon", "--attach"]).is_err());
+        assert!(parse(&["--stdio", "--daemon"]).is_err());
+        assert!(parse(&["--attach", "--info"]).is_err());
+    }
+
+    #[test]
+    fn usage_documents_daemon_and_attach() {
+        assert!(USAGE.contains("--daemon"));
+        assert!(USAGE.contains("--attach"));
     }
 }

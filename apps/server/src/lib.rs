@@ -5,6 +5,7 @@
 //! back a Unix-socket listener without changing message handling.
 
 pub mod state;
+pub mod transport;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
