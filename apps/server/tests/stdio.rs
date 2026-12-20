@@ -14,16 +14,16 @@ use cob_server_protocol::{
     GitDiscardParams, GitPathsParams, GitPushParams, GitShowParams, GitShowResult, ListFilesParams,
     MAX_FILE_CHUNK_BYTES, METHOD_FILES_COPY, METHOD_FILES_CREATE, METHOD_FILES_DELETE,
     METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_READ_BYTES,
-    METHOD_FILES_RENAME, METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_WRITE,
-    METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH,
-    METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG,
-    METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE,
-    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams,
-    PROTOCOL_VERSION, PlatformInfo, SearchOptionsParams, ServerInfo, ServerMessage,
-    TOPIC_FILES_CHANGED, TOPIC_FILES_DOWNLOAD_PROGRESS, TOPIC_FILES_UPLOAD_PROGRESS,
-    TOPIC_GIT_CHANGED, TransferFileParams, UploadBeginParams, UploadEventState,
-    UploadProgressEvent, UploadStatusResult, WorkspaceInfo, WriteFileParams, decode,
-    decode_file_bytes, encode,
+    METHOD_FILES_RENAME, METHOD_FILES_RESTORE_TRASH, METHOD_FILES_SEARCH, METHOD_FILES_STAT,
+    METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE,
+    METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
+    METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE,
+    METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
+    METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, PROTOCOL_VERSION, PlatformInfo, RestoreTrashParams,
+    SearchOptionsParams, ServerInfo, ServerMessage, TOPIC_FILES_CHANGED,
+    TOPIC_FILES_DOWNLOAD_PROGRESS, TOPIC_FILES_UPLOAD_PROGRESS, TOPIC_GIT_CHANGED,
+    TransferFileParams, UploadBeginParams, UploadEventState, UploadProgressEvent,
+    UploadStatusResult, WorkspaceInfo, WriteFileParams, decode, decode_file_bytes, encode,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -2253,6 +2253,136 @@ async fn files_search_and_git_mutations_over_stdio() {
         Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::AlreadyExists),
         other => panic!("expected already_exists, got {other:?}"),
     }
+
+    connection.client.close().await;
+    assert!(wait_exit(&mut connection.child).await.success());
+}
+
+#[tokio::test]
+async fn files_delete_to_trash_and_restore_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let state_dir = dir.path().join(".cobdeck");
+    let mut connection = connect_command(
+        &mut server_command(&state_dir, 1000),
+        ClientIdentity::default(),
+    )
+    .await
+    .expect("handshake");
+    let client = &connection.client;
+    let info: WorkspaceInfo = client
+        .request_typed(
+            METHOD_WORKSPACE_OPEN,
+            &OpenWorkspaceParams {
+                root: workspace.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Permanent delete (trash: false) removes the entry without recycling it.
+    std::fs::write(workspace.join("permanent.txt"), "discard me\n").unwrap();
+    let deleted: DeleteFileResult = client
+        .request_typed(
+            METHOD_FILES_DELETE,
+            &DeleteFileParams {
+                workspace_id: info.id.clone(),
+                path: "permanent.txt".into(),
+                recursive: false,
+                trash: false,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(deleted.ok);
+    assert!(!deleted.recycled);
+    assert!(!workspace.join("permanent.txt").exists());
+
+    // The host decides whether its trash can take the entry: a normal host
+    // reports `recycled`, while a host whose `$Recycle.Bin` is not writable
+    // fails closed with `unsupported` and leaves the original untouched.
+    std::fs::write(workspace.join("trashed.txt"), "keep me\n").unwrap();
+    let trashed = client
+        .request_typed::<_, DeleteFileResult>(
+            METHOD_FILES_DELETE,
+            &DeleteFileParams {
+                workspace_id: info.id.clone(),
+                path: "trashed.txt".into(),
+                recursive: false,
+                trash: true,
+                idempotency_key: None,
+            },
+        )
+        .await;
+    match trashed {
+        Ok(deleted) => {
+            assert!(deleted.ok);
+            assert!(deleted.recycled);
+            assert!(!workspace.join("trashed.txt").exists());
+
+            let restored: cob_server_protocol::OperationResult = client
+                .request_typed(
+                    METHOD_FILES_RESTORE_TRASH,
+                    &RestoreTrashParams {
+                        workspace_id: info.id.clone(),
+                        path: "trashed.txt".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(restored.ok);
+            assert_eq!(
+                std::fs::read_to_string(workspace.join("trashed.txt")).unwrap(),
+                "keep me\n"
+            );
+
+            // The entry is no longer in the trash after a successful restore.
+            let again = client
+                .request_typed::<_, cob_server_protocol::OperationResult>(
+                    METHOD_FILES_RESTORE_TRASH,
+                    &RestoreTrashParams {
+                        workspace_id: info.id.clone(),
+                        path: "trashed.txt".into(),
+                    },
+                )
+                .await;
+            match again {
+                Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::NotFound),
+                other => panic!("expected not_found, got {other:?}"),
+            }
+        }
+        Err(ClientError::Protocol(error)) => {
+            assert_eq!(error.code, ErrorCode::Unsupported);
+            assert_eq!(
+                std::fs::read_to_string(workspace.join("trashed.txt")).unwrap(),
+                "keep me\n"
+            );
+        }
+        other => panic!("expected delete result or unsupported error, got {other:?}"),
+    }
+
+    // Restoring a path that was never trashed is a structured error and the
+    // connection remains usable afterwards.
+    let missing = client
+        .request_typed::<_, cob_server_protocol::OperationResult>(
+            METHOD_FILES_RESTORE_TRASH,
+            &RestoreTrashParams {
+                workspace_id: info.id.clone(),
+                path: "never-trashed.txt".into(),
+            },
+        )
+        .await;
+    match missing {
+        Err(ClientError::Protocol(error)) => assert_eq!(error.code, ErrorCode::NotFound),
+        other => panic!("expected not_found, got {other:?}"),
+    }
+    let health: serde_json::Value = client
+        .request_typed("health", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "ok");
 
     connection.client.close().await;
     assert!(wait_exit(&mut connection.child).await.success());
