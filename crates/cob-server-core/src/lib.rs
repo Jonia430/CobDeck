@@ -13,10 +13,12 @@ mod error;
 mod files;
 mod git;
 mod search;
+mod sessions;
 mod transfer;
 mod workspace;
 
 pub use error::CoreError;
+pub use sessions::{SessionHost, SessionHostError};
 pub use workspace::{
     Core, CoreEvent, EVENT_LOG_LIMIT, EVENT_QUEUE_LIMIT, EventDrain, EventStream, LaggedEvents,
     RecordPayload,

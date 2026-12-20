@@ -44,6 +44,7 @@ use serde_json::Value;
 
 use crate::error::CoreError;
 use crate::search::CancelSignal;
+use crate::sessions::SessionHost;
 use crate::{files, git, search, transfer};
 
 /// Maximum number of events retained per workspace for `events.since`.
@@ -123,6 +124,7 @@ pub struct RecordPayload {
 pub struct Core {
     inner: Mutex<Inner>,
     broadcast: Arc<Broadcast>,
+    sessions: SessionHost,
     transfers: Mutex<transfer::Transfers>,
     idempotency: Mutex<IdempotencyCache>,
     upload_progress_interval: Duration,
@@ -403,6 +405,7 @@ impl Core {
                 git_locks: HashMap::new(),
             }),
             broadcast: Arc::new(Broadcast::new()),
+            sessions: SessionHost::new(),
             transfers: Mutex::new(transfer::Transfers::new()),
             idempotency: Mutex::new(IdempotencyCache::default()),
             upload_progress_interval: UPLOAD_PROGRESS_EVENT_INTERVAL,
@@ -462,6 +465,12 @@ impl Core {
     pub fn with_transfer_idle_timeout(mut self, timeout: Duration) -> Self {
         self.transfer_idle_timeout = timeout;
         self
+    }
+
+    /// The server-wide local session registry. Sessions are independent of
+    /// opened workspaces and client connections.
+    pub fn sessions(&self) -> &SessionHost {
+        &self.sessions
     }
 
     /// Create an independent event stream for one connection. Events are

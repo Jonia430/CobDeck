@@ -10,6 +10,7 @@ rust-version.workspace = true
 cob-fs.workspace = true
 cob-git.workspace = true
 cob-search.workspace = true
+cob-session.workspace = true
 cob-server-protocol.workspace = true
 gix.workspace = true
 log.workspace = true
