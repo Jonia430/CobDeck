@@ -26,7 +26,10 @@
 //! honor a cooperative [`Cancellation`] between chunks and while a chunk
 //! request is in flight. Any failure or cancellation after a session is opened
 //! sends `files.upload.cancel` / `files.download.cancel` so the server drops
-//! its staged session; a pre-cancelled transfer opens no session at all.
+//! its staged session; a pre-cancelled transfer opens no session at all. The
+//! resumable download path (`begin_download` / `resume_download`) differs: its
+//! session stays open after an error or cooperative cancellation so the caller
+//! can retry, and `download_cancel` releases it explicitly.
 //!
 //! An [`EventSubscription`] wraps one connection's pushed events, filters them
 //! to its workspace, and exposes `events.unsubscribe` / `events.since` through
@@ -51,8 +54,8 @@ use cob_server_bootstrap::{
 };
 use cob_server_client::{Client, ClientError, ClientIdentity, EventView};
 use cob_server_protocol::{
-    CreateFileParams, CreateKind, DeleteFileParams, DownloadBeginParams, ErrorCode,
-    EventsSinceParams, EventsSinceResult, FileBytes as ProtocolFileBytes,
+    CreateFileParams, CreateKind, DeleteFileParams, DownloadBeginParams, DownloadBeginResult,
+    ErrorCode, EventsSinceParams, EventsSinceResult, FileBytes as ProtocolFileBytes,
     FileContent as ProtocolFileContent, FileEntry as ProtocolFileEntry, FileFindHit, FileKind,
     FileListing, FilePathParams, FileSearchHit, FileWriteResult, FilesFindParams, FilesFindResult,
     FilesSearchParams, FilesSearchResult, GitBranchDeleteParams, GitBranchParams,
@@ -873,6 +876,93 @@ impl ServerFs {
         })
     }
 
+    /// Open a resumable download session for `path` and return its pinned
+    /// revision metadata. Keep the result to pass to [`Self::resume_download`],
+    /// which copies the session's `etag` and `mtime` onto the downloaded file.
+    pub(crate) fn begin_download(&self, path: &str) -> FsReply<DownloadBeginResult> {
+        let backend = self.clone();
+        let path = path.to_string();
+        pending(async move {
+            backend
+                .client
+                .download_begin(&DownloadBeginParams {
+                    workspace_id: backend.workspace.id.clone(),
+                    path: path.clone(),
+                })
+                .await
+                .map_err(|error| map_client_error(error, &path))
+        })
+    }
+
+    /// Continue an open download `session` from the contiguous `partial`
+    /// prefix using the client resume loop.
+    ///
+    /// Progress receives `(transferred, size)`, starting with
+    /// `(partial.len(), size)` and then once per received chunk. A
+    /// pre-cancelled call returns [`transfer_cancelled`] without sending a
+    /// request. Unlike [`Self::download_bytes`], protocol, transfer and
+    /// chunk-validation errors keep the server session open so the caller can
+    /// retry with the same `session`; cooperative cancellation observed through
+    /// `wait_for_request` also keeps the session open and does not send
+    /// `files.download.cancel`. Call [`Self::download_cancel`] to release it.
+    pub(crate) fn resume_download<P>(
+        &self,
+        session: &DownloadBeginResult,
+        partial: &[u8],
+        cancel: Option<Cancellation>,
+        progress: P,
+    ) -> FsReply<FsFileBytes>
+    where
+        P: FnMut(u64, u64) + Send + 'static,
+    {
+        let backend = self.clone();
+        let session = session.clone();
+        let partial = partial.to_vec();
+        pending(async move {
+            let mut progress = progress;
+            if is_cancelled(&cancel) {
+                return Err(transfer_cancelled());
+            }
+            progress(partial.len() as u64, session.size);
+            let path = session.path.clone();
+            let resumed = wait_for_request(
+                backend.client.resume_download_with_progress(
+                    &session.download_id,
+                    &partial,
+                    |transferred, size| progress(transferred, size),
+                ),
+                cancel.as_ref(),
+            )
+            .await;
+            match resumed {
+                None => Err(transfer_cancelled()),
+                Some(Ok(resumed)) => Ok(FsFileBytes {
+                    path: resumed.path,
+                    bytes: resumed.bytes,
+                    etag: session.etag,
+                    mtime: session.mtime,
+                    size: resumed.size,
+                }),
+                Some(Err(error)) => Err(map_client_error(error, &path)),
+            }
+        })
+    }
+
+    /// Cancel an open download session created by [`Self::begin_download`].
+    /// An unknown or already-closed id succeeds as a no-op on the server.
+    pub(crate) fn download_cancel(&self, download_id: &str) -> FsReply<()> {
+        let backend = self.clone();
+        let download_id = download_id.to_string();
+        pending(async move {
+            let result = backend
+                .client
+                .download_cancel(&download_id)
+                .await
+                .map_err(|error| map_client_error(error, &download_id))?;
+            ensure_operation(result, "download cancel")
+        })
+    }
+
     /// Download a file in chunks with progress and cooperative cancellation.
     ///
     /// Progress receives `(transferred, size)` where `size` is the pinned
@@ -1475,15 +1565,16 @@ mod tests {
 
     use cob_server_protocol::{
         ClientMessage, DownloadBeginResult, DownloadCancelParams, DownloadChunkParams,
-        DownloadFinishParams, EventRecord, FileChunk, FilesChangedPayload, GitBranchEntry,
-        GitChangedPayload, GitCommitEntry, GitFileEntry, METHOD_EVENTS_SINCE,
-        METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_DOWNLOAD_BEGIN,
-        METHOD_FILES_DOWNLOAD_CANCEL, METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH,
-        METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL, METHOD_FILES_UPLOAD_CHUNK,
-        METHOD_FILES_UPLOAD_FINISH, PROTOCOL_VERSION, PlatformInfo, ServerMessage,
-        SubscribeEventsParams, SubscribeEventsResult, TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED,
-        UnsubscribeEventsParams, UnsubscribeEventsResult, UploadBeginResult, UploadCancelParams,
-        UploadChunkParams, UploadFinishParams, UploadProgress, decode, encode, encode_file_bytes,
+        DownloadFinishParams, DownloadStatusParams, DownloadStatusResult, EventRecord, FileChunk,
+        FilesChangedPayload, GitBranchEntry, GitChangedPayload, GitCommitEntry, GitFileEntry,
+        METHOD_EVENTS_SINCE, METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE,
+        METHOD_FILES_DOWNLOAD_BEGIN, METHOD_FILES_DOWNLOAD_CANCEL, METHOD_FILES_DOWNLOAD_CHUNK,
+        METHOD_FILES_DOWNLOAD_FINISH, METHOD_FILES_DOWNLOAD_STATUS, METHOD_FILES_UPLOAD_BEGIN,
+        METHOD_FILES_UPLOAD_CANCEL, METHOD_FILES_UPLOAD_CHUNK, METHOD_FILES_UPLOAD_FINISH,
+        PROTOCOL_VERSION, PlatformInfo, ServerMessage, SubscribeEventsParams,
+        SubscribeEventsResult, TOPIC_FILES_CHANGED, TOPIC_GIT_CHANGED, UnsubscribeEventsParams,
+        UnsubscribeEventsResult, UploadBeginResult, UploadCancelParams, UploadChunkParams,
+        UploadFinishParams, UploadProgress, decode, encode, encode_file_bytes,
     };
     use serde_json::Value;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
@@ -2363,6 +2454,8 @@ mod tests {
     struct ScriptDownload {
         path: String,
         data: Vec<u8>,
+        transferred: u64,
+        failed_once: bool,
     }
 
     fn is_extended_method(method: &str) -> bool {
@@ -2373,6 +2466,7 @@ mod tests {
                 | METHOD_FILES_UPLOAD_FINISH
                 | METHOD_FILES_UPLOAD_CANCEL
                 | METHOD_FILES_DOWNLOAD_BEGIN
+                | METHOD_FILES_DOWNLOAD_STATUS
                 | METHOD_FILES_DOWNLOAD_CHUNK
                 | METHOD_FILES_DOWNLOAD_FINISH
                 | METHOD_FILES_DOWNLOAD_CANCEL
@@ -2382,7 +2476,7 @@ mod tests {
         )
     }
 
-    fn handle_extended_request(
+    async fn handle_extended_request(
         method: &str,
         params: Value,
         state: &mut ScriptState,
@@ -2393,7 +2487,8 @@ mod tests {
             METHOD_FILES_UPLOAD_FINISH => script_upload_finish(params, state),
             METHOD_FILES_UPLOAD_CANCEL => script_upload_cancel(params, state),
             METHOD_FILES_DOWNLOAD_BEGIN => script_download_begin(params, state),
-            METHOD_FILES_DOWNLOAD_CHUNK => script_download_chunk(params, state),
+            METHOD_FILES_DOWNLOAD_STATUS => script_download_status(params, state),
+            METHOD_FILES_DOWNLOAD_CHUNK => script_download_chunk(params, state).await,
             METHOD_FILES_DOWNLOAD_FINISH => script_download_finish(params, state),
             METHOD_FILES_DOWNLOAD_CANCEL => script_download_cancel(params, state),
             METHOD_EVENTS_SUBSCRIBE => script_events_subscribe(params),
@@ -2585,12 +2680,36 @@ mod tests {
             ScriptDownload {
                 path: params.path,
                 data,
+                transferred: 0,
+                failed_once: false,
             },
         );
         (to_value(result), Vec::new())
     }
 
-    fn script_download_chunk(params: Value, state: &mut ScriptState) -> ScriptReply {
+    fn script_download_status(params: Value, state: &mut ScriptState) -> ScriptReply {
+        let params: DownloadStatusParams = serde_json::from_value(params).unwrap();
+        let Some(session) = state.downloads.get(&params.download_id) else {
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::NotFound,
+                    format!("not found: download session {}", params.download_id),
+                )),
+                Vec::new(),
+            );
+        };
+        let result = DownloadStatusResult {
+            download_id: params.download_id,
+            workspace_id: WORKSPACE_ID.into(),
+            path: session.path.clone(),
+            transferred: session.transferred,
+            size: session.data.len() as u64,
+            chunk_size: DOWNLOAD_CHUNK_SIZE,
+        };
+        (to_value(result), Vec::new())
+    }
+
+    async fn script_download_chunk(params: Value, state: &mut ScriptState) -> ScriptReply {
         let params: DownloadChunkParams = serde_json::from_value(params).unwrap();
         let Some(session) = state.downloads.get_mut(&params.download_id) else {
             return (
@@ -2601,6 +2720,9 @@ mod tests {
                 Vec::new(),
             );
         };
+        if session.path == "slow-resume.bin" && params.offset == 10 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         if session.path == "broken.bin" && params.offset > 0 {
             return (
                 Err(ProtocolError::new(
@@ -2608,6 +2730,16 @@ mod tests {
                     "file changed on disk (etag fresh-etag, mtime 5, size 12)",
                 )
                 .retryable()),
+                Vec::new(),
+            );
+        }
+        if session.path == "resume-retry.bin" && !session.failed_once {
+            session.failed_once = true;
+            return (
+                Err(ProtocolError::new(
+                    ErrorCode::Internal,
+                    "transient chunk failure",
+                )),
                 Vec::new(),
             );
         }
@@ -2633,11 +2765,13 @@ mod tests {
         let end = start
             .saturating_add(params.length as usize)
             .min(session.data.len());
-        let slice = &session.data[start..end];
+        let data = encode_file_bytes(&session.data[start..end]);
+        let received = (end - start) as u64;
+        session.transferred = session.transferred.saturating_add(received);
         let chunk = FileChunk {
             download_id: params.download_id,
             offset: params.offset,
-            data: encode_file_bytes(slice),
+            data,
             eof: end >= session.data.len(),
         };
         (to_value(chunk), Vec::new())
@@ -2807,7 +2941,7 @@ mod tests {
                         if let Some(error) = failures.get(&method) {
                             (Err(error.clone()), Vec::new())
                         } else {
-                            handle_extended_request(&method, params, &mut state)
+                            handle_extended_request(&method, params, &mut state).await
                         }
                     } else {
                         (
@@ -4244,6 +4378,222 @@ mod tests {
             .unwrap_err();
         assert!(matches!(missing, FsError::NotFound(path) if path == "missing.bin"));
         assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CANCEL), 4);
+    }
+
+    #[tokio::test]
+    async fn resume_download_reports_progress_and_keeps_begin_metadata() {
+        let (fs, requests, _server) = open_test_fs().await;
+
+        let session = fs.begin_download("blob.bin").resolve().await.unwrap();
+        assert_eq!(session.workspace_id, WORKSPACE_ID);
+        assert_eq!(session.path, "blob.bin");
+        assert_eq!(session.size, 12);
+        assert_eq!(session.chunk_size, DOWNLOAD_CHUNK_SIZE);
+        assert_eq!(session.etag, "download-etag");
+        assert_eq!(session.mtime, 4000);
+        let begin: DownloadBeginParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_DOWNLOAD_BEGIN)).unwrap();
+        assert_eq!(begin.workspace_id, WORKSPACE_ID);
+        assert_eq!(begin.path, "blob.bin");
+
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let seen = progress.clone();
+        let resumed = fs
+            .resume_download(&session, b"01234", None, move |done, total| {
+                seen.lock().unwrap().push((done, total))
+            })
+            .resolve()
+            .await
+            .unwrap();
+        assert_eq!(resumed.path, "blob.bin");
+        assert_eq!(resumed.bytes, DOWNLOAD_DATA_FOR_TEST);
+        assert_eq!(resumed.etag, "download-etag");
+        assert_eq!(resumed.mtime, 4000);
+        assert_eq!(resumed.size, 12);
+        assert_eq!(*progress.lock().unwrap(), vec![(5, 12), (10, 12), (12, 12)]);
+
+        let status: DownloadStatusParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_DOWNLOAD_STATUS)).unwrap();
+        assert_eq!(status.download_id, session.download_id);
+        let chunks: Vec<DownloadChunkParams> = params_for(&requests, METHOD_FILES_DOWNLOAD_CHUNK);
+        assert_eq!(
+            chunks.iter().map(|chunk| chunk.offset).collect::<Vec<_>>(),
+            vec![5, 10]
+        );
+        assert_eq!(
+            chunks.iter().map(|chunk| chunk.length).collect::<Vec<_>>(),
+            vec![5, 2]
+        );
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk.download_id == session.download_id)
+        );
+        let finish: DownloadFinishParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_DOWNLOAD_FINISH)).unwrap();
+        assert_eq!(finish.download_id, session.download_id);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CANCEL), 0);
+
+        let empty_progress = Arc::new(Mutex::new(Vec::new()));
+        let seen_empty = empty_progress.clone();
+        let empty_session = fs.begin_download("empty.bin").resolve().await.unwrap();
+        let empty = fs
+            .resume_download(&empty_session, b"", None, move |done, total| {
+                seen_empty.lock().unwrap().push((done, total))
+            })
+            .resolve()
+            .await
+            .unwrap();
+        assert!(empty.bytes.is_empty());
+        assert_eq!(empty.size, 0);
+        assert_eq!(empty.etag, "empty-etag");
+        assert_eq!(empty.mtime, 4000);
+        assert_eq!(*empty_progress.lock().unwrap(), vec![(0, 0)]);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CHUNK), 2);
+    }
+
+    #[tokio::test]
+    async fn resume_download_pre_cancel_sends_nothing() {
+        let (fs, requests, _server) = open_test_fs().await;
+        let session = fs.begin_download("blob.bin").resolve().await.unwrap();
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_BEGIN), 1);
+
+        let token = Cancellation::new();
+        token.cancel();
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let seen = progress.clone();
+        let cancelled = fs
+            .resume_download(&session, b"01234", Some(token), move |done, total| {
+                seen.lock().unwrap().push((done, total))
+            })
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(cancelled, FsError::Io(message) if message == "transfer cancelled"));
+        assert!(progress.lock().unwrap().is_empty());
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_STATUS), 0);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CHUNK), 0);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_FINISH), 0);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CANCEL), 0);
+    }
+
+    #[tokio::test]
+    async fn resume_download_midflight_cancel_keeps_session_open() {
+        let (fs, requests, _server) = open_test_fs().await;
+        let session = fs
+            .begin_download("slow-resume.bin")
+            .resolve()
+            .await
+            .unwrap();
+
+        let token = Cancellation::new();
+        let cancel = token.clone();
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let seen = progress.clone();
+        let cancelled = fs
+            .resume_download(&session, b"01234", Some(token), move |done, total| {
+                seen.lock().unwrap().push((done, total));
+                if done == 10 {
+                    cancel.cancel();
+                }
+            })
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(cancelled, FsError::Io(message) if message == "transfer cancelled"));
+        assert_eq!(*progress.lock().unwrap(), vec![(5, 12), (10, 12)]);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_FINISH), 0);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CANCEL), 0);
+
+        let resumed = fs
+            .resume_download(&session, b"01234", None, |_, _| {})
+            .resolve()
+            .await
+            .unwrap();
+        assert_eq!(resumed.bytes, DOWNLOAD_DATA_FOR_TEST);
+        assert_eq!(resumed.etag, session.etag);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_FINISH), 1);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CANCEL), 0);
+    }
+
+    #[tokio::test]
+    async fn resume_download_error_keeps_session_open_for_retry() {
+        let (fs, requests, _server) = open_test_fs().await;
+        let session = fs
+            .begin_download("resume-retry.bin")
+            .resolve()
+            .await
+            .unwrap();
+        assert_eq!(session.size, 12);
+
+        let first = fs
+            .resume_download(&session, b"01234", None, |_, _| {})
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(first, FsError::Io(message) if message == "transient chunk failure"));
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_FINISH), 0);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CANCEL), 0);
+
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let seen = progress.clone();
+        let resumed = fs
+            .resume_download(&session, b"01234", None, move |done, total| {
+                seen.lock().unwrap().push((done, total))
+            })
+            .resolve()
+            .await
+            .unwrap();
+        assert_eq!(resumed.bytes, DOWNLOAD_DATA_FOR_TEST);
+        assert_eq!(resumed.etag, session.etag);
+        assert_eq!(resumed.mtime, session.mtime);
+        assert_eq!(*progress.lock().unwrap(), vec![(5, 12), (10, 12), (12, 12)]);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_FINISH), 1);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CANCEL), 0);
+        let chunks: Vec<DownloadChunkParams> = params_for(&requests, METHOD_FILES_DOWNLOAD_CHUNK);
+        assert!(chunks.len() >= 2);
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk.download_id == session.download_id)
+        );
+
+        let oversized_session = fs.begin_download("blob.bin").resolve().await.unwrap();
+        let oversized = fs
+            .resume_download(&oversized_session, b"0123456789abc", None, |_, _| {})
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(oversized, FsError::BadPath(path) if path == "blob.bin"));
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CANCEL), 0);
+    }
+
+    #[tokio::test]
+    async fn download_cancel_releases_session() {
+        let (fs, requests, _server) = open_test_fs().await;
+        let session = fs.begin_download("blob.bin").resolve().await.unwrap();
+        fs.download_cancel(&session.download_id)
+            .resolve()
+            .await
+            .unwrap();
+        let cancel: DownloadCancelParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_DOWNLOAD_CANCEL)).unwrap();
+        assert_eq!(cancel.download_id, session.download_id);
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_FINISH), 0);
+
+        let missing = fs
+            .resume_download(&session, b"01234", None, |_, _| {})
+            .resolve()
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, FsError::NotFound(path) if path.contains("download session")));
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_STATUS), 1);
+
+        fs.download_cancel("unknown-download")
+            .resolve()
+            .await
+            .unwrap();
+        assert_eq!(method_count(&requests, METHOD_FILES_DOWNLOAD_CANCEL), 2);
     }
 
     const DOWNLOAD_DATA_FOR_TEST: &[u8] = b"0123456789ab";
