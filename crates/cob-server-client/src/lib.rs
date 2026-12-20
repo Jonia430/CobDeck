@@ -36,6 +36,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+mod session;
+pub use session::*;
+
 /// Default deadline for one RPC request.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default deadline for the handshake.
@@ -137,6 +140,19 @@ impl Shared {
         let mut senders = self.events.lock().await;
         senders.retain(|sender| sender.send(event.clone()).is_ok());
     }
+
+    /// End every event receiver once no more server messages can arrive.
+    async fn close_events(&self) {
+        self.events.lock().await.clear();
+    }
+}
+
+pub(crate) fn decode_result<R: DeserializeOwned>(
+    method: &str,
+    value: Value,
+) -> Result<R, ClientError> {
+    serde_json::from_value(value)
+        .map_err(|error| ClientError::Malformed(format!("invalid {method} result: {error}")))
 }
 
 impl Shared {
@@ -296,8 +312,7 @@ impl Client {
         let params = serde_json::to_value(params)
             .map_err(|error| ClientError::Malformed(format!("invalid {method} params: {error}")))?;
         let value = self.request(method, params).await?;
-        serde_json::from_value(value)
-            .map_err(|error| ClientError::Malformed(format!("invalid {method} result: {error}")))
+        decode_result(method, value)
     }
 
     /// Receive server-pushed events. Each call registers an additional
@@ -786,6 +801,7 @@ impl Client {
     /// Send `goodbye`, close the write side and stop the reader task.
     pub async fn close(mut self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.shared.close_events().await;
         let _ = self.shared.send(&ClientMessage::Goodbye).await;
         {
             let mut writer = self.shared.writer.lock().await;
@@ -1043,6 +1059,7 @@ where
                 }
             }
         }
+        shared.close_events().await;
     })
 }
 
@@ -1094,6 +1111,19 @@ async fn read_frame_async<R: AsyncBufRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cob_server_protocol::{
+        METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE,
+        METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_LIST, METHOD_SESSION_RESIZE,
+        METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT, SessionAckParams, SessionAttachMode,
+        SessionAttachParams, SessionAttachResult, SessionCreateParams, SessionCreateResult,
+        SessionDetachParams, SessionEventDto, SessionEventEnvelope, SessionInfo, SessionInput,
+        SessionInputParams, SessionListResult, SessionResizeParams, SessionSetPaletteParams,
+        TOPIC_FILES_CHANGED, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA, TerminalDeltaEnvelope,
+        TerminalFrame, TerminalFrameDelta, TerminalPalette, TerminalSnapshotParams,
+        TerminalSnapshotResult,
+    };
+    use cob_term_core::{CellData, Frame, FrameData, FrameDelta, Palette};
+    use serde_json::json;
     use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
 
     const DOWNLOAD_ID: &str = "download-1";
@@ -1158,6 +1188,33 @@ mod tests {
         async fn reply_error(&mut self, id: u64, error: ProtocolError) {
             self.send_server_message(&ServerMessage::response_err(id, error))
                 .await;
+        }
+
+        async fn send_event(&mut self, topic: &str, seq: u64, payload: Value) {
+            self.send_server_message(&ServerMessage::Event {
+                topic: topic.to_string(),
+                seq,
+                payload,
+            })
+            .await;
+        }
+
+        async fn send_session_delta(&mut self, event_seq: u64, envelope: &TerminalDeltaEnvelope) {
+            self.send_event(
+                TOPIC_TERMINAL_DELTA,
+                event_seq,
+                serde_json::to_value(envelope).unwrap(),
+            )
+            .await;
+        }
+
+        async fn send_session_event(&mut self, event_seq: u64, envelope: &SessionEventEnvelope) {
+            self.send_event(
+                TOPIC_SESSION_EVENT,
+                event_seq,
+                serde_json::to_value(envelope).unwrap(),
+            )
+            .await;
         }
 
         async fn drain_until_goodbye(&mut self) -> Vec<String> {
@@ -1738,5 +1795,740 @@ mod tests {
         }
         client.close().await;
         server.await.unwrap();
+    }
+
+    fn session_info(session_id: &str) -> SessionInfo {
+        SessionInfo {
+            session_id: session_id.to_string(),
+            label: "bash".to_string(),
+            title: "bash".to_string(),
+            cwd: Some("/srv".to_string()),
+            shell_pid: Some(4242),
+            cols: 4,
+            rows: 2,
+            running: true,
+            exit_code: None,
+        }
+    }
+
+    fn session_frame_data(generation: u64) -> FrameData {
+        FrameData {
+            cols: 4,
+            rows: 2,
+            cells: vec![CellData::default(); 8],
+            wrapped_rows: vec![false; 2],
+            cursor: Default::default(),
+            display_offset: 0,
+            history_size: 0,
+            modes: Default::default(),
+            generation,
+            hyperlinks: Vec::new(),
+            row_timestamps: Vec::new(),
+        }
+    }
+
+    fn session_frame(cells: &[(usize, char)], generation: u64) -> Frame {
+        let mut data = session_frame_data(generation);
+        for (index, ch) in cells {
+            data.cells[*index].ch = *ch;
+        }
+        data.into_frame()
+    }
+
+    fn frame_data(frame: &Frame) -> FrameData {
+        FrameData::from_frame(frame)
+    }
+
+    fn delta_between(before: &Frame, after: &Frame) -> TerminalFrameDelta {
+        TerminalFrameDelta::from(FrameDelta::diff(before, after).expect("same dimensions"))
+    }
+
+    fn snapshot_attach_result(
+        session_id: &str,
+        frame: Frame,
+        seq: u64,
+        generation: u64,
+    ) -> SessionAttachResult {
+        SessionAttachResult {
+            session: session_info(session_id),
+            mode: SessionAttachMode::Snapshot,
+            snapshot: Some(TerminalFrame::from(frame)),
+            seq,
+            generation,
+            deltas: Vec::new(),
+        }
+    }
+
+    fn expect_internal(error: ClientError, needle: &str) {
+        match error {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::Internal, "{error:?}");
+                assert!(error.message.contains(needle), "{}", error.message);
+            }
+            other => panic!("expected internal protocol error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn session_rpcs_send_typed_params_and_decode_results() {
+        let info = session_info("s-1");
+        let server_info = info.clone();
+        let palette = TerminalPalette::from(Palette::default());
+        let server_palette = palette.clone();
+        let (client, server) = scripted_client(move |mut server| {
+            let info = server_info.clone();
+            let palette = server_palette.clone();
+            async move {
+                let (id, params) = server.expect_request(METHOD_SESSION_CREATE).await;
+                let params: SessionCreateParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.cwd.as_deref(), Some("/srv"));
+                assert_eq!(params.label.as_deref(), Some("build"));
+                assert_eq!((params.cols, params.rows), (100, 30));
+                assert_eq!(params.scrollback, Some(5000));
+                server
+                    .reply_ok(
+                        id,
+                        &SessionCreateResult {
+                            session: info.clone(),
+                        },
+                    )
+                    .await;
+
+                let (id, params) = server.expect_request(METHOD_SESSION_LIST).await;
+                assert_eq!(params, json!({}));
+                server
+                    .reply_ok(
+                        id,
+                        &SessionListResult {
+                            sessions: vec![info.clone()],
+                        },
+                    )
+                    .await;
+
+                let (id, params) = server.expect_request(METHOD_SESSION_INPUT).await;
+                let params: SessionInputParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.session_id, "s-1");
+                assert_eq!(params.input, SessionInput::text("hi"));
+                server.reply_ok(id, &OperationResult::ok()).await;
+
+                let (id, params) = server.expect_request(METHOD_SESSION_RESIZE).await;
+                let params: SessionResizeParams = serde_json::from_value(params).unwrap();
+                assert_eq!(
+                    (params.session_id.as_str(), params.cols, params.rows),
+                    ("s-1", 120, 40)
+                );
+                server.reply_ok(id, &OperationResult::ok()).await;
+
+                let (id, params) = server.expect_request(METHOD_SESSION_ACK).await;
+                let params: SessionAckParams = serde_json::from_value(params).unwrap();
+                assert_eq!((params.session_id.as_str(), params.seq), ("s-1", 17));
+                server.reply_ok(id, &OperationResult::ok()).await;
+
+                let (id, params) = server.expect_request(METHOD_SESSION_SET_PALETTE).await;
+                let params: SessionSetPaletteParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.session_id, "s-1");
+                assert_eq!(params.palette, palette);
+                server.reply_ok(id, &OperationResult::ok()).await;
+
+                let (id, params) = server.expect_request(METHOD_TERMINAL_SNAPSHOT).await;
+                let params: TerminalSnapshotParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.session_id, "s-1");
+                server
+                    .reply_ok(
+                        id,
+                        &TerminalSnapshotResult {
+                            snapshot: TerminalFrame::from(session_frame(&[(0, 'S')], 7)),
+                            seq: 9,
+                            generation: 2,
+                        },
+                    )
+                    .await;
+
+                let (id, params) = server.expect_request(METHOD_SESSION_DETACH).await;
+                let params: SessionDetachParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.session_id, "s-1");
+                server.reply_ok(id, &OperationResult::ok()).await;
+
+                let (id, _) = server.expect_request(METHOD_SESSION_CLOSE).await;
+                server
+                    .reply_error(
+                        id,
+                        ProtocolError::new(ErrorCode::NotFound, "no such session"),
+                    )
+                    .await;
+
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let created = client
+            .session_create(&SessionCreateParams {
+                cwd: Some("/srv".into()),
+                label: Some("build".into()),
+                cols: 100,
+                rows: 30,
+                scrollback: Some(5000),
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.session, info);
+        let list = client.session_list().await.unwrap();
+        assert_eq!(list.sessions, vec![info.clone()]);
+        assert_eq!(
+            client
+                .session_input("s-1", SessionInput::text("hi"))
+                .await
+                .unwrap(),
+            OperationResult::ok()
+        );
+        assert!(client.session_resize("s-1", 120, 40).await.unwrap().ok);
+        assert!(client.session_ack("s-1", 17).await.unwrap().ok);
+        assert!(client.session_set_palette("s-1", palette).await.unwrap().ok);
+        let snapshot = client.terminal_snapshot("s-1").await.unwrap();
+        assert_eq!(snapshot.seq, 9);
+        assert_eq!(snapshot.generation, 2);
+        assert_eq!(
+            frame_data(&Frame::from(snapshot.snapshot)),
+            frame_data(&session_frame(&[(0, 'S')], 7))
+        );
+        assert!(client.session_detach("s-1").await.unwrap().ok);
+        match client.session_close("s-1").await.unwrap_err() {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::NotFound);
+                assert_eq!(error.message, "no such session");
+            }
+            other => panic!("expected not_found, got {other:?}"),
+        }
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_session_snapshot_applies_typed_pushes_in_order() {
+        let snapshot = session_frame(&[], 10);
+        let after_one = session_frame(&[(0, 'A')], 11);
+        let after_two = session_frame(&[(0, 'A'), (5, 'B')], 12);
+        let first = delta_between(&snapshot, &after_one);
+        let second = delta_between(&after_one, &after_two);
+        let result = snapshot_attach_result("s-1", snapshot.clone(), 5, 3);
+        let (client, server) = scripted_client(move |mut server| {
+            let result = result.clone();
+            let first = first.clone();
+            let second = second.clone();
+            async move {
+                let (id, params) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                let params: SessionAttachParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.session_id, "s-1");
+                assert_eq!(params.last_acked_seq, None);
+                assert_eq!(params.generation, None);
+                server.reply_ok(id, &result).await;
+
+                // Another session, another topic, an old generation and a
+                // duplicate sequence are ignored; delta ordering uses the
+                // envelope seq, not the event-log seq.
+                server
+                    .send_session_delta(
+                        90,
+                        &TerminalDeltaEnvelope {
+                            session_id: "other".into(),
+                            generation: 3,
+                            seq: 6,
+                            delta: first.clone(),
+                        },
+                    )
+                    .await;
+                server
+                    .send_event(TOPIC_FILES_CHANGED, 91, json!({"workspace_id": "ws"}))
+                    .await;
+                server
+                    .send_session_delta(
+                        92,
+                        &TerminalDeltaEnvelope {
+                            session_id: "s-1".into(),
+                            generation: 2,
+                            seq: 6,
+                            delta: first.clone(),
+                        },
+                    )
+                    .await;
+                server
+                    .send_session_delta(
+                        93,
+                        &TerminalDeltaEnvelope {
+                            session_id: "s-1".into(),
+                            generation: 3,
+                            seq: 6,
+                            delta: first.clone(),
+                        },
+                    )
+                    .await;
+                server
+                    .send_session_delta(
+                        94,
+                        &TerminalDeltaEnvelope {
+                            session_id: "s-1".into(),
+                            generation: 3,
+                            seq: 6,
+                            delta: first,
+                        },
+                    )
+                    .await;
+                server
+                    .send_session_event(
+                        95,
+                        &SessionEventEnvelope {
+                            session_id: "other".into(),
+                            event: SessionEventDto::Bell,
+                        },
+                    )
+                    .await;
+                server
+                    .send_session_event(
+                        96,
+                        &SessionEventEnvelope {
+                            session_id: "s-1".into(),
+                            event: SessionEventDto::Bell,
+                        },
+                    )
+                    .await;
+                server
+                    .send_session_delta(
+                        97,
+                        &TerminalDeltaEnvelope {
+                            session_id: "s-1".into(),
+                            generation: 3,
+                            seq: 7,
+                            delta: second,
+                        },
+                    )
+                    .await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let mut stream = client
+            .attach_session(
+                &SessionAttachParams {
+                    session_id: "s-1".into(),
+                    last_acked_seq: None,
+                    generation: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.session_id(), "s-1");
+        assert_eq!(stream.generation(), 3);
+        assert_eq!(stream.seq(), 5);
+        assert_eq!(frame_data(stream.frame()), frame_data(&snapshot));
+        assert_eq!(
+            stream.recv().await.unwrap(),
+            SessionUpdate::Delta { seq: 6 }
+        );
+        assert_eq!(stream.seq(), 6);
+        assert_eq!(frame_data(stream.frame()), frame_data(&after_one));
+        assert_eq!(
+            stream.recv().await.unwrap(),
+            SessionUpdate::Event(SessionEventDto::Bell)
+        );
+        assert_eq!(
+            stream.recv().await.unwrap(),
+            SessionUpdate::Delta { seq: 7 }
+        );
+        assert_eq!(stream.seq(), 7);
+        assert_eq!(frame_data(stream.frame()), frame_data(&after_two));
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_session_resume_replays_deltas_and_accepts_next_push() {
+        let base = session_frame(&[], 20);
+        let replayed_one = session_frame(&[(1, 'R')], 21);
+        let replayed_two = session_frame(&[(1, 'R'), (2, 'E')], 22);
+        let pushed = session_frame(&[(1, 'R'), (2, 'E'), (3, 'S')], 23);
+        let result = SessionAttachResult {
+            session: session_info("s-1"),
+            mode: SessionAttachMode::Resume,
+            snapshot: None,
+            seq: 8,
+            generation: 4,
+            deltas: vec![
+                TerminalDeltaEnvelope {
+                    session_id: "s-1".into(),
+                    generation: 4,
+                    seq: 7,
+                    delta: delta_between(&base, &replayed_one),
+                },
+                TerminalDeltaEnvelope {
+                    session_id: "s-1".into(),
+                    generation: 4,
+                    seq: 8,
+                    delta: delta_between(&replayed_one, &replayed_two),
+                },
+            ],
+        };
+        let push = TerminalDeltaEnvelope {
+            session_id: "s-1".into(),
+            generation: 4,
+            seq: 9,
+            delta: delta_between(&replayed_two, &pushed),
+        };
+        let (client, server) = scripted_client(move |mut server| {
+            let result = result.clone();
+            let push = push.clone();
+            async move {
+                let (id, params) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                let params: SessionAttachParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.session_id, "s-1");
+                assert_eq!(params.last_acked_seq, Some(6));
+                assert_eq!(params.generation, Some(4));
+                server.reply_ok(id, &result).await;
+                server.send_session_delta(12, &push).await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let mut stream = client
+            .attach_session(
+                &SessionAttachParams {
+                    session_id: "s-1".into(),
+                    last_acked_seq: Some(6),
+                    generation: Some(4),
+                },
+                Some(base),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.generation(), 4);
+        assert_eq!(stream.seq(), 8);
+        assert_eq!(frame_data(stream.frame()), frame_data(&replayed_two));
+        assert_eq!(
+            stream.recv().await.unwrap(),
+            SessionUpdate::Delta { seq: 9 }
+        );
+        assert_eq!(stream.seq(), 9);
+        assert_eq!(frame_data(stream.frame()), frame_data(&pushed));
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_session_rejects_inconsistent_attach_results() {
+        let base = session_frame(&[], 30);
+        let next = session_frame(&[(0, 'N')], 31);
+        let delta = delta_between(&base, &next);
+        let unexpected_delta = delta.clone();
+        let (client, server) = scripted_client(move |mut server| {
+            let delta = delta.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                server
+                    .reply_ok(
+                        id,
+                        &SessionAttachResult {
+                            session: session_info("s-1"),
+                            mode: SessionAttachMode::Resume,
+                            snapshot: None,
+                            seq: 5,
+                            generation: 4,
+                            deltas: Vec::new(),
+                        },
+                    )
+                    .await;
+
+                let (id, _) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                server
+                    .reply_ok(
+                        id,
+                        &SessionAttachResult {
+                            session: session_info("s-1"),
+                            mode: SessionAttachMode::Resume,
+                            snapshot: None,
+                            seq: 8,
+                            generation: 4,
+                            deltas: vec![TerminalDeltaEnvelope {
+                                session_id: "s-1".into(),
+                                generation: 4,
+                                seq: 6,
+                                delta: delta.clone(),
+                            }],
+                        },
+                    )
+                    .await;
+
+                let (id, _) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                server
+                    .reply_ok(
+                        id,
+                        &SessionAttachResult {
+                            session: session_info("s-1"),
+                            mode: SessionAttachMode::Resume,
+                            snapshot: None,
+                            seq: 7,
+                            generation: 4,
+                            deltas: vec![TerminalDeltaEnvelope {
+                                session_id: "s-1".into(),
+                                generation: 4,
+                                seq: 7,
+                                delta,
+                            }],
+                        },
+                    )
+                    .await;
+
+                let (id, _) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                server
+                    .reply_ok(
+                        id,
+                        &SessionAttachResult {
+                            session: session_info("s-1"),
+                            mode: SessionAttachMode::Snapshot,
+                            snapshot: None,
+                            seq: 1,
+                            generation: 4,
+                            deltas: Vec::new(),
+                        },
+                    )
+                    .await;
+
+                let (id, _) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                server
+                    .reply_ok(
+                        id,
+                        &SessionAttachResult {
+                            session: session_info("s-1"),
+                            mode: SessionAttachMode::Snapshot,
+                            snapshot: Some(TerminalFrame::from(session_frame(&[], 30))),
+                            seq: 1,
+                            generation: 4,
+                            deltas: vec![TerminalDeltaEnvelope {
+                                session_id: "s-1".into(),
+                                generation: 4,
+                                seq: 2,
+                                delta: unexpected_delta,
+                            }],
+                        },
+                    )
+                    .await;
+
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let resume = SessionAttachParams {
+            session_id: "s-1".into(),
+            last_acked_seq: Some(5),
+            generation: Some(4),
+        };
+        match client.attach_session(&resume, None).await.unwrap_err() {
+            ClientError::Protocol(error) => assert_eq!(error.code, ErrorCode::InvalidParams),
+            other => panic!("expected invalid_params, got {other:?}"),
+        }
+        expect_internal(
+            client
+                .attach_session(&resume, Some(base.clone()))
+                .await
+                .unwrap_err(),
+            "replayed through seq 6",
+        );
+        expect_internal(
+            client
+                .attach_session(&resume, Some(base))
+                .await
+                .unwrap_err(),
+            "expected sequence 6",
+        );
+        expect_internal(
+            client.attach_session(&resume, None).await.unwrap_err(),
+            "carried no snapshot",
+        );
+        expect_internal(
+            client.attach_session(&resume, None).await.unwrap_err(),
+            "unexpected deltas",
+        );
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attached_session_rejects_sequence_gap() {
+        let snapshot = session_frame(&[], 1);
+        let next = session_frame(&[(0, 'X')], 2);
+        let delta = delta_between(&snapshot, &next);
+        let result = snapshot_attach_result("s-1", snapshot.clone(), 1, 5);
+        let (client, server) = scripted_client(move |mut server| {
+            let result = result.clone();
+            let delta = delta.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                server.reply_ok(id, &result).await;
+                server
+                    .send_session_delta(
+                        50,
+                        &TerminalDeltaEnvelope {
+                            session_id: "s-1".into(),
+                            generation: 5,
+                            seq: 3,
+                            delta,
+                        },
+                    )
+                    .await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let mut stream = client
+            .attach_session(
+                &SessionAttachParams {
+                    session_id: "s-1".into(),
+                    last_acked_seq: None,
+                    generation: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        expect_internal(
+            stream.recv().await.unwrap_err(),
+            "seq 3 skips expected seq 2",
+        );
+        assert_eq!(stream.seq(), 1);
+        assert_eq!(frame_data(stream.frame()), frame_data(&snapshot));
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attached_session_rejects_newer_generation() {
+        let snapshot = session_frame(&[], 1);
+        let next = session_frame(&[(0, 'X')], 2);
+        let delta = delta_between(&snapshot, &next);
+        let result = snapshot_attach_result("s-1", snapshot, 1, 5);
+        let (client, server) = scripted_client(move |mut server| {
+            let result = result.clone();
+            let delta = delta.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                server.reply_ok(id, &result).await;
+                server
+                    .send_session_delta(
+                        50,
+                        &TerminalDeltaEnvelope {
+                            session_id: "s-1".into(),
+                            generation: 6,
+                            seq: 2,
+                            delta,
+                        },
+                    )
+                    .await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let mut stream = client
+            .attach_session(
+                &SessionAttachParams {
+                    session_id: "s-1".into(),
+                    last_acked_seq: None,
+                    generation: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        expect_internal(
+            stream.recv().await.unwrap_err(),
+            "newer than attached generation",
+        );
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attached_session_reports_malformed_push_payload() {
+        let result = snapshot_attach_result("s-1", session_frame(&[], 1), 1, 5);
+        let (client, server) = scripted_client(move |mut server| {
+            let result = result.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                server.reply_ok(id, &result).await;
+                server
+                    .send_event(TOPIC_TERMINAL_DELTA, 70, json!({"not": "an envelope"}))
+                    .await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let mut stream = client
+            .attach_session(
+                &SessionAttachParams {
+                    session_id: "s-1".into(),
+                    last_acked_seq: None,
+                    generation: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match stream.recv().await.unwrap_err() {
+            ClientError::Malformed(message) => {
+                assert!(message.contains("terminal.delta"), "{message}");
+            }
+            other => panic!("expected malformed payload, got {other:?}"),
+        }
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attached_session_recv_ends_when_connection_closes() {
+        let result = snapshot_attach_result("s-1", session_frame(&[], 1), 1, 5);
+        let (client, server) = scripted_client(move |mut server| {
+            let result = result.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                server.reply_ok(id, &result).await;
+            }
+        })
+        .await;
+
+        let mut stream = client
+            .attach_session(
+                &SessionAttachParams {
+                    session_id: "s-1".into(),
+                    last_acked_seq: None,
+                    generation: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match stream.recv().await.unwrap_err() {
+            ClientError::Closed => {}
+            other => panic!("expected closed stream, got {other:?}"),
+        }
+        server.await.unwrap();
+        client.close().await;
+    }
+
+    #[test]
+    fn attached_session_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<AttachedSession>();
     }
 }

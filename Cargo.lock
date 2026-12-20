@@ -1293,6 +1293,7 @@ name = "cob-server-client"
 version = "0.2.4"
 dependencies = [
  "cob-server-protocol",
+ "cob-term-core",
  "serde",
  "serde_json",
  "tokio",
