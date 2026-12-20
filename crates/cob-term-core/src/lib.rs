@@ -14,6 +14,7 @@ mod color;
 mod frame;
 mod ghostty;
 mod input;
+pub mod projection;
 
 pub use color::{Palette, Rgb};
 pub use frame::{Cursor, CursorShape, Frame, FrameCell, Modes, MouseMode, Style};
@@ -21,6 +22,7 @@ pub use ghostty::terminal::{SearchMatch, Terminal, TerminalOutput};
 pub use input::{
     Key, Modifiers, MouseButton, MouseKind, encode_key, encode_mouse, encode_paste, encode_text,
 };
+pub use projection::{CellData, CellUpdate, FrameData, FrameDelta, FrameDeltaError, StyleData};
 
 /// Backend-neutral construction options.
 ///

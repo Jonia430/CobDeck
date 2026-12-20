@@ -22,6 +22,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod session;
+pub use session::*;
+
 /// Highest protocol version understood by this build.
 pub const PROTOCOL_VERSION: u32 = 1;
 

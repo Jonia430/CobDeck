@@ -1320,6 +1320,7 @@ name = "cob-server-protocol"
 version = "0.2.4"
 dependencies = [
  "base64",
+ "cob-term-core",
  "serde",
  "serde_json",
 ]
