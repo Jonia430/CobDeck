@@ -13,16 +13,23 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cob_server_core::{Core, EventDrain, EventStream, LaggedEvents};
+use cob_server_core::{
+    Core, EventDrain, EventStream, LaggedEvents, SessionPush, SessionPushKind, SessionStream,
+};
 use cob_server_protocol::{
     CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH,
-    CAPABILITY_SEARCH, CAPABILITY_WORKSPACE, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS,
-    ErrorCode, EventsLaggedPayload, HealthResult, METHOD_EVENTS_SUBSCRIBE,
-    METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_FIND, METHOD_FILES_SEARCH, METHOD_GIT_BRANCHES,
-    METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_SHOW, METHOD_GIT_STATUS, PROTOCOL_VERSION,
-    PlatformInfo, ProtocolError, ServerInfo, ServerMessage, SubscribeEventsParams,
-    SubscribeEventsResult, TOPIC_EVENTS_LAGGED, UnsubscribeEventsParams, UnsubscribeEventsResult,
-    decode, echo_payload, write_message,
+    CAPABILITY_SEARCH, CAPABILITY_SESSION, CAPABILITY_TERMINAL, CAPABILITY_WORKSPACE,
+    ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode, EventsLaggedPayload, HealthResult,
+    METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_FIND, METHOD_FILES_SEARCH,
+    METHOD_GIT_BRANCHES, METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_SHOW, METHOD_GIT_STATUS,
+    METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE,
+    METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_LIST, METHOD_SESSION_RESIZE,
+    METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT, OperationResult, PROTOCOL_VERSION,
+    PlatformInfo, ProtocolError, ServerInfo, ServerMessage, SessionAckParams, SessionAttachParams,
+    SessionCloseParams, SessionCreateParams, SessionDetachParams, SessionInputParams,
+    SessionResizeParams, SessionSetPaletteParams, SubscribeEventsParams, SubscribeEventsResult,
+    TOPIC_EVENTS_LAGGED, TOPIC_TERMINAL_SNAPSHOT, TerminalSnapshotEnvelope, TerminalSnapshotParams,
+    UnsubscribeEventsParams, UnsubscribeEventsResult, decode, echo_payload, write_message,
 };
 
 /// How many heartbeat intervals may pass without a pong before the server
@@ -58,6 +65,8 @@ impl ServerConfig {
                 CAPABILITY_GIT.to_string(),
                 CAPABILITY_EVENTS.to_string(),
                 CAPABILITY_SEARCH.to_string(),
+                CAPABILITY_SESSION.to_string(),
+                CAPABILITY_TERMINAL.to_string(),
             ],
             heartbeat_interval: Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL_MS),
         }
@@ -396,12 +405,20 @@ fn is_git_query(method: &str) -> bool {
     )
 }
 
+/// How far one connection has consumed the pushes of one attached session.
+struct AttachedSession {
+    generation: u64,
+    last_seq: u64,
+}
+
 /// State machine for one client connection.
 pub struct Connection {
     config: ServerConfig,
     core: Arc<Core>,
     subscriptions: HashMap<String, TopicFilter>,
     events_rx: Option<EventStream>,
+    attached_sessions: HashMap<String, AttachedSession>,
+    session_stream: Option<SessionStream>,
     event_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     cancel_registry: CancelRegistry,
     pending: PendingJobs,
@@ -427,6 +444,8 @@ impl Connection {
             core,
             subscriptions: HashMap::new(),
             events_rx: None,
+            attached_sessions: HashMap::new(),
+            session_stream: None,
             event_wake: None,
             cancel_registry: CancelRegistry::new(),
             pending: PendingJobs::default(),
@@ -460,16 +479,18 @@ impl Connection {
         self.cancel_registry = registry;
     }
 
-    /// Write any pending events for subscribed workspaces and topics.
+    /// Write any pending events for subscribed workspaces and topics, then any
+    /// session pushes for attached sessions.
     pub fn poll_events<W: Write>(
         &mut self,
         out: &mut W,
     ) -> Result<Progress, cob_server_protocol::FrameError> {
-        let Some(events_rx) = self.events_rx.as_ref() else {
-            return Ok(Progress::Continue);
-        };
-        let drain = events_rx.drain();
-        self.write_drain(out, drain)
+        if let Some(events_rx) = self.events_rx.as_ref() {
+            let drain = events_rx.drain();
+            self.write_drain(out, drain)?;
+        }
+        self.poll_session_pushes(out)?;
+        Ok(Progress::Continue)
     }
 
     /// Write one drained batch: matching events in order, then lag notices for
@@ -511,6 +532,16 @@ impl Connection {
         self.events_rx = Some(match &self.event_wake {
             Some(wake) => self.core.event_stream_with_wake(wake.clone()),
             None => self.core.event_stream(),
+        });
+    }
+
+    fn ensure_session_stream(&mut self) {
+        if self.session_stream.is_some() {
+            return;
+        }
+        self.session_stream = Some(match &self.event_wake {
+            Some(wake) => self.core.sessions().session_stream_with_wake(wake.clone()),
+            None => self.core.sessions().session_stream(),
         });
     }
 
@@ -735,6 +766,16 @@ impl Connection {
             }),
             METHOD_EVENTS_SUBSCRIBE => Some(self.subscribe_events(id, params)),
             METHOD_EVENTS_UNSUBSCRIBE => Some(self.unsubscribe_events(id, params)),
+            METHOD_SESSION_CREATE => Some(self.create_session(id, params)),
+            METHOD_SESSION_LIST => Some(self.list_sessions(id)),
+            METHOD_SESSION_ATTACH => Some(self.attach_session(id, params)),
+            METHOD_SESSION_DETACH => Some(self.detach_session(id, params)),
+            METHOD_SESSION_CLOSE => Some(self.close_session(id, params)),
+            METHOD_SESSION_INPUT => Some(self.session_input(id, params)),
+            METHOD_SESSION_RESIZE => Some(self.session_resize(id, params)),
+            METHOD_SESSION_ACK => Some(self.session_ack(id, params)),
+            METHOD_SESSION_SET_PALETTE => Some(self.session_set_palette(id, params)),
+            METHOD_TERMINAL_SNAPSHOT => Some(self.terminal_snapshot(id, params)),
             other if other == METHOD_FILES_SEARCH || other == METHOD_FILES_FIND => {
                 self.spawn_search(id, other, params);
                 None
@@ -896,6 +937,325 @@ impl Connection {
         }
     }
 
+    fn create_session(&self, id: u64, params: &serde_json::Value) -> ServerMessage {
+        let params: SessionCreateParams = match parse_session_params(id, params) {
+            Ok(params) => params,
+            Err(response) => return response,
+        };
+        session_result(
+            id,
+            self.core
+                .sessions()
+                .create_session(&params)
+                .map_err(ProtocolError::from),
+        )
+    }
+
+    fn list_sessions(&self, id: u64) -> ServerMessage {
+        session_result(id, Ok(self.core.sessions().list_sessions()))
+    }
+
+    fn attach_session(&mut self, id: u64, params: &serde_json::Value) -> ServerMessage {
+        let params: SessionAttachParams = match parse_session_params(id, params) {
+            Ok(params) => params,
+            Err(response) => return response,
+        };
+        let session_id = match parse_session_id(&params.session_id) {
+            Ok(session_id) => session_id,
+            Err(error) => return ServerMessage::response_err(id, error),
+        };
+        // Subscribe before attaching so pushes published while the attach
+        // result is built are queued and can be filtered by sequence.
+        self.ensure_session_stream();
+        match self.core.sessions().attach(session_id, &params) {
+            Ok(result) => {
+                self.attached_sessions.insert(
+                    result.session.session_id.clone(),
+                    AttachedSession {
+                        generation: result.generation,
+                        last_seq: result.seq,
+                    },
+                );
+                session_result(id, Ok(result))
+            }
+            Err(error) => {
+                if self.attached_sessions.is_empty() {
+                    self.session_stream = None;
+                }
+                ServerMessage::response_err(id, error.into())
+            }
+        }
+    }
+
+    fn detach_session(&mut self, id: u64, params: &serde_json::Value) -> ServerMessage {
+        let params: SessionDetachParams = match parse_session_params(id, params) {
+            Ok(params) => params,
+            Err(response) => return response,
+        };
+        let session_id = match parse_session_id(&params.session_id) {
+            Ok(session_id) => session_id,
+            Err(error) => return ServerMessage::response_err(id, error),
+        };
+        if self.core.sessions().get(session_id).is_none() {
+            return ServerMessage::response_err(id, session_not_found(session_id));
+        }
+        self.attached_sessions.remove(&session_id.to_string());
+        if self.attached_sessions.is_empty() {
+            self.session_stream = None;
+        }
+        session_result(id, Ok(OperationResult::ok()))
+    }
+
+    fn close_session(&mut self, id: u64, params: &serde_json::Value) -> ServerMessage {
+        let params: SessionCloseParams = match parse_session_params(id, params) {
+            Ok(params) => params,
+            Err(response) => return response,
+        };
+        let session_id = match parse_session_id(&params.session_id) {
+            Ok(session_id) => session_id,
+            Err(error) => return ServerMessage::response_err(id, error),
+        };
+        match self.core.sessions().close(session_id) {
+            Ok(()) => {
+                self.attached_sessions.remove(&session_id.to_string());
+                if self.attached_sessions.is_empty() {
+                    self.session_stream = None;
+                }
+                session_result(id, Ok(OperationResult::ok()))
+            }
+            Err(error) => ServerMessage::response_err(id, error.into()),
+        }
+    }
+
+    fn session_input(&self, id: u64, params: &serde_json::Value) -> ServerMessage {
+        let params: SessionInputParams = match parse_session_params(id, params) {
+            Ok(params) => params,
+            Err(response) => return response,
+        };
+        let session_id = match parse_session_id(&params.session_id) {
+            Ok(session_id) => session_id,
+            Err(error) => return ServerMessage::response_err(id, error),
+        };
+        let result = self
+            .core
+            .sessions()
+            .input(session_id, &params.input)
+            .map(|()| OperationResult::ok())
+            .map_err(ProtocolError::from);
+        session_result(id, result)
+    }
+
+    fn session_resize(&self, id: u64, params: &serde_json::Value) -> ServerMessage {
+        let params: SessionResizeParams = match parse_session_params(id, params) {
+            Ok(params) => params,
+            Err(response) => return response,
+        };
+        let session_id = match parse_session_id(&params.session_id) {
+            Ok(session_id) => session_id,
+            Err(error) => return ServerMessage::response_err(id, error),
+        };
+        let result = self
+            .core
+            .sessions()
+            .resize(session_id, params.cols, params.rows)
+            .map(|()| OperationResult::ok())
+            .map_err(ProtocolError::from);
+        session_result(id, result)
+    }
+
+    fn session_ack(&self, id: u64, params: &serde_json::Value) -> ServerMessage {
+        let params: SessionAckParams = match parse_session_params(id, params) {
+            Ok(params) => params,
+            Err(response) => return response,
+        };
+        let session_id = match parse_session_id(&params.session_id) {
+            Ok(session_id) => session_id,
+            Err(error) => return ServerMessage::response_err(id, error),
+        };
+        let result = self
+            .core
+            .sessions()
+            .ack(session_id, params.seq)
+            .map(|()| OperationResult::ok())
+            .map_err(ProtocolError::from);
+        session_result(id, result)
+    }
+
+    fn session_set_palette(&self, id: u64, params: &serde_json::Value) -> ServerMessage {
+        let params: SessionSetPaletteParams = match parse_session_params(id, params) {
+            Ok(params) => params,
+            Err(response) => return response,
+        };
+        let session_id = match parse_session_id(&params.session_id) {
+            Ok(session_id) => session_id,
+            Err(error) => return ServerMessage::response_err(id, error),
+        };
+        let result = self
+            .core
+            .sessions()
+            .set_palette(session_id, params.palette)
+            .map(|()| OperationResult::ok())
+            .map_err(ProtocolError::from);
+        session_result(id, result)
+    }
+
+    fn terminal_snapshot(&self, id: u64, params: &serde_json::Value) -> ServerMessage {
+        let params: TerminalSnapshotParams = match parse_session_params(id, params) {
+            Ok(params) => params,
+            Err(response) => return response,
+        };
+        let session_id = match parse_session_id(&params.session_id) {
+            Ok(session_id) => session_id,
+            Err(error) => return ServerMessage::response_err(id, error),
+        };
+        let result = self
+            .core
+            .sessions()
+            .snapshot(session_id)
+            .map_err(ProtocolError::from);
+        session_result(id, result)
+    }
+
+    /// Drain session pushes for attached sessions and write one event frame
+    /// per push. Deltas that skip a sequence or generation are resynchronised
+    /// from a fresh authoritative snapshot instead of being forwarded.
+    fn poll_session_pushes<W: Write>(
+        &mut self,
+        out: &mut W,
+    ) -> Result<(), cob_server_protocol::FrameError> {
+        let drain = match self.session_stream.as_ref() {
+            Some(stream) => stream.drain(),
+            None => return Ok(()),
+        };
+        if drain.pushes.is_empty() && drain.lagged.is_empty() {
+            return Ok(());
+        }
+        for session_id in drain.lagged {
+            if self.attached_sessions.contains_key(&session_id) {
+                self.resync_session(&session_id, out)?;
+            }
+        }
+        for push in drain.pushes {
+            self.apply_session_push(push, out)?;
+        }
+        Ok(())
+    }
+
+    fn apply_session_push<W: Write>(
+        &mut self,
+        push: SessionPush,
+        out: &mut W,
+    ) -> Result<(), cob_server_protocol::FrameError> {
+        let topic = push.topic().to_string();
+        match &push.kind {
+            SessionPushKind::Delta(envelope) => {
+                let resync = match self.attached_sessions.get_mut(&push.session_id) {
+                    Some(attached) => {
+                        if envelope.generation != attached.generation
+                            || envelope.seq <= attached.last_seq
+                        {
+                            return Ok(());
+                        }
+                        if envelope.seq != attached.last_seq + 1 {
+                            true
+                        } else {
+                            attached.last_seq = envelope.seq;
+                            false
+                        }
+                    }
+                    None => return Ok(()),
+                };
+                if resync {
+                    return self.resync_session(&push.session_id, out);
+                }
+                let payload = push.payload().unwrap_or(serde_json::Value::Null);
+                write_message(
+                    out,
+                    &ServerMessage::Event {
+                        topic,
+                        seq: envelope.seq,
+                        payload,
+                    },
+                )?;
+            }
+            SessionPushKind::Snapshot(result) => {
+                let Some(attached) = self.attached_sessions.get_mut(&push.session_id) else {
+                    return Ok(());
+                };
+                if result.generation < attached.generation
+                    || (result.generation == attached.generation && result.seq <= attached.last_seq)
+                {
+                    return Ok(());
+                }
+                attached.generation = result.generation;
+                attached.last_seq = result.seq;
+                let payload = push.payload().unwrap_or(serde_json::Value::Null);
+                write_message(
+                    out,
+                    &ServerMessage::Event {
+                        topic,
+                        seq: result.seq,
+                        payload,
+                    },
+                )?;
+            }
+            SessionPushKind::Event(_) => {
+                if !self.attached_sessions.contains_key(&push.session_id) {
+                    return Ok(());
+                }
+                let payload = push.payload().unwrap_or(serde_json::Value::Null);
+                write_message(
+                    out,
+                    &ServerMessage::Event {
+                        topic,
+                        seq: push.seq,
+                        payload,
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Send the current authoritative snapshot to one attached session.
+    fn resync_session<W: Write>(
+        &mut self,
+        session_id: &str,
+        out: &mut W,
+    ) -> Result<(), cob_server_protocol::FrameError> {
+        let Ok(id) = session_id.parse::<u64>() else {
+            return Ok(());
+        };
+        let Some(result) = self.core.sessions().try_snapshot(id) else {
+            return Ok(());
+        };
+        let Some(attached) = self.attached_sessions.get_mut(session_id) else {
+            return Ok(());
+        };
+        if result.generation < attached.generation
+            || (result.generation == attached.generation && result.seq <= attached.last_seq)
+        {
+            return Ok(());
+        }
+        attached.generation = result.generation;
+        attached.last_seq = result.seq;
+        let envelope = TerminalSnapshotEnvelope {
+            session_id: session_id.to_string(),
+            generation: result.generation,
+            seq: result.seq,
+            snapshot: result.snapshot,
+        };
+        let payload = serde_json::to_value(&envelope).unwrap_or(serde_json::Value::Null);
+        write_message(
+            out,
+            &ServerMessage::Event {
+                topic: TOPIC_TERMINAL_SNAPSHOT.to_string(),
+                seq: envelope.seq,
+                payload,
+            },
+        )
+    }
+
     fn protocol_error<W: Write>(
         &self,
         out: &mut W,
@@ -919,6 +1279,53 @@ impl Connection {
     ) -> Result<Progress, cob_server_protocol::FrameError> {
         self.protocol_error(out, code, message)
     }
+}
+
+/// Parse one request payload as a typed session DTO, mapping failures to
+/// `invalid_params` responses.
+fn parse_session_params<T: serde::de::DeserializeOwned>(
+    id: u64,
+    params: &serde_json::Value,
+) -> Result<T, ServerMessage> {
+    serde_json::from_value(params.clone()).map_err(|error| {
+        ServerMessage::response_err(
+            id,
+            ProtocolError::new(
+                ErrorCode::InvalidParams,
+                format!("invalid parameters: {error}"),
+            ),
+        )
+    })
+}
+
+/// Encode one session RPC result or error as a response message.
+fn session_result<T: serde::Serialize>(id: u64, result: Result<T, ProtocolError>) -> ServerMessage {
+    match result {
+        Ok(value) => match serde_json::to_value(value) {
+            Ok(value) => ServerMessage::response_ok(id, value),
+            Err(error) => ServerMessage::response_err(
+                id,
+                ProtocolError::new(ErrorCode::Internal, error.to_string()),
+            ),
+        },
+        Err(error) => ServerMessage::response_err(id, error),
+    }
+}
+
+fn parse_session_id(session_id: &str) -> Result<u64, ProtocolError> {
+    session_id.parse::<u64>().map_err(|_| {
+        ProtocolError::new(
+            ErrorCode::NotFound,
+            format!("session not found: {session_id}"),
+        )
+    })
+}
+
+fn session_not_found(session_id: u64) -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::NotFound,
+        format!("session not found: {session_id}"),
+    )
 }
 
 /// Encode one lag notice as an `events.lagged` event frame.
@@ -2264,5 +2671,735 @@ mod tests {
             matches!(&replies[1], ServerMessage::Error { error } if error.code == ErrorCode::MalformedFrame)
         );
         assert!(matches!(&replies[2], ServerMessage::Response { id: 1, .. }));
+    }
+
+    use cob_server_protocol::{
+        SessionAttachMode, SessionAttachResult, SessionCreateResult, SessionEventDto,
+        SessionEventEnvelope, SessionInput, SessionListResult, TOPIC_SESSION_EVENT,
+        TOPIC_TERMINAL_DELTA, TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta,
+        TerminalSnapshotEnvelope, TerminalSnapshotResult,
+    };
+
+    fn session_config() -> ServerConfig {
+        ServerConfig::new().with_heartbeat_interval(Duration::from_secs(60))
+    }
+
+    /// Closes every session owned by `core` when the test ends, even on panic.
+    struct SessionCleanup {
+        core: Arc<Core>,
+    }
+
+    impl SessionCleanup {
+        fn new(core: &Arc<Core>) -> Self {
+            Self {
+                core: Arc::clone(core),
+            }
+        }
+    }
+
+    impl Drop for SessionCleanup {
+        fn drop(&mut self) {
+            for handle in self.core.sessions().list() {
+                let _ = self.core.sessions().close(handle.id());
+            }
+        }
+    }
+
+    fn request_ok(
+        connection: &mut Connection,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        match connection.handle_request(id, method, &params) {
+            Some(ServerMessage::Response {
+                id: response_id,
+                result: Some(result),
+                error: None,
+            }) => {
+                assert_eq!(response_id, id);
+                result
+            }
+            other => panic!("expected ok response for {method}, got {other:?}"),
+        }
+    }
+
+    fn request_err(
+        connection: &mut Connection,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+    ) -> ProtocolError {
+        match connection.handle_request(id, method, &params) {
+            Some(ServerMessage::Response {
+                id: response_id,
+                result: None,
+                error: Some(error),
+            }) => {
+                assert_eq!(response_id, id);
+                error
+            }
+            other => panic!("expected error response for {method}, got {other:?}"),
+        }
+    }
+
+    fn frame_text(frame: &TerminalFrame) -> String {
+        frame.cells.iter().map(|cell| cell.ch).collect()
+    }
+
+    fn drain_events(connection: &mut Connection, out: &mut Vec<u8>) -> Vec<ServerMessage> {
+        let before = out.len();
+        connection.poll_events(out).unwrap();
+        messages(&out[before..])
+    }
+
+    fn wait_for_event(
+        connection: &mut Connection,
+        timeout: Duration,
+        mut matches: impl FnMut(&ServerMessage) -> bool,
+    ) -> ServerMessage {
+        let deadline = Instant::now() + timeout;
+        let mut out = Vec::new();
+        loop {
+            for message in drain_events(connection, &mut out) {
+                if matches(&message) {
+                    return message;
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for event");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn default_config_advertises_session_capabilities() {
+        let capabilities = ServerConfig::new().capabilities;
+        assert!(capabilities.contains(&CAPABILITY_SESSION.to_string()));
+        assert!(capabilities.contains(&CAPABILITY_TERMINAL.to_string()));
+    }
+
+    #[test]
+    fn session_rpcs_create_attach_input_delta_snapshot_ack_detach_close() {
+        let core = Arc::new(Core::new());
+        let _cleanup = SessionCleanup::new(&core);
+        let mut connection = Connection::with_core(session_config(), Arc::clone(&core));
+
+        let create_params = SessionCreateParams {
+            cwd: None,
+            label: Some("rpc-session".into()),
+            cols: 80,
+            rows: 24,
+            scrollback: None,
+        };
+        let created: SessionCreateResult = serde_json::from_value(request_ok(
+            &mut connection,
+            1,
+            METHOD_SESSION_CREATE,
+            serde_json::to_value(&create_params).unwrap(),
+        ))
+        .unwrap();
+        let session_id = created.session.session_id.clone();
+        assert_eq!(created.session.label, "rpc-session");
+        assert_eq!(created.session.cols, 80);
+        assert_eq!(created.session.rows, 24);
+        assert!(created.session.running);
+        assert!(created.session.exit_code.is_none());
+
+        let listed: SessionListResult = serde_json::from_value(request_ok(
+            &mut connection,
+            2,
+            METHOD_SESSION_LIST,
+            json!({}),
+        ))
+        .unwrap();
+        assert!(
+            listed
+                .sessions
+                .iter()
+                .any(|session| session.session_id == session_id)
+        );
+
+        let first: TerminalSnapshotResult = serde_json::from_value(request_ok(
+            &mut connection,
+            3,
+            METHOD_TERMINAL_SNAPSHOT,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        assert_eq!(first.generation, 1);
+        assert_eq!(first.snapshot.cols, 80);
+        assert_eq!(first.snapshot.rows, 24);
+        assert_eq!(first.snapshot.cells.len(), 80 * 24);
+
+        let attached: SessionAttachResult = serde_json::from_value(request_ok(
+            &mut connection,
+            4,
+            METHOD_SESSION_ATTACH,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        assert_eq!(attached.mode, SessionAttachMode::Snapshot);
+        assert!(attached.snapshot.is_some());
+        assert_eq!(attached.generation, 1);
+        let attach_seq = attached.seq;
+
+        let input_params = SessionInputParams {
+            session_id: session_id.clone(),
+            input: SessionInput::bytes(b"echo cobdeck_rpc_marker\r"),
+        };
+        let ok: OperationResult = serde_json::from_value(request_ok(
+            &mut connection,
+            5,
+            METHOD_SESSION_INPUT,
+            serde_json::to_value(&input_params).unwrap(),
+        ))
+        .unwrap();
+        assert!(ok.ok);
+
+        let mut out = Vec::new();
+        let mut deltas: Vec<TerminalDeltaEnvelope> = Vec::new();
+        let mut marker_seen = false;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut snapshot_id = 6;
+        while Instant::now() < deadline && (!marker_seen || deltas.is_empty()) {
+            for message in drain_events(&mut connection, &mut out) {
+                if let ServerMessage::Event { topic, payload, .. } = message
+                    && topic == TOPIC_TERMINAL_DELTA
+                {
+                    let envelope: TerminalDeltaEnvelope = serde_json::from_value(payload).unwrap();
+                    assert_eq!(envelope.session_id, session_id);
+                    assert_eq!(envelope.generation, 1);
+                    assert!(envelope.seq > attach_seq);
+                    if let Some(last) = deltas.last() {
+                        assert!(envelope.seq > last.seq);
+                    }
+                    deltas.push(envelope);
+                }
+            }
+            if !marker_seen {
+                let snapshot: TerminalSnapshotResult = serde_json::from_value(request_ok(
+                    &mut connection,
+                    snapshot_id,
+                    METHOD_TERMINAL_SNAPSHOT,
+                    json!({ "session_id": session_id }),
+                ))
+                .unwrap();
+                snapshot_id += 1;
+                marker_seen = frame_text(&snapshot.snapshot).contains("cobdeck_rpc_marker");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(marker_seen, "shell did not echo the input marker");
+        assert!(!deltas.is_empty(), "expected terminal.delta pushes");
+
+        let acked = deltas.last().unwrap().seq;
+        let ok: OperationResult = serde_json::from_value(request_ok(
+            &mut connection,
+            40,
+            METHOD_SESSION_ACK,
+            json!({ "session_id": session_id, "seq": acked }),
+        ))
+        .unwrap();
+        assert!(ok.ok);
+        let error = request_err(
+            &mut connection,
+            41,
+            METHOD_SESSION_ACK,
+            json!({ "session_id": session_id, "seq": acked + 1_000_000 }),
+        );
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+
+        let resumed: SessionAttachResult = serde_json::from_value(request_ok(
+            &mut connection,
+            42,
+            METHOD_SESSION_ATTACH,
+            json!({
+                "session_id": session_id,
+                "generation": 1,
+                "last_acked_seq": acked,
+            }),
+        ))
+        .unwrap();
+        assert_eq!(resumed.mode, SessionAttachMode::Resume);
+        assert!(resumed.snapshot.is_none());
+        assert_eq!(resumed.generation, 1);
+        let mut expected_seq = acked + 1;
+        for delta in &resumed.deltas {
+            assert_eq!(delta.seq, expected_seq);
+            expected_seq += 1;
+        }
+        assert_eq!(expected_seq, resumed.seq + 1);
+
+        let error = request_err(
+            &mut connection,
+            43,
+            METHOD_SESSION_INPUT,
+            json!({
+                "session_id": session_id,
+                "input": { "kind": "bytes", "data": "%%%" },
+            }),
+        );
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+
+        let palette = json!({
+            "ansi": (0..16).map(|i| json!({"r": i, "g": i, "b": i})).collect::<Vec<_>>(),
+            "foreground": {"r": 1, "g": 2, "b": 3},
+            "background": {"r": 4, "g": 5, "b": 6},
+            "cursor": {"r": 7, "g": 8, "b": 9},
+            "bright_foreground": {"r": 10, "g": 11, "b": 12},
+            "dim_foreground": {"r": 13, "g": 14, "b": 15},
+            "dim_background": {"r": 16, "g": 17, "b": 18},
+        });
+        let ok: OperationResult = serde_json::from_value(request_ok(
+            &mut connection,
+            44,
+            METHOD_SESSION_SET_PALETTE,
+            json!({ "session_id": session_id, "palette": palette }),
+        ))
+        .unwrap();
+        assert!(ok.ok);
+
+        let ok: OperationResult = serde_json::from_value(request_ok(
+            &mut connection,
+            45,
+            METHOD_SESSION_DETACH,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        assert!(ok.ok);
+
+        // Detached connections stop receiving pushes.
+        let after_detach = SessionInputParams {
+            session_id: session_id.clone(),
+            input: SessionInput::bytes(b"echo after_detach\r"),
+        };
+        let _: OperationResult = serde_json::from_value(request_ok(
+            &mut connection,
+            46,
+            METHOD_SESSION_INPUT,
+            serde_json::to_value(&after_detach).unwrap(),
+        ))
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(drain_events(&mut connection, &mut out).is_empty());
+
+        let ok: OperationResult = serde_json::from_value(request_ok(
+            &mut connection,
+            47,
+            METHOD_SESSION_CLOSE,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        assert!(ok.ok);
+        let listed: SessionListResult = serde_json::from_value(request_ok(
+            &mut connection,
+            48,
+            METHOD_SESSION_LIST,
+            json!({}),
+        ))
+        .unwrap();
+        assert!(listed.sessions.is_empty());
+        let error = request_err(
+            &mut connection,
+            49,
+            METHOD_SESSION_CLOSE,
+            json!({ "session_id": session_id }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+        let error = request_err(
+            &mut connection,
+            50,
+            METHOD_TERMINAL_SNAPSHOT,
+            json!({ "session_id": session_id }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+        let error = request_err(
+            &mut connection,
+            51,
+            METHOD_SESSION_DETACH,
+            json!({ "session_id": session_id }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn session_resize_pushes_a_fresh_snapshot_generation() {
+        let core = Arc::new(Core::new());
+        let _cleanup = SessionCleanup::new(&core);
+        let mut connection = Connection::with_core(session_config(), Arc::clone(&core));
+
+        let created: SessionCreateResult = serde_json::from_value(request_ok(
+            &mut connection,
+            1,
+            METHOD_SESSION_CREATE,
+            json!({ "label": "resize", "cols": 80, "rows": 24 }),
+        ))
+        .unwrap();
+        let session_id = created.session.session_id.clone();
+
+        let attached: SessionAttachResult = serde_json::from_value(request_ok(
+            &mut connection,
+            2,
+            METHOD_SESSION_ATTACH,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        assert_eq!(attached.mode, SessionAttachMode::Snapshot);
+        assert_eq!(attached.generation, 1);
+
+        let ok: OperationResult = serde_json::from_value(request_ok(
+            &mut connection,
+            3,
+            METHOD_SESSION_RESIZE,
+            json!({ "session_id": session_id, "cols": 100, "rows": 30 }),
+        ))
+        .unwrap();
+        assert!(ok.ok);
+
+        let mut out = Vec::new();
+        let mut pushed: Option<TerminalSnapshotEnvelope> = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && pushed.is_none() {
+            for message in drain_events(&mut connection, &mut out) {
+                if let ServerMessage::Event { topic, payload, .. } = message
+                    && topic == TOPIC_TERMINAL_SNAPSHOT
+                {
+                    pushed = Some(serde_json::from_value(payload).unwrap());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let pushed = pushed.expect("resize pushed no snapshot");
+        assert_eq!(pushed.session_id, session_id);
+        assert_eq!(pushed.generation, 2);
+        assert!(pushed.seq > attached.seq);
+        assert_eq!(pushed.snapshot.cols, 100);
+        assert_eq!(pushed.snapshot.rows, 30);
+        assert_eq!(pushed.snapshot.cells.len(), 100 * 30);
+
+        let after: TerminalSnapshotResult = serde_json::from_value(request_ok(
+            &mut connection,
+            4,
+            METHOD_TERMINAL_SNAPSHOT,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        assert_eq!(after.generation, 2);
+        assert!(after.seq >= pushed.seq);
+        assert_eq!(after.snapshot.cols, 100);
+        assert_eq!(after.snapshot.rows, 30);
+
+        let stale: SessionAttachResult = serde_json::from_value(request_ok(
+            &mut connection,
+            5,
+            METHOD_SESSION_ATTACH,
+            json!({
+                "session_id": session_id,
+                "generation": 1,
+                "last_acked_seq": attached.seq,
+            }),
+        ))
+        .unwrap();
+        assert_eq!(stale.mode, SessionAttachMode::Snapshot);
+        assert_eq!(stale.generation, 2);
+        assert!(stale.snapshot.is_some());
+
+        let resumed: SessionAttachResult = serde_json::from_value(request_ok(
+            &mut connection,
+            6,
+            METHOD_SESSION_ATTACH,
+            json!({
+                "session_id": session_id,
+                "generation": pushed.generation,
+                "last_acked_seq": pushed.seq,
+            }),
+        ))
+        .unwrap();
+        assert_eq!(resumed.mode, SessionAttachMode::Resume);
+        assert!(resumed.snapshot.is_none());
+        assert_eq!(resumed.generation, 2);
+        let mut expected_seq = pushed.seq + 1;
+        for delta in &resumed.deltas {
+            assert_eq!(delta.seq, expected_seq);
+            expected_seq += 1;
+        }
+        assert_eq!(expected_seq, resumed.seq + 1);
+    }
+
+    #[test]
+    fn session_events_reach_other_attached_connections() {
+        let core = Arc::new(Core::new());
+        let _cleanup = SessionCleanup::new(&core);
+        let mut creator = Connection::with_core(session_config(), Arc::clone(&core));
+        let mut viewer = Connection::with_core(session_config(), Arc::clone(&core));
+
+        let created: SessionCreateResult = serde_json::from_value(request_ok(
+            &mut creator,
+            1,
+            METHOD_SESSION_CREATE,
+            json!({ "label": "events", "cols": 80, "rows": 24 }),
+        ))
+        .unwrap();
+        let session_id = created.session.session_id.clone();
+
+        let attached: SessionAttachResult = serde_json::from_value(request_ok(
+            &mut viewer,
+            1,
+            METHOD_SESSION_ATTACH,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        assert_eq!(attached.mode, SessionAttachMode::Snapshot);
+
+        let ok: OperationResult = serde_json::from_value(request_ok(
+            &mut creator,
+            2,
+            METHOD_SESSION_CLOSE,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        assert!(ok.ok);
+
+        let event = wait_for_event(&mut viewer, Duration::from_secs(10), |message| {
+            matches!(
+                message,
+                ServerMessage::Event { topic, .. } if topic == TOPIC_SESSION_EVENT
+            )
+        });
+        match event {
+            ServerMessage::Event { payload, .. } => {
+                let envelope: SessionEventEnvelope = serde_json::from_value(payload).unwrap();
+                assert_eq!(envelope.session_id, session_id);
+                assert!(matches!(
+                    envelope.event,
+                    SessionEventDto::Exited { code: None }
+                ));
+            }
+            other => panic!("expected session.event push, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_outlives_its_connection_and_can_be_attached_again() {
+        let core = Arc::new(Core::new());
+        let _cleanup = SessionCleanup::new(&core);
+        let session_id = {
+            let mut first = Connection::with_core(session_config(), Arc::clone(&core));
+            let created: SessionCreateResult = serde_json::from_value(request_ok(
+                &mut first,
+                1,
+                METHOD_SESSION_CREATE,
+                json!({ "label": "persist", "cols": 80, "rows": 24 }),
+            ))
+            .unwrap();
+            let session_id = created.session.session_id;
+            let attached: SessionAttachResult = serde_json::from_value(request_ok(
+                &mut first,
+                2,
+                METHOD_SESSION_ATTACH,
+                json!({ "session_id": session_id }),
+            ))
+            .unwrap();
+            assert_eq!(attached.mode, SessionAttachMode::Snapshot);
+            session_id
+        };
+
+        let mut second = Connection::with_core(session_config(), Arc::clone(&core));
+        let listed: SessionListResult =
+            serde_json::from_value(request_ok(&mut second, 1, METHOD_SESSION_LIST, json!({})))
+                .unwrap();
+        assert!(
+            listed
+                .sessions
+                .iter()
+                .any(|session| session.session_id == session_id)
+        );
+        let snapshot: TerminalSnapshotResult = serde_json::from_value(request_ok(
+            &mut second,
+            2,
+            METHOD_TERMINAL_SNAPSHOT,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        assert_eq!(snapshot.snapshot.cols, 80);
+        let attached: SessionAttachResult = serde_json::from_value(request_ok(
+            &mut second,
+            3,
+            METHOD_SESSION_ATTACH,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        assert_eq!(attached.mode, SessionAttachMode::Snapshot);
+        assert!(attached.snapshot.is_some());
+        let ok: OperationResult = serde_json::from_value(request_ok(
+            &mut second,
+            4,
+            METHOD_SESSION_CLOSE,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        assert!(ok.ok);
+    }
+
+    #[test]
+    fn session_push_gap_resyncs_with_a_snapshot() {
+        let core = Arc::new(Core::new());
+        let _cleanup = SessionCleanup::new(&core);
+        let mut connection = Connection::with_core(session_config(), Arc::clone(&core));
+        let created: SessionCreateResult = serde_json::from_value(request_ok(
+            &mut connection,
+            1,
+            METHOD_SESSION_CREATE,
+            json!({ "label": "resync", "cols": 80, "rows": 24 }),
+        ))
+        .unwrap();
+        let session_id = created.session.session_id.clone();
+        let attached: SessionAttachResult = serde_json::from_value(request_ok(
+            &mut connection,
+            2,
+            METHOD_SESSION_ATTACH,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+
+        // Advance the authoritative state without polling the connection so
+        // its attached cursor stays at `attached.seq`.
+        let numeric_id = session_id.parse::<u64>().unwrap();
+        core.sessions()
+            .input(numeric_id, &SessionInput::bytes(b"echo resync_marker\r"))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if core
+                .sessions()
+                .try_snapshot(numeric_id)
+                .is_some_and(|snapshot| snapshot.seq > attached.seq)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            core.sessions()
+                .try_snapshot(numeric_id)
+                .is_some_and(|snapshot| snapshot.seq > attached.seq),
+            "authoritative state never advanced"
+        );
+
+        let gap_seq = attached.seq + 5;
+        let push = SessionPush {
+            session_id: session_id.clone(),
+            seq: gap_seq,
+            kind: SessionPushKind::Delta(TerminalDeltaEnvelope {
+                session_id: session_id.clone(),
+                generation: attached.generation,
+                seq: gap_seq,
+                delta: TerminalFrameDelta {
+                    from_generation: 0,
+                    to_generation: 0,
+                    cells: Vec::new(),
+                    wrapped_rows: None,
+                    cursor: None,
+                    display_offset: None,
+                    history_size: None,
+                    modes: None,
+                    hyperlinks: None,
+                    row_timestamps: None,
+                },
+            }),
+        };
+        let mut out = Vec::new();
+        connection.apply_session_push(push, &mut out).unwrap();
+        let replies = messages(&out);
+        assert_eq!(replies.len(), 1);
+        match &replies[0] {
+            ServerMessage::Event { topic, payload, .. } => {
+                assert_eq!(topic, TOPIC_TERMINAL_SNAPSHOT);
+                let envelope: TerminalSnapshotEnvelope =
+                    serde_json::from_value(payload.clone()).unwrap();
+                assert_eq!(envelope.session_id, session_id);
+                assert_eq!(envelope.generation, attached.generation);
+                assert_eq!(envelope.snapshot.cols, 80);
+            }
+            other => panic!("expected snapshot push, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_rpcs_report_invalid_params_and_not_found() {
+        let mut connection = Connection::new(session_config());
+        let error = request_err(
+            &mut connection,
+            1,
+            METHOD_SESSION_CREATE,
+            json!({ "cols": 80 }),
+        );
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        let error = request_err(
+            &mut connection,
+            2,
+            METHOD_SESSION_CREATE,
+            json!({ "cols": 0, "rows": 24 }),
+        );
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        let error = request_err(
+            &mut connection,
+            3,
+            METHOD_SESSION_ATTACH,
+            json!({ "session_id": "missing" }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+        let error = request_err(
+            &mut connection,
+            4,
+            METHOD_TERMINAL_SNAPSHOT,
+            json!({ "session_id": "999999" }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+        let error = request_err(
+            &mut connection,
+            5,
+            METHOD_SESSION_INPUT,
+            json!({
+                "session_id": "999999",
+                "input": { "kind": "bytes", "data": "aGk=" },
+            }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+        let error = request_err(
+            &mut connection,
+            6,
+            METHOD_SESSION_ACK,
+            json!({ "session_id": "999999", "seq": 1 }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+        let error = request_err(
+            &mut connection,
+            7,
+            METHOD_SESSION_RESIZE,
+            json!({ "session_id": "999999", "cols": 0, "rows": 24 }),
+        );
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        let error = request_err(
+            &mut connection,
+            8,
+            METHOD_SESSION_RESIZE,
+            json!({ "session_id": "999999", "cols": 80, "rows": 24 }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+        let error = request_err(
+            &mut connection,
+            9,
+            METHOD_SESSION_SET_PALETTE,
+            json!({ "session_id": "999999" }),
+        );
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        let error = request_err(
+            &mut connection,
+            10,
+            METHOD_SESSION_DETACH,
+            json!({ "session_id": "999999" }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
     }
 }

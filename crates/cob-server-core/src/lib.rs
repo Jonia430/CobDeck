@@ -18,7 +18,10 @@ mod transfer;
 mod workspace;
 
 pub use error::CoreError;
-pub use sessions::{SessionHost, SessionHostError};
+pub use sessions::{
+    DELTA_RETENTION_LIMIT, SESSION_PUSH_QUEUE_LIMIT, SessionHost, SessionHostError, SessionPush,
+    SessionPushDrain, SessionPushKind, SessionStream,
+};
 pub use workspace::{
     Core, CoreEvent, EVENT_LOG_LIMIT, EVENT_QUEUE_LIMIT, EventDrain, EventStream, LaggedEvents,
     RecordPayload,

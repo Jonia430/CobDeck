@@ -1302,11 +1302,13 @@ dependencies = [
 name = "cob-server-core"
 version = "0.2.4"
 dependencies = [
+ "async-channel",
  "cob-fs",
  "cob-git",
  "cob-search",
  "cob-server-protocol",
  "cob-session",
+ "cob-term-core",
  "gix",
  "log",
  "notify",

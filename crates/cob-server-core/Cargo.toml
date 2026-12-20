@@ -7,11 +7,13 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-channel.workspace = true
 cob-fs.workspace = true
 cob-git.workspace = true
 cob-search.workspace = true
 cob-session.workspace = true
 cob-server-protocol.workspace = true
+cob-term-core.workspace = true
 gix.workspace = true
 log.workspace = true
 notify.workspace = true

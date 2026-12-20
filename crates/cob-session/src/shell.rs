@@ -91,19 +91,29 @@ pub fn resolve(program: Option<&str>, args: &[String], label: &str) -> ShellSpec
                 } else {
                     vec!["-NoLogo".to_string()]
                 };
+                let label = if label.trim().is_empty() {
+                    shell_label(candidate).to_string()
+                } else {
+                    label.to_string()
+                };
                 return ShellSpec {
                     program: path,
                     args,
                     env: Vec::new(),
-                    label: shell_label(candidate),
+                    label,
                 };
             }
         }
         let comspec = std::env::var_os("COMSPEC")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("cmd.exe"));
+        let label = if label.trim().is_empty() {
+            shell_label("cmd.exe").to_string()
+        } else {
+            label.to_string()
+        };
         return ShellSpec {
-            label: shell_label("cmd.exe"),
+            label,
             program: comspec,
             args: Vec::new(),
             env: Vec::new(),
@@ -121,11 +131,15 @@ pub fn resolve(program: Option<&str>, args: &[String], label: &str) -> ShellSpec
         candidates.push(PathBuf::from("/bin/sh"));
         for path in candidates {
             if path.is_file() {
-                let label = path
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .map(shell_label)
-                    .unwrap_or_else(|| "shell".to_string());
+                let label = if label.trim().is_empty() {
+                    path.file_name()
+                        .and_then(|value| value.to_str())
+                        .map(shell_label)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "shell".to_string())
+                } else {
+                    label.to_string()
+                };
                 return ShellSpec {
                     program: path,
                     args: Vec::new(),
@@ -138,7 +152,11 @@ pub fn resolve(program: Option<&str>, args: &[String], label: &str) -> ShellSpec
             program: PathBuf::from("/bin/sh"),
             args: Vec::new(),
             env: Vec::new(),
-            label: "sh".to_string(),
+            label: if label.trim().is_empty() {
+                "sh".to_string()
+            } else {
+                label.to_string()
+            },
         }
     }
 }
@@ -210,7 +228,24 @@ fn find_on_path(program: &str) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn is_executable(path: &Path) -> bool {
-    path.is_file()
+    use std::os::windows::fs::MetadataExt;
+
+    // Store apps such as PowerShell 7 register App Execution Aliases as
+    // reparse points under WindowsApps. portable-pty passes the resolved path
+    // as `lpApplicationName` to CreateProcessW, which rejects those aliases
+    // with ERROR_CANT_ACCESS_FILE, so skip them and fall back to a real exe.
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let is_store_alias = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        && path
+            .components()
+            .any(|component| component.as_os_str().eq_ignore_ascii_case("WindowsApps"));
+    !is_store_alias
 }
 
 #[cfg(test)]

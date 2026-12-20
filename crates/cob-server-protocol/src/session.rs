@@ -20,8 +20,12 @@
 //!   are pushed on topic [`TOPIC_SESSION_EVENT`].
 //! - A client pane resize alone never resizes the authoritative session; only
 //!   an explicit `session.resize` request changes the session's dimensions.
-//!   A dimension change invalidates delta continuity, so the server sends a
-//!   fresh snapshot instead of a delta.
+//!   A dimension change invalidates delta continuity, so the server pushes a
+//!   fresh snapshot on topic [`TOPIC_TERMINAL_SNAPSHOT`] (payload
+//!   [`TerminalSnapshotEnvelope`]) instead of a delta.
+//! - `terminal.delta` pushes carry [`TerminalDeltaEnvelope`] payloads;
+//!   `session.event` pushes carry [`SessionEventEnvelope`] payloads and the
+//!   session's current sequence in the transport envelope `seq`.
 //! - `session.input` bytes enter the session's single ordered PTY queue in the
 //!   order the server receives them.
 //! - `session.set_palette` only tells the authoritative terminal to re-resolve
@@ -58,6 +62,8 @@ pub const METHOD_TERMINAL_SNAPSHOT: &str = "terminal.snapshot";
 
 /// Topic of terminal frame deltas pushed to attached clients.
 pub const TOPIC_TERMINAL_DELTA: &str = "terminal.delta";
+/// Topic of terminal frame snapshots pushed when delta continuity breaks.
+pub const TOPIC_TERMINAL_SNAPSHOT: &str = "terminal.snapshot";
 /// Topic of session lifecycle and side-channel events.
 pub const TOPIC_SESSION_EVENT: &str = "session.event";
 
@@ -221,6 +227,16 @@ pub struct TerminalSnapshotResult {
     pub snapshot: TerminalFrame,
     pub seq: u64,
     pub generation: u64,
+}
+
+/// One pushed terminal snapshot, tagged with its session and sequence number
+/// so a connection attached to several sessions can route it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalSnapshotEnvelope {
+    pub session_id: String,
+    pub generation: u64,
+    pub seq: u64,
+    pub snapshot: TerminalFrame,
 }
 
 // ---------------------------------------------------------------------------
@@ -1054,6 +1070,7 @@ mod tests {
         assert_eq!(METHOD_SESSION_SET_PALETTE, "session.set_palette");
         assert_eq!(METHOD_TERMINAL_SNAPSHOT, "terminal.snapshot");
         assert_eq!(TOPIC_TERMINAL_DELTA, "terminal.delta");
+        assert_eq!(TOPIC_TERMINAL_SNAPSHOT, "terminal.snapshot");
         assert_eq!(TOPIC_SESSION_EVENT, "session.event");
     }
 
@@ -1166,6 +1183,12 @@ mod tests {
             generation: 42,
         };
         json_round_trip(&result);
+        json_round_trip(&TerminalSnapshotEnvelope {
+            session_id: "s-1".into(),
+            generation: 42,
+            seq: 23,
+            snapshot: frame.clone(),
+        });
 
         let delta = TerminalFrameDelta {
             from_generation: 42,
