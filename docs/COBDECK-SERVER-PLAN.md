@@ -235,12 +235,12 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ## 10. 下一步与当前待办
 
-> 2026-12-20 第二十四阶段后更新。M0 与 M1 前二十四个阶段均已实现；具体落地记录见 §11–§37，各阶段限制见对应 `x.3` 小节。并行任务 T26（桌面 Server 事件订阅自动刷新与回收站删除弹窗修正）、T27（回收站与 Git 查询取消 stdio 端到端）均已合入（§37）。当前待办按优先级排列：
+> 2026-12-20 第二十四阶段后更新。M0 与 M1 已收口（M1 共二十四个阶段均已实现）；具体落地记录见 §11–§37，各阶段限制见对应 `x.3` 小节。并行任务 T26（桌面 Server 事件订阅自动刷新与回收站删除弹窗修正）、T27（回收站与 Git 查询取消 stdio 端到端）均已合入（§37）。M1 按 §7 验收口径收口：工作区文件树/事件/文件操作、搜索与传输协议/ServerFs、gix 监控与 Git 状态/diff/写操作、桌面 GIT 面板与 diff 走 Server、必要系统 Git fallback 均已实现并测试。桌面下载续传 UI **不属于 M1 验收口径**（传输协议、Core 与 `ServerFs` 续传/进度能力已在 M1 完成），列为后续可选增强。当前待办按优先级排列：
 
-1. **桌面端接入 server（M1 代码层收口）**
+1. **桌面端接入 server（M1 已完成，保留部署阻塞）**
    - `Backend` 已有 `Server(ServerFs)` 变体并委托文件读写、搜索、事件与分块传输、Git 读写（§34）；`diff_pane.rs` 与 `app.rs` GIT 面板已接入 `ServerFs` 查询/写操作（§35）；远程窗口连接已按 `remote_server::connect_backend` 先探测远端目标并优先选择随包 server 二进制，探测失败或缺少对应资产时回退 SFTP（§36）；Server 工作区已接入服务端事件订阅（`files.changed`/`git.changed`/`events.lagged`，含 lag 回补、reset 全量刷新、通道关闭清理与重连重新订阅）驱动 FILES/GIT 自动刷新（§37）。
    - 打包内置各目标平台（Linux musl x86_64/aarch64、macOS x86_64/aarch64）的 `cobdeck-server` 二进制仍是外部阻塞：本机仅有 Windows GNU 目标，`build.ps1 -Package` 已能在 `apps/desktop/resources/server/<target>/cobdeck-server` 存在时复制到发行目录，但资产产物需由外部构建环境/CI 提供；真实 SSH 主机上的探测、上传权限与打包验证尚未实测。
-   - 桌面传输 UI 调用方（`begin_download`/`resume_download`/`download_cancel` 续传与进度）尚未接入，是 M1 唯一尚未接桌面的传输能力。
+   - 桌面下载续传 UI 调用方（`begin_download`/`resume_download`/`download_cancel` 续传与进度）尚未接入；该项不属于 M1 验收，留作后续可选增强。
 2. **桌面回收站与删除 UI**
    - 桌面删除确认弹窗已按 `can_recycle`/`remote` 能力区分（`DeleteDialogMode`）：Server 后端显示回收站选项与可撤销文案，SFTP `Remote` 保持永久删除提示，撤销路径复用 `FileUndoKind::Trashed` → `Backend::restore_trash`（§37）。回收站不可用（`Unsupported`）分支由后端 fail-closed 保留文件，真实主机未触发，仅单测/静态覆盖。
 3. **传输与事件收尾**
@@ -254,7 +254,7 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
    - 接入 merge/rebase/cherry-pick/abort/continue/resolve 等复杂写操作。
    - push 的凭据交互、超时与进度流建模。
 6. **后续里程碑**
-   - M1 代码层验收（§7：工作区文件树/事件/文件操作、gix 监控与 Git 状态/diff 接口、桌面 GIT 面板与 diff 走 server、必要系统 Git fallback）已由 §34–§37 覆盖；剩余外部阻塞为跨平台 `cobdeck-server` 二进制资产与真实 SSH 主机端到端验证，以及可选的桌面下载续传 UI。
+   - M1 已于 2026-12-20 第二十四阶段后按 §7 验收口径收口（§34–§37）；剩余外部阻塞为跨平台 `cobdeck-server` 二进制资产与真实 SSH 主机端到端验证；桌面下载续传 UI 作为后续可选增强，不阻塞 M1。
    - M2（PTY/会话权威迁到 server、detach/attach、断线恢复）已由并行小组启动第一波 T22–T25；M3（Agent 状态与任务保持）依赖 M2；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。M2 集成需重放到包含 §36–§37 的最新 `develop`。
 
 按切片推进时仍遵循“每个切片可独立测试、先协议/core 后桌面”，并同步更新对应落地记录与本待办列表。
