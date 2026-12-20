@@ -267,16 +267,17 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let _ = wake_input.try_send(Input::Wake);
     });
     // The reader thread decodes frames so a `Cancel` flips its token as soon
-    // as the bytes arrive, even while the main loop is blocked inside a
-    // synchronous search. Everything else is forwarded to the main loop.
+    // as the bytes arrive. Everything else is forwarded to the main loop.
+    // `files.search` and `files.find` run on worker threads; the main loop
+    // keeps serving other requests and heartbeats, then writes completed
+    // search responses on its own thread (single writer for stdout).
     //
     // Limits of this transport:
-    // - Only `files.search` and `files.find` are cancellable; long Git queries
-    //   still run synchronously on the main loop and ignore `Cancel`.
-    // - Searches still run on the connection thread; cancellation works only
-    //   because the reader thread flips the token while the loop is busy.
-    // - While a search runs, the main loop does not answer other requests,
-    //   pongs or heartbeat ticks until the walk returns.
+    // - Only `files.search` and `files.find` are cancellable and off-thread;
+    //   long Git queries still run synchronously on the main loop and ignore
+    //   `Cancel`.
+    // - Concurrent pending search threads are not capped; each request starts
+    //   one OS thread that exits once its search finishes or is cancelled.
     let cancel_registry = CancelRegistry::new();
     connection.set_cancel_registry(cancel_registry.clone());
     let reader_registry = cancel_registry;

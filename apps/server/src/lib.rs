@@ -8,6 +8,7 @@ pub mod state;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,12 @@ use cob_server_protocol::{
 /// How many heartbeat intervals may pass without a pong before the server
 /// treats the peer as gone.
 pub const HEARTBEAT_MISS_LIMIT: u32 = 3;
+
+/// Upper bound on how long a connection waits between drains while at least
+/// one `files.search` or `files.find` request runs on a worker thread. Keeping
+/// the wait short lets completed responses reach the client promptly without
+/// delaying heartbeats.
+const SEARCH_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Static configuration of one server process.
 #[derive(Clone, Debug)]
@@ -241,6 +248,28 @@ impl CancelRegistry {
         state.active.remove(&id);
         state.early.remove(&id);
     }
+
+    /// Drop a remembered early cancel for an id that has no active search.
+    /// In-flight searches keep their entry until the worker thread finishes
+    /// and calls [`Self::finish`].
+    fn discard_early(&self, id: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.active.contains_key(&id) {
+            state.early.remove(&id);
+        }
+    }
+}
+
+/// One `files.search` or `files.find` request running on a worker thread.
+/// The response is written only by the connection loop, in the order tasks
+/// are observed as finished. Dropping the receiver lets the worker finish its
+/// current step and exit without panicking when the connection closes.
+struct PendingSearch {
+    id: u64,
+    receiver: Receiver<Result<serde_json::Value, ProtocolError>>,
 }
 
 /// State machine for one client connection.
@@ -251,6 +280,7 @@ pub struct Connection {
     events_rx: Option<EventStream>,
     event_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     cancel_registry: CancelRegistry,
+    pending_searches: Vec<PendingSearch>,
     started: Instant,
     handshaked: bool,
     awaiting_pong: Option<u64>,
@@ -275,6 +305,7 @@ impl Connection {
             events_rx: None,
             event_wake: None,
             cancel_registry: CancelRegistry::new(),
+            pending_searches: Vec::new(),
             started: now,
             handshaked: false,
             awaiting_pong: None,
@@ -362,8 +393,21 @@ impl Connection {
         self.handshaked
     }
 
-    /// Handle one decoded client message.
+    /// Handle one decoded client message, then write any background search
+    /// responses that are already ready.
     pub fn on_message<W: Write>(
+        &mut self,
+        message: ClientMessage,
+        out: &mut W,
+    ) -> Result<Progress, cob_server_protocol::FrameError> {
+        let progress = self.handle_message(message, out)?;
+        if progress == Progress::Continue {
+            self.drain_completed_searches(out)?;
+        }
+        Ok(progress)
+    }
+
+    fn handle_message<W: Write>(
         &mut self,
         message: ClientMessage,
         out: &mut W,
@@ -382,21 +426,23 @@ impl Connection {
                         "send hello first",
                     );
                 }
-                let response = self.handle_request(id, &method, &params);
-                // Any early-cancel entry for this id has either been consumed
-                // by a cancellable search or is stale after a normal request;
-                // drop it so the registry never retains finished/unknown ids.
-                self.cancel_registry.finish(id);
-                write_message(out, &response)?;
+                if let Some(response) = self.handle_request(id, &method, &params) {
+                    // Any early-cancel entry for this id is stale once the
+                    // request has finished synchronously; drop it so the
+                    // registry never retains finished/unknown ids. Deferred
+                    // searches are cleaned up by their worker thread.
+                    self.cancel_registry.finish(id);
+                    write_message(out, &response)?;
+                }
                 Ok(Progress::Continue)
             }
             ClientMessage::Cancel { id } => {
                 // The reader thread already flipped any active token. The
                 // request frame for this id (if any) preceded this message in
-                // stream order and has been handled synchronously above, so
-                // any leftover early entry is for an unknown or finished id;
-                // discard it to keep the registry bounded.
-                self.cancel_registry.finish(id);
+                // stream order, so an entry with no active search is for an
+                // unknown or finished id; discard it to keep the registry
+                // bounded while leaving in-flight searches to their worker.
+                self.cancel_registry.discard_early(id);
                 if !self.handshaked {
                     return self.protocol_error(
                         out,
@@ -404,11 +450,9 @@ impl Connection {
                         "send hello first",
                     );
                 }
-                // The transport reader already flipped the token (if any)
-                // when it decoded this message; the connection loop only
-                // enforces the handshake rule here. RPCs still execute
-                // synchronously on the connection thread, so a cancel that
-                // arrives after the response is written is a no-op.
+                // The transport reader flips the token as soon as it decodes
+                // the cancel; a cancel for an unknown, finished transition,
+                // or completed search has no further effect.
                 Ok(Progress::Continue)
             }
             ClientMessage::Ping { id } => {
@@ -437,12 +481,14 @@ impl Connection {
         }
     }
 
-    /// Periodic work: send heartbeat pings and detect missed pongs.
+    /// Periodic work: write finished background search responses, send
+    /// heartbeat pings, and detect missed pongs.
     pub fn on_tick<W: Write>(
         &mut self,
         now: Instant,
         out: &mut W,
     ) -> Result<Progress, cob_server_protocol::FrameError> {
+        self.drain_completed_searches(out)?;
         let interval = self.config.heartbeat_interval;
         if !self.handshaked || interval.is_zero() {
             return Ok(Progress::Continue);
@@ -469,15 +515,50 @@ impl Connection {
         Ok(Progress::Continue)
     }
 
+    /// Write responses for background searches that have already finished.
+    /// Only the connection loop calls this, so stdout writes stay on one
+    /// thread; tasks still running remain queued for a later drain.
+    fn drain_completed_searches<W: Write>(
+        &mut self,
+        out: &mut W,
+    ) -> Result<(), cob_server_protocol::FrameError> {
+        let pending = std::mem::take(&mut self.pending_searches);
+        for task in pending {
+            match task.receiver.try_recv() {
+                Ok(Ok(value)) => {
+                    write_message(out, &ServerMessage::response_ok(task.id, value))?;
+                }
+                Ok(Err(error)) => {
+                    write_message(out, &ServerMessage::response_err(task.id, error))?;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.pending_searches.push(task);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    write_message(
+                        out,
+                        &ServerMessage::response_err(
+                            task.id,
+                            ProtocolError::new(
+                                ErrorCode::Internal,
+                                "search worker terminated without a response",
+                            ),
+                        ),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// How long a transport loop may wait before calling [`Self::on_tick`].
     pub fn next_tick_in(&self, now: Instant) -> Duration {
         let interval = self.config.heartbeat_interval;
-        if !self.handshaked || interval.is_zero() {
+        let heartbeat = if !self.handshaked || interval.is_zero() {
             // No timer is active; an idle connection waits for frames or the
             // event wake callback.
-            return Duration::from_secs(3600);
-        }
-        if self.awaiting_pong.is_some() {
+            Duration::from_secs(3600)
+        } else if self.awaiting_pong.is_some() {
             let deadline = self
                 .ping_sent_at
                 .checked_add(interval.saturating_mul(HEARTBEAT_MISS_LIMIT))
@@ -485,6 +566,13 @@ impl Connection {
             deadline.saturating_duration_since(now)
         } else {
             self.next_ping_at.saturating_duration_since(now)
+        };
+        if self.pending_searches.is_empty() {
+            heartbeat
+        } else {
+            // Poll for finished background searches promptly; this also lets
+            // the loop serve heartbeats while a search is still running.
+            heartbeat.min(SEARCH_POLL_INTERVAL)
         }
     }
 
@@ -523,12 +611,15 @@ impl Connection {
         Ok(Progress::Continue)
     }
 
+    /// Dispatch one request. Returns `None` when the work was handed to a
+    /// background search worker; the response is written later when the
+    /// worker finishes.
     fn handle_request(
         &mut self,
         id: u64,
         method: &str,
         params: &serde_json::Value,
-    ) -> ServerMessage {
+    ) -> Option<ServerMessage> {
         match method {
             CAPABILITY_HEALTH => {
                 let uptime_ms = self.started.elapsed().as_millis() as u64;
@@ -537,41 +628,55 @@ impl Connection {
                     self.config.platform.clone(),
                     uptime_ms,
                 );
-                match serde_json::to_value(result) {
+                Some(match serde_json::to_value(result) {
                     Ok(value) => ServerMessage::response_ok(id, value),
                     Err(error) => ServerMessage::response_err(
                         id,
                         ProtocolError::new(ErrorCode::Internal, error.to_string()),
                     ),
-                }
+                })
             }
-            CAPABILITY_ECHO => match echo_payload(params) {
+            CAPABILITY_ECHO => Some(match echo_payload(params) {
                 Ok(payload) => {
                     ServerMessage::response_ok(id, serde_json::json!({ "payload": payload }))
                 }
                 Err(error) => ServerMessage::response_err(id, error),
-            },
-            METHOD_EVENTS_SUBSCRIBE => self.subscribe_events(id, params),
-            METHOD_EVENTS_UNSUBSCRIBE => self.unsubscribe_events(id, params),
+            }),
+            METHOD_EVENTS_SUBSCRIBE => Some(self.subscribe_events(id, params)),
+            METHOD_EVENTS_UNSUBSCRIBE => Some(self.unsubscribe_events(id, params)),
             other if other == METHOD_FILES_SEARCH || other == METHOD_FILES_FIND => {
-                // Register before calling so a cancel already seen by the
-                // reader thread is observed as pre-cancelled; the call runs
-                // on this thread while the reader flips the token.
-                let token = self.cancel_registry.register(id);
-                let result = self
-                    .core
-                    .call_cancellable(other, params, Some(token.signal()));
-                self.cancel_registry.finish(id);
-                match result {
-                    Ok(value) => ServerMessage::response_ok(id, value),
-                    Err(error) => ServerMessage::response_err(id, error),
-                }
+                self.spawn_search(id, other, params);
+                None
             }
-            other => match self.core.call(other, params) {
+            other => Some(match self.core.call(other, params) {
                 Ok(value) => ServerMessage::response_ok(id, value),
                 Err(error) => ServerMessage::response_err(id, error),
-            },
+            }),
         }
+    }
+
+    /// Run a cancellable search on its own worker thread. The connection
+    /// thread stays free to serve other requests, pings, and heartbeats.
+    /// There is deliberately no cap on concurrent search workers; each is a
+    /// plain OS thread that exits once its search completes or is cancelled.
+    fn spawn_search(&mut self, id: u64, method: &str, params: &serde_json::Value) {
+        // Register before spawning so a cancel already seen by the reader
+        // thread is observed as pre-cancelled by the worker.
+        let token = self.cancel_registry.register(id);
+        let registry = self.cancel_registry.clone();
+        let core = Arc::clone(&self.core);
+        let method = method.to_string();
+        let params = params.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = core.call_cancellable(&method, &params, Some(token.signal()));
+            registry.finish(id);
+            // The connection may already be gone; dropping the receiver is
+            // the normal way a search is abandoned on close.
+            let _ = tx.send(result);
+        });
+        self.pending_searches
+            .push(PendingSearch { id, receiver: rx });
     }
 
     fn subscribe_events(&mut self, id: u64, params: &serde_json::Value) -> ServerMessage {
@@ -731,6 +836,13 @@ pub fn run_blocking<R: BufRead, W: Write>(
         };
         if connection.on_message(message, writer)? == Progress::Close {
             break;
+        }
+        // `run_blocking` has no selector to wake on worker completion, so it
+        // finishes pending searches before reading the next frame; this keeps
+        // its responses ordered like the former synchronous execution.
+        while !connection.pending_searches.is_empty() {
+            std::thread::sleep(Duration::from_millis(2));
+            connection.drain_completed_searches(writer)?;
         }
         if connection.poll_events(writer)? == Progress::Close {
             break;
@@ -1058,30 +1170,34 @@ mod tests {
         let mut connection = Connection::with_core(config(), core);
         let mut out = Vec::new();
         connection.on_message(hello(), &mut out).unwrap();
-        let subscribe = connection.handle_request(
-            1,
-            METHOD_EVENTS_SUBSCRIBE,
-            &json!({
-                "workspace_id": info.id,
-                "topics": [
-                    cob_server_protocol::TOPIC_FILES_CHANGED,
-                    cob_server_protocol::TOPIC_GIT_CHANGED,
-                ],
-            }),
-        );
+        let subscribe = connection
+            .handle_request(
+                1,
+                METHOD_EVENTS_SUBSCRIBE,
+                &json!({
+                    "workspace_id": info.id,
+                    "topics": [
+                        cob_server_protocol::TOPIC_FILES_CHANGED,
+                        cob_server_protocol::TOPIC_GIT_CHANGED,
+                    ],
+                }),
+            )
+            .expect("subscribe response");
         assert!(matches!(
             subscribe,
             ServerMessage::Response { error: None, .. }
         ));
 
-        let partial = connection.handle_request(
-            2,
-            METHOD_EVENTS_UNSUBSCRIBE,
-            &json!({
-                "workspace_id": info.id,
-                "topics": [cob_server_protocol::TOPIC_FILES_CHANGED],
-            }),
-        );
+        let partial = connection
+            .handle_request(
+                2,
+                METHOD_EVENTS_UNSUBSCRIBE,
+                &json!({
+                    "workspace_id": info.id,
+                    "topics": [cob_server_protocol::TOPIC_FILES_CHANGED],
+                }),
+            )
+            .expect("unsubscribe response");
         match partial {
             ServerMessage::Response {
                 result: Some(value),
@@ -1102,14 +1218,16 @@ mod tests {
         assert!(!filter.matches(cob_server_protocol::TOPIC_FILES_CHANGED));
         assert!(filter.matches(cob_server_protocol::TOPIC_GIT_CHANGED));
 
-        let last = connection.handle_request(
-            3,
-            METHOD_EVENTS_UNSUBSCRIBE,
-            &json!({
-                "workspace_id": info.id,
-                "topics": [cob_server_protocol::TOPIC_GIT_CHANGED],
-            }),
-        );
+        let last = connection
+            .handle_request(
+                3,
+                METHOD_EVENTS_UNSUBSCRIBE,
+                &json!({
+                    "workspace_id": info.id,
+                    "topics": [cob_server_protocol::TOPIC_GIT_CHANGED],
+                }),
+            )
+            .expect("unsubscribe response");
         match last {
             ServerMessage::Response {
                 result: Some(value),
@@ -1194,23 +1312,27 @@ mod tests {
         files_only.on_message(hello(), &mut files_out).unwrap();
         all_topics.on_message(hello(), &mut all_out).unwrap();
 
-        let subscribe_files = files_only.handle_request(
-            1,
-            METHOD_EVENTS_SUBSCRIBE,
-            &json!({
-                "workspace_id": info.id,
-                "topics": [cob_server_protocol::TOPIC_FILES_CHANGED],
-            }),
-        );
+        let subscribe_files = files_only
+            .handle_request(
+                1,
+                METHOD_EVENTS_SUBSCRIBE,
+                &json!({
+                    "workspace_id": info.id,
+                    "topics": [cob_server_protocol::TOPIC_FILES_CHANGED],
+                }),
+            )
+            .expect("subscribe response");
         assert!(matches!(
             subscribe_files,
             ServerMessage::Response { error: None, .. }
         ));
-        let subscribe_all = all_topics.handle_request(
-            1,
-            METHOD_EVENTS_SUBSCRIBE,
-            &json!({ "workspace_id": info.id }),
-        );
+        let subscribe_all = all_topics
+            .handle_request(
+                1,
+                METHOD_EVENTS_SUBSCRIBE,
+                &json!({ "workspace_id": info.id }),
+            )
+            .expect("subscribe response");
         assert!(matches!(
             subscribe_all,
             ServerMessage::Response { error: None, .. }
@@ -1253,11 +1375,13 @@ mod tests {
 
         // Unsubscribing removes the workspace and drops the event stream once
         // the connection has no subscriptions left.
-        let unsubscribe = files_only.handle_request(
-            2,
-            METHOD_EVENTS_UNSUBSCRIBE,
-            &json!({ "workspace_id": info.id }),
-        );
+        let unsubscribe = files_only
+            .handle_request(
+                2,
+                METHOD_EVENTS_UNSUBSCRIBE,
+                &json!({ "workspace_id": info.id }),
+            )
+            .expect("unsubscribe response");
         match unsubscribe {
             ServerMessage::Response {
                 result: Some(value),
@@ -1273,11 +1397,13 @@ mod tests {
         assert!(files_only.events_rx.is_none());
         assert!(all_topics.events_rx.is_some());
 
-        let repeat = files_only.handle_request(
-            3,
-            METHOD_EVENTS_UNSUBSCRIBE,
-            &json!({ "workspace_id": info.id }),
-        );
+        let repeat = files_only
+            .handle_request(
+                3,
+                METHOD_EVENTS_UNSUBSCRIBE,
+                &json!({ "workspace_id": info.id }),
+            )
+            .expect("unsubscribe response");
         match repeat {
             ServerMessage::Response {
                 result: Some(value),
@@ -1291,6 +1417,60 @@ mod tests {
         }
     }
 
+    fn config_with_heartbeat(heartbeat: Duration) -> ServerConfig {
+        ServerConfig {
+            heartbeat_interval: heartbeat,
+            ..config()
+        }
+    }
+
+    fn write_search_fixture(root: &std::path::Path, buckets: usize, files_per_bucket: usize) {
+        for bucket in 0..buckets {
+            let dir = root.join(format!("bucket{bucket:03}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for file in 0..files_per_bucket {
+                std::fs::write(
+                    dir.join(format!("file{file:03}.txt")),
+                    "alpha beta gamma delta epsilon\n",
+                )
+                .unwrap();
+            }
+        }
+        std::fs::write(root.join("target.txt"), "needle marker\n").unwrap();
+    }
+
+    /// Poll `on_tick` until every pending background search wrote its
+    /// response. Bounded so a stalled worker fails the test instead of
+    /// hanging.
+    fn wait_for_searches<W: Write>(connection: &mut Connection, out: &mut W) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !connection.pending_searches.is_empty() {
+            connection.on_tick(Instant::now(), out).unwrap();
+            if Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for {} background search(es)",
+                    connection.pending_searches.len()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn response_index(replies: &[ServerMessage], id: u64) -> Option<usize> {
+        replies.iter().position(|message| {
+            matches!(
+                message,
+                ServerMessage::Response { id: response_id, .. } if *response_id == id
+            )
+        })
+    }
+
+    fn assert_registry_empty(registry: &CancelRegistry) {
+        let state = registry.inner.lock().unwrap();
+        assert!(state.active.is_empty(), "active cancels remain");
+        assert!(state.early.is_empty(), "early cancels remain");
+    }
+
     #[test]
     fn files_search_and_find_use_shared_cancel_registry() {
         let dir = tempfile::tempdir().unwrap();
@@ -1298,7 +1478,8 @@ mod tests {
         let core = Arc::new(Core::new());
         let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
         let registry = CancelRegistry::new();
-        let mut connection = Connection::with_core(config(), core);
+        let mut connection =
+            Connection::with_core(config_with_heartbeat(Duration::from_secs(60)), core);
         connection.set_cancel_registry(registry.clone());
         let mut out = Vec::new();
         connection.on_message(hello(), &mut out).unwrap();
@@ -1341,8 +1522,10 @@ mod tests {
                 &mut out,
             )
             .unwrap();
+        wait_for_searches(&mut connection, &mut out);
         let replies = messages(&out);
-        match &replies[1] {
+        let search_index = response_index(&replies, 7).expect("search response");
+        match &replies[search_index] {
             ServerMessage::Response {
                 id: 7,
                 result: None,
@@ -1350,15 +1533,17 @@ mod tests {
             } => assert_eq!(error.code, ErrorCode::Cancelled),
             other => panic!("expected cancelled error, got {other:?}"),
         }
+        let health_index = response_index(&replies, 8).expect("health response");
         assert!(matches!(
-            &replies[2],
+            &replies[health_index],
             ServerMessage::Response {
                 id: 8,
                 error: None,
                 ..
             }
         ));
-        match &replies[3] {
+        let find_index = response_index(&replies, 9).expect("find response");
+        match &replies[find_index] {
             ServerMessage::Response {
                 id: 9,
                 result: Some(value),
@@ -1370,9 +1555,210 @@ mod tests {
             }
             other => panic!("expected find response, got {other:?}"),
         }
-        let state = registry.inner.lock().unwrap();
-        assert!(state.active.is_empty());
-        assert!(state.early.is_empty());
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|message| matches!(message, ServerMessage::Response { .. }))
+                .count(),
+            3
+        );
+        assert_registry_empty(&registry);
+    }
+
+    #[test]
+    fn core_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Core>();
+    }
+
+    #[test]
+    fn search_runs_in_background_while_health_and_ping_are_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        write_search_fixture(dir.path(), 60, 50);
+        let core = Arc::new(Core::new());
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let registry = CancelRegistry::new();
+        let mut connection =
+            Connection::with_core(config_with_heartbeat(Duration::from_secs(60)), core);
+        connection.set_cancel_registry(registry.clone());
+        let mut out = Vec::new();
+        connection.on_message(hello(), &mut out).unwrap();
+
+        // Start a long search over an absent token: it is handed to a worker
+        // and the connection loop returns without waiting for it.
+        connection
+            .on_message(
+                ClientMessage::Request {
+                    id: 20,
+                    method: METHOD_FILES_SEARCH.into(),
+                    params: json!({
+                        "workspace_id": info.id,
+                        "query": "zzz_absent_token",
+                    }),
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(connection.pending_searches.len(), 1);
+        assert!(response_index(&messages(&out), 20).is_none());
+
+        // While the search is pending, ping and health are answered right away.
+        connection
+            .on_message(ClientMessage::Ping { id: 55 }, &mut out)
+            .unwrap();
+        connection
+            .on_message(
+                ClientMessage::Request {
+                    id: 21,
+                    method: "health".into(),
+                    params: json!({}),
+                },
+                &mut out,
+            )
+            .unwrap();
+        let replies = messages(&out);
+        assert!(
+            replies
+                .iter()
+                .any(|message| matches!(message, ServerMessage::Pong { id: 55 }))
+        );
+        let health_index = response_index(&replies, 21).expect("health response");
+        if let Some(search_index) = response_index(&replies, 20) {
+            assert!(
+                health_index < search_index,
+                "health must be written before the search response"
+            );
+        }
+
+        wait_for_searches(&mut connection, &mut out);
+        let replies = messages(&out);
+        let health_index = response_index(&replies, 21).expect("health response");
+        let search_index = response_index(&replies, 20).expect("search response");
+        assert!(health_index < search_index);
+        match &replies[search_index] {
+            ServerMessage::Response {
+                id: 20,
+                result: Some(value),
+                error: None,
+            } => {
+                let result: cob_server_protocol::FilesSearchResult =
+                    serde_json::from_value(value.clone()).unwrap();
+                assert!(result.hits.is_empty());
+                assert!(result.files_scanned > 0);
+            }
+            other => panic!("expected search response, got {other:?}"),
+        }
+        assert_registry_empty(&registry);
+
+        // A pending search cancelled from another thread reports cancelled
+        // and clears its registry entry.
+        connection
+            .on_message(
+                ClientMessage::Request {
+                    id: 22,
+                    method: METHOD_FILES_SEARCH.into(),
+                    params: json!({
+                        "workspace_id": info.id,
+                        "query": "zzz_absent_token",
+                    }),
+                },
+                &mut out,
+            )
+            .unwrap();
+        registry.cancel(22);
+        wait_for_searches(&mut connection, &mut out);
+        let replies = messages(&out);
+        let cancel_index = response_index(&replies, 22).expect("cancelled response");
+        match &replies[cancel_index] {
+            ServerMessage::Response {
+                id: 22,
+                result: None,
+                error: Some(error),
+            } => assert_eq!(error.code, ErrorCode::Cancelled),
+            other => panic!("expected cancelled error, got {other:?}"),
+        }
+        assert_registry_empty(&registry);
+    }
+
+    #[test]
+    fn concurrent_searches_write_responses_with_their_own_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        write_search_fixture(dir.path(), 30, 30);
+        let core = Arc::new(Core::new());
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let registry = CancelRegistry::new();
+        let mut connection =
+            Connection::with_core(config_with_heartbeat(Duration::from_secs(60)), core);
+        connection.set_cancel_registry(registry.clone());
+        let mut out = Vec::new();
+        connection.on_message(hello(), &mut out).unwrap();
+
+        let requests = [
+            (
+                30,
+                METHOD_FILES_SEARCH,
+                json!({"workspace_id": info.id, "query": "needle marker"}),
+            ),
+            (
+                31,
+                METHOD_FILES_FIND,
+                json!({"workspace_id": info.id, "query": "target"}),
+            ),
+            (
+                32,
+                METHOD_FILES_SEARCH,
+                json!({"workspace_id": info.id, "query": "zzz_absent_token"}),
+            ),
+        ];
+        for (id, method, params) in &requests {
+            connection
+                .on_message(
+                    ClientMessage::Request {
+                        id: *id,
+                        method: (*method).into(),
+                        params: params.clone(),
+                    },
+                    &mut out,
+                )
+                .unwrap();
+        }
+        wait_for_searches(&mut connection, &mut out);
+        let replies = messages(&out);
+        for (id, method, _) in &requests {
+            let index = response_index(&replies, *id).expect("search response");
+            match (*method, &replies[index]) {
+                (
+                    METHOD_FILES_SEARCH,
+                    ServerMessage::Response {
+                        result: Some(value),
+                        error: None,
+                        ..
+                    },
+                ) => {
+                    let result: cob_server_protocol::FilesSearchResult =
+                        serde_json::from_value(value.clone()).unwrap();
+                    if *id == 30 {
+                        assert!(result.hits.iter().any(|hit| hit.path == "target.txt"));
+                    } else {
+                        assert!(result.hits.is_empty());
+                    }
+                }
+                (
+                    METHOD_FILES_FIND,
+                    ServerMessage::Response {
+                        result: Some(value),
+                        error: None,
+                        ..
+                    },
+                ) => {
+                    let result: cob_server_protocol::FilesFindResult =
+                        serde_json::from_value(value.clone()).unwrap();
+                    assert!(result.hits.iter().any(|hit| hit.path == "target.txt"));
+                }
+                other => panic!("unexpected response for id {id}: {other:?}"),
+            }
+        }
+        assert_registry_empty(&registry);
     }
 
     #[test]

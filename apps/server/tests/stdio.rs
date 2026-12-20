@@ -1842,6 +1842,127 @@ async fn files_search_and_find_cancellation_over_stdio() {
 }
 
 #[tokio::test]
+async fn long_search_serves_health_first_and_honours_cancel_over_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("project");
+    // Large enough that the walk is still running while health is answered
+    // and the Cancel frame arrives, yet below the default 5000-file search
+    // cap so the final uncancelled search still reaches target.txt.
+    write_cancel_search_fixture(&workspace, 90, 50);
+    let state_dir = dir.path().join(".cobdeck");
+    let mut command = server_command(&state_dir, 60_000);
+    command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+
+    let hello = ClientMessage::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_version: "0.0.0".into(),
+        capabilities: vec![],
+    };
+    stdin.write_all(&frame_line(&hello)).await.unwrap();
+    stdin.flush().await.unwrap();
+    assert!(matches!(
+        read_server_message(&mut lines).await,
+        ServerMessage::Welcome { .. }
+    ));
+
+    let open = ClientMessage::Request {
+        id: 1,
+        method: METHOD_WORKSPACE_OPEN.into(),
+        params: serde_json::to_value(OpenWorkspaceParams {
+            root: workspace.to_string_lossy().into_owned(),
+        })
+        .unwrap(),
+    };
+    stdin.write_all(&frame_line(&open)).await.unwrap();
+    stdin.flush().await.unwrap();
+    let info: WorkspaceInfo =
+        serde_json::from_value(read_response(&mut lines, 1).await.unwrap()).unwrap();
+
+    // Queue a slow search and a health request back-to-back. The connection
+    // must answer health while the search runs on its worker thread, so the
+    // next response frame read is health, not the search.
+    let search = ClientMessage::Request {
+        id: 10,
+        method: METHOD_FILES_SEARCH.into(),
+        params: serde_json::to_value(FilesSearchParams {
+            workspace_id: info.id.clone(),
+            query: "zzz_absent_token".into(),
+            options: SearchOptionsParams::default(),
+        })
+        .unwrap(),
+    };
+    let health = ClientMessage::Request {
+        id: 11,
+        method: "health".into(),
+        params: serde_json::json!({}),
+    };
+    let mut batch = frame_line(&search);
+    batch.extend(frame_line(&health));
+    stdin.write_all(&batch).await.unwrap();
+    stdin.flush().await.unwrap();
+    let health = read_response(&mut lines, 11).await.unwrap();
+    assert_eq!(health["status"], "ok");
+
+    // Cancel the still-running search: its response is `cancelled`.
+    stdin
+        .write_all(&frame_line(&ClientMessage::Cancel { id: 10 }))
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    let error = read_response(&mut lines, 10).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+
+    // Cancelling an unknown id has no effect on the connection.
+    let mut batch = frame_line(&ClientMessage::Cancel { id: 777 });
+    batch.extend(frame_line(&ClientMessage::Request {
+        id: 12,
+        method: "health".into(),
+        params: serde_json::json!({}),
+    }));
+    stdin.write_all(&batch).await.unwrap();
+    stdin.flush().await.unwrap();
+    let health = read_response(&mut lines, 12).await.unwrap();
+    assert_eq!(health["status"], "ok");
+
+    // A normal search after the cancellation still returns hits.
+    let search = ClientMessage::Request {
+        id: 13,
+        method: METHOD_FILES_SEARCH.into(),
+        params: serde_json::to_value(FilesSearchParams {
+            workspace_id: info.id.clone(),
+            query: "needle marker".into(),
+            options: SearchOptionsParams::default(),
+        })
+        .unwrap(),
+    };
+    stdin.write_all(&frame_line(&search)).await.unwrap();
+    stdin.flush().await.unwrap();
+    let search: FilesSearchResult =
+        serde_json::from_value(read_response(&mut lines, 13).await.unwrap()).unwrap();
+    assert!(search.hits.iter().any(|hit| hit.path == "target.txt"));
+
+    stdin
+        .write_all(&frame_line(&ClientMessage::Goodbye))
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    assert_eq!(
+        read_server_message(&mut lines).await,
+        ServerMessage::Goodbye
+    );
+    drop(stdin);
+    let status = wait_exit(&mut child).await;
+    assert!(status.success());
+}
+
+#[tokio::test]
 async fn files_search_and_git_mutations_over_stdio() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("project");
