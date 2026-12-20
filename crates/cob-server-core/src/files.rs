@@ -5,13 +5,14 @@
 //! cannot drift.
 
 use cob_fs::{
-    Entry, EntryKind, FileContent as FsFileContent, LineEnding as FsLineEnding, Listing, LocalFs,
-    TextEncoding as FsTextEncoding,
+    DeleteOutcome, Entry, EntryKind, FileContent as FsFileContent, LineEnding as FsLineEnding,
+    Listing, LocalFs, TextEncoding as FsTextEncoding,
 };
 use cob_server_protocol::{
-    CreateFileParams, CreateKind, DeleteFileParams, ErrorCode, FileBytes, FileContent, FileEntry,
-    FileKind, FileListing, FileWriteResult, LineEnding, ListFilesParams, MAX_FILE_BYTES,
-    OperationResult, TextEncoding, TransferFileParams, WriteFileParams, encode_file_bytes,
+    CreateFileParams, CreateKind, DeleteFileParams, DeleteFileResult, ErrorCode, FileBytes,
+    FileContent, FileEntry, FileKind, FileListing, FileWriteResult, LineEnding, ListFilesParams,
+    MAX_FILE_BYTES, OperationResult, RestoreTrashParams, TextEncoding, TransferFileParams,
+    WriteFileParams, encode_file_bytes,
 };
 
 use crate::error::CoreError;
@@ -128,9 +129,31 @@ pub(crate) fn copy(fs: &LocalFs, params: TransferFileParams) -> Result<Operation
     Ok(OperationResult::ok())
 }
 
-pub(crate) fn delete(fs: &LocalFs, params: DeleteFileParams) -> Result<OperationResult, CoreError> {
+pub(crate) fn delete(
+    fs: &LocalFs,
+    params: DeleteFileParams,
+) -> Result<DeleteFileResult, CoreError> {
     let _ = &params.workspace_id;
+    if params.trash {
+        let outcome = fs
+            .delete_to_trash(&params.path)
+            .map_err(CoreError::from_fs)?;
+        return Ok(DeleteFileResult::ok(matches!(
+            outcome,
+            DeleteOutcome::Recycled
+        )));
+    }
     fs.delete(&params.path, params.recursive)
+        .map_err(CoreError::from_fs)?;
+    Ok(DeleteFileResult::permanent())
+}
+
+pub(crate) fn restore_trash(
+    fs: &LocalFs,
+    params: RestoreTrashParams,
+) -> Result<OperationResult, CoreError> {
+    let _ = &params.workspace_id;
+    fs.restore_from_trash(&params.path)
         .map_err(CoreError::from_fs)?;
     Ok(OperationResult::ok())
 }
@@ -377,22 +400,115 @@ mod tests {
                 workspace_id: "ws-1".into(),
                 path: "docs".into(),
                 recursive: false,
+                trash: false,
                 idempotency_key: None,
             },
         )
         .unwrap_err();
         assert_eq!(error.code, cob_server_protocol::ErrorCode::NotEmpty);
-        delete(
+        let deleted = delete(
             &fs,
             DeleteFileParams {
                 workspace_id: "ws-1".into(),
                 path: "docs".into(),
                 recursive: true,
+                trash: false,
                 idempotency_key: None,
             },
         )
         .unwrap();
+        assert!(deleted.ok);
+        assert!(!deleted.recycled);
         assert!(!dir.path().join("docs").exists());
+    }
+
+    #[test]
+    fn delete_to_trash_reports_recycled_or_fails_with_entry_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("gone.txt"), b"x").unwrap();
+        let fs = LocalFs::new(dir.path()).unwrap();
+        let result = delete(
+            &fs,
+            DeleteFileParams {
+                workspace_id: "ws-1".into(),
+                path: "gone.txt".into(),
+                recursive: false,
+                trash: true,
+                idempotency_key: None,
+            },
+        );
+        if fs.can_recycle() {
+            let result = result.unwrap();
+            assert!(result.ok);
+            assert!(result.recycled);
+            assert!(!dir.path().join("gone.txt").exists());
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unsupported);
+            assert!(dir.path().join("gone.txt").exists());
+        }
+    }
+
+    #[test]
+    fn delete_to_trash_and_restore_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("restore.txt"), b"keep me\n").unwrap();
+        let fs = LocalFs::new(dir.path()).unwrap();
+        if !fs.can_recycle() {
+            return;
+        }
+        let deleted = delete(
+            &fs,
+            DeleteFileParams {
+                workspace_id: "ws-1".into(),
+                path: "restore.txt".into(),
+                recursive: false,
+                trash: true,
+                idempotency_key: None,
+            },
+        )
+        .unwrap();
+        assert!(deleted.ok);
+        assert!(deleted.recycled);
+        assert!(!dir.path().join("restore.txt").exists());
+
+        let restored = restore_trash(
+            &fs,
+            RestoreTrashParams {
+                workspace_id: "ws-1".into(),
+                path: "restore.txt".into(),
+            },
+        )
+        .unwrap();
+        assert!(restored.ok);
+        assert_eq!(
+            std::fs::read(dir.path().join("restore.txt")).unwrap(),
+            b"keep me\n"
+        );
+        let missing = restore_trash(
+            &fs,
+            RestoreTrashParams {
+                workspace_id: "ws-1".into(),
+                path: "restore.txt".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(missing.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn restore_trash_missing_path_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = LocalFs::new(dir.path()).unwrap();
+        let error = restore_trash(
+            &fs,
+            RestoreTrashParams {
+                workspace_id: "ws-1".into(),
+                path: "never-trashed.txt".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotFound);
     }
 
     #[test]

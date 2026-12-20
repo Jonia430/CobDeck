@@ -73,6 +73,7 @@ pub const METHOD_FILES_CREATE: &str = "files.create";
 pub const METHOD_FILES_RENAME: &str = "files.rename";
 pub const METHOD_FILES_COPY: &str = "files.copy";
 pub const METHOD_FILES_DELETE: &str = "files.delete";
+pub const METHOD_FILES_RESTORE_TRASH: &str = "files.restore_trash";
 pub const METHOD_FILES_SEARCH: &str = "files.search";
 pub const METHOD_FILES_FIND: &str = "files.find";
 pub const METHOD_FILES_UPLOAD_BEGIN: &str = "files.upload.begin";
@@ -811,15 +812,59 @@ pub struct TransferFileParams {
     pub idempotency_key: Option<String>,
 }
 
-/// Parameters of `files.delete`.
+/// Parameters of `files.delete`. With `trash = true` the entry is moved to
+/// the server host's system trash and `recursive` is ignored; when the trash
+/// is unavailable the delete fails and the entry stays on disk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeleteFileParams {
     pub workspace_id: String,
     pub path: String,
     #[serde(default)]
     pub recursive: bool,
+    #[serde(default)]
+    pub trash: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+}
+
+/// Result of `files.delete`. `recycled` is true only when the entry moved to
+/// the system trash and can be restored with `files.restore_trash`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteFileResult {
+    pub ok: bool,
+    pub recycled: bool,
+}
+
+impl DeleteFileResult {
+    /// A completed delete; `recycled` reports whether the entry is restorable.
+    pub fn ok(recycled: bool) -> Self {
+        Self { ok: true, recycled }
+    }
+
+    /// The entry moved to the system trash.
+    pub fn recycled() -> Self {
+        Self::ok(true)
+    }
+
+    /// The entry was removed permanently.
+    pub fn permanent() -> Self {
+        Self::ok(false)
+    }
+
+    /// The delete did not complete.
+    pub fn failed() -> Self {
+        Self {
+            ok: false,
+            recycled: false,
+        }
+    }
+}
+
+/// Parameters of `files.restore_trash`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreTrashParams {
+    pub workspace_id: String,
+    pub path: String,
 }
 
 /// Generic success result for mutations that return no payload.
@@ -1563,6 +1608,52 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(delete.idempotency_key, None);
+        assert!(!delete.trash);
+        let trashed: DeleteFileParams = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws-1",
+            "path": "a.txt",
+            "trash": true
+        }))
+        .unwrap();
+        assert!(trashed.trash);
+        let restore: RestoreTrashParams = serde_json::from_value(serde_json::json!({
+            "workspace_id": "ws-1",
+            "path": "a.txt"
+        }))
+        .unwrap();
+        assert_eq!(
+            restore,
+            RestoreTrashParams {
+                workspace_id: "ws-1".into(),
+                path: "a.txt".into(),
+            }
+        );
+        assert_eq!(METHOD_FILES_RESTORE_TRASH, "files.restore_trash");
+        let recycled: DeleteFileResult =
+            serde_json::from_value(serde_json::to_value(DeleteFileResult::recycled()).unwrap())
+                .unwrap();
+        assert_eq!(
+            recycled,
+            DeleteFileResult {
+                ok: true,
+                recycled: true
+            }
+        );
+        assert_eq!(
+            DeleteFileResult::permanent(),
+            DeleteFileResult {
+                ok: true,
+                recycled: false
+            }
+        );
+        assert_eq!(DeleteFileResult::ok(false), DeleteFileResult::permanent());
+        assert_eq!(
+            DeleteFileResult::failed(),
+            DeleteFileResult {
+                ok: false,
+                recycled: false
+            }
+        );
         let finish: UploadFinishParams = serde_json::from_value(serde_json::json!({
             "upload_id": "upload-1"
         }))

@@ -24,17 +24,18 @@ use cob_server_protocol::{
     METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_DOWNLOAD_BEGIN,
     METHOD_FILES_DOWNLOAD_CANCEL, METHOD_FILES_DOWNLOAD_CHUNK, METHOD_FILES_DOWNLOAD_FINISH,
     METHOD_FILES_DOWNLOAD_STATUS, METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ,
-    METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_SEARCH, METHOD_FILES_STAT,
-    METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL, METHOD_FILES_UPLOAD_CHUNK,
-    METHOD_FILES_UPLOAD_FINISH, METHOD_FILES_UPLOAD_STATUS, METHOD_FILES_WRITE,
-    METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE, METHOD_GIT_BRANCH_SWITCH,
-    METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF, METHOD_GIT_DISCARD, METHOD_GIT_LOG,
-    METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE, METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE,
-    METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams,
-    OperationResult, ProtocolError, TOPIC_FILES_CHANGED, TOPIC_FILES_DOWNLOAD_PROGRESS,
-    TOPIC_FILES_UPLOAD_PROGRESS, TOPIC_GIT_CHANGED, TransferFileParams, UploadBeginParams,
-    UploadCancelParams, UploadChunkParams, UploadEventState, UploadFinishParams,
-    UploadProgressEvent, UploadStatusParams, WorkspaceInfo, WriteFileParams,
+    METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_RESTORE_TRASH, METHOD_FILES_SEARCH,
+    METHOD_FILES_STAT, METHOD_FILES_UPLOAD_BEGIN, METHOD_FILES_UPLOAD_CANCEL,
+    METHOD_FILES_UPLOAD_CHUNK, METHOD_FILES_UPLOAD_FINISH, METHOD_FILES_UPLOAD_STATUS,
+    METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE,
+    METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
+    METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE,
+    METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_CLOSE, METHOD_WORKSPACE_LIST,
+    METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, OperationResult, ProtocolError, RestoreTrashParams,
+    TOPIC_FILES_CHANGED, TOPIC_FILES_DOWNLOAD_PROGRESS, TOPIC_FILES_UPLOAD_PROGRESS,
+    TOPIC_GIT_CHANGED, TransferFileParams, UploadBeginParams, UploadCancelParams,
+    UploadChunkParams, UploadEventState, UploadFinishParams, UploadProgressEvent,
+    UploadStatusParams, WorkspaceInfo, WriteFileParams,
 };
 use notify::{RecursiveMode, Watcher};
 use serde::Serialize;
@@ -738,6 +739,16 @@ impl Core {
                 let workspace_id = params.workspace_id.clone();
                 let result = self.with_workspace(&workspace_id, |workspace| {
                     let result = files::delete(&workspace.fs, params)?;
+                    workspace.state.invalidate_git_status();
+                    Ok(result)
+                })?;
+                to_value(&result)
+            }
+            METHOD_FILES_RESTORE_TRASH => {
+                let params: RestoreTrashParams = parse_params(params)?;
+                let workspace_id = params.workspace_id.clone();
+                let result = self.with_workspace(&workspace_id, |workspace| {
+                    let result = files::restore_trash(&workspace.fs, params)?;
                     workspace.state.invalidate_git_status();
                     Ok(result)
                 })?;
@@ -2581,10 +2592,11 @@ mod tests {
             ErrorCode::NotFound
         );
         std::fs::write(dir.path().join("later.txt"), b"x").unwrap();
-        let deleted: OperationResult =
+        let deleted: cob_server_protocol::DeleteFileResult =
             serde_json::from_value(core.call(METHOD_FILES_DELETE, &delete_params).unwrap())
                 .unwrap();
         assert!(deleted.ok);
+        assert!(!deleted.recycled);
 
         // `files.upload.finish` replays its FileWriteResult even after the
         // upload session has been consumed.
@@ -4769,5 +4781,103 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn files_delete_and_restore_trash_dispatch_and_validate_params() {
+        use cob_server_protocol::DeleteFileResult;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("permanent.txt"), b"x").unwrap();
+        std::fs::write(dir.path().join("trashed.txt"), b"y").unwrap();
+        let core = Core::new();
+        let info = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+
+        let permanent: DeleteFileResult = serde_json::from_value(
+            core.call(
+                METHOD_FILES_DELETE,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "path": "permanent.txt"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(permanent.ok);
+        assert!(!permanent.recycled);
+        assert!(!dir.path().join("permanent.txt").exists());
+
+        let fs = LocalFs::new(dir.path()).unwrap();
+        let trashed_response = core.call(
+            METHOD_FILES_DELETE,
+            &serde_json::json!({
+                "workspace_id": info.id,
+                "path": "trashed.txt",
+                "trash": true
+            }),
+        );
+        if fs.can_recycle() {
+            let trashed: DeleteFileResult =
+                serde_json::from_value(trashed_response.unwrap()).unwrap();
+            assert!(trashed.ok);
+            assert!(trashed.recycled);
+            assert!(!dir.path().join("trashed.txt").exists());
+
+            let restored: OperationResult = serde_json::from_value(
+                core.call(
+                    METHOD_FILES_RESTORE_TRASH,
+                    &serde_json::json!({
+                        "workspace_id": info.id,
+                        "path": "trashed.txt"
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(restored.ok);
+            assert_eq!(std::fs::read(dir.path().join("trashed.txt")).unwrap(), b"y");
+        } else {
+            let error = trashed_response.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Unsupported);
+            assert!(dir.path().join("trashed.txt").exists());
+        }
+
+        let missing = core
+            .call(
+                METHOD_FILES_RESTORE_TRASH,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "path": "never.txt"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(missing.code, ErrorCode::NotFound);
+
+        let bad_delete = core
+            .call(
+                METHOD_FILES_DELETE,
+                &serde_json::json!({
+                    "workspace_id": info.id,
+                    "path": "a.txt",
+                    "trash": "yes"
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(bad_delete.code, ErrorCode::InvalidParams);
+        let bad_restore = core
+            .call(
+                METHOD_FILES_RESTORE_TRASH,
+                &serde_json::json!({"path": "a.txt"}),
+            )
+            .unwrap_err();
+        assert_eq!(bad_restore.code, ErrorCode::InvalidParams);
+        let missing_workspace = core
+            .call(
+                METHOD_FILES_RESTORE_TRASH,
+                &serde_json::json!({"workspace_id": "ws-404", "path": "a.txt"}),
+            )
+            .unwrap_err();
+        assert_eq!(missing_workspace.code, ErrorCode::NotFound);
     }
 }

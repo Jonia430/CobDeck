@@ -478,11 +478,13 @@ impl Backend {
         }
     }
 
-    /// Whether the local system trash can take this workspace's entries.
+    /// Whether a delete can offer undo: the local system trash, or a server
+    /// workspace whose host moves entries to its system trash.
     pub(crate) fn can_recycle(&self) -> bool {
         match self {
             Self::Local(fs) => fs.can_recycle(),
-            Self::Remote(_) | Self::Server(_) => false,
+            Self::Remote(_) => false,
+            Self::Server(_) => true,
         }
     }
 
@@ -536,9 +538,9 @@ impl Backend {
         }
     }
 
-    /// Delete one entry, preferring the system trash on a local backend.
-    /// SFTP has no trash, so a remote delete is always permanent and the UI
-    /// must have asked first.
+    /// Delete one entry, preferring the system trash on a local backend and
+    /// the server host's trash on a `Server` backend. SFTP has no trash, so a
+    /// remote delete is always permanent and the UI must have asked first.
     pub(crate) fn delete(
         &self,
         path: &str,
@@ -579,14 +581,15 @@ impl Backend {
         }
     }
 
-    /// Restore the most recently trashed copy of `path`. Only a local backend
-    /// has a trash to restore from.
+    /// Restore the most recently trashed copy of `path` from the local or
+    /// server host's system trash. SFTP has no trash to restore from.
     pub(crate) fn restore_trash(&self, path: &str) -> FsReply<()> {
         match self {
             Self::Local(fs) => FsReply::Ready(fs.restore_from_trash(path)),
-            Self::Remote(_) | Self::Server(_) => FsReply::Ready(Err(FsError::Unsupported(
+            Self::Remote(_) => FsReply::Ready(Err(FsError::Unsupported(
                 "a remote delete cannot be undone".to_string(),
             ))),
+            Self::Server(fs) => fs.restore_trash(path),
         }
     }
 
@@ -981,9 +984,10 @@ mod tests {
 
     use cob_server_protocol::{
         ClientMessage, ErrorCode, FileBytes as ProtocolFileBytes, FileEntry as ProtocolFileEntry,
-        FileKind, FilePathParams, METHOD_FILES_READ_BYTES, METHOD_FILES_STAT,
-        METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, PROTOCOL_VERSION, PlatformInfo, ProtocolError,
-        ServerMessage, WorkspaceInfo, decode, encode, encode_file_bytes,
+        FileKind, FilePathParams, METHOD_FILES_READ_BYTES, METHOD_FILES_RESTORE_TRASH,
+        METHOD_FILES_STAT, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams, OperationResult,
+        PROTOCOL_VERSION, PlatformInfo, ProtocolError, RestoreTrashParams, ServerMessage,
+        WorkspaceInfo, decode, encode, encode_file_bytes,
     };
     use serde_json::Value;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
@@ -1240,6 +1244,15 @@ mod tests {
                                 .unwrap(),
                             )
                         }
+                        METHOD_FILES_RESTORE_TRASH => {
+                            let params: RestoreTrashParams =
+                                serde_json::from_value(params).unwrap();
+                            assert_eq!(params.workspace_id, SERVER_WS);
+                            ServerMessage::response_ok(
+                                id,
+                                serde_json::to_value(OperationResult::ok()).unwrap(),
+                            )
+                        }
                         _ => ServerMessage::response_err(
                             id,
                             ProtocolError::new(
@@ -1275,25 +1288,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn server_backend_is_remote_without_sftp_or_trash_restore() {
+    async fn server_backend_is_remote_and_uses_server_trash() {
         let (backend, requests) = open_backend_server().await;
         assert!(backend.is_remote());
         assert!(backend.remote().is_none());
         assert!(backend.server().is_some());
-        assert!(!backend.can_recycle());
+        assert!(backend.can_recycle());
 
-        let restore = match backend.restore_trash("note.txt") {
-            FsReply::Ready(result) => result,
-            FsReply::Pending(_) => panic!("restore_trash must answer synchronously"),
-        };
-        assert!(matches!(
-            restore,
-            Err(FsError::Unsupported(message)) if message == "a remote delete cannot be undone"
-        ));
+        backend.restore_trash("note.txt").resolve().await.unwrap();
 
         let recorded = requests.lock().unwrap();
-        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0].0, METHOD_WORKSPACE_OPEN);
+        assert_eq!(recorded[1].0, METHOD_FILES_RESTORE_TRASH);
+        let params: RestoreTrashParams = serde_json::from_value(recorded[1].1.clone()).unwrap();
+        assert_eq!(params.workspace_id, SERVER_WS);
+        assert_eq!(params.path, "note.txt");
     }
 
     #[tokio::test]

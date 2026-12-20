@@ -7,11 +7,11 @@ use cob_server_client::{ClientError, ClientIdentity, connect_command};
 use cob_server_protocol::{
     CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH,
     CAPABILITY_SEARCH, CAPABILITY_WORKSPACE, ClientMessage, CreateFileParams, CreateKind,
-    DeleteFileParams, DownloadBeginParams, DownloadEventState, DownloadProgressEvent,
-    DownloadStatusResult, ErrorCode, EventsSinceParams, EventsSinceResult, FilePathParams,
-    FilesChangedPayload, FilesFindParams, FilesFindResult, FilesSearchParams, FilesSearchResult,
-    GitBranchDeleteParams, GitBranchParams, GitCommitParams, GitCommitResult, GitDiscardParams,
-    GitPathsParams, GitPushParams, GitShowParams, GitShowResult, ListFilesParams,
+    DeleteFileParams, DeleteFileResult, DownloadBeginParams, DownloadEventState,
+    DownloadProgressEvent, DownloadStatusResult, ErrorCode, EventsSinceParams, EventsSinceResult,
+    FilePathParams, FilesChangedPayload, FilesFindParams, FilesFindResult, FilesSearchParams,
+    FilesSearchResult, GitBranchDeleteParams, GitBranchParams, GitCommitParams, GitCommitResult,
+    GitDiscardParams, GitPathsParams, GitPushParams, GitShowParams, GitShowResult, ListFilesParams,
     MAX_FILE_CHUNK_BYTES, METHOD_FILES_COPY, METHOD_FILES_CREATE, METHOD_FILES_DELETE,
     METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ, METHOD_FILES_READ_BYTES,
     METHOD_FILES_RENAME, METHOD_FILES_SEARCH, METHOD_FILES_STAT, METHOD_FILES_WRITE,
@@ -1485,18 +1485,21 @@ async fn workspace_files_git_and_events_over_stdio() {
         )
         .await
         .unwrap();
-    client
-        .request_typed::<_, cob_server_protocol::OperationResult>(
+    let deleted: DeleteFileResult = client
+        .request_typed(
             METHOD_FILES_DELETE,
             &DeleteFileParams {
                 workspace_id: info.id.clone(),
                 path: "copy.txt".into(),
                 recursive: false,
+                trash: false,
                 idempotency_key: None,
             },
         )
         .await
         .unwrap();
+    assert!(deleted.ok);
+    assert!(!deleted.recycled);
 
     let status: cob_server_protocol::GitStatusResult = client
         .request_typed(

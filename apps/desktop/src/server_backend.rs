@@ -54,24 +54,25 @@ use cob_server_bootstrap::{
 };
 use cob_server_client::{Client, ClientError, ClientIdentity, EventView};
 use cob_server_protocol::{
-    CreateFileParams, CreateKind, DeleteFileParams, DownloadBeginParams, DownloadBeginResult,
-    ErrorCode, EventsSinceParams, EventsSinceResult, FileBytes as ProtocolFileBytes,
-    FileContent as ProtocolFileContent, FileEntry as ProtocolFileEntry, FileFindHit, FileKind,
-    FileListing, FilePathParams, FileSearchHit, FileWriteResult, FilesFindParams, FilesFindResult,
-    FilesSearchParams, FilesSearchResult, GitBranchDeleteParams, GitBranchParams,
-    GitBranchesParams, GitBranchesResult, GitCommitParams, GitCommitResult, GitDiffParams,
-    GitDiffResult, GitDiscardParams, GitLogParams, GitLogResult, GitPathsParams, GitPushParams,
-    GitShowParams, GitShowResult, GitStatusParams, GitStatusResult,
-    LineEnding as ProtocolLineEnding, ListFilesParams, METHOD_EVENTS_SINCE, METHOD_FILES_COPY,
-    METHOD_FILES_CREATE, METHOD_FILES_DELETE, METHOD_FILES_FIND, METHOD_FILES_LIST,
-    METHOD_FILES_READ, METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_SEARCH,
+    CreateFileParams, CreateKind, DeleteFileParams, DeleteFileResult, DownloadBeginParams,
+    DownloadBeginResult, ErrorCode, EventsSinceParams, EventsSinceResult,
+    FileBytes as ProtocolFileBytes, FileContent as ProtocolFileContent,
+    FileEntry as ProtocolFileEntry, FileFindHit, FileKind, FileListing, FilePathParams,
+    FileSearchHit, FileWriteResult, FilesFindParams, FilesFindResult, FilesSearchParams,
+    FilesSearchResult, GitBranchDeleteParams, GitBranchParams, GitBranchesParams,
+    GitBranchesResult, GitCommitParams, GitCommitResult, GitDiffParams, GitDiffResult,
+    GitDiscardParams, GitLogParams, GitLogResult, GitPathsParams, GitPushParams, GitShowParams,
+    GitShowResult, GitStatusParams, GitStatusResult, LineEnding as ProtocolLineEnding,
+    ListFilesParams, METHOD_EVENTS_SINCE, METHOD_FILES_COPY, METHOD_FILES_CREATE,
+    METHOD_FILES_DELETE, METHOD_FILES_FIND, METHOD_FILES_LIST, METHOD_FILES_READ,
+    METHOD_FILES_READ_BYTES, METHOD_FILES_RENAME, METHOD_FILES_RESTORE_TRASH, METHOD_FILES_SEARCH,
     METHOD_FILES_STAT, METHOD_FILES_WRITE, METHOD_GIT_BRANCH_CREATE, METHOD_GIT_BRANCH_DELETE,
     METHOD_GIT_BRANCH_SWITCH, METHOD_GIT_BRANCHES, METHOD_GIT_COMMIT, METHOD_GIT_DIFF,
     METHOD_GIT_DISCARD, METHOD_GIT_LOG, METHOD_GIT_PUSH, METHOD_GIT_SHOW, METHOD_GIT_STAGE,
     METHOD_GIT_STATUS, METHOD_GIT_UNSTAGE, METHOD_WORKSPACE_OPEN, OpenWorkspaceParams,
-    OperationResult, ProtocolError, SearchOptionsParams, TextEncoding as ProtocolTextEncoding,
-    TransferFileParams, UnsubscribeEventsResult, UploadBeginParams, WorkspaceInfo, WriteFileParams,
-    decode_file_bytes,
+    OperationResult, ProtocolError, RestoreTrashParams, SearchOptionsParams,
+    TextEncoding as ProtocolTextEncoding, TransferFileParams, UnsubscribeEventsResult,
+    UploadBeginParams, WorkspaceInfo, WriteFileParams, decode_file_bytes,
 };
 use cob_ssh::SshControl;
 use serde::Serialize;
@@ -348,14 +349,14 @@ impl ServerFs {
         })
     }
 
-    /// Delete one entry. The server has no recycle bin, so `_trash` is ignored
-    /// and the outcome is always [`DeleteOutcome::Permanent`], matching the
-    /// SFTP backend.
+    /// Delete one entry. `trash` asks the server to move it to the host's
+    /// system trash; the outcome mirrors the server's `recycled` flag. A reply
+    /// with `ok = false` is an error.
     pub(crate) fn delete(
         &self,
         path: &str,
         recursive: bool,
-        _trash: bool,
+        trash: bool,
     ) -> FsReply<DeleteOutcome> {
         let backend = self.clone();
         let path = path.to_string();
@@ -364,12 +365,36 @@ impl ServerFs {
                 workspace_id: backend.workspace.id.clone(),
                 path: path.clone(),
                 recursive,
+                trash,
                 idempotency_key: None,
             };
-            let result: OperationResult =
+            let result: DeleteFileResult =
                 backend.request(METHOD_FILES_DELETE, &params, &path).await?;
-            ensure_operation(result, "delete")?;
-            Ok(DeleteOutcome::Permanent)
+            if !result.ok {
+                return Err(FsError::Io("server did not complete delete".to_string()));
+            }
+            Ok(if result.recycled {
+                DeleteOutcome::Recycled
+            } else {
+                DeleteOutcome::Permanent
+            })
+        })
+    }
+
+    /// Restore the most recently trashed copy of `path` through
+    /// `files.restore_trash`.
+    pub(crate) fn restore_trash(&self, path: &str) -> FsReply<()> {
+        let backend = self.clone();
+        let path = path.to_string();
+        pending(async move {
+            let params = RestoreTrashParams {
+                workspace_id: backend.workspace.id.clone(),
+                path: path.clone(),
+            };
+            let result: OperationResult = backend
+                .request(METHOD_FILES_RESTORE_TRASH, &params, &path)
+                .await?;
+            ensure_operation(result, "restore trash")
         })
     }
 
@@ -2132,6 +2157,27 @@ mod tests {
                         "not found: missing",
                     ));
                 }
+                if params.path == "rejected" {
+                    return to_value(DeleteFileResult::failed());
+                }
+                to_value(if params.path == "trashed.txt" {
+                    DeleteFileResult::recycled()
+                } else {
+                    DeleteFileResult::permanent()
+                })
+            }
+            METHOD_FILES_RESTORE_TRASH => {
+                let params: RestoreTrashParams = serde_json::from_value(params).unwrap();
+                assert_eq!(params.workspace_id, WORKSPACE_ID);
+                if params.path == "missing" {
+                    return Err(ProtocolError::new(
+                        ErrorCode::NotFound,
+                        "not found: missing",
+                    ));
+                }
+                if params.path == "refused" {
+                    return to_value(OperationResult { ok: false });
+                }
                 to_value(OperationResult::ok())
             }
             METHOD_FILES_FIND => {
@@ -3282,6 +3328,7 @@ mod tests {
         assert_eq!(delete.workspace_id, WORKSPACE_ID);
         assert_eq!(delete.path, "docs");
         assert!(delete.recursive);
+        assert!(!delete.trash);
         assert_eq!(delete.idempotency_key, None);
 
         let not_empty = fs.delete("dir", false, true).resolve().await.unwrap_err();
@@ -3290,17 +3337,77 @@ mod tests {
             serde_json::from_value(last_params(&requests, METHOD_FILES_DELETE)).unwrap();
         assert_eq!(delete.path, "dir");
         assert!(!delete.recursive);
+        assert!(delete.trash);
 
         assert_eq!(
-            fs.delete("file.txt", false, true).resolve().await.unwrap(),
+            fs.delete("trashed.txt", false, true)
+                .resolve()
+                .await
+                .unwrap(),
+            DeleteOutcome::Recycled
+        );
+        let delete: DeleteFileParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_DELETE)).unwrap();
+        assert_eq!(delete.path, "trashed.txt");
+        assert!(delete.trash);
+
+        assert_eq!(
+            fs.delete("file.txt", false, false).resolve().await.unwrap(),
             DeleteOutcome::Permanent
         );
+        let delete: DeleteFileParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_DELETE)).unwrap();
+        assert_eq!(delete.path, "file.txt");
+        assert!(!delete.trash);
+
+        let rejected = fs
+            .delete("rejected", false, true)
+            .resolve()
+            .await
+            .unwrap_err();
+        match rejected {
+            FsError::Io(message) => assert!(message.contains("delete")),
+            other => panic!("expected Io error, got {other:?}"),
+        }
+
         let missing = fs
             .delete("missing", true, false)
             .resolve()
             .await
             .unwrap_err();
         assert!(matches!(missing, FsError::NotFound(path) if path == "missing"));
+    }
+
+    #[tokio::test]
+    async fn restore_trash_requests_operation_and_maps_errors() {
+        let (fs, requests, _server) = open_test_fs().await;
+
+        fs.restore_trash("docs/note.txt").resolve().await.unwrap();
+        let params: RestoreTrashParams =
+            serde_json::from_value(last_params(&requests, METHOD_FILES_RESTORE_TRASH)).unwrap();
+        assert_eq!(params.workspace_id, WORKSPACE_ID);
+        assert_eq!(params.path, "docs/note.txt");
+
+        let missing = fs.restore_trash("missing").resolve().await.unwrap_err();
+        assert!(matches!(missing, FsError::NotFound(path) if path == "missing"));
+
+        let refused = fs.restore_trash("refused").resolve().await.unwrap_err();
+        match refused {
+            FsError::Io(message) => assert!(message.contains("restore")),
+            other => panic!("expected Io error, got {other:?}"),
+        }
+
+        let failures = HashMap::from([(
+            METHOD_FILES_RESTORE_TRASH.to_string(),
+            ProtocolError::new(
+                ErrorCode::Unsupported,
+                "not supported: the system trash is not writable for /srv/project/a.txt",
+            ),
+        )]);
+        let (fs, _requests, _server) = open_fs_with_failures(failures).await;
+        let unavailable = fs.restore_trash("a.txt").resolve().await.unwrap_err();
+        assert!(matches!(unavailable, FsError::Unsupported(operation)
+                if operation.starts_with("the system trash is not writable")));
     }
 
     fn sample_search_options() -> SearchOptions {
