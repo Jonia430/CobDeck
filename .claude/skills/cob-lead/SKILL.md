@@ -93,7 +93,7 @@ git worktree add -b integration/m<k>-wave-<n> .worktrees/I<n>-integration <devel
 
 ## 5. 里程碑要点（规划时对照）
 
-- **M1 收尾**：远程窗口真正用 `Backend::Server`（`app.rs::connect_remote_backend` + `Backend::connect_server`）、跨平台 server 二进制产物打包、事件订阅重连生命周期与 FILES/GIT 自动刷新、回收站/恢复桌面 UI、传输与下载续传 UI、`files.delete` 语义与错误码；无目标二进制时保留 SFTP 回退。
+- **M1 收尾**：远程窗口真正用 `Backend::Server`（`app.rs::connect_remote_backend` + `Backend::connect_server`）、跨平台 server 二进制产物打包、事件订阅重连生命周期与 FILES/GIT 自动刷新、回收站/恢复桌面 UI、`files.delete` 语义与错误码；无目标二进制时保留 SFTP 回退。下载续传桌面 UI 不属于 §7 M1 验收口径（服务端/协议/ServerFs 续传能力已在 M1 完成），留作后续可选增强。
 - **M2（终端与会话）**：PTY、终端 actor 与会话生命周期权威迁 server；新增 `session.*`/`terminal.*` 协议命名空间与 capabilities 协商；detach/attach、快照+增量、显式 resize、断线恢复；桌面关闭/重启/断网不影响远端会话与 Agent。必须遵守 `CLAUDE.md` 终端契约（每 session 一个 `Terminal`、有序队列、不丢字节/不重排/不重放、帧最新覆盖、新 `Frame` 字段参与相等性）。复用既有后台任务分发/取消与事件订阅模型，stdout 仍单写者；本地工作区在 M2 期间不要求拆独立 server 进程。
 - **M3（Agent 与任务）**：Agent 进程发现、状态与待处理交互迁 server；任务保持；重连后 Agent 快照与待处理队列恢复；未知 Agent 保持终端投影。
 - **M4（收口）**：SSH 层只保留认证、上传、启动与传输；清理桌面按功能拆分的 remote exec/SFTP 路径；本地与远程共享尽可能多的核心模型与协议接口；UI 不再直接感知远端 SSH 命令。
