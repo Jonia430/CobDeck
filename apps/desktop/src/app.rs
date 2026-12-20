@@ -21,6 +21,7 @@ use cob_git::{CommitOptions, GitCommit, GitRepo, GitStatus, parse_log, parse_sta
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use cob_search::SearchOptions;
 use cob_secret::SecretString;
+use cob_server_protocol::{GitLogResult, GitStatusResult};
 use cob_ssh::{ConnectionState, SshAuth, SshConfig, SshControl, SshSession};
 use cob_workspace::{SidebarNode, Workspace, WorkspaceSet};
 use gpui_kit::assets::IconName;
@@ -66,7 +67,7 @@ use gpui_kit::*;
 use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
 use notify::{RecursiveMode, Watcher};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, FsReply};
 use crate::connections::{SavedLogin, SavedLoginAuth};
 use crate::diff_pane::{DiffPane, DiffPaneEvent, OpenFind};
 use crate::editor::{EditorEvent, EditorPane, SaveOutcome};
@@ -89,6 +90,8 @@ use crate::remote::{RemoteWindow, SshFormAuth, SshFormData, expand_remote_tilde}
 use crate::search_model::{
     ContentFileRow, SearchMode, SearchQueryOptions, SearchToggle, group_search_hits, hit_count,
 };
+use crate::server_backend::ServerFs;
+use crate::server_git::{commits_from_protocol, status_from_protocol};
 use crate::terminal_pane::{PaneEvent, TerminalPane};
 use crate::terminal_title_buttons::TerminalTitleButtonEditor;
 use crate::tool_panel::{
@@ -3279,6 +3282,52 @@ impl GitInfo {
     }
 }
 
+/// Build the GIT panel model from the two `cobdeck-server` queries.
+///
+/// A non-repository workspace clears the panel like the remote "not a git
+/// repository" path, while a protocol failure keeps the panel visible and
+/// surfaces the error message. The status conversion itself lives in
+/// `server_git` so server and local panels share one model.
+fn server_git_info(
+    status: Result<GitStatusResult, FsError>,
+    log: Result<GitLogResult, FsError>,
+) -> GitInfo {
+    let status = match status {
+        Ok(status) => status,
+        Err(error) => {
+            let message = error.to_string();
+            if message
+                .to_ascii_lowercase()
+                .contains("not a git repository")
+            {
+                return GitInfo::default();
+            }
+            log::warn!("1.0 server git: status failed: {message}");
+            return GitInfo {
+                repo: true,
+                error: Some(message.into()),
+                ..GitInfo::default()
+            };
+        }
+    };
+    if !status.is_repo {
+        return GitInfo::default();
+    }
+    let status_error = status.error.clone();
+    let commits = match log {
+        Ok(log) => commits_from_protocol(log),
+        Err(error) => {
+            log::warn!("1.0 server git: log failed: {error}");
+            Vec::new()
+        }
+    };
+    let mut git = GitInfo::from_status(status_from_protocol(status), commits);
+    if let Some(error) = status_error {
+        git.error = Some(error.into());
+    }
+    git
+}
+
 /// Expand one section's requested paths with their rename source, so staging,
 /// unstaging and discarding a renamed file act on both sides of the entry.
 fn expand_git_section_paths(files: &[GitFileRow], paths: &[String], staged: bool) -> Vec<String> {
@@ -3300,6 +3349,24 @@ fn expand_git_section_paths(files: &[GitFileRow], paths: &[String], staged: bool
         }
     }
     expanded
+}
+
+/// Paths for the local and server discard backends: every target plus its
+/// rename source, deduplicated across the selection.
+fn git_discard_paths(targets: &[(String, Option<String>, char)]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    for (path, orig, _) in targets {
+        if seen.insert(path.clone()) {
+            paths.push(path.clone());
+        }
+        if let Some(orig) = orig.as_ref().filter(|orig| *orig != path)
+            && seen.insert(orig.clone())
+        {
+            paths.push(orig.clone());
+        }
+    }
+    paths
 }
 
 /// Build the remote shell commands that discard one section's changes.
@@ -3406,6 +3473,221 @@ mod git_discard_tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].contains("reset --"), "{lines:?}");
         assert!(lines[1].contains("clean -f --"), "{lines:?}");
+    }
+}
+
+#[cfg(test)]
+mod server_git_tests {
+    use super::{git_discard_paths, server_git_info};
+    use cob_fs::FsError;
+    use cob_server_protocol::{GitCommitEntry, GitFileEntry, GitLogResult, GitStatusResult};
+
+    fn status_result(is_repo: bool) -> GitStatusResult {
+        if !is_repo {
+            return GitStatusResult {
+                workspace_id: "ws-1".to_string(),
+                generation: 5,
+                is_repo: false,
+                root: "/srv/repo".to_string(),
+                branch: String::new(),
+                upstream: None,
+                ahead: 0,
+                behind: 0,
+                operation: String::new(),
+                files: Vec::new(),
+                ignored: Vec::new(),
+                error: None,
+            };
+        }
+        GitStatusResult {
+            workspace_id: "ws-1".to_string(),
+            generation: 5,
+            is_repo: true,
+            root: "/srv/repo".to_string(),
+            branch: "main".to_string(),
+            upstream: Some("origin/main".to_string()),
+            ahead: 3,
+            behind: 2,
+            operation: "merge".to_string(),
+            files: vec![
+                GitFileEntry {
+                    path: "src/staged.rs".to_string(),
+                    orig_path: None,
+                    index: 'M',
+                    worktree: ' ',
+                    staged: true,
+                    unstaged: false,
+                    kind: "modified".to_string(),
+                    label: "M".to_string(),
+                },
+                GitFileEntry {
+                    path: "src/new.rs".to_string(),
+                    orig_path: Some("src/old.rs".to_string()),
+                    index: ' ',
+                    worktree: 'R',
+                    staged: false,
+                    unstaged: true,
+                    kind: "renamed".to_string(),
+                    label: "R".to_string(),
+                },
+                GitFileEntry {
+                    path: "conflict.rs".to_string(),
+                    orig_path: None,
+                    index: 'U',
+                    worktree: 'U',
+                    staged: true,
+                    unstaged: true,
+                    kind: "conflict".to_string(),
+                    label: "U".to_string(),
+                },
+            ],
+            ignored: vec!["target/".to_string()],
+            error: None,
+        }
+    }
+
+    fn log_result() -> GitLogResult {
+        GitLogResult {
+            workspace_id: "ws-1".to_string(),
+            generation: 5,
+            commits: vec![
+                GitCommitEntry {
+                    hash: "bbb".to_string(),
+                    author: "Ada".to_string(),
+                    date: "2026-12-19T10:00:00+08:00".to_string(),
+                    subject: "second".to_string(),
+                },
+                GitCommitEntry {
+                    hash: "aaa".to_string(),
+                    author: "Grace".to_string(),
+                    date: "2026-12-18T09:00:00+08:00".to_string(),
+                    subject: "first".to_string(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn server_git_info_maps_status_and_log_through_server_git() {
+        let info = server_git_info(Ok(status_result(true)), Ok(log_result()));
+        assert!(info.repo);
+        assert_eq!(info.branch.to_string(), "main");
+        assert_eq!(info.ahead, 3);
+        assert_eq!(info.behind, 2);
+        assert_eq!(info.ignored, vec!["target/".to_string()]);
+        assert_eq!(info.commits.len(), 2);
+        assert_eq!(info.commits[0].hash, "bbb");
+        assert_eq!(info.commits[0].subject, "second");
+        assert_eq!(info.commits[1].hash, "aaa");
+        assert_eq!(info.files.len(), 4);
+        assert_eq!(info.files[0].path, "src/staged.rs");
+        assert_eq!(info.files[0].staged, true);
+        assert_eq!(info.files[0].code, 'M');
+        assert_eq!(info.files[1].path, "src/new.rs");
+        assert_eq!(info.files[1].orig_path.as_deref(), Some("src/old.rs"));
+        assert_eq!(info.files[1].staged, false);
+        assert_eq!(info.files[1].code, 'R');
+        assert_eq!(info.files[2].code, '!');
+        assert_eq!(info.files[2].staged, true);
+        assert_eq!(info.files[2].label, 'U');
+        assert_eq!(info.files[3].code, '!');
+        assert_eq!(info.files[3].staged, false);
+        assert!(info.error.is_none());
+    }
+
+    #[test]
+    fn server_git_info_non_repository_clears_the_panel() {
+        let info = server_git_info(
+            Ok(status_result(false)),
+            Err(FsError::Io(
+                "workspace is not a git repository: /srv/repo".to_string(),
+            )),
+        );
+        assert!(!info.repo);
+        assert_eq!(info.branch.to_string(), "—");
+        assert!(info.files.is_empty());
+        assert!(info.commits.is_empty());
+        assert!(info.error.is_none());
+    }
+
+    #[test]
+    fn server_git_info_protocol_error_keeps_panel_and_shows_message() {
+        let info = server_git_info(
+            Err(FsError::Io("server connection closed".to_string())),
+            Ok(log_result()),
+        );
+        assert!(info.repo);
+        assert_eq!(info.branch.to_string(), "—");
+        assert!(info.files.is_empty());
+        assert!(info.commits.is_empty());
+        assert_eq!(
+            info.error.map(|error| error.to_string()),
+            Some("server connection closed".to_string())
+        );
+    }
+
+    #[test]
+    fn server_git_info_not_a_repository_error_clears_the_panel() {
+        let error = "workspace is not a git repository: /srv/repo".to_string();
+        let info = server_git_info(Err(FsError::Io(error.clone())), Err(FsError::Io(error)));
+        assert!(!info.repo);
+        assert!(info.error.is_none());
+    }
+
+    #[test]
+    fn server_git_info_log_error_keeps_status_without_commits() {
+        let info = server_git_info(
+            Ok(status_result(true)),
+            Err(FsError::Io("server request timed out".to_string())),
+        );
+        assert!(info.repo);
+        assert_eq!(info.branch.to_string(), "main");
+        assert_eq!(info.files.len(), 4);
+        assert!(info.commits.is_empty());
+        assert!(info.error.is_none());
+    }
+
+    #[test]
+    fn server_git_info_preserves_status_warning() {
+        let mut status = status_result(true);
+        status.error = Some("warning text".to_string());
+        let info = server_git_info(Ok(status), Ok(log_result()));
+        assert!(info.repo);
+        assert_eq!(
+            info.error.map(|error| error.to_string()),
+            Some("warning text".to_string())
+        );
+    }
+
+    #[test]
+    fn server_git_discard_paths_include_rename_source_once() {
+        let targets = vec![
+            (
+                "src/new.rs".to_string(),
+                Some("src/old.rs".to_string()),
+                'R',
+            ),
+            (
+                "src/new.rs".to_string(),
+                Some("src/old.rs".to_string()),
+                'R',
+            ),
+            (
+                "src/same.rs".to_string(),
+                Some("src/same.rs".to_string()),
+                'M',
+            ),
+            ("new.rs".to_string(), None, '?'),
+        ];
+        assert_eq!(
+            git_discard_paths(&targets),
+            vec![
+                "src/new.rs".to_string(),
+                "src/old.rs".to_string(),
+                "src/same.rs".to_string(),
+                "new.rs".to_string(),
+            ]
+        );
     }
 }
 
@@ -13500,10 +13782,52 @@ impl DeckApp {
         .detach();
     }
 
+    fn current_server_backend(&self) -> Option<ServerFs> {
+        self.current_space()
+            .and_then(Space::backend)
+            .and_then(Backend::server)
+            .cloned()
+    }
+
+    /// Refresh the GIT panel from the server's `git.status` and `git.log`
+    /// queries. Generation, active-workspace and host-generation tickets drop
+    /// late results the same way the local and SFTP refreshes do.
+    fn refresh_server_git(&mut self, server: ServerFs, cx: &mut Context<Self>) {
+        let ws_id = self.active_ws.clone();
+        let host_generation = self.host_generation;
+        self.git_generation = self.git_generation.wrapping_add(1);
+        let generation = self.git_generation;
+        let status = server.git_status();
+        let log = server.git_log(GIT_LOG_LIMIT as u32);
+        cx.spawn(async move |this, cx| {
+            let status = status.resolve().await;
+            let log = log.resolve().await;
+            let _ = this.update(cx, |this, cx| {
+                if this.host_generation != host_generation
+                    || this.active_ws != ws_id
+                    || this.git_generation != generation
+                {
+                    return;
+                }
+                let Some(space) = this.spaces.get_mut(&ws_id) else {
+                    return;
+                };
+                space.git = server_git_info(status, log);
+                this.refresh_tool_panels(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Remote status runs `git -C <root> status --porcelain=v2` over an exec
     /// channel and parses it with the same `cob-git` parser as the local
     /// backend, so both GIT panels show one model.
     fn refresh_remote_git(&mut self, cx: &mut Context<Self>) {
+        if let Some(server) = self.current_server_backend() {
+            self.refresh_server_git(server, cx);
+            return;
+        }
         let Some(remote) = self
             .current_space()
             .and_then(Space::backend)
@@ -13628,6 +13952,12 @@ impl DeckApp {
     }
 
     pub(crate) fn stage_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(server) = self.current_server_backend() {
+            self.spawn_server_git_op(server, None, cx, "1.0 git: stage all failed", |server| {
+                server.git_stage(Vec::new(), true)
+            });
+            return;
+        }
         if self.is_remote() {
             self.remote_git_commands(|root| Ok(vec![cob_gitcmd::stage_all(root)]), cx);
             return;
@@ -13653,6 +13983,12 @@ impl DeckApp {
     }
 
     pub(crate) fn unstage_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(server) = self.current_server_backend() {
+            self.spawn_server_git_op(server, None, cx, "1.0 git: unstage all failed", |server| {
+                server.git_unstage(Vec::new(), true)
+            });
+            return;
+        }
         if self.is_remote() {
             self.remote_git_commands(
                 |root| Ok(vec![cob_gitcmd::GitCommand::new(root).literal("reset")]),
@@ -13698,7 +14034,24 @@ impl DeckApp {
         if paths.is_empty() {
             return;
         }
-        if space.is_remote() {
+        let is_remote = space.is_remote();
+        if let Some(server) = self.current_server_backend() {
+            self.spawn_server_git_op(
+                server,
+                Some(window),
+                cx,
+                "1.0 git: file stage toggle failed",
+                move |server| {
+                    if staged {
+                        server.git_unstage(paths, false)
+                    } else {
+                        server.git_stage(paths, false)
+                    }
+                },
+            );
+            return;
+        }
+        if is_remote {
             self.remote_git_commands(
                 move |root| {
                     let command = if staged {
@@ -13842,25 +14195,31 @@ impl DeckApp {
         if targets.is_empty() {
             return;
         }
-        if space.is_remote() {
+        let is_remote = space.is_remote();
+        if let Some(server) = self.current_server_backend() {
+            // `cob-server-core`'s `git.discard` delegates to the same
+            // `GitRepo::discard` / `discard_staged` methods as the local
+            // backend, so the server takes the local target list (rename
+            // target plus its source) rather than the shell command split
+            // used by the SFTP remote branch.
+            let op_paths = git_discard_paths(&targets);
+            self.spawn_server_git_op(
+                server,
+                Some(window),
+                cx,
+                "1.0 git: discard failed",
+                move |server| server.git_discard(op_paths, staged),
+            );
+            return;
+        }
+        if is_remote {
             self.remote_git_commands(
                 move |root| remote_discard_commands(root, &targets, staged),
                 cx,
             );
             return;
         }
-        let mut op_paths = Vec::new();
-        let mut seen_paths = HashSet::new();
-        for (path, orig, _) in &targets {
-            if seen_paths.insert(path.clone()) {
-                op_paths.push(path.clone());
-            }
-            if let Some(orig) = orig.as_ref().filter(|orig| *orig != path)
-                && seen_paths.insert(orig.clone())
-            {
-                op_paths.push(orig.clone());
-            }
-        }
+        let op_paths = git_discard_paths(&targets);
         let Some(done) = self.spawn_local_git_op(move |repo| {
             if staged {
                 repo.discard_staged(&op_paths)
@@ -13893,6 +14252,58 @@ impl DeckApp {
             });
         })
         .detach();
+    }
+
+    /// Run one fire-and-forget Git mutation on the active workspace's server
+    /// backend and reload the GIT panel when it finishes. Actions with a
+    /// window also report a failure notification; stage-all and unstage-all
+    /// keep the log-only behavior of their local counterparts.
+    fn spawn_server_git_op<F>(
+        &mut self,
+        server: ServerFs,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+        log_failure: &'static str,
+        op: F,
+    ) where
+        F: FnOnce(ServerFs) -> FsReply<()> + 'static,
+    {
+        let host_generation = self.host_generation;
+        let reply = op(server);
+        if let Some(window) = window {
+            cx.spawn_in(window, async move |this, cx| {
+                let result = reply.resolve().await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Err(error) = &result {
+                        log::warn!("{log_failure}: {error}");
+                        window.push_notification(
+                            Notification::error(tr_args(
+                                "操作失败：{error}",
+                                &[("error", error.to_string())],
+                            )),
+                            cx,
+                        );
+                    }
+                    if this.host_generation == host_generation {
+                        this.refresh_git(cx);
+                    }
+                });
+            })
+            .detach();
+        } else {
+            cx.spawn(async move |this, cx| {
+                let result = reply.resolve().await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Err(error) = &result {
+                        log::warn!("{log_failure}: {error}");
+                    }
+                    if this.host_generation == host_generation {
+                        this.refresh_git(cx);
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     /// Run one local Git mutation for the active workspace on the blocking
@@ -14101,6 +14512,16 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let server = self
+            .spaces
+            .get(&ws)
+            .and_then(Space::backend)
+            .and_then(Backend::server)
+            .cloned();
+        if let Some(server) = server {
+            self.commit_server_git(server, ws, message, push, window, cx);
+            return;
+        }
         let Some(remote) = self
             .spaces
             .get(&ws)
@@ -14146,6 +14567,44 @@ impl DeckApp {
                     })
                 }
                 Err(error) => Err(format!("{error:#}")),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                this.finish_commit(&ws, result, push, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn commit_server_git(
+        &mut self,
+        server: ServerFs,
+        ws: String,
+        message: String,
+        push: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host_generation = self.host_generation;
+        let commit = server.git_commit(&message, CommitOptions::default());
+        cx.spawn_in(window, async move |this, cx| {
+            let result: Result<(), String> = match commit.resolve().await {
+                Ok(_) => {
+                    if push {
+                        match server.git_push().resolve().await {
+                            Ok(()) => Ok(()),
+                            Err(error) => Err(tr_args(
+                                "提交已完成，推送失败：{error}",
+                                &[("error", error.to_string())],
+                            )),
+                        }
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(error) => Err(error.to_string()),
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.host_generation != host_generation {
