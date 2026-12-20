@@ -235,26 +235,27 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ## 10. 下一步与当前待办
 
-> 2026-12-20 第二十三阶段后更新。M0 与 M1 前二十三个阶段均已实现；具体落地记录见 §11–§36，各阶段限制见对应 `x.3` 小节。并行任务 T19（远程窗口接入 server 资产选择与 SFTP 回退）、T20（`files.delete` 回收站与 `files.restore_trash`）、T21（Git 只读查询后台线程执行与取消响应）均已合入（§36）。当前待办按优先级排列：
+> 2026-12-20 第二十四阶段后更新。M0 与 M1 前二十四个阶段均已实现；具体落地记录见 §11–§37，各阶段限制见对应 `x.3` 小节。并行任务 T26（桌面 Server 事件订阅自动刷新与回收站删除弹窗修正）、T27（回收站与 Git 查询取消 stdio 端到端）均已合入（§37）。当前待办按优先级排列：
 
-1. **桌面端接入 server（M1 收口的关键缺口）**
-   - `Backend` 已有 `Server(ServerFs)` 变体并委托文件读写、搜索、事件与分块传输、Git 读写（§34）；`diff_pane.rs` 与 `app.rs` GIT 面板已接入 `ServerFs` 查询/写操作（§35）；远程窗口连接已按 `remote_server::connect_backend` 先探测远端目标并优先选择随包 server 二进制，探测失败或缺少对应资产时回退 SFTP（§36）。
+1. **桌面端接入 server（M1 代码层收口）**
+   - `Backend` 已有 `Server(ServerFs)` 变体并委托文件读写、搜索、事件与分块传输、Git 读写（§34）；`diff_pane.rs` 与 `app.rs` GIT 面板已接入 `ServerFs` 查询/写操作（§35）；远程窗口连接已按 `remote_server::connect_backend` 先探测远端目标并优先选择随包 server 二进制，探测失败或缺少对应资产时回退 SFTP（§36）；Server 工作区已接入服务端事件订阅（`files.changed`/`git.changed`/`events.lagged`，含 lag 回补、reset 全量刷新、通道关闭清理与重连重新订阅）驱动 FILES/GIT 自动刷新（§37）。
    - 打包内置各目标平台（Linux musl x86_64/aarch64、macOS x86_64/aarch64）的 `cobdeck-server` 二进制仍是外部阻塞：本机仅有 Windows GNU 目标，`build.ps1 -Package` 已能在 `apps/desktop/resources/server/<target>/cobdeck-server` 存在时复制到发行目录，但资产产物需由外部构建环境/CI 提供；真实 SSH 主机上的探测、上传权限与打包验证尚未实测。
-   - 服务端事件订阅/unsubscribe 为连接级共享，重连与断线生命周期及桌面事件消费者（FILES/GIT 自动刷新）仍未做；桌面传输 UI 调用方（`begin_download`/`resume_download`/`download_cancel` 续传与进度）尚未接入。
+   - 桌面传输 UI 调用方（`begin_download`/`resume_download`/`download_cancel` 续传与进度）尚未接入，是 M1 唯一尚未接桌面的传输能力。
 2. **桌面回收站与删除 UI**
-   - 服务端 `files.delete`（`trash: true`）与 `files.restore_trash` 已在协议/Core/`ServerFs`/`Backend` 层实现，`Backend::can_recycle()` 对 `Server` 返回 `true`、`Backend::restore_trash` 委托 `ServerFs`（§36）；桌面删除确认/撤销 UI 与回收站不可用时的提示/回退交互需随后接线并补 i18n。
+   - 桌面删除确认弹窗已按 `can_recycle`/`remote` 能力区分（`DeleteDialogMode`）：Server 后端显示回收站选项与可撤销文案，SFTP `Remote` 保持永久删除提示，撤销路径复用 `FileUndoKind::Trashed` → `Backend::restore_trash`（§37）。回收站不可用（`Unsupported`）分支由后端 fail-closed 保留文件，真实主机未触发，仅单测/静态覆盖。
 3. **传输与事件收尾**
    - 传输会话仍仅保存在内存中，服务重启即丢失；`download.finish` 是否应强制读完范围待定。
    - 上传/下载进度节流间隔、进度日志配额与生命周期日志配额均已通过 `Core` 构造器与 server CLI 开关可调（§32、§33）；评估其他高频 topic（如 `files.changed`）的日志配额/合并策略（watcher 已有静默窗口合批）。
 4. **长操作与 Files 语义**
-   - `files.search`/`files.find` 与服务端只读 Git 查询（`git.status`/`diff`/`log`/`show`/`branches`）已在后台线程执行并支持取消响应（§35、§36）；Git 查询在 Core 中没有取消钩子：`Cancel` 会立即回 `cancelled` 并丢弃迟到结果，但 worker 仍执行到查询结束；Git 写操作与其他 RPC 仍在主循环同步执行。
+   - `files.search`/`files.find` 与服务端只读 Git 查询（`git.status`/`diff`/`log`/`show`/`branches`）已在后台线程执行并支持取消响应（§35、§36），并已有 stdio 端到端覆盖（§37）；Git 查询在 Core 中没有取消钩子：`Cancel` 会立即回 `cancelled` 并丢弃迟到结果，但 worker 仍执行到查询结束；Git 写操作与其他 RPC 仍在主循环同步执行。`Cancel` 帧先于对应 `Request` 帧的预取消不属于协议语义，会被当作未知 id no-op（`discard_early`）。
    - 更细分的文件/权限/冲突错误码按需补齐。
 5. **Git 深化**
    - `diff`/`log`/`branches` 已切到 gix 主路径并保留系统 Git fallback（§31），filters/LFS pointer/submodule/异常仓库/等时间戳排序等兼容测试与差异修复已完成（§33）；后续扩展到 hooks、真实 LFS 进程与更复杂仓库布局。
    - 接入 merge/rebase/cherry-pick/abort/continue/resolve 等复杂写操作。
    - push 的凭据交互、超时与进度流建模。
 6. **后续里程碑**
-   - 完成 M1 桌面切换与收口后进入 M2（PTY/会话权威迁到 server、detach/attach、断线恢复），再进入 M3（Agent 状态与任务保持）和 M4（清理桌面按功能拆分的 remote exec/SFTP 路径，本地与远程统一 Backend）。M2 与 M1 剩余语义项在协议命名空间、后台任务分发、事件订阅与远程连接句柄约定明确后可并行推进（M2 第一波 T22–T25 正在并行推进，需基于最新 `develop` 重放）。
+   - M1 代码层验收（§7：工作区文件树/事件/文件操作、gix 监控与 Git 状态/diff 接口、桌面 GIT 面板与 diff 走 server、必要系统 Git fallback）已由 §34–§37 覆盖；剩余外部阻塞为跨平台 `cobdeck-server` 二进制资产与真实 SSH 主机端到端验证，以及可选的桌面下载续传 UI。
+   - M2（PTY/会话权威迁到 server、detach/attach、断线恢复）已由并行小组启动第一波 T22–T25；M3（Agent 状态与任务保持）依赖 M2；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。M2 集成需重放到包含 §36–§37 的最新 `develop`。
 
 按切片推进时仍遵循“每个切片可独立测试、先协议/core 后桌面”，并同步更新对应落地记录与本待办列表。
 
@@ -1155,3 +1156,31 @@ Desktop (cobdeck)
 - 服务端事件订阅重连生命周期与桌面事件消费者（FILES/GIT 自动刷新）仍未做；`ServerFs::begin_download`/`resume_download`/`download_cancel` 尚无桌面传输 UI 调用方；桌面回收站/恢复 UI（删除确认、撤销、回收站不可用提示与双语 i18n）尚未接入 T20 的后端能力。
 - Git 只读查询取消在 Core 中无中断钩子：取消即刻响应并丢弃迟到结果，但 worker 仍运行到查询结束；Git 写操作与其他 RPC 仍同步；`files.search`/Git 查询并发 worker 线程数未设上限。
 - 传输会话仍仅在内存中；`download.finish` 范围语义待定；Git 复杂写操作、push 凭据/超时/进度流、hooks/真实 LFS 进程兼容测试仍未做。
+
+## 37. M1 第二十四阶段落地记录（2026-12-20）
+
+范围：并行交付桌面 Server 后端事件订阅自动刷新与回收站删除弹窗修正、服务端回收站与 Git 只读查询取消的 stdio 端到端用例；经集成分支 `integration/m1-wave-6`（提交 `37ea8c3`、`2e68a40`、`fa85328`；基于 `develop c69af4c`）合入 `develop`。
+
+### 37.1 新增与调整
+
+- **桌面端 `apps/desktop/src/server_events.rs`（新增） / `app.rs` / `main.rs`（T26，`feat/desktop-server-events`）**：
+  - 新增纯逻辑模块 `server_events`（`main.rs` 声明）：`SERVER_EVENT_TOPICS` 显式订阅 `files.changed`/`git.changed`/`events.lagged`；`ServerEventGuard` 记录 `workspace_id`/`host_generation`/任务代际，`guard_is_current` 校验可见性、主机代际、活动工作区与代际；`ServerEventCursor`（`on_event`/`on_backfill`/`on_backfill_error`）维护 `generation`/`last_seq`，将 `files.changed` 映射为 `ServerEventAction::Files{tree_paths, overflow, git_changed}`、`git.changed` 映射 `Git`、`events.lagged` 映射按 `last_seq` 的 `Backfill`；`events.since` 回放逐条产出动作并推进游标，`reset`/generation 过旧/坏记录退化为 `Reset`（全量刷新），外工作区/重复序号/未知/畸形事件忽略；被丢弃的 lag 通知序号不推进已应用游标，回补失败时按 `dropped_seq` 推进游标。
+  - `app.rs` 新增 `start_server_events`/`stop_server_events`/`clear_server_events_state`/`apply_server_event_action`：在 Server 后端就绪/激活时先 `subscribe_events` 成功再发起 `reload_files` + `refresh_git_async`（无列目录到订阅的丢失窗口）；循环以 `tokio::select!` 在停止信号与 `EventSubscription::recv` 间切换，停止/离开/重连时调用 `unsubscribe(Vec::new())`；动作复用 `reload_watched_dirs`（经 `loaded_dirs_for_watch` 计算受影响目录，`overflow` 重载全部已加载目录）与 `refresh_git_async`；`events.lagged` 经 `events_since` 回补或 `ReloadAll`（`reload_files` + `refresh_git_async`）；通道关闭时清理状态以便重连重新订阅；停止/重启覆盖 `switch_host`/`disconnect_host`/`close_all_on_host` 等路径，守卫丢弃迟到结果。
+  - 删除确认弹窗：新增 `DeleteDialogMode::from_capabilities(remote, can_recycle)` 与 `offers_trash()`；`confirm_delete_dialog` 改为按能力选择文案与按钮——`can_recycle` 为真走“移到回收站”（Server 后端不再被误判为无回收站远程），否则按 `remote` 区分 SFTP 永久删除与本地回收站不可用提示；永久删除按钮与撤销路径保持原行为。
+  - 测试：`server_events.rs` 新增 14 个用例（主题列表、`files.changed` 树路径与 git 标志、overflow 全量重载、无动作推进、`git.changed`、`events.lagged` 回补位置、外工作区/旧 generation 忽略、重复/未知/畸形忽略、回补逐条应用与推进、reset/旧 generation 全量刷新、外工作区回补不推进、坏记录退化 reset、回补失败推进游标、守卫四条件）；`app.rs` 新增 2 个弹窗决策矩阵用例。
+- **`apps/server/tests/stdio.rs`（T27，`test/server-stdio-closure`）**：
+  - `files_delete_to_trash_and_restore_over_stdio`：真实进程内验证永久删除返回 `ok && !recycled`；`trash: true` 时宿主回收站可用则 `ok && recycled`、原路径消失、`files.restore_trash` 恢复内容且再次恢复返回 `not_found`；回收站不可用则返回 `Unsupported` 且原文件保留；恢复从未回收路径返回 `not_found` 且连接随后 `health` 可用。
+  - `long_git_status_cancel_and_followup_over_stdio`：用 60×50 文件并全部改脏 + 未跟踪文件的临时仓库夹具，在同一次写入中按流序发送 `git.status` 请求与其 `Cancel` 帧，断言返回 `cancelled`；未知 id 取消不影响连接；随后正常 `git.status`（含修改/未跟踪条目）与 `git.log` 返回有效结果；流中无迟到第二次响应，`Goodbye` 正常退出。
+  - 早期设计决策：不修改 `apps/server/src/lib.rs` 的 `discard_early`；先于 `Request` 帧的 `Cancel` 按未知 id no-op 处理，early 取消记录仅覆盖请求已在前、读取线程先于主循环注册的竞态（lib 层 `precancelled_git_query_returns_cancelled_without_running` 已覆盖），stdio 用例按流序请求后取消验证。
+
+### 37.2 测试
+
+- 集成门禁（`integration/m1-wave-6 @ fa85328`）：`cargo fmt --all -- --check` 通过；`cargo test --workspace` 通过（集成者报告 66 个测试目标、0 失败）；`scripts/check-layers.ps1` 通过；release/package 未跑。
+- 切片测试：`cobdeck` 新增 `server_events` 14 个与弹窗决策 2 个用例；`cobdeck-server` `tests/stdio.rs` 新增 2 个端到端用例，共 20 个。
+
+### 37.3 M1 尚未完成
+
+- 打包内置 Linux musl x86_64/aarch64 与 macOS x86_64/aarch64 的 `cobdeck-server` 二进制仍是外部阻塞（本机仅有 Windows GNU 目标）；真实 SSH 主机上的探测、上传权限、端到端连接与 `-Package` 打包尚未实测。
+- 桌面传输/下载续传 UI 调用方（`ServerFs::begin_download`/`resume_download`/`download_cancel`）尚未接入。
+- 回收站不可用（`Unsupported`）分支在真实主机未触发，仅单测/静态覆盖；Server 事件自动刷新未在真实窗口 + 真实 SSH 主机实机验证，仅纯逻辑与脚本化/端到端测试覆盖。
+- 传输会话仍仅在内存中；`download.finish` 范围语义待定；Git 只读查询取消在 Core 中无中断钩子（worker 仍运行到查询结束）；Git 写操作与其他 RPC 仍同步；Git 复杂写操作、push 凭据/超时/进度流、hooks/真实 LFS 进程兼容测试仍未做。
