@@ -31,9 +31,12 @@ use gpui_kit::prelude::*;
 
 mod interaction;
 mod renderer;
+mod resize;
 
 pub use interaction::*;
 pub use renderer::*;
+pub use resize::ResizePolicy;
+use resize::{ResizeCommand, ResizeState};
 
 /// Upper bound on scrollback matches; the session actor allocates the result.
 const SEARCH_MATCH_LIMIT: usize = 2000;
@@ -577,12 +580,8 @@ pub struct TerminalView {
     /// pointer moves resolve a cell on every event, so the result is cached
     /// under `(font family, font size)` instead of re-shaped per hit test.
     metrics_cache: RefCell<Option<(SharedString, f32, Pixels, Pixels)>>,
-    /// Cell grid last sent to the session actor.
-    last_size: (u16, u16),
-    /// Whether the first real pane measurement has reached the program. A
-    /// session starts at a placeholder size, so the first accurate size must
-    /// skip the PTY settle delay before the shell formats any user output.
-    initial_size_sent: bool,
+    /// Resize policy and logical grid size last sent to the session actor.
+    resize: ResizeState,
     /// Cell metrics last sent to the session actor, in device-independent
     /// pixels. Programs query them with CSI 14 t / 16 t.
     last_cell_size: (u16, u16),
@@ -798,8 +797,7 @@ impl TerminalView {
             style: TerminalStyle::process_default(),
             timestamps_visible: false,
             metrics_cache: RefCell::new(None),
-            last_size: (0, 0),
-            initial_size_sent: false,
+            resize: ResizeState::default(),
             last_cell_size: (0, 0),
             bell_until: None,
             exit: None,
@@ -935,7 +933,7 @@ impl TerminalView {
             .painted_bounds
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        self.last_size = (0, 0);
+        self.resize.metrics_changed();
     }
 
     fn timestamp_width(&self, cell_width: Pixels) -> Pixels {
@@ -993,19 +991,66 @@ impl TerminalView {
         ) {
             return;
         }
-        if self.last_size != (cols, rows) {
-            self.last_size = (cols, rows);
-            // Ordered command: the actor applies this after draining output
-            // that arrived before the resize.
-            if self.initial_size_sent {
-                self.session.resize(cols, rows);
-            } else {
-                self.initial_size_sent = true;
-                self.session.resize_initial(cols, rows);
-            }
+        // Under `ResizePolicy::Manual` (projection sessions) pane bounds only
+        // change the display viewport; the authoritative grid stays put until
+        // an explicit `resize_session`.
+        if let Some(command) = self.resize.auto_resize(cols, rows) {
+            self.send_resize(command);
             // Reflow moved the prompt; the grid anchor no longer names it.
             self.input.clear_anchor();
         }
+    }
+
+    /// Hand one ordered grid-resize command to the session actor, which
+    /// applies it after draining output that arrived before the resize.
+    fn send_resize(&self, command: ResizeCommand) {
+        match command {
+            ResizeCommand::Initial { cols, rows } => self.session.resize_initial(cols, rows),
+            ResizeCommand::Resize { cols, rows } => self.session.resize(cols, rows),
+        }
+    }
+
+    /// How pane measurements currently map to the session's logical grid.
+    pub fn resize_policy(&self) -> ResizePolicy {
+        self.resize.policy()
+    }
+
+    /// Switch between automatic pane sizing and explicit-only resizing.
+    ///
+    /// Projection sessions (`ResizePolicy::Manual`) must not resize their
+    /// authoritative grid from client pane bounds; switching back to `Auto`
+    /// forces the next paint to re-sync the grid with the pane.
+    pub fn set_resize_policy(&mut self, policy: ResizePolicy, cx: &mut Context<Self>) {
+        if self.resize.policy() == policy {
+            return;
+        }
+        self.resize.set_policy(policy);
+        *self
+            .painted_bounds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        cx.notify();
+    }
+
+    /// Explicitly change the session's logical grid size.
+    ///
+    /// This is the only path that changes geometry under
+    /// [`ResizePolicy::Manual`]. Repeating the current size is a no-op so the
+    /// final size is sent once, and the request is logged as a deliberate
+    /// operation. Returns whether a resize command was issued.
+    pub fn resize_session(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) -> bool {
+        let Some(command) = self.resize.explicit_resize(cols, rows) else {
+            return false;
+        };
+        log::info!(
+            "explicit resize_session: session={} cols={cols} rows={rows} policy={:?}",
+            self.session.id(),
+            self.resize.policy(),
+        );
+        self.send_resize(command);
+        self.input.clear_anchor();
+        cx.notify();
+        true
     }
 
     /// Whether this pane owns the keyboard. The terminal search box is a real
@@ -1051,8 +1096,9 @@ impl TerminalView {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
             // Belt and braces: `apply_bounds` compares against these, so the
-            // next paint always re-issues the resize.
-            self.last_size = (0, 0);
+            // next paint always re-issues the resize under `Auto`; under
+            // `Manual` the logical size stays intact.
+            self.resize.metrics_changed();
         }
         if change.interaction
             && self.style.selection_action == TerminalSelectionAction::CopyAndClear
