@@ -235,12 +235,12 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ## 10. 下一步与当前待办
 
-> 2026-12-20 第二十五阶段后更新。M0 与 M1 已收口（M1 共二十四个阶段），M2 第一波 T22–T25 已合入（§38）；具体落地记录见 §11–§38，各阶段限制见对应 `x.3` 小节。M1 按 §7 验收口径收口：工作区文件树/事件/文件操作、搜索与传输协议/ServerFs、gix 监控与 Git 状态/diff/写操作、桌面 GIT 面板与 diff 走 Server、必要系统 Git fallback 均已实现并测试。M2 第一波交付 `session.*`/`terminal.*` 协议契约与帧快照/增量纯模型、`cob-session` 投影句柄、`apps/server --daemon/--attach` 本地私有 IPC 持久传输与 `cob-server-core::SessionHost` 本地 PTY 会话注册表；会话 RPC/事件推送与桌面投影接入尚未接线。桌面下载续传 UI **不属于 M1 验收口径**，列为后续可选增强。当前待办按优先级排列：
+> 2026-12-20 第二十六阶段后更新。M0 与 M1 已收口（M1 共二十四个阶段），M2 第一、二波 T22–T25、T28–T31 已合入（§38、§39）；具体落地记录见 §11–§39，各阶段限制见对应 `x.3` 小节。M1 按 §7 验收口径收口：工作区文件树/事件/文件操作、搜索与传输协议/ServerFs、gix 监控与 Git 状态/diff/写操作、桌面 GIT 面板与 diff 走 Server、必要系统 Git fallback 均已实现并测试。M2 第一波交付协议契约/帧模型/投影句柄/持久 daemon 传输/`SessionHost`；第二波交付服务端会话权威 RPC 与推送、客户端会话 API 与 `AttachedSession`、`cob-term-gpui` 手工 resize 策略与显式 resize、bootstrap `--attach` 持久启动。桌面端尚未接入 ServerSession 投影；`AttachedSession` 尚未消费 `terminal.snapshot` 推送（维度变化/队列溢出后需 re-attach，下一波优先补齐）。桌面下载续传 UI **不属于 M1 验收口径**，列为后续可选增强。当前待办按优先级排列：
 
 1. **M2 终端与会话（下一波优先）**
-   - 已合入基础（§38）：`cob-server-protocol::session`（`session.*`/`terminal.*` 常量、DTO、capability 协商、帧/增量/调色板/事件 wire 转换）、`cob-term-core::projection`（`FrameData`/`FrameDelta` 差分与应用校验）、`cob-session::spawn_projection` 投影会话句柄、`apps/server` `--daemon`/`--attach` 持久 IPC 传输与 `cob-server-core::SessionHost` 本地会话注册表。
-   - 尚未接线：`apps/server` 的 `session.*`/`terminal.*` RPC 与 `terminal.delta`/`session.event` 推送、按 `seq` 的增量保留/ack 裁剪与 attach 快照/恢复决策；`cob-server-client` 会话客户端 API；桌面端 ServerSession 适配与 `terminal_pane.rs` 切换到服务端会话、投影渲染、显式 resize/固定几何显示变换与断线恢复端到端验收。
-   - 未验证/外部阻塞：Windows `--daemon`/`--attach` 已本机测试，Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产仍由外部构建/CI 提供。
+   - 已合入（§38–§39）：`cob-server-protocol::session`（含 `TerminalSnapshotEnvelope`/`TOPIC_TERMINAL_SNAPSHOT`）、`cob-term-core::projection`、`cob-session::spawn_projection`、`apps/server` 的 `--daemon`/`--attach` 与 `session.*`/`terminal.*` RPC/推送、`cob-server-core::SessionHost` 权威帧/seq/generation/增量保留/ack/推送流、`cob-server-client` typed 会话 API 与 `AttachedSession`（快照/续传增量回放、seq/generation 校验、事件）、`cob-term-gpui` `ResizePolicy::{Auto,Manual}` 与 `TerminalView::resize_session`、`cob-server-bootstrap` 启动命令切 `--attach`。
+   - 下一波优先：① 补齐 `AttachedSession` 消费 `terminal.snapshot` 推送（维度变化/推送队列丢包后重同步，避免以 sequence gap 报错要求 re-attach）；② 桌面端 ServerSession 适配与 `terminal_pane.rs` 切换到服务端投影会话（`AttachedSession` ↔ `ProjectionPeer`/`SessionHandle`、attach 快照+resume、ack、输入/调色板命令转发、`session.event`、显式 resize/固定几何策略与断线重连）；③ 桌面关闭/重启/断网不影响远端会话与 Agent 的端到端验收（编号 token 测试等）。
+   - 未验证/外部阻塞：Windows `--daemon`/`--attach` 已本机测试，Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产仍由外部构建/CI 提供；daemon 重启恢复/长期会话持久化不在当前波次。
 2. **桌面端接入 server（M1 已完成，保留部署阻塞）**
    - `Backend` 已有 `Server(ServerFs)` 变体并委托文件读写、搜索、事件与分块传输、Git 读写（§34）；`diff_pane.rs` 与 `app.rs` GIT 面板已接入 `ServerFs` 查询/写操作（§35）；远程窗口连接已按 `remote_server::connect_backend` 先探测远端目标并优先选择随包 server 二进制，探测失败或缺少对应资产时回退 SFTP（§36）；Server 工作区已接入服务端事件订阅（`files.changed`/`git.changed`/`events.lagged`，含 lag 回补、reset 全量刷新、通道关闭清理与重连重新订阅）驱动 FILES/GIT 自动刷新（§37）。
    - 打包内置各目标平台（Linux musl x86_64/aarch64、macOS x86_64/aarch64）的 `cobdeck-server` 二进制仍是外部阻塞：本机仅有 Windows GNU 目标，`build.ps1 -Package` 已能在 `apps/desktop/resources/server/<target>/cobdeck-server` 存在时复制到发行目录，但资产产物需由外部构建环境/CI 提供；真实 SSH 主机上的探测、上传权限与打包验证尚未实测。
@@ -257,9 +257,15 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
    - `diff`/`log`/`branches` 已切到 gix 主路径并保留系统 Git fallback（§31），filters/LFS pointer/submodule/异常仓库/等时间戳排序等兼容测试与差异修复已完成（§33）；后续扩展到 hooks、真实 LFS 进程与更复杂仓库布局。
    - 接入 merge/rebase/cherry-pick/abort/continue/resolve 等复杂写操作。
    - push 的凭据交互、超时与进度流建模。
-7. **后续里程碑**
+7. **Agent 控制面与多 agent 协作（新，待评估，2026-12-20 记录）**
+   - 目标：让 CobDeck 内的 agent 能自动发现并调用 CobDeck 的管理能力——自己开 tab/分屏、启动子 agent、注入输入、读取屏幕、等待子 agent 空闲/退出，实现类似 tmux 的多 agent 协作，而不依赖外部 tmux。
+   - 基础：复用现有布局树（`cob-layout` 的 tab/split/pane id）、`cob-session` 有序命令队列、`cob-term-core` 只读 `Frame` 快照和 `cob-agent` 状态探测，新增一个桌面端本地控制面（命名管道或回环 TCP + 状态目录令牌，监听放 `crate::runtime::runtime()`，命令经 `cx.update` 回主线程）；默认仅操作自身或自己创建的 pane。
+   - 建议能力：`list` / `new-pane`（`--cwd`/`--cmd`/`--title`）/ `send` / `capture`（从 `Frame` 渲染文本）/ `wait`（`--agent-idle`/`--exit`/`--pattern`）/ `kill`；创建 pane 时注入 `COBDECK_*` 发现环境变量（端点、令牌、pane id、workspace 等）。
+   - 发现渠道分三档：① `cobdeck ctl` CLI + MCP server（`cobdeck mcp`，Claude Code/Codex 等通用扩展点，最稳）；② skill/指令片段一键安装（写入各 agent 配置，让模型主动选用）；③ `tmux` 兼容 shim（PATH 前置 + `$TMUX`/`$TMUX_PANE`，翻译 `split-window`/`send-keys`/`capture-pane`/`list-panes` 等子集），用于只认 tmux 的官方多 agent 功能（如 Claude Code teammate 模式），需实测抓取上游实际调用并加回归测试。三者共用同一控制面，互不冲突。
+   - 推进顺序：控制面 + CLI（MVP）→ MCP → tmux shim → 指令/配置安装；本地桌面优先，远程 pane 的控制面复用经 `cobdeck-server` 协议扩展作为后续阶段。与 M3 相关但不由 M3 验收口径约束，暂列独立待办。
+8. **后续里程碑**
    - M1 已于 2026-12-20 第二十四阶段后按 §7 验收口径收口（§34–§37）；剩余外部阻塞为跨平台 `cobdeck-server` 二进制资产与真实 SSH 主机端到端验证；桌面下载续传 UI 作为后续可选增强，不阻塞 M1。
-   - M2 第一波 T22–T25 已合入（§38），按 §7 继续推进会话权威迁移、detach/attach、快照+增量与断线恢复；M3（Agent 状态与任务保持）依赖 M2；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。
+   - M2 第一、二波 T22–T25、T28–T31 已合入（§38、§39），按 §7 继续推进桌面投影接入、`terminal.snapshot` 重同步与断线恢复端到端；M3（Agent 状态与任务保持）依赖 M2；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。
 
 按切片推进时仍遵循“每个切片可独立测试、先协议/core 后桌面”，并同步更新对应落地记录与本待办列表。
 
@@ -1227,3 +1233,32 @@ Desktop (cobdeck)
 - 桌面关闭/重启/断网不影响远端会话与 Agent、daemon 生命周期的真实主机端到端验证未做；`--daemon`/命名管道仅在本机 Windows 测试，Unix socket 分支未验证；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制仍为外部阻塞。
 - T24 已知限制：Windows `--attach` 桥 EOF 后有 100ms 静默排空窗口，可能截断更慢的在途响应；`ERROR_PIPE_BUSY` 被视为端点缺失可能瞬时多拉起一个因 AlreadyRunning 立即退出的 daemon。
 - `SessionHost::close`/`kill` 后 `exit_code` 未由 `cob-session` 填充（既有行为），客户端需按 close/`session.event`（Exited）语义处理。
+
+## 39. M2 第二阶段落地记录（2026-12-20）
+
+范围：M2 第二波（服务端会话权威 RPC/推送、客户端会话 API 与 AttachedSession、cob-term-gpui 手动 resize 策略、远程启动切 `--attach`）；经集成分支 `integration/m2-wave-2`（提交 `34c919d`、`26cc5fd`、`5b79698`、`6804442`；基于 `develop 680cae3`）合入 `develop`。
+
+### 39.1 新增与调整
+
+- **`crates/cob-server-protocol/src/session.rs`（T28，`feat/server-session-rpc`）**：新增 `TOPIC_TERMINAL_SNAPSHOT="terminal.snapshot"` 与 `TerminalSnapshotEnvelope { session_id, generation, seq, snapshot }`，并更新模块文档说明维度变化用快照推送而非增量；新增协议测试。
+- **`crates/cob-server-core/src/sessions.rs` / `Cargo.toml` / `lib.rs`（T28）**：`SessionHost` 升级为会话权威：`DELTA_RETENTION_LIMIT`/`SESSION_PUSH_QUEUE_LIMIT`（默认 256，支持 `with_delta_retention_limit`/`with_push_queue_limit`）、`SessionPushKind::{Delta,Snapshot,Event}`、`SessionPush`/`SessionPushDrain`/`SessionStream`；监视线程消费帧与 `SessionEvent`，维护 generation/seq、`FrameDelta::diff` 增量、保留窗口与 ack 裁剪；维度变化/新 generation 推送新快照，元数据/生命周期事件映射 `SessionEventDto`；提供 `create_session/list_sessions/session_info/attach/snapshot/try_snapshot/ack/input/resize/set_palette/session_stream/session_stream_with_wake`（保留 T25 的 `create/list/get/close/len/is_empty`），队列满时在 `SessionPushDrain.lagged` 回报并按需重同步；测试保留原 6 个并新增帧序列/generation/resize 快照、resume 与 ack 裁窗、元数据变化、推送流及队列溢出告警等用例。
+- **`apps/server/src/lib.rs` / `tests/session.rs`（T28）**：`ServerConfig` 能力加入 `session`/`terminal`，`Hello` 用 `negotiate_capabilities` 协商；`Connection` 维护 `attached_sessions` 与 `SessionStream`，接通 `session.create/list/attach/detach/close/input/resize/ack/set_palette` 与 `terminal.snapshot` RPC，`poll_session_pushes` 写出 `terminal.delta`/`terminal.snapshot`/`session.event`，缺号/队列滞后通过新快照重同步（`resync_session`）；新增 stdio 端到端 `stdio_session_rpcs_and_delta_push` 与 lib 内 RPC、resize 快照生成、跨连接事件、连接断开后会话存活可重 attach、推送缺号重同步、非法参数/不存在会话等用例。
+- **`crates/cob-session/src/shell.rs`（T28 附带修复，超出原任务书清单）**：Windows 默认 shell 解析跳过 WindowsApps 下的 App Execution Aliases（reparse point），并在 `SessionConfig.label` 非空时保留配置 label；用于让服务端本地会话在 Windows 能正常 spawn 并保持会话标签。
+- **`crates/cob-server-client/src/session.rs`（新增）/ `lib.rs` / `Cargo.toml` / `Cargo.lock`（T29，`feat/client-session-api`）**：新增 `Client` typed 方法（`session_create/list/attach/detach/close/input/resize/ack/set_palette`、`terminal_snapshot`）与 `attach_session`；新增 `AttachedSession`（基于 attach snapshot/resume deltas 重建 mirror `Frame`，校验 session_id、generation、严格递增 seq，按序应用 `FrameDelta`，产出 `SessionUpdate::{Delta{seq}, Event(SessionEventDto)}`，连接关闭时结束接收、事件接收器关闭）；`lib.rs` 新增脚本化测试覆盖 RPC 参数/解码、snapshot/resume 回放、非法 attach 结果、sequence gap、generation 变化、畸形 payload、连接关闭与 Send。**已知缺口**：`AttachedSession` 尚未消费 `TOPIC_TERMINAL_SNAPSHOT` 推送，服务端维度变化或队列溢出重同步会触发 sequence gap 错误，需要后续任务补齐。
+- **`crates/cob-term-gpui/src/resize.rs`（新增）/ `lib.rs`（T30，`feat/terminal-projection-resize`）**：新增 `ResizePolicy::{Auto,Manual}` 与纯逻辑 `ResizeState`（`auto_resize`/`explicit_resize`/`set_policy`/`metrics_changed`）；`TerminalView` 增加 `resize_policy`/`set_resize_policy`/`resize_session`，`Auto` 保持既有 pane 跟随行为，`Manual` 下 `apply_bounds` 不再发送 `resize`/`resize_initial`、不改已发送逻辑尺寸、不清空输入行 anchor；`resize_session` 显式发送有序 resize 并清 anchor；新增 5 个纯逻辑测试（Auto/Manual、幂等、metrics 变化、切回 Auto 重同步）。
+- **`crates/cob-server-bootstrap/src/lib.rs`（T31，`feat/bootstrap-persistent-attach`）**：`launch_stdio_command` 从 `--stdio` 改为 `--attach`，SSH exec stdio 桥接持久 daemon；更新注释与命令构建测试（断言 `--attach` 且不含 `--stdio`），保留路径 shell_quote。
+
+### 39.2 测试
+
+- 集成门禁（`integration/m2-wave-2 @ 6804442`，基于 `develop 680cae3`）：`cargo fmt --all -- --check` 通过；`cargo test --workspace` 通过；`scripts/check-layers.ps1` 通过；release/package 未跑。
+- 切片测试：T28 在 protocol/core/server lib 与 `apps/server/tests/session.rs` 增加会话协议/权威/推送/RPC 端到端用例；T29 新增 9 个 client 脚本化测试；T30 新增 5 个 resize 策略测试；T31 更新命令构建断言。报告未给出精确 passed 计数。
+- 清理：集成后按 `cob-worktree-cleanup` 以 `reference=integration/m2-wave-2` 清理 T22/T23/T25/T26/T27/T28/T29/T30/T31 与旧 I6/I7，保留 I8（受保护）、T24（分支未合入）与 reports 目录；保留本地分支；D: 剩余约 227G。
+- 流程备注：本波 worker/integrator 的 `.claude` 技能更新尚未提交到基线，导致 T28/T29 未按新约定写 `.done`、自动监控失效；已在本阶段后提交技能更新，下一波 worktree 将继承。
+
+### 39.3 M2 尚未完成
+
+- `AttachedSession` 未处理 `terminal.snapshot` 推送：服务端在维度变化/推送队列丢包时发送快照，客户端当前会报 sequence gap 并要求 re-attach；下一波需补上快照重同步（重置 mirror frame/generation/seq）与测试。
+- 桌面端尚未接入 ServerSession 投影：`terminal_pane.rs` 仍走本地 `spawn_local`/SSH `open_shell`，未使用 `AttachedSession`/`spawn_projection`/`ProjectionPeer`；远程 attach/detach、重连快照+resume、ack、输入/调色板命令转发、显式 resize 与固定几何策略、`session.event`（Exited/Clipboard/Bell/Meta）及编号 token 端到端验收未做。
+- 桌面关闭/重启/断网不影响远端会话与 Agent 的真实主机端到端验证未做；`--attach`/daemon 已在本机 Windows 测试，Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产为外部阻塞。
+- 与任务书清单/API 的已知偏差：T28 额外修改 `crates/cob-session/src/shell.rs`；T29 新增 `cob-server-client/Cargo.toml` 依赖 `cob-term-core`；T30 使用 `ResizePolicy`（而非任务书的 `SessionResizePolicy`）并把 `resize_session` 返回 `bool`（零尺寸忽略而非 clamp），新模块为 `resize.rs`；后续桌面接入需按实际 API 调用。
+- 历史 T24 遗留 worktree 保留（branch 未判定合入），待后续确认/清理。
