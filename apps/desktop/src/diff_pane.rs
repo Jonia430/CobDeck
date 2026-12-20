@@ -44,6 +44,8 @@ use crate::backend::Backend;
 use crate::i18n::{tr, tr_args};
 use crate::prefs::{self, DiffViewMode, Prefs};
 use crate::runtime;
+use crate::server_backend::ServerFs;
+use crate::server_git::commit_detail_from_protocol;
 
 const REMOTE_DIFF_LIMIT: usize = 2 * 1024 * 1024;
 const REMOTE_GIT_STATUS_LIMIT: usize = 64 * 1024;
@@ -512,7 +514,7 @@ impl DiffPane {
                     })
                     .detach();
             }
-            Backend::Remote(_) | Backend::Server(_) => {
+            Backend::Remote(_) => {
                 let backend = self.backend.clone();
                 runtime::runtime().spawn(async move {
                     let result = if let Some(revision) = commit {
@@ -523,6 +525,24 @@ impl DiffPane {
                                 .await
                                 .map(diff_document),
                             None => load_remote_diff(backend, path, orig_path, staged).await,
+                        }
+                    };
+                    let _ = tx.send(result).await;
+                });
+            }
+            Backend::Server(fs) => {
+                let fs = fs.clone();
+                runtime::runtime().spawn(async move {
+                    let result = if let Some(revision) = commit {
+                        load_server_commit(&fs, &revision).await
+                    } else {
+                        match comparison_left {
+                            Some(left) => load_server_comparison(&fs, &left, &path)
+                                .await
+                                .map(diff_document),
+                            None => {
+                                load_server_diff(&fs, &path, orig_path.as_deref(), staged).await
+                            }
                         }
                     };
                     let _ = tx.send(result).await;
@@ -1143,6 +1163,68 @@ async fn load_remote_comparison(
     )))
 }
 
+async fn load_server_diff(
+    fs: &ServerFs,
+    path: &str,
+    orig_path: Option<&str>,
+    staged: bool,
+) -> Result<DiffDocument, String> {
+    let diff = fs
+        .git_diff(path, orig_path, staged)
+        .resolve()
+        .await
+        .map_err(|error| error.to_string())?;
+    if diff.truncated {
+        return Ok(DiffDocument::Truncated);
+    }
+    if diff.binary {
+        return Ok(DiffDocument::Binary);
+    }
+    if diff.text.is_empty() {
+        return Ok(DiffDocument::Empty);
+    }
+    Ok(remote_patch_document(diff.text.as_bytes(), false))
+}
+
+async fn load_server_commit(fs: &ServerFs, revision: &str) -> Result<DiffDocument, String> {
+    let result = fs
+        .git_show(revision)
+        .resolve()
+        .await
+        .map_err(|error| error.to_string())?;
+    if result.truncated {
+        return Ok(DiffDocument::Truncated);
+    }
+    Ok(commit_document(commit_detail_from_protocol(result)))
+}
+
+async fn read_server_comparison_file(
+    fs: &ServerFs,
+    path: &str,
+) -> Result<(Option<Vec<u8>>, bool), String> {
+    match fs.read_bytes(path).resolve().await {
+        Ok(file) => Ok((Some(file.bytes), false)),
+        Err(FsError::TooLarge(_)) => Ok((None, true)),
+        Err(error) => Err(comparison_read_error(path, error)),
+    }
+}
+
+async fn load_server_comparison(
+    fs: &ServerFs,
+    left_path: &str,
+    right_path: &str,
+) -> Result<Option<FileDiff>, String> {
+    let (left, left_truncated) = read_server_comparison_file(fs, left_path).await?;
+    let (right, right_truncated) = read_server_comparison_file(fs, right_path).await?;
+    Ok(Some(FileDiff::compare(
+        right_path,
+        left_path,
+        left.as_deref(),
+        right.as_deref(),
+        left_truncated || right_truncated,
+    )))
+}
+
 fn remote_git_shell(command: &GitCommand) -> String {
     // A diff click must never wait on a pager, credential prompt or a promisor
     // lazy fetch; failures should return promptly with Git's own error text.
@@ -1541,6 +1623,133 @@ mod tests {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{ElementId, Modifiers, TestAppContext, VisualTestContext, point};
 
+    use std::sync::{Arc, Mutex};
+
+    use cob_server_client::{Client, ClientIdentity};
+    use cob_server_protocol::{
+        ClientMessage, ErrorCode, FileBytes as ProtocolFileBytes, FilePathParams, GitDiffParams,
+        GitDiffResult, GitShowParams, GitShowResult, METHOD_FILES_READ_BYTES, METHOD_GIT_DIFF,
+        METHOD_GIT_SHOW, METHOD_WORKSPACE_OPEN, PROTOCOL_VERSION, PlatformInfo, ProtocolError,
+        ServerMessage, WorkspaceInfo, decode, encode, encode_file_bytes,
+    };
+    use serde_json::Value;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
+    use tokio::task::JoinHandle;
+
+    type ScriptReply = Result<Value, ProtocolError>;
+    type RequestLog = Arc<Mutex<Vec<(String, Value)>>>;
+
+    async fn read_wire<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Option<Vec<u8>> {
+        let mut frame = Vec::new();
+        let read = reader.read_until(b'\n', &mut frame).await.unwrap();
+        if read == 0 {
+            return None;
+        }
+        if frame.last() == Some(&b'\n') {
+            frame.pop();
+        }
+        if frame.last() == Some(&b'\r') {
+            frame.pop();
+        }
+        Some(frame)
+    }
+
+    async fn send_wire<W: AsyncWriteExt + Unpin>(writer: &mut W, message: &ServerMessage) {
+        let mut bytes = encode(message).unwrap();
+        bytes.push(b'\n');
+        writer.write_all(&bytes).await.unwrap();
+        writer.flush().await.unwrap();
+    }
+
+    async fn scripted_server(
+        stream: DuplexStream,
+        requests: RequestLog,
+        handler: Arc<dyn Fn(&str, Value) -> ScriptReply + Send + Sync>,
+    ) {
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+        let hello = read_wire(&mut reader).await.expect("hello frame");
+        match decode::<ClientMessage>(&hello).unwrap() {
+            ClientMessage::Hello {
+                protocol_version, ..
+            } => assert_eq!(protocol_version, PROTOCOL_VERSION),
+            other => panic!("expected Hello, got {other:?}"),
+        }
+        send_wire(
+            &mut write_half,
+            &ServerMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                server_version: "0.2.4".into(),
+                platform: PlatformInfo::current(),
+                capabilities: vec!["files".into(), "workspace".into(), "git".into()],
+                heartbeat_interval_ms: 15_000,
+            },
+        )
+        .await;
+        while let Some(frame) = read_wire(&mut reader).await {
+            match decode::<ClientMessage>(&frame).unwrap() {
+                ClientMessage::Request { id, method, params } => {
+                    requests
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), params.clone()));
+                    let result = if method == METHOD_WORKSPACE_OPEN {
+                        Ok(serde_json::to_value(WorkspaceInfo {
+                            id: "ws-7".into(),
+                            root: "/srv/project".into(),
+                            name: "project".into(),
+                            generation: 4,
+                        })
+                        .unwrap())
+                    } else {
+                        handler(&method, params)
+                    };
+                    let reply = match result {
+                        Ok(result) => ServerMessage::response_ok(id, result),
+                        Err(error) => ServerMessage::response_err(id, error),
+                    };
+                    send_wire(&mut write_half, &reply).await;
+                }
+                ClientMessage::Ping { id } => {
+                    send_wire(&mut write_half, &ServerMessage::Pong { id }).await;
+                }
+                ClientMessage::Pong { .. } | ClientMessage::Cancel { .. } => {}
+                ClientMessage::Goodbye => break,
+                ClientMessage::Hello { .. } => panic!("duplicate hello"),
+            }
+        }
+    }
+
+    async fn open_server_fs(
+        handler: impl Fn(&str, Value) -> ScriptReply + Send + Sync + 'static,
+    ) -> (ServerFs, RequestLog, JoinHandle<()>) {
+        let (client_side, server_side) = duplex(256 * 1024);
+        let requests: RequestLog = Arc::new(Mutex::new(Vec::new()));
+        let server = tokio::spawn(scripted_server(
+            server_side,
+            requests.clone(),
+            Arc::new(handler),
+        ));
+        let (client, welcome) = Client::connect(client_side, ClientIdentity::default())
+            .await
+            .unwrap();
+        assert_eq!(welcome.protocol_version, PROTOCOL_VERSION);
+        let fs = ServerFs::open(Arc::new(client), "/srv/project")
+            .await
+            .unwrap();
+        (fs, requests, server)
+    }
+
+    fn recorded_params(requests: &RequestLog, method: &str) -> Vec<Value> {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == method)
+            .map(|(_, params)| params.clone())
+            .collect()
+    }
+
     struct DiffPaneHarness {
         pane: Entity<DiffPane>,
     }
@@ -1886,5 +2095,291 @@ mod tests {
         );
         let empty = commit_document(load_local_commit(root.path(), "HEAD").unwrap());
         assert!(matches!(empty, DiffDocument::Commit { patch, .. } if patch.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn server_diff_documents_map_empty_text_binary_and_truncated() {
+        const PATCH: &str =
+            "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n";
+        let (fs, requests, _server) = open_server_fs(|method, params| {
+            assert_eq!(method, METHOD_GIT_DIFF);
+            let params: GitDiffParams = serde_json::from_value(params).unwrap();
+            let result = match params.path.as_str() {
+                "empty.txt" => GitDiffResult {
+                    workspace_id: params.workspace_id,
+                    generation: 4,
+                    path: params.path,
+                    staged: params.staged,
+                    text: String::new(),
+                    binary: false,
+                    truncated: false,
+                },
+                "text.txt" | "renamed.txt" => GitDiffResult {
+                    workspace_id: params.workspace_id,
+                    generation: 4,
+                    path: params.path,
+                    staged: params.staged,
+                    text: PATCH.into(),
+                    binary: false,
+                    truncated: false,
+                },
+                "binary.bin" => GitDiffResult {
+                    workspace_id: params.workspace_id,
+                    generation: 4,
+                    path: params.path,
+                    staged: params.staged,
+                    text: "Binary files a/binary.bin and b/binary.bin differ\n".into(),
+                    binary: true,
+                    truncated: false,
+                },
+                "truncated.txt" => GitDiffResult {
+                    workspace_id: params.workspace_id,
+                    generation: 4,
+                    path: params.path,
+                    staged: params.staged,
+                    text: PATCH.into(),
+                    binary: true,
+                    truncated: true,
+                },
+                other => {
+                    return Err(ProtocolError::new(
+                        ErrorCode::NotFound,
+                        format!("not found: {other}"),
+                    ));
+                }
+            };
+            Ok(serde_json::to_value(result).unwrap())
+        })
+        .await;
+
+        assert_eq!(
+            load_server_diff(&fs, "empty.txt", None, false)
+                .await
+                .unwrap(),
+            DiffDocument::Empty
+        );
+        assert_eq!(
+            load_server_diff(&fs, "text.txt", None, true).await.unwrap(),
+            DiffDocument::Patch(PATCH.to_string())
+        );
+        assert_eq!(
+            load_server_diff(&fs, "binary.bin", None, false)
+                .await
+                .unwrap(),
+            DiffDocument::Binary
+        );
+        assert_eq!(
+            load_server_diff(&fs, "truncated.txt", None, false)
+                .await
+                .unwrap(),
+            DiffDocument::Truncated
+        );
+        assert_eq!(
+            load_server_diff(&fs, "renamed.txt", Some("old.txt"), false)
+                .await
+                .unwrap(),
+            DiffDocument::Patch(PATCH.to_string())
+        );
+        assert_eq!(
+            load_server_diff(&fs, "missing.txt", None, false)
+                .await
+                .unwrap_err(),
+            "not found: missing.txt"
+        );
+
+        let params: Vec<GitDiffParams> = recorded_params(&requests, METHOD_GIT_DIFF)
+            .into_iter()
+            .map(|params| serde_json::from_value(params).unwrap())
+            .collect();
+        assert_eq!(params.len(), 6);
+        assert_eq!(params[0].workspace_id, "ws-7");
+        assert_eq!(params[1].path, "text.txt");
+        assert!(params[1].staged);
+        assert_eq!(params[1].orig_path, None);
+        assert_eq!(params[4].path, "renamed.txt");
+        assert_eq!(params[4].orig_path.as_deref(), Some("old.txt"));
+        assert!(!params[4].staged);
+    }
+
+    #[tokio::test]
+    async fn server_commit_documents_pass_metadata_and_report_truncation() {
+        let (fs, requests, _server) = open_server_fs(|method, params| {
+            assert_eq!(method, METHOD_GIT_SHOW);
+            let params: GitShowParams = serde_json::from_value(params).unwrap();
+            let result = match params.revision.as_str() {
+                "HEAD~1" => GitShowResult {
+                    workspace_id: params.workspace_id,
+                    generation: 4,
+                    hash: "abc1234".into(),
+                    author: "Ada <ada@example.com>".into(),
+                    date: "2026-12-19T10:00:00+08:00".into(),
+                    message: "subject\n\nbody line".into(),
+                    patch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n"
+                        .into(),
+                    truncated: false,
+                },
+                "big" => GitShowResult {
+                    workspace_id: params.workspace_id,
+                    generation: 4,
+                    hash: "abc1234".into(),
+                    author: "Ada <ada@example.com>".into(),
+                    date: "2026-12-19T10:00:00+08:00".into(),
+                    message: "big commit".into(),
+                    patch: "diff --git a/big b/big\n".into(),
+                    truncated: true,
+                },
+                other => {
+                    return Err(ProtocolError::new(
+                        ErrorCode::NotFound,
+                        format!("not found: {other}"),
+                    ));
+                }
+            };
+            Ok(serde_json::to_value(result).unwrap())
+        })
+        .await;
+
+        let document = load_server_commit(&fs, "HEAD~1").await.unwrap();
+        let DiffDocument::Commit { header, patch } = &document else {
+            panic!("expected commit document");
+        };
+        assert_eq!(header.hash, "abc1234");
+        assert_eq!(header.author, "Ada <ada@example.com>");
+        assert_eq!(header.date, "2026-12-19T10:00:00+08:00");
+        assert_eq!(header.message, "subject\n\nbody line");
+        assert!(patch.contains("@@ -1 +1 @@"), "{patch}");
+        assert_eq!(
+            load_server_commit(&fs, "big").await.unwrap(),
+            DiffDocument::Truncated
+        );
+        assert_eq!(
+            load_server_commit(&fs, "missing").await.unwrap_err(),
+            "not found: missing"
+        );
+
+        let params: Vec<GitShowParams> = recorded_params(&requests, METHOD_GIT_SHOW)
+            .into_iter()
+            .map(|params| serde_json::from_value(params).unwrap())
+            .collect();
+        assert_eq!(params.len(), 3);
+        assert_eq!(params[0].workspace_id, "ws-7");
+        assert_eq!(params[0].revision, "HEAD~1");
+        assert_eq!(params[1].revision, "big");
+        assert_eq!(params[2].revision, "missing");
+    }
+
+    #[tokio::test]
+    async fn server_comparison_reads_bytes_and_maps_too_large_and_errors() {
+        let (fs, requests, _server) = open_server_fs(|_method, params| {
+            let params: FilePathParams = serde_json::from_value(params).unwrap();
+            match params.path.as_str() {
+                "left.rs" => Ok(serde_json::to_value(ProtocolFileBytes {
+                    workspace_id: params.workspace_id,
+                    path: params.path,
+                    etag: "etag-left".into(),
+                    mtime: 1,
+                    size: 5,
+                    data: encode_file_bytes(b"left\n"),
+                })
+                .unwrap()),
+                "right.rs" => Ok(serde_json::to_value(ProtocolFileBytes {
+                    workspace_id: params.workspace_id,
+                    path: params.path,
+                    etag: "etag-right".into(),
+                    mtime: 2,
+                    size: 6,
+                    data: encode_file_bytes(b"right\n"),
+                })
+                .unwrap()),
+                "big.bin" => Err(ProtocolError::new(
+                    ErrorCode::TooLarge,
+                    "file exceeds the 8388608-byte inline limit: big.bin",
+                )),
+                other => Err(ProtocolError::new(
+                    ErrorCode::NotFound,
+                    format!("not found: {other}"),
+                )),
+            }
+        })
+        .await;
+
+        let diff = load_server_comparison(&fs, "left.rs", "right.rs")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(diff.is_comparison);
+        assert_eq!(diff.old_path, "left.rs");
+        assert_eq!(diff.path, "right.rs");
+        let patch = cob_git::unified_patch(&diff).unwrap();
+        assert!(
+            patch.starts_with("--- a/left.rs\n+++ b/right.rs\n"),
+            "{patch}"
+        );
+        assert_eq!(diff_document(Some(diff)), DiffDocument::Patch(patch));
+
+        let left_too_large = load_server_comparison(&fs, "big.bin", "right.rs")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(left_too_large.truncated);
+        assert_eq!(diff_document(Some(left_too_large)), DiffDocument::Truncated);
+
+        let right_too_large = load_server_comparison(&fs, "left.rs", "big.bin")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(right_too_large.truncated);
+
+        let error = load_server_comparison(&fs, "missing.rs", "right.rs")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            comparison_read_error("missing.rs", FsError::NotFound("missing.rs".into()))
+        );
+
+        let params: Vec<FilePathParams> = recorded_params(&requests, METHOD_FILES_READ_BYTES)
+            .into_iter()
+            .map(|params| serde_json::from_value(params).unwrap())
+            .collect();
+        let paths: Vec<&str> = params.iter().map(|params| params.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "left.rs",
+                "right.rs",
+                "big.bin",
+                "right.rs",
+                "left.rs",
+                "big.bin",
+                "missing.rs",
+            ]
+        );
+        assert!(params.iter().all(|params| params.workspace_id == "ws-7"));
+    }
+
+    #[tokio::test]
+    async fn remote_loaders_still_require_an_sftp_backend() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = Backend::local(root.path()).unwrap();
+        let expected = tr("远程 diff 缺少 SFTP 后端").to_string();
+        assert_eq!(
+            load_remote_diff(backend.clone(), "a.txt".into(), None, false)
+                .await
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            load_remote_comparison(backend.clone(), "a.txt".into(), "b.txt".into())
+                .await
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            load_remote_commit(backend, "HEAD".into())
+                .await
+                .unwrap_err(),
+            expected
+        );
     }
 }
