@@ -1,10 +1,11 @@
 //! Typed client API for authoritative terminal sessions.
 //!
 //! Thin wrappers over the `session.*` and `terminal.snapshot` RPCs plus
-//! [`AttachedSession`], a typed consumer of the `terminal.delta` and
-//! `session.event` pushes addressed to one attached session. The mirror frame
-//! is rebuilt only from the attach snapshot (or existing frame in resume mode)
-//! and validated deltas; nothing here parses ANSI or creates a terminal.
+//! [`AttachedSession`], a typed consumer of the `terminal.snapshot`,
+//! `terminal.delta` and `session.event` pushes addressed to one attached
+//! session. The mirror frame is rebuilt only from snapshots (attach, resume
+//! base, or pushed resync), applied deltas, and never parses ANSI or creates a
+//! terminal.
 
 use cob_server_protocol::{
     ErrorCode, METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE,
@@ -14,8 +15,8 @@ use cob_server_protocol::{
     SessionCloseParams, SessionCreateParams, SessionCreateResult, SessionDetachParams,
     SessionEventDto, SessionEventEnvelope, SessionInput, SessionInputParams, SessionListResult,
     SessionResizeParams, SessionSetPaletteParams, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA,
-    TerminalDeltaEnvelope, TerminalFrameDelta, TerminalPalette, TerminalSnapshotParams,
-    TerminalSnapshotResult,
+    TOPIC_TERMINAL_SNAPSHOT, TerminalDeltaEnvelope, TerminalFrameDelta, TerminalPalette,
+    TerminalSnapshotEnvelope, TerminalSnapshotParams, TerminalSnapshotResult,
 };
 use cob_term_core::{Frame, FrameDelta};
 use serde::de::DeserializeOwned;
@@ -106,7 +107,8 @@ impl Client {
         .await
     }
 
-    /// `session.ack` RPC: acknowledge the highest applied delta sequence.
+    /// `session.ack` RPC: acknowledge the highest applied delta or snapshot
+    /// sequence.
     pub async fn session_ack(
         &self,
         session_id: &str,
@@ -267,16 +269,26 @@ pub enum SessionUpdate {
     /// A terminal delta was applied to the mirror frame. `seq` is its delta
     /// sequence number and the value to acknowledge.
     Delta { seq: u64 },
+    /// An authoritative snapshot replaced the mirror frame, for example after
+    /// a dimension change (new generation) or a push-queue drop resync.
+    /// `generation` and `seq` are the snapshot's coordinates: the mirror frame
+    /// is now the complete state at `seq`, subsequent deltas continue from
+    /// `seq + 1`, and the caller should publish the new frame and acknowledge
+    /// this `seq`.
+    Snapshot { generation: u64, seq: u64 },
     /// A session lifecycle or side-channel event.
     Event(SessionEventDto),
 }
 
 /// Typed consumer of authoritative pushes for one attached session.
 ///
-/// Pushes for other sessions, other topics, older generations and duplicate
-/// sequences are ignored. A sequence gap or a newer generation is reported as
-/// a protocol error because the mirror frame can no longer be trusted; the
-/// caller should re-attach to obtain a fresh snapshot.
+/// Pushes for other sessions, other topics, older generations, stale
+/// snapshots and duplicate sequences are ignored. A pushed snapshot from a
+/// newer generation, or from the same generation at a higher sequence,
+/// replaces the mirror frame atomically. Untrustworthy state is still a
+/// protocol error: a delta for a newer generation without a snapshot, a
+/// sequence gap, or a malformed payload cannot be applied, so the caller
+/// should re-attach to obtain a fresh snapshot.
 #[derive(Debug)]
 pub struct AttachedSession {
     receiver: mpsc::UnboundedReceiver<EventView>,
@@ -319,6 +331,26 @@ impl AttachedSession {
                 return Err(ClientError::Closed);
             };
             match event.topic.as_str() {
+                TOPIC_TERMINAL_SNAPSHOT => {
+                    let envelope: TerminalSnapshotEnvelope =
+                        decode_payload(TOPIC_TERMINAL_SNAPSHOT, &event.payload)?;
+                    if envelope.session_id != self.session_id {
+                        continue;
+                    }
+                    if envelope.generation < self.generation {
+                        continue;
+                    }
+                    if envelope.generation == self.generation && envelope.seq <= self.seq {
+                        continue;
+                    }
+                    self.frame = envelope.snapshot.into();
+                    self.generation = envelope.generation;
+                    self.seq = envelope.seq;
+                    return Ok(SessionUpdate::Snapshot {
+                        generation: envelope.generation,
+                        seq: envelope.seq,
+                    });
+                }
                 TOPIC_TERMINAL_DELTA => {
                     let envelope: TerminalDeltaEnvelope =
                         decode_payload(TOPIC_TERMINAL_DELTA, &event.payload)?;

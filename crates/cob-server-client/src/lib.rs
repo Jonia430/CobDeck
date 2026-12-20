@@ -1118,9 +1118,9 @@ mod tests {
         SessionAttachParams, SessionAttachResult, SessionCreateParams, SessionCreateResult,
         SessionDetachParams, SessionEventDto, SessionEventEnvelope, SessionInfo, SessionInput,
         SessionInputParams, SessionListResult, SessionResizeParams, SessionSetPaletteParams,
-        TOPIC_FILES_CHANGED, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA, TerminalDeltaEnvelope,
-        TerminalFrame, TerminalFrameDelta, TerminalPalette, TerminalSnapshotParams,
-        TerminalSnapshotResult,
+        TOPIC_FILES_CHANGED, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA, TOPIC_TERMINAL_SNAPSHOT,
+        TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta, TerminalPalette,
+        TerminalSnapshotEnvelope, TerminalSnapshotParams, TerminalSnapshotResult,
     };
     use cob_term_core::{CellData, Frame, FrameData, FrameDelta, Palette};
     use serde_json::json;
@@ -1202,6 +1202,19 @@ mod tests {
         async fn send_session_delta(&mut self, event_seq: u64, envelope: &TerminalDeltaEnvelope) {
             self.send_event(
                 TOPIC_TERMINAL_DELTA,
+                event_seq,
+                serde_json::to_value(envelope).unwrap(),
+            )
+            .await;
+        }
+
+        async fn send_session_snapshot(
+            &mut self,
+            event_seq: u64,
+            envelope: &TerminalSnapshotEnvelope,
+        ) {
+            self.send_event(
+                TOPIC_TERMINAL_SNAPSHOT,
                 event_seq,
                 serde_json::to_value(envelope).unwrap(),
             )
@@ -1835,6 +1848,31 @@ mod tests {
         data.into_frame()
     }
 
+    fn sized_session_frame(
+        cols: u16,
+        rows: u16,
+        cells: &[(usize, char)],
+        generation: u64,
+    ) -> Frame {
+        let mut data = FrameData {
+            cols,
+            rows,
+            cells: vec![CellData::default(); usize::from(cols) * usize::from(rows)],
+            wrapped_rows: vec![false; usize::from(rows)],
+            cursor: Default::default(),
+            display_offset: 0,
+            history_size: 0,
+            modes: Default::default(),
+            generation,
+            hyperlinks: Vec::new(),
+            row_timestamps: Vec::new(),
+        };
+        for (index, ch) in cells {
+            data.cells[*index].ch = *ch;
+        }
+        data.into_frame()
+    }
+
     fn frame_data(frame: &Frame) -> FrameData {
         FrameData::from_frame(frame)
     }
@@ -2453,6 +2491,324 @@ mod tests {
             stream.recv().await.unwrap_err(),
             "newer than attached generation",
         );
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attached_session_resyncs_mirror_on_pushed_snapshot() {
+        let initial = session_frame(&[], 1);
+        let resized = sized_session_frame(6, 2, &[(0, 'R'), (11, 'Z')], 2);
+        let after_resize = sized_session_frame(6, 2, &[(0, 'R'), (5, 'D'), (11, 'Z')], 3);
+        let delta = delta_between(&resized, &after_resize);
+        let attach = snapshot_attach_result("s-1", initial.clone(), 3, 1);
+        let snapshot = TerminalSnapshotEnvelope {
+            session_id: "s-1".into(),
+            generation: 2,
+            seq: 5,
+            snapshot: TerminalFrame::from(resized.clone()),
+        };
+        let (client, server) = scripted_client(move |mut server| {
+            let attach = attach.clone();
+            let snapshot = snapshot.clone();
+            let delta = delta.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                server.reply_ok(id, &attach).await;
+                server.send_session_snapshot(100, &snapshot).await;
+                server
+                    .send_session_delta(
+                        101,
+                        &TerminalDeltaEnvelope {
+                            session_id: "s-1".into(),
+                            generation: 2,
+                            seq: 6,
+                            delta,
+                        },
+                    )
+                    .await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let mut stream = client
+            .attach_session(
+                &SessionAttachParams {
+                    session_id: "s-1".into(),
+                    last_acked_seq: None,
+                    generation: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!((stream.generation(), stream.seq()), (1, 3));
+        assert_eq!(frame_data(stream.frame()), frame_data(&initial));
+        assert_eq!(
+            stream.recv().await.unwrap(),
+            SessionUpdate::Snapshot {
+                generation: 2,
+                seq: 5,
+            }
+        );
+        assert_eq!((stream.generation(), stream.seq()), (2, 5));
+        assert_eq!(frame_data(stream.frame()), frame_data(&resized));
+        assert_eq!(
+            stream.recv().await.unwrap(),
+            SessionUpdate::Delta { seq: 6 }
+        );
+        assert_eq!((stream.generation(), stream.seq()), (2, 6));
+        assert_eq!(frame_data(stream.frame()), frame_data(&after_resize));
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attached_session_ignores_stale_snapshots() {
+        let initial = session_frame(&[(0, 'I')], 1);
+        let after = session_frame(&[(0, 'I'), (1, 'A')], 2);
+        let delta = delta_between(&initial, &after);
+        let attach = snapshot_attach_result("s-1", initial.clone(), 3, 1);
+        let (client, server) = scripted_client(move |mut server| {
+            let attach = attach.clone();
+            let delta = delta.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                server.reply_ok(id, &attach).await;
+                for (event_seq, generation, seq, cells) in [
+                    (110, 0, 9, vec![(0, 'O')]),
+                    (111, 1, 3, vec![(0, 'S')]),
+                    (112, 1, 2, vec![(0, 'T')]),
+                ] {
+                    server
+                        .send_session_snapshot(
+                            event_seq,
+                            &TerminalSnapshotEnvelope {
+                                session_id: "s-1".into(),
+                                generation,
+                                seq,
+                                snapshot: TerminalFrame::from(session_frame(&cells, 7)),
+                            },
+                        )
+                        .await;
+                }
+                server
+                    .send_session_event(
+                        113,
+                        &SessionEventEnvelope {
+                            session_id: "s-1".into(),
+                            event: SessionEventDto::Bell,
+                        },
+                    )
+                    .await;
+                server
+                    .send_session_delta(
+                        114,
+                        &TerminalDeltaEnvelope {
+                            session_id: "s-1".into(),
+                            generation: 1,
+                            seq: 4,
+                            delta,
+                        },
+                    )
+                    .await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let mut stream = client
+            .attach_session(
+                &SessionAttachParams {
+                    session_id: "s-1".into(),
+                    last_acked_seq: None,
+                    generation: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.recv().await.unwrap(),
+            SessionUpdate::Event(SessionEventDto::Bell)
+        );
+        assert_eq!((stream.generation(), stream.seq()), (1, 3));
+        assert_eq!(frame_data(stream.frame()), frame_data(&initial));
+        assert_eq!(
+            stream.recv().await.unwrap(),
+            SessionUpdate::Delta { seq: 4 }
+        );
+        assert_eq!((stream.generation(), stream.seq()), (1, 4));
+        assert_eq!(frame_data(stream.frame()), frame_data(&after));
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attached_session_resyncs_with_same_generation_snapshot_at_higher_seq() {
+        let initial = session_frame(&[(0, 'I')], 1);
+        let resynced = session_frame(&[(0, 'I'), (1, 'R')], 2);
+        let after = session_frame(&[(0, 'I'), (1, 'R'), (2, 'A')], 3);
+        let delta = delta_between(&resynced, &after);
+        let attach = snapshot_attach_result("s-1", initial.clone(), 3, 1);
+        let snapshot = TerminalSnapshotEnvelope {
+            session_id: "s-1".into(),
+            generation: 1,
+            seq: 5,
+            snapshot: TerminalFrame::from(resynced.clone()),
+        };
+        let (client, server) = scripted_client(move |mut server| {
+            let attach = attach.clone();
+            let snapshot = snapshot.clone();
+            let delta = delta.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                server.reply_ok(id, &attach).await;
+                server.send_session_snapshot(120, &snapshot).await;
+                server
+                    .send_session_delta(
+                        121,
+                        &TerminalDeltaEnvelope {
+                            session_id: "s-1".into(),
+                            generation: 1,
+                            seq: 6,
+                            delta,
+                        },
+                    )
+                    .await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let mut stream = client
+            .attach_session(
+                &SessionAttachParams {
+                    session_id: "s-1".into(),
+                    last_acked_seq: None,
+                    generation: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.recv().await.unwrap(),
+            SessionUpdate::Snapshot {
+                generation: 1,
+                seq: 5,
+            }
+        );
+        assert_eq!((stream.generation(), stream.seq()), (1, 5));
+        assert_eq!(frame_data(stream.frame()), frame_data(&resynced));
+        assert_eq!(
+            stream.recv().await.unwrap(),
+            SessionUpdate::Delta { seq: 6 }
+        );
+        assert_eq!(frame_data(stream.frame()), frame_data(&after));
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attached_session_ignores_snapshot_for_other_session() {
+        let initial = session_frame(&[], 1);
+        let after = session_frame(&[(0, 'A')], 2);
+        let delta = delta_between(&initial, &after);
+        let attach = snapshot_attach_result("s-1", initial.clone(), 3, 1);
+        let (client, server) = scripted_client(move |mut server| {
+            let attach = attach.clone();
+            let delta = delta.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                server.reply_ok(id, &attach).await;
+                server
+                    .send_session_snapshot(
+                        130,
+                        &TerminalSnapshotEnvelope {
+                            session_id: "other".into(),
+                            generation: 5,
+                            seq: 20,
+                            snapshot: TerminalFrame::from(session_frame(&[(0, 'O')], 9)),
+                        },
+                    )
+                    .await;
+                server
+                    .send_session_delta(
+                        131,
+                        &TerminalDeltaEnvelope {
+                            session_id: "s-1".into(),
+                            generation: 1,
+                            seq: 4,
+                            delta,
+                        },
+                    )
+                    .await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let mut stream = client
+            .attach_session(
+                &SessionAttachParams {
+                    session_id: "s-1".into(),
+                    last_acked_seq: None,
+                    generation: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.recv().await.unwrap(),
+            SessionUpdate::Delta { seq: 4 }
+        );
+        assert_eq!((stream.generation(), stream.seq()), (1, 4));
+        assert_eq!(frame_data(stream.frame()), frame_data(&after));
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attached_session_reports_malformed_snapshot_payload() {
+        let attach = snapshot_attach_result("s-1", session_frame(&[], 1), 1, 5);
+        let (client, server) = scripted_client(move |mut server| {
+            let attach = attach.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_SESSION_ATTACH).await;
+                server.reply_ok(id, &attach).await;
+                server
+                    .send_event(TOPIC_TERMINAL_SNAPSHOT, 140, json!({"not": "an envelope"}))
+                    .await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let mut stream = client
+            .attach_session(
+                &SessionAttachParams {
+                    session_id: "s-1".into(),
+                    last_acked_seq: None,
+                    generation: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        match stream.recv().await.unwrap_err() {
+            ClientError::Malformed(message) => {
+                assert!(message.contains("terminal.snapshot"), "{message}");
+            }
+            other => panic!("expected malformed snapshot payload, got {other:?}"),
+        }
         client.close().await;
         server.await.unwrap();
     }
