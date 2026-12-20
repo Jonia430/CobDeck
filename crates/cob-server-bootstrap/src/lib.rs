@@ -1,7 +1,7 @@
 //! Remote bootstrap for `cobdeck-server`: detect the target platform, install
 //! the versioned binary under `~/.cobdeck/` through a temporary file and atomic
-//! rename, verify its checksum and `--info`, and build the stdio launch
-//! command.
+//! rename, verify its checksum and `--info`, and build the launch command that
+//! bridges the stdio exec stream to the persistent server daemon (`--attach`).
 //!
 //! The flow is expressed against [`ServerTransport`] so it can be tested
 //! without SSH; [`SshServerTransport`] is the real implementation on top of
@@ -313,16 +313,19 @@ pub fn info_command(binary_path: &str) -> String {
 }
 
 /// Command for `SSH exec` that attaches the protocol over stdio.
+///
+/// `--attach` bridges the exec stream to the persistent daemon, starting one
+/// detached when none is listening, so sessions outlive a client connection.
 pub fn launch_stdio_command(binary_path: &str, state_root: &str) -> String {
     format!(
-        "exec {} --stdio --state-dir {}",
+        "exec {} --attach --state-dir {}",
         shell_quote(binary_path),
         shell_quote(state_root)
     )
 }
 
 impl ServerInstall {
-    /// `SSH exec` command that starts this installed server over stdio.
+    /// `SSH exec` command that bridges this installed server's daemon to stdio.
     pub fn launch_stdio_command(&self) -> String {
         launch_stdio_command(&self.binary_path, &self.state_root)
     }
@@ -895,7 +898,11 @@ mod tests {
         );
         let launch = launch_stdio_command(&format!("{root}/cobdeck-server-v0.2.4"), &root);
         assert!(launch.starts_with("exec "));
-        assert!(launch.ends_with("--stdio --state-dir '/home/it'\\''s me/.cobdeck'"));
+        assert!(launch.ends_with("--attach --state-dir '/home/it'\\''s me/.cobdeck'"));
+        assert!(
+            !launch.contains("--stdio"),
+            "launch must use the persistent daemon"
+        );
         assert_eq!(
             quoted_words(&command),
             vec![
