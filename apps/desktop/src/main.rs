@@ -33,6 +33,7 @@ mod runtime;
 mod search_model;
 #[allow(dead_code)]
 mod server_backend;
+mod server_events;
 #[allow(dead_code)]
 mod server_git;
 mod terminal_pane;

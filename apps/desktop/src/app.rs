@@ -91,6 +91,10 @@ use crate::search_model::{
     ContentFileRow, SearchMode, SearchQueryOptions, SearchToggle, group_search_hits, hit_count,
 };
 use crate::server_backend::ServerFs;
+use crate::server_events::{
+    BackfillDecision, EventDecision, ServerEventAction, ServerEventCursor, ServerEventGuard,
+    guard_is_current, subscription_topics,
+};
 use crate::server_git::{commits_from_protocol, status_from_protocol};
 use crate::terminal_pane::{PaneEvent, TerminalPane};
 use crate::terminal_title_buttons::TerminalTitleButtonEditor;
@@ -3412,6 +3416,42 @@ fn remote_discard_commands(
 }
 
 #[cfg(test)]
+mod delete_dialog_tests {
+    use super::DeleteDialogMode;
+
+    #[test]
+    fn delete_dialog_mode_matrix_covers_local_sftp_and_server() {
+        // Local backend with a usable system trash.
+        assert_eq!(
+            DeleteDialogMode::from_capabilities(false, true),
+            DeleteDialogMode::Trash
+        );
+        // Local backend without a usable system trash.
+        assert_eq!(
+            DeleteDialogMode::from_capabilities(false, false),
+            DeleteDialogMode::LocalPermanent
+        );
+        // SFTP remote workspace: remote and no trash capability.
+        assert_eq!(
+            DeleteDialogMode::from_capabilities(true, false),
+            DeleteDialogMode::RemotePermanent
+        );
+        // Server backend: remote flag is true, but the host offers trash.
+        assert_eq!(
+            DeleteDialogMode::from_capabilities(true, true),
+            DeleteDialogMode::Trash
+        );
+    }
+
+    #[test]
+    fn only_trash_mode_offers_the_recycle_action() {
+        assert!(DeleteDialogMode::Trash.offers_trash());
+        assert!(!DeleteDialogMode::RemotePermanent.offers_trash());
+        assert!(!DeleteDialogMode::LocalPermanent.offers_trash());
+    }
+}
+
+#[cfg(test)]
 mod git_discard_tests {
     use super::{GitFileRow, expand_git_section_paths, remote_discard_commands};
 
@@ -6123,6 +6163,7 @@ impl DeckApp {
             self.save_workspaces();
         }
         self.cancel_search();
+        self.stop_server_events();
         let terminals: Vec<Entity<TerminalPane>> = self
             .spaces
             .values()
@@ -6170,6 +6211,35 @@ struct PendingDeferredActivation {
 }
 
 type UpdateChannelSelect = SelectState<SearchableVec<&'static str>>;
+
+/// How the delete confirmation presents the operation for a workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeleteDialogMode {
+    /// The backend can move entries to its system trash.
+    Trash,
+    /// SFTP remote workspace: no trash, permanent delete only.
+    RemotePermanent,
+    /// Local workspace without a usable system trash.
+    LocalPermanent,
+}
+
+impl DeleteDialogMode {
+    /// Choose by capability, not just by whether the workspace is remote: a
+    /// `Server` backend is remote but offers the host's trash.
+    fn from_capabilities(remote: bool, can_recycle: bool) -> Self {
+        if can_recycle {
+            Self::Trash
+        } else if remote {
+            Self::RemotePermanent
+        } else {
+            Self::LocalPermanent
+        }
+    }
+
+    fn offers_trash(self) -> bool {
+        matches!(self, Self::Trash)
+    }
+}
 
 pub struct DeckApp {
     workspaces: WorkspaceSet,
@@ -6238,6 +6308,11 @@ pub struct DeckApp {
     files_watcher_workspace: Option<String>,
     /// Wakes the watcher thread immediately when its workspace is left.
     files_watcher_stop: Option<std::sync::mpsc::Sender<WatchMessage>>,
+    /// Stop signal for the active server workspace event task; present only
+    /// while the right dock is visible and the active backend is `Server`.
+    server_events_stop: Option<async_channel::Sender<()>>,
+    /// Invalidates queued server event results after hiding or switching.
+    server_events_generation: u64,
     /// Invalidates queued watcher events after hiding or switching workspaces.
     watcher_generation: u64,
     /// Invalidates an older root/expanded-directory reload.
@@ -7950,6 +8025,8 @@ impl DeckApp {
             files_watcher: None,
             files_watcher_workspace: None,
             files_watcher_stop: None,
+            server_events_stop: None,
+            server_events_generation: 0,
             watcher_generation: 0,
             files_generation: 0,
             workspace_marks: HashMap::new(),
@@ -11165,8 +11242,9 @@ impl DeckApp {
 
     // -- FILES -----------------------------------------------------------
 
-    /// Drop the active watcher and invalidate any event already queued for
-    /// the UI thread. Hiding the dock calls this immediately.
+    /// Drop the active watcher or server event subscription and invalidate
+    /// any event already queued for the UI thread. Hiding the dock calls this
+    /// immediately.
     fn stop_files_watcher(&mut self) {
         if let Some(stop) = self.files_watcher_stop.take() {
             let _ = stop.send(WatchMessage::Stop);
@@ -11175,14 +11253,23 @@ impl DeckApp {
         self.files_watcher_workspace = None;
         self.watcher_generation = self.watcher_generation.wrapping_add(1);
         self.files_generation = self.files_generation.wrapping_add(1);
+        self.stop_server_events();
     }
 
-    /// Watch the current local workspace recursively. The watcher exists only
-    /// while the right dock is visible; remote workspaces use the manual
-    /// refresh action because they have no local filesystem to subscribe to.
+    /// Watch the active workspace while the right dock is visible. Local
+    /// workspaces use the recursive `notify` watcher; server workspaces use
+    /// the connection's event subscription; SFTP has neither and relies on
+    /// the manual refresh action.
     fn restart_files_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_files_watcher();
-        if !self.tool_visible || self.is_remote() {
+        if !self.tool_visible {
+            return;
+        }
+        if self.current_server_backend().is_some() {
+            self.start_server_events(window, cx);
+            return;
+        }
+        if self.is_remote() {
             return;
         }
         let Some(root) = self
@@ -11236,6 +11323,264 @@ impl DeckApp {
             }
         })
         .detach();
+    }
+
+    fn stop_server_events(&mut self) {
+        if let Some(stop) = self.server_events_stop.take() {
+            let _ = stop.try_send(());
+        }
+        self.server_events_generation = self.server_events_generation.wrapping_add(1);
+    }
+
+    fn clear_server_events_state(&mut self, guard: &ServerEventGuard) {
+        if self.server_events_generation == guard.task_generation {
+            self.server_events_stop = None;
+            self.server_events_generation = self.server_events_generation.wrapping_add(1);
+        }
+    }
+
+    fn server_events_are_current(&self, guard: &ServerEventGuard) -> bool {
+        guard_is_current(
+            self.tool_visible,
+            self.host_generation,
+            &self.active_ws,
+            self.server_events_generation,
+            guard,
+        )
+    }
+
+    /// Subscribe the active server workspace to files, Git and lag events.
+    /// The task reloads snapshots once the subscription is in place, so a
+    /// change between the initial listing and `events.subscribe` cannot be
+    /// missed.
+    fn start_server_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server) = self.current_server_backend() else {
+            return;
+        };
+        self.server_events_generation = self.server_events_generation.wrapping_add(1);
+        let guard = ServerEventGuard {
+            workspace_id: self.active_ws.clone(),
+            host_generation: self.host_generation,
+            task_generation: self.server_events_generation,
+        };
+        let (stop_tx, stop_rx) = async_channel::bounded(1);
+        self.server_events_stop = Some(stop_tx);
+        let topics = subscription_topics();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut subscription = match server.subscribe_events(topics.clone()).resolve().await {
+                Ok(subscription) => subscription,
+                Err(error) => {
+                    log::warn!("1.0 server events: subscribe failed: {error}");
+                    let guard = guard.clone();
+                    let _ = this.update_in(cx, move |this, _window, _cx| {
+                        this.clear_server_events_state(&guard);
+                    });
+                    return;
+                }
+            };
+            // A stop requested while `events.subscribe` was in flight still
+            // has to remove the server-side topic filter before exiting.
+            if !matches!(stop_rx.try_recv(), Err(async_channel::TryRecvError::Empty)) {
+                let _ = subscription.unsubscribe(Vec::new());
+                return;
+            }
+            let mut cursor = ServerEventCursor::new(
+                guard.workspace_id.clone(),
+                subscription.generation(),
+                subscription.last_seq(),
+            );
+            let ready_guard = guard.clone();
+            let ready = this
+                .update_in(cx, move |this, window, cx| {
+                    if !this.server_events_are_current(&ready_guard) {
+                        return false;
+                    }
+                    if this.tool_visible {
+                        this.reload_files(window, cx);
+                        this.refresh_git_async(cx);
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !ready {
+                let _ = subscription.unsubscribe(Vec::new());
+                return;
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.recv() => {
+                        let _ = subscription.unsubscribe(Vec::new());
+                        return;
+                    }
+                    event = subscription.recv() => {
+                        let Some(event) = event else {
+                            // The connection or event channel closed. Leave
+                            // state clean so a reconnected backend subscribes
+                            // again instead of keeping a dead task.
+                            let guard = guard.clone();
+                            let _ = this.update_in(cx, move |this, _window, _cx| {
+                                this.clear_server_events_state(&guard);
+                            });
+                            return;
+                        };
+                        match cursor.on_event(&event) {
+                            EventDecision::Ignore => {}
+                            EventDecision::Apply(action) => {
+                                let guard = guard.clone();
+                                let current = this
+                                    .update_in(cx, move |this, window, cx| {
+                                        if !this.server_events_are_current(&guard) {
+                                            return false;
+                                        }
+                                        if this.tool_visible {
+                                            this.apply_server_event_action(action, window, cx);
+                                        }
+                                        true
+                                    })
+                                    .unwrap_or(false);
+                                if !current {
+                                    let _ = subscription.unsubscribe(Vec::new());
+                                    return;
+                                }
+                            }
+                            EventDecision::Backfill { after_seq } => {
+                                let result = tokio::select! {
+                                    biased;
+                                    _ = stop_rx.recv() => {
+                                        let _ = subscription.unsubscribe(Vec::new());
+                                        return;
+                                    }
+                                    result = subscription
+                                        .events_since(after_seq, topics.clone())
+                                        .resolve() => result,
+                                };
+                                match result {
+                                    Ok(result) => match cursor.on_backfill(&result) {
+                                        BackfillDecision::Ignore => {}
+                                        BackfillDecision::Reset { .. } => {
+                                            let guard = guard.clone();
+                                            let current = this
+                                                .update_in(cx, move |this, window, cx| {
+                                                    if !this.server_events_are_current(&guard) {
+                                                        return false;
+                                                    }
+                                                    if this.tool_visible {
+                                                        this.apply_server_event_action(
+                                                            ServerEventAction::ReloadAll,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                    true
+                                                })
+                                                .unwrap_or(false);
+                                            if !current {
+                                                let _ = subscription.unsubscribe(Vec::new());
+                                                return;
+                                            }
+                                        }
+                                        BackfillDecision::Apply { actions, .. } => {
+                                            if actions.is_empty() {
+                                                continue;
+                                            }
+                                            let guard = guard.clone();
+                                            let current = this
+                                                .update_in(cx, move |this, window, cx| {
+                                                    if !this.server_events_are_current(&guard) {
+                                                        return false;
+                                                    }
+                                                    if this.tool_visible {
+                                                        for action in actions {
+                                                            this.apply_server_event_action(
+                                                                action, window, cx,
+                                                            );
+                                                        }
+                                                    }
+                                                    true
+                                                })
+                                                .unwrap_or(false);
+                                            if !current {
+                                                let _ = subscription.unsubscribe(Vec::new());
+                                                return;
+                                            }
+                                        }
+                                    },
+                                    Err(error) => {
+                                        log::warn!(
+                                            "1.0 server events: backfill failed: {error}"
+                                        );
+                                        cursor.on_backfill_error(event.seq);
+                                        let guard = guard.clone();
+                                        let current = this
+                                            .update_in(cx, move |this, window, cx| {
+                                                if !this.server_events_are_current(&guard) {
+                                                    return false;
+                                                }
+                                                if this.tool_visible {
+                                                    this.apply_server_event_action(
+                                                        ServerEventAction::ReloadAll,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                                true
+                                            })
+                                            .unwrap_or(false);
+                                        if !current {
+                                            let _ = subscription.unsubscribe(Vec::new());
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_server_event_action(
+        &mut self,
+        action: ServerEventAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ServerEventAction::Files {
+                tree_paths,
+                overflow,
+                git_changed,
+            } => {
+                let affected = self
+                    .current_space()
+                    .map(|space| {
+                        if overflow {
+                            let mut dirs: Vec<_> = space.files.children.keys().cloned().collect();
+                            dirs.sort();
+                            dirs
+                        } else {
+                            loaded_dirs_for_watch(
+                                &space.files.children,
+                                &space.files.dirs,
+                                &tree_paths,
+                            )
+                        }
+                    })
+                    .unwrap_or_default();
+                self.reload_watched_dirs(affected, window, cx);
+                if git_changed {
+                    self.refresh_git_async(cx);
+                }
+            }
+            ServerEventAction::Git => self.refresh_git_async(cx),
+            ServerEventAction::ReloadAll => {
+                self.reload_files(window, cx);
+                self.refresh_git_async(cx);
+            }
+        }
     }
 
     fn handle_watch_batch(
@@ -12877,39 +13222,38 @@ impl DeckApp {
         }
         let remote = backend.is_remote();
         let can_recycle = backend.can_recycle();
+        let mode = DeleteDialogMode::from_capabilities(remote, can_recycle);
         let this = cx.entity().downgrade();
         let ws_owned = ws_id.to_string();
         let count = paths.len();
         let message = if count == 1 {
             let name = base_name(&paths[0]).to_string();
-            if remote {
-                tr_args(
+            match mode {
+                DeleteDialogMode::Trash => tr_args("将「{name}」移到回收站？", &[("name", name)]),
+                DeleteDialogMode::RemotePermanent => tr_args(
                     "永久删除「{name}」？远程文件没有回收站，此操作不可撤销。",
                     &[("name", name)],
-                )
-            } else if can_recycle {
-                tr_args("将「{name}」移到回收站？", &[("name", name)])
-            } else {
-                tr_args(
+                ),
+                DeleteDialogMode::LocalPermanent => tr_args(
                     "系统回收站不可用，将永久删除「{name}」。此操作不可撤销。",
                     &[("name", name)],
-                )
+                ),
             }
-        } else if remote {
-            tr_args(
-                "永久删除选中的 {count} 项？远程文件没有回收站，此操作不可撤销。",
-                &[("count", count.to_string())],
-            )
-        } else if can_recycle {
-            tr_args(
-                "将选中的 {count} 项移到回收站？",
-                &[("count", count.to_string())],
-            )
         } else {
-            tr_args(
-                "系统回收站不可用，将永久删除选中的 {count} 项。此操作不可撤销。",
-                &[("count", count.to_string())],
-            )
+            match mode {
+                DeleteDialogMode::Trash => tr_args(
+                    "将选中的 {count} 项移到回收站？",
+                    &[("count", count.to_string())],
+                ),
+                DeleteDialogMode::RemotePermanent => tr_args(
+                    "永久删除选中的 {count} 项？远程文件没有回收站，此操作不可撤销。",
+                    &[("count", count.to_string())],
+                ),
+                DeleteDialogMode::LocalPermanent => tr_args(
+                    "系统回收站不可用，将永久删除选中的 {count} 项。此操作不可撤销。",
+                    &[("count", count.to_string())],
+                ),
+            }
         };
         let destructive = tr("永久删除");
         let paths = Arc::new(paths);
@@ -12921,7 +13265,7 @@ impl DeckApp {
                         window.close_dialog(cx);
                     }),
             );
-            if !remote && can_recycle {
+            if mode.offers_trash() {
                 let weak = this.clone();
                 let ws = ws_owned.clone();
                 let paths = paths.clone();
