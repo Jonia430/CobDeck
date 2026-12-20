@@ -235,27 +235,31 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ## 10. 下一步与当前待办
 
-> 2026-12-20 第二十四阶段后更新。M0 与 M1 已收口（M1 共二十四个阶段均已实现）；具体落地记录见 §11–§37，各阶段限制见对应 `x.3` 小节。并行任务 T26（桌面 Server 事件订阅自动刷新与回收站删除弹窗修正）、T27（回收站与 Git 查询取消 stdio 端到端）均已合入（§37）。M1 按 §7 验收口径收口：工作区文件树/事件/文件操作、搜索与传输协议/ServerFs、gix 监控与 Git 状态/diff/写操作、桌面 GIT 面板与 diff 走 Server、必要系统 Git fallback 均已实现并测试。桌面下载续传 UI **不属于 M1 验收口径**（传输协议、Core 与 `ServerFs` 续传/进度能力已在 M1 完成），列为后续可选增强。当前待办按优先级排列：
+> 2026-12-20 第二十五阶段后更新。M0 与 M1 已收口（M1 共二十四个阶段），M2 第一波 T22–T25 已合入（§38）；具体落地记录见 §11–§38，各阶段限制见对应 `x.3` 小节。M1 按 §7 验收口径收口：工作区文件树/事件/文件操作、搜索与传输协议/ServerFs、gix 监控与 Git 状态/diff/写操作、桌面 GIT 面板与 diff 走 Server、必要系统 Git fallback 均已实现并测试。M2 第一波交付 `session.*`/`terminal.*` 协议契约与帧快照/增量纯模型、`cob-session` 投影句柄、`apps/server --daemon/--attach` 本地私有 IPC 持久传输与 `cob-server-core::SessionHost` 本地 PTY 会话注册表；会话 RPC/事件推送与桌面投影接入尚未接线。桌面下载续传 UI **不属于 M1 验收口径**，列为后续可选增强。当前待办按优先级排列：
 
-1. **桌面端接入 server（M1 已完成，保留部署阻塞）**
+1. **M2 终端与会话（下一波优先）**
+   - 已合入基础（§38）：`cob-server-protocol::session`（`session.*`/`terminal.*` 常量、DTO、capability 协商、帧/增量/调色板/事件 wire 转换）、`cob-term-core::projection`（`FrameData`/`FrameDelta` 差分与应用校验）、`cob-session::spawn_projection` 投影会话句柄、`apps/server` `--daemon`/`--attach` 持久 IPC 传输与 `cob-server-core::SessionHost` 本地会话注册表。
+   - 尚未接线：`apps/server` 的 `session.*`/`terminal.*` RPC 与 `terminal.delta`/`session.event` 推送、按 `seq` 的增量保留/ack 裁剪与 attach 快照/恢复决策；`cob-server-client` 会话客户端 API；桌面端 ServerSession 适配与 `terminal_pane.rs` 切换到服务端会话、投影渲染、显式 resize/固定几何显示变换与断线恢复端到端验收。
+   - 未验证/外部阻塞：Windows `--daemon`/`--attach` 已本机测试，Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产仍由外部构建/CI 提供。
+2. **桌面端接入 server（M1 已完成，保留部署阻塞）**
    - `Backend` 已有 `Server(ServerFs)` 变体并委托文件读写、搜索、事件与分块传输、Git 读写（§34）；`diff_pane.rs` 与 `app.rs` GIT 面板已接入 `ServerFs` 查询/写操作（§35）；远程窗口连接已按 `remote_server::connect_backend` 先探测远端目标并优先选择随包 server 二进制，探测失败或缺少对应资产时回退 SFTP（§36）；Server 工作区已接入服务端事件订阅（`files.changed`/`git.changed`/`events.lagged`，含 lag 回补、reset 全量刷新、通道关闭清理与重连重新订阅）驱动 FILES/GIT 自动刷新（§37）。
    - 打包内置各目标平台（Linux musl x86_64/aarch64、macOS x86_64/aarch64）的 `cobdeck-server` 二进制仍是外部阻塞：本机仅有 Windows GNU 目标，`build.ps1 -Package` 已能在 `apps/desktop/resources/server/<target>/cobdeck-server` 存在时复制到发行目录，但资产产物需由外部构建环境/CI 提供；真实 SSH 主机上的探测、上传权限与打包验证尚未实测。
    - 桌面下载续传 UI 调用方（`begin_download`/`resume_download`/`download_cancel` 续传与进度）尚未接入；该项不属于 M1 验收，留作后续可选增强。
-2. **桌面回收站与删除 UI**
+3. **桌面回收站与删除 UI**
    - 桌面删除确认弹窗已按 `can_recycle`/`remote` 能力区分（`DeleteDialogMode`）：Server 后端显示回收站选项与可撤销文案，SFTP `Remote` 保持永久删除提示，撤销路径复用 `FileUndoKind::Trashed` → `Backend::restore_trash`（§37）。回收站不可用（`Unsupported`）分支由后端 fail-closed 保留文件，真实主机未触发，仅单测/静态覆盖。
-3. **传输与事件收尾**
+4. **传输与事件收尾**
    - 传输会话仍仅保存在内存中，服务重启即丢失；`download.finish` 是否应强制读完范围待定。
    - 上传/下载进度节流间隔、进度日志配额与生命周期日志配额均已通过 `Core` 构造器与 server CLI 开关可调（§32、§33）；评估其他高频 topic（如 `files.changed`）的日志配额/合并策略（watcher 已有静默窗口合批）。
-4. **长操作与 Files 语义**
+5. **长操作与 Files 语义**
    - `files.search`/`files.find` 与服务端只读 Git 查询（`git.status`/`diff`/`log`/`show`/`branches`）已在后台线程执行并支持取消响应（§35、§36），并已有 stdio 端到端覆盖（§37）；Git 查询在 Core 中没有取消钩子：`Cancel` 会立即回 `cancelled` 并丢弃迟到结果，但 worker 仍执行到查询结束；Git 写操作与其他 RPC 仍在主循环同步执行。`Cancel` 帧先于对应 `Request` 帧的预取消不属于协议语义，会被当作未知 id no-op（`discard_early`）。
    - 更细分的文件/权限/冲突错误码按需补齐。
-5. **Git 深化**
+6. **Git 深化**
    - `diff`/`log`/`branches` 已切到 gix 主路径并保留系统 Git fallback（§31），filters/LFS pointer/submodule/异常仓库/等时间戳排序等兼容测试与差异修复已完成（§33）；后续扩展到 hooks、真实 LFS 进程与更复杂仓库布局。
    - 接入 merge/rebase/cherry-pick/abort/continue/resolve 等复杂写操作。
    - push 的凭据交互、超时与进度流建模。
-6. **后续里程碑**
+7. **后续里程碑**
    - M1 已于 2026-12-20 第二十四阶段后按 §7 验收口径收口（§34–§37）；剩余外部阻塞为跨平台 `cobdeck-server` 二进制资产与真实 SSH 主机端到端验证；桌面下载续传 UI 作为后续可选增强，不阻塞 M1。
-   - M2（PTY/会话权威迁到 server、detach/attach、断线恢复）已由并行小组启动第一波 T22–T25；M3（Agent 状态与任务保持）依赖 M2；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。M2 集成需重放到包含 §36–§37 的最新 `develop`。
+   - M2 第一波 T22–T25 已合入（§38），按 §7 继续推进会话权威迁移、detach/attach、快照+增量与断线恢复；M3（Agent 状态与任务保持）依赖 M2；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。
 
 按切片推进时仍遵循“每个切片可独立测试、先协议/core 后桌面”，并同步更新对应落地记录与本待办列表。
 
@@ -1184,3 +1188,42 @@ Desktop (cobdeck)
 - 桌面传输/下载续传 UI 调用方（`ServerFs::begin_download`/`resume_download`/`download_cancel`）尚未接入。
 - 回收站不可用（`Unsupported`）分支在真实主机未触发，仅单测/静态覆盖；Server 事件自动刷新未在真实窗口 + 真实 SSH 主机实机验证，仅纯逻辑与脚本化/端到端测试覆盖。
 - 传输会话仍仅在内存中；`download.finish` 范围语义待定；Git 只读查询取消在 Core 中无中断钩子（worker 仍运行到查询结束）；Git 写操作与其他 RPC 仍同步；Git 复杂写操作、push 凭据/超时/进度流、hooks/真实 LFS 进程兼容测试仍未做。
+
+## 38. M2 第一阶段落地记录（2026-12-20）
+
+范围：M2 第一波（协议契约与帧快照/增量纯模型、投影会话句柄、持久守护进程与 stdio 桥接、服务端本地会话宿主）；经集成分支 `integration/m2-wave-1`（重放后提交 `f9977a9`、`9e576a3`、`f682eaf`、`0f9627f`；基于 `develop a44caf2`）合入 `develop`。
+
+### 38.1 新增与调整
+
+- **`crates/cob-term-core/src/projection.rs`（新增） / `lib.rs`（T22，`feat/server-session-protocol`）**：
+  - 新增纯帧投影模型 `FrameData`/`CellData`/`StyleData`（覆盖 `Frame`/`FrameCell`/`Style` 全部字段与缓存标记，`from_frame`/`into_frame` 无损往返）；`FrameDelta`（`CellUpdate` 与可选元数据字段）提供 `diff(before, after)`（列/行变化返回 `None` 要求完整快照）、`has_changes()`、`apply(&self, &mut Frame)`（校验 `from_generation`、索引/维度与字段长度，错误 `FrameDeltaError`，成功后推进 generation）。不解析 ANSI、不创建第二份 `Terminal`。
+  - 测试 7 个：真实终端输出全字段往返、增量只报变化单元与字段、元数据/清空时间戳更新、连续真实帧增量 apply 等价、resize 需快照、非法 generation/索引/维度拒绝。
+- **`crates/cob-server-protocol/src/session.rs`（新增） / `lib.rs` / `Cargo.toml`（T22）**：
+  - 定义 `CAPABILITY_SESSION`/`CAPABILITY_TERMINAL`，`session.create/list/attach/detach/close/input/resize/ack/set_palette` 与 `terminal.snapshot` 方法常量，`terminal.delta`/`session.event` topic；`negotiate_capabilities(server, client)`（空 client 保持全部服务端能力，非空按服务端顺序交集去重，忽略未知）。
+  - 会话/事件/输入/调色板 DTO：`SessionInfo`、`SessionCreateParams`/`Result`、`SessionListResult`、`SessionAttachParams`/`SessionAttachMode`/`SessionAttachResult`、`SessionDetachParams`/`SessionCloseParams`/`SessionResizeParams`/`SessionAckParams`、`TerminalDeltaEnvelope`、`TerminalSnapshotParams`/`Result`、`SessionInput`（bytes/pointer/text/paste，含 base64 helper）、`SessionSetPaletteParams`/`TerminalPalette`/`TerminalRgb`、`SessionEventEnvelope`/`SessionEventDto`。
+  - 帧 wire DTO：`TerminalFrame`/`TerminalCell`/`TerminalStyle`/`TerminalCursor`/`TerminalModes`/`TerminalHyperlink`/`TerminalTimestamp`、`TerminalFrameDelta`/`TerminalCellUpdate`，与 `cob_term_core::{Frame, FrameDelta}` 无损双向转换（时间戳精确到秒+纳秒）。
+  - 测试 9 个：常量名、capability 协商、DTO 往返与默认值、输入 tagged/base64 校验、调色板无损、事件 tag、帧 wire 全字段与时间戳精度、增量 wire 往返并应用、时间戳边界。
+- **`crates/cob-session/src/projection.rs`（新增） / `actor.rs` / `lib.rs`（T23，`feat/session-projection-handle`）**：
+  - 新增 `spawn_projection(label) -> (SessionHandle, ProjectionPeer)`，复用 `SessionHandle`/`FrameSink`/`SessionEvents`/meta/search/process_activity 槽位，不创建 `Terminal`/PTY/reader/watcher 线程；`ProjectionPeer` 提供 `publish_frame`（latest-wins、相同画面抑制、唤醒）、`publish_meta`、`publish_search`、`emit_event`、`exit`，并暴露 `commands: tokio::sync::mpsc::Receiver<ProjectionCommand>`（容量 256，有界保序，覆盖 Write/WritePointer/WriteText/Paste/Resize/HoldPty/HoldResize/SetCellSize/Scroll/Search/Focus/SetAgent/MarkSeen/SetPalette/SetLineTimestamps/SetFrameInterval/SetVisible/Kill）。
+  - 仅 crate 内放宽 `FrameSink::publish`、`Command`、`COMMAND_CAPACITY` 可见性；`SessionHandle` Drop 仍向 peer 发送 Kill。
+  - 测试 9 个：Send+Sync、初始 identity/label meta、latest-wins 与相同画面抑制、meta/search/事件注入、命令按序转发、背压不丢命令、带外槽位可用、drop 发送 Kill、peer 断开不 panic。
+- **`apps/server/src/transport.rs`（新增） / `main.rs` / `lib.rs` / `Cargo.toml` / `tests/transport.rs`（T24，`feat/server-persistent-transport`）**：
+  - 抽出共享连接驱动 `drive_connection`（reader 线程提前取消、单写者输出、心跳/事件/后台任务循环），`--stdio` 改为复用；新增 `--daemon`（独占 `ServerLock`，共享 `Arc<Core>`，本地私有端点：Unix `run/server.sock` 0600 / Windows `\\.\pipe\cobdeck-server-<hash>` 命名管道，每连接独立 `Connection` 与线程）与 `--attach`（stdio↔IPC 字节桥，端点缺失时启动分离 daemon，EOF 半关闭不关闭 daemon）。参数解析/usage 保留并覆盖新模式。
+  - 测试：`apps/server/tests/transport.rs` 6 个端到端用例（握手/排空关闭、workspace 跨附着保留与 daemon PID 不变、并发连接共享 Core、第二个 daemon AlreadyRunning、attach 自动拉起并按精确 PID 清理、桥 EOF 后 daemon 存活可重 attach）；`main.rs` 新增 2 个参数/usage 用例。
+- **`crates/cob-server-core/src/sessions.rs`（新增） / `workspace.rs` / `lib.rs` / `Cargo.toml`（T25，`feat/server-session-host`）**：
+  - 新增 `SessionHost`（`create/list/get/close/len/is_empty`，`SessionHostError::{Spawn,NotFound}`）：复用 `cob_session::spawn_local`，持锁不 spawn，`list` 按 id 升序并保留已退出会话，`close` 移除后显式 `kill()`（外部 Arc 仍存在也终止）；`Core` 增加 `sessions` 字段与 `sessions()` 访问器。
+  - 测试 6 个：Send+Sync、创建注册 id/label、短进程退出码保留、未知 id NotFound、外部 Arc 下 close 终止、Core 接入。
+
+### 38.2 测试
+
+- 集成门禁（`integration/m2-wave-1` 重放到 `c69af4c` 后 @ `854b5fa`）：`cargo fmt --all -- --check` 通过；`cargo test --workspace` 通过（集成者报告 1304 passed / 0 failed / 7 ignored）；`scripts/check-layers.ps1` 通过；release/package 未跑。
+- 同一组补丁逐提交 patch-id 一致、无冲突重放到 `a44caf2` 后快进合入（`f9977a9`、`9e576a3`、`f682eaf`、`0f9627f`）；重放新增的 `a44caf2` 基线来自已通过 §37 门禁的 M1 第六波与文档提交，文件与 M2 不重叠，未重复运行全量门禁。
+- 切片测试：`cob-term-core` 新增 7 个、`cob-server-protocol` 新增 9 个、`cob-session` 新增 9 个、`cobdeck-server` 新增 6 个端到端与 2 个参数用例、`cob-server-core` 新增 6 个。
+
+### 38.3 M2 尚未完成
+
+- `apps/server` 尚未把 `session.*`/`terminal.*` RPC 接到 `SessionHost` 与 `Core`：`session.create/list/attach/detach/close/input/resize/ack/set_palette`、`terminal.snapshot`、`terminal.delta`/`session.event` 推送、按 `seq` 的增量保留窗口/ack 裁剪与 attach 的快照/恢复决策均未接线；`cob-server-client` 尚未提供会话客户端 API 与 attached 事件消费流。
+- 桌面端尚未接入投影会话：`terminal_pane.rs` 仍走本地 `spawn_local`/SSH `open_shell`，未使用 `spawn_projection`/ServerSession 适配；远程会话 attach/detach、快照+增量渲染、显式 resize 与固定几何显示变换（普通 pane 变化不改逻辑 grid）、断线恢复验收（编号 token 测试等）未做。
+- 桌面关闭/重启/断网不影响远端会话与 Agent、daemon 生命周期的真实主机端到端验证未做；`--daemon`/命名管道仅在本机 Windows 测试，Unix socket 分支未验证；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制仍为外部阻塞。
+- T24 已知限制：Windows `--attach` 桥 EOF 后有 100ms 静默排空窗口，可能截断更慢的在途响应；`ERROR_PIPE_BUSY` 被视为端点缺失可能瞬时多拉起一个因 AlreadyRunning 立即退出的 daemon。
+- `SessionHost::close`/`kill` 后 `exit_code` 未由 `cob-session` 填充（既有行为），客户端需按 close/`session.event`（Exited）语义处理。
