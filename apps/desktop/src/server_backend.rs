@@ -115,6 +115,35 @@ impl ServerFs {
         Self { client, workspace }
     }
 
+    /// The handshaken protocol client shared by every server-backed operation
+    /// in this workspace, including projected terminal sessions.
+    pub(crate) fn client(&self) -> Arc<Client> {
+        Arc::clone(&self.client)
+    }
+
+    /// Bootstrap, launch and handshake a server over SSH without opening a
+    /// workspace. Shared by workspace connection and session reconnects.
+    pub(crate) async fn handshake_client(
+        control: &SshControl,
+        home: &str,
+        version: &str,
+        server_binary: &[u8],
+        expected_target: Option<ServerTarget>,
+        identity: ClientIdentity,
+    ) -> Result<(Arc<Client>, ServerInstall), FsError> {
+        let transport = SshServerTransport::new(control);
+        let install = ensure_server(&transport, home, version, server_binary, expected_target)
+            .await
+            .map_err(map_bootstrap_error)?;
+        let stream = open_stdio_stream(control, &install)
+            .await
+            .map_err(map_bootstrap_error)?;
+        let (client, _welcome) = Client::connect(stream, identity)
+            .await
+            .map_err(|error| map_client_error(error, home))?;
+        Ok((Arc::new(client), install))
+    }
+
     /// Bootstrap, launch and handshake a server over SSH, then open `root`.
     ///
     /// `ensure_server` installs or verifies the matching server binary,
@@ -130,17 +159,16 @@ impl ServerFs {
         expected_target: Option<ServerTarget>,
         identity: ClientIdentity,
     ) -> Result<(Self, ServerInstall), FsError> {
-        let transport = SshServerTransport::new(control);
-        let install = ensure_server(&transport, home, version, server_binary, expected_target)
-            .await
-            .map_err(map_bootstrap_error)?;
-        let stream = open_stdio_stream(control, &install)
-            .await
-            .map_err(map_bootstrap_error)?;
-        let (client, _welcome) = Client::connect(stream, identity)
-            .await
-            .map_err(|error| map_client_error(error, root))?;
-        let adapter = Self::open(Arc::new(client), root).await?;
+        let (client, install) = Self::handshake_client(
+            control,
+            home,
+            version,
+            server_binary,
+            expected_target,
+            identity,
+        )
+        .await?;
+        let adapter = Self::open(client, root).await?;
         Ok((adapter, install))
     }
 
@@ -3044,6 +3072,18 @@ mod tests {
 
     async fn open_test_fs() -> (ServerFs, RequestLog, JoinHandle<()>) {
         open_fs_with_failures(HashMap::new()).await
+    }
+
+    #[tokio::test]
+    async fn cloned_server_backends_share_one_protocol_client() {
+        let (fs, _requests, _server) = open_test_fs().await;
+        let cloned = fs.clone();
+
+        assert!(
+            Arc::ptr_eq(&fs.client(), &cloned.client()),
+            "workspace clones must reuse the same handshaken server client"
+        );
+        assert_eq!(cloned.client().welcome().server_version, "0.2.4");
     }
 
     fn last_params(requests: &RequestLog, method: &str) -> Value {

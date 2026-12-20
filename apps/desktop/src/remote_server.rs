@@ -10,11 +10,21 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use cob_server_bootstrap::{BootstrapError, ServerTarget, SshServerTransport, probe_target};
+use cob_server_client::{Client, ClientIdentity};
 use cob_ssh::SshControl;
 
 use crate::backend::Backend;
+use crate::server_backend::ServerFs;
+
+const ALL_TARGETS: [ServerTarget; 4] = [
+    ServerTarget::LinuxX86_64,
+    ServerTarget::LinuxAarch64,
+    ServerTarget::MacosX86_64,
+    ServerTarget::MacosAarch64,
+];
 
 /// Environment variable that overrides the directory holding per-target server
 /// assets. Intended for development and packaging tests.
@@ -111,6 +121,23 @@ pub(crate) fn load_server_asset(target: ServerTarget) -> Result<Vec<u8>, ServerA
     read_server_asset_from(&root, target)
 }
 
+/// Whether `root` contains a non-empty server asset for any supported target.
+/// This is a cheap capability probe used to decide whether a remote pane must
+/// wait for backend resolution before falling back to a plain SSH shell.
+pub(crate) fn has_server_asset_in(root: &Path) -> bool {
+    ALL_TARGETS.iter().any(|target| {
+        let path = server_asset_path(root, *target);
+        std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+    })
+}
+
+/// Whether this process ships at least one server asset. When false the
+/// backend can never resolve to `Backend::Server`, so a new remote pane may
+/// keep the existing immediate SFTP shell behavior.
+pub(crate) fn server_assets_possible() -> bool {
+    server_assets_root().is_ok_and(|root| has_server_asset_in(&root))
+}
+
 /// Backend chosen for a remote workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BackendPlan {
@@ -146,21 +173,55 @@ pub(crate) fn select_backend(
     }
 }
 
+/// Failure to connect a remote workspace, tagged by the plan that failed.
+#[derive(Debug)]
+pub(crate) enum ConnectBackendError {
+    /// A server asset was selected; bootstrap or handshake failed. The caller
+    /// must surface this instead of silently falling back to SFTP shells.
+    Server(anyhow::Error),
+    /// The SFTP fallback was selected and its connection failed.
+    Sftp(anyhow::Error),
+}
+
+impl fmt::Display for ConnectBackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Server(error) | Self::Sftp(error) => write!(f, "{error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for ConnectBackendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Server(error) | Self::Sftp(error) => Some(error.as_ref()),
+        }
+    }
+}
+
+/// Probe the remote target and choose the backend plan. Shared by workspace
+/// connection and server-session reconnects so both make the same decision.
+async fn probe_plan(control: &SshControl) -> BackendPlan {
+    let probe = {
+        let transport = SshServerTransport::new(control);
+        probe_target(&transport).await
+    };
+    select_backend(probe, load_server_asset)
+}
+
 /// Connect a remote workspace, preferring `cobdeck-server` when a matching
 /// asset is bundled and falling back to SFTP otherwise.
 pub(crate) async fn connect_backend(
     control: SshControl,
     root: String,
     home: String,
-) -> anyhow::Result<Backend> {
-    let probe = {
-        let transport = SshServerTransport::new(&control);
-        probe_target(&transport).await
-    };
-    match select_backend(probe, load_server_asset) {
+) -> Result<Backend, ConnectBackendError> {
+    match probe_plan(&control).await {
         BackendPlan::Sftp { reason } => {
             log::warn!("remote backend: falling back to SFTP: {reason}");
-            Backend::connect_remote(control, root).await
+            Backend::connect_remote(control, root)
+                .await
+                .map_err(ConnectBackendError::Sftp)
         }
         BackendPlan::Server { target, binary } => {
             log::info!(
@@ -178,6 +239,36 @@ pub(crate) async fn connect_backend(
                 Some(target),
             )
             .await
+            .map_err(ConnectBackendError::Server)
+        }
+    }
+}
+
+/// Establish a fresh handshaken server client over an existing SSH control.
+///
+/// Used when a projected server session must re-attach after its protocol
+/// client closed. The same probe/asset selection as [`connect_backend`] runs;
+/// a missing asset or failed probe is returned as an error instead of falling
+/// back to a new session.
+pub(crate) async fn connect_server_client(
+    control: &SshControl,
+    home: &str,
+) -> anyhow::Result<Arc<Client>> {
+    match probe_plan(control).await {
+        BackendPlan::Sftp { reason } => {
+            anyhow::bail!("server backend unavailable for session reconnect: {reason}")
+        }
+        BackendPlan::Server { target, binary } => {
+            let (client, _install) = ServerFs::handshake_client(
+                control,
+                home,
+                cob_brand::VERSION,
+                &binary,
+                Some(target),
+                ClientIdentity::default(),
+            )
+            .await?;
+            Ok(client)
         }
     }
 }
@@ -322,6 +413,21 @@ mod tests {
             }
             other => panic!("expected Sftp fallback, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn server_asset_capability_probe_requires_a_non_empty_asset() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(!has_server_asset_in(dir.path()));
+
+        write_asset(dir.path(), ServerTarget::LinuxX86_64, b"");
+        assert!(
+            !has_server_asset_in(dir.path()),
+            "an empty asset cannot serve sessions"
+        );
+
+        write_asset(dir.path(), ServerTarget::LinuxX86_64, b"server-bytes");
+        assert!(has_server_asset_in(dir.path()));
     }
 
     #[test]

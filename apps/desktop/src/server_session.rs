@@ -30,6 +30,7 @@
 //! in [`ServerSessionControl::resume_state`] so the next desktop wave can
 //! reconnect with a fresh client and pass them as [`SessionResume`].
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -57,6 +58,89 @@ impl Clone for SessionResume {
             generation: self.generation,
             last_acked_seq: self.last_acked_seq,
         }
+    }
+}
+
+/// Identity of one desktop pane that owns a server-authoritative session.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ServerSessionKey {
+    pub(crate) workspace_id: String,
+    pub(crate) pane_id: String,
+}
+
+/// Runtime record required to re-attach a pane's server session after the
+/// client connection or host transport was rebuilt.
+#[derive(Clone)]
+pub(crate) struct ServerSessionRecord {
+    pub(crate) session_id: String,
+    pub(crate) label: String,
+    pub(crate) resume: Option<SessionResume>,
+}
+
+/// Runtime-only registry of server sessions, keyed by workspace and pane.
+///
+/// It is deliberately not persisted to layouts: a desktop restart does not
+/// re-attach old sessions in this wave. The registry keeps resume state across
+/// host reconnects and `Space` rebuilds inside one process.
+#[derive(Clone, Default)]
+pub(crate) struct ServerSessionRegistry {
+    entries: Arc<Mutex<HashMap<ServerSessionKey, ServerSessionRecord>>>,
+}
+
+impl ServerSessionRegistry {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get(&self, key: &ServerSessionKey) -> Option<ServerSessionRecord> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    pub(crate) fn put(&self, key: ServerSessionKey, record: ServerSessionRecord) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, record);
+    }
+
+    pub(crate) fn remove(&self, key: &ServerSessionKey) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(key);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+}
+
+/// The pane's registry handle and the key it owns.
+#[derive(Clone)]
+pub(crate) struct ServerSessionScope {
+    pub(crate) registry: ServerSessionRegistry,
+    pub(crate) key: ServerSessionKey,
+}
+
+impl ServerSessionScope {
+    pub(crate) fn get(&self) -> Option<ServerSessionRecord> {
+        self.registry.get(&self.key)
+    }
+
+    pub(crate) fn put(&self, record: ServerSessionRecord) {
+        self.registry.put(self.key.clone(), record);
+    }
+
+    pub(crate) fn remove(&self) {
+        self.registry.remove(&self.key);
     }
 }
 
@@ -127,21 +211,39 @@ impl ServerSessionControl {
             .map(SessionResume::clone)
     }
 
+    /// Mark this session as closing before the `session.close` RPC starts.
+    ///
+    /// A concurrent handle drop/Kill must then end with
+    /// [`ServerSessionEnd::Closed`] instead of detaching the session that the
+    /// user explicitly asked to close.
+    pub(crate) fn mark_closing(&self) {
+        self.shared.closing.store(true, Ordering::SeqCst);
+    }
+
     /// Close the authoritative session with `session.close`.
     ///
     /// On success the driver stops and finishes with
     /// [`ServerSessionEnd::Closed`].
     pub(crate) async fn close(&self) -> Result<(), ClientError> {
-        if self.shared.closing.load(Ordering::SeqCst) {
+        if *self.shared.stop_tx.borrow() {
             return Ok(());
         }
-        self.shared
+        self.shared.closing.store(true, Ordering::SeqCst);
+        match self
+            .shared
             .client
             .session_close(&self.shared.session_id)
-            .await?;
-        self.shared.closing.store(true, Ordering::SeqCst);
-        self.shared.stop_tx.send_replace(true);
-        Ok(())
+            .await
+        {
+            Ok(_) => {
+                self.shared.stop_tx.send_replace(true);
+                Ok(())
+            }
+            Err(error) => {
+                self.shared.closing.store(false, Ordering::SeqCst);
+                Err(error)
+            }
+        }
     }
 }
 
@@ -452,7 +554,7 @@ fn disconnected(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
     use std::collections::HashMap;
     use std::time::Duration;
@@ -460,13 +562,13 @@ mod tests {
     use cob_server_client::ClientIdentity;
     use cob_server_protocol::{
         ClientMessage, ErrorCode, METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE,
-        METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_RESIZE,
+        METHOD_SESSION_CREATE, METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_RESIZE,
         METHOD_SESSION_SET_PALETTE, PROTOCOL_VERSION, PlatformInfo, ProtocolError, ServerMessage,
         SessionAckParams, SessionAttachMode, SessionAttachResult, SessionCloseParams,
-        SessionDetachParams, SessionEventDto, SessionEventEnvelope, SessionInfo, SessionInput,
-        SessionInputParams, SessionResizeParams, SessionSetPaletteParams, TOPIC_SESSION_EVENT,
-        TOPIC_TERMINAL_DELTA, TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta,
-        TerminalPalette, decode, encode,
+        SessionCreateResult, SessionDetachParams, SessionEventDto, SessionEventEnvelope,
+        SessionInfo, SessionInput, SessionInputParams, SessionResizeParams,
+        SessionSetPaletteParams, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA, TerminalDeltaEnvelope,
+        TerminalFrame, TerminalFrameDelta, TerminalPalette, decode, encode,
     };
     use cob_term_core::{CellData, Frame, FrameData, FrameDelta, Palette};
     use serde_json::Value;
@@ -474,11 +576,11 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio::task::JoinHandle;
 
-    const SESSION_ID: &str = "s-1";
-    const LABEL: &str = "remote";
-    const TIMEOUT: Duration = Duration::from_secs(5);
+    pub(crate) const SESSION_ID: &str = "s-1";
+    pub(crate) const LABEL: &str = "remote";
+    pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 
-    fn session_info(session_id: &str) -> SessionInfo {
+    pub(crate) fn session_info(session_id: &str) -> SessionInfo {
         SessionInfo {
             session_id: session_id.to_string(),
             label: "bash".to_string(),
@@ -492,7 +594,7 @@ mod tests {
         }
     }
 
-    fn session_frame_data(generation: u64) -> FrameData {
+    pub(crate) fn session_frame_data(generation: u64) -> FrameData {
         FrameData {
             cols: 4,
             rows: 2,
@@ -508,7 +610,7 @@ mod tests {
         }
     }
 
-    fn session_frame(cells: &[(usize, char)], generation: u64) -> Frame {
+    pub(crate) fn session_frame(cells: &[(usize, char)], generation: u64) -> Frame {
         let mut data = session_frame_data(generation);
         for (index, ch) in cells {
             data.cells[*index].ch = *ch;
@@ -516,11 +618,11 @@ mod tests {
         data.into_frame()
     }
 
-    fn delta_between(before: &Frame, after: &Frame) -> TerminalFrameDelta {
+    pub(crate) fn delta_between(before: &Frame, after: &Frame) -> TerminalFrameDelta {
         TerminalFrameDelta::from(FrameDelta::diff(before, after).expect("same dimensions"))
     }
 
-    fn snapshot_attach_result(
+    pub(crate) fn snapshot_attach_result(
         session_id: &str,
         frame: Frame,
         seq: u64,
@@ -536,14 +638,14 @@ mod tests {
         }
     }
 
-    fn assert_frame_eq(actual: &Frame, expected: &Frame) {
+    pub(crate) fn assert_frame_eq(actual: &Frame, expected: &Frame) {
         assert_eq!(
             FrameData::from_frame(actual),
             FrameData::from_frame(expected)
         );
     }
 
-    fn delta_message(event_seq: u64, envelope: &TerminalDeltaEnvelope) -> ServerMessage {
+    pub(crate) fn delta_message(event_seq: u64, envelope: &TerminalDeltaEnvelope) -> ServerMessage {
         ServerMessage::Event {
             topic: TOPIC_TERMINAL_DELTA.to_string(),
             seq: event_seq,
@@ -551,7 +653,11 @@ mod tests {
         }
     }
 
-    fn event_message(event_seq: u64, session_id: &str, event: SessionEventDto) -> ServerMessage {
+    pub(crate) fn event_message(
+        event_seq: u64,
+        session_id: &str,
+        event: SessionEventDto,
+    ) -> ServerMessage {
         let envelope = SessionEventEnvelope {
             session_id: session_id.to_string(),
             event,
@@ -585,7 +691,7 @@ mod tests {
         writer.flush().await.expect("flush wire");
     }
 
-    struct TestServer {
+    pub(crate) struct TestServer {
         outgoing: mpsc::UnboundedSender<ServerMessage>,
         requests: mpsc::UnboundedReceiver<(String, Value)>,
         reader_task: JoinHandle<()>,
@@ -593,28 +699,38 @@ mod tests {
     }
 
     impl TestServer {
-        fn push(&self, message: ServerMessage) {
+        pub(crate) fn push(&self, message: ServerMessage) {
             self.outgoing.send(message).expect("server writer alive");
         }
 
-        fn try_next_request(&mut self) -> Result<(String, Value), mpsc::error::TryRecvError> {
+        /// Close the client side cleanly with a server `Goodbye`, so the
+        /// attached session driver observes `ClientError::Closed`.
+        pub(crate) fn disconnect(&self) {
+            self.outgoing
+                .send(ServerMessage::Goodbye)
+                .expect("server writer alive");
+        }
+
+        pub(crate) fn try_next_request(
+            &mut self,
+        ) -> Result<(String, Value), mpsc::error::TryRecvError> {
             self.requests.try_recv()
         }
 
-        async fn next_request(&mut self) -> (String, Value) {
+        pub(crate) async fn next_request(&mut self) -> (String, Value) {
             tokio::time::timeout(TIMEOUT, self.requests.recv())
                 .await
                 .expect("request timed out")
                 .expect("request channel closed")
         }
 
-        async fn expect_request(&mut self, method: &str) -> Value {
+        pub(crate) async fn expect_request(&mut self, method: &str) -> Value {
             let (actual, params) = self.next_request().await;
             assert_eq!(actual, method, "unexpected request params: {params}");
             params
         }
 
-        async fn finish(self) {
+        pub(crate) async fn finish(self) {
             drop(self.outgoing);
             tokio::time::timeout(TIMEOUT, async move {
                 let _ = self.reader_task.await;
@@ -628,10 +744,21 @@ mod tests {
     /// Start a minimal scripted server that handshakes, records every request,
     /// replies from the script's `attach_result`/`errors`, and forwards pushed
     /// messages from [`TestServer::push`].
-    async fn start_server(
+    pub(crate) async fn start_server(
         attach_result: SessionAttachResult,
         errors: HashMap<String, ProtocolError>,
     ) -> (Client, TestServer) {
+        start_server_with_create(None, attach_result, errors).await
+    }
+
+    /// Like [`start_server`], with an optional explicit `session.create`
+    /// result. When omitted, the attach result's session info answers create.
+    pub(crate) async fn start_server_with_create(
+        create_session: Option<SessionInfo>,
+        attach_result: SessionAttachResult,
+        errors: HashMap<String, ProtocolError>,
+    ) -> (Client, TestServer) {
+        let create_session = create_session.unwrap_or_else(|| attach_result.session.clone());
         let (client_side, server_side) = duplex(256 * 1024);
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMessage>();
         let (request_tx, request_rx) = mpsc::unbounded_channel::<(String, Value)>();
@@ -675,6 +802,13 @@ mod tests {
                                 ServerMessage::response_err(id, error.clone())
                             } else {
                                 match method.as_str() {
+                                    METHOD_SESSION_CREATE => ServerMessage::response_ok(
+                                        id,
+                                        serde_json::to_value(SessionCreateResult {
+                                            session: create_session.clone(),
+                                        })
+                                        .expect("serialize create result"),
+                                    ),
                                     METHOD_SESSION_ATTACH => ServerMessage::response_ok(
                                         id,
                                         serde_json::to_value(&attach_result)
@@ -725,7 +859,7 @@ mod tests {
         (client, server)
     }
 
-    async fn wait_frame(handle: &SessionHandle) -> Arc<Frame> {
+    pub(crate) async fn wait_frame(handle: &SessionHandle) -> Arc<Frame> {
         tokio::time::timeout(TIMEOUT, handle.wake().recv())
             .await
             .expect("frame wake timed out")
@@ -733,20 +867,20 @@ mod tests {
         handle.frames().take().expect("published frame available")
     }
 
-    async fn next_event(handle: &SessionHandle) -> SessionEvent {
+    pub(crate) async fn next_event(handle: &SessionHandle) -> SessionEvent {
         tokio::time::timeout(TIMEOUT, handle.events().recv())
             .await
             .expect("event timed out")
             .expect("event channel closed")
     }
 
-    async fn wait_end(control: &ServerSessionControl) -> ServerSessionEnd {
+    pub(crate) async fn wait_end(control: &ServerSessionControl) -> ServerSessionEnd {
         tokio::time::timeout(TIMEOUT, control.wait())
             .await
             .expect("session end timed out")
     }
 
-    async fn expect_attach_params(server: &mut TestServer) -> SessionAttachParams {
+    pub(crate) async fn expect_attach_params(server: &mut TestServer) -> SessionAttachParams {
         let params = server.expect_request(METHOD_SESSION_ATTACH).await;
         serde_json::from_value(params).expect("attach params")
     }
