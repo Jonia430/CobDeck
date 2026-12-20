@@ -106,7 +106,7 @@ impl FrameSink {
 
     /// Publish `frame` unless it shows the same picture as the last one.
     /// Returns whether a frame was published (and the UI woken).
-    fn publish(&self, frame: Arc<Frame>) -> bool {
+    pub(crate) fn publish(&self, frame: Arc<Frame>) -> bool {
         {
             let mut baseline = self.baseline.lock();
             if baseline
@@ -461,7 +461,7 @@ impl Drop for SessionHandle {
     }
 }
 
-enum Command {
+pub(crate) enum Command {
     Write(Vec<u8>),
     /// Pointer reports are byte-for-byte user input to the program, but they
     /// do not start an agent turn on their own.
@@ -865,6 +865,54 @@ pub fn spawn_stream(
     ))
 }
 
+/// State wiring for a projection session. The handle's side is the ordinary
+/// [`SessionHandle`]; the peer's side is the [`crate::ProjectionPeer`], which
+/// receives `commands` (bridged from the handle's command queue) and owns the
+/// shared slots it injects authoritative frames, metadata, search results and
+/// events into.
+pub(crate) struct ProjectionWiring {
+    pub(crate) commands: CbReceiver<Command>,
+    pub(crate) frames: FrameSink,
+    pub(crate) meta: Arc<Mutex<Arc<SessionMeta>>>,
+    pub(crate) search: Arc<Mutex<SearchSnapshot>>,
+    pub(crate) events: Sender<SessionEvent>,
+}
+
+/// Build the handle and wiring for a projection session without creating a
+/// terminal, PTY, or any actor/reader/watcher thread.
+pub(crate) fn projection_handle(label: String) -> (SessionHandle, ProjectionWiring) {
+    let (cmd_tx, cmd_rx) = crossbeam_channel::bounded(COMMAND_CAPACITY);
+    let (events_tx, events_rx) = async_channel::unbounded();
+    let (frames, wake) = FrameSink::new();
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let tracker = StatusTracker::new(label.clone(), 0);
+    let meta = Arc::new(Mutex::new(Arc::new(tracker.snapshot())));
+    let search = Arc::new(Mutex::new(SearchSnapshot::default()));
+    let handle = SessionHandle {
+        id,
+        label,
+        kind: SessionKind::Ssh,
+        shell_pid: None,
+        frames: frames.clone(),
+        wake,
+        events: SessionEvents(events_rx),
+        meta: meta.clone(),
+        reported_cwd: Arc::new(Mutex::new(None)),
+        shell_name: Mutex::new(None),
+        search: search.clone(),
+        process_activity: Arc::new(std::sync::Mutex::new(ProcessActivity::default())),
+        cmd: cmd_tx,
+    };
+    let wiring = ProjectionWiring {
+        commands: cmd_rx,
+        frames,
+        meta,
+        search,
+        events: events_tx,
+    };
+    (handle, wiring)
+}
+
 struct ActorConfig {
     cols: u16,
     rows: u16,
@@ -1092,7 +1140,7 @@ const FEED_CAPACITY: usize = 128;
 /// a bounded queue makes "the actor is the single consumer" a real contract.
 /// The local variant is a `crossbeam_channel`, the stream variant a bounded
 /// `tokio` channel with the same reasoning.
-const COMMAND_CAPACITY: usize = 256;
+pub(crate) const COMMAND_CAPACITY: usize = 256;
 
 /// Bounded queue between the actor and a stream transport (SSH). The actor
 /// blocks in `blocking_send` when the transport is behind, which propagates

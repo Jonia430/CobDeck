@@ -11,6 +11,7 @@ mod console_input;
 mod osc;
 mod process;
 mod process_tree;
+mod projection;
 mod shell;
 
 use std::path::PathBuf;
@@ -22,6 +23,7 @@ pub use actor::{
 };
 /// Default interval between local process-tree probes.
 pub use process::{PROCESS_POLL, ProcessActivity};
+pub use projection::{ProjectionCommand, ProjectionPeer, spawn_projection};
 /// The single POSIX quoting rule shared by shell integration scripts and the
 /// remote command lines the UI builds.
 pub use shell::posix_quote;
