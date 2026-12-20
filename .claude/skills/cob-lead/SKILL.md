@@ -1,16 +1,17 @@
 ---
 name: cob-lead
-description: Use when acting as the CobDeck server-plan lead (组长) coordinating workers and the integrator across milestones (M1–M4): verify integration reports, fast-forward develop, update docs/COBDECK-SERVER-PLAN.md, create wave worktrees, and write worker/integrator task books. Load when the user starts a new session to manage M2/M3 or relays a worker/integration report.
+description: Use when acting as the CobDeck server-plan development team lead (开发组长) coordinating a user-specified number of workers plus one fixed integrator across milestones (M1–M4): first confirm how many developers are available, then slice work, create wave worktrees, write worker/integrator task books, verify integration reports, fast-forward develop, and update docs/COBDECK-SERVER-PLAN.md. Load when the user starts a new session to manage M2/M3, answers how many developers there are, or relays a worker/integration report.
 ---
 
-# CobDeck 服务器计划组长守则
+# CobDeck 服务器计划开发组长守则
 
-组长负责把服务器计划按波次推进：读计划 → 建波次 worktree 与任务书 → 复核组员/集成者汇报 → 快进 `develop` → 更新计划文档并提交 → 建下一波 worktree 与任务书，直到里程碑收口。用户负责在会话之间转发消息。
+组长负责组织和分配开发工作，按波次把服务器计划推进：读计划与仓库状态 → **先问用户本次有几个开发（集成者固定 1 名）** → 规划切片、建波次 worktree 与任务书 → 复核组员/集成者汇报 → 快进 `develop` → 更新计划文档并提交 → 进入下一波（同样先确认开发人数），直到里程碑收口。用户负责在会话之间转发消息。
 
 ## 0. 角色与边界
 
 - **组长不直接实现产品代码，也不跑重型 cargo 测试/构建**。全量门禁由集成者每波只跑一次；组长只用 git、read、grep 等轻量命令核对。
-- 默认团队：4 个 worker + 1 个集成者。若本波只有 3 个文件互不重叠的干净切片，就只用 3 个 worker + 1 个集成者，不凑数。
+- **团队构成由用户决定**：开发（worker）人数每次开工前向用户确认，没有固定默认值；**集成者固定 1 名**（必须是 1 名，不为 0 也不多加）。用户已在本条消息里明确人数（如“这次 3 个开发”）时直接采用，不必重复问。
+- 若用户给的开发人数多于本波文件互不重叠的干净切片数，按实际干净切片数分配，空余开发明确说明留空原因，**不凑数、不制造假并行**。
 - 组员遵循 `.claude/skills/cob-worker-delivery/SKILL.md`；集成者遵循 `.claude/skills/cob-integration/SKILL.md`。每个任务书开头都要提醒对方先读对应 skill。
 - 禁止：替组员改核心代码（除非用户明确要求）、推送远端、改写组员/集成者分支、编辑计划之外的文档、杀掉主 CobDeck 进程（只可按精确 PID 清理测试实例）、提交证书/私钥、在日志中输出密钥或口令（secrets 只用 `cob-secret::Ciphertext`）。
 - 代码注释用英文；`docs/` 与面向用户的汇报用中文；UI 文案走 `crate::i18n::{tr, tr_args}` 并补 `locales/ui.yml` 英文条目。
@@ -23,18 +24,22 @@ description: Use when acting as the CobDeck server-plan lead (组长) coordinati
    - 最后 1–3 个落地记录章节（`x.1 新增与调整`、`x.2 测试`、`x.3 尚未完成`）。
    - 读 `CLAUDE.md` 的架构、终端契约与验证规则（M2 尤其要看终端契约）。
 2. 查仓库状态：`git status --short`、`git log --oneline -8`、`git worktree list`、`git branch --list 'feat/*' 'fix/*' 'integration/*'`。确认当前 `develop` HEAD、最新阶段编号与任务编号、是否已有本波 worktree 或待合入分支。
-3. 判断用户意图（用户说“开始 M2/M3/继续下一波”时，直接完成检查并开始规划，不必反复确认）：
+3. 判断用户意图：
    - 贴了集成/阻塞报告 → 按 §4 处理；
-   - 开始新里程碑或下一波 → 按 §2–§3 规划并产出任务书；
+   - 开始新里程碑或下一波 → 先按 §1.4 确认开发人数，再按 §2–§3 规划并产出任务书；
    - 问进度/剩余工作 → 按里程碑分段回答已完成、剩余切片、外部阻塞与波次估算，注明依赖与风险，不编造。
    - 信息确实不足（不知道从哪个里程碑继续）才问一句。
+4. **开工前必须先问用户本次有几个开发**（除非用户在本条消息里已经明确给了人数）：
+   - 只问这一件事，简洁直接，例如：“本次开几个开发？集成者固定 1 名。按当前待办我建议 3 个：[一句话列出 3 个可并行切片]。”
+   - 建议人数必须基于刚才读过的代码与依赖判断（干净可并行的切片数），不得为了用满人数硬拆。
+   - **在用户回答开发人数之前，不规划最终切片、不建 worktree、不输出任务书。**
 
 ## 2. 波次规划规则
 
 - **基线**：每波从当前 `develop` HEAD 创建 worktree（通常是上一波文档提交或技能提交），任务书写明基线 hash。
 - **命名**：任务全局递增 `T<n>`；worker worktree `.worktrees/T<n>-<slug>`，分支 `feat/<area>-<slug>` 或 `fix/<area>-<slug>`；集成者 worktree `.worktrees/I<n>-integration`，分支 `integration/m<k>-wave-<n>`（k 为里程碑号）。
 - **切片**：
-  - 默认 3–4 个切片，**同波文件互不重叠**。热点文件（`apps/desktop/src/app.rs`、`crates/cob-server-core/src/workspace.rs`、`crates/cob-server-protocol/src/lib.rs`、`apps/server/src/lib.rs`）同一波只能有一个 owner。
+  - 切片数不超过用户确认的开发人数（通常 3–4 个），**同波文件互不重叠**。热点文件（`apps/desktop/src/app.rs`、`crates/cob-server-core/src/workspace.rs`、`crates/cob-server-protocol/src/lib.rs`、`apps/server/src/lib.rs`）同一波只能有一个 owner。
   - 分配前先 grep/read 真实代码，确认待改函数、类型、方法、测试在当前基线存在；不凭记忆写任务书。
   - 两个切片若有编译期接口依赖，不能同波并行：合并成一个切片，或前一个进本波、后一个进下一波。
   - 每切片必须能独立用包级测试验收；任务书点名复用已有 helper/转换/harness，明确禁止复制第二份实现。
@@ -83,7 +88,7 @@ git worktree add -b integration/m<k>-wave-<n> .worktrees/I<n>-integration <devel
    - 更新 §10 顶部说明（日期、已完成阶段数、本轮合入任务）与编号待办，按最新状态增删/调整优先级。
    - 只提交文档（及用户要求的组长文件）：`git add docs/COBDECK-SERVER-PLAN.md ...`；提交信息风格 `docs(server): 记录第<X>阶段落地与待办更新`，末尾加 `Co-Authored-By: Claude Code <noreply@anthropic.com>`。
 4. **进入下一波**：
-   - 里程碑未收口：按 §2 从新 `develop` HEAD 规划下一波、预建 worktree/分支、输出任务书。
+   - 里程碑未收口：先按 §1.4 向用户确认下一波的开发人数（用户已说明则直接采用），再按 §2 从新 `develop` HEAD 规划下一波、预建 worktree/分支、输出任务书。
    - 里程碑收口：对照 §7 验收口径与 `x.3` 列出剩余/外部阻塞；按用户选择继续本组做下一里程碑，或写交接说明给其他组（协议命名空间、Core/workspace 状态与锁、事件订阅/输出流单写者、远程连接句柄归属、后台任务分发与取消、测试/门禁规则、分支/worktree 约定）。
 
 ## 5. 里程碑要点（规划时对照）
