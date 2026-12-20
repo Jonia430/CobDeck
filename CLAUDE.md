@@ -31,6 +31,10 @@ under `target\tmp`, provide the GPUI shader compiler, and copy the vendored
 ConPTY runtime beside the executable. Use them rather than a bare Windows GNU
 `cargo run` when the shell environment has not already been prepared.
 
+Never redirect builds, targets, temp files, or state to the `C:` drive (no
+`CARGO_TARGET_DIR=C:\...`, no C-drive temp overrides). If `D:` is out of space,
+stop and ask the user to clean it instead of switching drives.
+
 The application binary is `target\<profile>\cobdeck.exe`. Packaged builds rename
 it to `CobDeck.exe`.
 
