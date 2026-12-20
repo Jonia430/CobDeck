@@ -36,6 +36,8 @@ mod server_backend;
 mod server_events;
 #[allow(dead_code)]
 mod server_git;
+#[allow(dead_code)]
+mod server_session;
 mod terminal_pane;
 mod terminal_title_buttons;
 mod theme;
