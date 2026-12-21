@@ -257,12 +257,16 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
    - `diff`/`log`/`branches` 已切到 gix 主路径并保留系统 Git fallback（§31），filters/LFS pointer/submodule/异常仓库/等时间戳排序等兼容测试与差异修复已完成（§33）；后续扩展到 hooks、真实 LFS 进程与更复杂仓库布局。
    - 接入 merge/rebase/cherry-pick/abort/continue/resolve 等复杂写操作。
    - push 的凭据交互、超时与进度流建模。
-7. **Agent 控制面与多 agent 协作（新，待评估，2026-12-20 记录）**
-   - 目标：让 CobDeck 内的 agent 能自动发现并调用 CobDeck 的管理能力——自己开 tab/分屏、启动子 agent、注入输入、读取屏幕、等待子 agent 空闲/退出，实现类似 tmux 的多 agent 协作，而不依赖外部 tmux。
-   - 基础：复用现有布局树（`cob-layout` 的 tab/split/pane id）、`cob-session` 有序命令队列、`cob-term-core` 只读 `Frame` 快照和 `cob-agent` 状态探测，新增一个桌面端本地控制面（命名管道或回环 TCP + 状态目录令牌，监听放 `crate::runtime::runtime()`，命令经 `cx.update` 回主线程）；默认仅操作自身或自己创建的 pane。
-   - 建议能力：`list` / `new-pane`（`--cwd`/`--cmd`/`--title`）/ `send` / `capture`（从 `Frame` 渲染文本）/ `wait`（`--agent-idle`/`--exit`/`--pattern`）/ `kill`；创建 pane 时注入 `COBDECK_*` 发现环境变量（端点、令牌、pane id、workspace 等）。
-   - 发现渠道分三档：① `cobdeck ctl` CLI + MCP server（`cobdeck mcp`，Claude Code/Codex 等通用扩展点，最稳）；② skill/指令片段一键安装（写入各 agent 配置，让模型主动选用）；③ `tmux` 兼容 shim（PATH 前置 + `$TMUX`/`$TMUX_PANE`，翻译 `split-window`/`send-keys`/`capture-pane`/`list-panes` 等子集），用于只认 tmux 的官方多 agent 功能（如 Claude Code teammate 模式），需实测抓取上游实际调用并加回归测试。三者共用同一控制面，互不冲突。
-   - 推进顺序：控制面 + CLI（MVP）→ MCP → tmux shim → 指令/配置安装；本地桌面优先，远程 pane 的控制面复用经 `cobdeck-server` 协议扩展作为后续阶段。与 M3 相关但不由 M3 验收口径约束，暂列独立待办。
+7. **Agent 控制面与多 agent 协作（新，2026-12-21 更新已确认范围，待实现）**
+   - 目标：让 CobDeck 内的 agent 能自动发现并操作 CobDeck 及同 workspace 的其他 agent——自己开 tab/分屏、启动子 agent、注入输入、读取屏幕、等待子 agent 空闲/退出、把焦点拉回自身，实现类似 tmux 的多 agent 协作，而不依赖外部 tmux。
+   - 身份与自省：调用方以稳定 `pane_id` + 每 pane 独立的 capability token 识别（token 随终端启动环境注入）；tab/workspace 归属每次由布局实时反查，不依赖启动时环境变量快照。`whoami` 返回调用方 pane、当前 tab、workspace、cwd、agent 状态、host 等；`list` 的只读范围为 **B 档：仅调用方所在 workspace 内的全部 tab/pane 元数据**（id、标题、cwd、agent 状态、是否自己创建、是否可控制），不跨 workspace、不跨 host。
+   - 布局与命名：`split` 在目标 pane（默认自身，可 `--pane`）所在 tab 内拆分（row/column，支持 `--cwd`/`--cmd`/`--title`/`--ratio`/`--no-focus`）；`new-tab` 在调用方所在 workspace 新建 tab（支持标题/cwd/命令/`--no-focus`）；`rename-pane` 改 `custom_title`；`rename-tab` 允许改自己创建的 tab，也允许改自己当前所在的 tab（不限定原为默认编号标题）。`send`/`capture`/`kill`/`rename-pane`/`split`/`focus` 仍限于自身 + 自己创建的 pane。
+   - 焦点：UI 层 split/new-tab 本身会抢应用内焦点，因此暴露 `focus [--pane <id>]`（默认自身）：切到该 workspace 的 active tab、设 active pane、窗口内键盘焦点落到该 pane；权限限于自身 + 自己创建的 pane；**不抢 OS 窗口焦点**。agent 被抢焦点后可用 `focus` 拉回自身，创建时也可用 `--no-focus`。
+   - 交互：`send` 经 `SessionHandle` 有序队列写入授权 pane（默认补回车，可 `--no-enter`）；`capture` 保留，返回只读最新 `Frame::visible_text()` 可见文本（用于 `wait --pattern`、读取子 agent 结果/错误，并对应后续 tmux `capture-pane`）；`wait` 支持 `--agent-idle`/`--exit`/`--pattern` + timeout；`kill` 仅结束自身或自建 pane 的 session，绝不按进程名清理。
+   - Agent 状态：`whoami`/`list` 直接读取 `SessionHandle::meta()` 的归一化状态（`SessionStatus`：Starting/Unknown/Working/Thinking/Waiting/Blocked/Idle/Exited/Error）及 agent id/name/version、task、exit_code；不新建 agent 上报协议（上游 OSC 7501 Program Status Protocol rev 0.4 属后续，控制面不等它）。`wait --agent-idle` 要求 `meta.agent.is_some()`，并先观察到离开 Idle 再回到 Idle，避免 send 后立即误返回；普通 shell 报错并提示改用 `--exit`/`--pattern`。
+   - 明确不暴露：工作区创建/删除/重命名/切换 active、改 workspace root/tag；跨 workspace/window 移动 tab/pane；host 切换与连接管理；设置、文件写、git 写；远程 pane（SSH/server）首版返回 `unsupported`；抢 OS 窗口焦点。
+   - 首版技术选型：新增纯协议 crate `cob-control-protocol`（NDJSON 编解码，无 GPUI 依赖）+ 桌面端 `apps/desktop/src/control/` 本地控制面（回环 TCP `127.0.0.1:0` + NDJSON、状态目录 discovery 文件、监听在 `crate::runtime::runtime()`，需改 UI 状态的命令经每窗口 GPUI 任务回主线程）；外部入口为同二进制的 `cobdeck ctl` CLI（状态目录管理员 token 仅给外部 CLI，不注入 agent 环境；权限始终围绕 caller pane）。新 pane 注入 `COBDECK_CONTROL_ENDPOINT`/`COBDECK_CONTROL_TOKEN`/`COBDECK_PANE_ID`/`COBDECK_EXE`，不注入 workspace 快照。
+   - 推进顺序：共享协议 crate → 桌面本地控制面 → `cobdeck ctl` CLI（MVP）→ MCP server（`cobdeck mcp`）→ tmux 兼容 shim（PATH 前置 + `$TMUX`/`$TMUX_PANE` 翻译 `split-window`/`send-keys`/`capture-pane`/`list-panes` 子集，用于只认 tmux 的官方多 agent 功能）→ skill/指令一键安装 → 远程 pane 控制面（经 `cobdeck-server` 协议扩展）。与 M3 相关但不由 M3 验收口径约束，暂列独立待办。
 8. **后续里程碑**
    - M1 已于 2026-12-20 第二十四阶段后按 §7 验收口径收口（§34–§37）；剩余外部阻塞为跨平台 `cobdeck-server` 二进制资产与真实 SSH 主机端到端验证；桌面下载续传 UI 作为后续可选增强，不阻塞 M1。
    - M2 第一、二、三、四波 T22–T25、T28–T31、T32–T34、T35 已合入（§38–§41），桌面端投影接线已完成；按 §7 剩余真实主机断线恢复端到端（外部阻塞）与桌面重启重附着；M3（Agent 状态与任务保持）依赖 M2；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。
