@@ -561,19 +561,13 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
                 Some(self.preferred_placement.get().unwrap_or(Placement::Right)),
             ),
         };
-        Some(
-            div()
-                .absolute()
-                .left(bounds.origin().x)
-                .top(bounds.origin().y)
-                .w(bounds.size().width)
-                .h(bounds.size().height)
-                .rounded(cx.theme().radius_lg)
-                .border_1()
-                .border_color(cx.theme().primary)
-                .bg(cx.theme().primary.opacity(0.16))
-                .into_any_element(),
-        )
+        Some(crate::ui::drop_highlight::drop_highlight(
+            bounds.origin().x.as_f32(),
+            bounds.origin().y.as_f32(),
+            bounds.size().width.as_f32(),
+            bounds.size().height.as_f32(),
+            cx,
+        ))
     }
 }
 
