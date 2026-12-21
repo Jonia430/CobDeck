@@ -330,6 +330,7 @@ impl Render for PaneDockDragGhost {
                     .border_color(cx.theme().primary)
                     .bg(cx.theme().tab_bar)
                     .text_xs()
+                    .text_color(cx.theme().foreground)
                     .child(self.title.clone()),
             )
     }
