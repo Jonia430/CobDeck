@@ -25,6 +25,7 @@ use cob_ssh::{ConnectionState, SshAuth, SshConfig, SshControl, SshSession};
 use cob_workspace::{SidebarNode, Workspace, WorkspaceSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Placement;
+use gpui_kit::component::dock::AnyDrag;
 use gpui_kit::component::{
     ActiveTheme as _, Collapsible, Disableable as _, Icon, IndexPath, Selectable as _,
     Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
@@ -858,6 +859,20 @@ struct TabLayoutDropPreview {
     top: f32,
     width: f32,
     height: f32,
+}
+
+/// Where a dragged pane would land in the top-level tab strip, and which pane
+/// is being dragged. A drop creates a new tab for that pane at this slot.
+#[derive(Clone, Debug, PartialEq)]
+struct PaneTabDropPreview {
+    pane_id: String,
+    /// Insertion index counted against the tab strip before the source tab
+    /// loses the pane.
+    insertion_index: usize,
+    /// The pointer is in the left half of the strip, so the hint sits on the
+    /// opposite side and stays clear of the drag preview that follows the
+    /// pointer to the right.
+    pointer_on_left: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -6239,6 +6254,8 @@ pub struct DeckApp {
     sidebar_drop_target: Option<SidebarDropTarget>,
     /// Live drop target while a top-level tab is dragged over the pane area.
     tab_layout_drop: Option<TabLayoutDropPreview>,
+    /// Live drop target while a pane is dragged over the top-level tab strip.
+    pane_tab_drop: Option<PaneTabDropPreview>,
     sidebar_width: f32,
     search_generation: u64,
     /// Cooperative cancellation for the running local walk.
@@ -7951,6 +7968,7 @@ impl DeckApp {
             sidebar_collapsed: false,
             sidebar_drop_target: None,
             tab_layout_drop: None,
+            pane_tab_drop: None,
             sidebar_width: layouts.sidebar.width,
             search_generation: 0,
             search_cancel: None,
@@ -11006,6 +11024,140 @@ impl DeckApp {
         }
         self.pane_docks
             .remove(&pane_dock_key(&host_id, &workspace_id, &drag.tab_id));
+        self.focus_active_tab(window, cx);
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    fn set_pane_tab_drop(&mut self, next: Option<PaneTabDropPreview>, cx: &mut Context<Self>) {
+        if self.pane_tab_drop != next {
+            self.pane_tab_drop = next;
+            cx.notify();
+        }
+    }
+
+    fn update_pane_tab_drop(
+        &mut self,
+        pane_id: &str,
+        insertion_index: Option<usize>,
+        pointer_on_left: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = insertion_index.and_then(|insertion_index| {
+            let space = self.current_space()?;
+            space.layout.pane_tab(pane_id)?;
+            let pointer_on_left = pointer_on_left
+                .or_else(|| {
+                    self.pane_tab_drop
+                        .as_ref()
+                        .filter(|preview| preview.pane_id == pane_id)
+                        .map(|preview| preview.pointer_on_left)
+                })
+                .unwrap_or(false);
+            Some(PaneTabDropPreview {
+                pane_id: pane_id.to_string(),
+                insertion_index: insertion_index.min(space.layout.tabs.len()),
+                pointer_on_left,
+            })
+        });
+        self.set_pane_tab_drop(next, cx);
+    }
+
+    fn clear_pane_tab_drop(&mut self, cx: &mut Context<Self>) {
+        self.set_pane_tab_drop(None, cx);
+    }
+
+    fn drop_pane_into_new_tab(
+        &mut self,
+        drag: &AnyDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let preview = self.pane_tab_drop.take();
+        let Some(pane_id) = crate::pane_dock::dragged_pane_id(drag).map(str::to_string) else {
+            cx.notify();
+            return;
+        };
+        let insertion_index = preview
+            .filter(|preview| preview.pane_id == pane_id)
+            .map(|preview| preview.insertion_index);
+        self.detach_pane_into_new_tab(&pane_id, insertion_index, window, cx);
+    }
+
+    /// Move one pane out of its tab into a new tab. The new tab takes the
+    /// pane's title when the source tab keeps other panes, or preserves the
+    /// source tab's title when the pane was alone.
+    fn detach_pane_into_new_tab(
+        &mut self,
+        pane_id: &str,
+        insertion_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
+        let workspace_id = self.active_ws.clone();
+        let new_tab_id = self.fresh_id('t');
+        let Some(space) = self.current_space_mut() else {
+            cx.notify();
+            return;
+        };
+        let Some(source_tab_id) = space.layout.pane_tab(pane_id).map(|tab| tab.id.clone()) else {
+            cx.notify();
+            return;
+        };
+        let source_tab_title = space
+            .layout
+            .tab(&source_tab_id)
+            .map(|tab| tab.title.clone())
+            .unwrap_or_default();
+        let single_pane_source = space
+            .layout
+            .tab(&source_tab_id)
+            .is_some_and(|tab| tab.leaves().len() <= 1);
+        let title = if single_pane_source {
+            source_tab_title.clone()
+        } else {
+            space
+                .panes
+                .get(pane_id)
+                .map(|pane| pane.title(cx).to_string())
+                .or_else(|| {
+                    space
+                        .pending_remote_panes
+                        .get(pane_id)
+                        .map(|pending| pending.record().title.clone())
+                })
+                .or_else(|| {
+                    space
+                        .deferred_remote_terminals
+                        .get(pane_id)
+                        .map(|record| record.title.clone())
+                })
+                .map(|title| title.trim().to_string())
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| source_tab_title.clone())
+        };
+        let title = if title.trim().is_empty() {
+            next_numbered_title(space.layout.tabs.iter().map(|tab| tab.title.as_str()))
+        } else {
+            title
+        };
+        let index = insertion_index.unwrap_or(space.layout.tabs.len());
+        if !space
+            .layout
+            .move_pane_to_new_tab(&source_tab_id, pane_id, new_tab_id, title, index)
+        {
+            cx.notify();
+            return;
+        }
+        space.clear_preview_tab(&source_tab_id);
+        let source_removed = space.layout.tab(&source_tab_id).is_none();
+        if source_removed {
+            self.pane_docks
+                .remove(&pane_dock_key(&host_id, &workspace_id, &source_tab_id));
+        }
         self.focus_active_tab(window, cx);
         self.reconcile_marks(cx);
         self.sync_pane_visibility(cx);
@@ -18345,6 +18497,9 @@ impl Render for DeckApp {
             return overlay;
         }
         self.sync_pty_resize_hold(cx.has_active_drag(), cx);
+        if !cx.has_active_drag() {
+            self.pane_tab_drop = None;
+        }
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
         self.remember_window_size(window, cx);
@@ -18778,6 +18933,84 @@ mod session_pane_zoom_tests {
                     ..
                 })
             ));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dragging_a_pane_to_the_tab_bar_creates_a_new_tab(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_id = shell.workspace_a.clone();
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "Tab 1", "a"));
+        assert!(layout.split_pane("t1", "a", SplitDirection::Row, "s1", "b", 0.5));
+        layout.add_tab(TabLayout::new("t2", "Tab 2", "c"));
+        assert!(layout.activate_tab("t1"));
+        set_layout(&mut shell, &workspace_id, layout);
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.detach_pane_into_new_tab("b", Some(1), window, cx);
+            });
+        });
+
+        shell.cx.update(|_, cx| {
+            let space = &shell.app.read(cx).spaces[&workspace_id];
+            let ids: Vec<&str> = space
+                .layout
+                .tabs
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect();
+            assert_eq!(ids.len(), 3);
+            assert_eq!(ids[0], "t1");
+            assert_eq!(ids[2], "t2");
+            let new_id = ids[1];
+            let new_tab = space.layout.tab(new_id).unwrap();
+            assert_eq!(new_tab.leaves(), vec!["b"]);
+            assert_eq!(space.layout.active_tab.as_deref(), Some(new_id));
+            assert_eq!(space.layout.tab("t1").unwrap().leaves(), vec!["a"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dragging_the_only_pane_out_removes_the_source_tab_and_its_dock(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_id = shell.workspace_a.clone();
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "1", "a"));
+        layout.add_tab(TabLayout::new("t2", "2", "b"));
+        set_layout(&mut shell, &workspace_id, layout.clone());
+        let key = install_dock(
+            &mut shell,
+            &workspace_id,
+            "t2",
+            snapshot_for(&layout, "t2", "b"),
+        );
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.detach_pane_into_new_tab("b", Some(2), window, cx);
+            });
+        });
+
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            let space = &app.spaces[&workspace_id];
+            let ids: Vec<&str> = space
+                .layout
+                .tabs
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect();
+            assert_eq!(ids.len(), 2);
+            assert_eq!(ids[0], "t1");
+            assert_ne!(ids[1], "t1");
+            assert!(space.layout.tab("t2").is_none());
+            let new_tab = space.layout.tab(ids[1]).unwrap();
+            assert_eq!(new_tab.title, "2");
+            assert_eq!(new_tab.leaves(), vec!["b"]);
+            assert_eq!(space.layout.active_tab.as_deref(), Some(ids[1]));
+            assert!(!app.pane_docks.contains_key(&key));
         });
     }
 
@@ -20501,6 +20734,7 @@ impl DeckApp {
 
     fn tab_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let drag_clear_owner = cx.entity().downgrade();
+        let pane_drop_tab_owner = cx.entity().downgrade();
         let bg = cx.theme().tab_bar;
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
@@ -20511,6 +20745,10 @@ impl DeckApp {
                 space.layout.tabs.iter().position(|tab| tab.id == active)
             })
             .unwrap_or(0);
+        let tab_count = self
+            .current_space()
+            .map_or(0, |space| space.layout.tabs.len());
+        let pane_tab_drop = self.pane_tab_drop.clone().filter(|_| cx.has_active_drag());
 
         let tabs: Vec<Tab> = self
             .current_space()
@@ -20558,6 +20796,13 @@ impl DeckApp {
                         };
                         let drop_target = tab.id.clone();
                         let drag_clear = drag_clear_owner.clone();
+                        let pane_drop_tab = pane_drop_tab_owner.clone();
+                        let insert_before = pane_tab_drop
+                            .as_ref()
+                            .is_some_and(|drop| drop.insertion_index == index);
+                        let insert_after = pane_tab_drop.as_ref().is_some_and(|drop| {
+                            drop.insertion_index == index + 1 && index + 1 < tab_count
+                        });
                         let mut tab_element = Tab::new()
                             .label(title)
                             .prefix(
@@ -20570,6 +20815,7 @@ impl DeckApp {
                             .on_drag(drag, move |drag, _, _, cx| {
                                 let _ = drag_clear.update(cx, |this, cx| {
                                     this.clear_tab_layout_drop(cx);
+                                    this.clear_pane_tab_drop(cx);
                                 });
                                 cx.new(|_| TabDragGhost {
                                     title: drag.title.clone(),
@@ -20583,6 +20829,34 @@ impl DeckApp {
                                 } else {
                                     this.border_l_2().border_color(cx.theme().primary)
                                 }
+                            })
+                            .on_drag_move::<AnyDrag>(move |event, _window, cx| {
+                                let position = event.event.position;
+                                if !event.bounds.contains(&position) {
+                                    return;
+                                }
+                                let Some(pane_id) =
+                                    crate::pane_dock::dragged_pane_id(event.drag(cx))
+                                else {
+                                    return;
+                                };
+                                let insertion_index = if position.x
+                                    < event.bounds.origin.x + event.bounds.size.width * 0.5
+                                {
+                                    index
+                                } else {
+                                    index + 1
+                                };
+                                let pane_id = pane_id.to_string();
+                                let owner = pane_drop_tab.clone();
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.update_pane_tab_drop(
+                                        &pane_id,
+                                        Some(insertion_index),
+                                        None,
+                                        cx,
+                                    );
+                                });
                             })
                             .on_drop(cx.listener(move |this, drag: &TabDrag, _window, cx| {
                                 this.reorder_tab_on_drop(&drag.tab_id, &drop_target, cx);
@@ -20606,6 +20880,11 @@ impl DeckApp {
                         if preview {
                             tab_element = tab_element.italic();
                         }
+                        if insert_before {
+                            tab_element = tab_element.border_l_2().border_color(cx.theme().primary);
+                        } else if insert_after {
+                            tab_element = tab_element.border_r_2().border_color(cx.theme().primary);
+                        }
                         tab_element
                     })
                     .collect()
@@ -20623,9 +20902,6 @@ impl DeckApp {
         let menu_close_right = menu_new.clone();
         let menu_close_all = menu_new.clone();
         let menu_close_files = menu_new.clone();
-        let tab_count = self
-            .current_space()
-            .map_or(0, |space| space.layout.tabs.len());
         let has_open_files = self.current_space().is_some_and(|space| {
             space.layout.tabs.iter().any(|tab| {
                 tab.leaves().into_iter().any(|pane_id| {
@@ -20635,12 +20911,84 @@ impl DeckApp {
             })
         });
 
+        let pane_drop_area_owner = cx.entity().downgrade();
+        let pane_drop_at_end = pane_tab_drop
+            .as_ref()
+            .is_some_and(|drop| drop.insertion_index >= tab_count);
+        let pane_drop_pointer_on_left = pane_tab_drop
+            .as_ref()
+            .is_some_and(|drop| drop.pointer_on_left);
+        let pane_tab_hint = pane_tab_drop.as_ref().map(|_| {
+            let foreground = cx.theme().primary_foreground;
+            let primary = cx.theme().primary;
+            div()
+                .debug_selector(|| "v1-pane-tab-drop-hint".into())
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .when(pane_drop_pointer_on_left, |this| this.right(px(48.0)))
+                .when(!pane_drop_pointer_on_left, |this| this.left(px(12.0)))
+                .flex()
+                .items_center()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .h(px(24.0))
+                        .px_2()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(primary)
+                        .bg(primary)
+                        .child(Icon::new(IconName::Plus).xsmall().text_color(foreground))
+                        .child(
+                            Label::new(tr("松开以新建标签页"))
+                                .text_xs()
+                                .text_color(foreground),
+                        ),
+                )
+                .into_any_element()
+        });
         div()
             .id("v1-tab-bar-area")
+            .relative()
             .flex_shrink_0()
             .bg(bg)
             .border_b_1()
             .border_color(border)
+            .when(pane_tab_drop.is_some(), |this| {
+                this.bg(cx.theme().tokens.drop_target)
+                    .border_color(cx.theme().primary)
+            })
+            .on_drag_move::<AnyDrag>(move |event, _window, cx| {
+                let position = event.event.position;
+                if !event.bounds.contains(&position) {
+                    let owner = pane_drop_area_owner.clone();
+                    let _ = owner.update(cx, |this, cx| this.clear_pane_tab_drop(cx));
+                    return;
+                }
+                let pane_id = crate::pane_dock::dragged_pane_id(event.drag(cx)).map(str::to_string);
+                let pointer_on_left =
+                    position.x < event.bounds.origin.x + event.bounds.size.width * 0.5;
+                let owner = pane_drop_area_owner.clone();
+                let _ = owner.update(cx, |this, cx| match pane_id {
+                    Some(pane_id) => {
+                        let tab_count = this
+                            .current_space()
+                            .map_or(0, |space| space.layout.tabs.len());
+                        this.update_pane_tab_drop(
+                            &pane_id,
+                            Some(tab_count),
+                            Some(pointer_on_left),
+                            cx,
+                        );
+                    }
+                    None => this.clear_pane_tab_drop(cx),
+                });
+            })
+            .on_drop(cx.listener(|this, drag: &AnyDrag, window, cx| {
+                this.drop_pane_into_new_tab(drag, window, cx);
+            }))
             .context_menu(move |menu, _window, cx| {
                 let new_tab = menu_new.clone();
                 let rename_tab = menu_rename.clone();
@@ -20764,6 +21112,11 @@ impl DeckApp {
                             .h_full()
                             .flex_grow_1()
                             .min_w_16()
+                            .when(pane_drop_at_end, |this| {
+                                this.bg(cx.theme().tokens.drop_target)
+                                    .border_l_2()
+                                    .border_color(cx.theme().primary)
+                            })
                             .drag_over::<TabDrag>(move |this, drag, _, cx| {
                                 let after_last = tab_count > 0 && drag.source_index + 1 < tab_count;
                                 let this = this.bg(cx.theme().tokens.drop_target);
@@ -20790,6 +21143,7 @@ impl DeckApp {
                         ),
                     ),
             )
+            .children(pane_tab_hint)
     }
 
     fn main_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

@@ -710,6 +710,60 @@ impl Layout {
         true
     }
 
+    /// Move one pane into a new tab inserted at `insertion_index` (counted
+    /// against the tab strip before the move; clamped to the strip). The
+    /// source tab keeps its remaining panes and collapses the split; a tab
+    /// left empty is removed. The new tab becomes active.
+    ///
+    /// Returns `false` without changing the layout when the source tab or
+    /// pane is missing, the pane id is empty, or the new tab id is empty or
+    /// already in use.
+    pub fn move_pane_to_new_tab(
+        &mut self,
+        source_tab_id: &str,
+        pane_id: &str,
+        new_tab_id: impl Into<String>,
+        title: impl Into<String>,
+        insertion_index: usize,
+    ) -> bool {
+        let new_tab_id = new_tab_id.into();
+        if new_tab_id.is_empty() || pane_id.is_empty() {
+            return false;
+        }
+        if self.tabs.iter().any(|tab| {
+            tab.id == new_tab_id
+                || tab.contains(&new_tab_id)
+                || tab
+                    .split_ids()
+                    .into_iter()
+                    .any(|split_id| split_id == new_tab_id)
+        }) {
+            return false;
+        }
+        let Some(source_index) = self.tabs.iter().position(|tab| tab.id == source_tab_id) else {
+            return false;
+        };
+        if !self.tabs[source_index].contains(pane_id) {
+            return false;
+        }
+        let source_becomes_empty = self.tabs[source_index].leaves().len() == 1;
+        let mut insertion_index = insertion_index.min(self.tabs.len());
+        if !self.remove_pane(source_tab_id, pane_id) {
+            return false;
+        }
+        if source_becomes_empty {
+            self.remove_tab(source_tab_id);
+            if source_index < insertion_index {
+                insertion_index -= 1;
+            }
+        }
+        let insertion_index = insertion_index.min(self.tabs.len());
+        let tab = TabLayout::new(new_tab_id, title, pane_id);
+        self.active_tab = Some(tab.id.clone());
+        self.tabs.insert(insertion_index, tab);
+        true
+    }
+
     pub fn remove_pane(&mut self, tab_id: &str, pane_id: &str) -> bool {
         let Some(tab) = self.tab_mut(tab_id) else {
             return false;
@@ -1269,6 +1323,73 @@ mod tests {
         assert_eq!(*direction, SplitDirection::Row);
         assert_eq!(first.leaves(), vec!["p2", "p3"]);
         assert_eq!(second.leaves(), vec!["p1"]);
+    }
+
+    #[test]
+    fn moving_a_pane_to_a_new_tab_collapses_the_source_tree() {
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "main", "p1"));
+        assert!(layout.split_pane("t1", "p1", SplitDirection::Row, "s1", "p2", 0.5));
+        assert!(layout.split_pane("t1", "p2", SplitDirection::Column, "s2", "p3", 0.5));
+        layout.add_tab(TabLayout::new("t2", "other", "p4"));
+        assert!(layout.activate_tab("t1"));
+
+        assert!(layout.move_pane_to_new_tab("t1", "p2", "t3", "pane 2", 1));
+
+        assert_eq!(
+            layout
+                .tabs
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t1", "t3", "t2"]
+        );
+        assert_eq!(layout.active_tab.as_deref(), Some("t3"));
+        let moved = layout.tab("t3").unwrap();
+        assert_eq!(moved.title, "pane 2");
+        assert_eq!(moved.leaves(), vec!["p2"]);
+        assert_eq!(moved.active_pane.as_deref(), Some("p2"));
+        let source = layout.tab("t1").unwrap();
+        assert_eq!(source.leaves(), vec!["p1", "p3"]);
+        assert_eq!(source.active_pane.as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn moving_the_only_pane_out_removes_the_source_tab_slot() {
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "1", "p1"));
+        layout.add_tab(TabLayout::new("t2", "2", "p2"));
+        layout.add_tab(TabLayout::new("t3", "3", "p3"));
+        assert!(layout.activate_tab("t2"));
+
+        // Dropping after t2 keeps the new tab where t2 was.
+        assert!(layout.move_pane_to_new_tab("t2", "p2", "t4", "moved", 2));
+        assert_eq!(
+            layout
+                .tabs
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t1", "t4", "t3"]
+        );
+        assert_eq!(layout.active_tab.as_deref(), Some("t4"));
+        assert!(layout.tab("t2").is_none());
+        assert_eq!(layout.tab("t4").unwrap().leaves(), vec!["p2"]);
+    }
+
+    #[test]
+    fn moving_a_pane_to_a_new_tab_rejects_invalid_requests() {
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "1", "p1"));
+        layout.add_tab(TabLayout::new("t2", "2", "p2"));
+        let before = layout.clone();
+
+        assert!(!layout.move_pane_to_new_tab("t1", "p2", "t3", "x", 0));
+        assert!(!layout.move_pane_to_new_tab("missing", "p1", "t3", "x", 0));
+        assert!(!layout.move_pane_to_new_tab("t1", "p1", "t2", "x", 0));
+        assert!(!layout.move_pane_to_new_tab("t1", "", "t3", "x", 0));
+        assert!(!layout.move_pane_to_new_tab("t1", "p1", "", "x", 0));
+        assert_eq!(layout, before);
     }
 
     #[test]

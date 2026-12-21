@@ -153,7 +153,16 @@ pub(crate) struct PaneDockDragGhost {
 #[derive(Clone)]
 struct PaneDockDrag {
     panel: PanelId,
+    pane_id: String,
     preferred_placement: Rc<Cell<Option<Placement>>>,
+}
+
+/// The CobDeck pane id carried by an active Dock drag, or `None` when another
+/// kind of host drag is in flight.
+pub(crate) fn dragged_pane_id(drag: &AnyDrag) -> Option<&str> {
+    drag.value()
+        .downcast_ref::<PaneDockDrag>()
+        .map(|drag| drag.pane_id.as_str())
 }
 
 /// Drag source for panes that draw their own header instead of using the
@@ -161,16 +170,18 @@ struct PaneDockDrag {
 #[derive(Clone)]
 pub(crate) struct PaneDragSource {
     panel: PanelId,
+    pane_id: String,
 }
 
 impl PaneDragSource {
-    fn for_panel(panel: PanelId) -> Self {
-        Self { panel }
+    fn for_panel(panel: PanelId, pane_id: String) -> Self {
+        Self { panel, pane_id }
     }
 
     fn drag_payload(&self) -> AnyDrag {
         AnyDrag::new(PaneDockDrag {
             panel: self.panel,
+            pane_id: self.pane_id.clone(),
             preferred_placement: Rc::new(Cell::new(None)),
         })
     }
@@ -666,7 +677,8 @@ impl DockPanePanel {
     }
 
     fn attach_pane_drag(&self, cx: &mut Context<Self>) {
-        let source = PaneDragSource::for_panel(PanelId::from(cx.entity().entity_id()));
+        let source =
+            PaneDragSource::for_panel(PanelId::from(cx.entity().entity_id()), self.pane_id.clone());
         match &self.content {
             PaneDockContent::Editor(pane) => {
                 pane.update(cx, |pane, cx| pane.set_pane_drag(Some(source), cx));
@@ -775,6 +787,7 @@ impl Panel for DockPanePanel {
         let drag = self.source.map(|_| {
             AnyDrag::new(PaneDockDrag {
                 panel: PanelId::from(cx.entity().entity_id()),
+                pane_id: self.pane_id.clone(),
                 preferred_placement: Rc::new(Cell::new(None)),
             })
         });
