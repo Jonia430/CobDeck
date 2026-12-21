@@ -508,15 +508,15 @@ fn remap_cached_foreground(colour: Rgb, old_bg: Rgb, new_bg: Rgb, target: &Palet
         return new_bg;
     }
 
-    let source_contrast = contrast_ratio(colour, old_bg);
-    let default_contrast = contrast_ratio(target.foreground, target.background);
+    let source_contrast = colour.contrast_ratio(old_bg);
+    let default_contrast = target.foreground.contrast_ratio(target.background);
     let desired_contrast = source_contrast.clamp(
         MIN_REMAPPED_CONTRAST,
         default_contrast.max(MIN_REMAPPED_CONTRAST),
     );
-    let dark_text = contrast_ratio(Rgb::new(0, 0, 0), new_bg)
-        >= contrast_ratio(Rgb::new(255, 255, 255), new_bg);
-    let background_luminance = relative_luminance(new_bg);
+    let dark_text =
+        Rgb::new(0, 0, 0).contrast_ratio(new_bg) >= Rgb::new(255, 255, 255).contrast_ratio(new_bg);
+    let background_luminance = new_bg.relative_luminance();
     let target_luminance = if dark_text {
         (background_luminance + 0.05) / desired_contrast - 0.05
     } else {
@@ -537,7 +537,7 @@ fn recolour_with_luminance(colour: Rgb, target_luminance: f32) -> Rgb {
     let mut high = 1.0;
     for _ in 0..20 {
         let mid = (low + high) * 0.5;
-        if relative_luminance(hsl_to_rgb(hsl.hue, hsl.saturation, mid)) < target_luminance {
+        if hsl_to_rgb(hsl.hue, hsl.saturation, mid).relative_luminance() < target_luminance {
             low = mid;
         } else {
             high = mid;
@@ -605,24 +605,6 @@ fn hsl_to_rgb(hue: f32, saturation: f32, lightness: f32) -> Rgb {
         channel(hue),
         channel(hue - 1.0 / 3.0),
     )
-}
-
-fn relative_luminance(colour: Rgb) -> f32 {
-    let channel = |value: u8| {
-        let value = value as f32 / 255.0;
-        if value <= 0.04045 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * channel(colour.r) + 0.7152 * channel(colour.g) + 0.0722 * channel(colour.b)
-}
-
-fn contrast_ratio(a: Rgb, b: Rgb) -> f32 {
-    let a = relative_luminance(a);
-    let b = relative_luminance(b);
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 #[cfg(test)]
@@ -717,7 +699,7 @@ mod tests {
     }
 
     fn assert_readable(fg: Rgb, bg: Rgb) {
-        let contrast = contrast_ratio(fg, bg);
+        let contrast = fg.contrast_ratio(bg);
         assert!(
             contrast >= 4.4,
             "{fg:?} on {bg:?} has only {contrast:.2}:1 contrast"
@@ -814,7 +796,7 @@ mod tests {
 
         assert_readable(dark.cells[0].fg, dawn.background);
         assert!(
-            relative_luminance(dark.cells[0].fg) < relative_luminance(dawn.background),
+            dark.cells[0].fg.relative_luminance() < dawn.background.relative_luminance(),
             "white prose did not become dark text"
         );
         let yellow = dark.cells[1].fg;
@@ -853,7 +835,7 @@ mod tests {
         assert_readable(light.cells[1].fg, graphite.background);
         assert!(light.cells[2].bg.g > light.cells[2].bg.r);
         assert!(light.cells[2].bg.g > light.cells[2].bg.b);
-        assert!(relative_luminance(light.cells[2].bg) < 0.2);
+        assert!(light.cells[2].bg.relative_luminance() < 0.2);
         assert_readable(light.cells[2].fg, light.cells[2].bg);
         assert!(light.cells[3].bg.g > light.cells[3].bg.r);
         assert!(light.cells[3].bg.g > light.cells[3].bg.b);
