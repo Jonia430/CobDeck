@@ -26,6 +26,8 @@ use cob_server_protocol::{GitLogResult, GitStatusResult};
 use cob_ssh::{ConnectionState, SshAuth, SshConfig, SshControl, SshSession};
 use cob_workspace::{SidebarNode, Workspace, WorkspaceSet};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Placement;
+use gpui_kit::component::dock::AnyDrag;
 use gpui_kit::component::{
     ActiveTheme as _, Collapsible, Disableable as _, Icon, IndexPath, Selectable as _,
     Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
@@ -855,6 +857,231 @@ struct TabDrag {
     title: SharedString,
 }
 
+/// Where a dragged top-level tab would land inside the visible pane area.
+#[derive(Clone, Debug, PartialEq)]
+struct TabLayoutDropPreview {
+    source_tab_id: String,
+    target_tab_id: String,
+    target_pane_id: String,
+    placement: Placement,
+    /// Highlight rectangle relative to the pane-area wrapper.
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+}
+
+/// Where a dragged pane would land in the top-level tab strip, and which pane
+/// is being dragged. A drop creates a new tab for that pane at this slot.
+#[derive(Clone, Debug, PartialEq)]
+struct PaneTabDropPreview {
+    pane_id: String,
+    /// Insertion index counted against the tab strip before the source tab
+    /// loses the pane.
+    insertion_index: usize,
+    /// The pointer is in the left half of the strip, so the hint sits on the
+    /// opposite side and stays clear of the drag preview that follows the
+    /// pointer to the right.
+    pointer_on_left: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PaneSlotRect {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+}
+
+impl PaneSlotRect {
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.left
+            && x <= self.left + self.width
+            && y >= self.top
+            && y <= self.top + self.height
+    }
+
+    fn center_distance(&self, x: f32, y: f32) -> f32 {
+        let dx = x - (self.left + self.width * 0.5);
+        let dy = y - (self.top + self.height * 0.5);
+        dx * dx + dy * dy
+    }
+
+    fn highlight(self, placement: Placement) -> Self {
+        let half_width = self.width * 0.5;
+        let half_height = self.height * 0.5;
+        match placement {
+            Placement::Left => Self {
+                width: half_width,
+                ..self
+            },
+            Placement::Right => Self {
+                left: self.left + half_width,
+                width: half_width,
+                ..self
+            },
+            Placement::Top => Self {
+                height: half_height,
+                ..self
+            },
+            Placement::Bottom => Self {
+                top: self.top + half_height,
+                height: half_height,
+                ..self
+            },
+        }
+    }
+}
+
+/// Split the visible pane rectangle using the same ratios as the layout tree.
+fn collect_pane_slots(node: &PaneNode, rect: PaneSlotRect, out: &mut Vec<(String, PaneSlotRect)>) {
+    match node {
+        PaneNode::Leaf { pane_id } => out.push((pane_id.clone(), rect)),
+        PaneNode::Split {
+            direction,
+            ratio,
+            first,
+            second,
+            ..
+        } => {
+            let ratio = ratio.clamp(0.0, 1.0);
+            match direction {
+                SplitDirection::Row => {
+                    let first_width = rect.width * ratio;
+                    collect_pane_slots(
+                        first,
+                        PaneSlotRect {
+                            width: first_width,
+                            ..rect
+                        },
+                        out,
+                    );
+                    collect_pane_slots(
+                        second,
+                        PaneSlotRect {
+                            left: rect.left + first_width,
+                            width: rect.width - first_width,
+                            ..rect
+                        },
+                        out,
+                    );
+                }
+                SplitDirection::Column => {
+                    let first_height = rect.height * ratio;
+                    collect_pane_slots(
+                        first,
+                        PaneSlotRect {
+                            height: first_height,
+                            ..rect
+                        },
+                        out,
+                    );
+                    collect_pane_slots(
+                        second,
+                        PaneSlotRect {
+                            top: rect.top + first_height,
+                            height: rect.height - first_height,
+                            ..rect
+                        },
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn tab_drop_placement(rect: PaneSlotRect, x: f32, y: f32) -> Placement {
+    let center_x = rect.left + rect.width * 0.5;
+    let center_y = rect.top + rect.height * 0.5;
+    let dx = (x - center_x).abs();
+    let dy = (y - center_y).abs();
+    if dx >= dy {
+        if x < center_x {
+            Placement::Left
+        } else {
+            Placement::Right
+        }
+    } else if y < center_y {
+        Placement::Top
+    } else {
+        Placement::Bottom
+    }
+}
+
+#[cfg(test)]
+mod tab_layout_drop_tests {
+    use super::{PaneNode, PaneSlotRect, SplitDirection, collect_pane_slots, tab_drop_placement};
+    use gpui_kit::base::Placement;
+
+    fn rect(left: f32, top: f32, width: f32, height: f32) -> PaneSlotRect {
+        PaneSlotRect {
+            left,
+            top,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn slots_follow_the_split_tree_ratios() {
+        let root = PaneNode::Split {
+            split_id: "s1".into(),
+            direction: SplitDirection::Row,
+            ratio: 0.25,
+            first: Box::new(PaneNode::leaf("p1")),
+            second: Box::new(PaneNode::Split {
+                split_id: "s2".into(),
+                direction: SplitDirection::Column,
+                ratio: 0.5,
+                first: Box::new(PaneNode::leaf("p2")),
+                second: Box::new(PaneNode::leaf("p3")),
+            }),
+        };
+        let mut slots = Vec::new();
+        collect_pane_slots(&root, rect(0.0, 0.0, 800.0, 400.0), &mut slots);
+
+        assert_eq!(
+            slots,
+            vec![
+                ("p1".into(), rect(0.0, 0.0, 200.0, 400.0)),
+                ("p2".into(), rect(200.0, 0.0, 600.0, 200.0)),
+                ("p3".into(), rect(200.0, 200.0, 600.0, 200.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn placement_picks_the_nearest_pane_edge() {
+        let slot = rect(100.0, 50.0, 400.0, 300.0);
+        assert_eq!(tab_drop_placement(slot, 110.0, 180.0), Placement::Left);
+        assert_eq!(tab_drop_placement(slot, 490.0, 180.0), Placement::Right);
+        assert_eq!(tab_drop_placement(slot, 300.0, 55.0), Placement::Top);
+        assert_eq!(tab_drop_placement(slot, 300.0, 340.0), Placement::Bottom);
+    }
+
+    #[test]
+    fn highlight_covers_the_drop_side() {
+        let slot = rect(100.0, 50.0, 400.0, 300.0);
+        assert_eq!(
+            slot.highlight(Placement::Left),
+            rect(100.0, 50.0, 200.0, 300.0)
+        );
+        assert_eq!(
+            slot.highlight(Placement::Right),
+            rect(300.0, 50.0, 200.0, 300.0)
+        );
+        assert_eq!(
+            slot.highlight(Placement::Top),
+            rect(100.0, 50.0, 400.0, 150.0)
+        );
+        assert_eq!(
+            slot.highlight(Placement::Bottom),
+            rect(100.0, 200.0, 400.0, 150.0)
+        );
+    }
+}
+
 /// A tab is a compact title chip while a pane is a whole terminal surface.
 /// Keep their drag previews separate so the preview communicates what is moving.
 struct TabDragGhost {
@@ -877,11 +1104,15 @@ impl Render for TabDragGhost {
     }
 }
 
-/// A workspace or group row dragged inside the workspace sidebar. The host is
-/// `None` in a local window and `Some(host)` in a remote window. Rows may only
-/// be reordered inside their own host.
+/// A host, workspace, group, or session row dragged inside the sidebar. The
+/// host is `None` in a local window and `Some(host)` in a remote window.
+/// Workspaces and groups may only be reordered inside their own host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SidebarRowDrag {
+    Host {
+        id: String,
+        label: String,
+    },
     Workspace {
         host: Option<String>,
         id: String,
@@ -902,7 +1133,8 @@ enum SidebarRowDrag {
 impl SidebarRowDrag {
     fn label(&self) -> &str {
         match self {
-            Self::Workspace { label, .. }
+            Self::Host { label, .. }
+            | Self::Workspace { label, .. }
             | Self::Group { label, .. }
             | Self::Session { label, .. } => label,
         }
@@ -971,13 +1203,20 @@ impl Render for SidebarDragGhost {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SidebarDropTarget {
+    HostOrder {
+        id: String,
+        after_target: bool,
+    },
     Workspace {
         host: Option<String>,
         id: String,
         after_target: bool,
     },
     /// A workspace dropped on this row joins the group.
-    Group { host: Option<String>, id: String },
+    Group {
+        host: Option<String>,
+        id: String,
+    },
     /// A group dropped on this row is inserted before or after it.
     GroupOrder {
         host: Option<String>,
@@ -995,6 +1234,9 @@ enum SidebarDropTarget {
 /// edge is resolved by the live preview or the drag direction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SidebarRowTarget {
+    Host {
+        id: String,
+    },
     Workspace {
         host: Option<String>,
         id: String,
@@ -1031,16 +1273,6 @@ struct SidebarRow {
 }
 
 impl SidebarRow {
-    fn plain(item: SidebarMenuItem) -> Self {
-        Self {
-            item,
-            status_lamp: None,
-            drag: None,
-            target: None,
-            preview: SidebarRowPreview::default(),
-        }
-    }
-
     fn draggable(
         item: SidebarMenuItem,
         drag: SidebarRowDrag,
@@ -1067,6 +1299,13 @@ fn sidebar_row_preview(
     target: &SidebarRowTarget,
 ) -> SidebarRowPreview {
     match (current, target) {
+        (
+            Some(SidebarDropTarget::HostOrder { id, after_target }),
+            SidebarRowTarget::Host { id: row_id },
+        ) if id == row_id => SidebarRowPreview {
+            highlight: false,
+            insertion_after: Some(*after_target),
+        },
         (
             Some(SidebarDropTarget::Workspace {
                 host,
@@ -1131,9 +1370,8 @@ fn sidebar_drag_prefers_after(source: Option<usize>, target: Option<usize>) -> b
         .is_some_and(|(source, target)| source < target)
 }
 
-/// Move an id immediately before or after a target id. Workspace rows and
+/// Move an id immediately before or after a target id. Host, workspace, and
 /// session rows use the same insertion semantics.
-#[cfg(test)]
 fn move_id_order(ids: &mut Vec<String>, id: &str, target_id: &str, after_target: bool) -> bool {
     let Some(source_index) = ids.iter().position(|candidate| candidate == id) else {
         return false;
@@ -2305,6 +2543,14 @@ fn render_sidebar_row(
                 None
             } else {
                 match (event.drag(cx), &row_target) {
+                    (SidebarRowDrag::Host { id, .. }, SidebarRowTarget::Host { id: row_id })
+                        if id != row_id =>
+                    {
+                        Some(SidebarDropTarget::HostOrder {
+                            id: row_id.clone(),
+                            after_target: event.event.position.y >= event.bounds.center().y,
+                        })
+                    }
                     (
                         SidebarRowDrag::Workspace { host, id, .. },
                         SidebarRowTarget::Workspace {
@@ -2540,6 +2786,32 @@ mod tool_dock_animation_tests {
     fn sidebar_reordering_moves_down_after_and_up_before() {
         assert!(sidebar_drag_prefers_after(Some(0), Some(2)));
         assert!(!sidebar_drag_prefers_after(Some(2), Some(0)));
+    }
+
+    #[test]
+    fn host_order_moves_up_before_and_down_after_the_target() {
+        let mut order = vec!["h1".into(), "h2".into(), "h3".into()];
+
+        assert!(move_id_order(&mut order, "h3", "h1", false));
+        assert_eq!(order, ["h3", "h1", "h2"]);
+
+        assert!(move_id_order(&mut order, "h3", "h2", true));
+        assert_eq!(order, ["h1", "h2", "h3"]);
+    }
+
+    #[test]
+    fn host_preview_uses_a_reorder_line_without_highlighting() {
+        let target = SidebarRowTarget::Host { id: "h1".into() };
+        let preview = sidebar_row_preview(
+            Some(&SidebarDropTarget::HostOrder {
+                id: "h1".into(),
+                after_target: false,
+            }),
+            &target,
+        );
+
+        assert!(!preview.highlight);
+        assert_eq!(preview.insertion_after, Some(false));
     }
 
     #[test]
@@ -6411,6 +6683,10 @@ pub struct DeckApp {
     session_manual_order: Vec<SessionKey>,
     sidebar_collapsed: bool,
     sidebar_drop_target: Option<SidebarDropTarget>,
+    /// Live drop target while a top-level tab is dragged over the pane area.
+    tab_layout_drop: Option<TabLayoutDropPreview>,
+    /// Live drop target while a pane is dragged over the top-level tab strip.
+    pane_tab_drop: Option<PaneTabDropPreview>,
     sidebar_width: f32,
     search_generation: u64,
     /// Cooperative cancellation for the running local walk.
@@ -7806,7 +8082,19 @@ impl DeckApp {
                 }
                 menu
             });
-            rows.push(SidebarRow::plain(item));
+            let target = SidebarRowTarget::Host {
+                id: host_id.clone(),
+            };
+            let preview = self.sidebar_row_preview_for(&target, cx);
+            rows.push(SidebarRow::draggable(
+                item,
+                SidebarRowDrag::Host {
+                    id: host_id.clone(),
+                    label: identity.label(),
+                },
+                target,
+                preview,
+            ));
             rows.extend(children);
         }
         rows
@@ -8120,6 +8408,8 @@ impl DeckApp {
             session_manual_order: Vec::new(),
             sidebar_collapsed: false,
             sidebar_drop_target: None,
+            tab_layout_drop: None,
+            pane_tab_drop: None,
             sidebar_width: layouts.sidebar.width,
             search_generation: 0,
             search_cancel: None,
@@ -9294,6 +9584,14 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) -> bool {
         match (drag, target) {
+            (SidebarRowDrag::Host { id, .. }, SidebarRowTarget::Host { id: target_id }) => {
+                let source = self.host_order.iter().position(|candidate| candidate == id);
+                let target = self
+                    .host_order
+                    .iter()
+                    .position(|candidate| candidate == target_id);
+                sidebar_drag_prefers_after(source, target)
+            }
             (
                 SidebarRowDrag::Workspace {
                     host,
@@ -9376,6 +9674,20 @@ impl DeckApp {
     ) {
         let preview = self.sidebar_drop_target.take();
         match (drag, target) {
+            (SidebarRowDrag::Host { id, .. }, SidebarRowTarget::Host { id: target_id })
+                if id != target_id =>
+            {
+                let after_target = match preview {
+                    Some(SidebarDropTarget::HostOrder {
+                        id: preview_id,
+                        after_target,
+                    }) if &preview_id == target_id => after_target,
+                    _ => self.fallback_sidebar_drop_after(drag, target, cx),
+                };
+                if move_id_order(&mut self.host_order, id, target_id, after_target) {
+                    self.record_last_session();
+                }
+            }
             (
                 SidebarRowDrag::Workspace { host, id, .. },
                 SidebarRowTarget::Workspace {
@@ -11142,6 +11454,284 @@ impl DeckApp {
             return;
         };
         self.close_pane_now(&pane_id, window, cx);
+    }
+
+    fn clear_tab_layout_drop(&mut self, cx: &mut Context<Self>) {
+        if self.tab_layout_drop.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn compute_tab_layout_drop(
+        &self,
+        drag: &TabDrag,
+        bounds: Bounds<Pixels>,
+        position: gpui_kit::Point<Pixels>,
+    ) -> Option<TabLayoutDropPreview> {
+        let space = self.current_space()?;
+        let target_tab = space.layout.active()?;
+        if drag.tab_id == target_tab.id || space.layout.tab(&drag.tab_id).is_none() {
+            return None;
+        }
+        let root = target_tab.root.as_ref()?;
+        let width = bounds.size.width.as_f32();
+        let height = bounds.size.height.as_f32();
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let x = position.x.as_f32() - bounds.origin.x.as_f32();
+        let y = position.y.as_f32() - bounds.origin.y.as_f32();
+        let mut slots = Vec::new();
+        if let Some(zoomed) = target_tab.zoomed_pane() {
+            slots.push((
+                zoomed.to_string(),
+                PaneSlotRect {
+                    left: 0.0,
+                    top: 0.0,
+                    width,
+                    height,
+                },
+            ));
+        } else {
+            collect_pane_slots(
+                root,
+                PaneSlotRect {
+                    left: 0.0,
+                    top: 0.0,
+                    width,
+                    height,
+                },
+                &mut slots,
+            );
+        }
+        let (target_pane_id, rect) = slots
+            .iter()
+            .find(|(_, rect)| rect.contains(x, y))
+            .or_else(|| {
+                slots.iter().min_by(|(_, left), (_, right)| {
+                    left.center_distance(x, y)
+                        .total_cmp(&right.center_distance(x, y))
+                })
+            })?
+            .clone();
+        let placement = tab_drop_placement(rect, x, y);
+        let highlight = rect.highlight(placement);
+        Some(TabLayoutDropPreview {
+            source_tab_id: drag.tab_id.clone(),
+            target_tab_id: target_tab.id.clone(),
+            target_pane_id,
+            placement,
+            left: highlight.left,
+            top: highlight.top,
+            width: highlight.width,
+            height: highlight.height,
+        })
+    }
+
+    fn update_tab_layout_drop(
+        &mut self,
+        drag: &TabDrag,
+        bounds: Bounds<Pixels>,
+        position: gpui_kit::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = if bounds.contains(&position) {
+            self.compute_tab_layout_drop(drag, bounds, position)
+        } else {
+            None
+        };
+        if self.tab_layout_drop != next {
+            self.tab_layout_drop = next;
+            cx.notify();
+        }
+    }
+
+    /// Merge the dragged top-level tab into the active tab as a split at the
+    /// previewed pane edge. Sessions in both tabs keep running; only the
+    /// layout tree changes.
+    fn drop_tab_into_pane(&mut self, drag: &TabDrag, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preview) = self.tab_layout_drop.take() else {
+            self.clear_tab_layout_drop(cx);
+            return;
+        };
+        if preview.source_tab_id != drag.tab_id {
+            self.clear_tab_layout_drop(cx);
+            return;
+        }
+        let (direction, source_first) = match preview.placement {
+            Placement::Left => (SplitDirection::Row, true),
+            Placement::Right => (SplitDirection::Row, false),
+            Placement::Top => (SplitDirection::Column, true),
+            Placement::Bottom => (SplitDirection::Column, false),
+        };
+        let split_id = self.fresh_id('s');
+        let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
+        let workspace_id = self.active_ws.clone();
+        let merged = {
+            let Some(space) = self.current_space_mut() else {
+                return;
+            };
+            let merged = space.layout.merge_tab_into(
+                &drag.tab_id,
+                &preview.target_tab_id,
+                &preview.target_pane_id,
+                direction,
+                source_first,
+                split_id,
+                0.5,
+            );
+            if merged {
+                // A merged tab is no longer a replaceable single-pane preview.
+                space.clear_preview_tab(&drag.tab_id);
+                space.clear_preview_tab(&preview.target_tab_id);
+            }
+            merged
+        };
+        if !merged {
+            cx.notify();
+            return;
+        }
+        self.pane_docks
+            .remove(&pane_dock_key(&host_id, &workspace_id, &drag.tab_id));
+        self.focus_active_tab(window, cx);
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    fn set_pane_tab_drop(&mut self, next: Option<PaneTabDropPreview>, cx: &mut Context<Self>) {
+        if self.pane_tab_drop != next {
+            self.pane_tab_drop = next;
+            cx.notify();
+        }
+    }
+
+    fn update_pane_tab_drop(
+        &mut self,
+        pane_id: &str,
+        insertion_index: Option<usize>,
+        pointer_on_left: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = insertion_index.and_then(|insertion_index| {
+            let space = self.current_space()?;
+            space.layout.pane_tab(pane_id)?;
+            let pointer_on_left = pointer_on_left
+                .or_else(|| {
+                    self.pane_tab_drop
+                        .as_ref()
+                        .filter(|preview| preview.pane_id == pane_id)
+                        .map(|preview| preview.pointer_on_left)
+                })
+                .unwrap_or(false);
+            Some(PaneTabDropPreview {
+                pane_id: pane_id.to_string(),
+                insertion_index: insertion_index.min(space.layout.tabs.len()),
+                pointer_on_left,
+            })
+        });
+        self.set_pane_tab_drop(next, cx);
+    }
+
+    fn clear_pane_tab_drop(&mut self, cx: &mut Context<Self>) {
+        self.set_pane_tab_drop(None, cx);
+    }
+
+    fn drop_pane_into_new_tab(
+        &mut self,
+        drag: &AnyDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let preview = self.pane_tab_drop.take();
+        let Some(pane_id) = crate::pane_dock::dragged_pane_id(drag).map(str::to_string) else {
+            cx.notify();
+            return;
+        };
+        let insertion_index = preview
+            .filter(|preview| preview.pane_id == pane_id)
+            .map(|preview| preview.insertion_index);
+        self.detach_pane_into_new_tab(&pane_id, insertion_index, window, cx);
+    }
+
+    /// Move one pane out of its tab into a new tab. The new tab takes the
+    /// pane's title when the source tab keeps other panes, or preserves the
+    /// source tab's title when the pane was alone.
+    fn detach_pane_into_new_tab(
+        &mut self,
+        pane_id: &str,
+        insertion_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
+        let workspace_id = self.active_ws.clone();
+        let new_tab_id = self.fresh_id('t');
+        let Some(space) = self.current_space_mut() else {
+            cx.notify();
+            return;
+        };
+        let Some(source_tab_id) = space.layout.pane_tab(pane_id).map(|tab| tab.id.clone()) else {
+            cx.notify();
+            return;
+        };
+        let source_tab_title = space
+            .layout
+            .tab(&source_tab_id)
+            .map(|tab| tab.title.clone())
+            .unwrap_or_default();
+        let single_pane_source = space
+            .layout
+            .tab(&source_tab_id)
+            .is_some_and(|tab| tab.leaves().len() <= 1);
+        let title = if single_pane_source {
+            source_tab_title.clone()
+        } else {
+            space
+                .panes
+                .get(pane_id)
+                .map(|pane| pane.title(cx).to_string())
+                .or_else(|| {
+                    space
+                        .pending_remote_panes
+                        .get(pane_id)
+                        .map(|pending| pending.record().title.clone())
+                })
+                .or_else(|| {
+                    space
+                        .deferred_remote_terminals
+                        .get(pane_id)
+                        .map(|record| record.title.clone())
+                })
+                .map(|title| title.trim().to_string())
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| source_tab_title.clone())
+        };
+        let title = if title.trim().is_empty() {
+            next_numbered_title(space.layout.tabs.iter().map(|tab| tab.title.as_str()))
+        } else {
+            title
+        };
+        let index = insertion_index.unwrap_or(space.layout.tabs.len());
+        if !space
+            .layout
+            .move_pane_to_new_tab(&source_tab_id, pane_id, new_tab_id, title, index)
+        {
+            cx.notify();
+            return;
+        }
+        space.clear_preview_tab(&source_tab_id);
+        let source_removed = space.layout.tab(&source_tab_id).is_none();
+        if source_removed {
+            self.pane_docks
+                .remove(&pane_dock_key(&host_id, &workspace_id, &source_tab_id));
+        }
+        self.focus_active_tab(window, cx);
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
+        self.persist_layouts(cx);
+        cx.notify();
     }
 
     fn reorder_tab_on_drop(
@@ -18969,6 +19559,9 @@ impl Render for DeckApp {
             return overlay;
         }
         self.sync_pty_resize_hold(cx.has_active_drag(), cx);
+        if !cx.has_active_drag() {
+            self.pane_tab_drop = None;
+        }
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
         self.remember_window_size(window, cx);
@@ -19194,7 +19787,8 @@ impl Overlay {
 mod session_pane_zoom_tests {
     use super::{
         DeckApp, Layout, LayoutStore, PaneDockContent, PaneDockLab, PaneDockSeed, PaneDockSnapshot,
-        Prefs, SharedString, Space, SplitDirection, TabLayout, WorkspaceSet, pane_dock_key, prefs,
+        PaneNode, Prefs, SharedString, Space, SplitDirection, TabDrag, TabLayout,
+        TabLayoutDropPreview, WorkspaceSet, pane_dock_key, prefs,
     };
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
     use std::{cell::RefCell, rc::Rc};
@@ -19355,6 +19949,131 @@ mod session_pane_zoom_tests {
             assert!(shell.app.read(cx).pane_docks[&key].read(cx).is_zoomed(cx));
         });
         key
+    }
+
+    #[gpui_kit::test]
+    fn dropping_a_tab_on_a_pane_merges_it_as_a_split(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_id = shell.workspace_a.clone();
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "1", "p1"));
+        layout.add_tab(TabLayout::new("t2", "2", "p2"));
+        set_layout(&mut shell, &workspace_id, layout);
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.tab_layout_drop = Some(TabLayoutDropPreview {
+                    source_tab_id: "t1".into(),
+                    target_tab_id: "t2".into(),
+                    target_pane_id: "p2".into(),
+                    placement: gpui_kit::base::Placement::Left,
+                    left: 0.0,
+                    top: 0.0,
+                    width: 100.0,
+                    height: 100.0,
+                });
+                let drag = TabDrag {
+                    tab_id: "t1".into(),
+                    source_index: 0,
+                    title: "1".into(),
+                };
+                app.drop_tab_into_pane(&drag, window, cx);
+            });
+        });
+
+        shell.cx.update(|_, cx| {
+            let space = &shell.app.read(cx).spaces[&workspace_id];
+            assert!(space.layout.tab("t1").is_none());
+            assert_eq!(space.layout.active_tab.as_deref(), Some("t2"));
+            let tab = space.layout.tab("t2").unwrap();
+            assert_eq!(tab.leaves(), vec!["p1", "p2"]);
+            assert_eq!(tab.active_pane.as_deref(), Some("p1"));
+            assert!(matches!(
+                tab.root.as_ref(),
+                Some(PaneNode::Split {
+                    direction: SplitDirection::Row,
+                    ..
+                })
+            ));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dragging_a_pane_to_the_tab_bar_creates_a_new_tab(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_id = shell.workspace_a.clone();
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "Tab 1", "a"));
+        assert!(layout.split_pane("t1", "a", SplitDirection::Row, "s1", "b", 0.5));
+        layout.add_tab(TabLayout::new("t2", "Tab 2", "c"));
+        assert!(layout.activate_tab("t1"));
+        set_layout(&mut shell, &workspace_id, layout);
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.detach_pane_into_new_tab("b", Some(1), window, cx);
+            });
+        });
+
+        shell.cx.update(|_, cx| {
+            let space = &shell.app.read(cx).spaces[&workspace_id];
+            let ids: Vec<&str> = space
+                .layout
+                .tabs
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect();
+            assert_eq!(ids.len(), 3);
+            assert_eq!(ids[0], "t1");
+            assert_eq!(ids[2], "t2");
+            let new_id = ids[1];
+            let new_tab = space.layout.tab(new_id).unwrap();
+            assert_eq!(new_tab.leaves(), vec!["b"]);
+            assert_eq!(space.layout.active_tab.as_deref(), Some(new_id));
+            assert_eq!(space.layout.tab("t1").unwrap().leaves(), vec!["a"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn dragging_the_only_pane_out_removes_the_source_tab_and_its_dock(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_id = shell.workspace_a.clone();
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "1", "a"));
+        layout.add_tab(TabLayout::new("t2", "2", "b"));
+        set_layout(&mut shell, &workspace_id, layout.clone());
+        let key = install_dock(
+            &mut shell,
+            &workspace_id,
+            "t2",
+            snapshot_for(&layout, "t2", "b"),
+        );
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.detach_pane_into_new_tab("b", Some(2), window, cx);
+            });
+        });
+
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            let space = &app.spaces[&workspace_id];
+            let ids: Vec<&str> = space
+                .layout
+                .tabs
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect();
+            assert_eq!(ids.len(), 2);
+            assert_eq!(ids[0], "t1");
+            assert_ne!(ids[1], "t1");
+            assert!(space.layout.tab("t2").is_none());
+            let new_tab = space.layout.tab(ids[1]).unwrap();
+            assert_eq!(new_tab.title, "2");
+            assert_eq!(new_tab.leaves(), vec!["b"]);
+            assert_eq!(space.layout.active_tab.as_deref(), Some(ids[1]));
+            assert!(!app.pane_docks.contains_key(&key));
+        });
     }
 
     fn ctrl_key(key: &str) -> gpui_kit::Keystroke {
@@ -21076,6 +21795,8 @@ impl DeckApp {
     }
 
     fn tab_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let drag_clear_owner = cx.entity().downgrade();
+        let pane_drop_tab_owner = cx.entity().downgrade();
         let bg = cx.theme().tab_bar;
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
@@ -21086,6 +21807,10 @@ impl DeckApp {
                 space.layout.tabs.iter().position(|tab| tab.id == active)
             })
             .unwrap_or(0);
+        let tab_count = self
+            .current_space()
+            .map_or(0, |space| space.layout.tabs.len());
+        let pane_tab_drop = self.pane_tab_drop.clone().filter(|_| cx.has_active_drag());
 
         let tabs: Vec<Tab> = self
             .current_space()
@@ -21132,6 +21857,14 @@ impl DeckApp {
                             title: title.clone(),
                         };
                         let drop_target = tab.id.clone();
+                        let drag_clear = drag_clear_owner.clone();
+                        let pane_drop_tab = pane_drop_tab_owner.clone();
+                        let insert_before = pane_tab_drop
+                            .as_ref()
+                            .is_some_and(|drop| drop.insertion_index == index);
+                        let insert_after = pane_tab_drop.as_ref().is_some_and(|drop| {
+                            drop.insertion_index == index + 1 && index + 1 < tab_count
+                        });
                         let mut tab_element = Tab::new()
                             .label(title)
                             .prefix(
@@ -21141,7 +21874,11 @@ impl DeckApp {
                                     .children(dot)
                                     .child(Icon::new(icon).xsmall()),
                             )
-                            .on_drag(drag, |drag, _, _, cx| {
+                            .on_drag(drag, move |drag, _, _, cx| {
+                                let _ = drag_clear.update(cx, |this, cx| {
+                                    this.clear_tab_layout_drop(cx);
+                                    this.clear_pane_tab_drop(cx);
+                                });
                                 cx.new(|_| TabDragGhost {
                                     title: drag.title.clone(),
                                 })
@@ -21154,6 +21891,34 @@ impl DeckApp {
                                 } else {
                                     this.border_l_2().border_color(cx.theme().primary)
                                 }
+                            })
+                            .on_drag_move::<AnyDrag>(move |event, _window, cx| {
+                                let position = event.event.position;
+                                if !event.bounds.contains(&position) {
+                                    return;
+                                }
+                                let Some(pane_id) =
+                                    crate::pane_dock::dragged_pane_id(event.drag(cx))
+                                else {
+                                    return;
+                                };
+                                let insertion_index = if position.x
+                                    < event.bounds.origin.x + event.bounds.size.width * 0.5
+                                {
+                                    index
+                                } else {
+                                    index + 1
+                                };
+                                let pane_id = pane_id.to_string();
+                                let owner = pane_drop_tab.clone();
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.update_pane_tab_drop(
+                                        &pane_id,
+                                        Some(insertion_index),
+                                        None,
+                                        cx,
+                                    );
+                                });
                             })
                             .on_drop(cx.listener(move |this, drag: &TabDrag, _window, cx| {
                                 this.reorder_tab_on_drop(&drag.tab_id, &drop_target, cx);
@@ -21177,6 +21942,11 @@ impl DeckApp {
                         if preview {
                             tab_element = tab_element.italic();
                         }
+                        if insert_before {
+                            tab_element = tab_element.border_l_2().border_color(cx.theme().primary);
+                        } else if insert_after {
+                            tab_element = tab_element.border_r_2().border_color(cx.theme().primary);
+                        }
                         tab_element
                     })
                     .collect()
@@ -21194,9 +21964,6 @@ impl DeckApp {
         let menu_close_right = menu_new.clone();
         let menu_close_all = menu_new.clone();
         let menu_close_files = menu_new.clone();
-        let tab_count = self
-            .current_space()
-            .map_or(0, |space| space.layout.tabs.len());
         let has_open_files = self.current_space().is_some_and(|space| {
             space.layout.tabs.iter().any(|tab| {
                 tab.leaves().into_iter().any(|pane_id| {
@@ -21206,12 +21973,84 @@ impl DeckApp {
             })
         });
 
+        let pane_drop_area_owner = cx.entity().downgrade();
+        let pane_drop_at_end = pane_tab_drop
+            .as_ref()
+            .is_some_and(|drop| drop.insertion_index >= tab_count);
+        let pane_drop_pointer_on_left = pane_tab_drop
+            .as_ref()
+            .is_some_and(|drop| drop.pointer_on_left);
+        let pane_tab_hint = pane_tab_drop.as_ref().map(|_| {
+            let foreground = cx.theme().primary_foreground;
+            let primary = cx.theme().primary;
+            div()
+                .debug_selector(|| "v1-pane-tab-drop-hint".into())
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .when(pane_drop_pointer_on_left, |this| this.right(px(48.0)))
+                .when(!pane_drop_pointer_on_left, |this| this.left(px(12.0)))
+                .flex()
+                .items_center()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .h(px(24.0))
+                        .px_2()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(primary)
+                        .bg(primary)
+                        .child(Icon::new(IconName::Plus).xsmall().text_color(foreground))
+                        .child(
+                            Label::new(tr("松开以新建标签页"))
+                                .text_xs()
+                                .text_color(foreground),
+                        ),
+                )
+                .into_any_element()
+        });
         div()
             .id("v1-tab-bar-area")
+            .relative()
             .flex_shrink_0()
             .bg(bg)
             .border_b_1()
             .border_color(border)
+            .when(pane_tab_drop.is_some(), |this| {
+                this.bg(cx.theme().tokens.drop_target)
+                    .border_color(cx.theme().primary)
+            })
+            .on_drag_move::<AnyDrag>(move |event, _window, cx| {
+                let position = event.event.position;
+                if !event.bounds.contains(&position) {
+                    let owner = pane_drop_area_owner.clone();
+                    let _ = owner.update(cx, |this, cx| this.clear_pane_tab_drop(cx));
+                    return;
+                }
+                let pane_id = crate::pane_dock::dragged_pane_id(event.drag(cx)).map(str::to_string);
+                let pointer_on_left =
+                    position.x < event.bounds.origin.x + event.bounds.size.width * 0.5;
+                let owner = pane_drop_area_owner.clone();
+                let _ = owner.update(cx, |this, cx| match pane_id {
+                    Some(pane_id) => {
+                        let tab_count = this
+                            .current_space()
+                            .map_or(0, |space| space.layout.tabs.len());
+                        this.update_pane_tab_drop(
+                            &pane_id,
+                            Some(tab_count),
+                            Some(pointer_on_left),
+                            cx,
+                        );
+                    }
+                    None => this.clear_pane_tab_drop(cx),
+                });
+            })
+            .on_drop(cx.listener(|this, drag: &AnyDrag, window, cx| {
+                this.drop_pane_into_new_tab(drag, window, cx);
+            }))
             .context_menu(move |menu, _window, cx| {
                 let new_tab = menu_new.clone();
                 let rename_tab = menu_rename.clone();
@@ -21335,6 +22174,11 @@ impl DeckApp {
                             .h_full()
                             .flex_grow_1()
                             .min_w_16()
+                            .when(pane_drop_at_end, |this| {
+                                this.bg(cx.theme().tokens.drop_target)
+                                    .border_l_2()
+                                    .border_color(cx.theme().primary)
+                            })
                             .drag_over::<TabDrag>(move |this, drag, _, cx| {
                                 let after_last = tab_count > 0 && drag.source_index + 1 < tab_count;
                                 let this = this.bg(cx.theme().tokens.drop_target);
@@ -21361,6 +22205,7 @@ impl DeckApp {
                         ),
                     ),
             )
+            .children(pane_tab_hint)
     }
 
     fn main_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -21451,7 +22296,37 @@ impl DeckApp {
         area.update(cx, |area, cx| {
             area.sync(snapshot, window, cx);
         });
-        area.into_any_element()
+        let drag_owner = cx.entity().downgrade();
+        let drop_preview = self
+            .tab_layout_drop
+            .clone()
+            .filter(|_| cx.has_active_drag());
+        let mut wrapper = div()
+            .id("v1-pane-layout-drop-area")
+            .relative()
+            .size_full()
+            .on_drag_move::<TabDrag>(move |event, _window, cx| {
+                let bounds = event.bounds;
+                let position = event.event.position;
+                let drag = event.drag(cx).clone();
+                let _ = drag_owner.update(cx, |app, cx| {
+                    app.update_tab_layout_drop(&drag, bounds, position, cx);
+                });
+            })
+            .on_drop(cx.listener(|this, drag: &TabDrag, window, cx| {
+                this.drop_tab_into_pane(drag, window, cx);
+            }))
+            .child(area);
+        if let Some(preview) = drop_preview {
+            wrapper = wrapper.child(crate::ui::drop_highlight::drop_highlight(
+                preview.left,
+                preview.top,
+                preview.width,
+                preview.height,
+                cx,
+            ));
+        }
+        wrapper.into_any_element()
     }
 
     pub(crate) fn dock_pane_activated(

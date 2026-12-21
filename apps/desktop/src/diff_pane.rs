@@ -24,7 +24,7 @@ use gpui_kit::component::diff::{
     Diff, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     h_flex,
@@ -42,6 +42,7 @@ use gpui_kit::{
 
 use crate::backend::Backend;
 use crate::i18n::{tr, tr_args};
+use crate::pane_dock::PaneDragSource;
 use crate::prefs::{self, DiffViewMode, Prefs};
 use crate::runtime;
 use crate::server_backend::ServerFs;
@@ -222,6 +223,8 @@ pub struct DiffPane {
     /// KIT's selection mask consumes the synthetic wheel in its capture phase,
     /// so the app pairs each wheel step with a held-pointer move.
     selection_auto_scroll: AutoScroll,
+    /// Drag handle supplied by the hosting Dock panel; `None` outside the Dock.
+    pane_drag: Option<PaneDragSource>,
     _find_sub: Subscription,
 }
 
@@ -325,10 +328,16 @@ impl DiffPane {
             diff_viewport: Rc::new(Cell::new(None)),
             selection_drag: None,
             selection_auto_scroll: AutoScroll::default(),
+            pane_drag: None,
             _find_sub: find_sub,
         };
         this.load(cx);
         this
+    }
+
+    pub(crate) fn set_pane_drag(&mut self, drag: Option<PaneDragSource>, cx: &mut Context<Self>) {
+        self.pane_drag = drag;
+        cx.notify();
     }
 
     pub fn title(&self) -> SharedString {
@@ -751,6 +760,23 @@ impl DiffPane {
     fn mode_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let mode = self.mode;
         let find_open = self.find_open;
+        let drag_area = crate::pane_dock::attach_pane_drag(
+            div()
+                .id(("v1-diff-drag", cx.entity().entity_id()))
+                .flex_1()
+                .h_full()
+                .min_w_4()
+                .flex()
+                .items_center()
+                .pl_1()
+                .child(
+                    Icon::new(gpui_kit::assets::IconName::GripVertical)
+                        .xsmall()
+                        .text_color(cx.theme().muted_foreground),
+                ),
+            self.pane_drag.clone(),
+            self.title.clone(),
+        );
         h_flex()
             .id("v1-diff-toolbar")
             .h(px(34.0))
@@ -790,7 +816,7 @@ impl DiffPane {
                         });
                     })),
             )
-            .child(div().flex_1())
+            .child(drag_area)
             .child(
                 Button::new("v1-diff-previous-change")
                     .ghost()
