@@ -28,8 +28,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyView, App, Context, Div, DragMoveEvent, Empty, Entity, EventEmitter,
-    FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, SharedString,
-    Stateful, Subscription, WeakEntity, Window, div, px,
+    FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
+    SharedString, Stateful, Subscription, WeakEntity, Window, div, px,
 };
 
 use crate::app::DeckApp;
@@ -147,6 +147,7 @@ struct DockPanePanel {
 
 struct PaneDockDragGhost {
     title: SharedString,
+    cursor_offset: Point<Pixels>,
 }
 
 #[derive(Clone)]
@@ -309,20 +310,28 @@ impl PaneMenuActions {
 
 impl Render for PaneDockDragGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // GPUI anchors drag previews at `mouse - cursor_offset`. Cancel that
+        // offset here so the ghost tracks the pointer instead of the title
+        // bar's left edge.
         div()
-            .id("pane-dock-drag-ghost")
-            .w(px(220.0))
-            .h(px(30.0))
-            .px_2()
-            .flex()
-            .items_center()
-            .overflow_hidden()
-            .rounded(cx.theme().radius_lg)
-            .border_1()
-            .border_color(cx.theme().primary)
-            .bg(cx.theme().tab_bar)
-            .text_xs()
-            .child(self.title.clone())
+            .pl(self.cursor_offset.x)
+            .pt(self.cursor_offset.y)
+            .child(
+                div()
+                    .id("pane-dock-drag-ghost")
+                    .w(px(220.0))
+                    .h(px(30.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .rounded(cx.theme().radius_lg)
+                    .border_1()
+                    .border_color(cx.theme().primary)
+                    .bg(cx.theme().tab_bar)
+                    .text_xs()
+                    .child(self.title.clone()),
+            )
     }
 }
 
@@ -714,10 +723,11 @@ impl Panel for DockPanePanel {
             )))
             .child(Label::new(title).text_xs())
             .when_some(drag, move |this, drag| {
-                this.on_drag(drag, move |_, _, _, cx| {
+                this.on_drag(drag, move |_, cursor_offset, _, cx| {
                     cx.stop_propagation();
                     cx.new(|_| PaneDockDragGhost {
                         title: drag_title.clone(),
+                        cursor_offset,
                     })
                 })
             })

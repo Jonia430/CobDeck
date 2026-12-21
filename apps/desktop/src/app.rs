@@ -867,11 +867,15 @@ impl Render for TabDragGhost {
     }
 }
 
-/// A workspace or group row dragged inside the workspace sidebar. The host is
-/// `None` in a local window and `Some(host)` in a remote window. Rows may only
-/// be reordered inside their own host.
+/// A host, workspace, group, or session row dragged inside the sidebar. The
+/// host is `None` in a local window and `Some(host)` in a remote window.
+/// Workspaces and groups may only be reordered inside their own host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SidebarRowDrag {
+    Host {
+        id: String,
+        label: String,
+    },
     Workspace {
         host: Option<String>,
         id: String,
@@ -892,7 +896,8 @@ enum SidebarRowDrag {
 impl SidebarRowDrag {
     fn label(&self) -> &str {
         match self {
-            Self::Workspace { label, .. }
+            Self::Host { label, .. }
+            | Self::Workspace { label, .. }
             | Self::Group { label, .. }
             | Self::Session { label, .. } => label,
         }
@@ -961,13 +966,20 @@ impl Render for SidebarDragGhost {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SidebarDropTarget {
+    HostOrder {
+        id: String,
+        after_target: bool,
+    },
     Workspace {
         host: Option<String>,
         id: String,
         after_target: bool,
     },
     /// A workspace dropped on this row joins the group.
-    Group { host: Option<String>, id: String },
+    Group {
+        host: Option<String>,
+        id: String,
+    },
     /// A group dropped on this row is inserted before or after it.
     GroupOrder {
         host: Option<String>,
@@ -985,6 +997,9 @@ enum SidebarDropTarget {
 /// edge is resolved by the live preview or the drag direction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SidebarRowTarget {
+    Host {
+        id: String,
+    },
     Workspace {
         host: Option<String>,
         id: String,
@@ -1021,16 +1036,6 @@ struct SidebarRow {
 }
 
 impl SidebarRow {
-    fn plain(item: SidebarMenuItem) -> Self {
-        Self {
-            item,
-            status_lamp: None,
-            drag: None,
-            target: None,
-            preview: SidebarRowPreview::default(),
-        }
-    }
-
     fn draggable(
         item: SidebarMenuItem,
         drag: SidebarRowDrag,
@@ -1057,6 +1062,13 @@ fn sidebar_row_preview(
     target: &SidebarRowTarget,
 ) -> SidebarRowPreview {
     match (current, target) {
+        (
+            Some(SidebarDropTarget::HostOrder { id, after_target }),
+            SidebarRowTarget::Host { id: row_id },
+        ) if id == row_id => SidebarRowPreview {
+            highlight: false,
+            insertion_after: Some(*after_target),
+        },
         (
             Some(SidebarDropTarget::Workspace {
                 host,
@@ -1121,9 +1133,8 @@ fn sidebar_drag_prefers_after(source: Option<usize>, target: Option<usize>) -> b
         .is_some_and(|(source, target)| source < target)
 }
 
-/// Move an id immediately before or after a target id. Workspace rows and
+/// Move an id immediately before or after a target id. Host, workspace, and
 /// session rows use the same insertion semantics.
-#[cfg(test)]
 fn move_id_order(ids: &mut Vec<String>, id: &str, target_id: &str, after_target: bool) -> bool {
     let Some(source_index) = ids.iter().position(|candidate| candidate == id) else {
         return false;
@@ -2295,6 +2306,14 @@ fn render_sidebar_row(
                 None
             } else {
                 match (event.drag(cx), &row_target) {
+                    (SidebarRowDrag::Host { id, .. }, SidebarRowTarget::Host { id: row_id })
+                        if id != row_id =>
+                    {
+                        Some(SidebarDropTarget::HostOrder {
+                            id: row_id.clone(),
+                            after_target: event.event.position.y >= event.bounds.center().y,
+                        })
+                    }
                     (
                         SidebarRowDrag::Workspace { host, id, .. },
                         SidebarRowTarget::Workspace {
@@ -2530,6 +2549,32 @@ mod tool_dock_animation_tests {
     fn sidebar_reordering_moves_down_after_and_up_before() {
         assert!(sidebar_drag_prefers_after(Some(0), Some(2)));
         assert!(!sidebar_drag_prefers_after(Some(2), Some(0)));
+    }
+
+    #[test]
+    fn host_order_moves_up_before_and_down_after_the_target() {
+        let mut order = vec!["h1".into(), "h2".into(), "h3".into()];
+
+        assert!(move_id_order(&mut order, "h3", "h1", false));
+        assert_eq!(order, ["h3", "h1", "h2"]);
+
+        assert!(move_id_order(&mut order, "h3", "h2", true));
+        assert_eq!(order, ["h1", "h2", "h3"]);
+    }
+
+    #[test]
+    fn host_preview_uses_a_reorder_line_without_highlighting() {
+        let target = SidebarRowTarget::Host { id: "h1".into() };
+        let preview = sidebar_row_preview(
+            Some(&SidebarDropTarget::HostOrder {
+                id: "h1".into(),
+                after_target: false,
+            }),
+            &target,
+        );
+
+        assert!(!preview.highlight);
+        assert_eq!(preview.insertion_after, Some(false));
     }
 
     #[test]
@@ -7372,7 +7417,19 @@ impl DeckApp {
                 }
                 menu
             });
-            rows.push(SidebarRow::plain(item));
+            let target = SidebarRowTarget::Host {
+                id: host_id.clone(),
+            };
+            let preview = self.sidebar_row_preview_for(&target, cx);
+            rows.push(SidebarRow::draggable(
+                item,
+                SidebarRowDrag::Host {
+                    id: host_id.clone(),
+                    label: identity.label(),
+                },
+                target,
+                preview,
+            ));
             rows.extend(children);
         }
         rows
@@ -8804,6 +8861,14 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) -> bool {
         match (drag, target) {
+            (SidebarRowDrag::Host { id, .. }, SidebarRowTarget::Host { id: target_id }) => {
+                let source = self.host_order.iter().position(|candidate| candidate == id);
+                let target = self
+                    .host_order
+                    .iter()
+                    .position(|candidate| candidate == target_id);
+                sidebar_drag_prefers_after(source, target)
+            }
             (
                 SidebarRowDrag::Workspace {
                     host,
@@ -8886,6 +8951,20 @@ impl DeckApp {
     ) {
         let preview = self.sidebar_drop_target.take();
         match (drag, target) {
+            (SidebarRowDrag::Host { id, .. }, SidebarRowTarget::Host { id: target_id })
+                if id != target_id =>
+            {
+                let after_target = match preview {
+                    Some(SidebarDropTarget::HostOrder {
+                        id: preview_id,
+                        after_target,
+                    }) if &preview_id == target_id => after_target,
+                    _ => self.fallback_sidebar_drop_after(drag, target, cx),
+                };
+                if move_id_order(&mut self.host_order, id, target_id, after_target) {
+                    self.record_last_session();
+                }
+            }
             (
                 SidebarRowDrag::Workspace { host, id, .. },
                 SidebarRowTarget::Workspace {
