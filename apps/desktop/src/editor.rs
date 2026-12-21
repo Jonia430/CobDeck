@@ -49,6 +49,7 @@ use crate::image_viewer::{
     image_clamp_pan, image_fit_scale, image_frame_index, schedule_image_frame,
 };
 use crate::markdown::{self, BlockLineSpan, ImageBases, MAX_PREVIEW_BYTES};
+use crate::pane_dock::PaneDragSource;
 use crate::prefs::{self, AutoSaveMode, Prefs};
 
 const TCL_HIGHLIGHTS_QUERY: &str = r#"
@@ -287,6 +288,8 @@ pub struct EditorPane {
     autosave_generation: u64,
     opened_at: Instant,
     first_paint_logged: bool,
+    /// Drag handle supplied by the hosting Dock panel; `None` outside the Dock.
+    pane_drag: Option<PaneDragSource>,
     _state_sub: Subscription,
 }
 
@@ -412,8 +415,14 @@ impl EditorPane {
             autosave_generation: 0,
             opened_at: Instant::now(),
             first_paint_logged: false,
+            pane_drag: None,
             _state_sub: state_sub,
         }
+    }
+
+    pub(crate) fn set_pane_drag(&mut self, drag: Option<PaneDragSource>, cx: &mut Context<Self>) {
+        self.pane_drag = drag;
+        cx.notify();
     }
 
     pub fn title(&self) -> SharedString {
@@ -1672,6 +1681,20 @@ impl Render for EditorPane {
         } else {
             "EditorPane"
         };
+        let title_area = crate::pane_dock::attach_pane_drag(
+            h_flex()
+                .id(("v1-editor-title-drag", cx.entity().entity_id()))
+                .flex_1()
+                .min_w_8()
+                .h_full()
+                .gap_2()
+                .items_center()
+                .child(Label::new(self.path.clone()).text_xs())
+                .child(div().flex_1())
+                .child(Label::new(self.detail.clone()).text_xs().text_color(muted)),
+            self.pane_drag.clone(),
+            self.title.clone(),
+        );
         let mut content = v_flex()
             .key_context(key_context)
             .track_focus(&self.pane_focus)
@@ -1686,9 +1709,7 @@ impl Render for EditorPane {
                     .items_center()
                     .border_b_1()
                     .border_color(border)
-                    .child(Label::new(self.path.clone()).text_xs())
-                    .child(div().flex_1())
-                    .child(Label::new(self.detail.clone()).text_xs().text_color(muted))
+                    .child(title_area)
                     .children(wrap_control)
                     .children(image_controls)
                     .children(self.markdown.then(|| {
