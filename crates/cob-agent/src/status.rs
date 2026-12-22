@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::definition::{AgentRef, AgentSource};
 use crate::detect::{self, Screen, ScreenDetection, ScreenState};
+use crate::program_status;
 
 pub const ACTIVITY_BUCKETS: usize = 48;
 pub const WAIT_WINDOW_MS: u64 = 5 * 60 * 1000;
@@ -75,6 +76,8 @@ pub struct MetaChange {
     /// The evidence behind the status changed even if the status did not. The
     /// UI needs this for the "Explain agent state" view.
     pub diagnostics: bool,
+    /// Canonical OSC 7501 records or their derived pending interactions changed.
+    pub program_status: bool,
 }
 
 impl MetaChange {
@@ -86,6 +89,7 @@ impl MetaChange {
             || self.exited
             || self.finished
             || self.diagnostics
+            || self.program_status
     }
 }
 
@@ -114,6 +118,16 @@ pub struct SessionMeta {
     /// Read-only evidence for the current status. Never persisted; surfaced by
     /// the "Explain agent state" command.
     pub diagnostics: AgentDiagnostics,
+    /// Canonical OSC 7501 records for the attributed agent, in first-report
+    /// order. A pure snapshot and never persisted. Empty while no agent is
+    /// attributed or no canonical record is stored. Consumed by the future
+    /// server AgentHost snapshot/state wiring (`agent.snapshot`/`agent.changed`).
+    pub program_status: Vec<program_status::ProgramRecord>,
+    /// Blocked canonical records as pending interactions, most recently
+    /// updated first. A pure snapshot and never persisted. Empty without an
+    /// attributed agent. Consumed by the future server AgentHost pending
+    /// interaction queue.
+    pub pending_interactions: Vec<program_status::PendingInteraction>,
 }
 
 /// Which layer produced the current status.
@@ -121,8 +135,10 @@ pub struct SessionMeta {
 pub enum StatusReason {
     #[default]
     Starting,
-    /// An OSC 7501 integration report is within its TTL.
+    /// A legacy JSON OSC 7501 integration report is within its TTL.
     Integration,
+    /// A canonical OSC 7501 rev 0.4 record for the attributed agent.
+    ProgramStatus,
     /// No manifest is applicable to the detected client version.
     NoApplicableManifest,
     /// A live approval UI overrode a non-blocked integration report.
@@ -143,6 +159,7 @@ impl StatusReason {
         match self {
             Self::Starting => "starting",
             Self::Integration => "integration",
+            Self::ProgramStatus => "program_status",
             Self::NoApplicableManifest => "no_applicable_manifest",
             Self::VisibleBlocker => "visible_blocker",
             Self::ScreenManifest => "screen_manifest",
@@ -170,15 +187,21 @@ pub struct AgentDiagnostics {
     pub visible_idle: bool,
     pub visible_blocker: bool,
     pub visible_working: bool,
-    /// Live OSC 7501 state (only while within [`OSC_STATE_TTL_MS`]).
+    /// Live legacy JSON OSC 7501 state (only while within [`OSC_STATE_TTL_MS`]).
     pub integration: Option<SessionStatus>,
     pub integration_age_ms: Option<u64>,
+    /// Canonical OSC 7501 record currently driving the status, when an agent is
+    /// attributed. Separate from `integration` so Explain can tell the
+    /// rev 0.4 protocol apart from the legacy JSON dialect and screen rules.
+    pub program_status: Option<program_status::ProgramRecord>,
+    /// Age since `program_status` changed. Excluded from `same_evidence`.
+    pub program_status_age_ms: Option<u64>,
     pub reason: StatusReason,
 }
 
 impl AgentDiagnostics {
-    /// Compare everything except the integration age, which advances on every
-    /// evaluation and must not turn into a metadata event.
+    /// Compare everything except the ages, which advance on every evaluation
+    /// and must not turn into a metadata event.
     fn same_evidence(&self, other: &Self) -> bool {
         self.has_manifest == other.has_manifest
             && self.manifest == other.manifest
@@ -188,6 +211,7 @@ impl AgentDiagnostics {
             && self.visible_blocker == other.visible_blocker
             && self.visible_working == other.visible_working
             && self.integration == other.integration
+            && self.program_status == other.program_status
             && self.reason == other.reason
     }
 }
@@ -233,6 +257,15 @@ pub struct StatusTracker {
     waiting: bool,
     last_waiting_ms: Option<u64>,
     osc_state: Option<(SessionStatus, u64)>,
+    /// Canonical OSC 7501 rev 0.4 records and the OSC 9;4 root fallback.
+    records: program_status::Records,
+    /// Unanswered OSC 7501 `?` queries seen since the last `reply`.
+    pending_replies: usize,
+    /// When the currently shown canonical record first appeared, for the
+    /// diagnostic age. Canonical records have no TTL of their own.
+    program_status_since_ms: Option<u64>,
+    /// Last clock passed to `evaluate`, so `mark_seen` can re-evaluate.
+    last_eval_ms: u64,
     scanner: OscScanner,
     /// The agent has a screen manifest, so manifest rules (not generic output
     /// timing) decide its state.
@@ -278,6 +311,10 @@ impl StatusTracker {
             waiting: false,
             last_waiting_ms: None,
             osc_state: None,
+            records: program_status::Records::default(),
+            pending_replies: 0,
+            program_status_since_ms: None,
+            last_eval_ms: now_ms,
             scanner: OscScanner::default(),
             screen_profile: false,
             manifest_unavailable: false,
@@ -295,6 +332,7 @@ impl StatusTracker {
         let before_finished = self.finished_unread;
         let before_title = self.title.clone();
         let before_task = self.task.clone();
+        let before_program = self.authoritative_program_snapshot();
         if self.ended_ms.is_some() || data.is_empty() {
             return MetaChange::default();
         }
@@ -316,9 +354,29 @@ impl StatusTracker {
                         self.task = task;
                     }
                 }
+                OscEvent::ProgramStatus(status) => match status {
+                    program_status::Status::Report(id, record) => {
+                        self.records.report(id, record);
+                    }
+                    program_status::Status::Clear(id) => {
+                        self.records.clear(id.as_deref());
+                    }
+                    program_status::Status::Query => {
+                        self.pending_replies = self.pending_replies.saturating_add(1);
+                    }
+                },
+                OscEvent::Progress(progress) => self.records.progress(progress),
+                OscEvent::Reset => {
+                    self.records.reset();
+                    self.osc_state = None;
+                    self.program_status_since_ms = None;
+                }
                 OscEvent::Shell(event) => match event {
                     ShellEvent::Prompt => {
                         self.waiting = false;
+                        // A new shell prompt closes live reports but keeps a
+                        // finished result until it is seen.
+                        self.records.prompt();
                     }
                     ShellEvent::Start => {
                         self.set_status(SessionStatus::Working, now_ms);
@@ -351,6 +409,7 @@ impl StatusTracker {
             exited: false,
             finished: before_finished != self.finished_unread,
             diagnostics: !before_diagnostics.same_evidence(&self.diagnostics),
+            program_status: before_program != self.authoritative_program_snapshot(),
         }
     }
 
@@ -495,6 +554,8 @@ impl StatusTracker {
     pub fn input(&mut self, now_ms: u64) -> MetaChange {
         let before = self.status;
         let before_finished = self.finished_unread;
+        let before_program = self.authoritative_program_snapshot();
+        let before_diagnostics = self.diagnostics.clone();
         if self.ended_ms.is_some() {
             return MetaChange::default();
         }
@@ -502,6 +563,9 @@ impl StatusTracker {
         self.waiting = false;
         self.pending_idle_since = None;
         self.pending_idle_confirmations = 0;
+        // Typing into the agent acknowledges a finished/error result; leaving
+        // the record would make the next canonical evaluation latch it again.
+        self.records.seen();
         if self.agent.is_some() {
             // A prompt typed into the agent starts a turn the user is owed a
             // result for; input into a bare shell does not.
@@ -512,9 +576,12 @@ impl StatusTracker {
             }
         }
         self.set_status(SessionStatus::Working, now_ms);
+        self.refresh_program_status(now_ms);
         MetaChange {
             status: before != self.status,
             finished: before_finished != self.finished_unread,
+            diagnostics: !before_diagnostics.same_evidence(&self.diagnostics),
+            program_status: before_program != self.authoritative_program_snapshot(),
             ..MetaChange::default()
         }
     }
@@ -537,6 +604,10 @@ impl StatusTracker {
         self.worked = false;
         self.worked_since_ms = None;
         self.user_input_since_agent = false;
+        // The process is gone: canonical records have no live owner any more.
+        self.records.reset();
+        self.pending_replies = 0;
+        self.program_status_since_ms = None;
         // The screen evidence described a live process; keeping it would make
         // "explain state" show a working or blocked agent that is gone.
         self.diagnostics.reason = StatusReason::Exited;
@@ -546,6 +617,8 @@ impl StatusTracker {
         self.diagnostics.visible_working = false;
         self.diagnostics.integration = None;
         self.diagnostics.integration_age_ms = None;
+        self.diagnostics.program_status = None;
+        self.diagnostics.program_status_age_ms = None;
     }
 
     pub fn rename(&mut self, name: impl Into<String>) -> MetaChange {
@@ -565,12 +638,22 @@ impl StatusTracker {
     ) -> MetaChange {
         let changed = self.agent != agent;
         let before_finished = self.finished_unread;
+        let before_status = self.status;
+        let before_diagnostics = self.diagnostics.clone();
         if !changed {
             // The process watcher reports the same agent every poll; wiping
             // the screen evidence each time made a blocked prompt flicker
             // back to idle and re-fired metadata events for nothing.
             self.agent_source = source;
             return MetaChange::default();
+        }
+        let before_program = self.authoritative_program_snapshot();
+        // A previously attributed agent's records belong to that process. Do
+        // not drop records on `None -> Some`: an agent may report immediately
+        // at startup, before the process probe attributes it.
+        if self.agent.is_some() {
+            self.records.reset();
+            self.program_status_since_ms = None;
         }
         self.agent = agent;
         self.agent_source = source;
@@ -587,15 +670,64 @@ impl StatusTracker {
         self.worked = false;
         self.worked_since_ms = None;
         self.user_input_since_agent = false;
+        // Attribute or drop canonical records immediately: a report that
+        // arrived before the process probe was attributed starts driving the
+        // status now, and the previous agent's records stopped existing.
+        self.evaluate(self.last_eval_ms);
         MetaChange {
             agent: changed,
-            finished: before_finished,
+            status: before_status != self.status,
+            finished: before_finished != self.finished_unread,
+            diagnostics: !before_diagnostics.same_evidence(&self.diagnostics),
+            program_status: before_program != self.authoritative_program_snapshot(),
             ..MetaChange::default()
         }
     }
 
     pub fn status(&self) -> SessionStatus {
         self.status
+    }
+
+    /// Take the pending OSC 7501 `?` query reply in order. The actor writes
+    /// these bytes back to the PTY through its ordered write path. Not tied to
+    /// agent attribution: a program may query before the process probe sees it.
+    pub fn reply(&mut self) -> Option<Vec<u8>> {
+        if self.pending_replies == 0 {
+            return None;
+        }
+        let count = std::mem::take(&mut self.pending_replies);
+        Some(program_status::REPLY.repeat(count).into_bytes())
+    }
+
+    /// All canonical OSC 7501 records currently stored, in first-report order.
+    /// Only an attributed agent (`agent().is_some()`) makes them authoritative;
+    /// unattributed records are kept for diagnostics and must not drive badges,
+    /// notifications or `finished_unread`.
+    pub fn program_status(&self) -> Vec<program_status::ProgramRecord> {
+        self.records.snapshot()
+    }
+
+    /// Pending interactions derived from blocked canonical records, most
+    /// recently updated first. Empty without an attributed agent so terminal
+    /// output cannot forge an agent approval prompt.
+    pub fn pending_interactions(&self) -> Vec<program_status::PendingInteraction> {
+        if self.agent.is_none() {
+            return Vec::new();
+        }
+        self.records.pending_interactions()
+    }
+
+    fn authoritative_program_snapshot(
+        &self,
+    ) -> (
+        Vec<program_status::ProgramRecord>,
+        Vec<program_status::PendingInteraction>,
+    ) {
+        if self.agent.is_some() {
+            (self.program_status(), self.pending_interactions())
+        } else {
+            (Vec::new(), Vec::new())
+        }
     }
 
     pub fn agent(&self) -> Option<&AgentRef> {
@@ -637,6 +769,7 @@ impl StatusTracker {
     }
 
     pub fn snapshot(&self) -> SessionMeta {
+        let (program_status, pending_interactions) = self.authoritative_program_snapshot();
         SessionMeta {
             name: self.name.clone(),
             title: self.title.clone(),
@@ -654,6 +787,8 @@ impl StatusTracker {
             agent_source: self.agent_source,
             finished_unread: self.finished_unread,
             diagnostics: self.diagnostics.clone(),
+            program_status,
+            pending_interactions,
         }
     }
 
@@ -686,6 +821,7 @@ impl StatusTracker {
             || matches!(
                 self.diagnostics.reason,
                 StatusReason::Integration
+                    | StatusReason::ProgramStatus
                     | StatusReason::ScreenManifest
                     | StatusReason::VisibleBlocker
             )
@@ -706,7 +842,10 @@ impl StatusTracker {
                 | SessionStatus::Blocked
         );
         let explicit_turn = self.user_input_since_agent
-            || matches!(self.diagnostics.reason, StatusReason::Integration);
+            || matches!(
+                self.diagnostics.reason,
+                StatusReason::Integration | StatusReason::ProgramStatus
+            );
         let sustained_turn = self
             .worked_since_ms
             .is_some_and(|since| now_ms.saturating_sub(since) >= MIN_FINISHED_TURN_MS);
@@ -743,14 +882,24 @@ impl StatusTracker {
     }
 
     /// The UI has shown the pane (or visited its workspace): drop the
-    /// "finished, results ready" latch for this session.
+    /// "finished, results ready" latch for this session and mark canonical
+    /// done/error records seen.
     pub fn mark_seen(&mut self) -> MetaChange {
-        if !self.finished_unread {
-            return MetaChange::default();
-        }
+        let before_status = self.status;
+        let before_finished = self.finished_unread;
+        let before_diagnostics = self.diagnostics.clone();
+        let before_program = self.authoritative_program_snapshot();
         self.finished_unread = false;
+        let saw_records = self.records.seen();
+        if saw_records {
+            let now = self.last_eval_ms;
+            self.evaluate(now);
+        }
         MetaChange {
-            finished: true,
+            status: before_status != self.status,
+            finished: before_finished != self.finished_unread,
+            diagnostics: !before_diagnostics.same_evidence(&self.diagnostics),
+            program_status: before_program != self.authoritative_program_snapshot(),
             ..MetaChange::default()
         }
     }
@@ -773,20 +922,68 @@ impl StatusTracker {
         }
     }
 
+    /// Publish the canonical record currently driving the status as evidence.
+    /// Unattributed records are retained in `records` but never become
+    /// authoritative here, so terminal output cannot forge an agent state.
+    fn refresh_program_status(&mut self, now_ms: u64) {
+        let current = if self.agent.is_some() {
+            self.records
+                .shown()
+                .map(|(id, record)| program_status::ProgramRecord {
+                    id: id.to_string(),
+                    record: record.clone(),
+                })
+        } else {
+            None
+        };
+        if current != self.diagnostics.program_status {
+            self.program_status_since_ms = current.as_ref().map(|_| now_ms);
+        }
+        if current.is_none() {
+            self.program_status_since_ms = None;
+        }
+        self.diagnostics.program_status_age_ms = self
+            .program_status_since_ms
+            .map(|since| now_ms.saturating_sub(since));
+        self.diagnostics.program_status = current;
+    }
+
     fn evaluate(&mut self, now_ms: u64) {
+        self.last_eval_ms = now_ms;
         if self.ended_ms.is_some() {
             return;
         }
+        self.refresh_program_status(now_ms);
         self.refresh_integration(now_ms);
         let since_start = now_ms.saturating_sub(self.started_ms);
+        let visible_blocker = self
+            .screen_detection
+            .as_ref()
+            .is_some_and(|detection| detection.visible_blocker);
+        // 1. Live canonical OSC 7501 records for an attributed agent.
+        if let Some(evidence) = self.diagnostics.program_status.clone() {
+            if visible_blocker && evidence.record.state != program_status::ProgramState::Blocked {
+                // A visible approval UI still overrides a non-blocked report.
+                self.diagnostics.reason = StatusReason::VisibleBlocker;
+                self.set_status(SessionStatus::Blocked, now_ms);
+            } else {
+                self.diagnostics.reason = StatusReason::ProgramStatus;
+                let status = canonical_session_status(evidence.record.state);
+                self.set_status(status, now_ms);
+                if evidence.record.state == program_status::ProgramState::Done {
+                    // `done` is a completed turn the user has not seen yet; it
+                    // stays latched until `mark_seen` clears the record.
+                    self.finished_unread = true;
+                }
+            }
+            return;
+        }
+        // 2. Legacy JSON dialect (8s TTL) stays compatible and keeps its
+        // existing precedence over the screen manifest.
         if let Some((state, _)) = self.live_integration(now_ms) {
             // Herdr lets a live approval UI override a non-blocked
             // integration report; an integration that already reports
             // blocked stays blocked.
-            let visible_blocker = self
-                .screen_detection
-                .as_ref()
-                .is_some_and(|detection| detection.visible_blocker);
             if visible_blocker && state != SessionStatus::Blocked {
                 self.diagnostics.reason = StatusReason::VisibleBlocker;
                 self.set_status(SessionStatus::Blocked, now_ms);
@@ -968,55 +1165,128 @@ enum OscEvent {
         state: Option<SessionStatus>,
         task: Option<String>,
     },
+    ProgramStatus(program_status::Status),
+    Progress(program_status::Progress),
     Shell(ShellEvent),
+    /// Full terminal reset (`ESC c` / RIS).
+    Reset,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum OscScanState {
+    #[default]
+    Ground,
+    /// Saw `ESC` outside a sequence: `]` starts an OSC and `c` is RIS.
+    Escape,
+    /// Inside `ESC ] ...`.
+    Osc,
+    /// Saw `ESC` inside an OSC; `\\` terminates it.
+    OscEscape,
+}
+
+/// Longest OSC payload buffered per sequence. The protocol limit is 4096
+/// bytes from `ESC ]` through the terminator; the extra room keeps an
+/// oversized legacy JSON report readable so the canonical parser can reject it
+/// by its real length.
+const MAX_OSC_PAYLOAD: usize = 8192;
+
+/// Incremental OSC/RIS scanner. It handles an escape sequence split across any
+/// number of PTY reads and reports events in stream order.
 #[derive(Default)]
 struct OscScanner {
-    buffer: Vec<u8>,
+    state: OscScanState,
+    payload: Vec<u8>,
+    /// Full payload length, even when only the prefix was buffered.
+    payload_len: usize,
+    overflowed: bool,
 }
 
 impl OscScanner {
     fn feed(&mut self, data: &[u8]) -> Vec<OscEvent> {
-        self.buffer.extend_from_slice(data);
         let mut events = Vec::new();
-        let mut guard = 0;
-        loop {
-            guard += 1;
-            if guard > 2000 {
-                break;
-            }
-            let Some(start) = find_subsequence(&self.buffer, b"\x1b]") else {
-                if self.buffer.len() > 32 {
-                    let keep = self.buffer.len() - 16;
-                    self.buffer.drain(..keep);
-                }
-                break;
-            };
-            if start > 0 {
-                self.buffer.drain(..start);
-            }
-            let bel = find_byte(&self.buffer, 0x07, 2);
-            let st = find_subsequence_from(&self.buffer, b"\x1b\\", 2);
-            let (end, term_len) = match (bel, st) {
-                (Some(bel), Some(st)) if st < bel => (st, 2),
-                (Some(bel), _) => (bel, 1),
-                (None, Some(st)) => (st, 2),
-                (None, None) => {
-                    if self.buffer.len() > 8192 {
-                        let keep = self.buffer.len() - 2048;
-                        self.buffer.drain(..keep);
+        for &byte in data {
+            match self.state {
+                OscScanState::Ground => {
+                    if byte == 0x1b {
+                        self.state = OscScanState::Escape;
                     }
-                    break;
                 }
-            };
-            let payload = String::from_utf8_lossy(&self.buffer[2..end]).to_string();
-            self.buffer.drain(..end + term_len);
-            if let Some(event) = parse_osc(&payload) {
-                events.push(event);
+                OscScanState::Escape => match byte {
+                    b']' => {
+                        self.begin_osc();
+                        self.state = OscScanState::Osc;
+                    }
+                    b'c' => {
+                        events.push(OscEvent::Reset);
+                        self.state = OscScanState::Ground;
+                    }
+                    0x1b => {}
+                    _ => self.state = OscScanState::Ground,
+                },
+                OscScanState::Osc => match byte {
+                    0x07 => {
+                        if let Some(event) = self.finish(1) {
+                            events.push(event);
+                        }
+                        self.state = OscScanState::Ground;
+                    }
+                    0x1b => self.state = OscScanState::OscEscape,
+                    _ => {
+                        if self.payload.len() < MAX_OSC_PAYLOAD {
+                            self.payload.push(byte);
+                        } else {
+                            self.overflowed = true;
+                        }
+                        self.payload_len = self.payload_len.saturating_add(1);
+                    }
+                },
+                OscScanState::OscEscape => match byte {
+                    // ST is `ESC \`; the payload was complete before the ESC.
+                    b'\\' => {
+                        if let Some(event) = self.finish(2) {
+                            events.push(event);
+                        }
+                        self.state = OscScanState::Ground;
+                    }
+                    // Some programs start a new OSC without terminating the
+                    // previous one; keep only the newer payload.
+                    b']' => {
+                        self.begin_osc();
+                        self.state = OscScanState::Osc;
+                    }
+                    0x1b => {}
+                    // Any other escape aborts this OSC.
+                    _ => {
+                        self.begin_osc();
+                        self.state = OscScanState::Ground;
+                    }
+                },
             }
         }
         events
+    }
+
+    fn begin_osc(&mut self) {
+        self.payload.clear();
+        self.payload_len = 0;
+        self.overflowed = false;
+    }
+
+    fn finish(&mut self, term_len: usize) -> Option<OscEvent> {
+        let payload = std::mem::take(&mut self.payload);
+        let payload_len = self.payload_len;
+        let overflowed = std::mem::replace(&mut self.overflowed, false);
+        self.payload_len = 0;
+        let length = 2 + payload_len + term_len;
+        if overflowed {
+            // Still report the real size for a 7501 sequence so the canonical
+            // parser logs the limit violation instead of silently ignoring it.
+            if payload.starts_with(b"7501;") {
+                let _ = program_status::read(&[], length);
+            }
+            return None;
+        }
+        parse_osc(&payload, length)
     }
 }
 
@@ -1032,11 +1302,15 @@ fn clean_task(value: &str) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-fn parse_osc(payload: &str) -> Option<OscEvent> {
-    let (code, rest) = payload.split_once(';').unwrap_or((payload, ""));
+fn parse_osc(payload: &[u8], length: usize) -> Option<OscEvent> {
+    let (code, rest) = match payload.iter().position(|&byte| byte == b';') {
+        Some(at) => (&payload[..at], &payload[at + 1..]),
+        None => (payload, &[][..]),
+    };
     match code {
-        "0" | "1" | "2" => {
-            let title: String = rest
+        b"0" | b"1" | b"2" => {
+            let text = String::from_utf8_lossy(rest);
+            let title: String = text
                 .chars()
                 .filter(|ch| !ch.is_control())
                 .collect::<String>()
@@ -1046,39 +1320,84 @@ fn parse_osc(payload: &str) -> Option<OscEvent> {
                 .collect();
             (!title.is_empty()).then_some(OscEvent::Title(title))
         }
-        "7501" => {
-            let value: serde_json::Value = match serde_json::from_str(rest) {
-                Ok(value) => value,
-                Err(_) => {
-                    return clean_task(rest).map(|task| OscEvent::State {
-                        state: None,
-                        task: Some(task),
-                    });
-                }
-            };
-            let state = value
-                .get("state")
-                .or_else(|| value.get("status"))
-                .and_then(|value| value.as_str())
-                .and_then(map_state);
-            let task = value
-                .get("task")
-                .or_else(|| value.get("label"))
-                .and_then(|value| value.as_str())
-                .and_then(clean_task);
-            Some(OscEvent::State { state, task })
+        b"7501" => {
+            // The legacy JSON dialect starts with `{`; route it directly so
+            // valid JSON reports do not log a canonical validation warning.
+            if rest.trim_ascii_start().starts_with(b"{") {
+                return parse_legacy_7501(rest);
+            }
+            if let Some(status) = program_status::read(rest, length) {
+                return Some(OscEvent::ProgramStatus(status));
+            }
+            parse_legacy_7501(rest)
         }
-        "133" => {
-            let kind = rest.chars().next()?;
+        b"133" => {
+            let kind = *rest.first()?;
             match kind {
-                'A' => Some(OscEvent::Shell(ShellEvent::Prompt)),
-                'C' => Some(OscEvent::Shell(ShellEvent::Start)),
-                'D' => Some(OscEvent::Shell(ShellEvent::Done)),
+                b'A' => Some(OscEvent::Shell(ShellEvent::Prompt)),
+                b'C' => Some(OscEvent::Shell(ShellEvent::Start)),
+                b'D' => Some(OscEvent::Shell(ShellEvent::Done)),
                 _ => None,
             }
         }
+        b"9" => parse_progress(rest).map(OscEvent::Progress),
         _ => None,
     }
+}
+
+/// The legacy CobDeck JSON dialect (`{"state":"working","task":"..."}`) and
+/// the older plain-task fallback (`OSC 7501; <text>`).
+fn parse_legacy_7501(rest: &[u8]) -> Option<OscEvent> {
+    let text = String::from_utf8_lossy(rest);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+        let state = value
+            .get("state")
+            .or_else(|| value.get("status"))
+            .and_then(|value| value.as_str())
+            .and_then(map_state);
+        let task = value
+            .get("task")
+            .or_else(|| value.get("label"))
+            .and_then(|value| value.as_str())
+            .and_then(clean_task);
+        return Some(OscEvent::State { state, task });
+    }
+    // A body that looks like a canonical `key=value` report or a query was
+    // rejected whole by the strict parser; do not turn it into task text.
+    let trimmed = rest.trim_ascii();
+    if trimmed.starts_with(b"{") || trimmed.starts_with(b"?") || trimmed.contains(&b'=') {
+        return None;
+    }
+    clean_task(&text).map(|task| OscEvent::State {
+        state: None,
+        task: Some(task),
+    })
+}
+
+/// Parse `OSC 9 ; 4 ; <state> [; <progress>]` into a progress report.
+fn parse_progress(rest: &[u8]) -> Option<program_status::Progress> {
+    let mut parts = rest.split(|&byte| byte == b';');
+    if parts.next()? != b"4" {
+        return None;
+    }
+    let state = std::str::from_utf8(parts.next()?).ok()?;
+    let value = parts.next().and_then(parse_progress_value);
+    match state {
+        "0" => Some(program_status::Progress::Remove),
+        "1" => Some(program_status::Progress::Set(value)),
+        "2" => Some(program_status::Progress::Error(value)),
+        "3" => Some(program_status::Progress::Indeterminate),
+        "4" => Some(program_status::Progress::Pause(value)),
+        _ => None,
+    }
+}
+
+fn parse_progress_value(bytes: &[u8]) -> Option<u8> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let value: u32 = std::str::from_utf8(bytes).ok()?.parse().ok()?;
+    (value <= 100).then_some(value as u8)
 }
 
 fn map_state(value: &str) -> Option<SessionStatus> {
@@ -1094,25 +1413,14 @@ fn map_state(value: &str) -> Option<SessionStatus> {
     }
 }
 
-fn find_byte(data: &[u8], byte: u8, from: usize) -> Option<usize> {
-    data.get(from..)?
-        .iter()
-        .position(|candidate| *candidate == byte)
-        .map(|index| index + from)
-}
-
-fn find_subsequence(data: &[u8], needle: &[u8]) -> Option<usize> {
-    find_subsequence_from(data, needle, 0)
-}
-
-fn find_subsequence_from(data: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if from > data.len() || needle.is_empty() {
-        return None;
+fn canonical_session_status(state: program_status::ProgramState) -> SessionStatus {
+    match state {
+        program_status::ProgramState::Idle => SessionStatus::Idle,
+        program_status::ProgramState::Working => SessionStatus::Working,
+        program_status::ProgramState::Done => SessionStatus::Idle,
+        program_status::ProgramState::Blocked => SessionStatus::Blocked,
+        program_status::ProgramState::Error => SessionStatus::Error,
     }
-    data[from..]
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|index| index + from)
 }
 
 #[cfg(test)]
@@ -1605,6 +1913,434 @@ mod tests {
         assert_eq!(
             strip_ansi("\x1b[31mred\x1b[0m \x1b]0;title\x07ok"),
             "red ok"
+        );
+    }
+
+    fn osc7501(body: &str) -> Vec<u8> {
+        format!("\x1b]7501;{body}\x1b\\").into_bytes()
+    }
+
+    #[test]
+    fn canonical_records_take_priority_over_manifest_and_blocker_overrides() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.feed(b"booting", 1000);
+        tracker.observe_screen(&screen(&["──────────", "❯ ", "──────────"]), 1100);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Idle);
+
+        // A live canonical report for the attributed agent beats the manifest
+        // screen even while that screen still looks idle.
+        let change = tracker.feed(
+            &osc7501(
+                "state=working:progress=40:app=codex:title=VVMgRWFzdA==:msg=UHVzaGluZyBpbWFnZQ==",
+            ),
+            1200,
+        );
+        assert!(change.status);
+        let meta = tracker.snapshot();
+        assert_eq!(meta.status, SessionStatus::Working);
+        assert_eq!(meta.diagnostics.reason, StatusReason::ProgramStatus);
+        assert_eq!(
+            meta.diagnostics
+                .program_status
+                .as_ref()
+                .map(|record| (record.id.as_str(), record.record.state)),
+            Some(("", program_status::ProgramState::Working))
+        );
+        assert!(meta.diagnostics.integration.is_none());
+        assert_eq!(meta.diagnostics.program_status_age_ms, Some(0));
+        assert_eq!(meta.program_status.len(), 1);
+        assert_eq!(meta.program_status[0].record.progress, Some(40));
+        assert_eq!(meta.program_status[0].record.app.as_deref(), Some("codex"));
+        assert_eq!(
+            meta.program_status[0].record.title.as_deref(),
+            Some("US East")
+        );
+        assert_eq!(
+            meta.program_status[0].record.msg.as_deref(),
+            Some("Pushing image")
+        );
+
+        // A visible approval UI still overrides a non-blocked canonical report.
+        tracker.observe_screen(
+            &screen(&[
+                "Do you want to proceed?",
+                "❯ 1. Yes",
+                "  2. No",
+                "esc to cancel · tab to amend",
+            ]),
+            1300,
+        );
+        let meta = tracker.snapshot();
+        assert_eq!(meta.status, SessionStatus::Blocked);
+        assert_eq!(meta.diagnostics.reason, StatusReason::VisibleBlocker);
+        assert_eq!(
+            meta.diagnostics
+                .program_status
+                .as_ref()
+                .map(|record| record.record.state),
+            Some(program_status::ProgramState::Working)
+        );
+
+        // A canonical blocked report stays authoritative and reports its kind.
+        tracker.feed(
+            &osc7501("state=blocked:kind=permission:app=codex:msg=QXBwbHkgMyB0byBhZGQsIDEgdG8gY2hhbmdlLCAwIHRvIGRlc3Ryb3k/"),
+            1400,
+        );
+        let meta = tracker.snapshot();
+        assert_eq!(meta.status, SessionStatus::Blocked);
+        assert_eq!(meta.diagnostics.reason, StatusReason::ProgramStatus);
+        let pending = &meta.pending_interactions;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "");
+        assert_eq!(pending[0].kind, Some(program_status::Kind::Permission));
+        assert_eq!(pending[0].app.as_deref(), Some("codex"));
+        assert_eq!(
+            pending[0].msg.as_deref(),
+            Some("Apply 3 to add, 1 to change, 0 to destroy?")
+        );
+
+        // Once the dialog is gone the canonical report still wins over a
+        // manifest working screen.
+        tracker.feed(&osc7501("state=working"), 1500);
+        tracker.observe_screen(&screen(&["⏵⏵ esc to interrupt"]), 1600);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Working);
+        assert_eq!(
+            tracker.snapshot().diagnostics.reason,
+            StatusReason::ProgramStatus
+        );
+    }
+
+    #[test]
+    fn unattributed_canonical_reports_do_not_drive_status_latch_or_pending() {
+        let mut tracker = StatusTracker::new("shell", 0);
+        tracker.feed(&osc7501("state=blocked:kind=permission:msg=QXBwbHk/"), 1000);
+        let meta = tracker.snapshot();
+        assert!(meta.agent.is_none());
+        assert!(meta.diagnostics.program_status.is_none());
+        assert!(meta.pending_interactions.is_empty());
+        assert!(!meta.finished_unread, "no forged latch");
+        assert!(tracker.pending_interactions().is_empty());
+        assert_eq!(
+            tracker.program_status().len(),
+            1,
+            "the record is still stored for diagnostics"
+        );
+        // The generic heuristic is what drives the pane, not the report.
+        tracker.tick(5_000);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Thinking);
+        assert_eq!(
+            tracker.snapshot().diagnostics.reason,
+            StatusReason::Heuristic
+        );
+
+        let mut done = StatusTracker::new("shell", 0);
+        done.feed(&osc7501("state=done:msg=VXBncmFkZWQgMTIgcGFja2FnZXM"), 1000);
+        assert!(!done.snapshot().finished_unread);
+        assert_eq!(done.program_status().len(), 1);
+    }
+
+    #[test]
+    fn canonical_reports_have_no_ttl_and_legacy_json_keeps_its_eight_seconds() {
+        let mut canonical = StatusTracker::new("claude", 0);
+        canonical.set_agent(Some(claude_agent()), None);
+        canonical.feed(&osc7501("state=working"), 1000);
+        assert_eq!(canonical.snapshot().status, SessionStatus::Working);
+        canonical.tick(9_500);
+        assert_eq!(
+            canonical.snapshot().status,
+            SessionStatus::Working,
+            "canonical working must not expire after 8 seconds"
+        );
+        assert_eq!(
+            canonical.snapshot().diagnostics.reason,
+            StatusReason::ProgramStatus
+        );
+        canonical.tick(200_000);
+        assert_eq!(canonical.snapshot().status, SessionStatus::Working);
+
+        let mut legacy = StatusTracker::new("claude", 0);
+        legacy.set_agent(Some(claude_agent()), None);
+        legacy.feed(b"\x1b]7501;{\"state\":\"working\"}\x07", 1000);
+        assert_eq!(legacy.snapshot().status, SessionStatus::Working);
+        assert_eq!(
+            legacy.snapshot().diagnostics.reason,
+            StatusReason::Integration
+        );
+        legacy.tick(9001);
+        let meta = legacy.snapshot();
+        assert_ne!(meta.status, SessionStatus::Working);
+        assert_eq!(meta.diagnostics.reason, StatusReason::IdleFallback);
+        assert!(meta.diagnostics.integration.is_none());
+    }
+
+    #[test]
+    fn canonical_done_latches_finished_unread_until_mark_seen() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.feed(&osc7501("state=working"), 1000);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Working);
+
+        tracker.feed(&osc7501("state=done:msg=VXBncmFkZWQgMTIgcGFja2FnZXM"), 1200);
+        let meta = tracker.snapshot();
+        assert_eq!(meta.status, SessionStatus::Idle);
+        assert!(meta.finished_unread, "done is a finished, unread result");
+        assert_eq!(
+            tracker
+                .diagnostics
+                .program_status
+                .as_ref()
+                .map(|r| r.record.state),
+            Some(program_status::ProgramState::Done)
+        );
+
+        // Marking seen clears both the latch and the done record.
+        let change = tracker.mark_seen();
+        assert!(change.finished);
+        assert!(change.program_status);
+        let meta = tracker.snapshot();
+        assert!(!meta.finished_unread);
+        assert!(meta.program_status.is_empty());
+        assert!(
+            !tracker.mark_seen().finished,
+            "acknowledging twice is a no-op"
+        );
+
+        // A done report on a pane that never passed through working still
+        // latches; a new turn clears the latch.
+        let mut idle = StatusTracker::new("claude", 0);
+        idle.set_agent(Some(claude_agent()), None);
+        idle.feed(&osc7501("state=done"), 500);
+        assert!(idle.snapshot().finished_unread);
+        idle.feed(&osc7501("state=working"), 600);
+        assert!(!idle.snapshot().finished_unread);
+        assert_eq!(idle.snapshot().status, SessionStatus::Working);
+
+        // Typing into the pane acknowledges a finished result and must not
+        // let the stale done record re-latch it on the next evaluation.
+        let mut typed = StatusTracker::new("claude", 0);
+        typed.set_agent(Some(claude_agent()), None);
+        typed.feed(&osc7501("state=done"), 500);
+        assert!(typed.snapshot().finished_unread);
+        let change = typed.input(600);
+        assert!(change.finished);
+        assert!(change.program_status);
+        assert!(!typed.snapshot().finished_unread);
+        let meta = typed.snapshot();
+        assert!(meta.program_status.is_empty());
+        assert!(meta.diagnostics.program_status.is_none());
+        typed.tick(700);
+        let meta = typed.snapshot();
+        assert!(
+            meta.program_status.is_empty(),
+            "the acknowledged done record is not re-latched"
+        );
+        assert!(meta.diagnostics.program_status.is_none());
+    }
+
+    #[test]
+    fn canonical_lifecycle_prompt_exit_reset_and_clear() {
+        // A new shell prompt drops live reports and keeps done/error.
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.feed(&osc7501("state=working"), 1000);
+        tracker.feed(b"\x1b]133;A\x07", 1100);
+        assert!(tracker.snapshot().program_status.is_empty());
+        assert_ne!(
+            tracker.snapshot().diagnostics.reason,
+            StatusReason::ProgramStatus
+        );
+
+        tracker.feed(&osc7501("state=done"), 1200);
+        assert!(tracker.snapshot().finished_unread);
+        tracker.feed(b"\x1b]133;A\x07", 1300);
+        let meta = tracker.snapshot();
+        assert_eq!(meta.program_status.len(), 1, "prompt keeps done");
+        assert_eq!(meta.diagnostics.reason, StatusReason::ProgramStatus);
+        assert!(meta.finished_unread);
+
+        // `clear` by id cascades to children; without id clears everything.
+        let mut records = StatusTracker::new("claude", 0);
+        records.set_agent(Some(claude_agent()), None);
+        records.feed(&osc7501("state=working:id=us-east"), 100);
+        records.feed(&osc7501("state=blocked:kind=question:id=us-east/push"), 110);
+        records.feed(&osc7501("state=done:id=us-easter"), 120);
+        records.feed(&osc7501("state=clear:id=us-east"), 130);
+        let ids: Vec<String> = records
+            .program_status()
+            .into_iter()
+            .map(|record| record.id)
+            .collect();
+        assert_eq!(ids, ["us-easter"]);
+        records.feed(&osc7501("state=clear"), 140);
+        assert!(records.program_status().is_empty());
+
+        // A full terminal reset (`ESC c`) clears records and status evidence;
+        // process exit does the same.
+        let mut reset = StatusTracker::new("claude", 0);
+        reset.set_agent(Some(claude_agent()), None);
+        reset.feed(&osc7501("state=blocked:kind=auth"), 100);
+        assert_eq!(reset.snapshot().status, SessionStatus::Blocked);
+        reset.feed(b"\x1bc", 200);
+        assert!(reset.program_status().is_empty());
+        assert!(reset.snapshot().diagnostics.program_status.is_none());
+        assert_ne!(reset.snapshot().status, SessionStatus::Blocked);
+
+        let mut exited = StatusTracker::new("claude", 0);
+        exited.set_agent(Some(claude_agent()), None);
+        exited.feed(&osc7501("state=blocked:kind=auth"), 100);
+        exited.exit(Some(0), 200, false);
+        let meta = exited.snapshot();
+        assert_eq!(meta.status, SessionStatus::Exited);
+        assert!(meta.program_status.is_empty());
+        assert!(meta.pending_interactions.is_empty());
+        assert!(meta.diagnostics.program_status.is_none());
+    }
+
+    #[test]
+    fn osc_9_4_maps_to_root_until_canonical_7501_and_reset_reenables_it() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.feed(b"\x1b]9;4;1;40\x07", 1000);
+        let meta = tracker.snapshot();
+        assert_eq!(meta.status, SessionStatus::Working);
+        assert_eq!(meta.diagnostics.reason, StatusReason::ProgramStatus);
+        assert_eq!(meta.program_status.len(), 1);
+        assert_eq!(meta.program_status[0].id, "");
+        assert_eq!(meta.program_status[0].record.progress, Some(40));
+
+        tracker.feed(b"\x1b]9;4;4;30\x07", 1100);
+        assert_eq!(
+            tracker.snapshot().program_status[0].record.progress,
+            Some(30)
+        );
+        tracker.feed(b"\x1b]9;4;3\x07", 1200);
+        assert_eq!(tracker.snapshot().program_status[0].record.progress, None);
+        tracker.feed(b"\x1b]9;4;2;9\x07", 1300);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Error);
+        tracker.feed(b"\x1b]9;4;0\x07", 1400);
+        assert!(tracker.snapshot().program_status.is_empty());
+
+        // A canonical report disables OSC 9;4 until a full reset.
+        tracker.feed(&osc7501("state=idle"), 1500);
+        tracker.feed(b"\x1b]9;4;1;50\x07", 1600);
+        assert_eq!(
+            tracker.snapshot().program_status[0].record.state,
+            program_status::ProgramState::Idle
+        );
+        tracker.feed(b"\x1bc", 1700);
+        assert!(tracker.snapshot().program_status.is_empty());
+        tracker.feed(b"\x1b]9;4;1;20\x07", 1800);
+        assert_eq!(
+            tracker.snapshot().program_status[0].record.state,
+            program_status::ProgramState::Working
+        );
+        assert_eq!(
+            tracker.snapshot().program_status[0].record.progress,
+            Some(20)
+        );
+    }
+
+    #[test]
+    fn query_is_answered_once_per_query_without_changing_state() {
+        let mut tracker = StatusTracker::new("shell", 0);
+        assert!(tracker.reply().is_none());
+        let change = tracker.feed(b"\x1b]7501;?\x1b\\", 100);
+        assert!(!change.program_status);
+        assert_eq!(
+            tracker.reply(),
+            Some(program_status::REPLY.as_bytes().to_vec())
+        );
+        assert!(tracker.reply().is_none());
+
+        tracker.feed(b"\x1b]7501;?\x07\x1b]7501;?\x1b\\", 200);
+        let replies = tracker.reply().expect("two pending queries");
+        assert_eq!(
+            replies,
+            program_status::REPLY.repeat(2).into_bytes(),
+            "one reply per query in order"
+        );
+        assert!(tracker.reply().is_none());
+        assert!(tracker.program_status().is_empty());
+    }
+
+    #[test]
+    fn diagnostics_distinguish_canonical_source_and_debounce_unchanged_evidence() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.feed(b"booting", 1000);
+        tracker.observe_screen(&screen(&["──────────", "❯ ", "──────────"]), 1100);
+        assert_eq!(
+            tracker.snapshot().diagnostics.reason,
+            StatusReason::ScreenManifest
+        );
+
+        let change = tracker.feed(&osc7501("state=working:progress=10"), 1200);
+        assert!(change.diagnostics);
+        let meta = tracker.snapshot();
+        assert!(meta.diagnostics.has_manifest);
+        assert_eq!(meta.diagnostics.reason, StatusReason::ProgramStatus);
+        assert_eq!(
+            meta.diagnostics
+                .program_status
+                .as_ref()
+                .map(|record| record.record.progress),
+            Some(Some(10))
+        );
+        assert!(meta.diagnostics.integration.is_none());
+
+        // Re-reporting the same shown record and ticking only advances the
+        // age, which must not become a metadata event.
+        assert!(
+            !tracker
+                .feed(&osc7501("state=working:progress=10"), 1300)
+                .diagnostics
+        );
+        let change = tracker.tick(1800);
+        assert!(!change.diagnostics);
+        assert_eq!(
+            tracker.snapshot().diagnostics.program_status_age_ms,
+            Some(600)
+        );
+    }
+
+    #[test]
+    fn invalid_canonical_sequence_is_dropped_whole_not_turned_into_a_task() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.feed(b"booting", 1000);
+        tracker.feed(&osc7501("state=working"), 1100);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Working);
+
+        tracker.feed(&osc7501("state=sleeping"), 1200);
+        let meta = tracker.snapshot();
+        assert_eq!(meta.status, SessionStatus::Working);
+        assert!(meta.task.is_none());
+        assert_eq!(
+            meta.program_status[0].record.state,
+            program_status::ProgramState::Working
+        );
+
+        tracker.feed(&osc7501("state=done:msg=A"), 1300);
+        assert_eq!(
+            tracker.snapshot().program_status[0].record.state,
+            program_status::ProgramState::Working,
+            "bad base64 drops the whole sequence"
+        );
+    }
+
+    #[test]
+    fn canonical_records_can_arrive_before_process_attribution() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.feed(&osc7501("state=working:id=build"), 100);
+        tracker.tick(5_000);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Thinking);
+        let change = tracker.set_agent(Some(claude_agent()), None);
+        assert!(change.status);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Working);
+        assert_eq!(
+            tracker.snapshot().diagnostics.reason,
+            StatusReason::ProgramStatus
         );
     }
 }

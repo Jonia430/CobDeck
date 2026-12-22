@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64 = "0.22"
 cob-brand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

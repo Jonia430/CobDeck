@@ -1979,6 +1979,13 @@ impl Actor {
             .advance_total(self.terminal.total_rows(), SystemTime::now());
         let change = self.tracker.feed(bytes, self.now_ms());
         self.sync_meta(change, false);
+        // Answer OSC 7501 `?` queries through the same ordered PTY writer.
+        // The reply must leave before the terminal parser's replies to later
+        // sequences in this chunk (for example a DA1): the program may be
+        // waiting for our capability answer before it emits its first report.
+        if let Some(reply) = self.tracker.reply() {
+            self.write_pty(&reply);
+        }
         if let Some(path) = self.cwd_osc.feed(bytes) {
             let mut reported = self.reported_cwd.lock();
             if reported.as_ref() != Some(&path) {
@@ -2218,6 +2225,41 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         false
+    }
+
+    /// Poll the published metadata until `check` holds. The condition is the
+    /// barrier; the short sleep only yields the actor thread between reads.
+    fn wait_for_meta(
+        handle: &SessionHandle,
+        what: &str,
+        timeout: Duration,
+        check: impl Fn(&SessionMeta) -> bool,
+    ) -> Arc<SessionMeta> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let meta = handle.meta();
+            if check(&meta) {
+                return meta;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}; meta = {meta:?}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Wait for the next byte write on the stream transport.
+    fn recv_stream_write(peer: &mut StreamPeer, timeout_message: &str) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match peer.commands.try_recv() {
+                Ok(StreamCommand::Write(bytes)) => return bytes,
+                Ok(other) => panic!("unexpected stream command: {other:?}"),
+                Err(_) if Instant::now() >= deadline => panic!("{timeout_message}"),
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
     }
 
     #[test]
@@ -2886,6 +2928,140 @@ mod tests {
             wait_for_status(&handle, SessionStatus::Idle, Duration::from_secs(2)),
             "idle prompt was not detected"
         );
+    }
+
+    #[test]
+    fn canonical_query_reply_precedes_later_parser_replies() {
+        let (handle, mut peer) =
+            spawn_stream(60, 10, 500, "query-test".to_string()).expect("spawn stream");
+        // A capability query followed in the same chunk by a DA1 request.
+        peer.output(b"\x1b]7501;?\x1b\\\x1b[c");
+
+        let reply = recv_stream_write(&mut peer, "OSC 7501 query reply never reached the PTY");
+        assert_eq!(
+            reply,
+            cob_agent::REPLY.as_bytes(),
+            "the query is answered with our capability reply"
+        );
+        let da1 = recv_stream_write(&mut peer, "DA1 reply never reached the PTY");
+        assert!(
+            da1.starts_with(b"\x1b[") && da1.ends_with(b"c"),
+            "the later terminal parser reply must follow, got {da1:?}"
+        );
+        assert_ne!(da1, reply);
+        assert!(
+            peer.commands.try_recv().is_err(),
+            "a query is answered exactly once"
+        );
+        drop(handle);
+    }
+
+    #[test]
+    fn stream_canonical_program_status_drives_session_meta_by_priority() {
+        let (handle, peer) =
+            spawn_stream(60, 10, 500, "program-status".to_string()).expect("spawn stream");
+        handle.set_agent(Some(AgentRef::new(
+            "claude",
+            "Claude Code",
+            "claude",
+            "#d97757",
+        )));
+        assert!(
+            wait_for_agent(&handle, Some("claude"), Duration::from_secs(2)),
+            "the agent was not attributed"
+        );
+
+        // A manifest idle screen is the baseline.
+        peer.output("\x1b[2J\x1b[H──────────\r\n❯ \r\n──────────".as_bytes());
+        wait_for_meta(&handle, "manifest idle", Duration::from_secs(2), |meta| {
+            meta.status == SessionStatus::Idle
+                && meta.diagnostics.reason == cob_agent::StatusReason::ScreenManifest
+        });
+
+        // A canonical report wins over the manifest for the attributed agent.
+        peer.output(b"\x1b]7501;state=working:progress=40:app=codex\x1b\\");
+        let meta = wait_for_meta(
+            &handle,
+            "canonical working",
+            Duration::from_secs(2),
+            |meta| {
+                meta.status == SessionStatus::Working
+                    && meta.diagnostics.reason == cob_agent::StatusReason::ProgramStatus
+            },
+        );
+        assert_eq!(meta.program_status.len(), 1);
+        assert_eq!(meta.program_status[0].record.progress, Some(40));
+        assert_eq!(meta.program_status[0].record.app.as_deref(), Some("codex"));
+        assert!(meta.diagnostics.integration.is_none());
+
+        // A blocked canonical record exposes a pending interaction.
+        peer.output(
+            b"\x1b]7501;state=blocked:kind=permission:app=codex:msg=QXBwbHkgMyB0byBhZGQsIDEgdG8gY2hhbmdlLCAwIHRvIGRlc3Ryb3k/\x1b\\",
+        );
+        let meta = wait_for_meta(
+            &handle,
+            "canonical blocked",
+            Duration::from_secs(2),
+            |meta| meta.status == SessionStatus::Blocked && meta.pending_interactions.len() == 1,
+        );
+        assert_eq!(
+            meta.diagnostics.reason,
+            cob_agent::StatusReason::ProgramStatus
+        );
+        assert_eq!(meta.pending_interactions[0].id, "");
+        assert_eq!(
+            meta.pending_interactions[0].kind,
+            Some(cob_agent::Kind::Permission)
+        );
+        assert_eq!(meta.pending_interactions[0].app.as_deref(), Some("codex"));
+
+        // A visible approval UI overrides a non-blocked canonical report.
+        peer.output(
+            b"\x1b[2J\x1b[HDo you want to proceed?\r\n\xe2\x9d\xaf 1. Yes\r\n  2. No\r\nEsc to cancel",
+        );
+        wait_for_meta(&handle, "visible blocker", Duration::from_secs(2), |meta| {
+            meta.diagnostics.visible_blocker
+        });
+        peer.output(b"\x1b]7501;state=working\x1b\\");
+        let meta = wait_for_meta(
+            &handle,
+            "visible blocker over canonical",
+            Duration::from_secs(2),
+            |meta| meta.diagnostics.reason == cob_agent::StatusReason::VisibleBlocker,
+        );
+        assert_eq!(meta.status, SessionStatus::Blocked);
+        assert_eq!(
+            meta.diagnostics
+                .program_status
+                .as_ref()
+                .map(|record| record.record.state),
+            Some(cob_agent::ProgramState::Working)
+        );
+
+        // Once the dialog is gone, the canonical report wins again.
+        peer.output("\x1b[2J\x1b[H──────────\r\n❯ \r\n──────────".as_bytes());
+        wait_for_meta(
+            &handle,
+            "canonical working after blocker",
+            Duration::from_secs(2),
+            |meta| {
+                meta.status == SessionStatus::Working
+                    && meta.diagnostics.reason == cob_agent::StatusReason::ProgramStatus
+            },
+        );
+
+        // `done` publishes finished_unread; mark_seen clears latch and record.
+        peer.output(b"\x1b]7501;state=done\x1b\\");
+        wait_for_meta(&handle, "canonical done", Duration::from_secs(2), |meta| {
+            meta.status == SessionStatus::Idle
+                && meta.finished_unread
+                && meta.diagnostics.reason == cob_agent::StatusReason::ProgramStatus
+        });
+        handle.mark_seen();
+        let meta = wait_for_meta(&handle, "mark seen", Duration::from_secs(2), |meta| {
+            !meta.finished_unread && meta.program_status.is_empty()
+        });
+        assert!(meta.pending_interactions.is_empty());
     }
 
     #[test]

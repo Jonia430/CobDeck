@@ -6,6 +6,7 @@ mod definition;
 mod detect;
 mod discover;
 mod process;
+pub mod program_status;
 mod recognition;
 mod status;
 
@@ -32,6 +33,10 @@ pub use process::{
     interactive_shell_for_anchor_from_ps, interactive_shell_pid_for_anchor_from_ps,
     interactive_shell_pid_from_ps, needs_command_line, observe_processes_for_anchor_from_ps,
     observe_processes_for_single_shell_from_ps, observe_processes_from_ps,
+};
+pub use program_status::{
+    Kind, PendingInteraction, ProgramRecord, ProgramState, Progress, RECORDS, REPLY, Record,
+    Records, Status as ProgramStatus, read as read_program_status,
 };
 pub use recognition::recognize_command;
 pub use status::{
