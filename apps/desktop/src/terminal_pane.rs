@@ -59,6 +59,9 @@ pub enum PaneEvent {
     /// A remote pane waiting for backend resolution failed and asked the
     /// window to retry the workspace backend.
     BackendRetryRequested,
+    /// The pane's authoritative server session identity was created, replaced,
+    /// or cleared; the window should persist layouts.
+    ServerSessionChanged,
 }
 
 /// The snapshot the shell uses for status dots.
@@ -182,6 +185,9 @@ pub struct TerminalPane {
     /// Runtime registry scope used to preserve resume state across pane
     /// rebuilds and host reconnects.
     server_scope: Option<ServerSessionScope>,
+    /// At most one automatic replacement is attempted when a persisted server
+    /// session identity returns `NotFound`.
+    server_not_found_fallback_used: bool,
     /// Initial SSH shell adopted when a pending pane falls back to SFTP.
     pending_shell: Option<cob_ssh::SshSession>,
     /// The connecting placeholder was focused (or the user clicked retry), so
@@ -267,6 +273,7 @@ impl TerminalPane {
             server_control: None,
             server_session: None,
             server_scope: None,
+            server_not_found_fallback_used: false,
             pending_shell: None,
             focus_on_ready: false,
             pending_context_menu: None,
@@ -331,6 +338,7 @@ impl TerminalPane {
             server_control: None,
             server_session,
             server_scope: scope,
+            server_not_found_fallback_used: false,
             pending_shell,
             focus_on_ready: false,
             pending_context_menu: None,
@@ -394,6 +402,7 @@ impl TerminalPane {
             server_control: None,
             server_session,
             server_scope: scope,
+            server_not_found_fallback_used: false,
             pending_shell: None,
             focus_on_ready: false,
             pending_context_menu: None,
@@ -490,6 +499,7 @@ impl TerminalPane {
             server_control: None,
             server_session: None,
             server_scope: None,
+            server_not_found_fallback_used: false,
             pending_shell: None,
             focus_on_ready: false,
             pending_context_menu: None,
@@ -826,6 +836,16 @@ impl TerminalPane {
         self.server_scope.as_ref().and_then(ServerSessionScope::get)
     }
 
+    /// Persisted identity of the server session owned by this pane, if any.
+    ///
+    /// Only the identity crosses into `layouts.json`; mirror frames and resume
+    /// state stay runtime-only.
+    pub(crate) fn server_session_identity(&self) -> Option<(&str, &str)> {
+        self.server_session
+            .as_ref()
+            .map(|record| (record.session_id.as_str(), record.label.as_str()))
+    }
+
     /// Copy the latest authoritative resume state into the pane record and
     /// the runtime registry before the control handle is dropped.
     pub(crate) fn capture_server_session_state(&mut self) {
@@ -845,11 +865,19 @@ impl TerminalPane {
         self.server_session = Some(record);
     }
 
-    fn clear_server_session_record(&mut self) {
+    fn clear_server_session_record(&mut self, cx: &mut Context<Self>) {
+        let had_record = self.server_session.is_some()
+            || self
+                .server_scope
+                .as_ref()
+                .is_some_and(|scope| scope.get().is_some());
         if let Some(scope) = &self.server_scope {
             scope.remove();
         }
         self.server_session = None;
+        if had_record {
+            cx.emit(PaneEvent::ServerSessionChanged);
+        }
     }
 
     /// Resolve a pending pane's backend to the shared server client and start
@@ -877,6 +905,7 @@ impl TerminalPane {
         if self.server_session.is_none() {
             self.server_session = self.lookup_server_record();
         }
+        self.server_not_found_fallback_used = false;
         self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
         self.connecting = true;
         self.connect_error = None;
@@ -913,6 +942,7 @@ impl TerminalPane {
                 client: None,
             };
             self.server_session = Some(record);
+            self.server_not_found_fallback_used = false;
             self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
             self.connecting = true;
             self.connect_error = None;
@@ -1055,6 +1085,10 @@ impl TerminalPane {
                 self.exit = None;
                 self.finished_unread = false;
                 self.remote_reconnect.reset();
+                let identity_changed = self.server_session.as_ref().is_none_or(|current| {
+                    current.session_id != started.record.session_id
+                        || current.label != started.record.label
+                });
                 self.server_session = Some(started.record.clone());
                 if let Some(scope) = &self.server_scope {
                     scope.put(started.record.clone());
@@ -1074,6 +1108,9 @@ impl TerminalPane {
                 Self::spawn_server_end_watch(generation, started.control.clone(), cx);
                 cx.notify();
                 cx.emit(PaneEvent::Changed);
+                if identity_changed {
+                    cx.emit(PaneEvent::ServerSessionChanged);
+                }
                 if self.focus_on_ready && self.visible {
                     cx.emit(PaneEvent::Connected);
                 } else {
@@ -1136,7 +1173,7 @@ impl TerminalPane {
                 self.connecting = false;
                 self.remote_reconnect.reset();
                 self.server_control = None;
-                self.clear_server_session_record();
+                self.clear_server_session_record(cx);
                 cx.notify();
                 cx.emit(PaneEvent::Changed);
             }
@@ -1155,6 +1192,45 @@ impl TerminalPane {
                 self.finish_ended_server_session(cx);
             }
             ServerSessionEnd::Disconnected(message) => {
+                let attach_not_found = self
+                    .server_control
+                    .as_ref()
+                    .is_some_and(|control| control.attach_not_found());
+                if attach_not_found && self.server_session.is_some() {
+                    if !self.server_session_not_found_fallback_used {
+                        log::info!(
+                            "1.0 SSH pane {} {label}: server session missing; creating a replacement",
+                            self.pane_id
+                        );
+                        self.server_session_not_found_fallback_used = true;
+                        self.server_control = None;
+                        self.clear_server_session_record(cx);
+                        self.session = None;
+                        self.view = None;
+                        self._view_subscription = None;
+                        self.context_menu = None;
+                        self.pending_context_menu = None;
+                        self.exit = None;
+                        self.connecting = true;
+                        self.focus_on_ready = false;
+                        self.remote_reconnect.reset();
+                        self.remote_connect_cancel = None;
+                        self.connect_error = None;
+                        self.remote_connect_generation =
+                            self.remote_connect_generation.wrapping_add(1);
+                        let shared_client = match &self.transport {
+                            Transport::Server { client, .. } => {
+                                client.clone().filter(|client| !client.is_closed())
+                            }
+                            _ => None,
+                        };
+                        self.begin_server_start(shared_client, cx);
+                        cx.notify();
+                        cx.emit(PaneEvent::Changed);
+                        return;
+                    }
+                    self.clear_server_session_record(cx);
+                }
                 log::warn!(
                     "1.0 SSH pane {} {label}: server session disconnected: {message}",
                     self.pane_id
@@ -1181,7 +1257,7 @@ impl TerminalPane {
 
     fn finish_ended_server_session(&mut self, cx: &mut Context<Self>) {
         self.server_control = None;
-        self.clear_server_session_record();
+        self.clear_server_session_record(cx);
         self.session = None;
         self.view = None;
         self._view_subscription = None;
@@ -1229,7 +1305,7 @@ impl TerminalPane {
         // Mark closing before the RPC starts so an immediate UI removal's
         // handle drop ends Closed instead of detaching the session.
         control.mark_closing();
-        self.clear_server_session_record();
+        self.clear_server_session_record(cx);
         let generation = self.remote_connect_generation;
         let pane_id = self.pane_id.clone();
         let (tx, rx) = async_channel::bounded(1);
@@ -1800,6 +1876,7 @@ impl TerminalPane {
         // A retry attaches the same server session on a fresh client instead
         // of creating a replacement session.
         self.capture_server_session_state();
+        self.server_not_found_fallback_used = false;
         let server_record = self
             .server_session
             .clone()
@@ -2135,20 +2212,22 @@ fn process_means_running(
 #[cfg(test)]
 mod tests {
     use super::{RemoteReconnect, TerminalPane, Transport, process_means_running, resolved_title};
+    use crate::layout_store::ServerSessionIdentity;
     use crate::server_session::{
         ServerSessionKey, ServerSessionRegistry, ServerSessionScope,
         test_support::{
             SESSION_ID, TestServer, assert_frame_eq, delta_between, delta_message, event_message,
-            session_frame, snapshot_attach_result, start_server, start_server_with_create,
+            session_frame, session_info, snapshot_attach_result, start_server,
+            start_server_with_attach_script, start_server_with_create,
         },
     };
     use cob_agent::SessionStatus;
     use cob_server_protocol::{
-        METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE,
-        METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_RESIZE, SessionAckParams,
-        SessionAttachMode, SessionAttachParams, SessionAttachResult, SessionCreateParams,
-        SessionDetachParams, SessionEventDto, SessionInput, SessionInputParams,
-        SessionResizeParams, TerminalDeltaEnvelope,
+        ErrorCode, METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE,
+        METHOD_SESSION_CREATE, METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_RESIZE,
+        ProtocolError, SessionAckParams, SessionAttachMode, SessionAttachParams,
+        SessionAttachResult, SessionCreateParams, SessionDetachParams, SessionEventDto,
+        SessionInput, SessionInputParams, SessionResizeParams, TerminalDeltaEnvelope,
     };
     use cob_session::ProcessActivity;
     use cob_term_core::{Frame, Palette};
@@ -2876,6 +2955,8 @@ mod tests {
                 && pane.view.is_none()
                 && pane.server_control.is_none()
                 && pane.connect_error.is_none()
+                && pane.server_session.is_none()
+                && pane.server_session_identity().is_none()
         });
         assert_eq!(registry.len(), 0);
         cx.run_until_parked();
@@ -3027,6 +3108,232 @@ mod tests {
             "resume must not create a replacement session"
         );
         new_server.disconnect();
+        server.disconnect();
+        ssh_server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    fn restored_server_pane_attaches_snapshot_without_create(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let (mut ssh_server, config, control) = remote_config_and_control();
+        let remote_label = config.label();
+        let restored_id = "s-restored";
+        let frame0 = session_frame(&[(0, 'R')], 10);
+        let attach_result = snapshot_attach_result(restored_id, frame0, 9, 4);
+        let (client, mut server) = crate::runtime::runtime().block_on(start_server_with_create(
+            None,
+            attach_result,
+            HashMap::new(),
+        ));
+        let registry = ServerSessionRegistry::new();
+        let key = ServerSessionKey {
+            workspace_id: "ws-1".into(),
+            pane_id: "p-restored".into(),
+        };
+        let scope = ServerSessionScope {
+            registry: registry.clone(),
+            key: key.clone(),
+        };
+        scope.seed(&ServerSessionIdentity::new(
+            restored_id,
+            remote_label.as_str(),
+        ));
+        let config_for_pane = config.clone();
+        let control_for_pane = control.clone();
+        let (pane, cx) = add_pane(cx, move |cx| {
+            TerminalPane::new_server(
+                cx,
+                "p-restored".into(),
+                config_for_pane,
+                control_for_pane,
+                Some("/srv".into()),
+                "/home/tester".into(),
+                Arc::new(client),
+                Some(scope),
+                px(14.0),
+                Palette::default(),
+                false,
+            )
+        });
+
+        let attach: SessionAttachParams =
+            serde_json::from_value(wait_request(&mut server, METHOD_SESSION_ATTACH, cx))
+                .expect("attach params");
+        assert_eq!(attach.session_id, restored_id);
+        assert_eq!((attach.last_acked_seq, attach.generation), (None, None));
+        wait_for_frame_tokens(cx, &pane, &['R']);
+        cx.update(|_window, cx| {
+            let pane = pane.read(cx);
+            assert_eq!(
+                pane.server_session_identity(),
+                Some((restored_id, remote_label.as_str()))
+            );
+            let record = registry.get(&key).expect("seeded record");
+            assert_eq!(record.session_id, restored_id);
+            assert!(
+                pane.server_control
+                    .as_ref()
+                    .expect("control")
+                    .resume_state()
+                    .is_some(),
+                "snapshot attach publishes runtime resume state"
+            );
+        });
+        assert!(
+            server.try_next_request().is_err(),
+            "restored pane must attach in snapshot mode without calling session.create"
+        );
+        server.disconnect();
+        ssh_server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    fn stale_server_session_not_found_recreates_once(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let (mut ssh_server, config, control) = remote_config_and_control();
+        let remote_label = config.label();
+        let stale_id = "s-stale";
+        let new_id = "s-new";
+        let frame0 = session_frame(&[(0, 'N')], 12);
+        let fallback_attach = snapshot_attach_result(new_id, frame0, 3, 2);
+        let (client, mut server) =
+            crate::runtime::runtime().block_on(start_server_with_attach_script(
+                Some(session_info(new_id)),
+                vec![Err(ProtocolError::new(ErrorCode::NotFound, "gone"))],
+                fallback_attach,
+                HashMap::new(),
+            ));
+        let registry = ServerSessionRegistry::new();
+        let key = ServerSessionKey {
+            workspace_id: "ws-1".into(),
+            pane_id: "p-stale".into(),
+        };
+        let scope = ServerSessionScope {
+            registry: registry.clone(),
+            key: key.clone(),
+        };
+        scope.seed(&ServerSessionIdentity::new(stale_id, remote_label.as_str()));
+        let config_for_pane = config.clone();
+        let control_for_pane = control.clone();
+        let (pane, cx) = add_pane(cx, move |cx| {
+            TerminalPane::new_server(
+                cx,
+                "p-stale".into(),
+                config_for_pane,
+                control_for_pane,
+                Some("/srv".into()),
+                "/home/tester".into(),
+                Arc::new(client),
+                Some(scope),
+                px(14.0),
+                Palette::default(),
+                false,
+            )
+        });
+
+        let attach: SessionAttachParams =
+            serde_json::from_value(wait_request(&mut server, METHOD_SESSION_ATTACH, cx))
+                .expect("stale attach params");
+        assert_eq!(attach.session_id, stale_id);
+        assert_eq!((attach.last_acked_seq, attach.generation), (None, None));
+        let create: SessionCreateParams =
+            serde_json::from_value(wait_request(&mut server, METHOD_SESSION_CREATE, cx))
+                .expect("replacement create params");
+        assert_eq!(create.cwd.as_deref(), Some("/srv"));
+        let attach: SessionAttachParams =
+            serde_json::from_value(wait_request(&mut server, METHOD_SESSION_ATTACH, cx))
+                .expect("replacement attach params");
+        assert_eq!(attach.session_id, new_id);
+        assert_eq!((attach.last_acked_seq, attach.generation), (None, None));
+        wait_for_frame_tokens(cx, &pane, &['N']);
+        cx.update(|_window, cx| {
+            let pane = pane.read(cx);
+            assert_eq!(
+                pane.server_session_identity(),
+                Some((new_id, remote_label.as_str()))
+            );
+            let record = registry.get(&key).expect("replacement record");
+            assert_eq!(record.session_id, new_id);
+            assert_eq!(record.label, remote_label);
+            assert!(
+                pane.server_control
+                    .as_ref()
+                    .expect("control")
+                    .resume_state()
+                    .is_some()
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            server.try_next_request().is_err(),
+            "stale NotFound must fall back to exactly one replacement session"
+        );
+        server.disconnect();
+        ssh_server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    fn exited_server_session_clears_persisted_identity(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let (mut ssh_server, config, control) = remote_config_and_control();
+        let remote_label = config.label();
+        let frame0 = session_frame(&[(0, 'X')], 10);
+        let attach_result = snapshot_attach_result(SESSION_ID, frame0, 5, 3);
+        let (client, mut server) =
+            crate::runtime::runtime().block_on(start_server(attach_result, HashMap::new()));
+        let registry = ServerSessionRegistry::new();
+        let key = ServerSessionKey {
+            workspace_id: "ws-1".into(),
+            pane_id: "p-exited".into(),
+        };
+        let scope = ServerSessionScope {
+            registry: registry.clone(),
+            key,
+        };
+        let config_for_pane = config.clone();
+        let control_for_pane = control.clone();
+        let (pane, cx) = add_pane(cx, move |cx| {
+            TerminalPane::new_server(
+                cx,
+                "p-exited".into(),
+                config_for_pane,
+                control_for_pane,
+                Some("/srv".into()),
+                "/home/tester".into(),
+                Arc::new(client),
+                Some(scope),
+                px(14.0),
+                Palette::default(),
+                false,
+            )
+        });
+        let _: SessionCreateParams =
+            serde_json::from_value(wait_request(&mut server, METHOD_SESSION_CREATE, cx))
+                .expect("create params");
+        let _: SessionAttachParams =
+            serde_json::from_value(wait_request(&mut server, METHOD_SESSION_ATTACH, cx))
+                .expect("attach params");
+        wait_for_frame_tokens(cx, &pane, &['X']);
+        cx.update(|_window, cx| {
+            assert_eq!(
+                pane.read(cx).server_session_identity(),
+                Some((SESSION_ID, remote_label.as_str()))
+            );
+        });
+
+        server.push(event_message(
+            90,
+            SESSION_ID,
+            SessionEventDto::Exited { code: Some(0) },
+        ));
+        wait_for_pane(cx, &pane, "exited server pane", |pane| {
+            pane.exit.is_some()
+                && pane.server_control.is_none()
+                && pane.server_session.is_none()
+                && pane.server_session_identity().is_none()
+        });
+        cx.run_until_parked();
+        assert_eq!(registry.len(), 0);
         server.disconnect();
         ssh_server.disconnect_all();
     }

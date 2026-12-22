@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::TerminalOptions;
 use crate::color::{Palette, Rgb};
-use crate::frame::{Cursor, CursorShape, Frame, FrameCell, Modes, MouseMode, Style};
+use crate::frame::{Cursor, CursorShape, Frame, FrameCell, GridRange, Modes, MouseMode, Style};
 
 use super::sys;
 
@@ -1172,6 +1172,139 @@ impl Terminal {
         }
     }
 
+    /// Plain text for a scrollback-stable cell range.
+    ///
+    /// Unlike a [`Frame`], which only carries the visible viewport, this reads
+    /// history rows as well as the active screen. The kernel's formatter
+    /// joins soft-wrapped rows and trims trailing padding per logical line,
+    /// matching Ghostty's copy behaviour.
+    pub fn text_in_range(&self, range: GridRange) -> Option<String> {
+        let cols = self.cols as usize;
+        if cols == 0 || self.rows == 0 {
+            return None;
+        }
+        let (history, _) = self.scroll_metrics();
+        let total = history.checked_add(self.rows as usize)?;
+        if total == 0 {
+            return None;
+        }
+        let (start, end) = if range.start <= range.end {
+            (range.start, range.end)
+        } else {
+            (range.end, range.start)
+        };
+        let first_row = start.0.max(0);
+        let last_row = end.0.min(total as isize - 1);
+        if first_row > last_row {
+            return None;
+        }
+        let start_col = start.1.min(cols - 1);
+        let end_col = end.1.min(cols - 1);
+        let start_ref = self.grid_ref_at(first_row as usize, start_col, history)?;
+        let end_ref = self.grid_ref_at(last_row as usize, end_col, history)?;
+        let selection = sys::Selection {
+            start: start_ref,
+            end: end_ref,
+            rectangle: false,
+        };
+        let mut formatter: sys::GhosttyFormatter = std::ptr::null_mut();
+        unsafe {
+            let result = sys::ghostty_formatter_terminal_new(
+                std::ptr::null(),
+                &mut formatter,
+                self.terminal.as_ptr(),
+            );
+            if result != sys::SUCCESS {
+                if !formatter.is_null() {
+                    sys::ghostty_formatter_free(formatter);
+                }
+                return None;
+            }
+            if formatter.is_null() {
+                return None;
+            }
+        }
+        let result = self.format_selection(formatter, &selection);
+        unsafe {
+            sys::ghostty_formatter_free(formatter);
+        }
+        result
+    }
+
+    fn grid_ref_at(&self, row: usize, col: usize, history: usize) -> Option<sys::GridRef> {
+        let (tag, y) = if row < history {
+            (sys::POINT_TAG_HISTORY, row as u32)
+        } else {
+            (sys::POINT_TAG_ACTIVE, (row - history) as u32)
+        };
+        let point = sys::Point {
+            tag,
+            value: sys::PointValue {
+                coordinate: sys::PointCoordinate { x: col as u16, y },
+            },
+        };
+        let mut grid_ref = sys::GridRef::default();
+        let result =
+            unsafe { sys::ghostty_terminal_grid_ref(self.terminal.as_ptr(), point, &mut grid_ref) };
+        (result == sys::SUCCESS && !grid_ref.node.is_null()).then_some(grid_ref)
+    }
+
+    fn format_selection(
+        &self,
+        formatter: sys::GhosttyFormatter,
+        selection: &sys::Selection,
+    ) -> Option<String> {
+        let emit = sys::formatter::FORMAT_PLAIN;
+        let unwrap = true;
+        let trim = true;
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len = 0usize;
+        let ok = unsafe {
+            sys::ghostty_formatter_set(
+                formatter,
+                sys::formatter::OPT_EMIT,
+                &emit as *const i32 as *const c_void,
+            ) == sys::SUCCESS
+                && sys::ghostty_formatter_set(
+                    formatter,
+                    sys::formatter::OPT_UNWRAP,
+                    &unwrap as *const bool as *const c_void,
+                ) == sys::SUCCESS
+                && sys::ghostty_formatter_set(
+                    formatter,
+                    sys::formatter::OPT_TRIM,
+                    &trim as *const bool as *const c_void,
+                ) == sys::SUCCESS
+                && sys::ghostty_formatter_set(
+                    formatter,
+                    sys::formatter::OPT_SELECTION,
+                    selection as *const sys::Selection as *const c_void,
+                ) == sys::SUCCESS
+                && sys::ghostty_formatter_format_alloc(
+                    formatter,
+                    std::ptr::null(),
+                    &mut out_ptr,
+                    &mut out_len,
+                ) == sys::SUCCESS
+        };
+        if !ok {
+            if !out_ptr.is_null() {
+                unsafe { sys::ghostty_free(std::ptr::null(), out_ptr, out_len) };
+            }
+            return None;
+        }
+        let text = if out_ptr.is_null() || out_len == 0 {
+            String::new()
+        } else {
+            let bytes = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+            String::from_utf8_lossy(bytes).into_owned()
+        };
+        if !out_ptr.is_null() {
+            unsafe { sys::ghostty_free(std::ptr::null(), out_ptr, out_len) };
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
     /// Full scrollback as plain text. Used by tests, search and diagnostics.
     pub fn dump(&self) -> String {
         let (history, offset) = self.scroll_metrics();
@@ -1607,3 +1740,71 @@ fn title_case(query: &str) -> String {
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod selection_text_tests {
+    use super::*;
+
+    #[test]
+    fn selection_text_includes_scrollback_rows_outside_the_viewport() {
+        let mut term = Terminal::new(12, 4, 100);
+        for line in 1..=20 {
+            if line > 1 {
+                term.feed(b"\r\n");
+            }
+            term.feed(format!("line {line}").as_bytes());
+        }
+        let frame = term.frame();
+        assert!(
+            frame.history_size >= 16,
+            "the selection must cross scrollback"
+        );
+        assert_eq!(term.total_rows(), 20);
+
+        let range = GridRange {
+            start: (0, 0),
+            end: (19, 7),
+        };
+        let text = term.text_in_range(range).expect("selection text");
+        assert_eq!(text.lines().count(), 20);
+        assert!(text.starts_with("line 1\nline 2\n"));
+        assert!(text.ends_with("\nline 20"));
+
+        // Scrollback-stable rows do not depend on the viewport scroll offset.
+        term.scroll(5);
+        assert_eq!(term.text_in_range(range).as_deref(), Some(text.as_str()));
+    }
+
+    #[test]
+    fn selection_text_matches_unwrapped_and_trimmed_viewport_copy() {
+        let mut term = Terminal::new(10, 4, 100);
+        term.feed(b"abcdefghijklmno\r\nnext");
+        let range = GridRange {
+            start: (0, 0),
+            end: (2, 3),
+        };
+        assert_eq!(
+            term.text_in_range(range).as_deref(),
+            Some("abcdefghijklmno\nnext")
+        );
+    }
+
+    #[test]
+    fn selection_text_can_start_before_the_live_viewport() {
+        let mut term = Terminal::new(12, 4, 100);
+        for line in 1..=20 {
+            if line > 1 {
+                term.feed(b"\r\n");
+            }
+            term.feed(format!("line {line}").as_bytes());
+        }
+        let partial = GridRange {
+            start: (17, 5),
+            end: (19, 6),
+        };
+        assert_eq!(
+            term.text_in_range(partial).as_deref(),
+            Some("18\nline 19\nline 20")
+        );
+    }
+}

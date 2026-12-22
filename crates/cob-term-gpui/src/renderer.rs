@@ -589,8 +589,9 @@ impl Element for TerminalElement {
                 && frame.cursor.row as usize == row
             {
                 let col = frame.cursor.col as usize;
+                let cell = frame.cell(row, col);
                 // A caret sitting on a double-width glyph covers both halves.
-                let cursor_cells = if frame.cell(row, col).is_some_and(|cell| cell.wide) {
+                let cursor_cells = if cell.is_some_and(|cell| cell.wide) {
                     2.0
                 } else {
                     1.0
@@ -599,10 +600,23 @@ impl Element for TerminalElement {
                     point(content_origin.x + cell_w * col as f32, y),
                     size(cell_w * cursor_cells, line_h),
                 );
+                // The theme colour is tuned for the pane background; a program
+                // that paints the cursor cell in that same colour (Vim's
+                // CursorLine over ANSI `darkblue` when the theme's cursor is
+                // ANSI blue) would otherwise erase the cursor.
+                let background = palette_bg(&frame, row, col, selection, selection_bg)
+                    .or(base)
+                    .unwrap_or(self.palette.background);
+                let glyph = (frame.cursor.shape == CursorShape::Block && !self.cursor_hollow)
+                    .then_some(cell)
+                    .flatten()
+                    .filter(|cell| cell.ch != ' ' || !cell.zero.is_empty())
+                    .map(|cell| cell.fg);
+                let fill = cursor_fill(&self.palette, background, glyph);
                 let color = Hsla::from(gpui::Rgba {
-                    r: self.palette.cursor.r as f32 / 255.0,
-                    g: self.palette.cursor.g as f32 / 255.0,
-                    b: self.palette.cursor.b as f32 / 255.0,
+                    r: fill.r as f32 / 255.0,
+                    g: fill.g as f32 / 255.0,
+                    b: fill.b as f32 / 255.0,
                     a: 0.75,
                 });
                 let quad = match frame.cursor.shape {
@@ -945,6 +959,51 @@ fn palette_bg(
         .and_then(|cell| (!cell.bg_default).then_some(cell.bg))
 }
 
+/// Minimum contrast between the cursor fill and the cell it covers before the
+/// theme's cursor colour counts as invisible. 3:1 is the WCAG floor for a
+/// non-text control, and every built-in theme's cursor clears it against the
+/// theme background, so the fallback only fires on cells a program repainted.
+const MIN_CURSOR_CONTRAST: f32 = 3.0;
+
+/// The fill colour for the cursor sitting on `background`.
+///
+/// The theme's cursor colour is chosen to stand out against the theme
+/// background. When an application puts the cursor on a cell whose background
+/// is that same colour (or another equally close one) - Vim's `CursorLine`
+/// over ANSI 4 in a theme whose cursor *is* ANSI 4, for one - the block, beam
+/// or underline disappears into the cell. Keep the theme colour whenever it is
+/// visible; otherwise fall back to a palette colour that contrasts with the
+/// cell. A filled block also carries the cell's glyph, so it prefers a fill
+/// that keeps the glyph readable; an outline, beam or underline does not cover
+/// the glyph and only has to avoid the background.
+fn cursor_fill(palette: &Palette, background: Rgb, glyph: Option<Rgb>) -> Rgb {
+    if palette.cursor.contrast_ratio(background) >= MIN_CURSOR_CONTRAST {
+        return palette.cursor;
+    }
+    let score = |colour: Rgb| {
+        let against_background = colour.contrast_ratio(background);
+        match glyph {
+            Some(fg) => against_background.min(colour.contrast_ratio(fg)),
+            None => against_background,
+        }
+    };
+    // Stay inside the palette first: the backdrop colour reads as a cut-out
+    // in a highlighted cell, the foreground as an inverted block on a light
+    // one. Pure black and white are only a last resort for a theme whose
+    // background and foreground both blend into the cell.
+    let best_themed = [palette.background, palette.foreground]
+        .into_iter()
+        .max_by(|a, b| score(*a).total_cmp(&score(*b)))
+        .unwrap_or(palette.background);
+    if score(best_themed) >= MIN_CURSOR_CONTRAST {
+        return best_themed;
+    }
+    [best_themed, Rgb::new(0, 0, 0), Rgb::new(255, 255, 255)]
+        .into_iter()
+        .max_by(|a, b| score(*a).total_cmp(&score(*b)))
+        .unwrap_or(best_themed)
+}
+
 /// Whether the pane must paint its own background before the grid.
 ///
 /// A frosted pane leaves the fill to the pane well behind it: filling again
@@ -1200,6 +1259,79 @@ mod tests {
                 (2, "b".to_string()),
             ]
         );
+    }
+
+    /// Tokyo Night paints ANSI blue and the terminal cursor in the same
+    /// `#7aa2f7`; Vim's `CursorLine` with `ctermbg=darkblue` paints the whole
+    /// row in ANSI blue, so the cursor used to vanish into its own line.
+    fn tokyo_night_palette() -> Palette {
+        Palette {
+            cursor: Rgb::from_hex(0x7aa2f7),
+            background: Rgb::from_hex(0x16161e),
+            foreground: Rgb::from_hex(0xc0caf5),
+            ..Palette::default()
+        }
+    }
+
+    #[test]
+    fn the_cursor_follows_the_cell_it_sits_on() {
+        let palette = tokyo_night_palette();
+        let cursorline = Rgb::from_hex(0x7aa2f7);
+        let glyph = Rgb::from_hex(0xc0caf5);
+
+        let fill = cursor_fill(&palette, cursorline, Some(glyph));
+
+        assert_ne!(fill, palette.cursor, "the cursor still matches the row");
+        assert!(
+            fill.contrast_ratio(cursorline) >= MIN_CURSOR_CONTRAST,
+            "{fill:?} blends into the cursor line"
+        );
+        assert!(
+            fill.contrast_ratio(glyph) >= MIN_CURSOR_CONTRAST,
+            "{fill:?} makes the glyph under the block unreadable"
+        );
+    }
+
+    #[test]
+    fn a_visible_cursor_keeps_the_theme_colour() {
+        let palette = tokyo_night_palette();
+        assert_eq!(
+            cursor_fill(&palette, palette.background, Some(palette.foreground)),
+            palette.cursor
+        );
+    }
+
+    /// A beam, underline or hollow cursor does not cover the glyph, so its
+    /// fallback only has to avoid the cell background.
+    #[test]
+    fn an_unfilled_cursor_fallback_only_avoids_the_cell_background() {
+        let palette = tokyo_night_palette();
+        let cursorline = Rgb::from_hex(0x7aa2f7);
+
+        let fill = cursor_fill(&palette, cursorline, None);
+
+        assert_eq!(fill, palette.background);
+        assert!(fill.contrast_ratio(cursorline) >= MIN_CURSOR_CONTRAST);
+    }
+
+    /// A light theme whose cursor is ANSI blue: the cell is medium blue and
+    /// the glyph is dark, so the fallback has to avoid both.
+    #[test]
+    fn a_light_theme_keeps_the_glyph_readable_under_the_fallback_cursor() {
+        let palette = Palette {
+            cursor: Rgb::from_hex(0x3b6fb6),
+            background: Rgb::from_hex(0xf7f9fc),
+            foreground: Rgb::from_hex(0x1b2330),
+            ..Palette::default()
+        };
+        let cell = Rgb::from_hex(0x3b6fb6);
+        let glyph = Rgb::from_hex(0x3a4553);
+
+        let fill = cursor_fill(&palette, cell, Some(glyph));
+
+        assert_ne!(fill, palette.cursor);
+        assert!(fill.contrast_ratio(cell) >= MIN_CURSOR_CONTRAST);
+        assert!(fill.contrast_ratio(glyph) >= MIN_CURSOR_CONTRAST);
     }
 
     /// The whole pane is filled once by the element, so a span in the pane

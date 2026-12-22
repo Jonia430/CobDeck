@@ -39,6 +39,29 @@ impl Rgb {
             b: scale(self.b),
         }
     }
+
+    /// WCAG 2.x relative luminance: 0.0 for black, 1.0 for white.
+    pub fn relative_luminance(self) -> f32 {
+        let channel = |value: u8| {
+            let value = value as f32 / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(self.r) + 0.7152 * channel(self.g) + 0.0722 * channel(self.b)
+    }
+
+    /// WCAG 2.x contrast ratio between two colours: 1.0 when identical, 21.0
+    /// for black on white. Used wherever a colour painted by the terminal (the
+    /// cursor) or by a program has to stay visible on a background the other
+    /// one chose.
+    pub fn contrast_ratio(self, other: Self) -> f32 {
+        let a = self.relative_luminance();
+        let b = other.relative_luminance();
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
 }
 
 /// The colors a terminal can draw.

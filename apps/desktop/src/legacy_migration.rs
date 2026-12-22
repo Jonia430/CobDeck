@@ -228,6 +228,7 @@ fn map_legacy_layouts(legacy: LegacyLayoutStore) -> LayoutStore {
                     commit: None,
                     external: false,
                     show_line_timestamps: false,
+                    server_session: None,
                 },
             );
         }

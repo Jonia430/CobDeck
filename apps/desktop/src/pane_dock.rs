@@ -28,8 +28,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyView, App, Context, Div, DragMoveEvent, Empty, Entity, EventEmitter,
-    FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, SharedString,
-    Stateful, Subscription, WeakEntity, Window, div, px,
+    FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
+    SharedString, Stateful, Subscription, WeakEntity, Window, div, px,
 };
 
 use crate::app::DeckApp;
@@ -104,6 +104,17 @@ impl PaneDockContent {
             _ => None,
         }
     }
+
+    /// Deferred terminals are remote shells that have not been restored yet;
+    /// they still belong to the terminal pane chrome so the user can close
+    /// them without first opening a connection.
+    fn has_title_bar(&self) -> bool {
+        matches!(self, Self::Terminal(_) | Self::DeferredTerminal { .. })
+    }
+
+    fn is_deferred_terminal(&self) -> bool {
+        matches!(self, Self::DeferredTerminal { .. })
+    }
 }
 
 #[derive(Clone)]
@@ -145,14 +156,77 @@ struct DockPanePanel {
     _observed: Option<Subscription>,
 }
 
-struct PaneDockDragGhost {
+pub(crate) struct PaneDockDragGhost {
     title: SharedString,
+    cursor_offset: Point<Pixels>,
 }
 
 #[derive(Clone)]
 struct PaneDockDrag {
     panel: PanelId,
+    pane_id: String,
     preferred_placement: Rc<Cell<Option<Placement>>>,
+}
+
+/// The CobDeck pane id carried by an active Dock drag, or `None` when another
+/// kind of host drag is in flight.
+pub(crate) fn dragged_pane_id(drag: &AnyDrag) -> Option<&str> {
+    drag.value()
+        .downcast_ref::<PaneDockDrag>()
+        .map(|drag| drag.pane_id.as_str())
+}
+
+/// Drag source for panes that draw their own header instead of using the
+/// Dock's title bar (editor and diff panes).
+#[derive(Clone)]
+pub(crate) struct PaneDragSource {
+    panel: PanelId,
+    pane_id: String,
+}
+
+impl PaneDragSource {
+    fn for_panel(panel: PanelId, pane_id: String) -> Self {
+        Self { panel, pane_id }
+    }
+
+    fn drag_payload(&self) -> AnyDrag {
+        AnyDrag::new(PaneDockDrag {
+            panel: self.panel,
+            pane_id: self.pane_id.clone(),
+            preferred_placement: Rc::new(Cell::new(None)),
+        })
+    }
+
+    pub(crate) fn ghost(
+        &self,
+        title: SharedString,
+        cursor_offset: Point<Pixels>,
+        cx: &mut App,
+    ) -> Entity<PaneDockDragGhost> {
+        cx.new(|_| PaneDockDragGhost {
+            title,
+            cursor_offset,
+        })
+    }
+}
+
+/// Attach the shared pane drag to a pane's own header area when the pane is
+/// hosted by the Dock.
+pub(crate) fn attach_pane_drag(
+    element: Stateful<Div>,
+    source: Option<PaneDragSource>,
+    title: SharedString,
+) -> Stateful<Div> {
+    match source {
+        Some(source) => {
+            let ghost = source.clone();
+            element.on_drag(source.drag_payload(), move |_, cursor_offset, _, cx| {
+                cx.stop_propagation();
+                ghost.ghost(title.clone(), cursor_offset, cx)
+            })
+        }
+        None => element,
+    }
 }
 
 #[derive(Clone)]
@@ -162,6 +236,7 @@ struct PaneMenuActions {
     pane_id: String,
     title: SharedString,
     show_line_timestamps: bool,
+    deferred: bool,
 }
 
 impl PaneMenuActions {
@@ -175,6 +250,7 @@ impl PaneMenuActions {
                 .content
                 .terminal()
                 .is_some_and(|terminal| terminal.read(cx).line_timestamps()),
+            deferred: panel.content.is_deferred_terminal(),
         }
     }
 
@@ -185,92 +261,94 @@ impl PaneMenuActions {
         _window: &mut Window,
         _: &mut App,
     ) -> PopupMenu {
-        let menu = menu
-            .item(
-                PopupMenuItem::new(tr("重命名"))
-                    .icon(IconName::Pencil)
-                    .on_click({
-                        let owner = self.owner.clone();
-                        let tab_id = self.tab_id.clone();
-                        let pane_id = self.pane_id.clone();
-                        let title = self.title.clone();
-                        move |_, window, cx| {
-                            let _ = owner.update(cx, |app, cx| {
-                                app.dock_pane_rename(&tab_id, &pane_id, &title, window, cx);
-                            });
-                        }
-                    }),
-            )
-            .item(
-                PopupMenuItem::new(tr("显示行时间"))
-                    .icon(IconName::Clock)
-                    .checked(self.show_line_timestamps)
-                    .on_click({
-                        let owner = self.owner.clone();
-                        let pane_id = self.pane_id.clone();
-                        move |_, _, cx| {
-                            let _ = owner.update(cx, |app, cx| {
-                                app.dock_pane_toggle_timestamps(&pane_id, cx);
-                            });
-                        }
-                    }),
-            )
-            .item(PopupMenuItem::separator())
-            .item(
-                PopupMenuItem::new(tr("向右分屏"))
-                    .icon(IconName::Columns2)
-                    .on_click({
-                        let owner = self.owner.clone();
-                        let tab_id = self.tab_id.clone();
-                        let pane_id = self.pane_id.clone();
-                        move |_, window, cx| {
-                            let _ = owner.update(cx, |app, cx| {
-                                app.dock_pane_split(
-                                    &tab_id,
-                                    &pane_id,
-                                    SplitDirection::Row,
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }
-                    }),
-            )
-            .item(
-                PopupMenuItem::new(tr("向下分屏"))
-                    .icon(IconName::Rows2)
-                    .on_click({
-                        let owner = self.owner.clone();
-                        let tab_id = self.tab_id.clone();
-                        let pane_id = self.pane_id.clone();
-                        move |_, window, cx| {
-                            let _ = owner.update(cx, |app, cx| {
-                                app.dock_pane_split(
-                                    &tab_id,
-                                    &pane_id,
-                                    SplitDirection::Column,
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }
-                    }),
-            )
-            .item(
-                PopupMenuItem::new(tr("打开工作区"))
-                    .icon(IconName::FolderOpen)
-                    .on_click({
-                        let owner = self.owner.clone();
-                        let pane_id = self.pane_id.clone();
-                        move |_, window, cx| {
-                            let _ = owner.update(cx, |app, cx| {
-                                app.dock_pane_open_workspace(&pane_id, window, cx);
-                            });
-                        }
-                    }),
-            );
+        let mut menu = menu.item(
+            PopupMenuItem::new(tr("重命名"))
+                .icon(IconName::Pencil)
+                .on_click({
+                    let owner = self.owner.clone();
+                    let tab_id = self.tab_id.clone();
+                    let pane_id = self.pane_id.clone();
+                    let title = self.title.clone();
+                    move |_, window, cx| {
+                        let _ = owner.update(cx, |app, cx| {
+                            app.dock_pane_rename(&tab_id, &pane_id, &title, window, cx);
+                        });
+                    }
+                }),
+        );
+        if !self.deferred {
+            menu = menu
+                .item(
+                    PopupMenuItem::new(tr("显示行时间"))
+                        .icon(IconName::Clock)
+                        .checked(self.show_line_timestamps)
+                        .on_click({
+                            let owner = self.owner.clone();
+                            let pane_id = self.pane_id.clone();
+                            move |_, _, cx| {
+                                let _ = owner.update(cx, |app, cx| {
+                                    app.dock_pane_toggle_timestamps(&pane_id, cx);
+                                });
+                            }
+                        }),
+                )
+                .item(PopupMenuItem::separator())
+                .item(
+                    PopupMenuItem::new(tr("向右分屏"))
+                        .icon(IconName::Columns2)
+                        .on_click({
+                            let owner = self.owner.clone();
+                            let tab_id = self.tab_id.clone();
+                            let pane_id = self.pane_id.clone();
+                            move |_, window, cx| {
+                                let _ = owner.update(cx, |app, cx| {
+                                    app.dock_pane_split(
+                                        &tab_id,
+                                        &pane_id,
+                                        SplitDirection::Row,
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr("向下分屏"))
+                        .icon(IconName::Rows2)
+                        .on_click({
+                            let owner = self.owner.clone();
+                            let tab_id = self.tab_id.clone();
+                            let pane_id = self.pane_id.clone();
+                            move |_, window, cx| {
+                                let _ = owner.update(cx, |app, cx| {
+                                    app.dock_pane_split(
+                                        &tab_id,
+                                        &pane_id,
+                                        SplitDirection::Column,
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr("打开工作区"))
+                        .icon(IconName::FolderOpen)
+                        .on_click({
+                            let owner = self.owner.clone();
+                            let pane_id = self.pane_id.clone();
+                            move |_, window, cx| {
+                                let _ = owner.update(cx, |app, cx| {
+                                    app.dock_pane_open_workspace(&pane_id, window, cx);
+                                });
+                            }
+                        }),
+                );
+        }
 
         let menu = if include_zoom {
             menu.item(
@@ -309,20 +387,29 @@ impl PaneMenuActions {
 
 impl Render for PaneDockDragGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // GPUI anchors drag previews at `mouse - cursor_offset`. Cancel that
+        // offset here so the ghost tracks the pointer instead of the title
+        // bar's left edge.
         div()
-            .id("pane-dock-drag-ghost")
-            .w(px(220.0))
-            .h(px(30.0))
-            .px_2()
-            .flex()
-            .items_center()
-            .overflow_hidden()
-            .rounded(cx.theme().radius_lg)
-            .border_1()
-            .border_color(cx.theme().primary)
-            .bg(cx.theme().tab_bar)
-            .text_xs()
-            .child(self.title.clone())
+            .pl(self.cursor_offset.x)
+            .pt(self.cursor_offset.y)
+            .child(
+                div()
+                    .id("pane-dock-drag-ghost")
+                    .w(px(220.0))
+                    .h(px(30.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .rounded(cx.theme().radius_lg)
+                    .border_1()
+                    .border_color(cx.theme().primary)
+                    .bg(cx.theme().tab_bar)
+                    .text_xs()
+                    .text_color(cx.theme().foreground)
+                    .child(self.title.clone()),
+            )
     }
 }
 
@@ -551,19 +638,13 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
                 Some(self.preferred_placement.get().unwrap_or(Placement::Right)),
             ),
         };
-        Some(
-            div()
-                .absolute()
-                .left(bounds.origin().x)
-                .top(bounds.origin().y)
-                .w(bounds.size().width)
-                .h(bounds.size().height)
-                .rounded(cx.theme().radius_lg)
-                .border_1()
-                .border_color(cx.theme().primary)
-                .bg(cx.theme().primary.opacity(0.16))
-                .into_any_element(),
-        )
+        Some(crate::ui::drop_highlight::drop_highlight(
+            bounds.origin().x.as_f32(),
+            bounds.origin().y.as_f32(),
+            bounds.size().width.as_f32(),
+            bounds.size().height.as_f32(),
+            cx,
+        ))
     }
 }
 
@@ -582,7 +663,7 @@ impl DockPanePanel {
             PaneDockContent::Diff(pane) => Some(cx.observe(pane, |_, _, cx| cx.notify())),
             PaneDockContent::DeferredTerminal { .. } | PaneDockContent::Missing(_) => None,
         };
-        Self {
+        let panel = Self {
             owner,
             tab_id,
             pane_id: seed.pane_id,
@@ -592,7 +673,9 @@ impl DockPanePanel {
             source: None,
             zoomed: false,
             _observed: observed,
-        }
+        };
+        panel.attach_pane_drag(cx);
+        panel
     }
 
     fn update_seed(&mut self, seed: PaneDockSeed, cx: &mut Context<Self>) {
@@ -604,7 +687,24 @@ impl DockPanePanel {
         self.content = seed.content;
         self.focus_handle = self.focus_handle.clone().tab_stop(deferred);
         self._observed = self.content.observe(cx);
+        self.attach_pane_drag(cx);
         cx.notify();
+    }
+
+    fn attach_pane_drag(&self, cx: &mut Context<Self>) {
+        let source =
+            PaneDragSource::for_panel(PanelId::from(cx.entity().entity_id()), self.pane_id.clone());
+        match &self.content {
+            PaneDockContent::Editor(pane) => {
+                pane.update(cx, |pane, cx| pane.set_pane_drag(Some(source), cx));
+            }
+            PaneDockContent::Diff(pane) => {
+                pane.update(cx, |pane, cx| pane.set_pane_drag(Some(source), cx));
+            }
+            PaneDockContent::Terminal(_)
+            | PaneDockContent::DeferredTerminal { .. }
+            | PaneDockContent::Missing(_) => {}
+        }
     }
 
     fn display_title(&self, cx: &App) -> SharedString {
@@ -621,6 +721,17 @@ fn deferred_action_text(remote_available: bool) -> SharedString {
         tr("点击连接").into()
     } else {
         tr("连接已断开，点击重连").into()
+    }
+}
+
+/// Title-bar actions that make sense for the pane's current content. Deferred
+/// terminals have no live shell yet, so only zoom and close apply; the user
+/// must still be able to close a placeholder without connecting first.
+fn title_button_supported(button: TerminalTitleButton, is_terminal: bool, deferred: bool) -> bool {
+    match button {
+        TerminalTitleButton::Zoom | TerminalTitleButton::Close => true,
+        TerminalTitleButton::LineTimestamps | TerminalTitleButton::OpenWorkspace => is_terminal,
+        TerminalTitleButton::SplitRight | TerminalTitleButton::SplitDown => !deferred,
     }
 }
 
@@ -702,6 +813,7 @@ impl Panel for DockPanePanel {
         let drag = self.source.map(|_| {
             AnyDrag::new(PaneDockDrag {
                 panel: PanelId::from(cx.entity().entity_id()),
+                pane_id: self.pane_id.clone(),
                 preferred_placement: Rc::new(Cell::new(None)),
             })
         });
@@ -714,10 +826,11 @@ impl Panel for DockPanePanel {
             )))
             .child(Label::new(title).text_xs())
             .when_some(drag, move |this, drag| {
-                this.on_drag(drag, move |_, _, _, cx| {
+                this.on_drag(drag, move |_, cursor_offset, _, cx| {
                     cx.stop_propagation();
                     cx.new(|_| PaneDockDragGhost {
                         title: drag_title.clone(),
+                        cursor_offset,
                     })
                 })
             })
@@ -747,7 +860,7 @@ impl Panel for DockPanePanel {
     }
 
     fn title_bar(&self, _: &App) -> bool {
-        self.content.terminal().is_some()
+        self.content.has_title_bar()
     }
 
     fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -763,9 +876,13 @@ impl Panel for DockPanePanel {
         let tab_id = self.tab_id.clone();
         let pane_id = self.pane_id.clone();
         let is_terminal = self.content.terminal().is_some();
+        let deferred = self.content.is_deferred_terminal();
         let mut buttons = Vec::new();
 
         for button in configured {
+            if !title_button_supported(button, is_terminal, deferred) {
+                continue;
+            }
             match button {
                 TerminalTitleButton::Zoom => {
                     let owner = owner.clone();
@@ -995,6 +1112,9 @@ impl Render for DockPanePanel {
                 let key_owner = owner.clone();
                 let key_tab_id = tab_id.clone();
                 let key_pane_id = pane_id.clone();
+                let title = title.clone();
+                let remote_available = *remote_available;
+                let menu_actions = PaneMenuActions::new(self, cx);
                 v_flex()
                     .id(SharedString::from(format!(
                         "dock-pane-restore-{}",
@@ -1022,9 +1142,12 @@ impl Render for DockPanePanel {
                             app.dock_pane_activate(&tab_id, &pane_id, window, cx);
                         });
                     })
-                    .child(Label::new(title.clone()).text_sm())
+                    .context_menu(move |menu, window, cx| {
+                        menu_actions.populate(menu, true, window, cx)
+                    })
+                    .child(Label::new(title).text_sm())
                     .child(
-                        Label::new(deferred_action_text(*remote_available))
+                        Label::new(deferred_action_text(remote_available))
                             .text_xs()
                             .text_color(cx.theme().muted_foreground),
                     )
@@ -2056,6 +2179,29 @@ mod tests {
         assert!(is_deferred_activation_key("space"));
         assert!(!is_deferred_activation_key("escape"));
         assert!(!is_deferred_activation_key("a"));
+    }
+
+    #[test]
+    fn deferred_placeholder_keeps_terminal_pane_chrome() {
+        let deferred = PaneDockContent::DeferredTerminal {
+            title: "Build shell".into(),
+            remote_available: true,
+        };
+        assert!(deferred.has_title_bar());
+        assert!(deferred.is_deferred_terminal());
+    }
+
+    #[test]
+    fn deferred_placeholder_title_buttons_keep_close_without_connecting() {
+        assert!(title_button_supported(TerminalTitleButton::Close, false, true));
+        assert!(title_button_supported(TerminalTitleButton::Zoom, false, true));
+        assert!(!title_button_supported(TerminalTitleButton::SplitRight, false, true));
+        assert!(!title_button_supported(TerminalTitleButton::SplitDown, false, true));
+        assert!(!title_button_supported(TerminalTitleButton::LineTimestamps, false, true));
+        assert!(!title_button_supported(TerminalTitleButton::OpenWorkspace, false, true));
+        // Live terminals keep every configured action.
+        assert!(title_button_supported(TerminalTitleButton::SplitRight, true, false));
+        assert!(title_button_supported(TerminalTitleButton::LineTimestamps, true, false));
     }
 
     #[test]

@@ -829,6 +829,9 @@ _version: 2
 "新建标签页":
   en: "New tab"
   zh-CN: "新建标签页"
+"松开以新建标签页":
+  en: "Drop to create a new tab"
+  zh-CN: "松开以新建标签页"
 "新建目录":
   en: "New folder"
   zh-CN: "新建目录"

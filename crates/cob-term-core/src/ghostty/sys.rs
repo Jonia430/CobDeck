@@ -23,6 +23,8 @@ pub type GhosttyRenderStateRowIterator = *mut c_void;
 pub type GhosttyRenderStateRowCells = *mut c_void;
 /// Opaque search handle.
 pub type GhosttySearch = *mut c_void;
+/// Opaque formatter handle.
+pub type GhosttyFormatter = *mut c_void;
 /// Opaque key encoder handle.
 pub type GhosttyKeyEncoder = *mut c_void;
 /// Opaque key event handle.
@@ -283,6 +285,15 @@ pub const CELL_WIDE_WIDE: i32 = 1;
 pub const CELL_WIDE_SPACER_TAIL: i32 = 2;
 pub const CELL_WIDE_SPACER_HEAD: i32 = 3;
 
+/// Formatter options and formats.
+pub mod formatter {
+    pub const OPT_EMIT: i32 = 1;
+    pub const OPT_UNWRAP: i32 = 2;
+    pub const OPT_TRIM: i32 = 3;
+    pub const OPT_SELECTION: i32 = 4;
+    pub const FORMAT_PLAIN: i32 = 0;
+}
+
 /// Search options/data.
 pub mod search {
     pub const OPT_NEEDLE: i32 = 1;
@@ -467,6 +478,25 @@ unsafe extern "C" {
         data: i32,
         out: *mut c_void,
     ) -> i32;
+
+    pub fn ghostty_formatter_terminal_new(
+        allocator: *const c_void,
+        formatter: *mut GhosttyFormatter,
+        terminal: GhosttyTerminal,
+    ) -> i32;
+    pub fn ghostty_formatter_set(
+        formatter: GhosttyFormatter,
+        option: i32,
+        value: *const c_void,
+    ) -> i32;
+    pub fn ghostty_formatter_format_alloc(
+        formatter: GhosttyFormatter,
+        allocator: *const c_void,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    pub fn ghostty_formatter_free(formatter: GhosttyFormatter);
+    pub fn ghostty_free(allocator: *const c_void, ptr: *mut u8, len: usize);
 
     pub fn ghostty_search_new(
         allocator: *const c_void,
