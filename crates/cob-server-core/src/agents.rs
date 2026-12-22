@@ -523,6 +523,8 @@ mod tests {
             agent_source: None,
             finished_unread: false,
             diagnostics: cob_agent::AgentDiagnostics::default(),
+            program_status: Vec::new(),
+            pending_interactions: Vec::new(),
         }
     }
 
