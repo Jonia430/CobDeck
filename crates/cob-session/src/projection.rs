@@ -15,7 +15,7 @@ use std::time::Duration;
 use crossbeam_channel::Receiver as CbReceiver;
 
 use cob_agent::{AgentRef, AgentSource, SessionMeta};
-use cob_term_core::{Frame, Palette};
+use cob_term_core::{Frame, GridRange, Palette};
 use parking_lot::Mutex;
 
 use crate::actor::{
@@ -53,6 +53,7 @@ pub enum ProjectionCommand {
         query: String,
         limit: usize,
     },
+    CopyRange(GridRange),
     Focus(bool),
     SetAgent {
         agent: Option<AgentRef>,
@@ -89,6 +90,7 @@ impl From<Command> for ProjectionCommand {
             Command::ScrollToBottom => Self::ScrollToBottom,
             Command::ScrollTo(offset) => Self::ScrollTo(offset),
             Command::Search { query, limit } => Self::Search { query, limit },
+            Command::CopyRange(range) => Self::CopyRange(range),
             Command::Focus(focused) => Self::Focus(focused),
             Command::SetAgent { agent, source } => Self::SetAgent { agent, source },
             Command::MarkSeen => Self::MarkSeen,

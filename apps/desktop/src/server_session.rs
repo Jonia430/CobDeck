@@ -16,7 +16,7 @@
 //! being kept alive by the driver.
 //!
 //! Local-only [`ProjectionCommand`] variants are ignored by this adapter:
-//! `Scroll`, `ScrollToBottom`, `ScrollTo`, `Search`, `Focus`, `SetAgent`,
+//! `Scroll`, `ScrollToBottom`, `ScrollTo`, `Search`, `CopyRange`, `Focus`, `SetAgent`,
 //! `MarkSeen`, `HoldPty`, `HoldResize`, `SetCellSize`, `SetLineTimestamps`,
 //! `SetFrameInterval`, and `SetVisible`. They either belong to the local UI or
 //! have no authoritative-server counterpart.
@@ -560,6 +560,7 @@ async fn handle_command(
         | ProjectionCommand::ScrollToBottom
         | ProjectionCommand::ScrollTo(_)
         | ProjectionCommand::Search { .. }
+        | ProjectionCommand::CopyRange(_)
         | ProjectionCommand::Focus(_)
         | ProjectionCommand::SetAgent { .. }
         | ProjectionCommand::MarkSeen
