@@ -19,6 +19,8 @@
 //!   --transfer-lifecycle-log-limit N  maximum retained upload/download
 //!                                     lifecycle events per workspace log
 //!                                     (must be > 0; default 64)
+//!   --session-idle-ttl-seconds N   reclaim detached sessions idle for at
+//!                                  least N seconds (0 = disabled; default 7 days)
 
 use std::ffi::OsString;
 use std::io;
@@ -41,14 +43,17 @@ USAGE:
                    [--upload-progress-ms N] [--download-progress-ms N]
                    [--transfer-progress-log-limit N]
                    [--transfer-lifecycle-log-limit N]
+                   [--session-idle-ttl-seconds N]
     cobdeck-server --daemon [--state-dir PATH] [--heartbeat-ms N]
                     [--upload-progress-ms N] [--download-progress-ms N]
                     [--transfer-progress-log-limit N]
                     [--transfer-lifecycle-log-limit N]
+                    [--session-idle-ttl-seconds N]
     cobdeck-server --attach [--state-dir PATH] [--heartbeat-ms N]
                     [--upload-progress-ms N] [--download-progress-ms N]
                     [--transfer-progress-log-limit N]
                     [--transfer-lifecycle-log-limit N]
+                    [--session-idle-ttl-seconds N]
     cobdeck-server --info
     cobdeck-server --version
 
@@ -62,6 +67,7 @@ OPTIONS:
     --download-progress-ms N       download progress throttle in ms (0 = every chunk, default 100)
     --transfer-progress-log-limit N  retained progress snapshots per workspace log (> 0, default 32)
     --transfer-lifecycle-log-limit N retained lifecycle events per workspace log (> 0, default 64)
+    --session-idle-ttl-seconds N   reclaim detached sessions idle for at least N seconds (0 = disabled, default 604800)
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -83,6 +89,7 @@ struct Args {
     download_progress_ms: Option<u64>,
     transfer_progress_log_limit: Option<usize>,
     transfer_lifecycle_log_limit: Option<usize>,
+    session_idle_ttl_secs: Option<u64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -107,6 +114,7 @@ where
     let mut download_progress_ms = None;
     let mut transfer_progress_log_limit = None;
     let mut transfer_lifecycle_log_limit = None;
+    let mut session_idle_ttl_secs = None;
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -163,6 +171,10 @@ where
                 }
                 transfer_lifecycle_log_limit = Some(parsed);
             }
+            "--session-idle-ttl-seconds" => {
+                session_idle_ttl_secs =
+                    Some(parse_u64_flag("--session-idle-ttl-seconds", iter.next())?);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -174,6 +186,7 @@ where
         download_progress_ms,
         transfer_progress_log_limit,
         transfer_lifecycle_log_limit,
+        session_idle_ttl_secs,
     })
 }
 
@@ -250,6 +263,14 @@ fn heartbeat_interval(args: &Args) -> Duration {
     Duration::from_millis(args.heartbeat_ms.unwrap_or(DEFAULT_HEARTBEAT_INTERVAL_MS))
 }
 
+fn server_config(args: &Args) -> ServerConfig {
+    let mut config = ServerConfig::new().with_heartbeat_interval(heartbeat_interval(args));
+    if let Some(ttl_secs) = args.session_idle_ttl_secs {
+        config = config.with_session_idle_ttl_secs(ttl_secs);
+    }
+    config
+}
+
 fn build_core(args: &Args, layout: &StateLayout) -> Core {
     let mut core = Core::new().with_agents_dir(layout.agents_dir());
     if let Some(ms) = args.upload_progress_ms {
@@ -292,7 +313,7 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => return Err(Box::new(error)),
     };
 
-    let config = ServerConfig::new().with_heartbeat_interval(heartbeat_interval(&args));
+    let config = server_config(&args);
     transport::drive_connection(
         io::stdin(),
         io::stdout().lock(),
@@ -305,7 +326,7 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 fn serve_daemon(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let layout = resolve_layout(&args)?;
     layout.ensure()?;
-    let config = ServerConfig::new().with_heartbeat_interval(heartbeat_interval(&args));
+    let config = server_config(&args);
     transport::run_daemon(&layout, config, build_core(&args, &layout))?;
     Ok(())
 }
@@ -349,6 +370,11 @@ fn daemon_launch_args(args: &Args, layout: &StateLayout) -> Vec<OsString> {
         "--transfer-lifecycle-log-limit",
         args.transfer_lifecycle_log_limit
             .map(|value| value.to_string()),
+    );
+    push_option(
+        &mut out,
+        "--session-idle-ttl-seconds",
+        args.session_idle_ttl_secs.map(|value| value.to_string()),
     );
     out
 }

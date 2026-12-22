@@ -115,6 +115,19 @@ pub struct SessionInfo {
     pub running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// Unix seconds when the session was created.
+    #[serde(default)]
+    pub created_at: u64,
+    /// Whether at least one client connection is currently attached.
+    #[serde(default)]
+    pub attached: bool,
+    /// Unix seconds of the last attach, detach, input, resize or ack.
+    #[serde(default)]
+    pub last_active_at: u64,
+    /// Unix seconds when the last attached client detached; `None` while a
+    /// client is attached. Used by the daemon idle-session reaper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_since: Option<u64>,
 }
 
 /// Parameters of `session.create`.
@@ -989,6 +1002,10 @@ mod tests {
             rows: 24,
             running: true,
             exit_code: None,
+            created_at: 1_700_000_000,
+            attached: true,
+            last_active_at: 1_700_000_100,
+            detached_since: None,
         }
     }
 

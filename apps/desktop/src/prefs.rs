@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use cob_config::{
     AutoSaveMode, TerminalMiddleClickAction, TerminalRightClickAction, TerminalSelectionAction,
@@ -410,6 +411,41 @@ struct PersistedPrefs {
     window_width: Option<f32>,
     #[serde(default)]
     window_height: Option<f32>,
+    /// Reclaim remote sessions of workspaces not opened for this many days.
+    #[serde(default = "default_workspace_session_idle_days")]
+    workspace_session_idle_days: u32,
+}
+
+/// Allowed retention periods (days) shown in settings.
+pub const WORKSPACE_SESSION_IDLE_DAY_OPTIONS: &[u32] = &[1, 3, 7, 14, 30];
+pub const DEFAULT_WORKSPACE_SESSION_IDLE_DAYS: u32 = 7;
+
+fn default_workspace_session_idle_days() -> u32 {
+    DEFAULT_WORKSPACE_SESSION_IDLE_DAYS
+}
+
+fn normalize_workspace_session_idle_days(days: u32) -> u32 {
+    if WORKSPACE_SESSION_IDLE_DAY_OPTIONS.contains(&days) {
+        days
+    } else {
+        DEFAULT_WORKSPACE_SESSION_IDLE_DAYS
+    }
+}
+
+/// Current workspace session retention in seconds for server launch/attach.
+/// Kept in a process-wide atomic so background Tokio tasks can read it.
+static WORKSPACE_SESSION_TTL_SECS: AtomicU64 =
+    AtomicU64::new(DEFAULT_WORKSPACE_SESSION_IDLE_DAYS as u64 * 86_400);
+
+pub fn workspace_session_ttl_secs() -> u64 {
+    WORKSPACE_SESSION_TTL_SECS.load(Ordering::Relaxed)
+}
+
+fn publish_workspace_session_ttl(prefs: &Prefs) {
+    WORKSPACE_SESSION_TTL_SECS.store(
+        prefs.workspace_session_idle_days as u64 * 86_400,
+        Ordering::Relaxed,
+    );
 }
 
 fn default_language() -> String {
@@ -528,6 +564,7 @@ impl Default for PersistedPrefs {
             auto_check_updates: true,
             window_width: None,
             window_height: None,
+            workspace_session_idle_days: default_workspace_session_idle_days(),
         }
     }
 }
@@ -586,6 +623,9 @@ pub struct Prefs {
     /// The windowed size the last run left; `None` before the first save.
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
+    /// Workspaces not opened for this many days have their remote sessions
+    /// reclaimed when next opened (layout only is restored).
+    pub workspace_session_idle_days: u32,
 }
 
 impl Global for Prefs {}
@@ -620,6 +660,7 @@ impl Default for Prefs {
             auto_check_updates: true,
             window_width: None,
             window_height: None,
+            workspace_session_idle_days: default_workspace_session_idle_days(),
         }
     }
 }
@@ -969,6 +1010,9 @@ fn load() -> Prefs {
         window_height: persisted
             .window_height
             .filter(|size| size.is_finite() && *size > 0.0),
+        workspace_session_idle_days: normalize_workspace_session_idle_days(
+            persisted.workspace_session_idle_days,
+        ),
     }
 }
 
@@ -1014,6 +1058,7 @@ fn save(prefs: &Prefs) {
         auto_check_updates: prefs.auto_check_updates,
         window_width: prefs.window_width,
         window_height: prefs.window_height,
+        workspace_session_idle_days: prefs.workspace_session_idle_days,
     };
     let Ok(bytes) = serde_json::to_vec_pretty(&persisted) else {
         return;
@@ -1026,6 +1071,7 @@ fn save(prefs: &Prefs) {
 /// Load the prefs, install them as the global and apply the gpui-kit theme.
 pub fn install(cx: &mut App) {
     let prefs = load();
+    publish_workspace_session_ttl(&prefs);
     crate::i18n::set_language(&prefs.language);
     apply_theme(&prefs, cx);
     cx.set_global(prefs);
@@ -1045,7 +1091,10 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Prefs)) {
         .sidebar_workspaces_ratio
         .clamp(MIN_SIDEBAR_WORKSPACES_RATIO, MAX_SIDEBAR_WORKSPACES_RATIO);
     prefs.language = crate::i18n::normalize(&prefs.language).to_string();
+    prefs.workspace_session_idle_days =
+        normalize_workspace_session_idle_days(prefs.workspace_session_idle_days);
     normalize_shortcuts(&mut prefs.shortcuts);
+    publish_workspace_session_ttl(&prefs);
     save(&prefs);
     crate::i18n::set_language(&prefs.language);
     apply_theme(&prefs, cx);

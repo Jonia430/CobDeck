@@ -15,7 +15,8 @@
 //! ```
 //!
 //! `COBDECK_AGENT_UI_SCENARIO` narrows the run to one scenario (`idle`,
-//! `cursor`, `working`, `permission`, `transcript`, `btw`, `narrow`, `exit`).
+//! `cursor`, `working`, `permission`, `ask`, `ask-multi`, `transcript`, `btw`,
+//! `narrow`, `exit`).
 //! `COBDECK_AGENT_UI_ARGS` overrides the CLI arguments passed to `claude`
 //! (default: `--permission-mode manual` plus a session settings file that asks
 //! for Bash/Write/Edit approval, so approvals are actually shown).
@@ -461,6 +462,75 @@ fn capture_claude_code_ui() {
             capture.note_states(Duration::from_secs(1));
             capture.settle_and_save(
                 "permission-dismissed",
+                Duration::from_millis(800),
+                Duration::from_secs(10),
+            );
+        }
+    }
+
+    if scenario == "ask" || scenario == "ask-multi" || scenario == "all" {
+        let prompt = if scenario == "ask-multi" {
+            "Use the AskUserQuestion tool to ask me which fruits I like. Header: Fruits. Options: Apple, Banana. Make it multi select. Do not answer it yourself."
+        } else {
+            "Use the AskUserQuestion tool to ask me which fruit I prefer. Header: Fruit. Options: Apple, Banana. Make it single select. Do not answer it yourself."
+        };
+        capture.type_line(prompt);
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut seen = false;
+        while Instant::now() < deadline {
+            let lower = capture.text().to_lowercase();
+            if lower.contains("esc to cancel")
+                || lower.contains("enter to select")
+                || lower.contains("enter to confirm")
+                || lower.contains("enter to submit")
+            {
+                seen = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let label = if scenario == "ask-multi" {
+            "ask-multi"
+        } else {
+            "ask"
+        };
+        capture.note_states(Duration::from_secs(1));
+        capture.settle_and_save(
+            if seen { label } else { "ask-timeout" },
+            Duration::from_millis(600),
+            Duration::from_secs(5),
+        );
+        if seen && scenario != "ask-multi" {
+            // Move to the built-in "Type something else" row and open its
+            // free-text editor.
+            capture.handle.write(b"\x1b[B");
+            thread::sleep(Duration::from_millis(200));
+            capture.handle.write(b"\x1b[B");
+            thread::sleep(Duration::from_millis(200));
+            capture.handle.write(b"\r");
+            thread::sleep(Duration::from_secs(1));
+            capture.note_states(Duration::from_secs(1));
+            capture.settle_and_save(
+                "ask-other",
+                Duration::from_millis(600),
+                Duration::from_secs(5),
+            );
+            capture.type_text("Cherry");
+            thread::sleep(Duration::from_millis(400));
+            capture.settle_and_save(
+                "ask-other-typed",
+                Duration::from_millis(500),
+                Duration::from_secs(5),
+            );
+        }
+        if seen {
+            for _ in 0..2 {
+                capture.handle.write(b"\x1b");
+                thread::sleep(Duration::from_millis(500));
+            }
+            capture.note_states(Duration::from_secs(1));
+            capture.settle_and_save(
+                "ask-dismissed",
                 Duration::from_millis(800),
                 Duration::from_secs(10),
             );

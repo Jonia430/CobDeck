@@ -1460,6 +1460,43 @@ mod tests {
     }
 
     #[test]
+    fn ask_question_dialog_blocks_and_does_not_finish_the_turn() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.feed(b"booting", 1000);
+        tracker.observe_screen(
+            &screen(&["  \u{23f5}\u{23f5} accept edits on \u{b7} esc to interrupt"]),
+            1100,
+        );
+        assert_eq!(tracker.snapshot().status, SessionStatus::Working);
+
+        // Screen text from a real Claude Code 2.1.355 AskUserQuestion dialog.
+        let change = tracker.observe_screen(
+            &screen(&[
+                "  Ask \u{b7} Fruit",
+                "",
+                "  Which fruit do you prefer?",
+                "  \u{276f} 1. Apple",
+                "       Crisp pome fruit, red or green.",
+                "    2. Banana",
+                "       Sweet tropical fruit in a peel.",
+                "    3. Type something else",
+                "",
+                "  \u{2191}/\u{2193} to navigate \u{b7} enter to select \u{b7} esc to cancel",
+            ]),
+            1600,
+        );
+        let meta = tracker.snapshot();
+        assert_eq!(meta.status, SessionStatus::Blocked);
+        assert_eq!(
+            meta.diagnostics.screen_rule.as_deref(),
+            Some("blocked_form")
+        );
+        assert!(!meta.finished_unread);
+        assert!(change.status);
+    }
+
+    #[test]
     fn only_a_finished_agent_turn_raises_the_finished_latch() {
         let mut tracker = StatusTracker::new("claude", 0);
 
