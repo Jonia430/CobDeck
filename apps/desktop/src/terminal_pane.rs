@@ -1197,12 +1197,12 @@ impl TerminalPane {
                     .as_ref()
                     .is_some_and(|control| control.attach_not_found());
                 if attach_not_found && self.server_session.is_some() {
-                    if !self.server_session_not_found_fallback_used {
+                    if !self.server_not_found_fallback_used {
                         log::info!(
                             "1.0 SSH pane {} {label}: server session missing; creating a replacement",
                             self.pane_id
                         );
-                        self.server_session_not_found_fallback_used = true;
+                        self.server_not_found_fallback_used = true;
                         self.server_control = None;
                         self.clear_server_session_record(cx);
                         self.session = None;
