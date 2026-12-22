@@ -36,7 +36,7 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     command::{Command, CommandGroup, CommandItem, CommandState},
     dialog::DialogFooter,
-    empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
+    empty::{Empty, EmptyContent, EmptyHeader, EmptyTitle},
     group_box::{GroupBox, GroupBoxVariants as _},
     h_flex,
     input::{
@@ -1619,14 +1619,10 @@ fn sidebar_session_label(
     }
 }
 
-/// Plain terminals stay out of the agent-focused session list unless the
-/// session view or their workspace opts in. This is the same default as 0.1.
+/// Plain terminals stay out of the agent-focused session list unless their
+/// workspace opts in. This is the same default as 0.1.
 fn sidebar_session_visible(show_terminals: bool, has_agent: bool) -> bool {
     show_terminals || has_agent
-}
-
-fn sidebar_shows_terminals(session_show_terminals: bool, workspace_show_terminals: bool) -> bool {
-    session_show_terminals || workspace_show_terminals
 }
 
 fn pane_dock_key(host_id: &str, workspace_id: &str, tab_id: &str) -> String {
@@ -1638,8 +1634,7 @@ mod sidebar_session_tests {
     use super::{
         HostConnection, IconName, SIDEBAR_GROUP_INDENT, SIDEBAR_HOST_INDENT, host_children_visible,
         host_sidebar_collapsible, sidebar_row_indent, sidebar_session_label,
-        sidebar_session_visible, sidebar_shows_terminals, sidebar_tree_indent,
-        workspace_sidebar_icon,
+        sidebar_session_visible, sidebar_tree_indent, workspace_sidebar_icon,
     };
 
     #[test]
@@ -1729,14 +1724,6 @@ mod sidebar_session_tests {
     }
 
     #[test]
-    fn terminal_visibility_is_independent_of_the_session_scope() {
-        assert!(!sidebar_shows_terminals(false, false));
-        assert!(sidebar_shows_terminals(true, false));
-        assert!(sidebar_shows_terminals(false, true));
-        assert!(sidebar_shows_terminals(true, true));
-    }
-
-    #[test]
     fn host_and_group_rows_form_distinct_indent_levels() {
         assert_eq!(sidebar_tree_indent(false, false), 0.0);
         assert_eq!(sidebar_tree_indent(false, true), SIDEBAR_GROUP_INDENT);
@@ -1784,7 +1771,7 @@ struct SidebarSections {
     workspace_ratio: f32,
     collapsed: bool,
     sessions_show_all: bool,
-    sessions_show_terminals: bool,
+    show_terminals: bool,
     session_sort_mode: SessionSortMode,
     app: WeakEntity<DeckApp>,
 }
@@ -1989,7 +1976,7 @@ impl SidebarItem for SidebarSections {
     ) -> impl IntoElement {
         let collapsed = self.collapsed;
         let show_all = self.sessions_show_all;
-        let show_terminals = self.sessions_show_terminals;
+        let show_terminals = self.show_terminals;
         let session_sort_mode = self.session_sort_mode;
         let split_app = self.app.clone();
         let session_weak = self.app.clone();
@@ -2135,8 +2122,8 @@ impl SidebarItem for SidebarSections {
                                             true,
                                             move |_window, cx| {
                                                 let _ = terminal_weak.update(cx, |this, cx| {
-                                                    this.sessions_show_terminals = !show_terminals;
-                                                    cx.notify();
+                                                    let active = this.active_ws.clone();
+                                                    this.toggle_workspace_terminals(&active, cx);
                                                 });
                                             },
                                         )
@@ -6672,9 +6659,6 @@ pub struct DeckApp {
     /// live workspace on this host. 0.1 also resets this to current-only on
     /// launch.
     sessions_show_all: bool,
-    /// Runtime-only type filter for the session section. It is independent of
-    /// the workspace scope above, so the host-wide view can include terminals.
-    sessions_show_terminals: bool,
     /// Current session-section ordering. Default keeps a stable, manually
     /// adjustable order; Priority sorts by indicator precedence.
     session_sort_mode: SessionSortMode,
@@ -8403,7 +8387,6 @@ impl DeckApp {
             tab_marks: HashMap::new(),
             session_marks: HashMap::new(),
             sessions_show_all: false,
-            sessions_show_terminals: false,
             session_sort_mode: SessionSortMode::Default,
             session_manual_order: Vec::new(),
             sidebar_collapsed: false,
@@ -14730,6 +14713,19 @@ impl DeckApp {
             PromptKind::RenamePane { pane_id } => {
                 if raw.is_empty() {
                     self.prompt_error(tr("名称不能为空"));
+                    return;
+                }
+                let deferred_renamed = self
+                    .current_space_mut()
+                    .and_then(|space| space.deferred_remote_terminals.get_mut(&pane_id))
+                    .is_some_and(|record| {
+                        record.title = raw.to_string();
+                        true
+                    });
+                if deferred_renamed {
+                    self.persist_layouts(cx);
+                    self.close_prompt(window, cx);
+                    cx.notify();
                     return;
                 }
                 let terminal = self
@@ -21336,8 +21332,7 @@ impl DeckApp {
             let Some(workspace) = self.workspaces.get(&workspace_id) else {
                 continue;
             };
-            let show_terminals =
-                sidebar_shows_terminals(self.sessions_show_terminals, workspace.show_terminals);
+            let show_terminals = workspace.show_terminals;
             let workspace_name = workspace.name.clone();
             let Some(space) = self.spaces.get(&workspace_id) else {
                 continue;
@@ -21559,7 +21554,10 @@ impl DeckApp {
                         workspace_ratio: cx.global::<Prefs>().sidebar_workspaces_ratio,
                         collapsed: self.sidebar_collapsed,
                         sessions_show_all: self.sessions_show_all,
-                        sessions_show_terminals: self.sessions_show_terminals,
+                        show_terminals: self
+                            .workspaces
+                            .get(&self.active_ws)
+                            .is_some_and(|workspace| workspace.show_terminals),
                         session_sort_mode: self.session_sort_mode,
                         app: section_app,
                     }),
@@ -22163,6 +22161,8 @@ impl DeckApp {
             .child(
                 TabBar::new("v1-main-tabs")
                     .folder()
+                    // Keep the strip height when the workspace has no tabs.
+                    .min_h(px(TAB_STRIP_HEIGHT))
                     .selected_index(active_index)
                     .on_click(cx.listener(|this, index: &usize, window, cx| {
                         this.select_tab(*index, window, cx);
@@ -22216,11 +22216,31 @@ impl DeckApp {
             return Empty::new()
                 .size_full()
                 .header(
-                    EmptyHeader::new()
-                        .title(EmptyTitle::new().child(tr("这个工作区还没有标签页")))
-                        .description(
-                            EmptyDescription::new().child(tr("按 Ctrl+Shift+T 打开一个新的终端")),
-                        ),
+                    EmptyHeader::new().title(EmptyTitle::new().child(tr("这个工作区还没有标签页"))),
+                )
+                .content(
+                    EmptyContent::new().child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("v1-empty-new-workspace")
+                                    .icon(IconName::FolderPlus)
+                                    .label(tr("新建工作区…"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_add_workspace(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("v1-empty-new-tab")
+                                    .primary()
+                                    .icon(IconName::Plus)
+                                    .label(tr("新建终端"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.new_tab(window, cx);
+                                    })),
+                            ),
+                    ),
                 )
                 .into_any_element();
         }
@@ -22416,7 +22436,14 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.activate_pane(tab_id, pane_id, window, cx);
+        // Renaming a deferred placeholder must not activate it, because
+        // activation restores the remote terminal and starts a connection.
+        let deferred = self
+            .current_space()
+            .is_some_and(|space| space.deferred_remote_terminals.contains_key(pane_id));
+        if !deferred {
+            self.activate_pane(tab_id, pane_id, window, cx);
+        }
         self.begin_rename_pane(pane_id, title, window, cx);
     }
 
@@ -24772,41 +24799,41 @@ fn update_available_card(
     let action = match download {
         UpdateDownload::Downloading { progress, .. } => {
             let cancel_app = app.clone();
-            h_flex()
+            v_flex()
                 .w_full()
-                .items_center()
-                .gap_3()
+                .gap_1()
                 .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            Label::new(tr_args(
-                                "下载中 {percent}%",
-                                &[("percent", progress.to_string())],
-                            ))
-                            .text_xs(),
-                        )
-                        .child(
-                            Progress::new("v1-update-download-progress")
-                                .value(progress as f32)
-                                .large()
-                                .w_full()
-                                .accessibility_label(tr("更新下载进度")),
-                        ),
+                    Label::new(tr_args(
+                        "下载中 {percent}%",
+                        &[("percent", progress.to_string())],
+                    ))
+                    .text_xs(),
                 )
                 .child(
-                    Button::new("v1-cancel-update-download")
-                        .outline()
-                        .small()
-                        .icon(IconName::X)
-                        .label(tr("取消"))
-                        .tooltip(tr("取消下载"))
-                        .on_click(move |_, _, cx| {
-                            let _ =
-                                cancel_app.update(cx, |this, cx| this.cancel_update_download(cx));
-                        }),
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Progress::new("v1-update-download-progress")
+                                    .value(progress as f32)
+                                    .large()
+                                    .w_full()
+                                    .accessibility_label(tr("更新下载进度")),
+                            ),
+                        )
+                        .child(
+                            Button::new("v1-cancel-update-download")
+                                .ghost()
+                                .xsmall()
+                                .label(tr("取消"))
+                                .tooltip(tr("取消下载"))
+                                .on_click(move |_, _, cx| {
+                                    let _ = cancel_app
+                                        .update(cx, |this, cx| this.cancel_update_download(cx));
+                                }),
+                        ),
                 )
                 .into_any_element()
         }

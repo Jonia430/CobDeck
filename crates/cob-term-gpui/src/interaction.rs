@@ -157,6 +157,30 @@ pub fn copyable_selection_text(frame: &Frame, selection: Option<Selection>) -> O
     (!text.is_empty()).then_some(text)
 }
 
+/// Whether a selection can contribute clipboard text.
+///
+/// The frame only carries the visible viewport; a selection that extends into
+/// scrollback is resolved by the session actor, so geometry beyond the viewport
+/// counts as text even when the visible cells are blank.
+pub fn selection_has_text(frame: &Frame, selection: Option<Selection>) -> bool {
+    let Some(selection) = selection else {
+        return false;
+    };
+    if !selection_spans_text(selection) {
+        return false;
+    }
+    if copyable_selection_text(frame, Some(selection)).is_some() {
+        return true;
+    }
+    if frame.rows == 0 {
+        return false;
+    }
+    let visible = selection
+        .to_viewport(frame.display_offset, frame.history_size)
+        .normalized();
+    visible.start.0 < 0 || visible.end.0 >= frame.rows as isize
+}
+
 /// The text a selection covers in the current viewport.
 ///
 /// The anchor can be partly or wholly outside the current viewport; only cells
@@ -663,5 +687,35 @@ mod tests {
         assert_eq!(scrollbar_offset(100.0, 0.0, 100.0, 10.0, 0.0, 90), 0);
         assert_eq!(scrollbar_offset(100.0, 100.0, 100.0, 10.0, 0.0, 90), 90);
         assert_eq!(scrollbar_offset(50.0, 0.0, 100.0, 10.0, 5.0, 90), 45);
+    }
+
+    #[test]
+    fn a_selection_reaching_scrollback_counts_as_text() {
+        let mut frame = frame_with(&["   "]);
+        frame.history_size = 10;
+        frame.display_offset = 0;
+
+        assert!(selection_has_text(
+            &frame,
+            Some(Selection {
+                start: (2, 0),
+                end: (4, 2),
+            })
+        ));
+        assert!(!selection_has_text(
+            &frame,
+            Some(Selection {
+                start: (10, 0),
+                end: (10, 2),
+            })
+        ));
+        assert!(!selection_has_text(
+            &frame,
+            Some(Selection {
+                start: (2, 0),
+                end: (2, 0),
+            })
+        ));
+        assert!(!selection_has_text(&frame, None));
     }
 }
