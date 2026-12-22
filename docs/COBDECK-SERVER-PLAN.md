@@ -235,12 +235,12 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ## 10. 下一步与当前待办
 
-> 2026-12-21 第二十八阶段后更新。M0 与 M1 已收口（M1 共二十四个阶段），M2 第一、二、三、四波 T22–T25、T28–T31、T32–T34、T35 已合入（§38、§39、§40、§41）；具体落地记录见 §11–§41，各阶段限制见对应 `x.3` 小节。M1 按 §7 验收口径收口：工作区文件树/事件/文件操作、搜索与传输协议/ServerFs、gix 监控与 Git 状态/diff/写操作、桌面 GIT 面板与 diff 走 Server、必要系统 Git fallback 均已实现并测试。M2 第一波交付协议契约/帧模型/投影句柄/持久 daemon 传输/`SessionHost`；第二波交付服务端会话权威 RPC 与推送、客户端会话 API 与 `AttachedSession`、`cob-term-gpui` 手工 resize 策略与显式 resize、bootstrap `--attach` 持久启动；第三波交付 `AttachedSession` 消费 `terminal.snapshot` 推送重同步、桌面端服务端会话投影适配模块 `server_session.rs` 与真实 daemon/attach 会话生命周期端到端验收（编号 token/resize 快照/detach/close）；第四波完成桌面端接线：远程 pane 走服务端权威投影会话、共享 Client、Manual 几何与显式 resize API、detach/close、断线按 `resume_state()` 新 Client resume、移除 `server_session` 的 `#[allow(dead_code)]`。真实桌面窗口 + 真实 SSH 主机的端到端验收仍为外部阻塞项。桌面下载续传 UI **不属于 M1 验收口径**，列为后续可选增强。当前待办按优先级排列：
+> 2026-12-22 第二十九阶段后更新。M0 与 M1 已收口（M1 共二十四个阶段），M2 第一、二、三、四、五波 T22–T25、T28–T31、T32–T34、T35、T36 已合入（§38、§39、§40、§41、§42）；具体落地记录见 §11–§42，各阶段限制见对应 `x.3` 小节。M1 按 §7 验收口径收口：工作区文件树/事件/文件操作、搜索与传输协议/ServerFs、gix 监控与 Git 状态/diff/写操作、桌面 GIT 面板与 diff 走 Server、必要系统 Git fallback 均已实现并测试。M2 第一波交付协议契约/帧模型/投影句柄/持久 daemon 传输/`SessionHost`；第二波交付服务端会话权威 RPC 与推送、客户端会话 API 与 `AttachedSession`、`cob-term-gpui` 手工 resize 策略与显式 resize、bootstrap `--attach` 持久启动；第三波交付 `AttachedSession` 消费 `terminal.snapshot` 推送重同步、桌面端服务端会话投影适配模块 `server_session.rs` 与真实 daemon/attach 会话生命周期端到端验收（编号 token/resize 快照/detach/close）；第四波完成桌面端接线：远程 pane 走服务端权威投影会话、共享 Client、Manual 几何与显式 resize API、detach/close、断线按 `resume_state()` 新 Client resume、移除 `server_session` 的 `#[allow(dead_code)]`；第五波完成桌面重启重附着：`layouts.json` 的 `PaneRecord` 持久化服务端会话身份（session_id+label，不写 Frame/resume），重启恢复以 Snapshot 模式 attach 既有会话，陈旧 NotFound 清除记录并仅重建一次，关闭/退出先持久化再 detach，删除 pane/tab/工作区清理 registry。注意第五波在低配 Linux 机器上仅做静态审查与格式检查，编译/测试/层检查需在 Windows 侧验证（§42.2）。真实桌面窗口 + 真实 SSH 主机的端到端验收仍为外部阻塞项。桌面下载续传 UI **不属于 M1 验收口径**，列为后续可选增强。当前待办按优先级排列：
 
-1. **M2 终端与会话（桌面接线已完成；余真实主机验收与重启重附着）**
-   - 已合入（§38–§41）：`cob-server-protocol::session`（含 `TerminalSnapshotEnvelope`/`TOPIC_TERMINAL_SNAPSHOT`）、`cob-term-core::projection`、`cob-session::spawn_projection`、`apps/server` 的 `--daemon`/`--attach` 与 `session.*`/`terminal.*` RPC/推送、`cob-server-core::SessionHost` 权威帧/seq/generation/增量保留/ack/推送流、`cob-server-client` typed 会话 API 与 `AttachedSession`（快照/续传增量回放、seq/generation 校验、`terminal.snapshot` 重同步与 `SessionUpdate::Snapshot`）、`cob-term-gpui` `ResizePolicy::{Auto,Manual}` 与 `TerminalView::resize_session`、`cob-server-bootstrap` 启动命令切 `--attach`、桌面端 `server_session.rs` 适配层（`spawn_server_session`/`ServerSessionControl`：帧发布/事件/ack/命令映射/resume 状态/detach→close）、`apps/server/tests/session_lifecycle.rs` 真实 daemon/attach 编号 token 端到端验收；桌面端远程 pane 已接入该投影会话（共享 `ServerFs::client()`、backend 解析前占位/SFTP 回退、`ResizePolicy::Manual` + 显式 `resize_server_session` API、普通关闭 detach/侧栏关闭会话 `session.close`、运行时 `ServerSessionRegistry` 与断线/主机重建后新 Client resume、移除 `#[allow(dead_code)]`）。
-   - 下一步优先：① 真实桌面窗口 + 真实 SSH 主机上的关闭/重启/断网不影响远端会话与 Agent 的端到端验收（编号 token；需用户提供真实 SSH 主机与交互式桌面环境）；② 桌面重启重附着：session_id/resume 状态目前仅运行时注册表（不写 layouts），跨桌面进程重启重新附着旧远端会话与 registry 记录回收策略待做；③ 桌面显式 resize 的 UI 入口（`resize_server_session` 目前仅作窄范围 API 保留/测试覆盖）及侧栏关闭服务端会话的运行中终端确认语义待产品确认。
-   - 未验证/外部阻塞：Windows `--daemon`/`--attach` 已本机测试（含 §40 编号 token 端到端用例），Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产仍由外部构建/CI 提供；daemon 重启恢复/长期会话持久化不在当前波次。
+1. **M2 终端与会话（桌面接线与重启重附着已实现；余 Windows 验证、真实主机验收与待确认项）**
+   - 已合入（§38–§42）：`cob-server-protocol::session`（含 `TerminalSnapshotEnvelope`/`TOPIC_TERMINAL_SNAPSHOT`）、`cob-term-core::projection`、`cob-session::spawn_projection`、`apps/server` 的 `--daemon`/`--attach` 与 `session.*`/`terminal.*` RPC/推送、`cob-server-core::SessionHost` 权威帧/seq/generation/增量保留/ack/推送流、`cob-server-client` typed 会话 API 与 `AttachedSession`（快照/续传增量回放、seq/generation 校验、`terminal.snapshot` 重同步与 `SessionUpdate::Snapshot`）、`cob-term-gpui` `ResizePolicy::{Auto,Manual}` 与 `TerminalView::resize_session`、`cob-server-bootstrap` 启动命令切 `--attach`、桌面端 `server_session.rs` 适配层（`spawn_server_session`/`ServerSessionControl`：帧发布/事件/ack/命令映射/resume 状态/detach→close）、`apps/server/tests/session_lifecycle.rs` 真实 daemon/attach 编号 token 端到端验收；桌面端远程 pane 已接入该投影会话（共享 `ServerFs::client()`、backend 解析前占位/SFTP 回退、`ResizePolicy::Manual` + 显式 `resize_server_session` API、普通关闭 detach/侧栏关闭会话 `session.close`、运行时 `ServerSessionRegistry` 与断线/主机重建后新 Client resume、移除 `#[allow(dead_code)]`）；第五波完成桌面重启重附着（`layout_store.rs` `ServerSessionIdentity`/`PaneRecord.server_session` 可选字段向后兼容、`ServerSessionRecord::from_identity`/`registry.put_if_absent`/`remove_workspace`/`scope.seed`、`attach_not_found` + 陈旧 NotFound 仅回退新建一次、`PaneEvent::ServerSessionChanged` 触发布局持久化、`kill_all_sessions` 先持久化再 detach、删除 pane/tab/工作区清理 registry）。
+   - 下一步优先：① 在 Windows 上构建并运行 `cargo fmt --all -- --check`、`cargo test --workspace`、`scripts/check-layers.ps1`，验证第五波新增 5 个测试与既有测试（低配 Linux 无法编译）；② 真实桌面窗口 + 真实 SSH 主机上的关闭/重启/断网不影响远端会话与 Agent 的端到端验收（编号 token；需用户提供真实 SSH 主机与交互式桌面环境）；③ 桌面显式 resize 的 UI 入口（`resize_server_session` 目前仅作窄范围 API 保留/测试覆盖）及侧栏关闭服务端会话的运行中终端确认语义待产品确认；④ 普通关闭/删除 pane 仅 detach 使远端会话在 daemon 存活，孤儿会话的查询/回收策略待定。
+   - 未验证/外部阻塞：Windows `--daemon`/`--attach` 已在历史 Windows 阶段本机测试（含 §40 编号 token 端到端用例），Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产仍由外部构建/CI 提供；第五波代码/测试尚未在 Windows 构建验证；daemon 重启恢复/长期会话持久化不在当前波次。
 2. **桌面端接入 server（M1 已完成，保留部署阻塞）**
    - `Backend` 已有 `Server(ServerFs)` 变体并委托文件读写、搜索、事件与分块传输、Git 读写（§34）；`diff_pane.rs` 与 `app.rs` GIT 面板已接入 `ServerFs` 查询/写操作（§35）；远程窗口连接已按 `remote_server::connect_backend` 先探测远端目标并优先选择随包 server 二进制，探测失败或缺少对应资产时回退 SFTP（§36）；Server 工作区已接入服务端事件订阅（`files.changed`/`git.changed`/`events.lagged`，含 lag 回补、reset 全量刷新、通道关闭清理与重连重新订阅）驱动 FILES/GIT 自动刷新（§37）。
    - 打包内置各目标平台（Linux musl x86_64/aarch64、macOS x86_64/aarch64）的 `cobdeck-server` 二进制仍是外部阻塞：本机仅有 Windows GNU 目标，`build.ps1 -Package` 已能在 `apps/desktop/resources/server/<target>/cobdeck-server` 存在时复制到发行目录，但资产产物需由外部构建环境/CI 提供；真实 SSH 主机上的探测、上传权限与打包验证尚未实测。
@@ -265,7 +265,7 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
    - 推进顺序：控制面 + CLI（MVP）→ MCP → tmux shim → 指令/配置安装；本地桌面优先，远程 pane 的控制面复用经 `cobdeck-server` 协议扩展作为后续阶段。与 M3 相关但不由 M3 验收口径约束，暂列独立待办。
 8. **后续里程碑**
    - M1 已于 2026-12-20 第二十四阶段后按 §7 验收口径收口（§34–§37）；剩余外部阻塞为跨平台 `cobdeck-server` 二进制资产与真实 SSH 主机端到端验证；桌面下载续传 UI 作为后续可选增强，不阻塞 M1。
-   - M2 第一、二、三、四波 T22–T25、T28–T31、T32–T34、T35 已合入（§38–§41），桌面端投影接线已完成；按 §7 剩余真实主机断线恢复端到端（外部阻塞）与桌面重启重附着；M3（Agent 状态与任务保持）依赖 M2；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。
+   - M2 第一、二、三、四、五波 T22–T25、T28–T31、T32–T34、T35、T36 已合入（§38–§42），桌面端投影接线与桌面重启重附着已完成；按 §7 剩余 Windows 构建验证、真实主机断线恢复端到端（外部阻塞）与待产品确认项；M3（Agent 状态与任务保持）依赖 M2；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。
 
 按切片推进时仍遵循“每个切片可独立测试、先协议/core 后桌面”，并同步更新对应落地记录与本待办列表。
 
@@ -1309,3 +1309,28 @@ Desktop (cobdeck)
 - `resize_server_session` 以窄范围 `#[cfg_attr(not(test), allow(dead_code))]` 保留为显式 resize API，未新增桌面 UI 控件；侧栏“关闭会话”对服务端 pane 直接 `session.close` 并移除 pane，跳过运行中终端确认；普通关闭写入 registry 的 resume 记录尚无重附着/回收策略。
 - session_id/resume 状态仅存于进程内 `ServerSessionRegistry`，未持久化到 `layouts.json`：跨桌面进程重启重新附着既有远端会话未实现（重启后新 pane 新建会话，旧会话仍在 daemon 存活）。
 - 外部阻塞/未验证：Windows `--daemon`/`--attach` 已本机测试，Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产仍由外部构建/CI 提供；daemon 重启恢复/长期会话持久化不在当前范围。
+
+## 42. M2 第五阶段落地记录（2026-12-22）
+
+范围：M2 第五波（桌面重启重附着：持久化远端服务端会话身份并在重启恢复时以 Snapshot 模式重新 attach、陈旧记录回退与 registry 清理）；经集成分支 `integration/m2-wave-5`（提交 `20fdad7`，cherry-pick 自 worker `fa7c8d7`；基于 `develop 5f83da5`）合入 `develop`。
+
+### 42.1 新增与调整
+
+- **`apps/desktop/src/layout_store.rs` / `legacy_migration.rs`（T36，`feat/desktop-session-reattach`）**：新增 `ServerSessionIdentity { session_id, label }`；`PaneRecord` 增加可选 `server_session` 字段（`serde(default, skip_serializing_if = "Option::is_none")`，保持 `LAYOUT_SCHEMA_VERSION = 1`，旧布局缺字段加载为 `None`），构造器默认 `None`；新增 `with_server_session`/`set_server_session`/`clear_server_session`/`server_session()`。只持久化会话身份，不写入 Frame/generation/seq。`legacy_migration.rs` 的 `PaneRecord` 字面量补 `server_session: None`（追加授权，仅此一行）。新增 2 个测试：身份往返且不含 frame/generation、旧 JSON 无字段加载为 None。
+- **`apps/desktop/src/server_session.rs`（T36）**：新增 `ServerSessionRecord::from_identity`（`resume: None`，快照模式）；`ServerSessionRegistry::put_if_absent`/`remove_workspace`、`ServerSessionScope::seed`（不覆盖已有较新运行时记录）；`ControlShared.attach_not_found` 记录初始 `session.attach` 的 `ErrorCode::NotFound` 失败并在 `ServerSessionControl::attach_not_found()` 暴露；测试 harness 抽出 `start_server_scripted` 并新增 `start_server_with_attach_script`，既有 NotFound 测试补充 `attach_not_found` 断言。
+- **`apps/desktop/src/terminal_pane.rs`（T36）**：新增 `PaneEvent::ServerSessionChanged` 与 `TerminalPane::server_session_identity()`；`clear_server_session_record` 在确实存在记录时清 registry 并发出事件；`Exited`/`Closed`/`close_server_session` 清除身份，普通 `Disconnected` 保留身份与运行时 resume；初始 attach 返回 NotFound 且存在身份时清除记录并仅自动新建一次替代会话（`server_not_found_fallback_used` 防循环），其它错误保留原状；创建/替换身份成功时发出 `ServerSessionChanged`。新增 3 个 GPUI 测试（恢复身份以 Snapshot attach 且不调用 `session.create`、陈旧 NotFound 仅重建一次、Exited 清除持久化身份），并强化既有 close 测试断言。
+- **`apps/desktop/src/app.rs`（T36）**：`persist_layouts` 把 live 远端 terminal pane 的会话身份写入 `PaneRecord`；`kill_all_sessions` 在 detach/kill 前先 `persist_layouts`，使正常关闭窗口保留可重附着身份；`restore_space_layout`/`master_record_restore` 用 `PaneRecord.server_session` 以 workspace+pane 为键 `seed` registry（`put_if_absent`）；订阅 `PaneEvent::ServerSessionChanged` 延迟持久化布局；`close_tabs_now`/`close_pane_now`/`split_pane` 失败回滚/工作区移除时清理 registry 记录（含 `remove_workspace`）。
+
+### 42.2 测试
+
+- 低配 Linux 环境无法编译/测试（2 vCPU/1.8GB，libghostty-vt 仅 vendored x86_64-windows-gnu 静态库，无 pwsh），本波按用户约定未运行 cargo 编译/测试：`cargo test --workspace`、`scripts/check-layers.ps1`、release/package 均未运行，需在 Windows 侧构建验证。
+- 已做静态检查：T36 改动文件 `cargo fmt` 检查通过；`cargo fmt --all -- --check` 仅剩未触碰的基线 `apps/desktop/src/pane_dock.rs` 既有格式差异；`git diff --check` 通过；集成者审查确认复用既有 registry/scope/record 与 attach 流程、无重复实现、无持久化帧状态、断言仅增强未弱化、文件均在白名单内。
+- 切片测试：新增 5 个测试（`layout_store.rs` 2 个、`terminal_pane.rs` 3 个）与既有测试断言强化，尚未在 Windows 运行。
+- 清理：本波未执行 `cob-worktree-cleanup`，保留 `T36-desktop-session-reattach` 与 `I11-integration` worktree，待 Windows 构建验证后（可能返工）再清理。
+
+### 42.3 M2 尚未完成
+
+- Windows 构建与测试验证：本波改动与新增测试尚未编译运行，需在 Windows 执行 `cargo fmt --all -- --check`（并处理基线 `pane_dock.rs` 格式差异）、`cargo test --workspace`、`scripts/check-layers.ps1`。
+- 真实桌面窗口 + 真实 SSH 主机的端到端验收未做：桌面关闭/重启/断网不影响远端会话与 Agent 的编号 token 实测仍需真实 SSH 主机与交互式桌面（本机仅用脚本化 Client/TestSshServer GPUI 测试与 `apps/server` 真实 daemon/attach 测试覆盖）。
+- `resize_server_session` 仍以窄范围 API 保留，未新增桌面 UI 控件；侧栏“关闭会话”对服务端 pane 直接 `session.close` 并移除 pane，跳过运行中终端确认。普通关闭/删除 pane 只 detach，远端会话在 daemon 继续存活，孤儿会话的查询/回收策略待定。
+- 外部阻塞/未验证：Windows `--daemon`/`--attach` 已在本机历史 Windows 阶段测试，Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产仍由外部构建/CI 提供；daemon 重启恢复/长期会话持久化不在当前范围。
