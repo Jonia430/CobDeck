@@ -1180,6 +1180,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cob-control-protocol"
+version = "0.2.5"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cob-explorer"
 version = "0.2.5"
 
@@ -1276,7 +1284,7 @@ dependencies = [
 
 [[package]]
 name = "cob-server-bootstrap"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "cob-brand",
  "cob-server-protocol",
@@ -1290,7 +1298,7 @@ dependencies = [
 
 [[package]]
 name = "cob-server-client"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "cob-server-protocol",
  "cob-term-core",
@@ -1301,7 +1309,7 @@ dependencies = [
 
 [[package]]
 name = "cob-server-core"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "async-channel",
  "cob-fs",
@@ -1321,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "cob-server-protocol"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64",
  "cob-term-core",
@@ -1456,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "cobdeck-server"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "cob-brand",

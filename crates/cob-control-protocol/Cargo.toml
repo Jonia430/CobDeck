@@ -1,0 +1,11 @@
+[package]
+name = "cob-control-protocol"
+description = "NDJSON protocol for the CobDeck local agent control plane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

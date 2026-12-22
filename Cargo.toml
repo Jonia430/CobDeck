@@ -19,6 +19,7 @@ members = [
     "crates/cob-persist",
     "crates/cob-remote",
     "crates/cob-search",
+    "crates/cob-control-protocol",
     "crates/cob-server-client",
     "crates/cob-server-bootstrap",
     "crates/cob-server-core",
