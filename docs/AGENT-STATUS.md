@@ -390,7 +390,7 @@ Agent 屏幕清单范围冻结在 Herdr 内置的 6 个；其他 Agent 仍可由
 | 记录树、progress、blocked kind | 未实现 | 当前只有 pane 级单状态 |
 | OSC 9;4 兜底 | 未实现 | 目标协议的一部分 |
 | 非法在线上报诊断 | 未实现 | 当前只保证不改变状态，不单独上报解析错误 |
-| 远端 manifest 分发 | 未实现 | 当前使用本地/内置清单 |
+| 远端策略分发与在线更新 | 计划（0.3） | 引擎与策略分层、签名更新、回滚与通道见 §16「0.3 待办」；当前仍使用本地/内置清单 |
 
 任何改变状态枚举、来源优先级、TTL 或失败退化的修改，都必须同步更新本矩阵和验收用例。
 
@@ -451,8 +451,19 @@ COBDECK_AGENT_UI_CAPTURE=1 cargo test -p cob-session --test agent_ui_capture -- 
 - Codex、Gemini、OpenCode、Cursor、Amp 的真实 UI 采集；
 - 真实 BusyBox、容器主机和 fish 登录环境的运行验证；
 - Program Status Protocol rev 0.4、查询应答、记录树、progress 和 OSC 9;4；
-- 远端 manifest 分发、稳定/预览通道和远端规则回滚；
+- 远端 manifest 分发、稳定/预览通道和远端规则回滚（见下方 0.3 待办）；
 - macOS 本地进程枚举。
+
+### 0.3 待办：检测引擎与策略分层（策略可在线更新）
+
+目标：Agent 状态策略与客户端版本解耦——常见屏幕/文案/安装形态变化只需在线更新策略，不必重新发版。参考 Herdr 的“内置 manifest + 远端更新 + 本地 override”模式；CobDeck 已有版本化 TOML manifest、本地热重载与 Explain 诊断，0.3 补齐以下能力：
+
+- [ ] **分层边界固化**：`cob-agent` 拆为纯检测引擎（稳定、版本化、无 I/O：屏幕文本提取（保留空格/跳过宽字符 spacer）、区域语义 `whole/title/top/bottom/after_last_rule/prompt_box_body`、匹配原语与资源上限、状态机/仲裁/防抖/`finished_unread`/诊断）与策略层（Agent 规则数据）。引擎变更随客户端发版，策略变更走数据更新。
+- [ ] **策略包内容数据化**：每个 Agent 的屏幕规则、OSC title/progress 映射、客户端版本约束，以及进程识别目录（可执行名、别名、wrapper argv、包路径；目前部分写死在 `definition.rs`/`discover.rs`）统一进策略包。
+- [ ] **远端分发与在线更新**：HTTPS manifest index + 策略包下载；Ed25519 签名校验；复用现有 schema/大小/正则校验；原子写缓存并保留上一版用于回滚；启动与周期拉取（带抖动，可关闭/固定版本/镜像）；离线回退本地缓存 → 内置清单；不上传屏幕内容或对话。
+- [ ] **版本协商与通道**：`schema_version` + `min_engine_version` 协商，远端只下发当前引擎兼容策略；`stable` / `preview` 通道与灰度；诊断中显示来源（bundled / remote cache / local override）、revision、通道与更新时间。
+- [ ] **兼容与回归基础设施**：真实 UI 抓屏 fixture 语料库；策略发布前用固定引擎跑校验/回归；支持快速回滚；覆盖新旧 Agent 客户端版本。
+- [ ] **不变量保持**：进程是唯一 Agent 归属来源；状态仲裁优先级、防抖/TTL、安全边界与“屏幕文本只读、不重放 ANSI、不复制第二份网格”等不变量留在引擎，不允许远端策略改变；需要新采集能力或新区域语义时仍随客户端发版。
 
 ## 17. 演进规则
 
