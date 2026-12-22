@@ -14,7 +14,8 @@ use cob_agent::{AgentRef, SessionMeta, SessionStatus};
 use cob_history::CommandSuggestion;
 use cob_session::{ProcessActivity, SessionEvent, SessionHandle};
 use cob_term_core::{
-    Frame, Key, Modes, Modifiers, MouseKind, Palette, SearchMatch, encode_key, encode_mouse,
+    Frame, GridRange, Key, Modes, Modifiers, MouseKind, Palette, SearchMatch, encode_key,
+    encode_mouse,
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, Entity,
@@ -1643,36 +1644,34 @@ impl TerminalView {
 
     pub fn copy_visible(&mut self, cx: &mut Context<Self>) {
         if let Some(frame) = &self.frame
-            && let Some(text) = match self.selection {
-                Some(selection) => selected_text(frame, selection),
+            && frame.rows > 0
+            && frame.cols > 0
+        {
+            let range = match self.selection {
+                Some(selection) => GridRange {
+                    start: selection.start,
+                    end: selection.end,
+                },
                 None => {
                     let last_row = frame.rows.saturating_sub(1) as usize;
                     let last_col = frame.cols.saturating_sub(1) as usize;
-                    selected_text(
-                        frame,
-                        Selection {
-                            start: (
-                                Selection::viewport_row(
-                                    0,
-                                    frame.display_offset,
-                                    frame.history_size,
-                                ),
-                                0,
+                    GridRange {
+                        start: (
+                            Selection::viewport_row(0, frame.display_offset, frame.history_size),
+                            0,
+                        ),
+                        end: (
+                            Selection::viewport_row(
+                                last_row,
+                                frame.display_offset,
+                                frame.history_size,
                             ),
-                            end: (
-                                Selection::viewport_row(
-                                    last_row,
-                                    frame.display_offset,
-                                    frame.history_size,
-                                ),
-                                last_col,
-                            ),
-                        },
-                    )
+                            last_col,
+                        ),
+                    }
                 }
-            }
-        {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            };
+            self.session.copy_range(range);
         }
         if self.style.selection_action == TerminalSelectionAction::CopyAndClear
             && self.selection.take().is_some()
@@ -1684,13 +1683,17 @@ impl TerminalView {
     /// Copy-on-select: finishing a mouse drag puts the selected text on the
     /// clipboard, matching the default behaviour of native terminal panes.
     /// A plain click selects one cell and leaves the clipboard untouched.
-    fn copy_selection(&self, cx: &mut Context<Self>) {
-        let Some(frame) = self.frame.as_deref() else {
+    fn copy_selection(&self) {
+        let Some(selection) = self.selection else {
             return;
         };
-        if let Some(text) = copyable_selection_text(frame, self.selection) {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if !selection_spans_text(selection) {
+            return;
         }
+        self.session.copy_range(GridRange {
+            start: selection.start,
+            end: selection.end,
+        });
     }
 
     /// Whether a bare `Ctrl+V` pastes in this pane instead of reaching the
@@ -2184,10 +2187,9 @@ impl TerminalView {
         let selection_has_text = self
             .frame
             .as_deref()
-            .and_then(|frame| copyable_selection_text(frame, self.selection))
-            .is_some();
+            .is_some_and(|frame| selection_has_text(frame, self.selection));
         if was_selecting && selection_copies_on_release(self.style.selection_action) {
-            self.copy_selection(cx);
+            self.copy_selection();
         }
         // A plain click inside the input line places the shell caret where the
         // click landed. Drags (selections) and focus-only clicks stay inert.
@@ -2237,10 +2239,9 @@ impl TerminalView {
         let selection_has_text = self
             .frame
             .as_deref()
-            .and_then(|frame| copyable_selection_text(frame, self.selection))
-            .is_some();
+            .is_some_and(|frame| selection_has_text(frame, self.selection));
         if selection_copies_on_release(self.style.selection_action) {
-            self.copy_selection(cx);
+            self.copy_selection();
         }
         if !selection_keeps_after_release(self.style.selection_action, selection_has_text) {
             self.selection = None;
@@ -2257,8 +2258,7 @@ impl TerminalView {
         let selection_has_text = self
             .frame
             .as_deref()
-            .and_then(|frame| copyable_selection_text(frame, self.selection))
-            .is_some();
+            .is_some_and(|frame| selection_has_text(frame, self.selection));
         let action = right_click_action(self.style.right_click_action, selection_has_text);
         self.on_aux_mouse_down(cob_term_core::MouseButton::Right, action, event, window, cx);
     }
@@ -2272,8 +2272,7 @@ impl TerminalView {
         let selection_has_text = self
             .frame
             .as_deref()
-            .and_then(|frame| copyable_selection_text(frame, self.selection))
-            .is_some();
+            .is_some_and(|frame| selection_has_text(frame, self.selection));
         let action = middle_click_action(self.style.middle_click_action, selection_has_text);
         self.on_aux_mouse_down(
             cob_term_core::MouseButton::Middle,
@@ -2332,7 +2331,7 @@ impl TerminalView {
         match action {
             AuxClickAction::None => {}
             AuxClickAction::Copy => {
-                self.copy_selection(cx);
+                self.copy_selection();
                 cx.notify();
             }
             AuxClickAction::Paste => {

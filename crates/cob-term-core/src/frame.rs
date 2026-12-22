@@ -166,6 +166,18 @@ impl Modes {
     }
 }
 
+/// An inclusive range of grid cells in scrollback-stable coordinates.
+///
+/// Row `0` is the oldest scrollback row, and `history_size` is the first row
+/// of the live screen, matching the scrollback-stable coordinates the UI uses
+/// for its selection endpoints. Columns are clamped to the terminal width by
+/// the terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridRange {
+    pub start: (isize, usize),
+    pub end: (isize, usize),
+}
+
 /// A complete visible viewport plus cursor metadata.
 #[derive(Clone, Debug)]
 pub struct Frame {

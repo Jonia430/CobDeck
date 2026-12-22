@@ -14,7 +14,8 @@ use parking_lot::Mutex;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use cob_term_core::{
-    Frame, Modes, Palette, SearchMatch, Terminal, TerminalOutput, encode_paste, encode_text,
+    Frame, GridRange, Modes, Palette, SearchMatch, Terminal, TerminalOutput, encode_paste,
+    encode_text,
 };
 
 use cob_agent::{
@@ -422,6 +423,16 @@ impl SessionHandle {
         });
     }
 
+    /// Copy the text in a scrollback-stable cell range to the clipboard.
+    ///
+    /// The actor formats the range from the authoritative grid, including
+    /// history rows outside the UI's current frame, and publishes the result
+    /// through [`SessionEvent::Clipboard`]. Empty ranges leave the clipboard
+    /// untouched.
+    pub fn copy_range(&self, range: GridRange) {
+        let _ = self.cmd.send(Command::CopyRange(range));
+    }
+
     /// Results of the last [`Self::search`] call. `generation` tells the caller
     /// whether output has changed the grid since.
     pub fn search_results(&self) -> SearchSnapshot {
@@ -497,6 +508,8 @@ enum Command {
         query: String,
         limit: usize,
     },
+    /// Format a scrollback-stable cell range as plain text for the clipboard.
+    CopyRange(GridRange),
     Focus(bool),
     SetAgent {
         agent: Option<AgentRef>,
@@ -1611,6 +1624,14 @@ impl Actor {
                 };
                 // Search only reads the grid; no frame has to be rebuilt.
                 let _ = self.events.try_send(SessionEvent::Search);
+                true
+            }
+            Command::CopyRange(range) => {
+                if let Some(text) = self.terminal.text_in_range(range)
+                    && !text.is_empty()
+                {
+                    let _ = self.events.try_send(SessionEvent::Clipboard(text));
+                }
                 true
             }
             Command::Focus(focused) => {

@@ -104,6 +104,17 @@ impl PaneDockContent {
             _ => None,
         }
     }
+
+    /// Deferred terminals are remote shells that have not been restored yet;
+    /// they still belong to the terminal pane chrome so the user can close
+    /// them without first opening a connection.
+    fn has_title_bar(&self) -> bool {
+        matches!(self, Self::Terminal(_) | Self::DeferredTerminal { .. })
+    }
+
+    fn is_deferred_terminal(&self) -> bool {
+        matches!(self, Self::DeferredTerminal { .. })
+    }
 }
 
 #[derive(Clone)]
@@ -225,6 +236,7 @@ struct PaneMenuActions {
     pane_id: String,
     title: SharedString,
     show_line_timestamps: bool,
+    deferred: bool,
 }
 
 impl PaneMenuActions {
@@ -238,6 +250,7 @@ impl PaneMenuActions {
                 .content
                 .terminal()
                 .is_some_and(|terminal| terminal.read(cx).line_timestamps()),
+            deferred: panel.content.is_deferred_terminal(),
         }
     }
 
@@ -248,92 +261,94 @@ impl PaneMenuActions {
         _window: &mut Window,
         _: &mut App,
     ) -> PopupMenu {
-        let menu = menu
-            .item(
-                PopupMenuItem::new(tr("重命名"))
-                    .icon(IconName::Pencil)
-                    .on_click({
-                        let owner = self.owner.clone();
-                        let tab_id = self.tab_id.clone();
-                        let pane_id = self.pane_id.clone();
-                        let title = self.title.clone();
-                        move |_, window, cx| {
-                            let _ = owner.update(cx, |app, cx| {
-                                app.dock_pane_rename(&tab_id, &pane_id, &title, window, cx);
-                            });
-                        }
-                    }),
-            )
-            .item(
-                PopupMenuItem::new(tr("显示行时间"))
-                    .icon(IconName::Clock)
-                    .checked(self.show_line_timestamps)
-                    .on_click({
-                        let owner = self.owner.clone();
-                        let pane_id = self.pane_id.clone();
-                        move |_, _, cx| {
-                            let _ = owner.update(cx, |app, cx| {
-                                app.dock_pane_toggle_timestamps(&pane_id, cx);
-                            });
-                        }
-                    }),
-            )
-            .item(PopupMenuItem::separator())
-            .item(
-                PopupMenuItem::new(tr("向右分屏"))
-                    .icon(IconName::Columns2)
-                    .on_click({
-                        let owner = self.owner.clone();
-                        let tab_id = self.tab_id.clone();
-                        let pane_id = self.pane_id.clone();
-                        move |_, window, cx| {
-                            let _ = owner.update(cx, |app, cx| {
-                                app.dock_pane_split(
-                                    &tab_id,
-                                    &pane_id,
-                                    SplitDirection::Row,
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }
-                    }),
-            )
-            .item(
-                PopupMenuItem::new(tr("向下分屏"))
-                    .icon(IconName::Rows2)
-                    .on_click({
-                        let owner = self.owner.clone();
-                        let tab_id = self.tab_id.clone();
-                        let pane_id = self.pane_id.clone();
-                        move |_, window, cx| {
-                            let _ = owner.update(cx, |app, cx| {
-                                app.dock_pane_split(
-                                    &tab_id,
-                                    &pane_id,
-                                    SplitDirection::Column,
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }
-                    }),
-            )
-            .item(
-                PopupMenuItem::new(tr("打开工作区"))
-                    .icon(IconName::FolderOpen)
-                    .on_click({
-                        let owner = self.owner.clone();
-                        let pane_id = self.pane_id.clone();
-                        move |_, window, cx| {
-                            let _ = owner.update(cx, |app, cx| {
-                                app.dock_pane_open_workspace(&pane_id, window, cx);
-                            });
-                        }
-                    }),
-            );
+        let mut menu = menu.item(
+            PopupMenuItem::new(tr("重命名"))
+                .icon(IconName::Pencil)
+                .on_click({
+                    let owner = self.owner.clone();
+                    let tab_id = self.tab_id.clone();
+                    let pane_id = self.pane_id.clone();
+                    let title = self.title.clone();
+                    move |_, window, cx| {
+                        let _ = owner.update(cx, |app, cx| {
+                            app.dock_pane_rename(&tab_id, &pane_id, &title, window, cx);
+                        });
+                    }
+                }),
+        );
+        if !self.deferred {
+            menu = menu
+                .item(
+                    PopupMenuItem::new(tr("显示行时间"))
+                        .icon(IconName::Clock)
+                        .checked(self.show_line_timestamps)
+                        .on_click({
+                            let owner = self.owner.clone();
+                            let pane_id = self.pane_id.clone();
+                            move |_, _, cx| {
+                                let _ = owner.update(cx, |app, cx| {
+                                    app.dock_pane_toggle_timestamps(&pane_id, cx);
+                                });
+                            }
+                        }),
+                )
+                .item(PopupMenuItem::separator())
+                .item(
+                    PopupMenuItem::new(tr("向右分屏"))
+                        .icon(IconName::Columns2)
+                        .on_click({
+                            let owner = self.owner.clone();
+                            let tab_id = self.tab_id.clone();
+                            let pane_id = self.pane_id.clone();
+                            move |_, window, cx| {
+                                let _ = owner.update(cx, |app, cx| {
+                                    app.dock_pane_split(
+                                        &tab_id,
+                                        &pane_id,
+                                        SplitDirection::Row,
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr("向下分屏"))
+                        .icon(IconName::Rows2)
+                        .on_click({
+                            let owner = self.owner.clone();
+                            let tab_id = self.tab_id.clone();
+                            let pane_id = self.pane_id.clone();
+                            move |_, window, cx| {
+                                let _ = owner.update(cx, |app, cx| {
+                                    app.dock_pane_split(
+                                        &tab_id,
+                                        &pane_id,
+                                        SplitDirection::Column,
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(tr("打开工作区"))
+                        .icon(IconName::FolderOpen)
+                        .on_click({
+                            let owner = self.owner.clone();
+                            let pane_id = self.pane_id.clone();
+                            move |_, window, cx| {
+                                let _ = owner.update(cx, |app, cx| {
+                                    app.dock_pane_open_workspace(&pane_id, window, cx);
+                                });
+                            }
+                        }),
+                );
+        }
 
         let menu = if include_zoom {
             menu.item(
@@ -709,6 +724,17 @@ fn deferred_action_text(remote_available: bool) -> SharedString {
     }
 }
 
+/// Title-bar actions that make sense for the pane's current content. Deferred
+/// terminals have no live shell yet, so only zoom and close apply; the user
+/// must still be able to close a placeholder without connecting first.
+fn title_button_supported(button: TerminalTitleButton, is_terminal: bool, deferred: bool) -> bool {
+    match button {
+        TerminalTitleButton::Zoom | TerminalTitleButton::Close => true,
+        TerminalTitleButton::LineTimestamps | TerminalTitleButton::OpenWorkspace => is_terminal,
+        TerminalTitleButton::SplitRight | TerminalTitleButton::SplitDown => !deferred,
+    }
+}
+
 /// Append the configured shortcut to a title-bar tooltip, matching the
 /// command palette's `label（shortcut）` convention.
 fn title_button_tooltip(label: String, shortcut: Option<&str>) -> String {
@@ -834,7 +860,7 @@ impl Panel for DockPanePanel {
     }
 
     fn title_bar(&self, _: &App) -> bool {
-        self.content.terminal().is_some()
+        self.content.has_title_bar()
     }
 
     fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -850,9 +876,13 @@ impl Panel for DockPanePanel {
         let tab_id = self.tab_id.clone();
         let pane_id = self.pane_id.clone();
         let is_terminal = self.content.terminal().is_some();
+        let deferred = self.content.is_deferred_terminal();
         let mut buttons = Vec::new();
 
         for button in configured {
+            if !title_button_supported(button, is_terminal, deferred) {
+                continue;
+            }
             match button {
                 TerminalTitleButton::Zoom => {
                     let owner = owner.clone();
@@ -1082,6 +1112,9 @@ impl Render for DockPanePanel {
                 let key_owner = owner.clone();
                 let key_tab_id = tab_id.clone();
                 let key_pane_id = pane_id.clone();
+                let title = title.clone();
+                let remote_available = *remote_available;
+                let menu_actions = PaneMenuActions::new(self, cx);
                 v_flex()
                     .id(SharedString::from(format!(
                         "dock-pane-restore-{}",
@@ -1109,9 +1142,12 @@ impl Render for DockPanePanel {
                             app.dock_pane_activate(&tab_id, &pane_id, window, cx);
                         });
                     })
-                    .child(Label::new(title.clone()).text_sm())
+                    .context_menu(move |menu, window, cx| {
+                        menu_actions.populate(menu, true, window, cx)
+                    })
+                    .child(Label::new(title).text_sm())
                     .child(
-                        Label::new(deferred_action_text(*remote_available))
+                        Label::new(deferred_action_text(remote_available))
                             .text_xs()
                             .text_color(cx.theme().muted_foreground),
                     )
@@ -2143,6 +2179,29 @@ mod tests {
         assert!(is_deferred_activation_key("space"));
         assert!(!is_deferred_activation_key("escape"));
         assert!(!is_deferred_activation_key("a"));
+    }
+
+    #[test]
+    fn deferred_placeholder_keeps_terminal_pane_chrome() {
+        let deferred = PaneDockContent::DeferredTerminal {
+            title: "Build shell".into(),
+            remote_available: true,
+        };
+        assert!(deferred.has_title_bar());
+        assert!(deferred.is_deferred_terminal());
+    }
+
+    #[test]
+    fn deferred_placeholder_title_buttons_keep_close_without_connecting() {
+        assert!(title_button_supported(TerminalTitleButton::Close, false, true));
+        assert!(title_button_supported(TerminalTitleButton::Zoom, false, true));
+        assert!(!title_button_supported(TerminalTitleButton::SplitRight, false, true));
+        assert!(!title_button_supported(TerminalTitleButton::SplitDown, false, true));
+        assert!(!title_button_supported(TerminalTitleButton::LineTimestamps, false, true));
+        assert!(!title_button_supported(TerminalTitleButton::OpenWorkspace, false, true));
+        // Live terminals keep every configured action.
+        assert!(title_button_supported(TerminalTitleButton::SplitRight, true, false));
+        assert!(title_button_supported(TerminalTitleButton::LineTimestamps, true, false));
     }
 
     #[test]

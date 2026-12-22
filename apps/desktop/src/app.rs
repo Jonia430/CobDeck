@@ -34,7 +34,7 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     command::{Command, CommandGroup, CommandItem, CommandState},
     dialog::DialogFooter,
-    empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
+    empty::{Empty, EmptyContent, EmptyHeader, EmptyTitle},
     group_box::{GroupBox, GroupBoxVariants as _},
     h_flex,
     input::{
@@ -13896,6 +13896,19 @@ impl DeckApp {
                     self.prompt_error(tr("名称不能为空"));
                     return;
                 }
+                let deferred_renamed = self
+                    .current_space_mut()
+                    .and_then(|space| space.deferred_remote_terminals.get_mut(&pane_id))
+                    .is_some_and(|record| {
+                        record.title = raw.to_string();
+                        true
+                    });
+                if deferred_renamed {
+                    self.persist_layouts(cx);
+                    self.close_prompt(window, cx);
+                    cx.notify();
+                    return;
+                }
                 let terminal = self
                     .current_space()
                     .and_then(|space| space.panes.get(&pane_id))
@@ -21101,6 +21114,8 @@ impl DeckApp {
             .child(
                 TabBar::new("v1-main-tabs")
                     .folder()
+                    // Keep the strip height when the workspace has no tabs.
+                    .min_h(px(TAB_STRIP_HEIGHT))
                     .selected_index(active_index)
                     .on_click(cx.listener(|this, index: &usize, window, cx| {
                         this.select_tab(*index, window, cx);
@@ -21154,11 +21169,18 @@ impl DeckApp {
             return Empty::new()
                 .size_full()
                 .header(
-                    EmptyHeader::new()
-                        .title(EmptyTitle::new().child(tr("这个工作区还没有标签页")))
-                        .description(
-                            EmptyDescription::new().child(tr("按 Ctrl+Shift+T 打开一个新的终端")),
-                        ),
+                    EmptyHeader::new().title(EmptyTitle::new().child(tr("这个工作区还没有标签页"))),
+                )
+                .content(
+                    EmptyContent::new().child(
+                        Button::new("v1-empty-new-tab")
+                            .primary()
+                            .icon(IconName::Plus)
+                            .label(tr("新建终端"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_tab(window, cx);
+                            })),
+                    ),
                 )
                 .into_any_element();
         }
@@ -21354,7 +21376,14 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.activate_pane(tab_id, pane_id, window, cx);
+        // Renaming a deferred placeholder must not activate it, because
+        // activation restores the remote terminal and starts a connection.
+        let deferred = self
+            .current_space()
+            .is_some_and(|space| space.deferred_remote_terminals.contains_key(pane_id));
+        if !deferred {
+            self.activate_pane(tab_id, pane_id, window, cx);
+        }
         self.begin_rename_pane(pane_id, title, window, cx);
     }
 
