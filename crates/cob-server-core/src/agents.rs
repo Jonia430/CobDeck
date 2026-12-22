@@ -1,0 +1,888 @@
+//! Authoritative per-session agent state host.
+//!
+//! [`AgentHost`] normalizes the existing session metadata into one
+//! [`AgentSnapshot`] per hosted session: mapped status, identified agent (if
+//! any), title/task/cwd/exit code, a per-session monotonic `seq` and the pending
+//! interactive prompt queue. It does not keep a second status tracker or a
+//! terminal: every update is derived from the session handle's
+//! `SessionMeta`/`current_dir()` through [`cob_agent::SessionStatus`].
+//!
+//! # Lifecycle
+//!
+//! `SessionHost` registers a session when it is created, calls
+//! [`AgentHost::sync_session`] when the session actor reports metadata changes
+//! or exits, and calls [`AgentHost::remove_session`] when the session closes.
+//! Every snapshot change bumps the session's `seq` and is published to live
+//! [`AgentStream`]s as an [`AgentChangedEnvelope`]; [`AgentHost::snapshot`]
+//! always returns the complete current state so a reconnecting client can
+//! resync without replaying the stream.
+//!
+//! # Pending interactions
+//!
+//! M3 later waves feed structured pending interaction records parsed from
+//! OSC 7501 into [`AgentHost::report_pending`] and retract them with
+//! [`AgentHost::clear_pending`]. `agent.respond` resolves an entry with
+//! [`AgentHost::resolve_pending`] and writes the reply through
+//! `SessionHost::input`; an unknown or repeated id resolves nothing and writes
+//! no input.
+//!
+//! # Persistence
+//!
+//! With a state directory ([`AgentHost::with_state_dir`]) every snapshot,
+//! including its pending queue, is atomically written to
+//! `<state_dir>/<session_id>.json` and removed when the session closes. Stale
+//! files from a previous process are never read back as live sessions: the
+//! server does not promise to restore running agents across a restart.
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+
+use cob_agent::{AgentRef, SessionMeta, SessionStatus};
+use cob_persist::write_atomic;
+use cob_server_protocol::{
+    AgentChangedEnvelope, AgentIdentity, AgentListResult, AgentSnapshot, AgentStatusDto, ErrorCode,
+    PendingInteraction, ProtocolError,
+};
+use cob_session::SessionId;
+use log::warn;
+
+/// Maximum number of agent snapshot pushes queued for one connection before
+/// older pushes are dropped and the connection is told the session lagged.
+pub const AGENT_PUSH_QUEUE_LIMIT: usize = 256;
+
+/// Failure while addressing or resolving agent state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentHostError {
+    /// No live snapshot exists for this session id.
+    NotFound(SessionId),
+    /// The session exists but has no pending interaction with this id.
+    InteractionNotFound {
+        session_id: SessionId,
+        interaction_id: String,
+    },
+}
+
+impl fmt::Display for AgentHostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "session not found: {id}"),
+            Self::InteractionNotFound {
+                session_id,
+                interaction_id,
+            } => write!(
+                f,
+                "interaction not found: {interaction_id} (session {session_id})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AgentHostError {}
+
+impl From<AgentHostError> for ProtocolError {
+    fn from(error: AgentHostError) -> Self {
+        match error {
+            AgentHostError::NotFound(id) => {
+                ProtocolError::new(ErrorCode::NotFound, format!("session not found: {id}"))
+            }
+            AgentHostError::InteractionNotFound {
+                session_id,
+                interaction_id,
+            } => ProtocolError::new(
+                ErrorCode::NotFound,
+                format!("interaction not found: {interaction_id} (session {session_id})"),
+            ),
+        }
+    }
+}
+
+/// Result of draining one connection's live agent push stream.
+#[derive(Debug, Default)]
+pub struct AgentPushDrain {
+    /// Queued snapshot changes in publication order.
+    pub pushes: Vec<AgentChangedEnvelope>,
+    /// Session ids whose queued pushes were dropped because the stream filled;
+    /// consumers resync those sessions from `agent.snapshot`.
+    pub lagged: Vec<String>,
+}
+
+/// Live agent push stream for one connection.
+pub struct AgentStream {
+    state: Arc<Mutex<AgentStreamState>>,
+}
+
+impl AgentStream {
+    /// Remove and return queued snapshot changes plus sessions that lost pushes.
+    pub fn drain(&self) -> AgentPushDrain {
+        let mut state = lock_unpoisoned(&self.state);
+        let pushes = state.queue.drain(..).collect();
+        let lagged = std::mem::take(&mut state.dropped).into_iter().collect();
+        AgentPushDrain { pushes, lagged }
+    }
+}
+
+#[derive(Default)]
+struct AgentStreamState {
+    queue: VecDeque<AgentChangedEnvelope>,
+    dropped: BTreeSet<String>,
+}
+
+impl AgentStreamState {
+    fn push(&mut self, envelope: AgentChangedEnvelope, limit: usize) {
+        if self.queue.len() >= limit.max(1) {
+            if let Some(dropped) = self.queue.pop_front() {
+                self.dropped.insert(dropped.session_id);
+            }
+        }
+        self.queue.push_back(envelope);
+    }
+}
+
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct AgentSubscriber {
+    state: Weak<Mutex<AgentStreamState>>,
+    wake: Option<WakeCallback>,
+}
+
+struct AgentBroadcast {
+    subscribers: Mutex<Vec<AgentSubscriber>>,
+    queue_limit: usize,
+}
+
+impl AgentBroadcast {
+    fn new(queue_limit: usize) -> Self {
+        Self {
+            subscribers: Mutex::new(Vec::new()),
+            queue_limit,
+        }
+    }
+
+    fn subscribe(&self, wake: Option<WakeCallback>) -> AgentStream {
+        let state = Arc::new(Mutex::new(AgentStreamState::default()));
+        let mut subscribers = lock_unpoisoned(&self.subscribers);
+        subscribers.retain(|subscriber| subscriber.state.strong_count() > 0);
+        subscribers.push(AgentSubscriber {
+            state: Arc::downgrade(&state),
+            wake,
+        });
+        AgentStream { state }
+    }
+
+    fn publish(&self, envelope: AgentChangedEnvelope) {
+        let mut subscribers = lock_unpoisoned(&self.subscribers);
+        subscribers.retain(|subscriber| {
+            let Some(state) = subscriber.state.upgrade() else {
+                return false;
+            };
+            lock_unpoisoned(&state).push(envelope.clone(), self.queue_limit);
+            if let Some(wake) = &subscriber.wake {
+                wake();
+            }
+            true
+        });
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn status_dto(status: SessionStatus) -> AgentStatusDto {
+    match status {
+        SessionStatus::Starting => AgentStatusDto::Starting,
+        SessionStatus::Unknown => AgentStatusDto::Unknown,
+        SessionStatus::Working => AgentStatusDto::Working,
+        SessionStatus::Thinking => AgentStatusDto::Thinking,
+        SessionStatus::Waiting => AgentStatusDto::Waiting,
+        SessionStatus::Blocked => AgentStatusDto::Blocked,
+        SessionStatus::Idle => AgentStatusDto::Idle,
+        SessionStatus::Exited => AgentStatusDto::Exited,
+        SessionStatus::Error => AgentStatusDto::Error,
+    }
+}
+
+fn identity_from(agent: &AgentRef) -> AgentIdentity {
+    AgentIdentity {
+        id: agent.id.clone(),
+        name: Some(agent.name.clone()),
+        version: agent.version.clone(),
+    }
+}
+
+/// Normalize `SessionMeta` plus the live cwd into one snapshot. `agent` is
+/// `None` for an unknown or non-agent session, keeping the terminal
+/// projection while still exposing the status from the session metadata.
+fn snapshot_from_meta(
+    session_id: SessionId,
+    seq: u64,
+    meta: &SessionMeta,
+    cwd: Option<String>,
+    pending: Vec<PendingInteraction>,
+) -> AgentSnapshot {
+    AgentSnapshot {
+        session_id: session_id.to_string(),
+        seq,
+        status: status_dto(meta.status),
+        agent: meta.agent.as_ref().map(identity_from),
+        title: meta.title.clone().or_else(|| Some(meta.name.clone())),
+        task: meta.task.clone(),
+        cwd,
+        exit_code: meta.exit_code,
+        running: meta.exit_code.is_none() && meta.ended_ms.is_none(),
+        pending,
+    }
+}
+
+fn snapshot_path(dir: &Path, session_id: SessionId) -> PathBuf {
+    dir.join(format!("{session_id}.json"))
+}
+
+/// Authoritative agent-state registry shared by every connection thread.
+pub struct AgentHost {
+    sessions: Mutex<HashMap<SessionId, AgentSnapshot>>,
+    broadcast: Arc<AgentBroadcast>,
+    state_dir: Option<PathBuf>,
+}
+
+impl AgentHost {
+    /// Create an in-memory host with no disk persistence (`Core::new()` keeps
+    /// this default; tests and callers opt into disk with
+    /// [`Self::with_state_dir`]).
+    pub fn new() -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            broadcast: Arc::new(AgentBroadcast::new(AGENT_PUSH_QUEUE_LIMIT)),
+            state_dir: None,
+        }
+    }
+
+    /// Persist every snapshot to `<dir>/<session_id>.json` atomically and
+    /// delete the file when the session closes. Existing files are never read
+    /// on startup: they are stale records from a previous process and are
+    /// overwritten or removed as new sessions are registered and closed.
+    pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(dir.into());
+        self
+    }
+
+    /// Override the number of agent pushes queued per connection before older
+    /// pushes are dropped. A limit of `0` keeps [`AGENT_PUSH_QUEUE_LIMIT`].
+    pub fn with_push_queue_limit(mut self, limit: usize) -> Self {
+        self.broadcast = Arc::new(AgentBroadcast::new(if limit == 0 {
+            AGENT_PUSH_QUEUE_LIMIT
+        } else {
+            limit
+        }));
+        self
+    }
+
+    /// Register a newly created session with its initial snapshot (`seq = 1`)
+    /// and publish it. Re-registering the same id starts over.
+    pub fn register_session(&self, session_id: SessionId, meta: &SessionMeta, cwd: Option<String>) {
+        let snapshot = snapshot_from_meta(session_id, 1, meta, cwd, Vec::new());
+        let mut sessions = lock_unpoisoned(&self.sessions);
+        sessions.insert(session_id, snapshot.clone());
+        self.persist(session_id, &snapshot);
+        self.publish(&snapshot);
+    }
+
+    /// Fold one metadata update into the session snapshot. Unchanged state is
+    /// a no-op; any change of status, title, task, agent, exit code, cwd or
+    /// pending state advances `seq`, persists and publishes. Unknown sessions
+    /// (for example a late monitor event after close) are ignored.
+    pub fn sync_session(&self, session_id: SessionId, meta: &SessionMeta, cwd: Option<String>) {
+        let mut sessions = lock_unpoisoned(&self.sessions);
+        let Some(existing) = sessions.get(&session_id) else {
+            return;
+        };
+        let mut next = snapshot_from_meta(
+            session_id,
+            existing.seq,
+            meta,
+            cwd,
+            existing.pending.clone(),
+        );
+        if next == *existing {
+            return;
+        }
+        next.seq = existing.seq + 1;
+        sessions.insert(session_id, next.clone());
+        self.persist(session_id, &next);
+        self.publish(&next);
+    }
+
+    /// Drop a closed session's state and persisted file.
+    pub fn remove_session(&self, session_id: SessionId) {
+        let removed = lock_unpoisoned(&self.sessions).remove(&session_id);
+        if removed.is_some() {
+            self.remove_persisted(session_id);
+        }
+    }
+
+    /// Every live session snapshot in ascending session id order.
+    pub fn list(&self) -> AgentListResult {
+        let mut entries: Vec<(SessionId, AgentSnapshot)> = lock_unpoisoned(&self.sessions)
+            .iter()
+            .map(|(id, snapshot)| (*id, snapshot.clone()))
+            .collect();
+        entries.sort_unstable_by_key(|(id, _)| *id);
+        AgentListResult {
+            agents: entries.into_iter().map(|(_, snapshot)| snapshot).collect(),
+        }
+    }
+
+    /// Complete current snapshot of one session, including its pending queue.
+    pub fn snapshot(&self, session_id: SessionId) -> Result<AgentSnapshot, AgentHostError> {
+        lock_unpoisoned(&self.sessions)
+            .get(&session_id)
+            .cloned()
+            .ok_or(AgentHostError::NotFound(session_id))
+    }
+
+    /// Report one pending interaction. M3 later waves call this from the
+    /// structured OSC 7501 pending-interaction parser. A new id is appended in
+    /// creation order with `created_seq` set to the new snapshot sequence; a
+    /// repeated id keeps its queue position and only updates changed fields.
+    pub fn report_pending(
+        &self,
+        session_id: SessionId,
+        interaction_id: impl Into<String>,
+        kind: impl Into<String>,
+        prompt: impl Into<String>,
+    ) -> Result<AgentSnapshot, AgentHostError> {
+        let interaction_id = interaction_id.into();
+        let kind = kind.into();
+        let prompt = prompt.into();
+        let mut sessions = lock_unpoisoned(&self.sessions);
+        let snapshot = sessions
+            .get_mut(&session_id)
+            .ok_or(AgentHostError::NotFound(session_id))?;
+        if let Some(existing) = snapshot
+            .pending
+            .iter_mut()
+            .find(|pending| pending.id == interaction_id)
+        {
+            if existing.kind == kind && existing.prompt == prompt {
+                return Ok(snapshot.clone());
+            }
+            existing.kind = kind;
+            existing.prompt = prompt;
+        } else {
+            let created_seq = snapshot.seq + 1;
+            snapshot.pending.push(PendingInteraction {
+                id: interaction_id,
+                kind,
+                prompt,
+                created_seq,
+            });
+        }
+        snapshot.seq += 1;
+        let next = snapshot.clone();
+        self.persist(session_id, &next);
+        self.publish(&next);
+        Ok(next)
+    }
+
+    /// Resolve one pending interaction for `agent.respond`: removes it,
+    /// advances `seq`, persists and publishes. The caller writes the reply
+    /// through `SessionHost::input` only after this succeeds. Unknown ids and
+    /// already resolved ids return
+    /// [`AgentHostError::InteractionNotFound`] without changing state.
+    pub fn resolve_pending(
+        &self,
+        session_id: SessionId,
+        interaction_id: &str,
+    ) -> Result<AgentSnapshot, AgentHostError> {
+        self.remove_pending(session_id, interaction_id)
+    }
+
+    /// Retract one pending interaction without replying, for example when the
+    /// prompt disappeared from the terminal. M3 later waves call this alongside
+    /// [`Self::report_pending`] when structured parsing sees the prompt close.
+    pub fn clear_pending(
+        &self,
+        session_id: SessionId,
+        interaction_id: &str,
+    ) -> Result<AgentSnapshot, AgentHostError> {
+        self.remove_pending(session_id, interaction_id)
+    }
+
+    fn remove_pending(
+        &self,
+        session_id: SessionId,
+        interaction_id: &str,
+    ) -> Result<AgentSnapshot, AgentHostError> {
+        let mut sessions = lock_unpoisoned(&self.sessions);
+        let snapshot = sessions
+            .get_mut(&session_id)
+            .ok_or(AgentHostError::NotFound(session_id))?;
+        let Some(index) = snapshot
+            .pending
+            .iter()
+            .position(|pending| pending.id == interaction_id)
+        else {
+            return Err(AgentHostError::InteractionNotFound {
+                session_id,
+                interaction_id: interaction_id.to_string(),
+            });
+        };
+        snapshot.pending.remove(index);
+        snapshot.seq += 1;
+        let next = snapshot.clone();
+        self.persist(session_id, &next);
+        self.publish(&next);
+        Ok(next)
+    }
+
+    /// Independent live push stream for one connection.
+    pub fn agent_stream(&self) -> AgentStream {
+        self.broadcast.subscribe(None)
+    }
+
+    /// Like [`Self::agent_stream`], and also invokes `wake` after pushes are
+    /// queued so a transport loop blocked on input can poll promptly.
+    pub fn agent_stream_with_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) -> AgentStream {
+        self.broadcast.subscribe(Some(wake))
+    }
+
+    fn publish(&self, snapshot: &AgentSnapshot) {
+        let envelope = AgentChangedEnvelope {
+            session_id: snapshot.session_id.clone(),
+            seq: snapshot.seq,
+            snapshot: snapshot.clone(),
+        };
+        self.broadcast.publish(envelope);
+    }
+
+    fn persist(&self, session_id: SessionId, snapshot: &AgentSnapshot) {
+        let Some(dir) = &self.state_dir else {
+            return;
+        };
+        let path = snapshot_path(dir, session_id);
+        let bytes = match serde_json::to_vec(snapshot) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                warn!("failed to encode agent snapshot for session {session_id}: {error}");
+                return;
+            }
+        };
+        if let Err(error) = write_atomic(&path, &bytes) {
+            warn!(
+                "failed to persist agent snapshot for session {session_id} at {}: {error}",
+                path.display()
+            );
+        }
+    }
+
+    fn remove_persisted(&self, session_id: SessionId) {
+        let Some(dir) = &self.state_dir else {
+            return;
+        };
+        let path = snapshot_path(dir, session_id);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => warn!(
+                "failed to remove agent snapshot for session {session_id} at {}: {error}",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl Default for AgentHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(name: &str, status: SessionStatus) -> SessionMeta {
+        SessionMeta {
+            name: name.to_string(),
+            title: None,
+            task: None,
+            status,
+            started_at: std::time::Instant::now(),
+            status_since_ms: 0,
+            last_output_ms: None,
+            last_input_ms: None,
+            bytes_out: 0,
+            activity: [0; cob_agent::ACTIVITY_BUCKETS],
+            exit_code: None,
+            ended_ms: None,
+            agent: None,
+            agent_source: None,
+            finished_unread: false,
+            diagnostics: cob_agent::AgentDiagnostics::default(),
+        }
+    }
+
+    fn claude_agent() -> AgentRef {
+        AgentRef::new("claude", "Claude Code", "claude", "#d97757")
+            .with_version(Some("2.1.0".into()))
+    }
+
+    #[test]
+    fn agent_host_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<AgentHost>();
+    }
+
+    #[test]
+    fn unknown_or_non_agent_session_keeps_terminal_projection() {
+        let host = AgentHost::new();
+        let mut state = meta("bash", SessionStatus::Idle);
+        state.title = Some("bash".into());
+        host.register_session(5, &state, Some("/srv".into()));
+
+        let snapshot = host.snapshot(5).unwrap();
+        assert_eq!(snapshot.session_id, "5");
+        assert_eq!(snapshot.seq, 1);
+        assert_eq!(snapshot.status, AgentStatusDto::Idle);
+        assert_eq!(snapshot.agent, None);
+        assert_eq!(snapshot.title.as_deref(), Some("bash"));
+        assert_eq!(snapshot.cwd.as_deref(), Some("/srv"));
+        assert!(snapshot.running);
+        assert!(snapshot.pending.is_empty());
+
+        // Status still follows the session metadata even without an agent.
+        let mut working = state.clone();
+        working.status = SessionStatus::Working;
+        host.sync_session(5, &working, Some("/srv".into()));
+        assert_eq!(host.snapshot(5).unwrap().status, AgentStatusDto::Working);
+        assert_eq!(host.snapshot(5).unwrap().agent, None);
+
+        assert_eq!(host.snapshot(99), Err(AgentHostError::NotFound(99)));
+        assert_eq!(
+            host.report_pending(99, "p-1", "permission", "Allow?"),
+            Err(AgentHostError::NotFound(99))
+        );
+    }
+
+    #[test]
+    fn agent_identity_and_metadata_map_into_snapshot() {
+        let host = AgentHost::new();
+        let mut state = meta("claude", SessionStatus::Working);
+        state.title = Some("fix tests".into());
+        state.task = Some("run cargo test".into());
+        state.agent = Some(claude_agent());
+        host.register_session(3, &state, Some("/srv/app".into()));
+
+        let snapshot = host.snapshot(3).unwrap();
+        assert_eq!(snapshot.status, AgentStatusDto::Working);
+        assert_eq!(
+            snapshot.agent,
+            Some(AgentIdentity {
+                id: "claude".into(),
+                name: Some("Claude Code".into()),
+                version: Some("2.1.0".into()),
+            })
+        );
+        assert_eq!(snapshot.title.as_deref(), Some("fix tests"));
+        assert_eq!(snapshot.task.as_deref(), Some("run cargo test"));
+
+        // Exiting flips running and records the exit code.
+        let mut exited = state;
+        exited.status = SessionStatus::Exited;
+        exited.exit_code = Some(7);
+        exited.ended_ms = Some(100);
+        host.sync_session(3, &exited, Some("/srv/app".into()));
+        let snapshot = host.snapshot(3).unwrap();
+        assert_eq!(snapshot.status, AgentStatusDto::Exited);
+        assert_eq!(snapshot.exit_code, Some(7));
+        assert!(!snapshot.running);
+    }
+
+    #[test]
+    fn metadata_changes_advance_seq_monotonically_and_publish_reasons() {
+        let host = AgentHost::new();
+        let stream = host.agent_stream();
+        let mut state = meta("claude", SessionStatus::Starting);
+        state.agent = Some(claude_agent());
+        host.register_session(1, &state, None);
+        let first = stream.drain();
+        assert_eq!(first.pushes.len(), 1);
+        assert_eq!(first.pushes[0].seq, 1);
+        assert_eq!(first.pushes[0].session_id, "1");
+        assert_eq!(first.pushes[0].snapshot.seq, 1);
+
+        // Unchanged metadata is a no-op: no seq bump and no push.
+        host.sync_session(1, &state, None);
+        assert_eq!(host.snapshot(1).unwrap().seq, 1);
+        assert!(stream.drain().pushes.is_empty());
+
+        let mut changes = 0;
+        let mut apply = |label: &str, change: &dyn Fn(&mut SessionMeta), cwd: Option<&str>| {
+            change(&mut state);
+            host.sync_session(1, &state, cwd.map(str::to_string));
+            changes += 1;
+            let snapshot = host.snapshot(1).unwrap();
+            assert_eq!(snapshot.seq, 1 + changes, "{label}");
+            let drain = stream.drain();
+            assert_eq!(drain.pushes.len(), 1, "{label}");
+            assert_eq!(drain.pushes[0].seq, snapshot.seq, "{label}");
+            assert_eq!(drain.pushes[0].snapshot, snapshot, "{label}");
+        };
+
+        apply("status", &|m| m.status = SessionStatus::Working, None);
+        apply("thinking", &|m| m.status = SessionStatus::Thinking, None);
+        apply("title", &|m| m.title = Some("t".into()), None);
+        apply("task", &|m| m.task = Some("task".into()), None);
+        apply(
+            "agent",
+            &|m| m.agent = Some(AgentRef::new("codex", "Codex", "codex", "#000")),
+            None,
+        );
+        apply("cwd", &|_| {}, Some("/tmp"));
+        apply(
+            "exit",
+            &|m| {
+                m.status = SessionStatus::Exited;
+                m.exit_code = Some(0);
+                m.ended_ms = Some(50);
+            },
+            Some("/tmp"),
+        );
+
+        let seqs: Vec<u64> = {
+            host.sync_session(1, &state, Some("/tmp".into()));
+            assert_eq!(host.snapshot(1).unwrap().seq, 1 + changes);
+            // Pending changes also advance the same monotonic sequence.
+            let s1 = host
+                .report_pending(1, "p-1", "permission", "Allow?")
+                .unwrap();
+            let s2 = host.report_pending(1, "p-2", "question", "Which?").unwrap();
+            let s3 = host.resolve_pending(1, "p-1").unwrap();
+            vec![s1.seq, s2.seq, s3.seq]
+        };
+        assert_eq!(seqs, vec![9, 10, 11]);
+        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn pending_interactions_keep_creation_order_and_respond_resolution() {
+        let host = AgentHost::new();
+        let stream = host.agent_stream();
+        host.register_session(2, &meta("claude", SessionStatus::Blocked), None);
+        stream.drain();
+
+        let first = host
+            .report_pending(2, "p-1", "permission", "Allow edit?")
+            .unwrap();
+        assert_eq!(first.seq, 2);
+        assert_eq!(first.pending.len(), 1);
+        assert_eq!(
+            first.pending[0],
+            PendingInteraction {
+                id: "p-1".into(),
+                kind: "permission".into(),
+                prompt: "Allow edit?".into(),
+                created_seq: 2,
+            }
+        );
+
+        let second = host
+            .report_pending(2, "p-2", "question", "Continue?")
+            .unwrap();
+        assert_eq!(second.seq, 3);
+        let ids: Vec<&str> = second.pending.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["p-1", "p-2"]);
+        assert_eq!(second.pending[1].created_seq, 3);
+        let pushed = stream.drain();
+        assert_eq!(
+            pushed
+                .pushes
+                .iter()
+                .map(|push| push.seq)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+
+        // Re-reporting the same id with identical fields is idempotent and
+        // keeps the queue position; changed fields update in place.
+        let same = host
+            .report_pending(2, "p-1", "permission", "Allow edit?")
+            .unwrap();
+        assert_eq!(same.seq, 3);
+        assert!(stream.drain().pushes.is_empty());
+        let updated = host
+            .report_pending(2, "p-1", "permission", "Allow edits?")
+            .unwrap();
+        assert_eq!(updated.seq, 4);
+        assert_eq!(updated.pending[0].prompt, "Allow edits?");
+        assert_eq!(updated.pending[0].created_seq, 2);
+        assert_eq!(updated.pending[1].id, "p-2");
+
+        let pushes = stream.drain();
+        assert_eq!(pushes.pushes.last().unwrap().seq, 4);
+        assert_eq!(pushes.pushes.last().unwrap().snapshot, updated);
+
+        // Resolving removes only that entry and advances seq.
+        let resolved = host.resolve_pending(2, "p-1").unwrap();
+        assert_eq!(resolved.seq, 5);
+        let ids: Vec<&str> = resolved.pending.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["p-2"]);
+        assert_eq!(stream.drain().pushes.last().unwrap().seq, 5);
+
+        // Repeated and unknown ids fail without mutating state.
+        assert_eq!(
+            host.resolve_pending(2, "p-1"),
+            Err(AgentHostError::InteractionNotFound {
+                session_id: 2,
+                interaction_id: "p-1".into(),
+            })
+        );
+        assert_eq!(host.snapshot(2).unwrap(), resolved);
+        assert!(stream.drain().pushes.is_empty());
+        assert_eq!(
+            host.clear_pending(2, "missing").unwrap_err(),
+            AgentHostError::InteractionNotFound {
+                session_id: 2,
+                interaction_id: "missing".into(),
+            }
+        );
+        let cleared = host.clear_pending(2, "p-2").unwrap();
+        assert!(cleared.pending.is_empty());
+        assert_eq!(cleared.seq, 6);
+    }
+
+    #[test]
+    fn list_orders_sessions_by_id_and_remove_cleans_state() {
+        let host = AgentHost::new();
+        host.register_session(10, &meta("ten", SessionStatus::Idle), None);
+        host.register_session(2, &meta("two", SessionStatus::Idle), None);
+        let listed = host.list();
+        let ids: Vec<&str> = listed
+            .agents
+            .iter()
+            .map(|snapshot| snapshot.session_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["2", "10"]);
+
+        host.remove_session(2);
+        assert_eq!(host.snapshot(2), Err(AgentHostError::NotFound(2)));
+        let listed = host.list();
+        let ids: Vec<&str> = listed
+            .agents
+            .iter()
+            .map(|snapshot| snapshot.session_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["10"]);
+
+        // A late monitor update after removal never resurrects the session.
+        host.sync_session(2, &meta("two", SessionStatus::Working), None);
+        assert_eq!(host.snapshot(2), Err(AgentHostError::NotFound(2)));
+    }
+
+    #[test]
+    fn state_dir_persists_atomically_updates_and_removes_but_never_revives() {
+        let temp = tempfile::tempdir().unwrap();
+        let agents_dir = temp.path().join("state").join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+
+        // A file left by a previous process does not become a live session.
+        let stale = AgentSnapshot {
+            session_id: "42".into(),
+            seq: 9,
+            status: AgentStatusDto::Idle,
+            agent: None,
+            title: Some("stale".into()),
+            task: None,
+            cwd: None,
+            exit_code: None,
+            running: true,
+            pending: Vec::new(),
+        };
+        write_atomic(
+            &agents_dir.join("42.json"),
+            &serde_json::to_vec(&stale).unwrap(),
+        )
+        .unwrap();
+
+        let host = AgentHost::new().with_state_dir(&agents_dir);
+        assert!(host.list().agents.is_empty());
+        assert_eq!(host.snapshot(42), Err(AgentHostError::NotFound(42)));
+
+        host.register_session(42, &meta("claude", SessionStatus::Working), None);
+        let path = agents_dir.join("42.json");
+        let written: AgentSnapshot =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written, host.snapshot(42).unwrap());
+        assert_eq!(written.seq, 1);
+
+        let pending = host
+            .report_pending(42, "p-1", "permission", "Allow?")
+            .unwrap();
+        let written: AgentSnapshot =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written, pending);
+        assert_eq!(written.pending.len(), 1);
+
+        // No temporary files remain after atomic writes.
+        let leftovers: Vec<_> = std::fs::read_dir(&agents_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+
+        host.remove_session(42);
+        assert!(!path.exists());
+        assert!(host.list().agents.is_empty());
+    }
+
+    #[test]
+    fn push_stream_reports_lagged_sessions_when_the_queue_overflows() {
+        let host = AgentHost::new().with_push_queue_limit(2);
+        let stream = host.agent_stream();
+        let mut state = meta("claude", SessionStatus::Starting);
+        host.register_session(1, &state, None);
+        for status in [
+            SessionStatus::Working,
+            SessionStatus::Thinking,
+            SessionStatus::Waiting,
+        ] {
+            state.status = status;
+            host.sync_session(1, &state, None);
+        }
+        // Sequence 1..=4 published with a limit of 2: 1 and 2 were dropped.
+        let drain = stream.drain();
+        let seqs: Vec<u64> = drain.pushes.iter().map(|push| push.seq).collect();
+        assert_eq!(seqs, vec![3, 4]);
+        assert_eq!(drain.lagged, vec!["1".to_string()]);
+        assert_eq!(
+            drain.pushes.last().unwrap().snapshot.status,
+            AgentStatusDto::Waiting
+        );
+        let drain = stream.drain();
+        assert!(drain.pushes.is_empty());
+        assert!(drain.lagged.is_empty());
+    }
+
+    #[test]
+    fn wake_callback_fires_for_each_published_push() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let host = AgentHost::new();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        let stream = host.agent_stream_with_wake(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        host.register_session(1, &meta("s", SessionStatus::Idle), None);
+        let _ = stream.drain();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+}

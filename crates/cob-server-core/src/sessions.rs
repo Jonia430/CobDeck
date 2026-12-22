@@ -26,14 +26,17 @@ use std::time::{Duration, Instant};
 
 use async_channel::Receiver as AsyncReceiver;
 use cob_server_protocol::{
-    ErrorCode, ProtocolError, SessionAttachMode, SessionAttachParams, SessionAttachResult,
-    SessionCreateParams, SessionCreateResult, SessionEventDto, SessionEventEnvelope, SessionInfo,
-    SessionInput, SessionListResult, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA,
-    TOPIC_TERMINAL_SNAPSHOT, TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta,
-    TerminalPalette, TerminalSnapshotEnvelope, TerminalSnapshotResult, decode_input_bytes,
+    AgentSnapshot, ErrorCode, ProtocolError, SessionAttachMode, SessionAttachParams,
+    SessionAttachResult, SessionCreateParams, SessionCreateResult, SessionEventDto,
+    SessionEventEnvelope, SessionInfo, SessionInput, SessionListResult, TOPIC_SESSION_EVENT,
+    TOPIC_TERMINAL_DELTA, TOPIC_TERMINAL_SNAPSHOT, TerminalDeltaEnvelope, TerminalFrame,
+    TerminalFrameDelta, TerminalPalette, TerminalSnapshotEnvelope, TerminalSnapshotResult,
+    decode_input_bytes,
 };
 use cob_session::{SessionConfig, SessionEvent, SessionHandle, SessionId, spawn_local};
 use cob_term_core::{Frame, FrameDelta};
+
+use crate::agents::AgentHost;
 
 /// Maximum number of terminal deltas retained per session for `session.attach`
 /// resume. Older deltas are dropped; a client whose acknowledged sequence is
@@ -387,6 +390,8 @@ impl SessionAuthority {
 struct HostedSession {
     handle: Arc<SessionHandle>,
     broadcast: Arc<SessionBroadcast>,
+    /// Authoritative agent-state host notified on metadata and exit changes.
+    agents: Arc<AgentHost>,
     retention_limit: usize,
     state: Mutex<SessionAuthority>,
     frame_ready: Condvar,
@@ -494,6 +499,7 @@ impl HostedSession {
                 // Ensure the final frame published before the exit is queued
                 // ahead of the exit notification.
                 self.drain_frames();
+                self.sync_agent_snapshot();
                 self.broadcast_event(SessionEventDto::Exited { code });
             }
             SessionEvent::Error(message) => {
@@ -510,18 +516,33 @@ impl HostedSession {
 
     fn broadcast_meta_if_changed(&self) {
         let meta = self.handle.meta();
-        let title = meta
-            .title
-            .clone()
-            .unwrap_or_else(|| self.handle.label().to_string());
         let cwd = self
             .handle
             .current_dir()
             .map(|path| path.display().to_string());
+        // Agent state tracks status/task/agent changes that do not alter the
+        // terminal title or cwd, so sync unconditionally on every meta wake.
+        self.agents.sync_session(self.id(), &meta, cwd.clone());
+        let title = meta
+            .title
+            .clone()
+            .unwrap_or_else(|| self.handle.label().to_string());
         let changed = self.lock_state().update_meta(title.clone(), cwd.clone());
         if changed {
             self.broadcast_event(SessionEventDto::Meta { title, cwd });
         }
+    }
+
+    /// Push the latest session metadata into the agent snapshot. Called on
+    /// exit so the final exit code/running state is recorded even if the meta
+    /// wake raced with the exit notification.
+    fn sync_agent_snapshot(&self) {
+        let meta = self.handle.meta();
+        let cwd = self
+            .handle
+            .current_dir()
+            .map(|path| path.display().to_string());
+        self.agents.sync_session(self.id(), &meta, cwd);
     }
 
     fn broadcast_event(&self, event: SessionEventDto) {
@@ -654,6 +675,38 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Decode and validate one input payload without writing it, so a failed
+/// respond never consumes a pending interaction.
+fn validate_session_input(input: &SessionInput) -> Result<(), ProtocolError> {
+    match input {
+        SessionInput::Bytes { data } | SessionInput::Pointer { data } => {
+            decode_input_bytes(data).map(|_| ())
+        }
+        SessionInput::Text { .. } | SessionInput::Paste { .. } => Ok(()),
+    }
+}
+
+fn write_session_input(
+    hosted: &HostedSession,
+    input: &SessionInput,
+) -> Result<(), SessionHostError> {
+    match input {
+        SessionInput::Bytes { data } => {
+            let bytes = decode_input_bytes(data)
+                .map_err(|error| SessionHostError::InvalidParams(error.message))?;
+            hosted.handle.write(bytes);
+        }
+        SessionInput::Pointer { data } => {
+            let bytes = decode_input_bytes(data)
+                .map_err(|error| SessionHostError::InvalidParams(error.message))?;
+            hosted.handle.write_pointer(bytes);
+        }
+        SessionInput::Text { text } => hosted.handle.write_text(text.clone()),
+        SessionInput::Paste { text } => hosted.handle.paste(text.clone()),
+    }
+    Ok(())
+}
+
 /// Authoritative registry of every local session owned by one server process.
 ///
 /// The host is shared across connection threads. Spawning and terminating a
@@ -661,6 +714,7 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct SessionHost {
     sessions: Mutex<HashMap<SessionId, Arc<HostedSession>>>,
     broadcast: Arc<SessionBroadcast>,
+    agents: Arc<AgentHost>,
     delta_retention_limit: usize,
 }
 
@@ -669,8 +723,21 @@ impl SessionHost {
         Self {
             sessions: Mutex::new(HashMap::new()),
             broadcast: Arc::new(SessionBroadcast::new(SESSION_PUSH_QUEUE_LIMIT)),
+            agents: Arc::new(AgentHost::new()),
             delta_retention_limit: DELTA_RETENTION_LIMIT,
         }
+    }
+
+    /// Configure the directory used for per-session agent snapshots before
+    /// any session is created. `SessionHost::new` keeps agent state in memory.
+    pub fn with_agents_dir(mut self, dir: PathBuf) -> Self {
+        self.agents = Arc::new(AgentHost::new().with_state_dir(dir));
+        self
+    }
+
+    /// The authoritative agent-state host for the sessions in this registry.
+    pub fn agents(&self) -> &AgentHost {
+        &self.agents
     }
 
     /// Override the number of terminal deltas retained per session for
@@ -717,12 +784,17 @@ impl SessionHost {
         let hosted = Arc::new(HostedSession {
             handle: Arc::clone(&handle),
             broadcast: Arc::clone(&self.broadcast),
+            agents: Arc::clone(&self.agents),
             retention_limit: self.delta_retention_limit,
-            state: Mutex::new(SessionAuthority::new(id, cols, rows, title, cwd)),
+            state: Mutex::new(SessionAuthority::new(id, cols, rows, title, cwd.clone())),
             frame_ready: Condvar::new(),
             frame_gate: Mutex::new(()),
         });
+        // Register before the monitors start so a metadata event emitted
+        // while the session spawns is folded into the initial agent snapshot.
+        self.agents.register_session(id, &meta, cwd);
         if let Err(error) = hosted.spawn_monitors(wake) {
+            self.agents.remove_session(id);
             handle.kill();
             return Err(SessionHostError::Spawn(format!(
                 "failed to start session monitors: {error}"
@@ -804,6 +876,7 @@ impl SessionHost {
             let hosted = sessions.remove(&id).ok_or(SessionHostError::NotFound(id))?;
             Arc::clone(&hosted.handle)
         };
+        self.agents.remove_session(id);
         handle.kill();
         Ok(())
     }
@@ -841,21 +914,27 @@ impl SessionHost {
     /// Feed one client input into the session's ordered command queue.
     pub fn input(&self, id: SessionId, input: &SessionInput) -> Result<(), SessionHostError> {
         let hosted = self.hosted(id)?;
-        match input {
-            SessionInput::Bytes { data } => {
-                let bytes = decode_input_bytes(data)
-                    .map_err(|error| SessionHostError::InvalidParams(error.message))?;
-                hosted.handle.write(bytes);
-            }
-            SessionInput::Pointer { data } => {
-                let bytes = decode_input_bytes(data)
-                    .map_err(|error| SessionHostError::InvalidParams(error.message))?;
-                hosted.handle.write_pointer(bytes);
-            }
-            SessionInput::Text { text } => hosted.handle.write_text(text.clone()),
-            SessionInput::Paste { text } => hosted.handle.paste(text.clone()),
-        }
-        Ok(())
+        write_session_input(&hosted, input)
+    }
+
+    /// Resolve one pending agent interaction and feed the reply into the
+    /// session's ordered input queue. An unknown session or interaction id
+    /// returns `NotFound` and writes nothing; malformed input returns
+    /// `InvalidParams` before the pending entry is consumed.
+    pub fn respond_agent(
+        &self,
+        id: SessionId,
+        interaction_id: &str,
+        input: &SessionInput,
+    ) -> Result<AgentSnapshot, ProtocolError> {
+        let hosted = self.hosted(id).map_err(ProtocolError::from)?;
+        validate_session_input(input)?;
+        let snapshot = self
+            .agents
+            .resolve_pending(id, interaction_id)
+            .map_err(ProtocolError::from)?;
+        write_session_input(&hosted, input).map_err(ProtocolError::from)?;
+        Ok(snapshot)
     }
 
     /// Explicitly resize the authoritative terminal grid.
@@ -1459,6 +1538,53 @@ mod tests {
         assert_eq!(snapshot.generation, 1);
         assert!(snapshot.seq >= 1);
         assert!(host.get(id).is_some());
+    }
+
+    #[test]
+    fn session_host_registers_agent_state_and_close_removes_it() {
+        let host = SessionHost::new();
+        let mut cleanup = Cleanup::new(&host);
+        let handle = host.create(long_lived("agent-wire")).expect("spawn");
+        let id = cleanup.track(handle.id());
+
+        let snapshot = host.agents().snapshot(id).expect("agent snapshot");
+        assert_eq!(snapshot.session_id, id.to_string());
+        assert!(snapshot.seq >= 1);
+        assert!(snapshot.agent.is_none());
+        assert!(snapshot.running);
+        assert!(snapshot.pending.is_empty());
+
+        // An unknown interaction resolves nothing and reports not_found.
+        let error = host
+            .respond_agent(id, "missing", &SessionInput::text("x"))
+            .expect_err("unknown interaction");
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert!(host.agents().snapshot(id).unwrap().pending.is_empty());
+
+        host.close(id).expect("close");
+        assert!(matches!(
+            host.agents().snapshot(id),
+            Err(crate::AgentHostError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn core_agents_dir_persists_session_snapshots_and_cleanup_removes_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::Core::new().with_agents_dir(temp.path().to_path_buf());
+        let host = core.sessions();
+        let mut cleanup = Cleanup::new(host);
+        let handle = host.create(long_lived("agent-persist")).expect("spawn");
+        let id = cleanup.track(handle.id());
+
+        let path = temp.path().join(format!("{id}.json"));
+        let written: cob_server_protocol::AgentSnapshot =
+            serde_json::from_slice(&std::fs::read(&path).expect("persisted snapshot")).unwrap();
+        assert_eq!(written.session_id, id.to_string());
+        assert!(written.seq >= 1);
+
+        host.close(id).expect("close");
+        assert!(!path.exists(), "closed session snapshot must be removed");
     }
 
     #[test]

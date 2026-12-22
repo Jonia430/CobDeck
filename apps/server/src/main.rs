@@ -250,8 +250,8 @@ fn heartbeat_interval(args: &Args) -> Duration {
     Duration::from_millis(args.heartbeat_ms.unwrap_or(DEFAULT_HEARTBEAT_INTERVAL_MS))
 }
 
-fn build_core(args: &Args) -> Core {
-    let mut core = Core::new();
+fn build_core(args: &Args, layout: &StateLayout) -> Core {
+    let mut core = Core::new().with_agents_dir(layout.agents_dir());
     if let Some(ms) = args.upload_progress_ms {
         core = core.with_upload_progress_interval(Duration::from_millis(ms));
     }
@@ -297,15 +297,16 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         io::stdin(),
         io::stdout().lock(),
         config,
-        std::sync::Arc::new(build_core(&args)),
+        std::sync::Arc::new(build_core(&args, &layout)),
     )?;
     Ok(())
 }
 
 fn serve_daemon(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let layout = resolve_layout(&args)?;
+    layout.ensure()?;
     let config = ServerConfig::new().with_heartbeat_interval(heartbeat_interval(&args));
-    transport::run_daemon(&layout, config, build_core(&args))?;
+    transport::run_daemon(&layout, config, build_core(&args, &layout))?;
     Ok(())
 }
 

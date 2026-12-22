@@ -9,6 +9,7 @@
 //! worker thread or wrap calls in their own async runtime; the watcher runs on
 //! its own thread and publishes batches into the per-workspace event log.
 
+mod agents;
 mod error;
 mod files;
 mod git;
@@ -17,6 +18,7 @@ mod sessions;
 mod transfer;
 mod workspace;
 
+pub use agents::{AGENT_PUSH_QUEUE_LIMIT, AgentHost, AgentHostError, AgentPushDrain, AgentStream};
 pub use error::CoreError;
 pub use sessions::{
     DELTA_RETENTION_LIMIT, SESSION_PUSH_QUEUE_LIMIT, SessionHost, SessionHostError, SessionPush,

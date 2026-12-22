@@ -8,8 +8,10 @@ rust-version.workspace = true
 
 [dependencies]
 async-channel.workspace = true
+cob-agent.workspace = true
 cob-fs.workspace = true
 cob-git.workspace = true
+cob-persist.workspace = true
 cob-search.workspace = true
 cob-session.workspace = true
 cob-server-protocol.workspace = true

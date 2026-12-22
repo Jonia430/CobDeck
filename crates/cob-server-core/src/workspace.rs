@@ -42,6 +42,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::agents::AgentHost;
 use crate::error::CoreError;
 use crate::search::CancelSignal;
 use crate::sessions::SessionHost;
@@ -471,6 +472,20 @@ impl Core {
     /// opened workspaces and client connections.
     pub fn sessions(&self) -> &SessionHost {
         &self.sessions
+    }
+
+    /// The authoritative per-session agent-state host attached to
+    /// [`Self::sessions`].
+    pub fn agents(&self) -> &AgentHost {
+        self.sessions.agents()
+    }
+
+    /// Configure the directory used to persist per-session agent snapshots.
+    /// [`Core::new`] keeps agent state in memory with no disk dependency.
+    pub fn with_agents_dir(mut self, dir: PathBuf) -> Self {
+        let sessions = std::mem::take(&mut self.sessions);
+        self.sessions = sessions.with_agents_dir(dir);
+        self
     }
 
     /// Create an independent event stream for one connection. Events are

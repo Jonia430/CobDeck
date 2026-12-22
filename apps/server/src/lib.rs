@@ -14,22 +14,26 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cob_server_core::{
-    Core, EventDrain, EventStream, LaggedEvents, SessionPush, SessionPushKind, SessionStream,
+    AgentStream, Core, EventDrain, EventStream, LaggedEvents, SessionPush, SessionPushKind,
+    SessionStream,
 };
 use cob_server_protocol::{
-    CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES, CAPABILITY_GIT, CAPABILITY_HEALTH,
-    CAPABILITY_SEARCH, CAPABILITY_SESSION, CAPABILITY_TERMINAL, CAPABILITY_WORKSPACE,
-    ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode, EventsLaggedPayload, HealthResult,
-    METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_FIND, METHOD_FILES_SEARCH,
-    METHOD_GIT_BRANCHES, METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_SHOW, METHOD_GIT_STATUS,
-    METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE,
-    METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_LIST, METHOD_SESSION_RESIZE,
-    METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT, OperationResult, PROTOCOL_VERSION,
-    PlatformInfo, ProtocolError, ServerInfo, ServerMessage, SessionAckParams, SessionAttachParams,
-    SessionCloseParams, SessionCreateParams, SessionDetachParams, SessionInputParams,
-    SessionResizeParams, SessionSetPaletteParams, SubscribeEventsParams, SubscribeEventsResult,
-    TOPIC_EVENTS_LAGGED, TOPIC_TERMINAL_SNAPSHOT, TerminalSnapshotEnvelope, TerminalSnapshotParams,
-    UnsubscribeEventsParams, UnsubscribeEventsResult, decode, echo_payload, write_message,
+    AgentChangedEnvelope, AgentRespondParams, AgentRespondResult, AgentSnapshot,
+    AgentSnapshotParams, CAPABILITY_AGENT, CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES,
+    CAPABILITY_GIT, CAPABILITY_HEALTH, CAPABILITY_SEARCH, CAPABILITY_SESSION, CAPABILITY_TERMINAL,
+    CAPABILITY_WORKSPACE, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode,
+    EventsLaggedPayload, HealthResult, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND,
+    METHOD_AGENT_SNAPSHOT, METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_FIND,
+    METHOD_FILES_SEARCH, METHOD_GIT_BRANCHES, METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_SHOW,
+    METHOD_GIT_STATUS, METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE,
+    METHOD_SESSION_CREATE, METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_LIST,
+    METHOD_SESSION_RESIZE, METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT, OperationResult,
+    PROTOCOL_VERSION, PlatformInfo, ProtocolError, ServerInfo, ServerMessage, SessionAckParams,
+    SessionAttachParams, SessionCloseParams, SessionCreateParams, SessionDetachParams,
+    SessionInputParams, SessionResizeParams, SessionSetPaletteParams, SubscribeEventsParams,
+    SubscribeEventsResult, TOPIC_AGENT_CHANGED, TOPIC_EVENTS_LAGGED, TOPIC_TERMINAL_SNAPSHOT,
+    TerminalSnapshotEnvelope, TerminalSnapshotParams, UnsubscribeEventsParams,
+    UnsubscribeEventsResult, decode, echo_payload, write_message,
 };
 
 /// How many heartbeat intervals may pass without a pong before the server
@@ -67,6 +71,7 @@ impl ServerConfig {
                 CAPABILITY_SEARCH.to_string(),
                 CAPABILITY_SESSION.to_string(),
                 CAPABILITY_TERMINAL.to_string(),
+                CAPABILITY_AGENT.to_string(),
             ],
             heartbeat_interval: Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL_MS),
         }
@@ -419,6 +424,10 @@ pub struct Connection {
     events_rx: Option<EventStream>,
     attached_sessions: HashMap<String, AttachedSession>,
     session_stream: Option<SessionStream>,
+    agent_stream: Option<AgentStream>,
+    /// Highest agent `seq` already delivered to the client per session, so
+    /// pushes queued before a snapshot response are not replayed.
+    agent_last_seq: HashMap<String, u64>,
     event_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     cancel_registry: CancelRegistry,
     pending: PendingJobs,
@@ -446,6 +455,8 @@ impl Connection {
             events_rx: None,
             attached_sessions: HashMap::new(),
             session_stream: None,
+            agent_stream: None,
+            agent_last_seq: HashMap::new(),
             event_wake: None,
             cancel_registry: CancelRegistry::new(),
             pending: PendingJobs::default(),
@@ -490,6 +501,7 @@ impl Connection {
             self.write_drain(out, drain)?;
         }
         self.poll_session_pushes(out)?;
+        self.poll_agent_pushes(out)?;
         Ok(Progress::Continue)
     }
 
@@ -542,6 +554,16 @@ impl Connection {
         self.session_stream = Some(match &self.event_wake {
             Some(wake) => self.core.sessions().session_stream_with_wake(wake.clone()),
             None => self.core.sessions().session_stream(),
+        });
+    }
+
+    fn ensure_agent_stream(&mut self) {
+        if self.agent_stream.is_some() {
+            return;
+        }
+        self.agent_stream = Some(match &self.event_wake {
+            Some(wake) => self.core.agents().agent_stream_with_wake(wake.clone()),
+            None => self.core.agents().agent_stream(),
         });
     }
 
@@ -776,6 +798,9 @@ impl Connection {
             METHOD_SESSION_ACK => Some(self.session_ack(id, params)),
             METHOD_SESSION_SET_PALETTE => Some(self.session_set_palette(id, params)),
             METHOD_TERMINAL_SNAPSHOT => Some(self.terminal_snapshot(id, params)),
+            METHOD_AGENT_LIST => Some(self.agent_list(id)),
+            METHOD_AGENT_SNAPSHOT => Some(self.agent_snapshot(id, params)),
+            METHOD_AGENT_RESPOND => Some(self.agent_respond(id, params)),
             other if other == METHOD_FILES_SEARCH || other == METHOD_FILES_FIND => {
                 self.spawn_search(id, other, params);
                 None
@@ -1114,6 +1139,127 @@ impl Connection {
             .snapshot(session_id)
             .map_err(ProtocolError::from);
         session_result(id, result)
+    }
+
+    fn agent_list(&mut self, id: u64) -> ServerMessage {
+        self.ensure_agent_stream();
+        let result = self.core.agents().list();
+        self.note_agent_snapshots(&result.agents);
+        session_result(id, Ok(result))
+    }
+
+    fn agent_snapshot(&mut self, id: u64, params: &serde_json::Value) -> ServerMessage {
+        let params: AgentSnapshotParams = match parse_session_params(id, params) {
+            Ok(params) => params,
+            Err(response) => return response,
+        };
+        let session_id = match parse_session_id(&params.session_id) {
+            Ok(session_id) => session_id,
+            Err(error) => return ServerMessage::response_err(id, error),
+        };
+        self.ensure_agent_stream();
+        match self.core.agents().snapshot(session_id) {
+            Ok(snapshot) => {
+                self.note_agent_snapshot(&snapshot);
+                session_result(id, Ok(snapshot))
+            }
+            Err(error) => ServerMessage::response_err(id, error.into()),
+        }
+    }
+
+    fn agent_respond(&mut self, id: u64, params: &serde_json::Value) -> ServerMessage {
+        let params: AgentRespondParams = match parse_session_params(id, params) {
+            Ok(params) => params,
+            Err(response) => return response,
+        };
+        let session_id = match parse_session_id(&params.session_id) {
+            Ok(session_id) => session_id,
+            Err(error) => return ServerMessage::response_err(id, error),
+        };
+        self.ensure_agent_stream();
+        let resolved =
+            self.core
+                .sessions()
+                .respond_agent(session_id, &params.interaction_id, &params.input);
+        // The resulting snapshot is also delivered as an `agent.changed` push,
+        // so do not advance the delivered cursor for the RPC response.
+        let result = resolved.map(|snapshot| AgentRespondResult { snapshot });
+        session_result(id, result)
+    }
+
+    fn note_agent_snapshot(&mut self, snapshot: &AgentSnapshot) {
+        let last = self
+            .agent_last_seq
+            .entry(snapshot.session_id.clone())
+            .or_insert(0);
+        if snapshot.seq > *last {
+            *last = snapshot.seq;
+        }
+    }
+
+    fn note_agent_snapshots(&mut self, snapshots: &[AgentSnapshot]) {
+        for snapshot in snapshots {
+            self.note_agent_snapshot(snapshot);
+        }
+    }
+
+    /// Drain agent snapshot pushes and write one `agent.changed` frame per
+    /// push. A lagged session is resynchronised from its current complete
+    /// snapshot; clients may also re-fetch via `agent.snapshot`.
+    fn poll_agent_pushes<W: Write>(
+        &mut self,
+        out: &mut W,
+    ) -> Result<(), cob_server_protocol::FrameError> {
+        let drain = match self.agent_stream.as_ref() {
+            Some(stream) => stream.drain(),
+            None => return Ok(()),
+        };
+        if drain.pushes.is_empty() && drain.lagged.is_empty() {
+            return Ok(());
+        }
+        for session_id in drain.lagged {
+            let Ok(id) = session_id.parse::<u64>() else {
+                continue;
+            };
+            if let Ok(snapshot) = self.core.agents().snapshot(id) {
+                let envelope = AgentChangedEnvelope {
+                    session_id: snapshot.session_id.clone(),
+                    seq: snapshot.seq,
+                    snapshot,
+                };
+                self.write_agent_envelope(&envelope, out)?;
+            }
+        }
+        for envelope in drain.pushes {
+            self.write_agent_envelope(&envelope, out)?;
+        }
+        Ok(())
+    }
+
+    fn write_agent_envelope<W: Write>(
+        &mut self,
+        envelope: &AgentChangedEnvelope,
+        out: &mut W,
+    ) -> Result<(), cob_server_protocol::FrameError> {
+        let last = self
+            .agent_last_seq
+            .get(&envelope.session_id)
+            .copied()
+            .unwrap_or(0);
+        if envelope.seq <= last {
+            return Ok(());
+        }
+        self.agent_last_seq
+            .insert(envelope.session_id.clone(), envelope.seq);
+        let payload = serde_json::to_value(envelope).unwrap_or(serde_json::Value::Null);
+        write_message(
+            out,
+            &ServerMessage::Event {
+                topic: TOPIC_AGENT_CHANGED.to_string(),
+                seq: envelope.seq,
+                payload,
+            },
+        )
     }
 
     /// Drain session pushes for attached sessions and write one event frame
@@ -2674,6 +2820,7 @@ mod tests {
     }
 
     use cob_server_protocol::{
+        AgentChangedEnvelope, AgentListResult, AgentRespondResult, AgentSnapshot,
         SessionAttachMode, SessionAttachResult, SessionCreateResult, SessionEventDto,
         SessionEventEnvelope, SessionInput, SessionListResult, TOPIC_SESSION_EVENT,
         TOPIC_TERMINAL_DELTA, TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta,
@@ -3399,6 +3546,228 @@ mod tests {
             10,
             METHOD_SESSION_DETACH,
             json!({ "session_id": "999999" }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn default_config_advertises_agent_capability() {
+        let capabilities = ServerConfig::new().capabilities;
+        assert!(capabilities.contains(&CAPABILITY_AGENT.to_string()));
+        assert!(capabilities.contains(&CAPABILITY_SESSION.to_string()));
+        assert!(capabilities.contains(&CAPABILITY_TERMINAL.to_string()));
+    }
+
+    #[test]
+    fn handshake_welcome_advertises_agent_capability() {
+        let mut wire = Vec::new();
+        write_message(&mut wire, &hello()).unwrap();
+        write_message(&mut wire, &ClientMessage::Goodbye).unwrap();
+        let mut output = Vec::new();
+        run_blocking(&mut Cursor::new(wire), &mut output, ServerConfig::new()).unwrap();
+        let replies = messages(&output);
+        match &replies[0] {
+            ServerMessage::Welcome { capabilities, .. } => {
+                assert!(capabilities.contains(&CAPABILITY_AGENT.to_string()));
+            }
+            other => panic!("expected welcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_rpcs_list_snapshot_and_terminal_projection() {
+        let core = Arc::new(Core::new());
+        let _cleanup = SessionCleanup::new(&core);
+        let mut connection = Connection::with_core(session_config(), Arc::clone(&core));
+        let created: SessionCreateResult = serde_json::from_value(request_ok(
+            &mut connection,
+            1,
+            METHOD_SESSION_CREATE,
+            json!({ "label": "agent-rpc", "cols": 80, "rows": 24 }),
+        ))
+        .unwrap();
+        let session_id = created.session.session_id.clone();
+
+        let listed: AgentListResult =
+            serde_json::from_value(request_ok(&mut connection, 2, METHOD_AGENT_LIST, json!({})))
+                .unwrap();
+        let entry = listed
+            .agents
+            .iter()
+            .find(|snapshot| snapshot.session_id == session_id)
+            .expect("agent list entry");
+        assert_eq!(entry.agent, None, "shell keeps the terminal projection");
+        assert!(entry.seq >= 1);
+        assert!(entry.running);
+        assert!(entry.pending.is_empty());
+
+        let snapshot: AgentSnapshot = serde_json::from_value(request_ok(
+            &mut connection,
+            3,
+            METHOD_AGENT_SNAPSHOT,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        assert_eq!(snapshot.session_id, session_id);
+        assert_eq!(snapshot.agent, None);
+        assert!(snapshot.seq >= entry.seq);
+
+        let error = request_err(
+            &mut connection,
+            4,
+            METHOD_AGENT_SNAPSHOT,
+            json!({ "session_id": "missing" }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+        let error = request_err(
+            &mut connection,
+            5,
+            METHOD_AGENT_SNAPSHOT,
+            json!({ "session_id": "999999" }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+        let error = request_err(&mut connection, 6, METHOD_AGENT_SNAPSHOT, json!({}));
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+    }
+
+    #[test]
+    fn agent_respond_resolves_pending_and_pushes_agent_changed() {
+        let core = Arc::new(Core::new());
+        let _cleanup = SessionCleanup::new(&core);
+        let mut connection = Connection::with_core(session_config(), Arc::clone(&core));
+        let created: SessionCreateResult = serde_json::from_value(request_ok(
+            &mut connection,
+            1,
+            METHOD_SESSION_CREATE,
+            json!({ "label": "agent-push", "cols": 80, "rows": 24 }),
+        ))
+        .unwrap();
+        let session_id = created.session.session_id.clone();
+        let numeric_id: u64 = session_id.parse().unwrap();
+
+        let initial: AgentSnapshot = serde_json::from_value(request_ok(
+            &mut connection,
+            2,
+            METHOD_AGENT_SNAPSHOT,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+
+        // Unknown session id reports not_found and writes nothing.
+        let error = request_err(
+            &mut connection,
+            3,
+            METHOD_AGENT_RESPOND,
+            json!({
+                "session_id": "999999",
+                "interaction_id": "p-1",
+                "input": { "kind": "text", "text": "allow" }
+            }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+
+        let reported = core
+            .agents()
+            .report_pending(numeric_id, "p-1", "permission", "Allow edit?")
+            .expect("report pending");
+        assert_eq!(reported.pending.len(), 1);
+        assert!(reported.seq > initial.seq);
+
+        // Unknown interaction id reports not_found and leaves the queue intact.
+        let error = request_err(
+            &mut connection,
+            4,
+            METHOD_AGENT_RESPOND,
+            json!({
+                "session_id": session_id,
+                "interaction_id": "missing",
+                "input": { "kind": "text", "text": "allow" }
+            }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+
+        let mut out = Vec::new();
+        let pushed = drain_events(&mut connection, &mut out);
+        let event = pushed
+            .iter()
+            .find_map(|message| match message {
+                ServerMessage::Event {
+                    topic,
+                    seq,
+                    payload,
+                } if topic == TOPIC_AGENT_CHANGED => Some((*seq, payload.clone())),
+                _ => None,
+            })
+            .expect("agent.changed push");
+        assert_eq!(event.0, reported.seq);
+        let envelope: AgentChangedEnvelope = serde_json::from_value(event.1).unwrap();
+        assert_eq!(envelope.session_id, session_id);
+        assert_eq!(envelope.seq, reported.seq);
+        assert_eq!(envelope.snapshot, reported);
+
+        let still_pending: AgentSnapshot = serde_json::from_value(request_ok(
+            &mut connection,
+            5,
+            METHOD_AGENT_SNAPSHOT,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        assert_eq!(
+            still_pending
+                .pending
+                .iter()
+                .map(|pending| pending.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["p-1"]
+        );
+
+        // Respond resolves the entry once, writes the reply and returns the
+        // resulting snapshot.
+        let responded: AgentRespondResult = serde_json::from_value(request_ok(
+            &mut connection,
+            6,
+            METHOD_AGENT_RESPOND,
+            json!({
+                "session_id": session_id,
+                "interaction_id": "p-1",
+                "input": { "kind": "text", "text": "" }
+            }),
+        ))
+        .unwrap();
+        assert!(responded.snapshot.pending.is_empty());
+        assert!(responded.snapshot.seq > still_pending.seq);
+
+        let mut out = Vec::new();
+        let mut matched = None;
+        for message in drain_events(&mut connection, &mut out) {
+            if let ServerMessage::Event {
+                topic,
+                seq,
+                payload,
+            } = message
+            {
+                if topic == TOPIC_AGENT_CHANGED {
+                    let envelope: AgentChangedEnvelope = serde_json::from_value(payload).unwrap();
+                    assert_eq!(envelope.session_id, session_id);
+                    assert_eq!(envelope.seq, seq);
+                    if envelope.seq == responded.snapshot.seq {
+                        matched = Some(envelope);
+                    }
+                }
+            }
+        }
+        assert_eq!(matched.expect("respond push").snapshot, responded.snapshot);
+
+        // A repeated respond is not_found.
+        let error = request_err(
+            &mut connection,
+            7,
+            METHOD_AGENT_RESPOND,
+            json!({
+                "session_id": session_id,
+                "interaction_id": "p-1",
+                "input": { "kind": "text", "text": "" }
+            }),
         );
         assert_eq!(error.code, ErrorCode::NotFound);
     }
