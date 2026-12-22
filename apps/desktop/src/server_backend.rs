@@ -50,7 +50,7 @@ use cob_search::SearchOptions;
 use cob_search::plan::RemoteContentHit;
 use cob_server_bootstrap::{
     BootstrapError, ServerInstall, ServerTarget, SshServerTransport, ensure_server,
-    open_stdio_stream,
+    open_stdio_stream_with_ttl,
 };
 use cob_server_client::{Client, ClientError, ClientIdentity, EventView};
 use cob_server_protocol::{
@@ -135,9 +135,13 @@ impl ServerFs {
         let install = ensure_server(&transport, home, version, server_binary, expected_target)
             .await
             .map_err(map_bootstrap_error)?;
-        let stream = open_stdio_stream(control, &install)
-            .await
-            .map_err(map_bootstrap_error)?;
+        let stream = open_stdio_stream_with_ttl(
+            control,
+            &install,
+            Some(crate::prefs::workspace_session_ttl_secs()),
+        )
+        .await
+        .map_err(map_bootstrap_error)?;
         let (client, _welcome) = Client::connect(stream, identity)
             .await
             .map_err(|error| map_client_error(error, home))?;

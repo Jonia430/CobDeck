@@ -1821,6 +1821,10 @@ mod tests {
             rows: 2,
             running: true,
             exit_code: None,
+            created_at: 1_700_000_000,
+            attached: true,
+            last_active_at: 1_700_000_100,
+            detached_since: None,
         }
     }
 

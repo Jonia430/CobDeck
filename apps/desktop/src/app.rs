@@ -805,6 +805,13 @@ fn close_running_message(target: &CloseTarget, risk: CloseRisk) -> String {
     }
 }
 
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod close_guard_tests {
     use super::CloseRisk;
@@ -6488,6 +6495,12 @@ impl DeckApp {
     /// The process can otherwise remain alive without a window and keep every
     /// Codex/OpenConsole tree running.
     fn kill_all_sessions(&mut self, cx: &mut Context<Self>) {
+        // The active workspace was in use until the window closed, so its idle
+        // retention clock starts now; closed/background workspaces keep theirs.
+        let active_ws = self.active_ws.clone();
+        if !active_ws.is_empty() && self.workspaces.touch_opened(&active_ws, unix_now_secs()) {
+            self.save_workspaces();
+        }
         // Every close and quit path passes here; a debounced workspace switch
         // must still reach `workspaces.json`.
         if self.workspace_save_pending {
@@ -6999,6 +7012,9 @@ impl DeckApp {
         self.git_generation = self.git_generation.wrapping_add(1);
         self.cancel_search();
         self.add_ws_recent = RecentStore::default();
+        if self.touch_active_workspace() {
+            self.save_workspaces();
+        }
         self.persist_layouts(cx);
         // Background hosts keep their sessions alive but stop painting; the
         // next `sync_pane_visibility` only sees the host that is installed.
@@ -7289,6 +7305,9 @@ impl DeckApp {
                 // rebuild the spaces with the new control so every terminal
                 // returns to a deferred placeholder instead of staying bound
                 // to the dead pool.
+                if self.touch_active_workspace() {
+                    self.save_workspaces();
+                }
                 self.persist_layouts(cx);
                 self.cancel_search();
                 self.spaces.clear();
@@ -7327,6 +7346,12 @@ impl DeckApp {
                 .values()
                 .any(|space| !space.layout.tabs.is_empty());
         if previous_dead {
+            let now = unix_now_secs();
+            if !slot.state.active_ws.is_empty() {
+                slot.state
+                    .workspaces
+                    .touch_opened(&slot.state.active_ws, now);
+            }
             slot.state.spaces.clear();
         }
         slot.state.remote = Some(remote);
@@ -7501,10 +7526,17 @@ impl DeckApp {
                 .iter()
                 .map(|workspace| workspace.id.clone())
                 .collect();
+            let mut deferred_ids = Vec::new();
             for space in self.spaces.values() {
+                Self::collect_remote_close_ids(space, &mut deferred_ids);
                 for pane in space.panes.values() {
                     if let Some(terminal) = pane.terminal() {
-                        terminal.update(cx, |pane, cx| pane.kill(cx));
+                        terminal.update(cx, |pane, cx| {
+                            if pane.is_server_session() {
+                                pane.close_server_session(cx);
+                            }
+                            pane.kill(cx);
+                        });
                     }
                 }
             }
@@ -7519,15 +7551,23 @@ impl DeckApp {
             self.save_workspaces();
             self.persist_layouts(cx);
             self.spaces.clear();
+            self.close_server_sessions_on(self.remote.as_ref(), deferred_ids);
             self.remote = None;
             self.active_ws.clear();
             self.active_host = None;
             self.active_host_error = None;
         } else if let Some(mut slot) = self.hosts.remove(host_id) {
+            let mut deferred_ids = Vec::new();
             for space in slot.state.spaces.values() {
+                Self::collect_remote_close_ids(space, &mut deferred_ids);
                 for pane in space.panes.values() {
                     if let Some(terminal) = pane.terminal() {
-                        terminal.update(cx, |pane, cx| pane.kill(cx));
+                        terminal.update(cx, |pane, cx| {
+                            if pane.is_server_session() {
+                                pane.close_server_session(cx);
+                            }
+                            pane.kill(cx);
+                        });
                     }
                 }
             }
@@ -7553,6 +7593,7 @@ impl DeckApp {
                 .state
                 .layouts
                 .save_merged(&slot.state.layouts_path, &live, &ids);
+            self.close_server_sessions_on(slot.state.remote.as_ref(), deferred_ids);
         }
         self.host_order.retain(|id| id != host_id);
         self.collapsed_hosts.remove(host_id);
@@ -8330,6 +8371,9 @@ impl DeckApp {
             if window.is_window_active() {
                 // Focus is the authoritative "last active window" signal; a
                 // restoring window writes nothing until it resolves.
+                if this.touch_active_workspace() {
+                    this.schedule_workspace_save(cx);
+                }
                 this.record_last_session();
                 this.check_open_editors(window, cx);
             } else if matches!(
@@ -8728,6 +8772,32 @@ impl DeckApp {
             return;
         }
         let previous_ws = self.active_ws.clone();
+        let now = unix_now_secs();
+        let ttl_days = u64::from(cx.global::<Prefs>().workspace_session_idle_days.max(1));
+        let ttl_secs = ttl_days.saturating_mul(86_400);
+        // The workspace that was active until now was in use, so switching away
+        // must not make it look idle since its original opening.
+        if !previous_ws.is_empty() && previous_ws != id {
+            self.workspaces.touch_opened(&previous_ws, now);
+        }
+        let live_active = previous_ws == id && self.spaces.contains_key(id);
+        let last_opened = self
+            .workspaces
+            .get(id)
+            .map(Workspace::last_opened_at)
+            .unwrap_or(0);
+        let expired = !live_active && last_opened > 0 && now.saturating_sub(last_opened) > ttl_secs;
+        let workspace_name = self
+            .workspaces
+            .get(id)
+            .map(|workspace| workspace.name.clone())
+            .unwrap_or_default();
+        let reclaimed = if expired {
+            self.reclaim_expired_workspace_sessions(id, cx)
+        } else {
+            0
+        };
+        self.workspaces.mark_opened(id, now);
         self.stop_files_watcher();
         self.active_ws = id.to_string();
         if previous_ws != self.active_ws {
@@ -8788,7 +8858,129 @@ impl DeckApp {
         self.focus_active_tab(window, cx);
         // Each workspace keeps its own SEARCH box, mode, toggles and rows.
         self.refresh_tool_panels(cx);
+        if reclaimed > 0 {
+            self.persist_layouts(cx);
+            window.push_notification(
+                Notification::info(tr_args(
+                    "工作区「{name}」超过 {days} 天未打开，已回收 {count} 个远端会话并恢复布局",
+                    &[
+                        ("name", workspace_name),
+                        ("days", ttl_days.to_string()),
+                        ("count", reclaimed.to_string()),
+                    ],
+                )),
+                cx,
+            );
+        }
         cx.notify();
+    }
+
+    /// Reclaim the remote server sessions of one idle workspace before its
+    /// layout is restored. Identity records are stripped from the saved layout
+    /// so restored terminal panes start fresh sessions instead of attaching.
+    fn reclaim_expired_workspace_sessions(&mut self, id: &str, cx: &mut Context<Self>) -> usize {
+        let mut ids = Vec::new();
+        if let Some(stored) = self.layouts.workspaces.get_mut(id) {
+            for record in stored.panes.values_mut() {
+                if let Some(identity) = record.server_session.take() {
+                    ids.push(identity.session_id);
+                }
+            }
+        }
+        if let Some(space) = self.spaces.remove(id) {
+            for record in space.deferred_remote_terminals.values() {
+                if let Some(identity) = record.server_session.as_ref() {
+                    ids.push(identity.session_id.clone());
+                }
+            }
+            for pending in space.pending_remote_panes.values() {
+                if let Some(identity) = pending.record().server_session.as_ref() {
+                    ids.push(identity.session_id.clone());
+                }
+            }
+            let terminals: Vec<Entity<TerminalPane>> = space
+                .panes
+                .values()
+                .filter_map(PaneItem::terminal)
+                .cloned()
+                .collect();
+            for terminal in &terminals {
+                if let Some((session_id, _)) = terminal.read(cx).server_session_identity() {
+                    ids.push(session_id.to_string());
+                }
+            }
+            for terminal in terminals {
+                terminal.update(cx, |pane, cx| pane.kill(cx));
+            }
+        }
+        self.server_sessions.remove_workspace(id);
+        ids.sort();
+        ids.dedup();
+        let count = ids.len();
+        self.close_server_sessions_by_id(ids);
+        count
+    }
+
+    /// Explicitly close server sessions that have no live pane handle (for
+    /// example a reclaimed persisted session or a removed deferred pane).
+    fn close_server_sessions_by_id(&self, ids: Vec<String>) {
+        self.close_server_sessions_on(self.remote.as_ref(), ids);
+    }
+
+    fn close_server_sessions_on(&self, remote: Option<&RemoteWindow>, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some(remote) = remote.cloned() else {
+            log::warn!(
+                "1.0 remote: no connected host to close {} reclaimed session(s)",
+                ids.len()
+            );
+            return;
+        };
+        crate::runtime::runtime().spawn(async move {
+            match crate::remote_server::connect_server_client(&remote.control, &remote.home).await {
+                Ok(client) => {
+                    for session_id in ids {
+                        match client.session_close(&session_id).await {
+                            Ok(_) => {
+                                log::info!("1.0 remote: closed reclaimed session {session_id}")
+                            }
+                            Err(error) => log::warn!(
+                                "1.0 remote: closing reclaimed session {session_id} failed: {error}"
+                            ),
+                        }
+                    }
+                }
+                Err(error) => log::warn!(
+                    "1.0 remote: cannot close reclaimed sessions after reconnect: {error:#}"
+                ),
+            }
+        });
+    }
+
+    /// Refresh the active workspace's idle-retention timestamp.
+    fn touch_active_workspace(&mut self) -> bool {
+        if self.active_ws.is_empty() {
+            return false;
+        }
+        self.workspaces
+            .touch_opened(&self.active_ws, unix_now_secs())
+    }
+
+    /// Collect persisted server session ids from panes that have no live
+    /// terminal entity yet (deferred or pending remote-pane records).
+    fn collect_remote_close_ids(space: &Space, ids: &mut Vec<String>) {
+        for record in space.deferred_remote_terminals.values() {
+            if let Some(identity) = record.server_session.as_ref() {
+                ids.push(identity.session_id.clone());
+            }
+        }
+        for pending in space.pending_remote_panes.values() {
+            if let Some(identity) = pending.record().server_session.as_ref() {
+                ids.push(identity.session_id.clone());
+            }
+        }
     }
 
     /// Persist the active workspace once switching has settled. Any other
@@ -9843,6 +10035,81 @@ impl DeckApp {
         });
     }
 
+    /// Close a workspace from the sidebar. Closing keeps its row and saved
+    /// layout but detaches its remote sessions; opening it again reattaches
+    /// them until the idle retention deadline has passed.
+    fn close_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspaces.get(id) else {
+            return;
+        };
+        if workspace.is_closed() {
+            self.activate_workspace(id, window, cx);
+            return;
+        }
+        let open_visible = self
+            .workspaces
+            .workspaces()
+            .iter()
+            .filter(|workspace| {
+                !workspace.is_closed() && !self.hidden_workspaces.contains(&workspace.id)
+            })
+            .count();
+        if open_visible <= 1 {
+            window.push_notification(Notification::error(tr("至少保留一个打开的工作区")), cx);
+            return;
+        }
+        if self
+            .spaces
+            .get(id)
+            .is_some_and(|space| space.panes.values().any(|pane| pane.is_dirty(cx)))
+        {
+            window.push_notification(
+                Notification::error(tr("工作区还有未保存的更改，请先保存或关闭")),
+                cx,
+            );
+            return;
+        }
+        let now = unix_now_secs();
+        let was_active = self.active_ws == id;
+        if was_active {
+            // The workspace was in use until the moment it was closed.
+            self.workspaces.mark_opened(id, now);
+        }
+        self.persist_layouts(cx);
+        if let Some(space) = self.spaces.remove(id) {
+            let terminals: Vec<Entity<TerminalPane>> = space
+                .panes
+                .values()
+                .filter_map(PaneItem::terminal)
+                .cloned()
+                .collect();
+            for terminal in terminals {
+                terminal.update(cx, |pane, cx| pane.kill(cx));
+            }
+        }
+        self.workspaces.set_closed(id, true);
+        self.save_workspaces();
+        if was_active {
+            let next = self
+                .workspaces
+                .workspaces()
+                .iter()
+                .find(|workspace| {
+                    workspace.id != id
+                        && !workspace.is_closed()
+                        && !self.hidden_workspaces.contains(&workspace.id)
+                })
+                .map(|workspace| workspace.id.clone());
+            if let Some(next) = next {
+                self.activate_workspace(&next, window, cx);
+            }
+        }
+        self.persist_layouts(cx);
+        self.reconcile_marks(cx);
+        self.sync_pane_visibility(cx);
+        cx.notify();
+    }
+
     fn remove_workspace_now(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let was_active = self.active_ws == id;
         if self.workspaces.remove(id).is_none() {
@@ -9851,8 +10118,35 @@ impl DeckApp {
         if was_active {
             self.cancel_search();
         }
-        self.spaces.remove(id);
+        let mut deferred_ids = Vec::new();
+        if let Some(space) = self.spaces.remove(id) {
+            for record in space.deferred_remote_terminals.values() {
+                if let Some(identity) = record.server_session.as_ref() {
+                    deferred_ids.push(identity.session_id.clone());
+                }
+            }
+            for pending in space.pending_remote_panes.values() {
+                if let Some(identity) = pending.record().server_session.as_ref() {
+                    deferred_ids.push(identity.session_id.clone());
+                }
+            }
+            let terminals: Vec<Entity<TerminalPane>> = space
+                .panes
+                .values()
+                .filter_map(PaneItem::terminal)
+                .cloned()
+                .collect();
+            for terminal in terminals {
+                terminal.update(cx, |pane, cx| {
+                    if pane.is_server_session() {
+                        pane.close_server_session(cx);
+                    }
+                    pane.kill(cx);
+                });
+            }
+        }
         self.server_sessions.remove_workspace(id);
+        self.close_server_sessions_by_id(deferred_ids);
         self.layouts.workspaces.remove(id);
         self.removed_layouts.push(id.to_string());
         self.save_workspaces();
@@ -10962,6 +11256,7 @@ impl DeckApp {
             return;
         };
         let mut removed_any = false;
+        let mut deferred_ids = Vec::new();
         for tab_id in tab_ids {
             space.clear_preview_tab(tab_id);
             let Some(removed) = space.layout.remove_tab(tab_id) else {
@@ -10974,19 +11269,33 @@ impl DeckApp {
                     ..
                 }) = space.panes.remove(pane_id)
                 {
-                    terminal.update(cx, |terminal, cx| terminal.kill(cx));
+                    terminal.update(cx, |terminal, cx| {
+                        if terminal.is_server_session() {
+                            terminal.close_server_session(cx);
+                        }
+                        terminal.kill(cx);
+                    });
                 }
                 registry.remove(&ServerSessionKey {
                     workspace_id: workspace_id.clone(),
                     pane_id: pane_id.to_string(),
                 });
-                space.pending_remote_panes.remove(pane_id);
-                space.deferred_remote_terminals.remove(pane_id);
+                if let Some(pending) = space.pending_remote_panes.remove(pane_id)
+                    && let Some(identity) = pending.record().server_session.as_ref()
+                {
+                    deferred_ids.push(identity.session_id.clone());
+                }
+                if let Some(record) = space.deferred_remote_terminals.remove(pane_id)
+                    && let Some(identity) = record.server_session.as_ref()
+                {
+                    deferred_ids.push(identity.session_id.clone());
+                }
             }
         }
         if !removed_any {
             return;
         }
+        self.close_server_sessions_by_id(deferred_ids);
         self.focus_active_tab(window, cx);
         self.reconcile_marks(cx);
         self.sync_pane_visibility(cx);
@@ -10994,22 +11303,74 @@ impl DeckApp {
         cx.notify();
     }
 
-    /// Close one sidebar session. A server-backed session is explicitly closed
-    /// (`session.close`) and its pane removed; ordinary pane/tab close still only
-    /// detaches.
+    /// Close one sidebar session after an explicit confirmation dialog.
+    /// Confirming ends a server-backed session with `session.close`; closing
+    /// the window or a workspace only detaches it.
     fn close_session_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let server_terminal = self
+        let Some(pane) = self
             .current_space()
             .and_then(|space| space.panes.get(pane_id))
-            .and_then(PaneItem::terminal)
-            .filter(|terminal| terminal.read(cx).is_server_session())
-            .cloned();
-        let Some(terminal) = server_terminal else {
+        else {
+            return;
+        };
+        let Some(terminal) = pane.terminal().cloned() else {
             self.close_pane(pane_id, window, cx);
             return;
         };
-        terminal.update(cx, |pane, cx| pane.close_server_session(cx));
-        self.close_pane_now(pane_id, window, cx);
+        let title = terminal.read(cx).title().to_string();
+        let server = terminal.read(cx).is_server_session();
+        let risk = pane.close_risk(cx);
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let body = if server {
+            tr_args(
+                "结束远端会话「{title}」？其中的程序和 Agent 会被终止，无法恢复。",
+                &[("title", title)],
+            )
+        } else if risk.running_terminals > 0 {
+            tr_args(
+                "关闭会话「{title}」？其中仍有程序正在运行，会被终止。",
+                &[("title", title)],
+            )
+        } else {
+            tr_args("关闭会话「{title}」？", &[("title", title)])
+        };
+        let this = cx.entity().downgrade();
+        let target = pane_id.to_string();
+        window.open_dialog(cx, move |dialog, _window, _cx| {
+            let this = this.clone();
+            let target = target.clone();
+            dialog
+                .title(tr("关闭会话"))
+                .w(px(460.0))
+                .child(Label::new(body.clone()).text_sm())
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("v1-close-session-cancel")
+                                .label(tr("取消"))
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("v1-close-session-confirm")
+                                .danger()
+                                .label(tr("结束会话"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let this = this.clone();
+                                    let target = target.clone();
+                                    window.defer(cx, move |window, cx| {
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.close_pane_now(&target, window, cx);
+                                        });
+                                    });
+                                }),
+                        ),
+                )
+        });
     }
 
     fn close_pane(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -11050,6 +11411,7 @@ impl DeckApp {
     fn close_pane_now(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let workspace_id = self.active_ws.clone();
         let registry = self.server_sessions.clone();
+        let mut deferred_ids = Vec::new();
         let Some(space) = self.current_space_mut() else {
             return;
         };
@@ -11062,18 +11424,32 @@ impl DeckApp {
             ..
         }) = space.panes.remove(pane_id)
         {
-            terminal.update(cx, |terminal, cx| terminal.kill(cx));
+            terminal.update(cx, |terminal, cx| {
+                if terminal.is_server_session() {
+                    terminal.close_server_session(cx);
+                }
+                terminal.kill(cx);
+            });
         }
         registry.remove(&ServerSessionKey {
             workspace_id,
             pane_id: pane_id.to_string(),
         });
-        space.pending_remote_panes.remove(pane_id);
-        space.deferred_remote_terminals.remove(pane_id);
+        if let Some(pending) = space.pending_remote_panes.remove(pane_id)
+            && let Some(identity) = pending.record().server_session.as_ref()
+        {
+            deferred_ids.push(identity.session_id.clone());
+        }
+        if let Some(record) = space.deferred_remote_terminals.remove(pane_id)
+            && let Some(identity) = record.server_session.as_ref()
+        {
+            deferred_ids.push(identity.session_id.clone());
+        }
         if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
             space.layout.remove_tab(&tab_id);
             space.clear_preview_tab(&tab_id);
         }
+        self.close_server_sessions_by_id(deferred_ids);
         self.focus_active_tab(window, cx);
         self.reconcile_marks(cx);
         self.sync_pane_visibility(cx);
@@ -11256,7 +11632,12 @@ impl DeckApp {
                 ..
             }) = space.panes.remove(&pane)
             {
-                terminal.update(cx, |terminal, cx| terminal.kill(cx));
+                terminal.update(cx, |terminal, cx| {
+                    if terminal.is_server_session() {
+                        terminal.close_server_session(cx);
+                    }
+                    terminal.kill(cx);
+                });
             }
             registry.remove(&ServerSessionKey {
                 workspace_id,
@@ -21626,6 +22007,7 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) -> SidebarRow {
         let active = id == self.active_ws;
+        let closed = self.workspaces.get(&id).is_some_and(Workspace::is_closed);
         let drag_label = name.clone();
         let indicator = self
             .spaces
@@ -21649,6 +22031,15 @@ impl DeckApp {
             this.activate_workspace(&activate_id, window, cx);
         }));
         item = style_workspace_sidebar_item(item, self.sidebar_collapsed, active);
+        if closed && indicator.is_none() && !self.sidebar_collapsed {
+            let muted = cx.theme().muted_foreground;
+            item = item.suffix(move |_, _| {
+                Label::new(tr("已关闭"))
+                    .text_xs()
+                    .text_color(muted)
+                    .into_any_element()
+            });
+        }
         if let Some(indicator) = indicator {
             let fallback = indicator_color(cx, indicator.tone);
             match mark.clone() {
@@ -21802,6 +22193,24 @@ impl DeckApp {
                         });
                     },
                 ));
+            }
+            {
+                let weak = weak.clone();
+                let id = id.clone();
+                let label = if closed {
+                    tr("打开工作区")
+                } else {
+                    tr("关闭工作区")
+                };
+                menu = menu.item(menu_action(label, true, move |window, cx| {
+                    let weak = weak.clone();
+                    let id = id.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.close_workspace(&id, window, cx);
+                        });
+                    });
+                }));
             }
             {
                 let weak = weak.clone();
@@ -23913,6 +24322,18 @@ fn auto_save_options() -> Vec<(SharedString, SharedString)> {
     .collect()
 }
 
+fn workspace_session_idle_options() -> Vec<(SharedString, SharedString)> {
+    prefs::WORKSPACE_SESSION_IDLE_DAY_OPTIONS
+        .iter()
+        .map(|days| {
+            (
+                SharedString::from(days.to_string()),
+                SharedString::from(tr_args("{days} 天", &[("days", days.to_string())])),
+            )
+        })
+        .collect()
+}
+
 /// Settings pages in sidebar order; Ctrl+1..8 jump to them.
 const SETTINGS_PAGE_COUNT: usize = 8;
 
@@ -24354,6 +24775,30 @@ fn settings_view(
                         )
                         .description(tr(
                             "在远程窗口中连接新主机时加入当前窗口，而不是再开一个窗口",
+                        )),
+                        SettingItem::new(
+                            tr("工作区会话保留"),
+                            SettingField::dropdown(
+                                workspace_session_idle_options(),
+                                |cx| {
+                                    SharedString::from(
+                                        cx.global::<Prefs>()
+                                            .workspace_session_idle_days
+                                            .to_string(),
+                                    )
+                                },
+                                |value, cx| {
+                                    let days = value
+                                        .parse::<u32>()
+                                        .unwrap_or(prefs::DEFAULT_WORKSPACE_SESSION_IDLE_DAYS);
+                                    prefs::update(cx, |prefs| {
+                                        prefs.workspace_session_idle_days = days;
+                                    });
+                                },
+                            ),
+                        )
+                        .description(tr(
+                            "工作区超过该天数未打开时回收其远端会话，下次打开只恢复布局并提示",
                         )),
                     ]),
                 ),

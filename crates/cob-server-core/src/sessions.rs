@@ -22,7 +22,7 @@ use std::pin::pin;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_channel::Receiver as AsyncReceiver;
 use cob_server_protocol::{
@@ -383,12 +383,42 @@ impl SessionAuthority {
     }
 }
 
+/// Attachment and activity metadata used by `session.list` and the daemon
+/// idle-session reaper. Kept separate from the frame state lock so listing
+/// sessions never blocks a frame update.
+#[derive(Clone, Copy, Debug)]
+struct AttachmentState {
+    clients: u32,
+    created_at: u64,
+    last_active_at: u64,
+    detached_since: Option<u64>,
+}
+
+impl AttachmentState {
+    fn new(now_secs: u64) -> Self {
+        Self {
+            clients: 0,
+            created_at: now_secs,
+            last_active_at: now_secs,
+            detached_since: Some(now_secs),
+        }
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
 /// One hosted session: its handle, authoritative frame state and monitors.
 struct HostedSession {
     handle: Arc<SessionHandle>,
     broadcast: Arc<SessionBroadcast>,
     retention_limit: usize,
     state: Mutex<SessionAuthority>,
+    attachment: Mutex<AttachmentState>,
     frame_ready: Condvar,
     /// Serializes draining/publishing frames so the exit event cannot overtake
     /// the final frame published just before it.
@@ -538,11 +568,44 @@ impl HostedSession {
         });
     }
 
+    fn mark_attached(&self) {
+        let mut attachment = lock_unpoisoned(&self.attachment);
+        attachment.clients = attachment.clients.saturating_add(1);
+        attachment.detached_since = None;
+        attachment.last_active_at = unix_now_secs();
+    }
+
+    fn mark_detached(&self) {
+        let mut attachment = lock_unpoisoned(&self.attachment);
+        attachment.clients = attachment.clients.saturating_sub(1);
+        let now = unix_now_secs();
+        if attachment.clients == 0 {
+            attachment.detached_since = Some(now);
+        }
+        attachment.last_active_at = now;
+    }
+
+    fn touch(&self) {
+        lock_unpoisoned(&self.attachment).last_active_at = unix_now_secs();
+    }
+
+    fn is_idle_detached(&self, now_secs: u64, ttl_secs: u64) -> bool {
+        if ttl_secs == 0 {
+            return false;
+        }
+        let attachment = lock_unpoisoned(&self.attachment);
+        attachment.clients == 0
+            && attachment
+                .detached_since
+                .is_some_and(|since| now_secs.saturating_sub(since) >= ttl_secs)
+    }
+
     fn info(&self) -> SessionInfo {
         let (cols, rows) = {
             let state = self.lock_state();
             (state.cols, state.rows)
         };
+        let attachment = *lock_unpoisoned(&self.attachment);
         let meta = self.handle.meta();
         let label = self.handle.label().to_string();
         SessionInfo {
@@ -561,6 +624,10 @@ impl HostedSession {
             rows,
             running: meta.exit_code.is_none() && meta.ended_ms.is_none(),
             exit_code: meta.exit_code,
+            created_at: attachment.created_at,
+            attached: attachment.clients > 0,
+            last_active_at: attachment.last_active_at,
+            detached_since: attachment.detached_since,
         }
     }
 
@@ -719,6 +786,7 @@ impl SessionHost {
             broadcast: Arc::clone(&self.broadcast),
             retention_limit: self.delta_retention_limit,
             state: Mutex::new(SessionAuthority::new(id, cols, rows, title, cwd)),
+            attachment: Mutex::new(AttachmentState::new(unix_now_secs())),
             frame_ready: Condvar::new(),
             frame_gate: Mutex::new(()),
         });
@@ -819,6 +887,46 @@ impl SessionHost {
         Ok(hosted.attach_result(params))
     }
 
+    /// Record that a client connection attached to the session. Each
+    /// connection calls this at most once per attached session and pairs it
+    /// with [`Self::mark_detached`] on detach or connection drop.
+    pub fn mark_attached(&self, id: SessionId) -> Result<(), SessionHostError> {
+        self.hosted(id)?.mark_attached();
+        Ok(())
+    }
+
+    /// Record that a client connection detached from the session. A session
+    /// with no remaining attachments starts its idle countdown.
+    pub fn mark_detached(&self, id: SessionId) {
+        if let Ok(hosted) = self.hosted(id) {
+            hosted.mark_detached();
+        }
+    }
+
+    /// Close and kill every detached session that has been idle for at least
+    /// `ttl_secs` as of `now_secs`. A `ttl_secs` of `0` disables reaping.
+    pub fn reap_idle_detached(&self, now_secs: u64, ttl_secs: u64) -> Vec<SessionId> {
+        if ttl_secs == 0 {
+            return Vec::new();
+        }
+        let idle: Vec<SessionId> = {
+            let sessions = self.lock_sessions();
+            sessions
+                .iter()
+                .filter_map(|(id, hosted)| {
+                    hosted.is_idle_detached(now_secs, ttl_secs).then_some(*id)
+                })
+                .collect()
+        };
+        let mut closed = Vec::new();
+        for id in idle {
+            if self.close(id).is_ok() {
+                closed.push(id);
+            }
+        }
+        closed
+    }
+
     /// Current authoritative snapshot. Waits briefly for the actor's initial
     /// frame when the session has not published one yet.
     pub fn snapshot(&self, id: SessionId) -> Result<TerminalSnapshotResult, SessionHostError> {
@@ -835,7 +943,11 @@ impl SessionHost {
     /// Acknowledge deltas up to `seq` and trim them from the retention window.
     pub fn ack(&self, id: SessionId, seq: u64) -> Result<(), SessionHostError> {
         let hosted = self.hosted(id)?;
-        hosted.lock_state().ack(seq)
+        let result = hosted.lock_state().ack(seq);
+        if result.is_ok() {
+            hosted.touch();
+        }
+        result
     }
 
     /// Feed one client input into the session's ordered command queue.
@@ -855,6 +967,7 @@ impl SessionHost {
             SessionInput::Text { text } => hosted.handle.write_text(text.clone()),
             SessionInput::Paste { text } => hosted.handle.paste(text.clone()),
         }
+        hosted.touch();
         Ok(())
     }
 
@@ -867,6 +980,7 @@ impl SessionHost {
         }
         let hosted = self.hosted(id)?;
         hosted.handle.resize(cols, rows);
+        hosted.touch();
         Ok(())
     }
 
@@ -1487,5 +1601,56 @@ mod tests {
         let drain = stream.drain();
         assert!(drain.pushes.is_empty());
         assert!(drain.lagged.is_empty());
+    }
+
+    #[test]
+    fn attachment_state_and_idle_reaper_track_detached_sessions() {
+        let host = SessionHost::default();
+        let mut cleanup = Cleanup::new(&host);
+        let first = host.create(long_lived("attached")).expect("spawn first");
+        let first_id = cleanup.track(first.id());
+        let second = host.create(long_lived("detached")).expect("spawn second");
+        let second_id = cleanup.track(second.id());
+
+        let listed = host.list_sessions().sessions;
+        let info = |id: SessionId| {
+            listed
+                .iter()
+                .find(|session| session.session_id == id.to_string())
+                .cloned()
+                .expect("listed session")
+        };
+        assert!(!info(first_id).attached);
+        assert!(info(first_id).detached_since.is_some());
+        assert!(!info(second_id).attached);
+
+        host.mark_attached(first_id).expect("mark attached first");
+        host.mark_attached(second_id).expect("mark attached second");
+        let listed = host.list_sessions().sessions;
+        for id in [first_id, second_id] {
+            let session = listed
+                .iter()
+                .find(|session| session.session_id == id.to_string())
+                .expect("listed session");
+            assert!(session.attached);
+            assert!(session.detached_since.is_none());
+            assert!(session.created_at > 0);
+            assert!(session.last_active_at > 0);
+        }
+
+        host.mark_detached(first_id);
+        let listed = host.list_sessions().sessions;
+        let first_info = listed
+            .iter()
+            .find(|session| session.session_id == first_id.to_string())
+            .expect("first listed");
+        assert!(!first_info.attached);
+        assert!(first_info.detached_since.is_some());
+
+        let future = unix_now_secs().saturating_add(3_600);
+        assert!(host.reap_idle_detached(future, 0).is_empty());
+        assert_eq!(host.reap_idle_detached(future, 60), vec![first_id]);
+        assert!(host.get(first_id).is_none());
+        assert!(host.get(second_id).is_some());
     }
 }

@@ -1834,3 +1834,36 @@ _version: 2
 "使用正则表达式":
   en: "Use regular expression"
   zh-CN: "使用正则表达式"
+"结束会话":
+  en: "End session"
+  zh-CN: "结束会话"
+"关闭工作区":
+  en: "Close workspace"
+  zh-CN: "关闭工作区"
+"已关闭":
+  en: "Closed"
+  zh-CN: "已关闭"
+"至少保留一个打开的工作区":
+  en: "Keep at least one workspace open"
+  zh-CN: "至少保留一个打开的工作区"
+"工作区会话保留":
+  en: "Workspace session retention"
+  zh-CN: "工作区会话保留"
+"工作区超过该天数未打开时回收其远端会话，下次打开只恢复布局并提示":
+  en: "Reclaim a workspace's remote sessions after this many days without opening it; the next open restores the layout only and shows a notice"
+  zh-CN: "工作区超过该天数未打开时回收其远端会话，下次打开只恢复布局并提示"
+"{days} 天":
+  en: "{days} days"
+  zh-CN: "{days} 天"
+"结束远端会话「{title}」？其中的程序和 Agent 会被终止，无法恢复。":
+  en: "End remote session \"{title}\"? Its programs and agents will be terminated permanently."
+  zh-CN: "结束远端会话「{title}」？其中的程序和 Agent 会被终止，无法恢复。"
+"关闭会话「{title}」？其中仍有程序正在运行，会被终止。":
+  en: "Close session \"{title}\"? Programs are still running there and will be terminated."
+  zh-CN: "关闭会话「{title}」？其中仍有程序正在运行，会被终止。"
+"关闭会话「{title}」？":
+  en: "Close session \"{title}\"?"
+  zh-CN: "关闭会话「{title}」？"
+"工作区「{name}」超过 {days} 天未打开，已回收 {count} 个远端会话并恢复布局":
+  en: "Workspace \"{name}\" was not opened for more than {days} days; reclaimed {count} remote session(s) and restored the layout"
+  zh-CN: "工作区「{name}」超过 {days} 天未打开，已回收 {count} 个远端会话并恢复布局"

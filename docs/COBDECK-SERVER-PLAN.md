@@ -1360,3 +1360,33 @@ Desktop (cobdeck)
 - 待产品确认：桌面显式 resize 的 UI 入口（`resize_server_session` 目前仅窄范围 API）；侧栏“关闭会话”对服务端 pane 直接 `session.close` 的语义；普通关闭/删除 pane 仅 detach 留下的孤儿远端会话查询/回收策略。
 - 外部阻塞/未验证：Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产仍由外部构建/CI 提供。
 - `cob-control-protocol` 仅为协议契约（待办 7 首切片），尚未接入桌面本地控制面、`cobdeck ctl` CLI、MCP server 或 tmux shim。
+
+## 44. M2 第七阶段落地记录（2026-12-22）
+
+范围：按产品确认收口 M2 会话生命周期：显式关闭语义、工作区关闭/空闲回收、服务端空闲兜底回收（不新增桌面显式 resize UI）。
+
+### 44.1 产品确认与行为约定
+
+- **显式 resize**：选择 A，保持现状，不新增桌面 UI 入口；`resize_server_session` 继续作为窄范围 API/测试保留，服务端 pane 保持 `ResizePolicy::Manual`（权威网格不随窗格变化）。
+- **侧栏“关闭会话”**：对会话行弹出二次确认对话框（`关闭会话` / `结束会话`）；确认后显式结束会话（服务端 pane 发送 `session.close`，本地/SSH pane 直接关闭），不再跳过确认。
+- **删除/关闭 pane 与关闭 tab**：视为用户显式结束会话，服务端 pane 在 `close_pane_now`/`close_tabs_now` 中先 `close_server_session`（`session.close`）再 `kill`，不是 detach；延迟/待恢复远端 pane 记录中的会话身份也通过新 Client 异步 `session.close`。
+- **关闭工作区**：侧栏工作区右键菜单新增 `关闭工作区` / `打开工作区`（`cob-workspace` 的 `Workspace` 新增持久化 `closed` 与 `last_opened_at` 字段，向后兼容）；关闭时持久化布局身份、`kill` 各 pane（服务端会话只 `session.detach`）并保留 registry resume 记录与布局，当前工作区关闭后自动切到下一个打开的工作区；至少保留一个打开的工作区，有未保存编辑时拒绝关闭。`删除工作区…` 仍永久移除布局与工作区，并显式 `session.close` 其会话（含延迟记录）；多主机窗口的 `close_all_on_host` 同样显式结束会话。窗口关闭/意外崩溃仅 detach；窗口关闭前与窗口获得焦点/切换主机/重连前刷新当前工作区的 `last_opened_at`，使活跃工作区不会因长时间未点击而被误回收。
+- **空闲回收**：默认 7 天，设置页“连接”新增“工作区会话保留”下拉（1/3/7/14/30 天，`prefs.json` `workspace_session_idle_days`）；工作区超过阈值未打开时在下次打开/激活时回收其远端会话：清除 `layouts.json` 中对应 `server_session` 身份、移除 registry 记录、结束仍存活的后台 pane（若仍驻留内存）、通过布局/运行期记录的会话身份异步 `session.close` 旧会话，只恢复布局；被回收工作区的终端 pane 以新会话重新附着/创建，并弹出通知说明已回收数量与天数。
+
+### 44.2 服务端兜底（双保险）
+
+- **`cob-server-protocol::session::SessionInfo`**：新增可选/默认字段 `created_at`、`attached`、`last_active_at`、`detached_since`（旧客户端/旧服务端缺字段按默认值兼容，未提升 `PROTOCOL_VERSION`）。
+- **`cob-server-core::SessionHost`**：记录每会话 attach 引用计数、创建/最近活动/脱离时间（`mark_attached`/`mark_detached`/`touch`，input/resize/ack 刷新活动时间）；新增 `reap_idle_detached(now, ttl)` 关闭并终止空闲超过 TTL 的 detached 会话（含孤儿会话），`ttl=0` 禁用。
+- **`apps/server`**：`ServerConfig` 新增 `session_idle_ttl_secs`（默认 7 天，`--session-idle-ttl-seconds N` CLI 也可设为 0 禁用）；`Connection` 在 attach/detach/连接 Drop 时同步 `SessionHost` 附件计数，daemon 启动独立 `session-reaper` 线程按 `min(60s, ttl/4)` 周期回收；`--attach` 转发 TTL 参数给新启动的 daemon。
+- **bootstrap/桌面**：`cob-server-bootstrap` 新增 `launch_stdio_command_with_ttl`/`open_stdio_stream_with_ttl`；桌面 `ServerFs::handshake_client` 把当前 `prefs::workspace_session_ttl_secs()` 传给远端 `--attach`，使服务端兜底 TTL 与设置一致（已有 daemon 以启动时的 TTL 为准）。
+
+### 44.3 测试与验证
+
+- `cargo fmt --all -- --check` 通过；`pwsh -File scripts/test.ps1`（`cargo test --workspace` + `scripts/check-layers.ps1`）通过。
+- 新增/强化用例：`cob-server-core` 附件状态与空闲回收（`attachment_state_and_idle_reaper_track_detached_sessions`）；`apps/server` 连接存活/脱离后 `session.list` 的 `attached`/`detached_since`（扩展 `session_outlives_its_connection_and_can_be_attached_again`）；`cob-workspace` 关闭状态与 `last_opened_at` 往返及 `touch_opened` 保持关闭状态；既有 `cobdeck` `terminal_pane` 的 detach/close/Manual resize/恢复测试全部通过（386/0）。
+
+### 44.4 尚未完成/限制
+
+- 空闲回收在“打开/激活工作区”时惰性执行；仍驻留内存的后台工作区若超过阈值但一直未被打开，在下次激活时回收（服务端 TTL 只回收 detached 会话，不回收仍保持 attach 的后台工作区）。
+- 回收工作区的终端 pane 仍遵循既有远程布局恢复的延迟占位策略：通知立即弹出，点击对应终端 pane 时才以新会话创建（不重新 attach 旧会话）。
+- 真实桌面窗口 + 真实 SSH 主机的端到端验收（关闭/重启/断网/一周空闲回收）仍待交互式主机环境；`last_opened_at` 语义为最后一次激活/窗口焦点/关闭时间，时钟基于本机系统时间。

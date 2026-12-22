@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use cob_server_core::Core;
@@ -315,6 +315,7 @@ pub fn run_daemon(layout: &StateLayout, config: ServerConfig, core: Core) -> any
     })?;
     let endpoint = ipc_endpoint(layout).context("failed to derive the daemon endpoint")?;
     let core = Arc::new(core);
+    spawn_session_reaper(&core, config.session_idle_ttl_secs);
     match endpoint {
         #[cfg(unix)]
         IpcEndpoint::UnixSocket(path) => serve_unix(&path, config, core),
@@ -325,6 +326,49 @@ pub fn run_daemon(layout: &StateLayout, config: ServerConfig, core: Core) -> any
             let _ = (config, core);
             anyhow::bail!("daemon mode is not supported on this platform")
         }
+    }
+}
+
+/// How often the daemon checks detached sessions for expiry. Short enough to
+/// reap promptly in tests, capped at one minute for a week-long default.
+fn reaper_interval(ttl_secs: u64) -> Duration {
+    Duration::from_secs((ttl_secs / 4).clamp(1, 60))
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Reap detached sessions that have been idle past the daemon TTL. Runs for
+/// the daemon process lifetime; a TTL of `0` disables it.
+fn spawn_session_reaper(core: &Arc<Core>, ttl_secs: u64) {
+    if ttl_secs == 0 {
+        return;
+    }
+    let core = Arc::clone(core);
+    let interval = reaper_interval(ttl_secs);
+    if let Err(error) = std::thread::Builder::new()
+        .name("session-reaper".to_string())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(interval);
+                let closed = core
+                    .sessions()
+                    .reap_idle_detached(unix_now_secs(), ttl_secs);
+                if !closed.is_empty() {
+                    log::info!(
+                        "daemon: reaped {} idle detached session(s): {:?}",
+                        closed.len(),
+                        closed
+                    );
+                }
+            }
+        })
+    {
+        log::warn!("daemon: failed to start session reaper: {error}");
     }
 }
 

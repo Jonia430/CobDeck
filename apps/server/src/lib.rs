@@ -36,6 +36,9 @@ use cob_server_protocol::{
 /// treats the peer as gone.
 pub const HEARTBEAT_MISS_LIMIT: u32 = 3;
 
+/// Default idle lifetime of a detached session kept by the daemon: seven days.
+pub const DEFAULT_SESSION_IDLE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
 /// Upper bound on how long a connection waits between drains while at least
 /// one background request (search or read-only Git query) runs on a worker
 /// thread. Keeping the wait short lets completed responses reach the client
@@ -49,6 +52,9 @@ pub struct ServerConfig {
     pub platform: PlatformInfo,
     pub capabilities: Vec<String>,
     pub heartbeat_interval: Duration,
+    /// Detached sessions idle for at least this many seconds are reaped by the
+    /// daemon. `0` disables reaping.
+    pub session_idle_ttl_secs: u64,
 }
 
 impl ServerConfig {
@@ -69,11 +75,17 @@ impl ServerConfig {
                 CAPABILITY_TERMINAL.to_string(),
             ],
             heartbeat_interval: Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL_MS),
+            session_idle_ttl_secs: DEFAULT_SESSION_IDLE_TTL_SECS,
         }
     }
 
     pub fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
         self.heartbeat_interval = interval;
+        self
+    }
+
+    pub fn with_session_idle_ttl_secs(mut self, ttl_secs: u64) -> Self {
+        self.session_idle_ttl_secs = ttl_secs;
         self
     }
 
@@ -407,8 +419,17 @@ fn is_git_query(method: &str) -> bool {
 
 /// How far one connection has consumed the pushes of one attached session.
 struct AttachedSession {
+    session: u64,
     generation: u64,
     last_seq: u64,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        for attached in self.attached_sessions.values() {
+            self.core.sessions().mark_detached(attached.session);
+        }
+    }
 }
 
 /// State machine for one client connection.
@@ -969,13 +990,17 @@ impl Connection {
         self.ensure_session_stream();
         match self.core.sessions().attach(session_id, &params) {
             Ok(result) => {
-                self.attached_sessions.insert(
+                let previous = self.attached_sessions.insert(
                     result.session.session_id.clone(),
                     AttachedSession {
+                        session: session_id,
                         generation: result.generation,
                         last_seq: result.seq,
                     },
                 );
+                if previous.is_none() {
+                    let _ = self.core.sessions().mark_attached(session_id);
+                }
                 session_result(id, Ok(result))
             }
             Err(error) => {
@@ -999,7 +1024,9 @@ impl Connection {
         if self.core.sessions().get(session_id).is_none() {
             return ServerMessage::response_err(id, session_not_found(session_id));
         }
-        self.attached_sessions.remove(&session_id.to_string());
+        if let Some(attached) = self.attached_sessions.remove(&session_id.to_string()) {
+            self.core.sessions().mark_detached(attached.session);
+        }
         if self.attached_sessions.is_empty() {
             self.session_stream = None;
         }
@@ -1401,6 +1428,7 @@ mod tests {
             },
             capabilities: vec![CAPABILITY_HEALTH.into(), CAPABILITY_ECHO.into()],
             heartbeat_interval: Duration::from_millis(100),
+            session_idle_ttl_secs: DEFAULT_SESSION_IDLE_TTL_SECS,
         }
     }
 
@@ -3208,12 +3236,13 @@ mod tests {
         let listed: SessionListResult =
             serde_json::from_value(request_ok(&mut second, 1, METHOD_SESSION_LIST, json!({})))
                 .unwrap();
-        assert!(
-            listed
-                .sessions
-                .iter()
-                .any(|session| session.session_id == session_id)
-        );
+        let listed_session = listed
+            .sessions
+            .iter()
+            .find(|session| session.session_id == session_id)
+            .expect("session survives its first connection");
+        assert!(!listed_session.attached);
+        assert!(listed_session.detached_since.is_some());
         let snapshot: TerminalSnapshotResult = serde_json::from_value(request_ok(
             &mut second,
             2,
@@ -3231,9 +3260,19 @@ mod tests {
         .unwrap();
         assert_eq!(attached.mode, SessionAttachMode::Snapshot);
         assert!(attached.snapshot.is_some());
+        let listed: SessionListResult =
+            serde_json::from_value(request_ok(&mut second, 4, METHOD_SESSION_LIST, json!({})))
+                .unwrap();
+        assert!(
+            listed
+                .sessions
+                .iter()
+                .find(|session| session.session_id == session_id)
+                .is_some_and(|session| session.attached && session.detached_since.is_none())
+        );
         let ok: OperationResult = serde_json::from_value(request_ok(
             &mut second,
-            4,
+            5,
             METHOD_SESSION_CLOSE,
             json!({ "session_id": session_id }),
         ))

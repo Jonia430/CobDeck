@@ -317,8 +317,21 @@ pub fn info_command(binary_path: &str) -> String {
 /// `--attach` bridges the exec stream to the persistent daemon, starting one
 /// detached when none is listening, so sessions outlive a client connection.
 pub fn launch_stdio_command(binary_path: &str, state_root: &str) -> String {
+    launch_stdio_command_with_ttl(binary_path, state_root, None)
+}
+
+/// Like [`launch_stdio_command`], optionally forwarding the detached-session
+/// idle TTL used when this call starts a fresh daemon.
+pub fn launch_stdio_command_with_ttl(
+    binary_path: &str,
+    state_root: &str,
+    session_idle_ttl_secs: Option<u64>,
+) -> String {
+    let ttl = session_idle_ttl_secs
+        .map(|secs| format!(" --session-idle-ttl-seconds {secs}"))
+        .unwrap_or_default();
     format!(
-        "exec {} --attach --state-dir {}",
+        "exec {} --attach --state-dir {}{ttl}",
         shell_quote(binary_path),
         shell_quote(state_root)
     )
@@ -328,6 +341,11 @@ impl ServerInstall {
     /// `SSH exec` command that bridges this installed server's daemon to stdio.
     pub fn launch_stdio_command(&self) -> String {
         launch_stdio_command(&self.binary_path, &self.state_root)
+    }
+
+    /// `SSH exec` command that also forwards a detached-session idle TTL.
+    pub fn launch_stdio_command_with_ttl(&self, session_idle_ttl_secs: Option<u64>) -> String {
+        launch_stdio_command_with_ttl(&self.binary_path, &self.state_root, session_idle_ttl_secs)
     }
 }
 
@@ -341,8 +359,21 @@ pub async fn open_stdio_stream(
     control: &SshControl,
     install: &ServerInstall,
 ) -> Result<cob_ssh::ExecStream, BootstrapError> {
+    open_stdio_stream_with_ttl(control, install, None).await
+}
+
+/// Like [`open_stdio_stream`], forwarding an optional detached-session idle
+/// TTL to a daemon started by this attach.
+pub async fn open_stdio_stream_with_ttl(
+    control: &SshControl,
+    install: &ServerInstall,
+    session_idle_ttl_secs: Option<u64>,
+) -> Result<cob_ssh::ExecStream, BootstrapError> {
     control
-        .open_exec_stream(&install.launch_stdio_command(), LAUNCH_STREAM_TIMEOUT)
+        .open_exec_stream(
+            &install.launch_stdio_command_with_ttl(session_idle_ttl_secs),
+            LAUNCH_STREAM_TIMEOUT,
+        )
         .await
         .map_err(|error| BootstrapError::Remote(format!("server launch failed: {error:#}")))
 }

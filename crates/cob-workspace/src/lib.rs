@@ -104,6 +104,18 @@ pub struct Workspace {
     /// layout order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     session_order: Vec<String>,
+    /// Whether the user explicitly closed this workspace. A closed workspace
+    /// keeps its sidebar row and saved layout but has no live panes; opening
+    /// it attaches its remote sessions again.
+    #[serde(default, skip_serializing_if = "is_false")]
+    closed: bool,
+    /// Unix seconds when the workspace was last explicitly opened/activated.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    last_opened_at: u64,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 impl Workspace {
@@ -123,6 +135,8 @@ impl Workspace {
             created_at: now_secs(),
             show_terminals: false,
             session_order: Vec::new(),
+            closed: false,
+            last_opened_at: 0,
         }
     }
 
@@ -146,6 +160,8 @@ impl Workspace {
             created_at: now_secs(),
             show_terminals: false,
             session_order: Vec::new(),
+            closed: false,
+            last_opened_at: 0,
         }
     }
 
@@ -181,6 +197,28 @@ impl Workspace {
     /// Stable pane ids in the order the session sidebar should paint them.
     pub fn session_order(&self) -> &[String] {
         &self.session_order
+    }
+
+    /// Whether the user explicitly closed this workspace.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Unix seconds when the workspace was last opened/activated; `0` for a
+    /// workspace never opened since the field was added.
+    pub fn last_opened_at(&self) -> u64 {
+        self.last_opened_at
+    }
+
+    /// Record that the workspace was just opened/activated.
+    pub fn mark_opened(&mut self, now_secs: u64) {
+        self.closed = false;
+        self.last_opened_at = now_secs;
+    }
+
+    /// Record recent activity without changing the explicit closed state.
+    pub fn touch_opened(&mut self, now_secs: u64) {
+        self.last_opened_at = now_secs;
     }
 }
 
@@ -427,6 +465,48 @@ impl WorkspaceSet {
         self.normalize_sidebar();
         self.sync_workspace_order();
         Some(removed)
+    }
+
+    /// Turn ordinary terminal panes on or off in this workspace's sidebar
+    pub fn set_closed(&mut self, id: &str, closed: bool) -> bool {
+        if let Some(workspace) = self
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == id)
+        {
+            workspace.closed = closed;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Mark a workspace as opened now, clearing any closed state.
+    pub fn mark_opened(&mut self, id: &str, now_secs: u64) -> bool {
+        if let Some(workspace) = self
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == id)
+        {
+            workspace.mark_opened(now_secs);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Record activity for a workspace without clearing its closed state.
+    pub fn touch_opened(&mut self, id: &str, now_secs: u64) -> bool {
+        if let Some(workspace) = self
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == id)
+        {
+            workspace.touch_opened(now_secs);
+            true
+        } else {
+            false
+        }
     }
 
     /// Turn ordinary terminal panes on or off in this workspace's sidebar
@@ -2071,6 +2151,31 @@ mod tests {
             .expect("A's group survives B's write");
         assert_eq!(merged_group.name, "Group 1");
         assert_eq!(merged_group.members(), [a.as_str()]);
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn closed_state_and_last_opened_roundtrip_and_touch_keeps_closed() {
+        let state_dir = temp_dir("closed-roundtrip");
+        let path = state_dir.join("state.json");
+        let mut set = WorkspaceSet::default();
+        let first = set.add_remote("/srv/a").unwrap().id;
+        let second = set.add_remote("/srv/b").unwrap().id;
+        assert!(set.mark_opened(&first, 1_000));
+        assert!(set.set_closed(&first, true));
+        assert!(set.touch_opened(&first, 2_000));
+        assert!(set.get(&first).unwrap().is_closed());
+        assert_eq!(set.get(&first).unwrap().last_opened_at(), 2_000);
+        assert!(set.mark_opened(&first, 3_000));
+        assert!(!set.get(&first).unwrap().is_closed());
+        assert_eq!(set.get(&first).unwrap().last_opened_at(), 3_000);
+        assert!(set.set_closed(&second, true));
+        set.save(&path).unwrap();
+
+        let loaded = WorkspaceSet::load(&path).unwrap();
+        assert!(!loaded.get(&first).unwrap().is_closed());
+        assert_eq!(loaded.get(&first).unwrap().last_opened_at(), 3_000);
+        assert!(loaded.get(&second).unwrap().is_closed());
         let _ = fs::remove_dir_all(state_dir);
     }
 
