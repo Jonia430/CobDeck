@@ -163,6 +163,7 @@ CobDeck 尽力从实际运行对象获取版本：
 - `bottom(n)`
 - `top(n)`
 - `after_last_rule`
+- `prompt_box_body`：输入框上下两条水平分隔线之间的内容（与 Herdr 同名区域语义一致），用于识别空闲输入框，避免对话框中的 `❯` 选项行被误判为 idle
 
 匹配条件：
 

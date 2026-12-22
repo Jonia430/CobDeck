@@ -370,6 +370,20 @@ fn visible_lines_reads_the_live_screen_without_scrollback() {
 }
 
 #[test]
+fn visible_lines_into_keeps_spaces_between_words() {
+    let mut term = Terminal::new(60, 2, 10);
+    term.feed(
+        "\u{2191}/\u{2193} to navigate \u{b7} enter to select \u{b7} esc to cancel".as_bytes(),
+    );
+    let mut lines = Vec::new();
+    term.visible_lines_into(&mut lines);
+    assert_eq!(
+        lines[0],
+        "\u{2191}/\u{2193} to navigate \u{b7} enter to select \u{b7} esc to cancel"
+    );
+}
+
+#[test]
 fn visible_lines_into_reuses_the_row_buffers() {
     let mut term = Terminal::new(20, 3, 100);
     term.feed(b"one\r\ntwo\r\nthree");

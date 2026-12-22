@@ -123,10 +123,18 @@ mod tests {
 
     #[test]
     fn claude_prompt_is_idle() {
-        let prompt = format!("│ \u{276f}                      │");
         let detection = detect(
             "claude",
-            &screen("", &["previous answer", "────────────────", &prompt]),
+            &screen(
+                "",
+                &[
+                    "previous answer",
+                    "────────────────────────────────",
+                    "\u{276f} ",
+                    "────────────────────────────────",
+                    "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)",
+                ],
+            ),
         )
         .expect("idle prompt");
         assert_eq!(detection.state, ScreenState::Idle);
@@ -205,6 +213,76 @@ mod tests {
         .expect("transcript overlay");
         assert_eq!(transcript.rule, "transcript_viewer");
         assert_eq!(transcript.state, ScreenState::Skip);
+    }
+
+    #[test]
+    fn claude_ask_user_question_blocks() {
+        let detection = detect(
+            "claude",
+            &screen(
+                "\u{2733} Fruit preference AskUserQuestion",
+                &[
+                    "  Ask \u{b7} Fruit",
+                    "",
+                    "  Which fruit do you prefer?",
+                    "  \u{276f} 1. Apple",
+                    "       Crisp pome fruit, red or green.",
+                    "    2. Banana",
+                    "       Sweet tropical fruit in a peel.",
+                    "    3. Type something else",
+                    "",
+                    "  \u{2191}/\u{2193} to navigate \u{b7} enter to select \u{b7} esc to cancel",
+                ],
+            ),
+        )
+        .expect("ask dialog");
+        assert_eq!(detection.state, ScreenState::Blocked);
+        assert_eq!(detection.rule, "blocked_form");
+        assert!(detection.visible_blocker);
+    }
+
+    #[test]
+    fn claude_ask_user_question_variants_block() {
+        let other = detect(
+            "claude",
+            &screen(
+                "\u{2733} AskUserQuestion fruit preference",
+                &[
+                    "  Ask \u{b7} Fruit",
+                    "",
+                    "  Which fruit do you prefer?",
+                    "    1. Apple",
+                    "    2. Banana",
+                    "  \u{276f} 3. Cherry",
+                    "",
+                    "  \u{2191}/\u{2193} to navigate \u{b7} enter to submit \u{b7} ctrl+g to edit in Notepad \u{b7} esc to cancel",
+                ],
+            ),
+        )
+        .expect("free-text answer");
+        assert_eq!(other.state, ScreenState::Blocked);
+        assert_eq!(other.rule, "blocked_form");
+
+        let multi = detect(
+            "claude",
+            &screen(
+                "\u{2733} AskUserQuestion fruit preference prompt",
+                &[
+                    "  Ask \u{b7} Fruits",
+                    "",
+                    "  Which fruits do you like?",
+                    "  \u{276f} 1. [ ] Apple",
+                    "    2. [ ] Banana",
+                    "    3. [ ] Type something else",
+                    "       Submit",
+                    "",
+                    "  \u{2191}/\u{2193} to navigate \u{b7} space to toggle \u{b7} esc to cancel",
+                ],
+            ),
+        )
+        .expect("multi-select question");
+        assert_eq!(multi.state, ScreenState::Blocked);
+        assert_eq!(multi.rule, "blocked_form");
     }
 
     #[test]
