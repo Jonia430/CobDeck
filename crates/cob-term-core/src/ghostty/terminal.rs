@@ -1147,6 +1147,24 @@ impl Terminal {
                 );
                 text.clear();
                 while sys::ghostty_render_state_row_cells_next(cells_handle) {
+                    let mut packed: sys::GhosttyCell = 0;
+                    sys::ghostty_render_state_row_cells_get(
+                        cells_handle,
+                        sys::cell_data::RAW,
+                        &mut packed as *mut sys::GhosttyCell as *mut c_void,
+                    );
+                    let mut wide = sys::CELL_WIDE_NARROW;
+                    sys::ghostty_cell_get(
+                        packed,
+                        sys::packed_data::WIDE,
+                        &mut wide as *mut i32 as *mut c_void,
+                    );
+                    if matches!(
+                        wide,
+                        sys::CELL_WIDE_SPACER_TAIL | sys::CELL_WIDE_SPACER_HEAD
+                    ) {
+                        continue;
+                    }
                     let mut buffer = sys::Buffer {
                         ptr: text_buffer.as_mut_ptr(),
                         cap: text_buffer.len(),
@@ -1163,7 +1181,14 @@ impl Terminal {
                     if buffer.len <= text_buffer.len() {
                         let bytes = &text_buffer[..buffer.len];
                         if let Ok(value) = std::str::from_utf8(bytes) {
-                            text.push_str(value);
+                            if value.is_empty() {
+                                // Blank cells carry no grapheme; the frame
+                                // renderer draws them as a space, so the text
+                                // view must keep that column too.
+                                text.push(' ');
+                            } else {
+                                text.push_str(value);
+                            }
                         }
                     }
                 }

@@ -1,6 +1,6 @@
 schema_version = 1
 id = "claude"
-version = 2026112201
+version = 2026122201
 min_engine_version = 1
 aliases = ["claude-code"]
 
@@ -65,6 +65,8 @@ contains = ["esc to cancel"]
 any = [
   { contains = ["enter to confirm"] },
   { contains = ["enter to select"] },
+  { contains = ["enter to submit"] },
+  { contains = ["space to toggle"] },
 ]
 
 [[rules]]
@@ -143,7 +145,7 @@ not = [{ contains = ["do you want to proceed?"] }]
 id = "prompt_idle"
 state = "idle"
 priority = 950
-region = "bottom(6)"
+region = "prompt_box_body"
 visible_idle = true
 line_regex = ['^[\s│┃]*\x{276F}']
 not = [
@@ -152,6 +154,7 @@ not = [
   { contains = ["tab/arrow keys"] },
   { contains = ["arrow keys to navigate"] },
   { contains = ["↑↓ to navigate"] },
+  { contains = ["↑/↓ to navigate"] },
 ]
 
 [[rules]]

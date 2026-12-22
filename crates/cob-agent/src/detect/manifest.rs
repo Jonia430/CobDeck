@@ -241,6 +241,7 @@ enum Region {
     Bottom(usize),
     Top(usize),
     AfterLastRule,
+    PromptBoxBody,
 }
 
 impl Region {
@@ -250,6 +251,7 @@ impl Region {
             "whole" => Ok(Self::Whole),
             "title" => Ok(Self::Title),
             "after_last_rule" => Ok(Self::AfterLastRule),
+            "prompt_box_body" => Ok(Self::PromptBoxBody),
             _ => {
                 for (prefix, constructor) in [
                     ("bottom(", Self::Bottom as fn(usize) -> Self),
@@ -266,7 +268,7 @@ impl Region {
                     }
                 }
                 Err(format!(
-                    "region must be whole, title, top(n), bottom(n), or after_last_rule; got {trimmed:?}"
+                    "region must be whole, title, top(n), bottom(n), after_last_rule, or prompt_box_body; got {trimmed:?}"
                 ))
             }
         }
@@ -279,6 +281,7 @@ impl Region {
             Self::Bottom(count) => Cow::Owned(bottom_non_empty_lines(&screen.lines, *count)),
             Self::Top(count) => Cow::Owned(top_non_empty_lines(&screen.lines, *count)),
             Self::AfterLastRule => Cow::Owned(after_last_rule(&screen.lines)),
+            Self::PromptBoxBody => Cow::Owned(prompt_box_body(&screen.lines)),
         }
     }
 }
@@ -1030,17 +1033,44 @@ fn top_non_empty_lines(lines: &[String], count: usize) -> String {
 }
 
 fn after_last_rule(lines: &[String]) -> String {
-    let is_rule = |line: &str| {
-        let trimmed = line.trim();
-        trimmed.chars().count() >= 3
-            && trimmed
-                .chars()
-                .all(|ch| matches!(ch, '\u{2500}' | '\u{2501}' | '\u{2550}' | '-' | '\u{2014}'))
-    };
-    match lines.iter().rposition(|line| is_rule(line)) {
+    match lines.iter().rposition(|line| is_horizontal_rule(line)) {
         Some(index) => lines[index + 1..].join("\n"),
         None => lines.join("\n"),
     }
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.chars().count() >= 3
+        && trimmed
+            .chars()
+            .all(|ch| matches!(ch, '\u{2500}' | '\u{2501}' | '\u{2550}' | '-' | '\u{2014}'))
+}
+
+/// Lines between the composer box's top border (the second horizontal rule
+/// from the bottom) and the next rule. Mirrors Herdr's `prompt_box_body`
+/// region so option lists in dialogs are not read as the idle prompt.
+fn prompt_box_body(lines: &[String]) -> String {
+    let mut border_count = 0;
+    let mut top = None;
+    for (index, line) in lines.iter().enumerate().rev() {
+        if is_horizontal_rule(line) {
+            border_count += 1;
+            if border_count == 2 {
+                top = Some(index);
+                break;
+            }
+        }
+    }
+    let Some(top) = top else {
+        return String::new();
+    };
+    let end = lines[top + 1..]
+        .iter()
+        .position(|line| is_horizontal_rule(line))
+        .map(|relative| top + 1 + relative)
+        .unwrap_or(lines.len());
+    lines[top + 1..end].join("\n")
 }
 
 #[cfg(test)]

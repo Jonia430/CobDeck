@@ -363,7 +363,7 @@ OSC 7501 ; {"status":"blocked","label":"..."} BEL
 
 | Agent | 屏幕清单 | working | blocked | idle | 备注 |
 | --- | --- | --- | --- | --- | --- |
-| Claude Code | 是 | 是 | 是 | 是 | 2.1.316 已做真实 UI 采集 |
+| Claude Code | 是 | 是 | 是 | 是 | 2.1.316 已做真实 UI 采集；2.1.355 已校准 AskUserQuestion 对话框 |
 | Codex | 是 | 是 | 是 | 是 | 含 trust directory、startup update |
 | Gemini | 是 | 是 | 是 | 回退 | 规则来自 Herdr v0.9.5 |
 | OpenCode | 是 | 是 | 是 | 回退 | 含进度条 working |
@@ -442,6 +442,7 @@ COBDECK_AGENT_UI_CAPTURE=1 cargo test -p cob-session --test agent_ui_capture -- 
 已完成的真实验证：
 
 - Claude Code 2.1.316（Windows 11、ConPTY）核对了 workspace trust、permission prompt、生成中、transcript viewer、`/btw`、窄屏换行和 `/exit`；
+- Claude Code 2.1.355 核对了 AskUserQuestion 单选、多选与“Type something else”自由输入对话框：均命中 `blocked_form`，不置位完成未读；
 - 真实 SSH 主机（Alibaba Cloud Linux 8、OpenSSH、procps-ng）验证了 `Snapshot(None)` 和直接 Agent 归属；
 - 合成快照覆盖 fish、BusyBox、容器内 `sshd -D`、PID 命名空间边界和跨会话隔离。
 
