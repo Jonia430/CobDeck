@@ -1609,14 +1609,10 @@ fn sidebar_session_label(
     }
 }
 
-/// Plain terminals stay out of the agent-focused session list unless the
-/// session view or their workspace opts in. This is the same default as 0.1.
+/// Plain terminals stay out of the agent-focused session list unless their
+/// workspace opts in. This is the same default as 0.1.
 fn sidebar_session_visible(show_terminals: bool, has_agent: bool) -> bool {
     show_terminals || has_agent
-}
-
-fn sidebar_shows_terminals(session_show_terminals: bool, workspace_show_terminals: bool) -> bool {
-    session_show_terminals || workspace_show_terminals
 }
 
 fn pane_dock_key(host_id: &str, workspace_id: &str, tab_id: &str) -> String {
@@ -1628,8 +1624,7 @@ mod sidebar_session_tests {
     use super::{
         HostConnection, IconName, SIDEBAR_GROUP_INDENT, SIDEBAR_HOST_INDENT, host_children_visible,
         host_sidebar_collapsible, sidebar_row_indent, sidebar_session_label,
-        sidebar_session_visible, sidebar_shows_terminals, sidebar_tree_indent,
-        workspace_sidebar_icon,
+        sidebar_session_visible, sidebar_tree_indent, workspace_sidebar_icon,
     };
 
     #[test]
@@ -1719,14 +1714,6 @@ mod sidebar_session_tests {
     }
 
     #[test]
-    fn terminal_visibility_is_independent_of_the_session_scope() {
-        assert!(!sidebar_shows_terminals(false, false));
-        assert!(sidebar_shows_terminals(true, false));
-        assert!(sidebar_shows_terminals(false, true));
-        assert!(sidebar_shows_terminals(true, true));
-    }
-
-    #[test]
     fn host_and_group_rows_form_distinct_indent_levels() {
         assert_eq!(sidebar_tree_indent(false, false), 0.0);
         assert_eq!(sidebar_tree_indent(false, true), SIDEBAR_GROUP_INDENT);
@@ -1774,7 +1761,7 @@ struct SidebarSections {
     workspace_ratio: f32,
     collapsed: bool,
     sessions_show_all: bool,
-    sessions_show_terminals: bool,
+    show_terminals: bool,
     session_sort_mode: SessionSortMode,
     app: WeakEntity<DeckApp>,
 }
@@ -1979,7 +1966,7 @@ impl SidebarItem for SidebarSections {
     ) -> impl IntoElement {
         let collapsed = self.collapsed;
         let show_all = self.sessions_show_all;
-        let show_terminals = self.sessions_show_terminals;
+        let show_terminals = self.show_terminals;
         let session_sort_mode = self.session_sort_mode;
         let split_app = self.app.clone();
         let session_weak = self.app.clone();
@@ -2125,8 +2112,8 @@ impl SidebarItem for SidebarSections {
                                             true,
                                             move |_window, cx| {
                                                 let _ = terminal_weak.update(cx, |this, cx| {
-                                                    this.sessions_show_terminals = !show_terminals;
-                                                    cx.notify();
+                                                    let active = this.active_ws.clone();
+                                                    this.toggle_workspace_terminals(&active, cx);
                                                 });
                                             },
                                         )
@@ -6241,9 +6228,6 @@ pub struct DeckApp {
     /// live workspace on this host. 0.1 also resets this to current-only on
     /// launch.
     sessions_show_all: bool,
-    /// Runtime-only type filter for the session section. It is independent of
-    /// the workspace scope above, so the host-wide view can include terminals.
-    sessions_show_terminals: bool,
     /// Current session-section ordering. Default keeps a stable, manually
     /// adjustable order; Priority sorts by indicator precedence.
     session_sort_mode: SessionSortMode,
@@ -7962,7 +7946,6 @@ impl DeckApp {
             tab_marks: HashMap::new(),
             session_marks: HashMap::new(),
             sessions_show_all: false,
-            sessions_show_terminals: false,
             session_sort_mode: SessionSortMode::Default,
             session_manual_order: Vec::new(),
             sidebar_collapsed: false,
@@ -20287,8 +20270,7 @@ impl DeckApp {
             let Some(workspace) = self.workspaces.get(&workspace_id) else {
                 continue;
             };
-            let show_terminals =
-                sidebar_shows_terminals(self.sessions_show_terminals, workspace.show_terminals);
+            let show_terminals = workspace.show_terminals;
             let workspace_name = workspace.name.clone();
             let Some(space) = self.spaces.get(&workspace_id) else {
                 continue;
@@ -20510,7 +20492,10 @@ impl DeckApp {
                         workspace_ratio: cx.global::<Prefs>().sidebar_workspaces_ratio,
                         collapsed: self.sidebar_collapsed,
                         sessions_show_all: self.sessions_show_all,
-                        sessions_show_terminals: self.sessions_show_terminals,
+                        show_terminals: self
+                            .workspaces
+                            .get(&self.active_ws)
+                            .is_some_and(|workspace| workspace.show_terminals),
                         session_sort_mode: self.session_sort_mode,
                         app: section_app,
                     }),
@@ -21173,13 +21158,26 @@ impl DeckApp {
                 )
                 .content(
                     EmptyContent::new().child(
-                        Button::new("v1-empty-new-tab")
-                            .primary()
-                            .icon(IconName::Plus)
-                            .label(tr("新建终端"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.new_tab(window, cx);
-                            })),
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("v1-empty-new-workspace")
+                                    .icon(IconName::FolderPlus)
+                                    .label(tr("新建工作区…"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_add_workspace(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("v1-empty-new-tab")
+                                    .primary()
+                                    .icon(IconName::Plus)
+                                    .label(tr("新建终端"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.new_tab(window, cx);
+                                    })),
+                            ),
                     ),
                 )
                 .into_any_element();
