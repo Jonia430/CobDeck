@@ -235,29 +235,33 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ## 10. 下一步与当前待办
 
-> 2026-12-22 第三十阶段后更新。M0 与 M1 已收口（M1 共二十四个阶段），M2 第一、二、三、四、五、六波 T22–T25、T28–T31、T32–T34、T35、T36、T37、T38 已合入（§38、§39、§40、§41、§42、§43）；具体落地记录见 §11–§43，各阶段限制见对应 `x.3` 小节。M1 按 §7 验收口径收口：工作区文件树/事件/文件操作、搜索与传输协议/ServerFs、gix 监控与 Git 状态/diff/写操作、桌面 GIT 面板与 diff 走 Server、必要系统 Git fallback 均已实现并测试。M2 第一波交付协议契约/帧模型/投影句柄/持久 daemon 传输/`SessionHost`；第二波交付服务端会话权威 RPC 与推送、客户端会话 API 与 `AttachedSession`、`cob-term-gpui` 手工 resize 策略与显式 resize、bootstrap `--attach` 持久启动；第三波交付 `AttachedSession` 消费 `terminal.snapshot` 推送重同步、桌面端服务端会话投影适配模块 `server_session.rs` 与真实 daemon/attach 会话生命周期端到端验收（编号 token/resize 快照/detach/close）；第四波完成桌面端接线：远程 pane 走服务端权威投影会话、共享 Client、Manual 几何与显式 resize API、detach/close、断线按 `resume_state()` 新 Client resume、移除 `server_session` 的 `#[allow(dead_code)]`；第五波完成桌面重启重附着：`layouts.json` 的 `PaneRecord` 持久化服务端会话身份（session_id+label，不写 Frame/resume），重启恢复以 Snapshot 模式 attach 既有会话，陈旧 NotFound 清除记录并仅重建一次，关闭/退出先持久化再 detach，删除 pane/tab/工作区清理 registry；第六波在 Windows 上完成第五波构建/测试验证并修正陈旧会话回退分支字段名（§43），同时交付本地控制面纯协议 crate `cob-control-protocol`（待办 7 首切片，仅协议契约）。M2 代码切片已齐，真实桌面窗口 + 真实 SSH 主机的端到端验收仍为外部阻塞项，resize UI 入口/侧栏关闭语义/孤儿会话回收待产品确认。桌面下载续传 UI **不属于 M1 验收口径**，列为后续可选增强。当前待办按优先级排列：
+> 2026-12-22 第三十二阶段后更新。M0 与 M1 已收口（M1 共二十四个阶段），M2 第一至七阶段（T22–T25、T28–T31、T32–T34、T35、T36、T37、T38 及 §44，§38–§44）与 M3 第一波 T39、T40（§45）已合入；具体落地记录见 §11–§45，各阶段限制见对应 `x.3`/`x.4` 小节。M1 按 §7 验收口径收口：工作区文件树/事件/文件操作、搜索与传输协议/ServerFs、gix 监控与 Git 状态/diff/写操作、桌面 GIT 面板与 diff 走 Server、必要系统 Git fallback 均已实现并测试。M2 第一波交付协议契约/帧模型/投影句柄/持久 daemon 传输/`SessionHost`；第二波交付服务端会话权威 RPC 与推送、客户端会话 API 与 `AttachedSession`、`cob-term-gpui` 手工 resize 策略与显式 resize、bootstrap `--attach` 持久启动；第三波交付 `AttachedSession` 消费 `terminal.snapshot` 推送重同步、桌面端服务端会话投影适配模块 `server_session.rs` 与真实 daemon/attach 会话生命周期端到端验收（编号 token/resize 快照/detach/close）；第四波完成桌面端接线：远程 pane 走服务端权威投影会话、共享 Client、Manual 几何与显式 resize API、detach/close、断线按 `resume_state()` 新 Client resume、移除 `server_session` 的 `#[allow(dead_code)]`；第五波完成桌面重启重附着：`layouts.json` 的 `PaneRecord` 持久化服务端会话身份（session_id+label，不写 Frame/resume），重启恢复以 Snapshot 模式 attach 既有会话，陈旧 NotFound 清除记录并仅重建一次，关闭/退出先持久化再 detach，删除 pane/tab/工作区清理 registry；第六波在 Windows 上完成第五波构建/测试验证并修正陈旧会话回退分支字段名（§43），同时交付本地控制面纯协议 crate `cob-control-protocol`（待办 7 首切片，仅协议契约）。M2 代码切片与产品确认项已收口（第七阶段完成显式关闭确认、关闭工作区与空闲会话 TTL 兜底回收，§44），真实桌面窗口 + 真实 SSH 主机的端到端验收仍为外部阻塞项。M3 第一波已合入（§45）。桌面下载续传 UI **不属于 M1 验收口径**，列为后续可选增强。当前待办按优先级排列：
 
-1. **M2 终端与会话（代码切片已齐并在 Windows 验证；余真实主机验收与待确认项）**
-   - 已合入（§38–§42）：`cob-server-protocol::session`（含 `TerminalSnapshotEnvelope`/`TOPIC_TERMINAL_SNAPSHOT`）、`cob-term-core::projection`、`cob-session::spawn_projection`、`apps/server` 的 `--daemon`/`--attach` 与 `session.*`/`terminal.*` RPC/推送、`cob-server-core::SessionHost` 权威帧/seq/generation/增量保留/ack/推送流、`cob-server-client` typed 会话 API 与 `AttachedSession`（快照/续传增量回放、seq/generation 校验、`terminal.snapshot` 重同步与 `SessionUpdate::Snapshot`）、`cob-term-gpui` `ResizePolicy::{Auto,Manual}` 与 `TerminalView::resize_session`、`cob-server-bootstrap` 启动命令切 `--attach`、桌面端 `server_session.rs` 适配层（`spawn_server_session`/`ServerSessionControl`：帧发布/事件/ack/命令映射/resume 状态/detach→close）、`apps/server/tests/session_lifecycle.rs` 真实 daemon/attach 编号 token 端到端验收；桌面端远程 pane 已接入该投影会话（共享 `ServerFs::client()`、backend 解析前占位/SFTP 回退、`ResizePolicy::Manual` + 显式 `resize_server_session` API、普通关闭 detach/侧栏关闭会话 `session.close`、运行时 `ServerSessionRegistry` 与断线/主机重建后新 Client resume、移除 `#[allow(dead_code)]`）；第五波完成桌面重启重附着（`layout_store.rs` `ServerSessionIdentity`/`PaneRecord.server_session` 可选字段向后兼容、`ServerSessionRecord::from_identity`/`registry.put_if_absent`/`remove_workspace`/`scope.seed`、`attach_not_found` + 陈旧 NotFound 仅回退新建一次、`PaneEvent::ServerSessionChanged` 触发布局持久化、`kill_all_sessions` 先持久化再 detach、删除 pane/tab/工作区清理 registry）；第六波在 Windows 上验证第五波（`terminal_pane.rs` 字段名修正为既有 `server_not_found_fallback_used`、基线 `pane_dock.rs` rustfmt 格式整理；`cargo test --workspace` 71 个测试二进制全部通过、fmt/层检查通过，§43）。
-   - 下一步优先：① 真实桌面窗口 + 真实 SSH 主机上的关闭/重启/断网不影响远端会话与 Agent 的端到端验收（编号 token；需用户提供真实 SSH 主机与交互式桌面环境）；② 桌面显式 resize 的 UI 入口（`resize_server_session` 目前仅作窄范围 API 保留/测试覆盖）及侧栏关闭服务端会话的运行中终端确认语义待产品确认；③ 普通关闭/删除 pane 仅 detach 使远端会话在 daemon 存活，孤儿会话的查询/回收策略待定；④ 待 M2 上述验收/确认项落定后按 §7 收口 M2 再进入 M3。
+1. **M2 终端与会话（代码与产品确认项已收口；余真实主机验收）**
+   - 已合入（§38–§42）：`cob-server-protocol::session`（含 `TerminalSnapshotEnvelope`/`TOPIC_TERMINAL_SNAPSHOT`）、`cob-term-core::projection`、`cob-session::spawn_projection`、`apps/server` 的 `--daemon`/`--attach` 与 `session.*`/`terminal.*` RPC/推送、`cob-server-core::SessionHost` 权威帧/seq/generation/增量保留/ack/推送流、`cob-server-client` typed 会话 API 与 `AttachedSession`（快照/续传增量回放、seq/generation 校验、`terminal.snapshot` 重同步与 `SessionUpdate::Snapshot`）、`cob-term-gpui` `ResizePolicy::{Auto,Manual}` 与 `TerminalView::resize_session`、`cob-server-bootstrap` 启动命令切 `--attach`、桌面端 `server_session.rs` 适配层（`spawn_server_session`/`ServerSessionControl`：帧发布/事件/ack/命令映射/resume 状态/detach→close）、`apps/server/tests/session_lifecycle.rs` 真实 daemon/attach 编号 token 端到端验收；桌面端远程 pane 已接入该投影会话（共享 `ServerFs::client()`、backend 解析前占位/SFTP 回退、`ResizePolicy::Manual` + 显式 `resize_server_session` API、普通关闭 detach/侧栏关闭会话 `session.close`、运行时 `ServerSessionRegistry` 与断线/主机重建后新 Client resume、移除 `#[allow(dead_code)]`）；第五波完成桌面重启重附着（`layout_store.rs` `ServerSessionIdentity`/`PaneRecord.server_session` 可选字段向后兼容、`ServerSessionRecord::from_identity`/`registry.put_if_absent`/`remove_workspace`/`scope.seed`、`attach_not_found` + 陈旧 NotFound 仅回退新建一次、`PaneEvent::ServerSessionChanged` 触发布局持久化、`kill_all_sessions` 先持久化再 detach、删除 pane/tab/工作区清理 registry）；第六波在 Windows 上验证第五波（`terminal_pane.rs` 字段名修正为既有 `server_not_found_fallback_used`、基线 `pane_dock.rs` rustfmt 格式整理；`cargo test --workspace` 71 个测试二进制全部通过、fmt/层检查通过，§43）；第七阶段按产品确认收口：显式 resize 保持窄范围 API 不加桌面入口、侧栏“关闭会话”二次确认并显式结束、删除/关闭 pane/tab 显式 `session.close`、关闭工作区与 `last_opened_at`/空闲回收（默认 7 天/设置页“工作区会话保留”）、服务端 `SessionInfo` 活动/脱离字段与 `SessionHost::reap_idle_detached` 兜底（§44）。
+   - 下一步优先：① 真实桌面窗口 + 真实 SSH 主机上的关闭/重启/断网/空闲回收端到端验收（编号 token；需用户提供真实 SSH 主机与交互式桌面环境）。
    - 未验证/外部阻塞：Windows `--daemon`/`--attach` 已在历史 Windows 阶段本机测试（含 §40 编号 token 端到端用例），Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产仍由外部构建/CI 提供；daemon 重启恢复/长期会话持久化不在当前波次。
-2. **桌面端接入 server（M1 已完成，保留部署阻塞）**
+2. **M3 Agent 与任务（第一波已合入，§45；后续波次进行中）**
+   - 已合入（§45）：服务端 Agent 权威协议 `cob-server-protocol::agent`（`CAPABILITY_AGENT`、`agent.list`/`agent.snapshot`/`agent.respond`、`agent.changed`、`AgentSnapshot`/`PendingInteraction`/`AgentStatusDto`，`agent.respond` 复用 `SessionInput`）；`cob-server-core::AgentHost`（按 session 维护归一化快照、待处理队列、单调 seq、有界 `AgentStream` 推送、`state/agents/<session_id>.json` 原子持久化与关闭清理；复用 `SessionHandle::meta()`/`cob-agent::SessionStatus`，未知/无 Agent 保持终端投影；提供 `report_pending`/`clear_pending`/`resolve_pending` 公共 API）；`apps/server` 接线 `agent` capability/方法/推送/`state/agents` 目录；`cob-agent` 实现 OSC 7501 rev 0.4 P0+P1（`program_status.rs` 严格解析与 Records 生命周期/上限/clear/prompt/seen/reset/淘汰/查询应答、旧 JSON 方言与 8 秒 TTL 保留、优先级“已归属 Agent 规范记录 > 可见 blocker > 清单 > 启发式”、`done` 对齐 `finished_unread`、OSC 9;4 兜底、诊断区分 ProgramStatus、`SessionMeta` 暴露 `program_status`/`pending_interactions` 纯快照）；`cob-session` actor 经既有有序写路径写回 `?` 查询应答（先于后续 parser 应答）。
+   - 下一步优先：① 把 T40 的规范记录/待处理交互接入 T39 `AgentHost`（server 侧按 session 同步 `program_status`/`pending_interactions`，让 `agent.changed` 快照与 `agent.respond` 反映结构化上报；补齐 `agent.respond` 实际 PTY 写入字节断言）；② `cob-server-client` typed `agent.*` API 与 `agent.changed` 订阅消费，桌面端远程 pane 接入服务端 Agent 快照/待处理队列与重连恢复（未知 Agent 保持终端投影）；③ 真实 Agent（Claude Code/Codex/OpenCode）OSC 7501 上报与查询应答实测，评估 P2 屏幕采样降频与 Explain/UI 多记录展示；④ 真实桌面窗口 + 真实 SSH 主机端到端验收（外部阻塞）。
+   - 未验证/限制：规范记录尚未接入桌面/服务端快照消费；`done`/`finished_unread` 与 UI 粒度产品确认仍开放；不承诺 server/整机重启恢复运行中 Agent（§8 非目标）；外部阻塞同 M2（Unix socket、跨平台 server 二进制资产）。
+3. **桌面端接入 server（M1 已完成，保留部署阻塞）**
    - `Backend` 已有 `Server(ServerFs)` 变体并委托文件读写、搜索、事件与分块传输、Git 读写（§34）；`diff_pane.rs` 与 `app.rs` GIT 面板已接入 `ServerFs` 查询/写操作（§35）；远程窗口连接已按 `remote_server::connect_backend` 先探测远端目标并优先选择随包 server 二进制，探测失败或缺少对应资产时回退 SFTP（§36）；Server 工作区已接入服务端事件订阅（`files.changed`/`git.changed`/`events.lagged`，含 lag 回补、reset 全量刷新、通道关闭清理与重连重新订阅）驱动 FILES/GIT 自动刷新（§37）。
    - 打包内置各目标平台（Linux musl x86_64/aarch64、macOS x86_64/aarch64）的 `cobdeck-server` 二进制仍是外部阻塞：本机仅有 Windows GNU 目标，`build.ps1 -Package` 已能在 `apps/desktop/resources/server/<target>/cobdeck-server` 存在时复制到发行目录，但资产产物需由外部构建环境/CI 提供；真实 SSH 主机上的探测、上传权限与打包验证尚未实测。
    - 桌面下载续传 UI 调用方（`begin_download`/`resume_download`/`download_cancel` 续传与进度）尚未接入；该项不属于 M1 验收，留作后续可选增强。
-3. **桌面回收站与删除 UI**
+4. **桌面回收站与删除 UI**
    - 桌面删除确认弹窗已按 `can_recycle`/`remote` 能力区分（`DeleteDialogMode`）：Server 后端显示回收站选项与可撤销文案，SFTP `Remote` 保持永久删除提示，撤销路径复用 `FileUndoKind::Trashed` → `Backend::restore_trash`（§37）。回收站不可用（`Unsupported`）分支由后端 fail-closed 保留文件，真实主机未触发，仅单测/静态覆盖。
-4. **传输与事件收尾**
+5. **传输与事件收尾**
    - 传输会话仍仅保存在内存中，服务重启即丢失；`download.finish` 是否应强制读完范围待定。
    - 上传/下载进度节流间隔、进度日志配额与生命周期日志配额均已通过 `Core` 构造器与 server CLI 开关可调（§32、§33）；评估其他高频 topic（如 `files.changed`）的日志配额/合并策略（watcher 已有静默窗口合批）。
-5. **长操作与 Files 语义**
+6. **长操作与 Files 语义**
    - `files.search`/`files.find` 与服务端只读 Git 查询（`git.status`/`diff`/`log`/`show`/`branches`）已在后台线程执行并支持取消响应（§35、§36），并已有 stdio 端到端覆盖（§37）；Git 查询在 Core 中没有取消钩子：`Cancel` 会立即回 `cancelled` 并丢弃迟到结果，但 worker 仍执行到查询结束；Git 写操作与其他 RPC 仍在主循环同步执行。`Cancel` 帧先于对应 `Request` 帧的预取消不属于协议语义，会被当作未知 id no-op（`discard_early`）。
    - 更细分的文件/权限/冲突错误码按需补齐。
-6. **Git 深化**
+7. **Git 深化**
    - `diff`/`log`/`branches` 已切到 gix 主路径并保留系统 Git fallback（§31），filters/LFS pointer/submodule/异常仓库/等时间戳排序等兼容测试与差异修复已完成（§33）；后续扩展到 hooks、真实 LFS 进程与更复杂仓库布局。
    - 接入 merge/rebase/cherry-pick/abort/continue/resolve 等复杂写操作。
    - push 的凭据交互、超时与进度流建模。
-7. **Agent 控制面与多 agent 协作（2026-12-21 更新已确认范围；协议 crate 已落地，控制面/CLI 待实现）**
+8. **Agent 控制面与多 agent 协作（2026-12-21 更新已确认范围；协议 crate 已落地，控制面/CLI 待实现）**
    - 目标：让 CobDeck 内的 agent 能自动发现并操作 CobDeck 及同 workspace 的其他 agent——自己开 tab/分屏、启动子 agent、注入输入、读取屏幕、等待子 agent 空闲/退出、把焦点拉回自身，实现类似 tmux 的多 agent 协作，而不依赖外部 tmux。
    - 身份与自省：调用方以稳定 `pane_id` + 每 pane 独立的 capability token 识别（token 随终端启动环境注入）；tab/workspace 归属每次由布局实时反查，不依赖启动时环境变量快照。`whoami` 返回调用方 pane、当前 tab、workspace、cwd、agent 状态、host 等；`list` 的只读范围为 **B 档：仅调用方所在 workspace 内的全部 tab/pane 元数据**（id、标题、cwd、agent 状态、是否自己创建、是否可控制），不跨 workspace、不跨 host。
    - 布局与命名：`split` 在目标 pane（默认自身，可 `--pane`）所在 tab 内拆分（row/column，支持 `--cwd`/`--cmd`/`--title`/`--ratio`/`--no-focus`）；`new-tab` 在调用方所在 workspace 新建 tab（支持标题/cwd/命令/`--no-focus`）；`rename-pane` 改 `custom_title`；`rename-tab` 允许改自己创建的 tab，也允许改自己当前所在的 tab（不限定原为默认编号标题）。`send`/`capture`/`kill`/`rename-pane`/`split`/`focus` 仍限于自身 + 自己创建的 pane。
@@ -267,9 +271,9 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
    - 明确不暴露：工作区创建/删除/重命名/切换 active、改 workspace root/tag；跨 workspace/window 移动 tab/pane；host 切换与连接管理；设置、文件写、git 写；远程 pane（SSH/server）首版返回 `unsupported`；抢 OS 窗口焦点。
    - 首版技术选型：新增纯协议 crate `cob-control-protocol`（NDJSON 编解码，无 GPUI 依赖；已于第六波 T38 落地，§43：信封/11 个命令 DTO/`AgentStatus`/稳定错误码/纯 std 行编解码，仅依赖 serde/serde_json）+ 桌面端 `apps/desktop/src/control/` 本地控制面（回环 TCP `127.0.0.1:0` + NDJSON、状态目录 discovery 文件、监听在 `crate::runtime::runtime()`，需改 UI 状态的命令经每窗口 GPUI 任务回主线程）；外部入口为同二进制的 `cobdeck ctl` CLI（状态目录管理员 token 仅给外部 CLI，不注入 agent 环境；权限始终围绕 caller pane）。新 pane 注入 `COBDECK_CONTROL_ENDPOINT`/`COBDECK_CONTROL_TOKEN`/`COBDECK_PANE_ID`/`COBDECK_EXE`，不注入 workspace 快照。
    - 推进顺序：共享协议 crate（已完成）→ 桌面本地控制面 → `cobdeck ctl` CLI（MVP）→ MCP server（`cobdeck mcp`）→ tmux 兼容 shim（PATH 前置 + `$TMUX`/`$TMUX_PANE` 翻译 `split-window`/`send-keys`/`capture-pane`/`list-panes` 子集，用于只认 tmux 的官方多 agent 功能）→ skill/指令一键安装 → 远程 pane 控制面（经 `cobdeck-server` 协议扩展）。与 M3 相关但不由 M3 验收口径约束，暂列独立待办。
-8. **后续里程碑**
+9. **后续里程碑**
    - M1 已于 2026-12-20 第二十四阶段后按 §7 验收口径收口（§34–§37）；剩余外部阻塞为跨平台 `cobdeck-server` 二进制资产与真实 SSH 主机端到端验证；桌面下载续传 UI 作为后续可选增强，不阻塞 M1。
-   - M2 第一、二、三、四、五、六波 T22–T25、T28–T31、T32–T34、T35、T36、T37、T38 已合入（§38–§43），桌面端投影接线、桌面重启重附着与 Windows 构建验证已完成；按 §7 剩余真实主机断线恢复端到端（外部阻塞）与 resize UI/侧栏关闭/孤儿会话回收等待产品确认项；M3（Agent 状态与任务保持）依赖 M2；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。待办 7 控制面已完成协议 crate，下一步为桌面本地控制面。
+   - M2 第一至七阶段 T22–T25、T28–T31、T32–T34、T35、T36、T37、T38 已合入（§38–§44），桌面端投影接线、桌面重启重附着、Windows 构建验证与产品确认的会话生命周期收口已完成；按 §7 剩余真实主机断线恢复端到端（外部阻塞）。M3 第一波 T39、T40 已合入（§45），后续波次继续把结构化记录接入服务端 AgentHost、补齐客户端/桌面接线与真实上报验证；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。待办 8 控制面已完成协议 crate，下一步为桌面本地控制面。
 
 按切片推进时仍遵循“每个切片可独立测试、先协议/core 后桌面”，并同步更新对应落地记录与本待办列表。
 
@@ -1390,3 +1394,30 @@ Desktop (cobdeck)
 - 空闲回收在“打开/激活工作区”时惰性执行；仍驻留内存的后台工作区若超过阈值但一直未被打开，在下次激活时回收（服务端 TTL 只回收 detached 会话，不回收仍保持 attach 的后台工作区）。
 - 回收工作区的终端 pane 仍遵循既有远程布局恢复的延迟占位策略：通知立即弹出，点击对应终端 pane 时才以新会话创建（不重新 attach 旧会话）。
 - 真实桌面窗口 + 真实 SSH 主机的端到端验收（关闭/重启/断网/一周空闲回收）仍待交互式主机环境；`last_opened_at` 语义为最后一次激活/窗口焦点/关闭时间，时钟基于本机系统时间。
+
+## 45. M3 第一阶段落地记录（2026-12-22）
+
+范围：M3 第一波（服务端 Agent 权威状态协议/`AgentHost` 与结构化的 OSC 7501 rev 0.4 状态模型）；经集成分支 `integration/m3-wave-1`（提交 `fe2761e`、`010399f`、集成修正 `64402a7`，并与同期 `develop 46dcdf6` 合并为 `71b5bcd`；基于 `develop f60e1c1`）合入 `develop`。
+
+### 45.1 新增与调整
+
+- **`crates/cob-server-protocol/src/agent.rs` / `lib.rs`（T39，`feat/server-agents`，合入 `fe2761e`）**：新增 Agent 协议常量与 DTO：`CAPABILITY_AGENT = "agent"`、`agent.list`/`agent.snapshot`/`agent.respond`、`TOPIC_AGENT_CHANGED = "agent.changed"`；`AgentStatusDto`（starting/unknown/working/thinking/waiting/blocked/idle/exited/error）、`AgentIdentity`、`PendingInteraction { id, kind, prompt, created_seq }`、`AgentSnapshot`（session_id/seq/status/agent/title/task/cwd/exit_code/running/pending）、`AgentChangedEnvelope` 等；`agent.respond` 复用既有 `SessionInput` 编码。新增 4 个协议测试。
+- **`crates/cob-server-core/src/agents.rs`（新增，T39）**：`AgentHost` 按 `SessionId` 维护权威快照、待处理交互队列、单调 seq 与有界 `AgentStream` 推送；复用 `SessionHost`/`SessionHandle::meta()` 与 `cob-agent::SessionStatus`，未知/无 Agent 会话保持 `agent = None` 的终端投影；待处理交互提供 `report_pending`/`clear_pending`/`resolve_pending` 公共 API（结构化解析接线留后续波次）；`with_state_dir` 以 `cob-persist::write_atomic` 原子写入 `state/agents/<session_id>.json` 并在会话关闭时删除，不把旧文件复活为 live 会话。`sessions.rs` 最小钩子注册/移除会话并转发元数据变化，`input` 与 `respond_agent` 共用有序写入 helper、`touch()` 刷新活动时间；`Core` 增加 `agents()`/`with_agents_dir`，`workspace.rs` 接线 `agent.respond`。新增 11 个测试。
+- **`apps/server/src/lib.rs` / `main.rs`（T39）**：`ServerConfig` 声明 `agent` capability；`Connection` 处理 `agent.list`/`agent.snapshot`/`agent.respond`，首次 agent RPC 后建立 `AgentStream` 并在 `poll_events` 以单项写入者写出 `agent.changed`（分帧/seq/connection wake）；`build_core` 传入 `layout.agents_dir()`（覆盖 `--stdio`/`--daemon`）。新增 4 个连接层测试。
+- **`crates/cob-agent/src/program_status.rs`（新增）/`status.rs` / `lib.rs` / `Cargo.toml`（T40，`feat/agent-program-status`，合入 `010399f`）**：实现 OSC 7501 Program Status Protocol rev 0.4 解析与 `Records`（`Report`/`Clear`/`Query`、`ProgramState`/`Kind`/`Record`、4096 字节与 key/app/id/层数/段长/title/msg/256 记录上限、严格 base64/UTF-8/控制字符/state/kind/progress 校验、按 id 分层与级联 clear、prompt 保留 done/error、seen、reset、淘汰、`REPLY` 常量）；`status.rs` 规范解析优先并保留旧 JSON 方言及 8 秒 TTL，`StatusTracker` 按“已归属 Agent 的 live 规范记录 > 可见 blocker 覆盖非 blocked > 清单 > 启发式”判定，未归属 Agent 仅记录不产生徽标/状态/latch，`done` 对齐 `finished_unread`，OSC 9;4 root 兜底并在规范报告后停用、`ESC c` 后恢复，诊断区分 `ProgramStatus` 并去抖；`SessionMeta` 暴露 `program_status`/`pending_interactions` 纯快照；`lib.rs` 导出新类型。
+- **`crates/cob-session/src/actor.rs`（T40）**：`feed` 后经既有有序写路径写回 OSC 7501 `?` 查询应答（先于后续 parser 如 DA1 应答），保持单写者不丢字节/不重排；`cob-agent` 的 `Cargo.toml` 增加 `base64 = "0.22"`（`Cargo.lock` 既有版本）。新增 `cob-agent` 24 个测试与 `cob-session` 2 个测试（共 146/0、78/0）。
+- **集成修正**：`crates/cob-server-core/src/agents.rs` 测试夹具补全 T40 新增的 `SessionMeta` 字段（`64402a7`）；随后合并同期 `develop 46dcdf6`（含 `5e5db2f` 会话显式关闭/空闲回收与 `4a77f70` Claude ask 对话框检测），在 `apps/server/src/main.rs` 与 `crates/cob-server-core/src/sessions.rs` 保留双方语义（`71b5bcd`）。
+
+### 45.2 测试
+
+- 集成门禁（`integration/m3-wave-1 @ 71b5bcd`，基于 `develop 46dcdf6`）：`cargo fmt --all -- --check` 通过；`cargo test --workspace` 通过；`scripts/check-layers.ps1` 通过；release/package 未跑。
+- 切片测试：T39 `cargo test -p cob-server-protocol` 26/0（新增 4）、`cob-server-core` 89/0（新增 11）、`cobdeck-server` 69/0（lib 34，新增 4）；T40 `cargo test -p cob-agent -- --test-threads=4` 146/0（新增 24）、`cob-session` 78/0（新增 2）；fmt/layers 各自通过。
+- 清理：集成后按 `cob-worktree-cleanup` 以 `reference=integration/m3-wave-1` 清理 T39-server-agents、T40-agent-program-status（补丁等价、工作区干净、无活跃构建）；保留 I13-integration、T24-server-daemon（未合入）、I10/I12-integration（历史集成）与 reports；保留本地分支，未用 `--force`。
+
+### 45.3 M3 尚未完成
+
+- **结构化记录接线**：T40 的 `program_status`/`pending_interactions` 规范记录尚未接入 T39 `AgentHost`（当前待处理交互仅经 `AgentHost` 公共 API 上报/清除/解析；`agent.changed` 快照尚未反映规范记录），需后续波次在 server 侧按 session 同步并接入 `agent.respond`。
+- **桌面/客户端接线**：`cob-server-client` 尚无 typed `agent.*` API/订阅消费，桌面端远程 pane 仍只消费 `session.*` 终端投影与本地 `SessionMeta`，未消费服务端 Agent 快照/`agent.changed`，重连后的 Agent 快照与待处理队列恢复尚未在客户端/桌面落地。
+- **测试深度**：`agent.respond` 服务端测试以空文本断言解析/推送，未直接断言实际 PTY 写入字节（写路径与 `session.input` 共用 helper）；真实 Agent 上报（Claude Code/Codex/OpenCode）与未知 Agent 终端投影回归需在真实环境验证。
+- **P2/产品项**：OSC 7501 P2（有 live 规范报告时降低屏幕采样、Explain/UI 多记录展示）未做；`done`/`finished_unread` 与 UI 粒度的产品确认仍开放；真实桌面窗口 + 真实 SSH 主机端到端验收（外部阻塞）未做。
+- 外部阻塞：Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产仍由外部构建/CI 提供；不承诺 server/整机重启恢复运行中 Agent（§8 非目标）。
