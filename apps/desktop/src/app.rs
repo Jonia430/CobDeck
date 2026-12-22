@@ -6493,6 +6493,9 @@ impl DeckApp {
         if self.workspace_save_pending {
             self.save_workspaces();
         }
+        // Persist server session identities before handles drop and sessions
+        // detach, so a normal window close stays re-attachable after restart.
+        self.persist_layouts(cx);
         self.cancel_search();
         self.stop_server_events();
         let terminals: Vec<Entity<TerminalPane>> = self
@@ -7507,6 +7510,7 @@ impl DeckApp {
             }
             for id in &ids {
                 self.layouts.workspaces.remove(id);
+                self.server_sessions.remove_workspace(id);
                 if !self.removed_layouts.contains(id) {
                     self.removed_layouts.push(id.clone());
                 }
@@ -7537,6 +7541,7 @@ impl DeckApp {
                 .collect();
             for id in &ids {
                 slot.state.layouts.workspaces.remove(id);
+                slot.state.server_sessions.remove_workspace(id);
                 let _ = slot.state.workspaces.remove(id);
             }
             let _ = slot
@@ -9847,6 +9852,7 @@ impl DeckApp {
             self.cancel_search();
         }
         self.spaces.remove(id);
+        self.server_sessions.remove_workspace(id);
         self.layouts.workspaces.remove(id);
         self.removed_layouts.push(id.to_string());
         self.save_workspaces();
@@ -10406,6 +10412,11 @@ impl DeckApp {
                         this.connect_remote_backend(workspace_id, root, window, cx);
                     });
                 }
+                PaneEvent::ServerSessionChanged => {
+                    cx.defer_in(window, |this, _window, cx| {
+                        this.persist_layouts(cx);
+                    });
+                }
                 // A turn finished somewhere the user is not looking. A
                 // visible pane is acknowledged by the visibility sync and by
                 // the pane itself, so it never notifies.
@@ -10548,6 +10559,12 @@ impl DeckApp {
                 .get(&pane_id)
                 .cloned()
                 .unwrap_or_else(|| PaneRecord::terminal(tr("终端"), space.root_display()));
+            if let Some(context) = remote.as_ref()
+                && record.kind == PersistedPaneKind::Terminal
+                && let Some(identity) = record.server_session.as_ref()
+            {
+                context.scope(&pane_id).seed(identity);
+            }
             if should_defer_remote_terminal(remote.is_some(), &record) {
                 space.deferred_remote_terminals.insert(pane_id, record);
                 continue;
@@ -10641,11 +10658,17 @@ impl DeckApp {
                         match &pane.kind {
                             PaneKind::Terminal(terminal) => {
                                 let terminal = terminal.read(cx);
-                                PaneRecord::terminal(
+                                let mut record = PaneRecord::terminal(
                                     terminal.title().to_string(),
                                     terminal.cwd_display(),
                                 )
-                                .with_line_timestamps(terminal.line_timestamps())
+                                .with_line_timestamps(terminal.line_timestamps());
+                                if let Some((session_id, label)) =
+                                    terminal.server_session_identity()
+                                {
+                                    record.set_server_session(session_id, label);
+                                }
+                                record
                             }
                             PaneKind::Editor(editor) => {
                                 let editor = editor.read(cx);
@@ -10933,6 +10956,8 @@ impl DeckApp {
     }
 
     fn close_tabs_now(&mut self, tab_ids: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        let workspace_id = self.active_ws.clone();
+        let registry = self.server_sessions.clone();
         let Some(space) = self.current_space_mut() else {
             return;
         };
@@ -10951,6 +10976,10 @@ impl DeckApp {
                 {
                     terminal.update(cx, |terminal, cx| terminal.kill(cx));
                 }
+                registry.remove(&ServerSessionKey {
+                    workspace_id: workspace_id.clone(),
+                    pane_id: pane_id.to_string(),
+                });
                 space.pending_remote_panes.remove(pane_id);
                 space.deferred_remote_terminals.remove(pane_id);
             }
@@ -11019,6 +11048,8 @@ impl DeckApp {
     }
 
     fn close_pane_now(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace_id = self.active_ws.clone();
+        let registry = self.server_sessions.clone();
         let Some(space) = self.current_space_mut() else {
             return;
         };
@@ -11033,6 +11064,10 @@ impl DeckApp {
         {
             terminal.update(cx, |terminal, cx| terminal.kill(cx));
         }
+        registry.remove(&ServerSessionKey {
+            workspace_id,
+            pane_id: pane_id.to_string(),
+        });
         space.pending_remote_panes.remove(pane_id);
         space.deferred_remote_terminals.remove(pane_id);
         if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
@@ -11216,7 +11251,17 @@ impl DeckApp {
             .layout
             .split_pane(tab_id, pane_id, direction, split, pane.clone(), 0.5)
         {
-            space.panes.remove(&pane);
+            if let Some(PaneItem {
+                kind: PaneKind::Terminal(terminal),
+                ..
+            }) = space.panes.remove(&pane)
+            {
+                terminal.update(cx, |terminal, cx| terminal.kill(cx));
+            }
+            registry.remove(&ServerSessionKey {
+                workspace_id,
+                pane_id: pane,
+            });
             return;
         }
         if new_first {
@@ -19304,6 +19349,9 @@ fn master_record_restore(
                 return;
             }
             _ => {}
+        }
+        if let Some(identity) = record.server_session.as_ref() {
+            context.scope(pane_id).seed(identity);
         }
         let start = record
             .cwd

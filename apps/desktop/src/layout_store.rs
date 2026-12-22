@@ -27,6 +27,25 @@ pub enum PaneKind {
     Diff,
 }
 
+/// Identity of the authoritative `cobdeck-server` session backing a terminal
+/// pane. Only the identity survives a restart; mirror frames and resume state
+/// stay runtime-only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerSessionIdentity {
+    pub session_id: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl ServerSessionIdentity {
+    pub fn new(session_id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            label: label.into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PaneRecord {
     pub kind: PaneKind,
@@ -58,6 +77,10 @@ pub struct PaneRecord {
     /// intentionally independent of the preference for future terminals.
     #[serde(default, skip_serializing_if = "is_false")]
     pub show_line_timestamps: bool,
+    /// Remote terminal: the server session identity to re-attach after a
+    /// desktop restart. Missing in older layouts and never stores frame data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_session: Option<ServerSessionIdentity>,
 }
 
 impl PaneRecord {
@@ -73,12 +96,34 @@ impl PaneRecord {
             commit: None,
             external: false,
             show_line_timestamps: false,
+            server_session: None,
         }
     }
 
     pub fn with_line_timestamps(mut self, show: bool) -> Self {
         self.show_line_timestamps = show;
         self
+    }
+
+    pub fn with_server_session(
+        mut self,
+        session_id: impl Into<String>,
+        label: impl Into<String>,
+    ) -> Self {
+        self.set_server_session(session_id, label);
+        self
+    }
+
+    pub fn set_server_session(&mut self, session_id: impl Into<String>, label: impl Into<String>) {
+        self.server_session = Some(ServerSessionIdentity::new(session_id, label));
+    }
+
+    pub fn clear_server_session(&mut self) {
+        self.server_session = None;
+    }
+
+    pub fn server_session(&self) -> Option<&ServerSessionIdentity> {
+        self.server_session.as_ref()
     }
 
     pub fn editor(title: impl Into<String>, path: impl Into<String>) -> Self {
@@ -93,6 +138,7 @@ impl PaneRecord {
             commit: None,
             external: false,
             show_line_timestamps: false,
+            server_session: None,
         }
     }
 
@@ -108,6 +154,7 @@ impl PaneRecord {
             commit: None,
             external: true,
             show_line_timestamps: false,
+            server_session: None,
         }
     }
 
@@ -128,6 +175,7 @@ impl PaneRecord {
             commit: None,
             external: false,
             show_line_timestamps: false,
+            server_session: None,
         }
     }
 
@@ -147,6 +195,7 @@ impl PaneRecord {
             commit: None,
             external: false,
             show_line_timestamps: false,
+            server_session: None,
         }
     }
 
@@ -162,6 +211,7 @@ impl PaneRecord {
             commit: Some(revision.into()),
             external: false,
             show_line_timestamps: false,
+            server_session: None,
         }
     }
 }
@@ -441,6 +491,42 @@ mod tests {
         let restored: PaneRecord = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(restored, record);
         assert!(restored.external);
+    }
+
+    #[test]
+    fn server_session_identity_round_trips_without_frame_state() {
+        let record = PaneRecord::terminal("shell", "/srv/work")
+            .with_server_session("session-42", "tester@example");
+        let bytes = serde_json::to_vec(&record).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["server_session"]["session_id"], "session-42");
+        assert_eq!(value["server_session"]["label"], "tester@example");
+        assert!(
+            value.get("frame").is_none() && value.get("generation").is_none(),
+            "layouts must persist identity only, not mirror frame state"
+        );
+
+        let restored: PaneRecord = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored, record);
+        assert_eq!(
+            restored.server_session(),
+            Some(&ServerSessionIdentity::new("session-42", "tester@example"))
+        );
+    }
+
+    #[test]
+    fn old_pane_records_without_server_session_load_as_none() {
+        let record: PaneRecord =
+            serde_json::from_str(r#"{"kind":"terminal","title":"shell","cwd":"/srv/work"}"#)
+                .unwrap();
+        assert_eq!(record.server_session, None);
+        assert!(record.server_session().is_none());
+
+        let value = serde_json::to_value(&record).unwrap();
+        assert!(
+            value.get("server_session").is_none(),
+            "records without an identity keep the old JSON shape"
+        );
     }
 
     #[test]

@@ -44,6 +44,8 @@ use cob_session::{
 use cob_term_core::Frame;
 use tokio::sync::watch;
 
+use crate::layout_store::ServerSessionIdentity;
+
 /// State needed to resume a detached session without a fresh snapshot.
 pub(crate) struct SessionResume {
     pub(crate) frame: Frame,
@@ -77,11 +79,24 @@ pub(crate) struct ServerSessionRecord {
     pub(crate) resume: Option<SessionResume>,
 }
 
+impl ServerSessionRecord {
+    /// Build a snapshot-mode runtime record from a persisted layout identity.
+    /// Resume state is deliberately never persisted across processes.
+    pub(crate) fn from_identity(identity: &ServerSessionIdentity) -> Self {
+        Self {
+            session_id: identity.session_id.clone(),
+            label: identity.label.clone(),
+            resume: None,
+        }
+    }
+}
+
 /// Runtime-only registry of server sessions, keyed by workspace and pane.
 ///
-/// It is deliberately not persisted to layouts: a desktop restart does not
-/// re-attach old sessions in this wave. The registry keeps resume state across
-/// host reconnects and `Space` rebuilds inside one process.
+/// Only the session identity is persisted (in `layouts.json`); this registry
+/// keeps the runtime resume state across host reconnects and `Space` rebuilds
+/// inside one process. After a desktop restart the persisted identity seeds a
+/// record with `resume: None` so the pane attaches in snapshot mode.
 #[derive(Clone, Default)]
 pub(crate) struct ServerSessionRegistry {
     entries: Arc<Mutex<HashMap<ServerSessionKey, ServerSessionRecord>>>,
@@ -107,11 +122,28 @@ impl ServerSessionRegistry {
             .insert(key, record);
     }
 
+    /// Insert a record only if the key has no runtime entry; a live record
+    /// with resume state must win over a stale persisted identity.
+    pub(crate) fn put_if_absent(&self, key: ServerSessionKey, record: ServerSessionRecord) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(key)
+            .or_insert(record);
+    }
+
     pub(crate) fn remove(&self, key: &ServerSessionKey) {
         self.entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(key);
+    }
+
+    pub(crate) fn remove_workspace(&self, workspace_id: &str) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|key, _| key.workspace_id != workspace_id);
     }
 
     #[cfg(test)]
@@ -139,6 +171,15 @@ impl ServerSessionScope {
         self.registry.put(self.key.clone(), record);
     }
 
+    /// Seed the runtime registry from a persisted layout identity without
+    /// overwriting a newer runtime record that may still carry resume state.
+    pub(crate) fn seed(&self, identity: &ServerSessionIdentity) {
+        self.registry.put_if_absent(
+            self.key.clone(),
+            ServerSessionRecord::from_identity(identity),
+        );
+    }
+
     pub(crate) fn remove(&self) {
         self.registry.remove(&self.key);
     }
@@ -158,6 +199,7 @@ struct ControlShared {
     session_id: String,
     resume: Mutex<Option<SessionResume>>,
     closing: AtomicBool,
+    attach_not_found: AtomicBool,
     stop_tx: watch::Sender<bool>,
     end_tx: watch::Sender<Option<ServerSessionEnd>>,
 }
@@ -209,6 +251,12 @@ impl ServerSessionControl {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .map(SessionResume::clone)
+    }
+
+    /// Whether the initial `session.attach` failed with `NotFound`, meaning
+    /// the requested server session no longer exists.
+    pub(crate) fn attach_not_found(&self) -> bool {
+        self.shared.attach_not_found.load(Ordering::SeqCst)
     }
 
     /// Mark this session as closing before the `session.close` RPC starts.
@@ -269,6 +317,7 @@ pub(crate) fn spawn_server_session(
         session_id: session_id.clone(),
         resume: Mutex::new(None),
         closing: AtomicBool::new(false),
+        attach_not_found: AtomicBool::new(false),
         stop_tx,
         end_tx,
     });
@@ -341,7 +390,16 @@ async fn drive(
     let current = resume.as_ref().map(|state| state.frame.clone());
     let mut attached = match shared.client.attach_session(&params, current).await {
         Ok(attached) => attached,
-        Err(error) => return disconnected(peer, session_id, label, error),
+        Err(error) => {
+            if matches!(
+                &error,
+                ClientError::Protocol(protocol)
+                    if protocol.code == cob_server_protocol::ErrorCode::NotFound
+            ) {
+                shared.attach_not_found.store(true, Ordering::SeqCst);
+            }
+            return disconnected(peer, session_id, label, error);
+        }
     };
 
     let initial_frame = attached.frame().clone();
@@ -758,6 +816,26 @@ pub(crate) mod test_support {
         attach_result: SessionAttachResult,
         errors: HashMap<String, ProtocolError>,
     ) -> (Client, TestServer) {
+        start_server_scripted(create_session, Vec::new(), attach_result, errors).await
+    }
+
+    /// Like [`start_server_with_create`], but consumes `attach_script` for
+    /// the first `session.attach` calls before falling back to `attach_result`.
+    pub(crate) async fn start_server_with_attach_script(
+        create_session: Option<SessionInfo>,
+        attach_script: Vec<Result<SessionAttachResult, ProtocolError>>,
+        attach_result: SessionAttachResult,
+        errors: HashMap<String, ProtocolError>,
+    ) -> (Client, TestServer) {
+        start_server_scripted(create_session, attach_script, attach_result, errors).await
+    }
+
+    async fn start_server_scripted(
+        create_session: Option<SessionInfo>,
+        attach_script: Vec<Result<SessionAttachResult, ProtocolError>>,
+        attach_result: SessionAttachResult,
+        errors: HashMap<String, ProtocolError>,
+    ) -> (Client, TestServer) {
         let create_session = create_session.unwrap_or_else(|| attach_result.session.clone());
         let (client_side, server_side) = duplex(256 * 1024);
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMessage>();
@@ -772,6 +850,8 @@ pub(crate) mod test_support {
         });
 
         let errors = Arc::new(errors);
+        let attach_script = Arc::new(Mutex::new(std::collections::VecDeque::from(attach_script)));
+        let attach_result = Arc::new(attach_result);
         let reader_out = out_tx.clone();
         let reader_task = tokio::spawn(async move {
             let mut reader = BufReader::new(read_half);
@@ -797,44 +877,59 @@ pub(crate) mod test_support {
                 match decode::<ClientMessage>(&frame).expect("decode client message") {
                     ClientMessage::Request { id, method, params } => {
                         let _ = request_tx.send((method.clone(), params));
-                        let reply =
-                            if let Some(error) = errors.get(&method) {
-                                ServerMessage::response_err(id, error.clone())
-                            } else {
-                                match method.as_str() {
-                                    METHOD_SESSION_CREATE => ServerMessage::response_ok(
-                                        id,
-                                        serde_json::to_value(SessionCreateResult {
-                                            session: create_session.clone(),
-                                        })
-                                        .expect("serialize create result"),
-                                    ),
-                                    METHOD_SESSION_ATTACH => ServerMessage::response_ok(
-                                        id,
-                                        serde_json::to_value(&attach_result)
-                                            .expect("serialize attach result"),
-                                    ),
-                                    METHOD_SESSION_INPUT
-                                    | METHOD_SESSION_RESIZE
-                                    | METHOD_SESSION_ACK
-                                    | METHOD_SESSION_SET_PALETTE
-                                    | METHOD_SESSION_DETACH
-                                    | METHOD_SESSION_CLOSE => ServerMessage::response_ok(
+                        let reply = if let Some(error) = errors.get(&method) {
+                            ServerMessage::response_err(id, error.clone())
+                        } else {
+                            match method.as_str() {
+                                METHOD_SESSION_CREATE => ServerMessage::response_ok(
+                                    id,
+                                    serde_json::to_value(SessionCreateResult {
+                                        session: create_session.clone(),
+                                    })
+                                    .expect("serialize create result"),
+                                ),
+                                METHOD_SESSION_ATTACH => {
+                                    let scripted = attach_script
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                        .pop_front();
+                                    match scripted {
+                                        Some(Ok(result)) => ServerMessage::response_ok(
+                                            id,
+                                            serde_json::to_value(result)
+                                                .expect("serialize attach result"),
+                                        ),
+                                        Some(Err(error)) => ServerMessage::response_err(id, error),
+                                        None => ServerMessage::response_ok(
+                                            id,
+                                            serde_json::to_value(attach_result.as_ref())
+                                                .expect("serialize attach result"),
+                                        ),
+                                    }
+                                }
+                                METHOD_SESSION_INPUT
+                                | METHOD_SESSION_RESIZE
+                                | METHOD_SESSION_ACK
+                                | METHOD_SESSION_SET_PALETTE
+                                | METHOD_SESSION_DETACH
+                                | METHOD_SESSION_CLOSE => {
+                                    ServerMessage::response_ok(
                                         id,
                                         serde_json::to_value(
                                             cob_server_protocol::OperationResult::ok(),
                                         )
                                         .expect("serialize operation result"),
-                                    ),
-                                    _ => ServerMessage::response_err(
-                                        id,
-                                        ProtocolError::new(
-                                            ErrorCode::UnknownMethod,
-                                            format!("unknown method {method}"),
-                                        ),
-                                    ),
+                                    )
                                 }
-                            };
+                                _ => ServerMessage::response_err(
+                                    id,
+                                    ProtocolError::new(
+                                        ErrorCode::UnknownMethod,
+                                        format!("unknown method {method}"),
+                                    ),
+                                ),
+                            }
+                        };
                         let _ = reader_out.send(reply);
                     }
                     ClientMessage::Ping { id } => {
@@ -1267,6 +1362,7 @@ pub(crate) mod test_support {
             ServerSessionEnd::Disconnected(message) => message,
             other => panic!("expected Disconnected, got {other:?}"),
         };
+        assert!(control.attach_not_found());
         assert!(message.contains("no such session"), "{message}");
         match next_event(&handle).await {
             SessionEvent::Error(event_message) => assert_eq!(event_message, message),
