@@ -23739,41 +23739,41 @@ fn update_available_card(
     let action = match download {
         UpdateDownload::Downloading { progress, .. } => {
             let cancel_app = app.clone();
-            h_flex()
+            v_flex()
                 .w_full()
-                .items_center()
-                .gap_3()
+                .gap_1()
                 .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            Label::new(tr_args(
-                                "下载中 {percent}%",
-                                &[("percent", progress.to_string())],
-                            ))
-                            .text_xs(),
-                        )
-                        .child(
-                            Progress::new("v1-update-download-progress")
-                                .value(progress as f32)
-                                .large()
-                                .w_full()
-                                .accessibility_label(tr("更新下载进度")),
-                        ),
+                    Label::new(tr_args(
+                        "下载中 {percent}%",
+                        &[("percent", progress.to_string())],
+                    ))
+                    .text_xs(),
                 )
                 .child(
-                    Button::new("v1-cancel-update-download")
-                        .outline()
-                        .small()
-                        .icon(IconName::X)
-                        .label(tr("取消"))
-                        .tooltip(tr("取消下载"))
-                        .on_click(move |_, _, cx| {
-                            let _ =
-                                cancel_app.update(cx, |this, cx| this.cancel_update_download(cx));
-                        }),
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Progress::new("v1-update-download-progress")
+                                    .value(progress as f32)
+                                    .large()
+                                    .w_full()
+                                    .accessibility_label(tr("更新下载进度")),
+                            ),
+                        )
+                        .child(
+                            Button::new("v1-cancel-update-download")
+                                .ghost()
+                                .xsmall()
+                                .label(tr("取消"))
+                                .tooltip(tr("取消下载"))
+                                .on_click(move |_, _, cx| {
+                                    let _ = cancel_app
+                                        .update(cx, |this, cx| this.cancel_update_download(cx));
+                                }),
+                        ),
                 )
                 .into_any_element()
         }
