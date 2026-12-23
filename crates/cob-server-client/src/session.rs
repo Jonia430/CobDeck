@@ -19,11 +19,9 @@ use cob_server_protocol::{
     TerminalSnapshotEnvelope, TerminalSnapshotParams, TerminalSnapshotResult,
 };
 use cob_term_core::{Frame, FrameDelta};
-use serde::de::DeserializeOwned;
-use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::{Client, ClientError, EventView, decode_result};
+use crate::{Client, ClientError, EventView, decode_payload, decode_result, protocol_violation};
 
 impl Client {
     /// `session.create` RPC.
@@ -397,17 +395,8 @@ impl AttachedSession {
     }
 }
 
-fn decode_payload<T: DeserializeOwned>(topic: &str, payload: &Value) -> Result<T, ClientError> {
-    serde_json::from_value(payload.clone())
-        .map_err(|error| ClientError::Malformed(format!("invalid {topic} payload: {error}")))
-}
-
 fn apply_delta(frame: &mut Frame, delta: &TerminalFrameDelta) -> Result<(), ClientError> {
     FrameDelta::from(delta.clone())
         .apply(frame)
         .map_err(|error| protocol_violation(format!("terminal delta rejected: {error}")))
-}
-
-fn protocol_violation(message: impl Into<String>) -> ClientError {
-    ClientError::Protocol(ProtocolError::new(ErrorCode::Internal, message))
 }

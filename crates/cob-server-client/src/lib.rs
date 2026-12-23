@@ -157,6 +157,18 @@ pub(crate) fn decode_result<R: DeserializeOwned>(
         .map_err(|error| ClientError::Malformed(format!("invalid {method} result: {error}")))
 }
 
+pub(crate) fn decode_payload<T: DeserializeOwned>(
+    topic: &str,
+    payload: &Value,
+) -> Result<T, ClientError> {
+    serde_json::from_value(payload.clone())
+        .map_err(|error| ClientError::Malformed(format!("invalid {topic} payload: {error}")))
+}
+
+pub(crate) fn protocol_violation(message: impl Into<String>) -> ClientError {
+    ClientError::Protocol(ProtocolError::new(ErrorCode::Internal, message))
+}
+
 impl Shared {
     async fn send(&self, message: &ClientMessage) -> Result<(), ClientError> {
         let mut bytes =

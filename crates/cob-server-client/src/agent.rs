@@ -7,14 +7,12 @@
 
 use cob_server_protocol::{
     AgentChangedEnvelope, AgentListResult, AgentRespondParams, AgentRespondResult, AgentSnapshot,
-    AgentSnapshotParams, ErrorCode, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SNAPSHOT,
-    ProtocolError, SessionInput, TOPIC_AGENT_CHANGED,
+    AgentSnapshotParams, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SNAPSHOT,
+    SessionInput, TOPIC_AGENT_CHANGED,
 };
-use serde::de::DeserializeOwned;
-use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::{Client, ClientError, EventView, decode_result};
+use crate::{Client, ClientError, EventView, decode_payload, decode_result, protocol_violation};
 
 impl Client {
     /// `agent.list` RPC: one complete snapshot per hosted session.
@@ -143,13 +141,4 @@ impl AgentWatch {
             return Ok(self.snapshot.clone());
         }
     }
-}
-
-fn decode_payload<T: DeserializeOwned>(topic: &str, payload: &Value) -> Result<T, ClientError> {
-    serde_json::from_value(payload.clone())
-        .map_err(|error| ClientError::Malformed(format!("invalid {topic} payload: {error}")))
-}
-
-fn protocol_violation(message: impl Into<String>) -> ClientError {
-    ClientError::Protocol(ProtocolError::new(ErrorCode::Internal, message))
 }
