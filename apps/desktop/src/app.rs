@@ -15797,6 +15797,47 @@ impl DeckApp {
         cx.notify();
     }
 
+    /// Native folder picker for a local workspace. Filling the field and
+    /// returning focus to it keeps the dialog's Add button as the explicit
+    /// confirm, matching the remote suggestion list.
+    fn pick_local_workspace_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_remote() || self.add_ws_input.is_none() {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let paths = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => {
+                    log::warn!("choose workspace folder: {error}");
+                    return;
+                }
+                Err(_) => return,
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(input) = this.add_ws_input.clone() else {
+                    return;
+                };
+                let value = path.to_string_lossy().into_owned();
+                input.update(cx, |state, cx| {
+                    state.set_value(value, window, cx);
+                    state.focus(window, cx);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// A suggestion click completes the typed path and lists its children.
     fn pick_remote_dir(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(input) = self.add_ws_input.clone() else {
@@ -19640,6 +19681,58 @@ mod session_pane_zoom_tests {
         });
     }
 
+    #[gpui_kit::test]
+    fn local_add_workspace_uses_the_native_folder_picker(cx: &mut TestAppContext) {
+        let shell = open_shell(cx);
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.open_add_workspace(window, cx);
+            });
+        });
+
+        // Cancelling the picker leaves the typed path untouched.
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                let input = app.add_ws_input.clone().expect("add input");
+                input.update(cx, |state, cx| state.set_value("typed", window, cx));
+                app.pick_local_workspace_folder(window, cx);
+            });
+        });
+        assert!(shell.cx.did_prompt_for_paths());
+        shell.cx.simulate_path_prompt_response(|options| {
+            assert!(!options.files);
+            assert!(options.directories);
+            assert!(!options.multiple);
+            None
+        });
+        shell.cx.cx.run_until_parked();
+        shell.cx.update(|_, cx| {
+            let input = shell.app.read(cx).add_ws_input.clone().expect("add input");
+            assert_eq!(input.read(cx).value().as_ref(), "typed");
+        });
+
+        // A chosen folder fills the field for confirmation.
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.pick_local_workspace_folder(window, cx);
+            });
+        });
+        assert!(shell.cx.did_prompt_for_paths());
+        let chosen = shell._dirs[1].path().to_path_buf();
+        let expected = chosen.clone();
+        shell
+            .cx
+            .simulate_path_prompt_response(move |_| Some(vec![expected.clone()]));
+        shell.cx.cx.run_until_parked();
+        shell.cx.update(|_, cx| {
+            let input = shell.app.read(cx).add_ws_input.clone().expect("add input");
+            assert_eq!(
+                input.read(cx).value().as_ref(),
+                chosen.to_string_lossy().as_ref()
+            );
+        });
+    }
+
     fn draw_command_palette_frame(shell: &mut TestShell<'_>) {
         shell.cx.run_until_parked();
         shell.cx.update(|window, cx| {
@@ -22186,7 +22279,28 @@ impl DeckApp {
         let Some(input) = self.add_ws_input.clone() else {
             return div().into_any_element();
         };
-        let picker = self.is_remote().then(|| {
+        let is_remote = self.is_remote();
+        let path_input = if is_remote {
+            Input::new(&input).into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(Input::new(&input)))
+                .child(
+                    Button::new("v1-add-ws-browse")
+                        .ghost()
+                        .icon(IconName::FolderOpen)
+                        .tooltip(tr("选择文件夹…"))
+                        .accessibility_label(tr("选择文件夹…"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_local_workspace_folder(window, cx);
+                        })),
+                )
+                .into_any_element()
+        };
+        let picker = is_remote.then(|| {
             (
                 self.remote_picker.dirs.clone(),
                 self.remote_picker.loading,
@@ -22335,7 +22449,7 @@ impl DeckApp {
             .w_full()
             .gap_3()
             .pt_4()
-            .child(Input::new(&input))
+            .child(path_input)
             .children(picker_view)
             .child(recent_view)
             .child(

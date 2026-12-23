@@ -1375,6 +1375,9 @@ _version: 2
 "选择 OneKey":
   en: "Choose OneKey"
   zh-CN: "选择 OneKey"
+"选择文件夹…":
+  en: "Choose folder…"
+  zh-CN: "选择文件夹…"
 "配色模式":
   en: "Color mode"
   zh-CN: "配色模式"
