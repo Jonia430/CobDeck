@@ -42,7 +42,7 @@ use gpui_kit::{
 
 use crate::backend::Backend;
 use crate::i18n::{tr, tr_args};
-use crate::pane_dock::PaneDragSource;
+use crate::pane_dock::{PaneDragSource, PaneZoomControl};
 use crate::prefs::{self, DiffViewMode, Prefs};
 use crate::runtime;
 
@@ -223,6 +223,10 @@ pub struct DiffPane {
     selection_auto_scroll: AutoScroll,
     /// Drag handle supplied by the hosting Dock panel; `None` outside the Dock.
     pane_drag: Option<PaneDragSource>,
+    /// Maximize/restore handle supplied by the hosting Dock panel.
+    pane_zoom: Option<PaneZoomControl>,
+    /// Whether the hosting pane is currently zoomed.
+    pane_zoomed: bool,
     _find_sub: Subscription,
 }
 
@@ -327,6 +331,8 @@ impl DiffPane {
             selection_drag: None,
             selection_auto_scroll: AutoScroll::default(),
             pane_drag: None,
+            pane_zoom: None,
+            pane_zoomed: false,
             _find_sub: find_sub,
         };
         this.load(cx);
@@ -335,6 +341,23 @@ impl DiffPane {
 
     pub(crate) fn set_pane_drag(&mut self, drag: Option<PaneDragSource>, cx: &mut Context<Self>) {
         self.pane_drag = drag;
+        cx.notify();
+    }
+
+    pub(crate) fn set_pane_zoom_control(
+        &mut self,
+        control: Option<PaneZoomControl>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pane_zoom = control;
+        cx.notify();
+    }
+
+    pub(crate) fn set_pane_zoomed(&mut self, zoomed: bool, cx: &mut Context<Self>) {
+        if self.pane_zoomed == zoomed {
+            return;
+        }
+        self.pane_zoomed = zoomed;
         cx.notify();
     }
 
@@ -835,6 +858,11 @@ impl DiffPane {
                         }
                     }))
             }))
+            .children(
+                self.pane_zoom
+                    .as_ref()
+                    .map(|control| control.button("diff-pane-zoom", self.pane_zoomed, cx)),
+            )
             .into_any_element()
     }
 

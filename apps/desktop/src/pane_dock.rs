@@ -176,6 +176,60 @@ pub(crate) fn dragged_pane_id(drag: &AnyDrag) -> Option<&str> {
         .map(|drag| drag.pane_id.as_str())
 }
 
+/// Maximize/restore handle supplied by the hosting Dock panel so editor and
+/// diff headers offer the same control as terminal title bars.
+#[derive(Clone)]
+pub(crate) struct PaneZoomControl {
+    owner: WeakEntity<DeckApp>,
+    tab_id: String,
+    pane_id: String,
+}
+
+impl PaneZoomControl {
+    fn new(owner: WeakEntity<DeckApp>, tab_id: &str, pane_id: &str) -> Self {
+        Self {
+            owner,
+            tab_id: tab_id.to_string(),
+            pane_id: pane_id.to_string(),
+        }
+    }
+
+    /// Build the shared title-bar zoom button for this pane.
+    pub(crate) fn button(&self, id_prefix: &str, zoomed: bool, cx: &App) -> Button {
+        let shortcut = cx
+            .global::<Prefs>()
+            .shortcuts
+            .get("toggle_pane_zoom")
+            .cloned();
+        let owner = self.owner.clone();
+        let tab_id = self.tab_id.clone();
+        let pane_id = self.pane_id.clone();
+        Button::new(SharedString::from(format!("{id_prefix}-{}", self.pane_id)))
+            .icon(if zoomed {
+                IconName::Minimize2
+            } else {
+                IconName::Maximize2
+            })
+            .tooltip(title_button_tooltip(
+                if zoomed {
+                    tr("还原窗格")
+                } else {
+                    tr("最大化窗格")
+                },
+                shortcut.as_deref(),
+            ))
+            .ghost()
+            .xsmall()
+            .tab_stop(false)
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let _ = owner.update(cx, |app, cx| {
+                    app.dock_pane_toggle_zoom(&tab_id, &pane_id, cx);
+                });
+            })
+    }
+}
+
 /// Drag source for panes that draw their own header instead of using the
 /// Dock's title bar (editor and diff panes).
 #[derive(Clone)]
@@ -694,12 +748,19 @@ impl DockPanePanel {
     fn attach_pane_drag(&self, cx: &mut Context<Self>) {
         let source =
             PaneDragSource::for_panel(PanelId::from(cx.entity().entity_id()), self.pane_id.clone());
+        let zoom = PaneZoomControl::new(self.owner.clone(), &self.tab_id, &self.pane_id);
         match &self.content {
             PaneDockContent::Editor(pane) => {
-                pane.update(cx, |pane, cx| pane.set_pane_drag(Some(source), cx));
+                pane.update(cx, |pane, cx| {
+                    pane.set_pane_drag(Some(source), cx);
+                    pane.set_pane_zoom_control(Some(zoom), cx);
+                });
             }
             PaneDockContent::Diff(pane) => {
-                pane.update(cx, |pane, cx| pane.set_pane_drag(Some(source), cx));
+                pane.update(cx, |pane, cx| {
+                    pane.set_pane_drag(Some(source), cx);
+                    pane.set_pane_zoom_control(Some(zoom), cx);
+                });
             }
             PaneDockContent::Terminal(_)
             | PaneDockContent::DeferredTerminal { .. }
@@ -796,6 +857,15 @@ impl BasePanel for DockPanePanel {
 
     fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, cx: &mut Context<Self>) {
         self.zoomed = zoomed;
+        match &self.content {
+            PaneDockContent::Editor(pane) => {
+                pane.update(cx, |pane, cx| pane.set_pane_zoomed(zoomed, cx));
+            }
+            PaneDockContent::Diff(pane) => {
+                pane.update(cx, |pane, cx| pane.set_pane_zoomed(zoomed, cx));
+            }
+            _ => {}
+        }
         cx.notify();
     }
 }
@@ -885,37 +955,8 @@ impl Panel for DockPanePanel {
             }
             match button {
                 TerminalTitleButton::Zoom => {
-                    let owner = owner.clone();
-                    let tab_id = tab_id.clone();
-                    let pane_id = pane_id.clone();
-                    buttons.push(
-                        Button::new(SharedString::from(format!(
-                            "terminal-title-zoom-{}",
-                            self.pane_id
-                        )))
-                        .icon(if self.zoomed {
-                            IconName::Minimize2
-                        } else {
-                            IconName::Maximize2
-                        })
-                        .tooltip(title_button_tooltip(
-                            if self.zoomed {
-                                tr("还原窗格")
-                            } else {
-                                tr("最大化窗格")
-                            },
-                            shortcuts.get("toggle_pane_zoom").map(String::as_str),
-                        ))
-                        .ghost()
-                        .xsmall()
-                        .tab_stop(false)
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            let _ = owner.update(cx, |app, cx| {
-                                app.dock_pane_toggle_zoom(&tab_id, &pane_id, cx);
-                            });
-                        }),
-                    );
+                    let control = PaneZoomControl::new(owner.clone(), &tab_id, &pane_id);
+                    buttons.push(control.button("terminal-title-zoom", self.zoomed, cx));
                 }
                 TerminalTitleButton::LineTimestamps if is_terminal => {
                     let owner = owner.clone();
@@ -1097,9 +1138,35 @@ impl Render for DockPanePanel {
                     .into_any_element()
             }
             PaneDockContent::Editor(pane) => {
-                div().size_full().child(pane.clone()).into_any_element()
+                let owner = self.owner.clone();
+                let tab_id = self.tab_id.clone();
+                let pane_id = self.pane_id.clone();
+                div()
+                    .id(("dock-pane-activate", cx.entity().entity_id()))
+                    .size_full()
+                    .capture_any_mouse_down(move |_, window, cx| {
+                        let _ = owner.update(cx, |app, cx| {
+                            app.dock_pane_activate(&tab_id, &pane_id, window, cx);
+                        });
+                    })
+                    .child(pane.clone())
+                    .into_any_element()
             }
-            PaneDockContent::Diff(pane) => div().size_full().child(pane.clone()).into_any_element(),
+            PaneDockContent::Diff(pane) => {
+                let owner = self.owner.clone();
+                let tab_id = self.tab_id.clone();
+                let pane_id = self.pane_id.clone();
+                div()
+                    .id(("dock-pane-activate", cx.entity().entity_id()))
+                    .size_full()
+                    .capture_any_mouse_down(move |_, window, cx| {
+                        let _ = owner.update(cx, |app, cx| {
+                            app.dock_pane_activate(&tab_id, &pane_id, window, cx);
+                        });
+                    })
+                    .child(pane.clone())
+                    .into_any_element()
+            }
             PaneDockContent::DeferredTerminal {
                 title,
                 remote_available,

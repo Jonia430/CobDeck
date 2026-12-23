@@ -49,7 +49,7 @@ use crate::image_viewer::{
     image_clamp_pan, image_fit_scale, image_frame_index, schedule_image_frame,
 };
 use crate::markdown::{self, BlockLineSpan, ImageBases, MAX_PREVIEW_BYTES};
-use crate::pane_dock::PaneDragSource;
+use crate::pane_dock::{PaneDragSource, PaneZoomControl};
 use crate::prefs::{self, AutoSaveMode, Prefs};
 
 const TCL_HIGHLIGHTS_QUERY: &str = r#"
@@ -290,6 +290,10 @@ pub struct EditorPane {
     first_paint_logged: bool,
     /// Drag handle supplied by the hosting Dock panel; `None` outside the Dock.
     pane_drag: Option<PaneDragSource>,
+    /// Maximize/restore handle supplied by the hosting Dock panel.
+    pane_zoom: Option<PaneZoomControl>,
+    /// Whether the hosting pane is currently zoomed.
+    pane_zoomed: bool,
     _state_sub: Subscription,
 }
 
@@ -416,12 +420,31 @@ impl EditorPane {
             opened_at: Instant::now(),
             first_paint_logged: false,
             pane_drag: None,
+            pane_zoom: None,
+            pane_zoomed: false,
             _state_sub: state_sub,
         }
     }
 
     pub(crate) fn set_pane_drag(&mut self, drag: Option<PaneDragSource>, cx: &mut Context<Self>) {
         self.pane_drag = drag;
+        cx.notify();
+    }
+
+    pub(crate) fn set_pane_zoom_control(
+        &mut self,
+        control: Option<PaneZoomControl>,
+        cx: &mut Context<Self>,
+    ) {
+        self.pane_zoom = control;
+        cx.notify();
+    }
+
+    pub(crate) fn set_pane_zoomed(&mut self, zoomed: bool, cx: &mut Context<Self>) {
+        if self.pane_zoomed == zoomed {
+            return;
+        }
+        self.pane_zoomed = zoomed;
         cx.notify();
     }
 
@@ -1675,6 +1698,10 @@ impl Render for EditorPane {
         } else {
             None
         };
+        let zoom_control = self
+            .pane_zoom
+            .as_ref()
+            .map(|control| control.button("editor-pane-zoom", self.pane_zoomed, cx));
 
         let key_context = if self.markdown {
             "MarkdownEditor"
@@ -1738,7 +1765,8 @@ impl Render for EditorPane {
                         } else {
                             warning
                         })
-                    })),
+                    }))
+                    .children(zoom_control),
             )
             .children(truncated.then(|| {
                 div()
