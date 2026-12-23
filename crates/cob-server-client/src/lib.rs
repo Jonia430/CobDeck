@@ -36,7 +36,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+mod agent;
 mod session;
+pub use agent::*;
 pub use session::*;
 
 /// Default deadline for one RPC request.
@@ -1112,15 +1114,18 @@ async fn read_frame_async<R: AsyncBufRead + Unpin>(
 mod tests {
     use super::*;
     use cob_server_protocol::{
+        AgentChangedEnvelope, AgentIdentity, AgentListResult, AgentRespondResult, AgentSnapshot,
+        AgentStatusDto, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SNAPSHOT,
         METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE,
         METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_LIST, METHOD_SESSION_RESIZE,
-        METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT, SessionAckParams, SessionAttachMode,
-        SessionAttachParams, SessionAttachResult, SessionCreateParams, SessionCreateResult,
-        SessionDetachParams, SessionEventDto, SessionEventEnvelope, SessionInfo, SessionInput,
-        SessionInputParams, SessionListResult, SessionResizeParams, SessionSetPaletteParams,
-        TOPIC_FILES_CHANGED, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA, TOPIC_TERMINAL_SNAPSHOT,
-        TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta, TerminalPalette,
-        TerminalSnapshotEnvelope, TerminalSnapshotParams, TerminalSnapshotResult,
+        METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT, PendingInteraction, SessionAckParams,
+        SessionAttachMode, SessionAttachParams, SessionAttachResult, SessionCreateParams,
+        SessionCreateResult, SessionDetachParams, SessionEventDto, SessionEventEnvelope,
+        SessionInfo, SessionInput, SessionInputParams, SessionListResult, SessionResizeParams,
+        SessionSetPaletteParams, TOPIC_AGENT_CHANGED, TOPIC_FILES_CHANGED, TOPIC_SESSION_EVENT,
+        TOPIC_TERMINAL_DELTA, TOPIC_TERMINAL_SNAPSHOT, TerminalDeltaEnvelope, TerminalFrame,
+        TerminalFrameDelta, TerminalPalette, TerminalSnapshotEnvelope, TerminalSnapshotParams,
+        TerminalSnapshotResult,
     };
     use cob_term_core::{CellData, Frame, FrameData, FrameDelta, Palette};
     use serde_json::json;
@@ -1224,6 +1229,15 @@ mod tests {
         async fn send_session_event(&mut self, event_seq: u64, envelope: &SessionEventEnvelope) {
             self.send_event(
                 TOPIC_SESSION_EVENT,
+                event_seq,
+                serde_json::to_value(envelope).unwrap(),
+            )
+            .await;
+        }
+
+        async fn send_agent_changed(&mut self, event_seq: u64, envelope: &AgentChangedEnvelope) {
+            self.send_event(
+                TOPIC_AGENT_CHANGED,
                 event_seq,
                 serde_json::to_value(envelope).unwrap(),
             )
@@ -2890,5 +2904,465 @@ mod tests {
     fn attached_session_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<AttachedSession>();
+    }
+
+    fn agent_snapshot(session_id: &str, seq: u64, status: AgentStatusDto) -> AgentSnapshot {
+        AgentSnapshot {
+            session_id: session_id.to_string(),
+            seq,
+            status,
+            agent: Some(AgentIdentity {
+                id: "claude".into(),
+                name: Some("Claude Code".into()),
+                version: Some("2.1.0".into()),
+            }),
+            title: Some("fix tests".into()),
+            task: Some("run cargo test".into()),
+            cwd: Some("/srv/app".into()),
+            exit_code: None,
+            running: true,
+            pending: Vec::new(),
+        }
+    }
+
+    fn pending_interaction(id: &str, created_seq: u64) -> PendingInteraction {
+        PendingInteraction {
+            id: id.to_string(),
+            kind: "permission".into(),
+            prompt: "Allow edit?".into(),
+            created_seq,
+        }
+    }
+
+    fn agent_envelope(snapshot: &AgentSnapshot) -> AgentChangedEnvelope {
+        AgentChangedEnvelope {
+            session_id: snapshot.session_id.clone(),
+            seq: snapshot.seq,
+            snapshot: snapshot.clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_rpcs_send_typed_params_and_decode_results() {
+        let baseline = agent_snapshot("s-1", 4, AgentStatusDto::Blocked);
+        let server_baseline = baseline.clone();
+        let (client, server) = scripted_client(move |mut server| {
+            let baseline = server_baseline.clone();
+            async move {
+                let (id, params) = server.expect_request(METHOD_AGENT_LIST).await;
+                assert_eq!(params, json!({}));
+                server
+                    .reply_ok(
+                        id,
+                        &AgentListResult {
+                            agents: vec![baseline.clone()],
+                        },
+                    )
+                    .await;
+
+                let (id, params) = server.expect_request(METHOD_AGENT_SNAPSHOT).await;
+                assert_eq!(params, json!({"session_id": "s-1"}));
+                server.reply_ok(id, &baseline).await;
+
+                let (id, params) = server.expect_request(METHOD_AGENT_RESPOND).await;
+                assert_eq!(
+                    params,
+                    json!({
+                        "session_id": "s-1",
+                        "interaction_id": "p-1",
+                        "input": {"kind": "text", "text": "always"}
+                    })
+                );
+                let resolved = AgentSnapshot {
+                    pending: Vec::new(),
+                    seq: 5,
+                    status: AgentStatusDto::Working,
+                    ..baseline.clone()
+                };
+                server
+                    .reply_ok(
+                        id,
+                        &AgentRespondResult {
+                            snapshot: resolved.clone(),
+                        },
+                    )
+                    .await;
+
+                let (id, _) = server.expect_request(METHOD_AGENT_RESPOND).await;
+                server
+                    .reply_error(
+                        id,
+                        ProtocolError::new(ErrorCode::NotFound, "interaction not found: p-2"),
+                    )
+                    .await;
+
+                let (id, _) = server.expect_request(METHOD_AGENT_RESPOND).await;
+                server
+                    .reply_error(
+                        id,
+                        ProtocolError::new(ErrorCode::InvalidParams, "unknown input kind"),
+                    )
+                    .await;
+
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let list = client.agent_list().await.unwrap();
+        assert_eq!(list.agents, vec![baseline.clone()]);
+        let snapshot = client.agent_snapshot("s-1").await.unwrap();
+        assert_eq!(snapshot, baseline);
+        let responded = client
+            .agent_respond("s-1", "p-1", SessionInput::text("always"))
+            .await
+            .unwrap();
+        assert_eq!(responded.snapshot.seq, 5);
+        assert_eq!(responded.snapshot.status, AgentStatusDto::Working);
+        assert!(responded.snapshot.pending.is_empty());
+        match client
+            .agent_respond("s-1", "p-2", SessionInput::text("always"))
+            .await
+            .unwrap_err()
+        {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::NotFound);
+                assert_eq!(error.message, "interaction not found: p-2");
+            }
+            other => panic!("expected not_found, got {other:?}"),
+        }
+        match client
+            .agent_respond("s-1", "p-1", SessionInput::text("always"))
+            .await
+            .unwrap_err()
+        {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::InvalidParams);
+                assert_eq!(error.message, "unknown input kind");
+            }
+            other => panic!("expected invalid_params, got {other:?}"),
+        }
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_agent_starts_from_snapshot_and_keeps_followup_push() {
+        let baseline = agent_snapshot("s-1", 5, AgentStatusDto::Blocked);
+        let pushed = AgentSnapshot {
+            pending: vec![pending_interaction("p-1", 6)],
+            seq: 6,
+            status: AgentStatusDto::Waiting,
+            ..baseline.clone()
+        };
+        let server_baseline = baseline.clone();
+        let server_pushed = pushed.clone();
+        let (client, server) = scripted_client(move |mut server| {
+            let baseline = server_baseline.clone();
+            let pushed = server_pushed.clone();
+            async move {
+                let (id, params) = server.expect_request(METHOD_AGENT_SNAPSHOT).await;
+                assert_eq!(params, json!({"session_id": "s-1"}));
+                server.reply_ok(id, &baseline).await;
+                // Sent immediately after the response: the receiver must have
+                // been registered before the request.
+                server
+                    .send_agent_changed(80, &agent_envelope(&pushed))
+                    .await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let mut watch = client.watch_agent("s-1").await.unwrap();
+        assert_eq!(watch.session_id(), "s-1");
+        assert_eq!(watch.snapshot(), &baseline);
+        let update = watch.recv().await.unwrap();
+        assert_eq!(update, pushed);
+        assert_eq!(watch.snapshot(), &pushed);
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_agent_ignores_other_topics_sessions_and_stale_seq() {
+        let baseline = agent_snapshot("s-1", 4, AgentStatusDto::Idle);
+        let other_session = agent_snapshot("other", 100, AgentStatusDto::Exited);
+        let stale = AgentSnapshot {
+            seq: 4,
+            status: AgentStatusDto::Error,
+            ..baseline.clone()
+        };
+        let gap = AgentSnapshot {
+            pending: vec![pending_interaction("p-2", 8)],
+            seq: 8,
+            status: AgentStatusDto::Blocked,
+            ..baseline.clone()
+        };
+        let duplicate = AgentSnapshot {
+            seq: 8,
+            status: AgentStatusDto::Idle,
+            ..baseline.clone()
+        };
+        let behind = AgentSnapshot {
+            seq: 7,
+            status: AgentStatusDto::Idle,
+            ..baseline.clone()
+        };
+        let next = AgentSnapshot {
+            pending: Vec::new(),
+            seq: 11,
+            status: AgentStatusDto::Working,
+            ..baseline.clone()
+        };
+        let server_baseline = baseline.clone();
+        let server_other = AgentChangedEnvelope {
+            session_id: other_session.session_id.clone(),
+            seq: other_session.seq,
+            snapshot: other_session,
+        };
+        let (client, server) = scripted_client(move |mut server| {
+            let baseline = server_baseline.clone();
+            let other = server_other.clone();
+            let stale = stale.clone();
+            let gap = gap.clone();
+            let duplicate = duplicate.clone();
+            let behind = behind.clone();
+            let next = next.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_AGENT_SNAPSHOT).await;
+                server.reply_ok(id, &baseline).await;
+                server
+                    .send_event(TOPIC_FILES_CHANGED, 90, json!({"workspace_id": "ws"}))
+                    .await;
+                server.send_agent_changed(91, &other).await;
+                server.send_agent_changed(92, &agent_envelope(&stale)).await;
+                let mut older = agent_envelope(&stale);
+                older.seq = 3;
+                older.snapshot.seq = 3;
+                server.send_agent_changed(93, &older).await;
+                server.send_agent_changed(94, &agent_envelope(&gap)).await;
+                server
+                    .send_agent_changed(95, &agent_envelope(&duplicate))
+                    .await;
+                server
+                    .send_agent_changed(96, &agent_envelope(&behind))
+                    .await;
+                server.send_agent_changed(97, &agent_envelope(&next)).await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let mut watch = client.watch_agent("s-1").await.unwrap();
+        assert_eq!(watch.snapshot(), &baseline);
+        // Seq 8 skips over 5..7, which is accepted as a complete snapshot.
+        let update = watch.recv().await.unwrap();
+        assert_eq!(update.seq, 8);
+        assert_eq!(update.status, AgentStatusDto::Blocked);
+        assert_eq!(update.pending, vec![pending_interaction("p-2", 8)]);
+        assert_eq!(watch.snapshot(), &update);
+        let update = watch.recv().await.unwrap();
+        assert_eq!(update.seq, 11);
+        assert_eq!(update.status, AgentStatusDto::Working);
+        assert!(update.pending.is_empty());
+        assert_eq!(watch.snapshot(), &update);
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_agent_reports_malformed_changed_payload() {
+        let baseline = agent_snapshot("s-1", 1, AgentStatusDto::Starting);
+        let (client, server) = scripted_client(move |mut server| {
+            let baseline = baseline.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_AGENT_SNAPSHOT).await;
+                server.reply_ok(id, &baseline).await;
+                server
+                    .send_event(TOPIC_AGENT_CHANGED, 10, json!({"not": "an envelope"}))
+                    .await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let mut watch = client.watch_agent("s-1").await.unwrap();
+        match watch.recv().await.unwrap_err() {
+            ClientError::Malformed(message) => {
+                assert!(message.contains("agent.changed"), "{message}");
+            }
+            other => panic!("expected malformed agent.changed payload, got {other:?}"),
+        }
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_agent_rejects_inconsistent_envelopes() {
+        let baseline = agent_snapshot("s-1", 3, AgentStatusDto::Idle);
+        let wrong_session = agent_snapshot("other", 5, AgentStatusDto::Working);
+        let mismatched_seq = AgentSnapshot {
+            seq: 6,
+            status: AgentStatusDto::Working,
+            ..baseline.clone()
+        };
+        let server_baseline = baseline.clone();
+        let server_wrong_session = wrong_session.clone();
+        let server_mismatched_seq = mismatched_seq.clone();
+        let (client, server) = scripted_client(move |mut server| {
+            let baseline = server_baseline.clone();
+            let wrong_session = server_wrong_session.clone();
+            let mismatched_seq = server_mismatched_seq.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_AGENT_SNAPSHOT).await;
+                server.reply_ok(id, &baseline).await;
+                server
+                    .send_agent_changed(
+                        20,
+                        &AgentChangedEnvelope {
+                            session_id: "s-1".into(),
+                            seq: 5,
+                            snapshot: wrong_session,
+                        },
+                    )
+                    .await;
+                server
+                    .send_agent_changed(
+                        21,
+                        &AgentChangedEnvelope {
+                            session_id: "s-1".into(),
+                            seq: 7,
+                            snapshot: mismatched_seq,
+                        },
+                    )
+                    .await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let mut watch = client.watch_agent("s-1").await.unwrap();
+        match watch.recv().await.unwrap_err() {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::Internal);
+                assert!(error.message.contains("belongs to session"), "{error:?}");
+            }
+            other => panic!("expected session mismatch violation, got {other:?}"),
+        }
+        match watch.recv().await.unwrap_err() {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::Internal);
+                assert!(error.message.contains("snapshot seq"), "{error:?}");
+            }
+            other => panic!("expected seq mismatch violation, got {other:?}"),
+        }
+        assert_eq!(watch.snapshot(), &baseline);
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_agent_rejects_baseline_for_other_session() {
+        let baseline = agent_snapshot("other", 2, AgentStatusDto::Idle);
+        let (client, server) = scripted_client(move |mut server| {
+            let baseline = baseline.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_AGENT_SNAPSHOT).await;
+                server.reply_ok(id, &baseline).await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        match client.watch_agent("s-1").await.unwrap_err() {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::Internal);
+                assert!(error.message.contains("agent.snapshot"), "{error:?}");
+            }
+            other => panic!("expected baseline session violation, got {other:?}"),
+        }
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_agent_recv_ends_when_connection_closes() {
+        let baseline = agent_snapshot("s-1", 1, AgentStatusDto::Idle);
+        let (client, server) = scripted_client(move |mut server| {
+            let baseline = baseline.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_AGENT_SNAPSHOT).await;
+                server.reply_ok(id, &baseline).await;
+            }
+        })
+        .await;
+
+        let mut watch = client.watch_agent("s-1").await.unwrap();
+        match watch.recv().await.unwrap_err() {
+            ClientError::Closed => {}
+            other => panic!("expected closed stream, got {other:?}"),
+        }
+        server.await.unwrap();
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn watch_agent_reconnect_uses_fresh_baseline_with_pending() {
+        let initial = agent_snapshot("s-1", 2, AgentStatusDto::Working);
+        let server_initial = initial.clone();
+        let (client, server) = scripted_client(move |mut server| {
+            let initial = server_initial.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_AGENT_SNAPSHOT).await;
+                server.reply_ok(id, &initial).await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+        let watch = client.watch_agent("s-1").await.unwrap();
+        assert!(watch.snapshot().pending.is_empty());
+        client.close().await;
+        server.await.unwrap();
+
+        let reconnected = AgentSnapshot {
+            pending: vec![pending_interaction("p-9", 7)],
+            seq: 7,
+            status: AgentStatusDto::Blocked,
+            ..initial
+        };
+        let server_reconnected = reconnected.clone();
+        let (client, server) = scripted_client(move |mut server| {
+            let reconnected = server_reconnected.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_AGENT_SNAPSHOT).await;
+                server.reply_ok(id, &reconnected).await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let watch = client.watch_agent("s-1").await.unwrap();
+        assert_eq!(watch.snapshot(), &reconnected);
+        assert_eq!(
+            watch.snapshot().pending,
+            vec![pending_interaction("p-9", 7)]
+        );
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn agent_watch_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<AgentWatch>();
     }
 }
