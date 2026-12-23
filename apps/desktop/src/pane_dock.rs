@@ -2604,15 +2604,47 @@ mod tests {
 
     #[test]
     fn deferred_placeholder_title_buttons_keep_close_without_connecting() {
-        assert!(title_button_supported(TerminalTitleButton::Close, false, true));
-        assert!(title_button_supported(TerminalTitleButton::Zoom, false, true));
-        assert!(!title_button_supported(TerminalTitleButton::SplitRight, false, true));
-        assert!(!title_button_supported(TerminalTitleButton::SplitDown, false, true));
-        assert!(!title_button_supported(TerminalTitleButton::LineTimestamps, false, true));
-        assert!(!title_button_supported(TerminalTitleButton::OpenWorkspace, false, true));
+        assert!(title_button_supported(
+            TerminalTitleButton::Close,
+            false,
+            true
+        ));
+        assert!(title_button_supported(
+            TerminalTitleButton::Zoom,
+            false,
+            true
+        ));
+        assert!(!title_button_supported(
+            TerminalTitleButton::SplitRight,
+            false,
+            true
+        ));
+        assert!(!title_button_supported(
+            TerminalTitleButton::SplitDown,
+            false,
+            true
+        ));
+        assert!(!title_button_supported(
+            TerminalTitleButton::LineTimestamps,
+            false,
+            true
+        ));
+        assert!(!title_button_supported(
+            TerminalTitleButton::OpenWorkspace,
+            false,
+            true
+        ));
         // Live terminals keep every configured action.
-        assert!(title_button_supported(TerminalTitleButton::SplitRight, true, false));
-        assert!(title_button_supported(TerminalTitleButton::LineTimestamps, true, false));
+        assert!(title_button_supported(
+            TerminalTitleButton::SplitRight,
+            true,
+            false
+        ));
+        assert!(title_button_supported(
+            TerminalTitleButton::LineTimestamps,
+            true,
+            false
+        ));
     }
 
     #[test]
