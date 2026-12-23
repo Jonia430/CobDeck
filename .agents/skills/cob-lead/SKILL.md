@@ -70,7 +70,7 @@ git worktree add -b integration/m<k>-wave-<n> .worktrees/I<n>-integration <devel
   - 待监控的开发分支/worktree 清单（`T<n>=<branch>` 或 worktree basename）与合入依赖顺序；要求集成者自动等待全部 worker 的 `.done` 标记、直接读取 `.worktrees/reports/` 共享汇报，不需要用户复制组员输出；
   - 按依赖顺序列出 cherry-pick 的任务分支与任务号；
   - 本波重点审查清单（按切片写：复用/无重复实现/无越权/断言未弱化/并发与单写者 stdout/取消与资源清理/协议/Desktop 交互等）；
-  - 唯一一次全量门禁顺序：`cargo fmt --all -- --check`、`cargo test --workspace`、`pwsh -File scripts/check-layers.ps1`（涉及打包才追加 release/package）；
+  - 唯一一次全量门禁顺序：`cargo fmt --all -- --check`、`cargo test --workspace`（`CARGO_TARGET_DIR=<主仓库根>/target`、`CARGO_BUILD_JOBS=8`，先 `--no-run` 再执行，详见 cob-integration §4）、`pwsh -File scripts/check-layers.ps1`（涉及打包才追加 release/package）；
   - 集成门禁通过并完成最终 commit 后，自动调用 `cob-worktree-cleanup`（`reference=<integration/...>`、`protect=<当前集成 worktree>`），清理已合入的 worker worktree 并在汇报中附清理结果；
   - 集成汇报模板（≤15 行）：`集成: <branch> @ <hash>（基于 develop <hash>）...`。
 - 最终消息按“任务书”分节输出，便于用户原样转发；只给任务书与必要的波次说明，不写冗长过程。

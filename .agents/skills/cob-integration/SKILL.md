@@ -72,16 +72,24 @@ description: Use when acting as the CobDeck integrator: given worker branches or
 
 确认本波全部组员已 `done` 且没有残留 `cargo`/`rustc`（机器上不再有其他构建任务）后再开始；全量门禁只跑这一次，期间不做其他编译。按顺序执行：
 
-```powershell
+```bash
+# 每个 worktree 自己的 target/ 是冷缓存：从零编译全部依赖（gpui/gix 等）要 30–40+ 分钟。
+# 门禁时段没有其他编译任务，复用主仓库已编译好的依赖缓存，只写被忽略的 target/，不碰源码。
+gate_target="$(cd "$(dirname "$(git rev-parse --git-common-dir)")" && pwd)/target"
+
 cargo fmt --all -- --check
-cargo test --workspace
+CARGO_TARGET_DIR="$gate_target" CARGO_BUILD_JOBS=8 cargo test --workspace --no-run
+CARGO_TARGET_DIR="$gate_target" CARGO_BUILD_JOBS=8 cargo test --workspace
 pwsh -File scripts/check-layers.ps1
 ```
 
-- 任务涉及打包/发布时追加：`pwsh -File scripts/build.ps1 -Release`、`pwsh -File scripts/build.ps1 -Release -Package`。
+- **必须带 `CARGO_TARGET_DIR="$gate_target"`**（主仓库根目录下的 `target`，从 linked worktree 里用 `git rev-parse --git-common-dir` 求主仓库根；**禁止**指向 `C:` 盘）。每个 Bash 调用不继承环境变量，所以每条 cargo 命令都要内联这段赋值。首次在新主仓库上仍要编译本仓库自身与测试目标，但第三方依赖全部复用，后续波次只剩增量编译；不要在自己 worktree 的冷 `target/` 中从头编。
+- `CARGO_BUILD_JOBS=8` 只在确认无其他编译（独占门禁）时使用；若仍有组员在编译，先等其结束或退回 `4`。8 核机器用 8 路。
+- 先跑 `--no-run` 编译、再跑 `cargo test --workspace` 执行（第二次只会秒级启动测试，不重新编译）。命令超过 10 分钟会被工具转入后台并稍后通知，属正常编译，不要重复启动第二份；可用 `Get-CimInstance Win32_Process` 看 `rustc`/测试进程是否有进展，若长时间无任何 `rustc`/测试二进制进程且未结束，再按阻塞格式回报。
+- 任务涉及打包/发布时追加：`pwsh -File scripts/build.ps1 -Release`、`pwsh -File scripts/build.ps1 -Release -Package`（同样在门禁环境中执行）。
 - fmt 若报既有差异（如 `backend.rs`），确认对应任务是否已修；未修不算通过，如实记录。
 - `cargo test --workspace` 失败时先判断是新合入回归还是既有 flaky：单独重跑相关测试，确认结果后再决定修复或回报；不加 `--skip` 掩盖。
-- 若此时仍有组员在编译，先 `$env:CARGO_BUILD_JOBS = 4` 或等其结束，避免叠加负载。
+- 若此时仍有组员在编译，先等其结束，避免叠加负载。
 
 ## 5. 集成后自动清理（必须执行）
 

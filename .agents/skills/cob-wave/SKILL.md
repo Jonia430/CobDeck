@@ -117,7 +117,7 @@ git worktree add -b integration/m<k>-wave-<n> .worktrees/I<n>-integration <devel
 ## 5. 整合（单个集成者子 agent）
 
 - 全部 worker `done` 后，起 **1 个**集成者子 agent：`subagent_type: "general-purpose"`、`model: "opus"`，在预建的 `.worktrees/I<n>-integration` 上执行；把返回的 agent ID 写入账本 `integration.agent`。
-- prompt 必须包含：先读 `.claude/skills/cob-integration/SKILL.md` 并遵守；工作区、集成分支、基线 hash；待合入分支/worktree 清单与依赖顺序；组员 `.md`/`.done` 已就绪，直接处理、无需 `watch-workers.sh` 等待；本波重点审查项；唯一一次全量门禁顺序（`cargo fmt --all -- --check` → `cargo test --workspace` → `pwsh -File scripts/check-layers.ps1`，涉及发布才追加 `scripts/build.ps1 -Release`、`-Release -Package`）；通过并最终 commit 后调用 `cob-worktree-cleanup`（`reference=<integration 分支>`、`protect=<集成 worktree 名>`）；不碰 `develop`、不 push、不改计划文档；最终只返回 ≤15 行集成汇报模板。
+- prompt 必须包含：先读 `.claude/skills/cob-integration/SKILL.md` 并遵守；工作区、集成分支、基线 hash；待合入分支/worktree 清单与依赖顺序；组员 `.md`/`.done` 已就绪，直接处理、无需 `watch-workers.sh` 等待；本波重点审查项；唯一一次全量门禁顺序（`cargo fmt --all -- --check` → `cargo test --workspace` → `pwsh -File scripts/check-layers.ps1`，涉及发布才追加 `scripts/build.ps1 -Release`、`-Release -Package`），并明确要求门禁命令按 cob-integration §4 内联 `CARGO_TARGET_DIR=<主仓库根>/target` 复用主仓库已编译依赖、独占时 `CARGO_BUILD_JOBS=8`，先 `--no-run` 编译再跑测试，长命令转后台等通知、不要在自己的冷 worktree `target/` 里从零编译；通过并最终 commit 后调用 `cob-worktree-cleanup`（`reference=<integration 分支>`、`protect=<集成 worktree 名>`）；不碰 `develop`、不 push、不改计划文档；最终只返回 ≤15 行集成汇报模板。
 - 等待集成者完成通知（不轮询）。收到后组长核对真实仓库：`git log --oneline <base>..<integration-branch>`、`git show --stat --oneline <commit>`，确认只含预期任务提交与任务允许的文件，冲突/审查说明可信。
 - 集成者 blocked 或提交不符：不合并。属 worker 缺陷就 `SendMessage` 原 worker 返工并在其重新 `done` 后通知集成者续做；属集成者本身问题就 `SendMessage` 集成者修正。账本记录 `reworking`/`blocked`。
 
