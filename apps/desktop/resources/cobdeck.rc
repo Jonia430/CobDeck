@@ -1,3 +1,7 @@
 // Resource id 1 is required: GPUI's Windows backend loads the process icon
 // from that id.
 1 ICON "assets/icon.ico"
+
+// VERSIONINFO is generated from cob-brand by build.rs so the friendly name
+// and version cannot drift from the product identity.
+#include "version.rc"

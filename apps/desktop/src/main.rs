@@ -161,6 +161,10 @@ fn main() {
                 },
                 cx,
                 move |window, cx| {
+                    // The custom title bar draws its own caption, but the OS
+                    // window still needs a title for Task Manager, Alt+Tab and
+                    // the taskbar hover card.
+                    window.set_window_title(cob_brand::NAME);
                     cx.new(|cx| match &last_session {
                         Some(last_session::LastSession::Remote {
                             user,
