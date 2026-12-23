@@ -24,7 +24,7 @@ const IGNORE_DIRS: &[&str] = &[
 /// included. Matches VS Code's default `files.exclude`.
 pub(crate) const VCS_DIRS: &[&str] = &[".git", ".hg", ".svn"];
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
-const PREVIEW_CHARS: usize = 240;
+pub(crate) const PREVIEW_CHARS: usize = 240;
 
 #[derive(Clone, Debug)]
 pub struct SearchOptions {
@@ -667,6 +667,95 @@ pub fn validate_query(query: &str, options: &SearchOptions) -> Result<(), Search
     build_matcher(query, options).map(|_| ())
 }
 
+/// Validate a query that will run on the remote host through `grep -E`.
+///
+/// The Rust `regex` crate accepts syntax that POSIX ERE does not (for example
+/// `\d`, `(?:...)`, `(?i)` and lazy quantifiers). Those queries used to pass
+/// local validation and then either match different text or fail inside grep,
+/// which the pipeline masked as zero hits. Reject them with an explicit error
+/// so both backends agree on what the query means.
+pub fn validate_remote_query(query: &str, options: &SearchOptions) -> Result<(), SearchError> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(());
+    }
+    build_matcher(query, options)?;
+    if options.regex {
+        validate_posix_ere(query).map_err(SearchError::BadRegex)?;
+    }
+    Ok(())
+}
+
+/// Reject regex syntax that Rust accepts but POSIX ERE (and GNU `grep -E`)
+/// does not support, or interprets differently.
+fn validate_posix_ere(query: &str) -> Result<(), String> {
+    let chars: Vec<char> = query.chars().collect();
+    let mut index = 0usize;
+    let mut in_class = false;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            let Some(&next) = chars.get(index + 1) else {
+                return Err("dangling backslash at the end of the expression".to_string());
+            };
+            if next.is_ascii_alphanumeric() {
+                return Err(format!(
+                    "POSIX ERE (grep -E) does not support the escape \\{next}; use a POSIX class such as [0-9] or [[:space:]]"
+                ));
+            }
+            index += 2;
+            continue;
+        }
+        if in_class {
+            if ch == ']' {
+                in_class = false;
+            }
+            index += 1;
+            continue;
+        }
+        match ch {
+            '[' => {
+                in_class = true;
+                index += 1;
+                // `^` right after `[` negates the class and a leading `]` is
+                // a literal member, so neither closes the class.
+                if chars.get(index) == Some(&'^') {
+                    index += 1;
+                }
+                if chars.get(index) == Some(&']') {
+                    index += 1;
+                }
+                continue;
+            }
+            '(' => {
+                if chars.get(index + 1) == Some(&'?') {
+                    return Err(
+                        "POSIX ERE (grep -E) does not support (?...) groups or inline flags"
+                            .to_string(),
+                    );
+                }
+            }
+            '*' | '+' | '?' => {
+                if chars.get(index + 1) == Some(&'?') {
+                    return Err(format!(
+                        "POSIX ERE (grep -E) does not support the lazy quantifier {ch}?"
+                    ));
+                }
+            }
+            '}' => {
+                if chars.get(index + 1) == Some(&'?') {
+                    return Err(
+                        "POSIX ERE (grep -E) does not support lazy {m,n}? quantifiers".to_string(),
+                    );
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
 fn replace_with_options(
     text: &str,
     matcher: &Regex,
@@ -1283,6 +1372,34 @@ mod tests {
             Err(SearchError::BadRegex(_))
         ));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_regex_validation_matches_the_grep_ere_dialect() {
+        let regex = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        for query in [
+            "[0-9]+",
+            r"^src/.*\.rs$",
+            r"foo\.bar",
+            "[[:space:]]+",
+            r"a\|b",
+        ] {
+            assert!(
+                validate_remote_query(query, &regex).is_ok(),
+                "{query} should be valid POSIX ERE"
+            );
+        }
+        for query in [r"\d+", r"\w+", r"(?:foo)", r"(?i)foo", r"foo+?", r"a{1,2}?"] {
+            let error = validate_remote_query(query, &regex)
+                .expect_err("Rust-only syntax must be rejected before reaching grep");
+            assert!(matches!(error, SearchError::BadRegex(_)));
+        }
+        // Literal mode searches the backslash as text and is always allowed.
+        let literal = SearchOptions::default();
+        assert!(validate_remote_query(r"\d+", &literal).is_ok());
     }
 
     #[test]

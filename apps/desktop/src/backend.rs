@@ -24,7 +24,8 @@ use cob_remote::{RemoteEntry, RemoteFs, RemoteFsError, RemoteKind, RemoteListing
 use cob_search::SearchOptions;
 use cob_search::ignore_rules::IgnoreRules;
 use cob_search::plan::{
-    MARKER, ParseCaps, RemoteSearchOutput, SearchMode, SearchPlan, parse_grep_lines,
+    IGNORE_FILE_LIMIT, MARKER, ParseCaps, RemoteSearchOutput, RemoteStageStatus, SIGPIPE_EXIT,
+    SearchMode, SearchPlan, parse_grep_lines, split_remote_status,
 };
 use cob_server_bootstrap::ServerTarget;
 use cob_server_client::ClientIdentity;
@@ -401,7 +402,7 @@ impl Backend {
                 let query = query.to_string();
                 let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
                 pending(async move {
-                    cob_search::validate_query(&query, &options)
+                    cob_search::validate_remote_query(&query, &options)
                         .map_err(|error| FsError::Io(error.to_string()))?;
                     let mut options = options;
                     options.timeout_ms = timeout_ms;
@@ -417,6 +418,7 @@ impl Backend {
                     } else {
                         IgnoreRules::new()
                     };
+                    let plan = plan.with_extra_exclude_dirs(rules.dir_exclude_names());
                     let command =
                         plan.remote_command(remote.root(), &query, cob_session::posix_quote);
                     let output = remote
@@ -430,6 +432,9 @@ impl Backend {
                     if output.rejected {
                         return Err(FsError::Io(tr("SSH 服务端拒绝了远程搜索请求")));
                     }
+                    let (stderr, statuses) = split_remote_status(&output.stderr_text());
+                    let name_sigpipe =
+                        stage_sigpipe(&statuses, "name-filter") || stage_sigpipe(&statuses, "find");
                     // On timeout the name list has not printed its marker yet;
                     // parse the names that already arrived so a large tree still
                     // shows partial matches instead of an error.
@@ -452,13 +457,14 @@ impl Backend {
                             },
                         )
                         .ok_or_else(|| {
-                            let stderr = output.stderr_text();
-                            FsError::Io(if stderr.trim().is_empty() {
-                                tr("远程搜索失败")
-                            } else {
-                                stderr.trim().to_string()
-                            })
+                            FsError::Io(remote_failure_message(&stderr, &tr("远程搜索失败")))
                         })?;
+                    if name_search_failure(&statuses, !parsed.files.is_empty()).is_some() {
+                        return Err(FsError::Io(remote_failure_message(
+                            &stderr,
+                            &tr("远程搜索失败"),
+                        )));
+                    }
                     if !rules.is_empty() {
                         parsed
                             .files
@@ -469,7 +475,11 @@ impl Backend {
                     }
                     let over_limit = parsed.files.len() > limit;
                     parsed.files.truncate(limit);
-                    let mut result = name_search_result(parsed, output.truncated, output.timed_out);
+                    let mut result = name_search_result(
+                        parsed,
+                        output.truncated || name_sigpipe,
+                        output.timed_out,
+                    );
                     result.truncated |= over_limit;
                     Ok(result)
                 })
@@ -611,7 +621,7 @@ impl Backend {
                 let remote = fs.clone();
                 let query = query.to_string();
                 pending(async move {
-                    cob_search::validate_query(&query, &options)
+                    cob_search::validate_remote_query(&query, &options)
                         .map_err(|error| FsError::Io(error.to_string()))?;
                     let limit = options.limit.clamp(1, 20_000);
                     // When ignored files are filtered on the client, fetch
@@ -633,6 +643,7 @@ impl Backend {
                     } else {
                         IgnoreRules::new()
                     };
+                    let plan = plan.with_extra_exclude_dirs(rules.dir_exclude_names());
                     let command =
                         plan.remote_command(remote.root(), &query, cob_session::posix_quote);
                     let output = remote
@@ -646,7 +657,9 @@ impl Backend {
                     if output.rejected {
                         return Err(FsError::Io(tr("SSH 服务端拒绝了远程搜索请求")));
                     }
+                    let (stderr, statuses) = split_remote_status(&output.stderr_text());
                     let include_hidden = plan.options().hidden;
+                    let grep_sigpipe = stage_sigpipe(&statuses, "grep");
                     // A timeout or output cap still has useful matches from the
                     // lines that arrived; mirror the local walker and return
                     // them with the cap flag instead of discarding the search.
@@ -658,19 +671,27 @@ impl Backend {
                             limit,
                             include_hidden,
                             &rules,
-                            output.truncated,
+                            output.truncated || grep_sigpipe,
                             output.timed_out,
+                            &query,
+                            plan.options(),
                         ));
                     }
+                    if content_search_failure(&statuses).is_some() {
+                        return Err(FsError::Io(remote_failure_message(
+                            &stderr,
+                            &tr("远程内容搜索失败"),
+                        )));
+                    }
                     // grep exits 1 for "no matches", which is a valid empty
-                    // result; anything else is a real failure.
-                    if !matches!(output.exit_status, Some(0) | Some(1)) {
-                        let stderr = output.stderr_text();
-                        return Err(FsError::Io(if stderr.trim().is_empty() {
-                            tr("远程内容搜索失败")
-                        } else {
-                            stderr.trim().to_string()
-                        }));
+                    // result; anything else is a real failure. Status tags
+                    // cover the pipeline case, where the shell only reports
+                    // `head`'s exit status.
+                    if statuses.is_empty() && !matches!(output.exit_status, Some(0) | Some(1)) {
+                        return Err(FsError::Io(remote_failure_message(
+                            &stderr,
+                            &tr("远程内容搜索失败"),
+                        )));
                     }
                     let text = output.stdout_text();
                     Ok(remote_content_result(
@@ -679,12 +700,56 @@ impl Backend {
                         limit,
                         include_hidden,
                         &rules,
+                        grep_sigpipe,
                         false,
-                        false,
+                        &query,
+                        plan.options(),
                     ))
                 })
             }
             Self::Server(fs) => fs.search_content(query, options, timeout, cancel),
+        }
+    }
+}
+
+/// Upper bound for the ignore-file discovery phase before the search itself
+/// starts. A slow link must not turn `.gitignore` loading into a second full
+/// search timeout; whatever rules arrived so far are still used.
+const REMOTE_IGNORE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum Guarded<T> {
+    Done(T),
+    Cancelled,
+    TimedOut,
+}
+
+/// Await one remote future while honoring a deadline and the search's
+/// cooperative cancellation. Polling cancellation keeps the wait at most one
+/// interval, so a stalled SFTP read cannot outlive the Cancel button.
+async fn guarded_remote<T, F>(
+    future: F,
+    deadline: tokio::time::Instant,
+    cancel: Option<&Cancellation>,
+) -> Guarded<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(future);
+    loop {
+        if cancel.is_some_and(Cancellation::is_cancelled) {
+            return Guarded::Cancelled;
+        }
+        if cancel.is_some() {
+            tokio::select! {
+                result = &mut future => return Guarded::Done(result),
+                _ = tokio::time::sleep_until(deadline) => return Guarded::TimedOut,
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        } else {
+            tokio::select! {
+                result = &mut future => return Guarded::Done(result),
+                _ = tokio::time::sleep_until(deadline) => return Guarded::TimedOut,
+            }
         }
     }
 }
@@ -699,13 +764,33 @@ async fn load_remote_ignore_rules(
     cancel: Option<&Cancellation>,
 ) -> Result<Option<IgnoreRules>, FsError> {
     let mut rules = IgnoreRules::new();
-    if let Ok(exclude) = remote.read_file(".git/info/exclude").await {
-        rules.add_file(".git/info/exclude", &exclude.text);
+    let deadline = tokio::time::Instant::now() + timeout.min(REMOTE_IGNORE_DISCOVERY_TIMEOUT);
+    match guarded_remote(remote.read_file(".git/info/exclude"), deadline, cancel).await {
+        Guarded::Done(Ok(exclude)) => {
+            rules.add_file(".git/info/exclude", &exclude.text);
+        }
+        Guarded::Done(Err(error)) => {
+            log::debug!("cannot read remote .git/info/exclude: {error}");
+        }
+        Guarded::Cancelled => return Ok(None),
+        Guarded::TimedOut => {
+            log::debug!("remote ignore discovery timed out reading .git/info/exclude");
+            return Ok(Some(rules));
+        }
+    }
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Ok(Some(rules));
     }
     let command = plan.ignore_files_command(remote.root(), cob_session::posix_quote);
     let output = match remote
         .control()
-        .exec_cancellable(&command, timeout, 512 * 1024, cancel_probe(cancel.cloned()))
+        .exec_cancellable(
+            &command,
+            remaining,
+            512 * 1024,
+            cancel_probe(cancel.cloned()),
+        )
         .await
     {
         Ok(output) => output,
@@ -739,20 +824,41 @@ async fn load_remote_ignore_rules(
         left_depth.cmp(&right_depth).then_with(|| left.cmp(right))
     });
     paths.dedup();
+    if output.timed_out || output.truncated {
+        log::debug!("remote ignore discovery was cut off; using partial ignore rules");
+    }
+    if paths.len() > IGNORE_FILE_LIMIT {
+        paths.truncate(IGNORE_FILE_LIMIT);
+        log::debug!(
+            "remote ignore discovery hit the {IGNORE_FILE_LIMIT}-file cap; later ignore files were skipped"
+        );
+    }
     for path in paths {
-        match remote.read_file(&path).await {
-            Ok(file) => {
+        if tokio::time::Instant::now() >= deadline {
+            log::debug!("remote ignore discovery timed out before reading {path}");
+            break;
+        }
+        match guarded_remote(remote.read_file(&path), deadline, cancel).await {
+            Guarded::Done(Ok(file)) => {
                 rules.add_file(&path, &file.text);
             }
-            Err(error) => {
+            Guarded::Done(Err(error)) => {
                 log::debug!("cannot read remote ignore file {path}: {error}");
+            }
+            Guarded::Cancelled => return Ok(None),
+            Guarded::TimedOut => {
+                log::debug!("remote ignore discovery timed out reading {path}");
+                break;
             }
         }
     }
     Ok(Some(rules))
 }
 
-/// Parse grep output, drop ignored hits, and cap the result to `limit`.
+/// Parse grep output, drop ignored hits, and cap the result to `limit`. The
+/// parser asks for one extra line so an exact fit is not mistaken for a
+/// truncated result.
+#[allow(clippy::too_many_arguments)]
 fn remote_content_result(
     text: &str,
     scan_limit: usize,
@@ -761,18 +867,69 @@ fn remote_content_result(
     rules: &IgnoreRules,
     output_truncated: bool,
     timed_out: bool,
+    query: &str,
+    options: &SearchOptions,
 ) -> RemoteContentResult {
-    let mut hits = parse_grep_lines(text, scan_limit, include_hidden);
-    let raw_truncated = hits.len() >= scan_limit;
+    let mut hits = parse_grep_lines(
+        text,
+        scan_limit.saturating_add(1),
+        include_hidden,
+        query,
+        options,
+    );
+    let raw_truncated = hits.len() > scan_limit;
     if !rules.is_empty() {
         hits.retain(|hit| !rules.is_ignored(&hit.path, false));
     }
-    let truncated = output_truncated || raw_truncated || hits.len() >= limit;
+    let truncated = output_truncated || raw_truncated || hits.len() > limit;
     hits.truncate(limit);
     RemoteContentResult {
         files: group_remote_hits(&hits),
         truncated,
         timed_out,
+    }
+}
+
+fn stage_sigpipe(statuses: &[RemoteStageStatus], stage: &str) -> bool {
+    statuses
+        .iter()
+        .any(|status| status.stage == stage && status.code == SIGPIPE_EXIT)
+}
+
+/// Whether the tagged pipeline stages reported a real failure. A nonzero grep
+/// status beyond "no matches" (1) and SIGPIPE (141, the cap was reached) is an
+/// error; a nonzero `cd` status means the workspace root was unreachable.
+fn content_search_failure(statuses: &[RemoteStageStatus]) -> Option<&RemoteStageStatus> {
+    statuses.iter().find(|status| match status.stage.as_str() {
+        "cd" => true,
+        "grep" => status.code != 0 && status.code != 1 && status.code != SIGPIPE_EXIT,
+        _ => false,
+    })
+}
+
+fn name_search_failure(
+    statuses: &[RemoteStageStatus],
+    files_found: bool,
+) -> Option<&RemoteStageStatus> {
+    statuses.iter().find(|status| match status.stage.as_str() {
+        "cd" => true,
+        "name-filter" => status.code != 0 && status.code != 1 && status.code != SIGPIPE_EXIT,
+        // `find` returns 1 after permission errors even when other files were
+        // listed; only fail when nothing usable came back or the command
+        // itself could not run. SIGPIPE means `head` hit the cap and closed
+        // the pipe, which is a truncated success.
+        "find" => {
+            status.code != 0 && status.code != SIGPIPE_EXIT && (status.code > 1 || !files_found)
+        }
+        _ => false,
+    })
+}
+
+fn remote_failure_message(stderr: &str, fallback: &str) -> String {
+    if stderr.trim().is_empty() {
+        fallback.to_string()
+    } else {
+        stderr.trim().to_string()
     }
 }
 
@@ -1105,15 +1262,54 @@ mod tests {
     fn remote_content_filters_gitignored_hits_before_applying_the_cap() {
         let mut rules = IgnoreRules::new();
         rules.add_file(".gitignore", "debug.log\n");
+        let options = SearchOptions::default();
         let output = "./keep.txt:1:hit\n./debug.log:2:hit\n";
-        let result = remote_content_result(output, 20, 10, true, &rules, false, false);
+        let result =
+            remote_content_result(output, 20, 10, true, &rules, false, false, "hit", &options);
         assert_eq!(result.files.len(), 1);
         assert_eq!(result.files[0].path, "keep.txt");
         assert!(!result.truncated);
 
-        let capped = remote_content_result(output, 20, 1, true, &rules, false, false);
+        // Exactly at the visible cap is not a truncation.
+        let exact =
+            remote_content_result(output, 20, 1, true, &rules, false, false, "hit", &options);
+        assert_eq!(exact.files.len(), 1);
+        assert!(!exact.truncated);
+
+        let more = "./keep.txt:1:hit\n./other.txt:2:hit\n";
+        let capped =
+            remote_content_result(more, 20, 1, true, &rules, false, false, "hit", &options);
         assert_eq!(capped.files.len(), 1);
         assert!(capped.truncated);
+    }
+
+    #[test]
+    fn tagged_pipeline_failures_are_distinguished_from_empty_results() {
+        let (_, statuses) = split_remote_status("__COBDECK_EXIT__ grep 2\n");
+        assert!(content_search_failure(&statuses).is_some());
+
+        let (_, statuses) = split_remote_status("__COBDECK_EXIT__ grep 1\n");
+        assert!(content_search_failure(&statuses).is_none());
+
+        // SIGPIPE means `head` hit the cap: a truncated success.
+        let (_, statuses) = split_remote_status("__COBDECK_EXIT__ grep 141\n");
+        assert!(content_search_failure(&statuses).is_none());
+        assert!(stage_sigpipe(&statuses, "grep"));
+
+        let (_, statuses) = split_remote_status("__COBDECK_EXIT__ cd 1\n");
+        assert!(content_search_failure(&statuses).is_some());
+
+        let (_, statuses) = split_remote_status("__COBDECK_EXIT__ find 127\n");
+        assert!(name_search_failure(&statuses, false).is_some());
+        assert!(name_search_failure(&statuses, true).is_some());
+
+        let (_, statuses) = split_remote_status("__COBDECK_EXIT__ find 1\n");
+        assert!(name_search_failure(&statuses, false).is_some());
+        assert!(name_search_failure(&statuses, true).is_none());
+
+        let (_, statuses) = split_remote_status("__COBDECK_EXIT__ find 141\n");
+        assert!(name_search_failure(&statuses, false).is_none());
+        assert!(name_search_failure(&statuses, true).is_none());
     }
 
     #[test]

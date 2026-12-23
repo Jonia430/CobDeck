@@ -5,14 +5,82 @@
 //! is parsed here as well, so the SEARCH panel and the command palette cannot
 //! disagree about what a grep line means.
 
+use regex::Regex;
+
 use crate::{SearchOptions, VCS_DIRS};
 
 /// Separates the file-name list from the content matches in remote output.
 pub const MARKER: &str = cob_brand::FILE_SEARCH_MARKER;
+/// Prefix of the exit-status lines the remote shell writes to stderr.
+///
+/// A pipeline's exit status belongs to its last command (`head`), so a grep or
+/// find failure would otherwise be indistinguishable from zero matches. Each
+/// stage prints its own status after it finishes; the caller strips these
+/// lines from stderr before showing an error to the user.
+pub const STATUS_MARKER: &str = "__COBDECK_EXIT__";
+/// Exit code a pipeline stage reports when `head` closed its pipe after the cap
+/// was reached (128 + SIGPIPE). This is a successful, truncated result.
+pub const SIGPIPE_EXIT: u32 = 141;
 /// Names the remote `find` pipeline may emit before it is cut off.
 const NAME_LINE_LIMIT: usize = 1500;
 /// Ignore files discovered per remote search (`.gitignore` / `.ignore`).
-const IGNORE_FILE_LIMIT: usize = 500;
+pub const IGNORE_FILE_LIMIT: usize = 500;
+
+/// One remote pipeline stage and its exit status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteStageStatus {
+    pub stage: String,
+    pub code: u32,
+}
+
+/// Remove the `STATUS_MARKER` lines from stderr and return their statuses.
+pub fn split_remote_status(stderr: &str) -> (String, Vec<RemoteStageStatus>) {
+    let mut message = Vec::new();
+    let mut statuses = Vec::new();
+    for line in stderr.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix(STATUS_MARKER) {
+            let mut parts = rest.split_whitespace();
+            if let (Some(stage), Some(code), None) = (parts.next(), parts.next(), parts.next())
+                && let Ok(code) = code.parse::<u32>()
+            {
+                statuses.push(RemoteStageStatus {
+                    stage: stage.to_string(),
+                    code,
+                });
+                continue;
+            }
+        }
+        message.push(line);
+    }
+    (message.join("\n").trim().to_string(), statuses)
+}
+
+/// Shell fragment that reports the status of the command that just ran to
+/// stderr. `$?` is expanded before `printf` runs.
+fn tag_status(stage: &str) -> String {
+    format!("printf '\\n{STATUS_MARKER} {stage} %s\\n' \"$?\" >&2")
+}
+
+/// `cd` into the workspace root, tagging the failure on stderr so the caller
+/// cannot confuse it with grep's "no matches" exit code.
+fn cd_prefix(root: &str, quote: &impl Fn(&str) -> String) -> String {
+    format!(
+        "cd {} || {{ printf '\\n{STATUS_MARKER} cd 1\\n' >&2; exit 1; }}",
+        quote(root)
+    )
+}
+
+/// `find` expression that prunes directories named in `names`. The `-type d`
+/// guard is essential: a regular file named `target` or `build` is a real
+/// search result and must not be pruned with the directory of that name.
+fn directory_prune_expression(names: &[String], quote: &impl Fn(&str) -> String) -> String {
+    let matches = names
+        .iter()
+        .map(|name| format!("-name {}", quote(name)))
+        .collect::<Vec<_>>()
+        .join(" -o ");
+    format!("-type d {} {matches} {} -prune", quote("("), quote(")"))
+}
 /// Directories the remote backend skips by default.
 ///
 /// This is the local walker's list (`crate::IGNORE_DIRS`), so both backends
@@ -43,6 +111,9 @@ pub struct SearchPlan {
     /// [`DEFAULT_EXCLUDE_DIRS`], replaceable with
     /// [`Self::with_exclude_dirs`].
     exclude_dirs: Vec<String>,
+    /// Extra directory names learned after the plan was built, such as plain
+    /// directory patterns from the workspace's root `.gitignore` files.
+    extra_exclude_dirs: Vec<String>,
 }
 
 impl SearchPlan {
@@ -54,6 +125,7 @@ impl SearchPlan {
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect(),
+            extra_exclude_dirs: Vec::new(),
         }
     }
 
@@ -72,6 +144,22 @@ impl SearchPlan {
         self
     }
 
+    /// Add directory names on top of the built-in and settings excludes.
+    ///
+    /// The remote backend uses this to push safely translatable root
+    /// `.gitignore` directory patterns into `grep --exclude-dir` /
+    /// `find -prune`, so ignored trees are not scanned and cannot fill the
+    /// output cap before client-side filtering.
+    pub fn with_extra_exclude_dirs(mut self, dirs: impl IntoIterator<Item = String>) -> Self {
+        for name in dirs {
+            let name = name.trim().to_string();
+            if !name.is_empty() && !self.extra_exclude_dirs.contains(&name) {
+                self.extra_exclude_dirs.push(name);
+            }
+        }
+        self
+    }
+
     pub fn options(&self) -> &SearchOptions {
         &self.options
     }
@@ -80,15 +168,33 @@ impl SearchPlan {
         self.mode
     }
 
-    /// Directories to skip: the plan's list plus settings excludes that name a
-    /// plain directory (`target`, `target/`, `**/target`). A wildcard file glob
-    /// stays a `--exclude` and is not promoted to `--exclude-dir`.
+    /// Directories to skip: the plan's list, settings excludes that name a
+    /// plain directory (`target`, `target/`, `**/target`), and any extra names
+    /// added by the caller. A wildcard file glob stays a `--exclude` and is
+    /// not promoted to `--exclude-dir`.
     fn effective_exclude_dirs(&self) -> Vec<String> {
         let mut dirs = self.exclude_dirs.clone();
         for pattern in &self.options.exclude {
             if let Some(name) = directory_pattern_name(pattern)
                 && !dirs.iter().any(|existing| existing == &name)
             {
+                dirs.push(name);
+            }
+        }
+        for name in &self.extra_exclude_dirs {
+            if !dirs.iter().any(|existing| existing == name) {
+                dirs.push(name.clone());
+            }
+        }
+        dirs
+    }
+
+    /// Directory names used for `find -prune`: VCS metadata first, then the
+    /// configured excludes (deduplicated).
+    fn prune_dir_names(&self) -> Vec<String> {
+        let mut dirs: Vec<String> = VCS_DIRS.iter().map(|name| (*name).to_string()).collect();
+        for name in self.effective_exclude_dirs() {
+            if !dirs.contains(&name) {
                 dirs.push(name);
             }
         }
@@ -108,6 +214,15 @@ impl SearchPlan {
         format!(" {flags}")
     }
 
+    fn mode_limit(&self) -> usize {
+        match self.mode {
+            SearchMode::Names { limit }
+            | SearchMode::Matches { limit }
+            | SearchMode::Content { limit }
+            | SearchMode::Files { limit } => limit,
+        }
+    }
+
     /// POSIX shell command for `root`. `quote` is the app's single quoting
     /// rule (`cob_session::posix_quote`).
     pub fn remote_command(
@@ -116,28 +231,25 @@ impl SearchPlan {
         query: &str,
         quote: impl Fn(&str) -> String,
     ) -> String {
+        // Every pipeline stage tags its own exit status on stderr because the
+        // shell reports only `head`'s status for the pipeline. Errors are not
+        // redirected: the caller reads stderr and shows it, so a missing
+        // `find`/`grep` or an unreadable directory is visible instead of
+        // looking like an empty result.
+        let cd = cd_prefix(root, &quote);
         match self.mode {
             SearchMode::Names { .. } => {
-                let find = self.name_find_command(query, &quote);
-                format!(
-                    "cd {} || exit 1; {find} | head -{NAME_LINE_LIMIT}; printf '\\n{MARKER}\\n'",
-                    quote(root),
-                )
+                let find = self.name_filter_pipeline(query, &quote);
+                format!("{cd}; {find}; printf '\\n{MARKER}\\n'")
             }
             SearchMode::Matches { .. } => {
-                let grep = self.grep_command(query, &quote);
-                // Errors are not redirected: the caller reads stderr and shows
-                // it, so a missing `find`/`grep` or an unreadable directory is
-                // visible instead of looking like an empty result.
-                let find = self.name_find_command(query, &quote);
-                format!(
-                    "cd {} || exit 1; {find} | head -{NAME_LINE_LIMIT}; printf '\\n{MARKER}\\n'; {grep}",
-                    quote(root),
-                )
+                let find = self.name_filter_pipeline(query, &quote);
+                let grep = self.content_grep_pipeline(query, &quote);
+                format!("{cd}; {find}; printf '\\n{MARKER}\\n'; {grep}")
             }
             SearchMode::Content { .. } | SearchMode::Files { .. } => {
-                let grep = self.grep_command(query, &quote);
-                format!("cd {} || exit 1; {grep}", quote(root))
+                let grep = self.content_grep_pipeline(query, &quote);
+                format!("{cd}; {grep}")
             }
         }
     }
@@ -147,26 +259,35 @@ impl SearchPlan {
     /// local walker. VCS metadata and built-in dependency directories are not
     /// descended.
     pub fn ignore_files_command(&self, root: &str, quote: impl Fn(&str) -> String) -> String {
-        let mut dirs: Vec<String> = VCS_DIRS.iter().map(|name| (*name).to_string()).collect();
-        for name in self.effective_exclude_dirs() {
-            if !dirs.contains(&name) {
-                dirs.push(name);
-            }
-        }
-        let prune = dirs
-            .iter()
-            .map(|name| format!("-name {}", quote(name)))
-            .collect::<Vec<_>>()
-            .join(" -o ");
+        let dirs = self.prune_dir_names();
+        let prune = directory_prune_expression(&dirs, &quote);
         format!(
-            "cd {} || exit 1; find . {} {} {} -prune -o -type f {} -name {} -o -name {} {} -print | head -{IGNORE_FILE_LIMIT}",
+            "cd {} || exit 1; find . {} {prune} {} -o -type f {} -name {} -o -name {} {} -print | head -{}",
             quote(root),
             quote("("),
-            prune,
             quote(")"),
             quote("("),
             quote(".gitignore"),
             quote(".ignore"),
+            quote(")"),
+            IGNORE_FILE_LIMIT.saturating_add(1),
+        )
+    }
+
+    fn name_find_invocation(&self, quote: &impl Fn(&str) -> String) -> String {
+        let dirs = self.prune_dir_names();
+        let dir_prune = directory_prune_expression(&dirs, quote);
+        if self.options.hidden {
+            return format!(
+                "find . {} {dir_prune} {} -o -type f -print",
+                quote("("),
+                quote(")")
+            );
+        }
+        let hidden_prune = format!("-path {} -prune", quote("*/.*"));
+        format!(
+            "find . {} {hidden_prune} -o {dir_prune} {} -o -type f -print",
+            quote("("),
             quote(")"),
         )
     }
@@ -174,32 +295,11 @@ impl SearchPlan {
     /// Server-side filename pipeline. The query is filtered before the line
     /// cap so a large repository cannot fill the first 1500 rows with unrelated
     /// paths. The same case, whole-word and regex toggles used by content
-    /// search also apply here.
-    fn name_find_command(&self, query: &str, quote: &impl Fn(&str) -> String) -> String {
+    /// search also apply here. One extra line is requested so the parser can
+    /// tell "exactly at the cap" from "truncated".
+    fn name_filter_pipeline(&self, query: &str, quote: &impl Fn(&str) -> String) -> String {
         let query = query.trim();
-        let mut pruned = Vec::new();
-        if !self.options.hidden {
-            pruned.push(format!("-path {}", quote("*/.*")));
-        }
-        let mut dirs: Vec<String> = VCS_DIRS.iter().map(|name| (*name).to_string()).collect();
-        for name in self.effective_exclude_dirs() {
-            if !dirs.contains(&name) {
-                dirs.push(name);
-            }
-        }
-        for name in dirs {
-            pruned.push(format!("-name {}", quote(&name)));
-        }
-        let find = if pruned.is_empty() {
-            "find . -type f".to_string()
-        } else {
-            format!(
-                "find . {} {} {} -prune -o -type f -print",
-                quote("("),
-                pruned.join(" -o "),
-                quote(")")
-            )
-        };
+        let find = self.name_find_invocation(quote);
         let mut flags = if self.options.regex { "-E" } else { "-F" }.to_string();
         if !self.options.effective_case_sensitive(query) {
             flags.push('i');
@@ -210,12 +310,16 @@ impl SearchPlan {
         // `find -print` prefixes every path with `./`. Strip that prefix before
         // matching so an anchored regex such as `^src/lib\.rs$` behaves the
         // same locally and remotely.
-        let mut command = format!("{find} | sed 's#^\\./##'");
-        command.push_str(&format!(" | grep {flags} -e {}", quote(query)));
-        command
+        format!(
+            "{{ {find}; {}; }} | sed 's#^\\./##' | {{ grep {flags} -e {}; {}; }} | head -{}",
+            tag_status("find"),
+            quote(query),
+            tag_status("name-filter"),
+            NAME_LINE_LIMIT.saturating_add(1),
+        )
     }
 
-    fn grep_command(&self, query: &str, quote: &impl Fn(&str) -> String) -> String {
+    fn grep_invocation(&self, query: &str, quote: &impl Fn(&str) -> String) -> String {
         let options = &self.options;
         // `-r` (not `-R`): symlinks inside the tree must not be followed, or a
         // link can expose files outside the remote workspace root.
@@ -265,22 +369,24 @@ impl SearchPlan {
                 quote("..?*"),
             )
         };
-        let limit = match self.mode {
-            SearchMode::Names { limit }
-            | SearchMode::Matches { limit }
-            | SearchMode::Content { limit }
-            | SearchMode::Files { limit } => limit,
-        };
         let exclude_dirs = self.exclude_dir_flags(quote);
         // No `2>/dev/null`: the caller surfaces stderr (a bad option, an
         // unreadable file) instead of silently showing no matches.
         format!(
-            "grep {} {} {}{hidden}{exclude_dirs} -e {} . | head -{limit}",
+            "grep {} {} {}{hidden}{exclude_dirs} -e {} .",
             flags.join(" "),
             include,
             exclude,
             quote(query),
         )
+    }
+
+    fn content_grep_pipeline(&self, query: &str, quote: &impl Fn(&str) -> String) -> String {
+        let grep = self.grep_invocation(query, quote);
+        // Ask for one line more than the cap so an exact fit is not reported as
+        // truncated; the parser drops the extra line.
+        let requested = self.mode_limit().saturating_add(1);
+        format!("{{ {grep}; {}; }} | head -{requested}", tag_status("grep"))
     }
 
     /// Parse the combined `find` + `grep` output. `None` means the remote
@@ -298,6 +404,7 @@ impl SearchPlan {
             .filter(|line| !line.is_empty())
             .collect();
         let matcher = crate::build_matcher(query.trim(), &self.options).ok()?;
+        let names_truncated = names.len() > caps.name_lines;
         let mut ranked = Vec::new();
         for line in names.iter().take(caps.name_lines) {
             let path = line.strip_prefix("./").unwrap_or(line);
@@ -320,10 +427,15 @@ impl SearchPlan {
             .map(|(_, path, name)| RemoteFileHit { path, name })
             .collect();
 
-        let contents = parse_grep_lines(content_text, caps.content_hits, self.options.hidden);
-        let truncated = names.len() >= caps.name_lines
-            || files_truncated
-            || contents.len() >= caps.content_hits;
+        let contents_all = parse_grep_lines_with_matcher(
+            content_text,
+            caps.content_hits.saturating_add(1),
+            self.options.hidden,
+            Some(&matcher),
+        );
+        let contents_truncated = contents_all.len() > caps.content_hits;
+        let contents = contents_all.into_iter().take(caps.content_hits).collect();
+        let truncated = names_truncated || files_truncated || contents_truncated;
         Some(RemoteSearchOutput {
             files,
             contents,
@@ -378,7 +490,26 @@ pub struct RemoteSearchOutput {
 /// Parse `grep -n` output (`./path:line:text`) into content hits, attaching
 /// `grep -C` context (`./path-line-text`) to the neighbouring match. A `--`
 /// line ends one context group; grep emits it when matches are not adjacent.
-pub fn parse_grep_lines(output: &str, limit: usize, include_hidden: bool) -> Vec<RemoteContentHit> {
+///
+/// Match previews are windowed around the match and capped like the local
+/// walker, so one minified line cannot fill the SSH output budget or the UI.
+pub fn parse_grep_lines(
+    output: &str,
+    limit: usize,
+    include_hidden: bool,
+    query: &str,
+    options: &SearchOptions,
+) -> Vec<RemoteContentHit> {
+    let matcher = crate::build_matcher(query.trim(), options).ok();
+    parse_grep_lines_with_matcher(output, limit, include_hidden, matcher.as_ref())
+}
+
+fn parse_grep_lines_with_matcher(
+    output: &str,
+    limit: usize,
+    include_hidden: bool,
+    matcher: Option<&Regex>,
+) -> Vec<RemoteContentHit> {
     let mut hits = Vec::new();
     let mut group: Vec<GrepEntry> = Vec::new();
     for line in output.lines() {
@@ -390,7 +521,7 @@ pub fn parse_grep_lines(output: &str, limit: usize, include_hidden: bool) -> Vec
             flush_group(&mut group, &mut hits, limit);
             continue;
         }
-        if let Some(hit) = parse_grep_line(line, include_hidden) {
+        if let Some(hit) = parse_grep_line(line, include_hidden, matcher) {
             group.push(GrepEntry::Match(hit));
         } else if let Some(text) = parse_grep_context_line(line, include_hidden) {
             group.push(GrepEntry::Context(text));
@@ -399,6 +530,36 @@ pub fn parse_grep_lines(output: &str, limit: usize, include_hidden: bool) -> Vec
     flush_group(&mut group, &mut hits, limit);
     hits.truncate(limit);
     hits
+}
+
+/// Build the preview shown in the panel: keep at most [`crate::PREVIEW_CHARS`]
+/// characters, centered on the first match when the matcher finds one in the
+/// line, otherwise the line's prefix.
+fn window_preview(line: &str, matcher: Option<&Regex>) -> String {
+    let budget = crate::PREVIEW_CHARS;
+    let chars: Vec<char> = line.chars().collect();
+    if chars.len() <= budget {
+        return line.to_string();
+    }
+    let (start_char, match_chars) = match matcher.and_then(|matcher| matcher.find(line)) {
+        Some(found) => (
+            line[..found.start()].chars().count(),
+            line[found.start()..found.end()].chars().count(),
+        ),
+        None => (0, 0),
+    };
+    let match_chars = match_chars.min(budget);
+    let context = (budget.saturating_sub(match_chars)) / 2;
+    let mut from = start_char.saturating_sub(context);
+    if from + budget > chars.len() {
+        from = chars.len().saturating_sub(budget);
+    }
+    let to = (from + budget).min(chars.len());
+    chars[from..to].iter().collect()
+}
+
+fn cap_preview_chars(line: &str) -> String {
+    line.chars().take(crate::PREVIEW_CHARS).collect()
 }
 
 enum GrepEntry {
@@ -436,7 +597,11 @@ fn flush_group(group: &mut Vec<GrepEntry>, hits: &mut Vec<RemoteContentHit>, lim
     group.clear();
 }
 
-fn parse_grep_line(line: &str, include_hidden: bool) -> Option<RemoteContentHit> {
+fn parse_grep_line(
+    line: &str,
+    include_hidden: bool,
+    matcher: Option<&Regex>,
+) -> Option<RemoteContentHit> {
     let line = line.trim();
     if line.is_empty() {
         return None;
@@ -451,7 +616,7 @@ fn parse_grep_line(line: &str, include_hidden: bool) -> Option<RemoteContentHit>
     Some(RemoteContentHit {
         path: path.to_string(),
         line: line_number,
-        preview: parts.next().unwrap_or("").trim_end().to_string(),
+        preview: window_preview(parts.next().unwrap_or("").trim_end(), matcher),
         context_before: Vec::new(),
         context_after: Vec::new(),
     })
@@ -472,7 +637,7 @@ fn parse_grep_context_line(line: &str, include_hidden: bool) -> Option<String> {
     if path.is_empty() || path_is_vcs(path) || (!include_hidden && path_is_hidden(path)) {
         return None;
     }
-    Some(parts.next().unwrap_or("").trim_end().to_string())
+    Some(cap_preview_chars(parts.next().unwrap_or("").trim_end()))
 }
 
 /// Parse `grep -l` output into workspace-relative paths.
@@ -664,13 +829,16 @@ mod tests {
         let command = plan(SearchOptions::default(), SearchMode::Content { limit: 5 })
             .ignore_files_command("/srv/app", quote);
         assert!(command.contains("cd '/srv/app' || exit 1"), "{command}");
-        assert!(command.contains("find . '(' -name '.git'"), "{command}");
+        assert!(
+            command.contains("find . '(' -type d '(' -name '.git'"),
+            "{command}"
+        );
         assert!(command.contains("-name 'node_modules'"), "{command}");
         assert!(
             command.contains("-type f '(' -name '.gitignore' -o -name '.ignore' ')' -print"),
             "{command}"
         );
-        assert!(command.contains("head -500"), "{command}");
+        assert!(command.contains("head -501"), "{command}");
     }
 
     #[test]
@@ -701,7 +869,7 @@ mod tests {
 
     #[test]
     fn caps_report_truncation() {
-        let names = (0..5)
+        let names = (0..6)
             .map(|index| format!("./f{index}.rs"))
             .collect::<Vec<_>>()
             .join("\n");
@@ -719,6 +887,40 @@ mod tests {
             .unwrap();
         assert!(parsed.truncated);
         assert_eq!(parsed.files.len(), 2);
+    }
+
+    #[test]
+    fn exact_name_and_content_caps_are_not_flagged_as_truncated() {
+        let names = "./f0.rs\n./f1.rs\n./f2.rs";
+        let output = format!("{names}\n{MARKER}\n./f0.rs:1:hit\n./f1.rs:2:hit\n");
+        let exact = plan(SearchOptions::default(), SearchMode::Matches { limit: 10 })
+            .parse_remote(
+                &output,
+                "hit",
+                ParseCaps {
+                    name_lines: 3,
+                    file_hits: 3,
+                    content_hits: 2,
+                },
+            )
+            .unwrap();
+        assert!(!exact.truncated, "{exact:?}");
+        assert_eq!(exact.contents.len(), 2);
+
+        let extra = format!("{names}\n{MARKER}\n./f0.rs:1:hit\n./f1.rs:2:hit\n./f2.rs:3:hit\n");
+        let capped = plan(SearchOptions::default(), SearchMode::Matches { limit: 10 })
+            .parse_remote(
+                &extra,
+                "hit",
+                ParseCaps {
+                    name_lines: 3,
+                    file_hits: 3,
+                    content_hits: 2,
+                },
+            )
+            .unwrap();
+        assert!(capped.truncated);
+        assert_eq!(capped.contents.len(), 2);
     }
 
     #[test]
@@ -791,14 +993,22 @@ mod tests {
 
     #[test]
     fn context_and_separator_lines_are_not_hits() {
-        assert!(parse_grep_lines("./a.rs-3:only context\n", 10, false).is_empty());
-        assert!(parse_grep_lines("./a.rs-3-only context\n", 10, false).is_empty());
-        assert!(parse_grep_lines("--\n", 10, false).is_empty());
+        let options = SearchOptions::default();
+        assert!(parse_grep_lines("./a.rs-3:only context\n", 10, false, "", &options).is_empty());
+        assert!(parse_grep_lines("./a.rs-3-only context\n", 10, false, "", &options).is_empty());
+        assert!(parse_grep_lines("--\n", 10, false, "", &options).is_empty());
     }
 
     #[test]
     fn grep_lines_and_file_lists_share_one_parser() {
-        let hits = parse_grep_lines("./src/a.rs:12:  let x = 1;\n./b.rs:3:bb\n", 10, false);
+        let options = SearchOptions::default();
+        let hits = parse_grep_lines(
+            "./src/a.rs:12:  let x = 1;\n./b.rs:3:bb\n",
+            10,
+            false,
+            "x",
+            &options,
+        );
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].path, "src/a.rs");
         assert_eq!(hits[0].line, 12);
@@ -807,6 +1017,57 @@ mod tests {
             parse_file_list("./src/a.rs\n./old name.rs\n"),
             vec!["src/a.rs".to_string(), "old name.rs".to_string()]
         );
+    }
+
+    #[test]
+    fn long_remote_previews_are_windowed_around_the_match() {
+        let options = SearchOptions::default();
+        let prefix = "a".repeat(400);
+        let suffix = "b".repeat(400);
+        let line = format!("./min.js:1:{prefix}needle{suffix}");
+        let hits = parse_grep_lines(&line, 10, false, "needle", &options);
+        assert_eq!(hits.len(), 1);
+        let preview = &hits[0].preview;
+        assert_eq!(preview.chars().count(), crate::PREVIEW_CHARS);
+        assert!(preview.contains("needle"), "{preview}");
+
+        // A stored expression longer than the budget is still capped.
+        let huge = format!("./min.js:1:{}", "x".repeat(1000));
+        let hits = parse_grep_lines(&huge, 10, false, "x+", &options);
+        assert_eq!(hits[0].preview.chars().count(), crate::PREVIEW_CHARS);
+    }
+
+    #[test]
+    fn status_tags_are_split_from_stderr() {
+        let stderr = "grep: unrecognized option '--exclude-dir'\n\
+                      \n__COBDECK_EXIT__ grep 2\n";
+        let (message, statuses) = split_remote_status(stderr);
+        assert_eq!(message, "grep: unrecognized option '--exclude-dir'");
+        assert_eq!(
+            statuses,
+            vec![RemoteStageStatus {
+                stage: "grep".to_string(),
+                code: 2,
+            }]
+        );
+        let (message, statuses) = split_remote_status("plain error\n");
+        assert_eq!(message, "plain error");
+        assert!(statuses.is_empty());
+    }
+
+    #[test]
+    fn remote_commands_tag_each_pipeline_stage() {
+        let names = plan(SearchOptions::default(), SearchMode::Names { limit: 10 })
+            .remote_command("/srv/app", "needle", quote);
+        assert!(names.contains("__COBDECK_EXIT__ find"), "{names}");
+        assert!(names.contains("__COBDECK_EXIT__ name-filter"), "{names}");
+        assert!(names.contains("cd '/srv/app' || {"), "{names}");
+        assert!(names.contains("head -1501"), "{names}");
+
+        let content = plan(SearchOptions::default(), SearchMode::Content { limit: 10 })
+            .remote_command("/srv/app", "needle", quote);
+        assert!(content.contains("__COBDECK_EXIT__ grep"), "{content}");
+        assert!(content.contains("head -11"), "{content}");
     }
 
     #[test]
@@ -839,7 +1100,7 @@ mod tests {
             !command.contains(MARKER),
             "content-only output has no name list"
         );
-        assert!(command.contains("head -10"), "{command}");
+        assert!(command.contains("head -11"), "{command}");
 
         let command = plan(SearchOptions::default(), SearchMode::Files { limit: 20 })
             .remote_command("/srv/app", "x", quote);
@@ -901,11 +1162,42 @@ mod tests {
         // With no excludes, the hidden-path prune and VCS metadata stay.
         assert!(
             command.contains(
-                "find . '(' -path '*/.*' -o -name '.git' -o -name '.hg' -o -name '.svn' ')' -prune"
+                "find . '(' -path '*/.*' -prune -o -type d '(' -name '.git' -o -name '.hg' -o -name '.svn' ')' -prune ')' -o -type f -print"
             ),
             "{command}"
         );
         assert!(command.contains("grep -Fi -e 'x'"), "{command}");
+    }
+
+    #[test]
+    fn find_prunes_only_directories_named_like_excludes() {
+        let options = SearchOptions {
+            hidden: true,
+            ..SearchOptions::default()
+        };
+        let command = plan(options, SearchMode::Names { limit: 10 })
+            .remote_command("/srv/app", "target", quote);
+        // `target` as a file stays a result; only a directory is pruned.
+        assert!(
+            command.contains(
+                "-type d '(' -name '.git' -o -name '.hg' -o -name '.svn' -o -name 'node_modules' -o -name 'dist' -o -name 'target'"
+            ),
+            "{command}"
+        );
+    }
+
+    #[test]
+    fn extra_exclude_dirs_reach_both_grep_and_find() {
+        let command = plan(SearchOptions::default(), SearchMode::Matches { limit: 10 })
+            .with_extra_exclude_dirs(vec!["logs".to_string(), "logs".to_string()])
+            .remote_command("/srv/app", "x", quote);
+        assert_eq!(
+            command.matches("--exclude-dir='logs'").count(),
+            1,
+            "{command}"
+        );
+        assert!(command.contains("-type d '(' -name '.git'"), "{command}");
+        assert!(command.contains("-name 'logs'"), "{command}");
     }
 
     #[test]

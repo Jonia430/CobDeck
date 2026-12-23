@@ -5,12 +5,22 @@
 //! reads the workspace's ignore files over SFTP and filters the parsed hits
 //! with the same `ignore` crate rules the local walker uses.
 
+use std::collections::BTreeSet;
+
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 /// Ignore files collected from one remote workspace, keyed by their directory.
 #[derive(Clone, Debug, Default)]
 pub struct IgnoreRules {
     files: Vec<RuleFile>,
+    /// Plain directory names from workspace-root ignore files that can be
+    /// pushed into the remote `grep --exclude-dir` / `find -prune` command so
+    /// ignored trees are not scanned at all.
+    dir_excludes: BTreeSet<String>,
+    /// Plain names that a root negation re-includes. They stay out of
+    /// [`Self::dir_exclude_names`] so the server still visits them and the
+    /// client-side matcher decides.
+    dir_reincluded: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +62,7 @@ impl IgnoreRules {
         if !is_vcs_exclude && !dir.is_empty() && self.is_ignored(&dir, true) {
             return false;
         }
+        let root_rules = dir.is_empty();
         let mut builder = GitignoreBuilder::new(".");
         for (index, raw_line) in contents.lines().enumerate() {
             let line = if index == 0 {
@@ -59,6 +70,20 @@ impl IgnoreRules {
             } else {
                 raw_line
             };
+            if root_rules {
+                let trimmed = line.trim();
+                let (negated, pattern) = match trimmed.strip_prefix('!') {
+                    Some(rest) => (true, rest),
+                    None => (false, trimmed),
+                };
+                if let Some(name) = simple_directory_name(pattern) {
+                    if negated {
+                        self.dir_reincluded.insert(name);
+                    } else {
+                        self.dir_excludes.insert(name);
+                    }
+                }
+            }
             let _ = builder.add_line(None, line);
         }
         let Ok(matcher) = builder.build() else {
@@ -74,6 +99,19 @@ impl IgnoreRules {
             matcher,
         });
         true
+    }
+
+    /// Plain directory names that root ignore files exclude and no root
+    /// negation re-includes. Only basename patterns without wildcards or a
+    /// path separator qualify, so translating them to a recursive
+    /// `--exclude-dir` cannot exclude a path the rules actually keep. Nested
+    /// ignore files are deliberately not used here because a basename exclude
+    /// would apply outside their directory.
+    pub fn dir_exclude_names(&self) -> Vec<String> {
+        self.dir_excludes
+            .difference(&self.dir_reincluded)
+            .cloned()
+            .collect()
     }
 
     /// Whether a workspace-relative path is ignored. Parent directories are
@@ -144,6 +182,33 @@ impl IgnoreRules {
         }
         None
     }
+}
+
+/// A basename-only directory pattern that is safe to translate into a
+/// recursive `--exclude-dir=<name>` / `find -type d -name <name> -prune`.
+/// Anchored, path-shaped, wildcard, escaped and negated forms are skipped;
+/// the client-side matcher still filters their hits.
+fn simple_directory_name(pattern: &str) -> Option<String> {
+    let pattern = pattern.trim();
+    if pattern.is_empty()
+        || pattern.starts_with('#')
+        || pattern.starts_with('/')
+        || pattern.contains('\\')
+    {
+        return None;
+    }
+    let name = pattern.strip_suffix('/').unwrap_or(pattern);
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name
+            .chars()
+            .any(|ch| matches!(ch, '*' | '?' | '[' | ']' | '{' | '}' | '!'))
+    {
+        return None;
+    }
+    Some(name.to_string())
 }
 
 fn split_dir_name(path: &str) -> Option<(&str, &str)> {
@@ -224,5 +289,26 @@ mod tests {
         // Same directory, later-added `.ignore` must win over `.gitignore`.
         let rules = rules(&[(".gitignore", "*.log\n"), (".ignore", "!keep.log\n")]);
         assert!(!rules.is_ignored("keep.log", false));
+    }
+
+    #[test]
+    fn root_dir_excludes_collect_only_safe_plain_names() {
+        let collected = rules(&[
+            (
+                ".gitignore",
+                "# comment\ndist/\nlogs\n*.tmp\nsub/nested\n/anchored\nvendor\\ dir\n",
+            ),
+            (".git/info/exclude", "cache/\n!logs/\n"),
+        ]);
+        let names = collected.dir_exclude_names();
+        assert_eq!(names, vec!["cache".to_string(), "dist".to_string()]);
+
+        // Nested ignore files are client-filtered only: a basename exclude
+        // would apply outside their directory.
+        let nested = rules(&[
+            (".gitignore", "dist/\n"),
+            ("sub/.gitignore", "vendor/\n!dist/\n"),
+        ]);
+        assert_eq!(nested.dir_exclude_names(), vec!["dist".to_string()]);
     }
 }
