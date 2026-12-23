@@ -20978,6 +20978,20 @@ impl DeckApp {
                                 .is_some_and(|pane| pane.is_dirty(cx))
                         });
                         let preview = space.is_preview_tab(&tab.id);
+                        let zoom_badge = tab.zoomed_pane().is_some().then(|| {
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(18.0))
+                                .rounded(cx.theme().radius)
+                                .bg(cx.theme().primary)
+                                .text_color(cx.theme().primary_foreground)
+                                .text_size(px(12.0))
+                                .font_weight(gpui_kit::FontWeight::BOLD)
+                                .child("Z")
+                        });
                         let title = if dirty {
                             SharedString::from(format!("{} ●", tab.title))
                         } else {
@@ -21080,14 +21094,16 @@ impl DeckApp {
                                 }),
                             )
                             .suffix(
-                                Button::new(("v1-close-tab", index))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .text_color(muted)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.close_tab(index, window, cx);
-                                    })),
+                                h_flex().gap_1().items_center().children(zoom_badge).child(
+                                    Button::new(("v1-close-tab", index))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .text_color(muted)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.close_tab(index, window, cx);
+                                        })),
+                                ),
                             );
                         if preview {
                             tab_element = tab_element.italic();
