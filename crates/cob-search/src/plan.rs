@@ -24,7 +24,7 @@ pub const SIGPIPE_EXIT: u32 = 141;
 /// Names the remote `find` pipeline may emit before it is cut off.
 const NAME_LINE_LIMIT: usize = 1500;
 /// Ignore files discovered per remote search (`.gitignore` / `.ignore`).
-const IGNORE_FILE_LIMIT: usize = 500;
+pub const IGNORE_FILE_LIMIT: usize = 500;
 
 /// One remote pipeline stage and its exit status.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +69,18 @@ fn cd_prefix(root: &str, quote: &impl Fn(&str) -> String) -> String {
         quote(root)
     )
 }
+
+/// `find` expression that prunes directories named in `names`. The `-type d`
+/// guard is essential: a regular file named `target` or `build` is a real
+/// search result and must not be pruned with the directory of that name.
+fn directory_prune_expression(names: &[String], quote: &impl Fn(&str) -> String) -> String {
+    let matches = names
+        .iter()
+        .map(|name| format!("-name {}", quote(name)))
+        .collect::<Vec<_>>()
+        .join(" -o ");
+    format!("-type d {} {matches} {} -prune", quote("("), quote(")"))
+}
 /// Directories the remote backend skips by default.
 ///
 /// This is the local walker's list (`crate::IGNORE_DIRS`), so both backends
@@ -99,6 +111,9 @@ pub struct SearchPlan {
     /// [`DEFAULT_EXCLUDE_DIRS`], replaceable with
     /// [`Self::with_exclude_dirs`].
     exclude_dirs: Vec<String>,
+    /// Extra directory names learned after the plan was built, such as plain
+    /// directory patterns from the workspace's root `.gitignore` files.
+    extra_exclude_dirs: Vec<String>,
 }
 
 impl SearchPlan {
@@ -110,6 +125,7 @@ impl SearchPlan {
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect(),
+            extra_exclude_dirs: Vec::new(),
         }
     }
 
@@ -128,6 +144,22 @@ impl SearchPlan {
         self
     }
 
+    /// Add directory names on top of the built-in and settings excludes.
+    ///
+    /// The remote backend uses this to push safely translatable root
+    /// `.gitignore` directory patterns into `grep --exclude-dir` /
+    /// `find -prune`, so ignored trees are not scanned and cannot fill the
+    /// output cap before client-side filtering.
+    pub fn with_extra_exclude_dirs(mut self, dirs: impl IntoIterator<Item = String>) -> Self {
+        for name in dirs {
+            let name = name.trim().to_string();
+            if !name.is_empty() && !self.extra_exclude_dirs.contains(&name) {
+                self.extra_exclude_dirs.push(name);
+            }
+        }
+        self
+    }
+
     pub fn options(&self) -> &SearchOptions {
         &self.options
     }
@@ -136,15 +168,33 @@ impl SearchPlan {
         self.mode
     }
 
-    /// Directories to skip: the plan's list plus settings excludes that name a
-    /// plain directory (`target`, `target/`, `**/target`). A wildcard file glob
-    /// stays a `--exclude` and is not promoted to `--exclude-dir`.
+    /// Directories to skip: the plan's list, settings excludes that name a
+    /// plain directory (`target`, `target/`, `**/target`), and any extra names
+    /// added by the caller. A wildcard file glob stays a `--exclude` and is
+    /// not promoted to `--exclude-dir`.
     fn effective_exclude_dirs(&self) -> Vec<String> {
         let mut dirs = self.exclude_dirs.clone();
         for pattern in &self.options.exclude {
             if let Some(name) = directory_pattern_name(pattern)
                 && !dirs.iter().any(|existing| existing == &name)
             {
+                dirs.push(name);
+            }
+        }
+        for name in &self.extra_exclude_dirs {
+            if !dirs.iter().any(|existing| existing == name) {
+                dirs.push(name.clone());
+            }
+        }
+        dirs
+    }
+
+    /// Directory names used for `find -prune`: VCS metadata first, then the
+    /// configured excludes (deduplicated).
+    fn prune_dir_names(&self) -> Vec<String> {
+        let mut dirs: Vec<String> = VCS_DIRS.iter().map(|name| (*name).to_string()).collect();
+        for name in self.effective_exclude_dirs() {
+            if !dirs.contains(&name) {
                 dirs.push(name);
             }
         }
@@ -209,54 +259,37 @@ impl SearchPlan {
     /// local walker. VCS metadata and built-in dependency directories are not
     /// descended.
     pub fn ignore_files_command(&self, root: &str, quote: impl Fn(&str) -> String) -> String {
-        let mut dirs: Vec<String> = VCS_DIRS.iter().map(|name| (*name).to_string()).collect();
-        for name in self.effective_exclude_dirs() {
-            if !dirs.contains(&name) {
-                dirs.push(name);
-            }
-        }
-        let prune = dirs
-            .iter()
-            .map(|name| format!("-name {}", quote(name)))
-            .collect::<Vec<_>>()
-            .join(" -o ");
+        let dirs = self.prune_dir_names();
+        let prune = directory_prune_expression(&dirs, &quote);
         format!(
-            "cd {} || exit 1; find . {} {} {} -prune -o -type f {} -name {} -o -name {} {} -print | head -{IGNORE_FILE_LIMIT}",
+            "cd {} || exit 1; find . {} {prune} {} -o -type f {} -name {} -o -name {} {} -print | head -{}",
             quote(root),
             quote("("),
-            prune,
             quote(")"),
             quote("("),
             quote(".gitignore"),
             quote(".ignore"),
             quote(")"),
+            IGNORE_FILE_LIMIT.saturating_add(1),
         )
     }
 
     fn name_find_invocation(&self, quote: &impl Fn(&str) -> String) -> String {
-        let mut pruned = Vec::new();
-        if !self.options.hidden {
-            pruned.push(format!("-path {}", quote("*/.*")));
-        }
-        let mut dirs: Vec<String> = VCS_DIRS.iter().map(|name| (*name).to_string()).collect();
-        for name in self.effective_exclude_dirs() {
-            if !dirs.contains(&name) {
-                dirs.push(name);
-            }
-        }
-        for name in dirs {
-            pruned.push(format!("-name {}", quote(&name)));
-        }
-        if pruned.is_empty() {
-            "find . -type f".to_string()
-        } else {
-            format!(
-                "find . {} {} {} -prune -o -type f -print",
+        let dirs = self.prune_dir_names();
+        let dir_prune = directory_prune_expression(&dirs, quote);
+        if self.options.hidden {
+            return format!(
+                "find . {} {dir_prune} {} -o -type f -print",
                 quote("("),
-                pruned.join(" -o "),
                 quote(")")
-            )
+            );
         }
+        let hidden_prune = format!("-path {} -prune", quote("*/.*"));
+        format!(
+            "find . {} {hidden_prune} -o {dir_prune} {} -o -type f -print",
+            quote("("),
+            quote(")"),
+        )
     }
 
     /// Server-side filename pipeline. The query is filtered before the line
@@ -796,13 +829,16 @@ mod tests {
         let command = plan(SearchOptions::default(), SearchMode::Content { limit: 5 })
             .ignore_files_command("/srv/app", quote);
         assert!(command.contains("cd '/srv/app' || exit 1"), "{command}");
-        assert!(command.contains("find . '(' -name '.git'"), "{command}");
+        assert!(
+            command.contains("find . '(' -type d '(' -name '.git'"),
+            "{command}"
+        );
         assert!(command.contains("-name 'node_modules'"), "{command}");
         assert!(
             command.contains("-type f '(' -name '.gitignore' -o -name '.ignore' ')' -print"),
             "{command}"
         );
-        assert!(command.contains("head -500"), "{command}");
+        assert!(command.contains("head -501"), "{command}");
     }
 
     #[test]
@@ -1126,11 +1162,42 @@ mod tests {
         // With no excludes, the hidden-path prune and VCS metadata stay.
         assert!(
             command.contains(
-                "find . '(' -path '*/.*' -o -name '.git' -o -name '.hg' -o -name '.svn' ')' -prune"
+                "find . '(' -path '*/.*' -prune -o -type d '(' -name '.git' -o -name '.hg' -o -name '.svn' ')' -prune ')' -o -type f -print"
             ),
             "{command}"
         );
         assert!(command.contains("grep -Fi -e 'x'"), "{command}");
+    }
+
+    #[test]
+    fn find_prunes_only_directories_named_like_excludes() {
+        let options = SearchOptions {
+            hidden: true,
+            ..SearchOptions::default()
+        };
+        let command = plan(options, SearchMode::Names { limit: 10 })
+            .remote_command("/srv/app", "target", quote);
+        // `target` as a file stays a result; only a directory is pruned.
+        assert!(
+            command.contains(
+                "-type d '(' -name '.git' -o -name '.hg' -o -name '.svn' -o -name 'node_modules' -o -name 'dist' -o -name 'target'"
+            ),
+            "{command}"
+        );
+    }
+
+    #[test]
+    fn extra_exclude_dirs_reach_both_grep_and_find() {
+        let command = plan(SearchOptions::default(), SearchMode::Matches { limit: 10 })
+            .with_extra_exclude_dirs(vec!["logs".to_string(), "logs".to_string()])
+            .remote_command("/srv/app", "x", quote);
+        assert_eq!(
+            command.matches("--exclude-dir='logs'").count(),
+            1,
+            "{command}"
+        );
+        assert!(command.contains("-type d '(' -name '.git'"), "{command}");
+        assert!(command.contains("-name 'logs'"), "{command}");
     }
 
     #[test]

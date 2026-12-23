@@ -24,8 +24,8 @@ use cob_remote::{RemoteEntry, RemoteFs, RemoteFsError, RemoteKind, RemoteListing
 use cob_search::SearchOptions;
 use cob_search::ignore_rules::IgnoreRules;
 use cob_search::plan::{
-    MARKER, ParseCaps, RemoteSearchOutput, RemoteStageStatus, SIGPIPE_EXIT, SearchMode, SearchPlan,
-    parse_grep_lines, split_remote_status,
+    IGNORE_FILE_LIMIT, MARKER, ParseCaps, RemoteSearchOutput, RemoteStageStatus, SIGPIPE_EXIT,
+    SearchMode, SearchPlan, parse_grep_lines, split_remote_status,
 };
 use cob_ssh::SshControl;
 
@@ -359,6 +359,7 @@ impl Backend {
                     } else {
                         IgnoreRules::new()
                     };
+                    let plan = plan.with_extra_exclude_dirs(rules.dir_exclude_names());
                     let command =
                         plan.remote_command(remote.root(), &query, cob_session::posix_quote);
                     let output = remote
@@ -574,6 +575,7 @@ impl Backend {
                     } else {
                         IgnoreRules::new()
                     };
+                    let plan = plan.with_extra_exclude_dirs(rules.dir_exclude_names());
                     let command =
                         plan.remote_command(remote.root(), &query, cob_session::posix_quote);
                     let output = remote
@@ -753,6 +755,15 @@ async fn load_remote_ignore_rules(
         left_depth.cmp(&right_depth).then_with(|| left.cmp(right))
     });
     paths.dedup();
+    if output.timed_out || output.truncated {
+        log::debug!("remote ignore discovery was cut off; using partial ignore rules");
+    }
+    if paths.len() > IGNORE_FILE_LIMIT {
+        paths.truncate(IGNORE_FILE_LIMIT);
+        log::debug!(
+            "remote ignore discovery hit the {IGNORE_FILE_LIMIT}-file cap; later ignore files were skipped"
+        );
+    }
     for path in paths {
         if tokio::time::Instant::now() >= deadline {
             log::debug!("remote ignore discovery timed out before reading {path}");
