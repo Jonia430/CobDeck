@@ -4,7 +4,7 @@
 //! All chrome is gpui-kit (`Sidebar`, `TabBar`, `Tree`, `Input`, `Settings`,
 //! `Button`); all data is real and comes from the `cob-*` crates.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -24,12 +24,13 @@ use cob_secret::SecretString;
 use cob_ssh::{ConnectionState, SshAuth, SshConfig, SshControl, SshSession};
 use cob_workspace::{SidebarNode, Workspace, WorkspaceSet};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Placement;
+use gpui_kit::base::motion::{Presence, PresencePhase, Transition};
+use gpui_kit::base::{ElementExt as _, Placement};
 use gpui_kit::component::dock::AnyDrag;
 use gpui_kit::component::{
     ActiveTheme as _, Collapsible, Disableable as _, Icon, IndexPath, Selectable as _,
     Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
-    animation::{EffectTransition, ease_in_out_cubic},
+    animation::{EffectTransition, cubic_bezier, ease_in_out_cubic},
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     command::{Command, CommandGroup, CommandItem, CommandState},
@@ -2589,6 +2590,24 @@ const SIDEBAR_HOST_INDENT: f32 = 16.0;
 /// Extra left inset for workspaces nested under a group row.
 const SIDEBAR_GROUP_INDENT: f32 = 24.0;
 const TOOL_DOCK_TRANSITION_DURATION: Duration = Duration::from_millis(200);
+/// Matches gpui-kit's default dialog entrance (`SlideDown`), so the command
+/// palette and the settings dialog move on the same clock and curve.
+const PALETTE_TRANSITION_DURATION: Duration = Duration::from_millis(250);
+
+/// Height of the palette card from the last prepaint. The entrance uses it to
+/// start the card at the same top margin the dialog's `SlideDown` clamps to,
+/// rather than guessing the distance from the viewport alone.
+struct PaletteCardMetrics {
+    height: Rc<Cell<f32>>,
+}
+
+impl Default for PaletteCardMetrics {
+    fn default() -> Self {
+        Self {
+            height: Rc::new(Cell::new(0.0)),
+        }
+    }
+}
 
 fn sidebar_tree_indent(nested_under_host: bool, in_group: bool) -> f32 {
     let host_indent = if nested_under_host {
@@ -6262,9 +6281,14 @@ pub struct DeckApp {
     /// Workspace ids whose saved layout this window deleted. Applied on the
     /// next layout write and then cleared.
     removed_layouts: Vec<String>,
-    /// The gpui-kit command palette. `Some` while the overlay is open; the
-    /// entity owns the query, filtering and keyboard navigation.
+    /// The gpui-kit command palette. `Some` while the overlay is mounted,
+    /// including the exit transition after it closes; the entity owns the
+    /// query, filtering and keyboard navigation.
     palette: Option<Entity<CommandState>>,
+    /// Whether the mounted palette is open for input. Closing turns this
+    /// false immediately so shortcuts and focus move on while the card fades
+    /// out; `palette` stays mounted until the motion finishes.
+    palette_open: bool,
     /// Remote command-palette path probing. Remote I/O cannot run
     /// synchronously from `render`, so the query callback resolves the
     /// candidate asynchronously and stores it here.
@@ -7964,6 +7988,7 @@ impl DeckApp {
             hidden_workspaces: HashSet::new(),
             removed_layouts: Vec::new(),
             palette: None,
+            palette_open: false,
             palette_remote_path: RemotePaletteLookup::default(),
             settings_open: false,
             settings_page: 0,
@@ -13726,7 +13751,7 @@ impl DeckApp {
             error: None,
         });
         self._prompt_sub = Some(sub);
-        self.palette = None;
+        self.drop_palette();
         self.settings_open = false;
         self.add_ws_open = false;
         self.add_ws_input = None;
@@ -14798,9 +14823,23 @@ impl DeckApp {
 
     // -- overlays --------------------------------------------------------
 
+    /// Whether the command palette is open for input. `palette` stays mounted
+    /// through its exit transition after this turns false.
+    fn palette_active(&self) -> bool {
+        self.palette_open && self.palette.is_some()
+    }
+
+    /// Release the command palette immediately, without an exit transition.
+    fn drop_palette(&mut self) {
+        self.palette = None;
+        self.palette_open = false;
+        self.reset_remote_palette_path();
+    }
+
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = cx.new(|cx| CommandState::new(window, cx));
         self.palette = Some(state.clone());
+        self.palette_open = true;
         self.reset_remote_palette_path();
         self.settings_open = false;
         self.add_ws_open = false;
@@ -14825,7 +14864,7 @@ impl DeckApp {
     /// Called from the palette query callback. Local path candidates are
     /// resolved in `palette_card`; remote candidates need an SFTP probe.
     fn palette_query_changed(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.is_none() {
+        if !self.palette_active() {
             return;
         }
         if self.is_remote() {
@@ -14884,7 +14923,7 @@ impl DeckApp {
                 .timer(Duration::from_millis(120))
                 .await;
             let Ok(still_current) = this.update(cx, |this, _| {
-                this.palette.is_some()
+                this.palette_active()
                     && this.host_generation == host_generation
                     && this.active_ws == ws_id
                     && this.palette_remote_path.generation == generation
@@ -14924,7 +14963,7 @@ impl DeckApp {
                 return;
             }
             let _ = this.update_in(cx, |this, _window, cx| {
-                if this.palette.is_none()
+                if !this.palette_active()
                     || this.host_generation != host_generation
                     || this.active_ws != ws_id
                     || this.palette_remote_path.generation != generation
@@ -15280,7 +15319,7 @@ impl DeckApp {
         self.settings_generation = self.settings_generation.wrapping_add(1);
         self.reset_settings_keyboard_state();
         self.recording_shortcut = None;
-        self.palette = None;
+        self.drop_palette();
         self.add_ws_open = false;
         self.add_ws_input = None;
         self.add_ws_recent = RecentStore::default();
@@ -15637,7 +15676,7 @@ impl DeckApp {
         self.add_ws_input = Some(input.clone());
         self._add_ws_sub = Some(sub);
         self.add_ws_open = true;
-        self.palette = None;
+        self.drop_palette();
         self.settings_open = false;
         self.dismiss_ssh(cx);
         if self.is_remote() {
@@ -15847,7 +15886,7 @@ impl DeckApp {
             error: None,
         });
         self.settings_open = false;
-        self.palette = None;
+        self.drop_palette();
         self.add_ws_open = false;
         self.add_ws_input = None;
         self.add_ws_recent = RecentStore::default();
@@ -16563,7 +16602,11 @@ impl DeckApp {
         self.settings_open = false;
         self.reset_settings_keyboard_state();
         self.recording_shortcut = None;
-        self.palette = None;
+        if self.palette_open {
+            // The entity stays mounted only to paint its exit transition;
+            // input stops here and `focus_active_tab` below moves focus away.
+            self.palette_open = false;
+        }
         self.reset_remote_palette_path();
         self.add_ws_open = false;
         self.add_ws_input = None;
@@ -16892,7 +16935,7 @@ impl DeckApp {
 
         // The shortcut that opened an overlay may close it again. Every other
         // application shortcut yields to the focused dialog.
-        if action == "palette" && self.palette.is_some() {
+        if action == "palette" && self.palette_active() {
             self.close_overlays(window, cx);
             return true;
         }
@@ -16948,7 +16991,7 @@ impl DeckApp {
 
     fn any_overlay_open(&self) -> bool {
         self.settings_open
-            || self.palette.is_some()
+            || self.palette_active()
             || self.add_ws_open
             || self.ssh_form.is_some()
             || self.prompt.is_some()
@@ -18514,7 +18557,7 @@ impl Render for DeckApp {
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(Self::on_root_key_down))
             .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
-                if this.palette.is_some() {
+                if this.palette_active() {
                     this.close_overlays(window, cx);
                 } else {
                     this.open_palette(window, cx);
@@ -19594,6 +19637,84 @@ mod session_pane_zoom_tests {
                     Some("c")
                 );
             });
+        });
+    }
+
+    fn draw_command_palette_frame(shell: &mut TestShell<'_>) {
+        shell.cx.run_until_parked();
+        shell.cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+        shell.cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_command_palette_plays_its_exit_transition_before_unmounting(
+        cx: &mut TestAppContext,
+    ) {
+        let mut shell = open_shell(cx);
+        shell.cx.update(|_, cx| cx.set_reduce_motion(false));
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| app.open_palette(window, cx));
+        });
+        draw_command_palette_frame(&mut shell);
+        assert!(shell.cx.update(|_, cx| shell.app.read(cx).palette_active()));
+
+        // Let the entrance settle at rest.
+        shell
+            .cx
+            .background_executor
+            .advance_clock(std::time::Duration::from_millis(260));
+        draw_command_palette_frame(&mut shell);
+        let resting_top = shell
+            .cx
+            .debug_bounds("v1-palette-inline-card")
+            .expect("palette card painted")
+            .top();
+
+        shell.cx.update(|window, cx| {
+            shell
+                .app
+                .update(cx, |app, cx| app.close_overlays(window, cx));
+        });
+        draw_command_palette_frame(&mut shell);
+        // Logically closed, but the entity stays mounted to fade out.
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            assert!(!app.palette_active());
+            assert!(app.palette.is_some());
+        });
+
+        // Halfway through, the card is still mounted and sliding back toward
+        // the window top, matching the dialog's SlideDown entrance.
+        shell
+            .cx
+            .background_executor
+            .advance_clock(std::time::Duration::from_millis(125));
+        draw_command_palette_frame(&mut shell);
+        shell.cx.update(|_, cx| {
+            assert!(shell.app.read(cx).palette.is_some());
+        });
+        let halfway_top = shell
+            .cx
+            .debug_bounds("v1-palette-inline-card")
+            .expect("closing card painted")
+            .top();
+        assert!(
+            halfway_top < resting_top,
+            "closing card should slide upward: resting {resting_top:?}, halfway {halfway_top:?}"
+        );
+
+        // Once the transition ends, the palette entity is released.
+        shell
+            .cx
+            .background_executor
+            .advance_clock(std::time::Duration::from_millis(140));
+        draw_command_palette_frame(&mut shell);
+        shell.cx.update(|_, cx| {
+            assert!(shell.app.read(cx).palette.is_none());
         });
     }
 
@@ -21776,8 +21897,7 @@ impl DeckApp {
                 self.recording_shortcut = None;
             }
             Overlay::Palette => {
-                self.palette = None;
-                self.reset_remote_palette_path();
+                self.drop_palette();
             }
             Overlay::AddWorkspace => {
                 self.add_ws_open = false;
@@ -21848,42 +21968,112 @@ impl DeckApp {
     /// The gpui-kit command palette: `CommandState` owns the query field,
     /// filtering, selection and Enter/Esc/arrow keys; this only supplies the
     /// command list and runs the confirmed row.
+    ///
+    /// The palette stays inline rather than in the dialog layer so `Command`
+    /// keeps its own key context. It shares the dialog's default `SlideDown`
+    /// entrance: the scrim and card fade in while the card settles from the
+    /// window top, and closing plays the same motion back out before the
+    /// palette entity is released.
     fn palette_inline_overlay(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let sample = Presence::new("v1-palette-motion", self.palette_open)
+            .transition(
+                Transition::new(PALETTE_TRANSITION_DURATION).ease(cubic_bezier(
+                    1.0 / 3.0,
+                    0.72,
+                    2.0 / 3.0,
+                    1.0,
+                )),
+            )
+            .sample(window, cx);
+        if !sample.should_render() {
+            let weak = cx.entity().downgrade();
+            window.defer(cx, move |_window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if !this.palette_open && this.palette.is_some() {
+                        this.drop_palette();
+                        cx.notify();
+                    }
+                });
+            });
+            return div().into_any_element();
+        }
+        let progress = sample.progress.clamp(0.0, 1.0);
+        let closing = sample.phase == PresencePhase::Exiting;
         let card = self.palette_card(window, cx);
+        let metrics = window.use_keyed_state("v1-palette-card-metrics", cx, |_, _| {
+            PaletteCardMetrics::default()
+        });
+        let measured = metrics.read(cx).height.clone();
+        let viewport = window.viewport_size();
+        let resting_top = ((viewport.height - px(measured.get())) / 2.0).max(px(0.0));
+        let travel = (resting_top - px(16.0)).max(px(0.0));
+        let offset_y = -travel * (1.0 - progress);
+        let measure_height = measured.clone();
         div()
             .id("v1-palette-inline")
             .absolute()
             .top_0()
             .left_0()
             .size_full()
-            .occlude()
             .flex()
             .items_center()
             .justify_center()
             .py_4()
             .px_4()
-            .bg(cx.theme().overlay)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event, window, cx| {
-                    cx.stop_propagation();
-                    this.close_overlays(window, cx);
-                }),
+            .when(!closing, |this| {
+                this.occlude().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, window, cx| {
+                        cx.stop_propagation();
+                        this.close_overlays(window, cx);
+                    }),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(cx.theme().overlay)
+                    .opacity(progress),
             )
             .child(
                 div()
                     .id("v1-palette-inline-card")
+                    .debug_selector(|| "v1-palette-inline-card".into())
+                    .relative()
+                    .top(offset_y)
                     .occlude()
+                    .opacity(progress)
                     .w_full()
                     .max_w(px(680.0))
                     .shadow_lg()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_this, _event, _window, cx| {
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .child(card),
+                    .when(!closing, |this| {
+                        this.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_this, _event, _window, cx| {
+                                cx.stop_propagation();
+                            }),
+                        )
+                    })
+                    .child(card)
+                    .on_prepaint(move |bounds, _, _| {
+                        measure_height.set(bounds.size.height.as_f32());
+                    })
+                    .when(closing, |this| {
+                        // Let input reach the shell beneath while the card
+                        // leaves, except on the card itself.
+                        this.capture_any_mouse_down(|_, _, cx| cx.stop_propagation())
+                            .capture_any_mouse_up(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .occlude()
+                                    .on_any_mouse_down(|_, _, cx| cx.stop_propagation()),
+                            )
+                    }),
             )
             .into_any_element()
     }
@@ -21981,7 +22171,7 @@ impl DeckApp {
                             let weak = cancel.clone();
                             move |window, cx| {
                                 let _ = weak.update(cx, |this, cx| {
-                                    if this.palette.is_some() {
+                                    if this.palette_active() {
                                         this.close_overlays(window, cx);
                                     }
                                 });
