@@ -1191,6 +1191,21 @@ mod tests {
         config(label, "/bin/sh", &["-c", "sleep 30"])
     }
 
+    /// Interactive local shell that reads input and lets the PTY echo it back.
+    #[cfg(windows)]
+    fn echo_input(label: &str) -> SessionConfig {
+        config(label, "cmd.exe", &[])
+    }
+
+    #[cfg(not(windows))]
+    fn echo_input(label: &str) -> SessionConfig {
+        config(label, "/bin/sh", &[])
+    }
+
+    fn frame_text(frame: &TerminalFrame) -> String {
+        frame.cells.iter().map(|cell| cell.ch).collect()
+    }
+
     /// Poll `ready` until it holds or `timeout` elapses.
     fn wait_until(timeout: Duration, mut ready: impl FnMut() -> bool) -> bool {
         let deadline = Instant::now() + timeout;
@@ -1682,6 +1697,164 @@ mod tests {
             host.agents().snapshot(id),
             Err(crate::AgentHostError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn respond_agent_writes_reply_to_pty_and_rejects_unknown_ids() {
+        use cob_agent::{AgentRef, Kind, PendingInteraction as CanonicalPending, SessionStatus};
+
+        let host = SessionHost::new();
+        let mut cleanup = Cleanup::new(&host);
+        let agent_stream = host.agents().agent_stream();
+        let handle = host
+            .create(echo_input("respond-agent"))
+            .expect("spawn shell");
+        let id = cleanup.track(handle.id());
+
+        // Let the shell prompt arrive and its status settle so no actor
+        // metadata wake races the injected canonical pending state.
+        assert!(
+            wait_until(Duration::from_secs(15), || {
+                let meta = handle.meta();
+                meta.bytes_out > 0 && meta.status == SessionStatus::Thinking
+            }),
+            "shell status never settled before canonical pending injection"
+        );
+        let _ = agent_stream.drain();
+
+        let mut meta = (*handle.meta()).clone();
+        meta.status = SessionStatus::Blocked;
+        meta.agent = Some(AgentRef::new("claude", "Claude Code", "claude", "#d97757"));
+        meta.pending_interactions = vec![
+            CanonicalPending {
+                id: "root".to_string(),
+                kind: Some(Kind::Permission),
+                progress: None,
+                app: Some("claude".to_string()),
+                title: None,
+                msg: Some("Allow edit?".to_string()),
+            },
+            CanonicalPending {
+                id: String::new(),
+                kind: None,
+                progress: None,
+                app: Some("claude".to_string()),
+                title: Some("Waiting".to_string()),
+                msg: None,
+            },
+        ];
+        let cwd = handle.current_dir().map(|path| path.display().to_string());
+        let before_inject = host.agents().snapshot(id).expect("agent snapshot");
+        host.agents().sync_session(id, &meta, cwd);
+        let injected = host.agents().snapshot(id).expect("agent snapshot");
+        assert_eq!(injected.seq, before_inject.seq + 1);
+        assert_eq!(
+            injected
+                .pending
+                .iter()
+                .map(|pending| pending.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["root", ""]
+        );
+        assert_eq!(injected.pending[0].kind, "permission");
+        assert_eq!(injected.pending[0].prompt, "Allow edit?");
+        assert_eq!(injected.pending[0].created_seq, injected.seq);
+        assert_eq!(injected.pending[1].kind, "blocked");
+        assert_eq!(injected.pending[1].prompt, "Waiting");
+        assert_eq!(injected.pending[1].created_seq, injected.seq);
+        assert!(
+            agent_stream
+                .drain()
+                .pushes
+                .iter()
+                .any(|push| push.seq == injected.seq && push.snapshot == injected),
+            "canonical reconciliation did not publish agent.changed"
+        );
+
+        // Unknown interaction ids report NotFound and write no bytes.
+        let last_input_before = handle.meta().last_input_ms;
+        let unknown_token = format!("T41UNKNOWN{}TOKEN", id);
+        let error = host
+            .respond_agent(
+                id,
+                "missing",
+                &SessionInput::text(format!("{unknown_token}\r")),
+            )
+            .expect_err("unknown interaction");
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(handle.meta().last_input_ms, last_input_before);
+        let snapshot = host.snapshot(id).expect("terminal snapshot");
+        assert!(!frame_text(&snapshot.snapshot).contains(&unknown_token));
+        assert_eq!(
+            host.agents().snapshot(id).expect("agent snapshot"),
+            injected
+        );
+
+        // Respond resolves the canonical entry and the reply bytes reach the
+        // real PTY: the terminal echoes the unique token back into its frame.
+        let reply_token = format!("T41REPLY{}TOKEN", id);
+        let replied = host
+            .respond_agent(id, "root", &SessionInput::text(format!("{reply_token}\r")))
+            .expect("respond");
+        assert_eq!(replied.seq, injected.seq + 1);
+        assert_eq!(
+            replied
+                .pending
+                .iter()
+                .map(|pending| pending.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![""]
+        );
+        assert_eq!(replied.pending[0].created_seq, injected.seq);
+        assert!(
+            wait_until(Duration::from_secs(15), || {
+                host.snapshot(id)
+                    .map(|result| frame_text(&result.snapshot).contains(&reply_token))
+                    .unwrap_or(false)
+            }),
+            "the PTY never echoed the respond reply token"
+        );
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                handle.meta().last_input_ms.is_some()
+            }),
+            "the actor never recorded the respond input"
+        );
+        let last_input_after = handle.meta().last_input_ms;
+        assert_ne!(last_input_after, last_input_before);
+
+        // Retract the remaining canonical entry deterministically instead of
+        // waiting for the session-events monitor to observe a metadata wake.
+        let mut plain_meta = (*handle.meta()).clone();
+        plain_meta.pending_interactions.clear();
+        let cwd = handle.current_dir().map(|path| path.display().to_string());
+        host.agents().sync_session(id, &plain_meta, cwd);
+        let retracted = host.agents().snapshot(id).expect("agent snapshot");
+        assert!(
+            retracted.pending.is_empty(),
+            "metadata without pending interactions must retract canonical entries"
+        );
+        assert!(retracted.seq > replied.seq);
+
+        // The already resolved `root` id and the metadata-retracted `""` id
+        // are both NotFound and leave `last_input_ms` and the terminal
+        // untouched.
+        let repeat_token = format!("T41REPEAT{}TOKEN", id);
+        let error = host
+            .respond_agent(id, "root", &SessionInput::text(format!("{repeat_token}\r")))
+            .expect_err("repeated interaction");
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(handle.meta().last_input_ms, last_input_after);
+        let snapshot = host.snapshot(id).expect("terminal snapshot");
+        assert!(!frame_text(&snapshot.snapshot).contains(&repeat_token));
+        let retracted_token = format!("T41EVICTED{}TOKEN", id);
+        let error = host
+            .respond_agent(id, "", &SessionInput::text(format!("{retracted_token}\r")))
+            .expect_err("retracted interaction");
+        assert_eq!(error.code, ErrorCode::NotFound);
+        assert_eq!(handle.meta().last_input_ms, last_input_after);
+        let snapshot = host.snapshot(id).expect("terminal snapshot");
+        assert!(!frame_text(&snapshot.snapshot).contains(&retracted_token));
     }
 
     #[test]
