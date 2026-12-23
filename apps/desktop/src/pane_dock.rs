@@ -7,11 +7,17 @@
 //! Dock edits are projected back into `cob-layout` so later commands split the
 //! pane at its live position rather than in the pre-drag tree.
 
-use std::{cell::Cell, collections::HashMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    time::Duration,
+};
 
 use cob_layout::{PaneNode, SplitDirection};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::Placement;
+use gpui_kit::base::{ElementExt as _, Placement};
+use gpui_kit::component::animation::{EffectTransition, cubic_bezier};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
     AnyDrag, BasePanel, DockArea, DockAreaRenderer, DockEvent, DockLayout, DockPlacement,
@@ -27,7 +33,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyView, App, Context, Div, DragMoveEvent, Empty, Entity, EventEmitter,
+    AnyElement, AnyView, App, Bounds, Context, Div, DragMoveEvent, Empty, Entity, EventEmitter,
     FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
     SharedString, Stateful, Subscription, WeakEntity, Window, div, px,
 };
@@ -174,6 +180,60 @@ pub(crate) fn dragged_pane_id(drag: &AnyDrag) -> Option<&str> {
     drag.value()
         .downcast_ref::<PaneDockDrag>()
         .map(|drag| drag.pane_id.as_str())
+}
+
+/// Maximize/restore handle supplied by the hosting Dock panel so editor and
+/// diff headers offer the same control as terminal title bars.
+#[derive(Clone)]
+pub(crate) struct PaneZoomControl {
+    owner: WeakEntity<DeckApp>,
+    tab_id: String,
+    pane_id: String,
+}
+
+impl PaneZoomControl {
+    fn new(owner: WeakEntity<DeckApp>, tab_id: &str, pane_id: &str) -> Self {
+        Self {
+            owner,
+            tab_id: tab_id.to_string(),
+            pane_id: pane_id.to_string(),
+        }
+    }
+
+    /// Build the shared title-bar zoom button for this pane.
+    pub(crate) fn button(&self, id_prefix: &str, zoomed: bool, cx: &App) -> Button {
+        let shortcut = cx
+            .global::<Prefs>()
+            .shortcuts
+            .get("toggle_pane_zoom")
+            .cloned();
+        let owner = self.owner.clone();
+        let tab_id = self.tab_id.clone();
+        let pane_id = self.pane_id.clone();
+        Button::new(SharedString::from(format!("{id_prefix}-{}", self.pane_id)))
+            .icon(if zoomed {
+                IconName::Minimize2
+            } else {
+                IconName::Maximize2
+            })
+            .tooltip(title_button_tooltip(
+                if zoomed {
+                    tr("还原窗格")
+                } else {
+                    tr("最大化窗格")
+                },
+                shortcut.as_deref(),
+            ))
+            .ghost()
+            .xsmall()
+            .tab_stop(false)
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let _ = owner.update(cx, |app, cx| {
+                    app.dock_pane_toggle_zoom(&tab_id, &pane_id, cx);
+                });
+            })
+    }
 }
 
 /// Drag source for panes that draw their own header instead of using the
@@ -413,7 +473,9 @@ impl Render for PaneDockDragGhost {
     }
 }
 
-struct CobDeckDockRenderer;
+struct CobDeckDockRenderer {
+    shared: PaneGroupShared,
+}
 
 impl DockAreaRenderer for CobDeckDockRenderer {
     fn frame(&self, _: &mut Window, _: &mut App) -> Stateful<Div> {
@@ -428,23 +490,86 @@ impl DockAreaRenderer for CobDeckDockRenderer {
     fn tab_group_renderer(&self) -> Rc<dyn TabGroupRenderer> {
         Rc::new(CobDeckTabGroupRenderer {
             preferred_placement: Rc::new(Cell::new(None)),
+            shared: self.shared.clone(),
         })
     }
 }
 
+/// Duration of the pane maximize/restore geometry transition, close to the
+/// tool dock's collapse timing.
+const PANE_ZOOM_TRANSITION_DURATION: Duration = Duration::from_millis(220);
+
+/// State shared between a [`PaneDockLab`] and the group renderers it creates.
+///
+/// The zoom overlay draws the maximized pane itself, so the in-place group has
+/// to know it is presented elsewhere and leave the panel view to the overlay.
+#[derive(Clone, Default)]
+struct PaneGroupShared {
+    presented: Rc<RefCell<Option<String>>>,
+    pane_bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
+    contexts: Rc<RefCell<HashMap<String, TabGroupContext>>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ZoomRect {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+}
+
+#[derive(Clone)]
+struct PaneZoomOverlay {
+    pane_id: String,
+    /// Animation id component; every enter/exit gets a new one so the
+    /// transition restarts from its own `from` rect.
+    seq: u64,
+    from: ZoomRect,
+    to: ZoomRect,
+    exiting: bool,
+}
+
 struct CobDeckTabGroupRenderer {
     preferred_placement: Rc<Cell<Option<Placement>>>,
+    shared: PaneGroupShared,
+}
+
+fn group_active_pane_id(group: &TabGroupContext, cx: &App) -> Option<String> {
+    let panel = group.active_panel()?;
+    let handle = PanelHandle::of(panel)?;
+    let panel = handle.panel();
+    let entity = panel.as_any().downcast_ref::<Entity<DockPanePanel>>()?;
+    Some(entity.read(cx).pane_id.clone())
+}
+
+fn pane_group_is_overlaid(shared: &PaneGroupShared, group: &TabGroupContext, cx: &App) -> bool {
+    group_active_pane_id(group, cx)
+        .is_some_and(|pane_id| shared.presented.borrow().as_deref() == Some(pane_id.as_str()))
 }
 
 impl TabGroupRenderer for CobDeckTabGroupRenderer {
-    fn frame(&self, _: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
-        div()
+    fn frame(&self, group: &TabGroupContext, _: &mut Window, cx: &mut App) -> Stateful<Div> {
+        let base = div()
             .id("cobdeck-pane-group")
             .flex()
             .flex_col()
             .size_full()
             .min_h_0()
-            .overflow_hidden()
+            .overflow_hidden();
+        let Some(pane_id) = group_active_pane_id(group, cx) else {
+            return base;
+        };
+        self.shared
+            .contexts
+            .borrow_mut()
+            .insert(pane_id.clone(), group.clone());
+        let shared = self.shared.clone();
+        base.on_prepaint(move |bounds, _, _| {
+            shared
+                .pane_bounds
+                .borrow_mut()
+                .insert(pane_id.clone(), bounds);
+        })
     }
 
     fn content_frame(&self, _: &TabGroupContext, _: &mut Window, _: &mut App) -> Stateful<Div> {
@@ -476,152 +601,22 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let visible = group
-            .panels()
-            .iter()
-            .enumerate()
-            .filter(|(_, panel)| panel.visible(cx))
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        let Some(active_index) = visible
-            .iter()
-            .copied()
-            .find(|index| *index == group.active_ix())
-            .or_else(|| visible.first().copied())
-        else {
-            return Empty.into_any_element();
-        };
-        if visible.len() == 1
-            && PanelHandle::of(&group.panels()[active_index])
-                .is_some_and(|handle| !handle.title_bar(cx))
-        {
+        if pane_group_is_overlaid(&self.shared, group, cx) {
             return Empty.into_any_element();
         }
-        let active_handle = PanelHandle::of(&group.panels()[active_index]).cloned();
-        let active_entity = active_handle.as_ref().and_then(|handle| {
-            handle
-                .panel()
-                .as_any()
-                .downcast_ref::<Entity<DockPanePanel>>()
-                .cloned()
-        });
-        let buttons = active_handle
-            .as_ref()
-            .and_then(|handle| handle.toolbar_buttons(window, cx))
-            .unwrap_or_default();
-        let menu_handle = active_handle.clone();
-        let menu_button = Button::new("cobdeck-pane-menu")
-            .icon(IconName::Ellipsis)
-            .tooltip(tr("更多"))
-            .ghost()
-            .xsmall()
-            .tab_stop(false)
-            .dropdown_menu(move |menu, window, cx| {
-                if let Some(handle) = menu_handle.as_ref() {
-                    handle.dropdown_menu(menu, window, cx)
-                } else {
-                    menu
-                }
-            });
-
-        let active_visible_index = visible
-            .iter()
-            .position(|index| *index == active_index)
-            .unwrap_or(0);
-        let single_visible = visible.len() == 1;
-        let tabs = visible
-            .into_iter()
-            .filter_map(|index| {
-                let panel = &group.panels()[index];
-                let handle = PanelHandle::of(panel)?;
-                let title = handle.title(window, cx);
-                let tab = Tab::new()
-                    .selected(index == active_index)
-                    .when(single_visible, |tab| tab.flex_1())
-                    .child(title)
-                    .on_click({
-                        let group = group.clone();
-                        move |_, window, cx| {
-                            group.select_tab(index, window, cx);
-                        }
-                    });
-                Some(tab)
-            })
-            .collect::<Vec<_>>();
-        let blank_menu = active_handle.clone();
-        let blank_rename = active_entity;
-        let blank_space = div()
-            .flex_1()
-            .on_mouse_down(
-                MouseButton::Left,
-                move |event: &MouseDownEvent, window, cx| {
-                    if event.click_count < 2 {
-                        return;
-                    }
-                    let Some(panel) = blank_rename.as_ref() else {
-                        return;
-                    };
-                    panel.update(cx, |panel, cx| {
-                        let owner = panel.owner.clone();
-                        let tab_id = panel.tab_id.clone();
-                        let pane_id = panel.pane_id.clone();
-                        let title = panel.display_title(cx);
-                        let _ = owner.update(cx, |app, cx| {
-                            app.dock_pane_rename(&tab_id, &pane_id, &title, window, cx);
-                        });
-                    });
-                },
-            )
-            .context_menu(move |menu, window, cx| {
-                if let Some(handle) = blank_menu.as_ref() {
-                    handle.dropdown_menu(menu, window, cx)
-                } else {
-                    menu
-                }
-            });
-
-        h_flex()
-            .id("cobdeck-pane-title-bar")
-            .h(px(27.0))
-            .flex_shrink_0()
-            .items_center()
-            .bg(cx.theme().tab_bar)
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                TabBar::new(SharedString::from(format!(
-                    "cobdeck-pane-tabs-{}",
-                    group.node().as_u64()
-                )))
-                .underline()
-                .h_full()
-                .flex_1()
-                .min_w_0()
-                .selected_index(active_visible_index)
-                .children(tabs)
-                .last_empty_space(blank_space)
-                .suffix(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap_1()
-                        .children(
-                            buttons
-                                .into_iter()
-                                .map(|button| button.ghost().xsmall().tab_stop(false)),
-                        )
-                        .child(menu_button),
-                ),
-            )
-            .into_any_element()
+        pane_group_title_bar(group, window, cx)
     }
 
     fn render_active_panel(
         &self,
         panel: AnyView,
-        _: &TabGroupContext,
+        group: &TabGroupContext,
         _: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> AnyElement {
+        if pane_group_is_overlaid(&self.shared, group, cx) {
+            return Empty.into_any_element();
+        }
         div().size_full().child(panel).into_any_element()
     }
 
@@ -646,6 +641,148 @@ impl TabGroupRenderer for CobDeckTabGroupRenderer {
             cx,
         ))
     }
+}
+
+/// The shell's title bar for one Dock group. Shared by the in-place group and
+/// the zoom overlay, which draws the same chrome around the maximized pane.
+fn pane_group_title_bar(group: &TabGroupContext, window: &mut Window, cx: &mut App) -> AnyElement {
+    let visible = group
+        .panels()
+        .iter()
+        .enumerate()
+        .filter(|(_, panel)| panel.visible(cx))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let Some(active_index) = visible
+        .iter()
+        .copied()
+        .find(|index| *index == group.active_ix())
+        .or_else(|| visible.first().copied())
+    else {
+        return Empty.into_any_element();
+    };
+    if visible.len() == 1
+        && PanelHandle::of(&group.panels()[active_index])
+            .is_some_and(|handle| !handle.title_bar(cx))
+    {
+        return Empty.into_any_element();
+    }
+    let active_handle = PanelHandle::of(&group.panels()[active_index]).cloned();
+    let active_entity = active_handle.as_ref().and_then(|handle| {
+        handle
+            .panel()
+            .as_any()
+            .downcast_ref::<Entity<DockPanePanel>>()
+            .cloned()
+    });
+    let buttons = active_handle
+        .as_ref()
+        .and_then(|handle| handle.toolbar_buttons(window, cx))
+        .unwrap_or_default();
+    let menu_handle = active_handle.clone();
+    let menu_button = Button::new("cobdeck-pane-menu")
+        .icon(IconName::Ellipsis)
+        .tooltip(tr("更多"))
+        .ghost()
+        .xsmall()
+        .tab_stop(false)
+        .dropdown_menu(move |menu, window, cx| {
+            if let Some(handle) = menu_handle.as_ref() {
+                handle.dropdown_menu(menu, window, cx)
+            } else {
+                menu
+            }
+        });
+
+    let active_visible_index = visible
+        .iter()
+        .position(|index| *index == active_index)
+        .unwrap_or(0);
+    let single_visible = visible.len() == 1;
+    let tabs = visible
+        .into_iter()
+        .filter_map(|index| {
+            let panel = &group.panels()[index];
+            let handle = PanelHandle::of(panel)?;
+            let title = handle.title(window, cx);
+            let tab = Tab::new()
+                .selected(index == active_index)
+                .when(single_visible, |tab| tab.flex_1())
+                .child(title)
+                .on_click({
+                    let group = group.clone();
+                    move |_, window, cx| {
+                        group.select_tab(index, window, cx);
+                    }
+                });
+            Some(tab)
+        })
+        .collect::<Vec<_>>();
+    let blank_menu = active_handle.clone();
+    let blank_rename = active_entity;
+    let blank_space = div()
+        .flex_1()
+        .on_mouse_down(
+            MouseButton::Left,
+            move |event: &MouseDownEvent, window, cx| {
+                if event.click_count < 2 {
+                    return;
+                }
+                let Some(panel) = blank_rename.as_ref() else {
+                    return;
+                };
+                panel.update(cx, |panel, cx| {
+                    let owner = panel.owner.clone();
+                    let tab_id = panel.tab_id.clone();
+                    let pane_id = panel.pane_id.clone();
+                    let title = panel.display_title(cx);
+                    let _ = owner.update(cx, |app, cx| {
+                        app.dock_pane_rename(&tab_id, &pane_id, &title, window, cx);
+                    });
+                });
+            },
+        )
+        .context_menu(move |menu, window, cx| {
+            if let Some(handle) = blank_menu.as_ref() {
+                handle.dropdown_menu(menu, window, cx)
+            } else {
+                menu
+            }
+        });
+
+    h_flex()
+        .id("cobdeck-pane-title-bar")
+        .h(px(27.0))
+        .flex_shrink_0()
+        .items_center()
+        .bg(cx.theme().tab_bar)
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(
+            TabBar::new(SharedString::from(format!(
+                "cobdeck-pane-tabs-{}",
+                group.node().as_u64()
+            )))
+            .underline()
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .selected_index(active_visible_index)
+            .children(tabs)
+            .last_empty_space(blank_space)
+            .suffix(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .children(
+                        buttons
+                            .into_iter()
+                            .map(|button| button.ghost().xsmall().tab_stop(false)),
+                    )
+                    .child(menu_button),
+            ),
+        )
+        .into_any_element()
 }
 
 impl DockPanePanel {
@@ -694,12 +831,19 @@ impl DockPanePanel {
     fn attach_pane_drag(&self, cx: &mut Context<Self>) {
         let source =
             PaneDragSource::for_panel(PanelId::from(cx.entity().entity_id()), self.pane_id.clone());
+        let zoom = PaneZoomControl::new(self.owner.clone(), &self.tab_id, &self.pane_id);
         match &self.content {
             PaneDockContent::Editor(pane) => {
-                pane.update(cx, |pane, cx| pane.set_pane_drag(Some(source), cx));
+                pane.update(cx, |pane, cx| {
+                    pane.set_pane_drag(Some(source), cx);
+                    pane.set_pane_zoom_control(Some(zoom), cx);
+                });
             }
             PaneDockContent::Diff(pane) => {
-                pane.update(cx, |pane, cx| pane.set_pane_drag(Some(source), cx));
+                pane.update(cx, |pane, cx| {
+                    pane.set_pane_drag(Some(source), cx);
+                    pane.set_pane_zoom_control(Some(zoom), cx);
+                });
             }
             PaneDockContent::Terminal(_)
             | PaneDockContent::DeferredTerminal { .. }
@@ -709,6 +853,23 @@ impl DockPanePanel {
 
     fn display_title(&self, cx: &App) -> SharedString {
         self.content.title(&self.fallback_title, cx)
+    }
+
+    /// Mirror the shell-owned zoom presentation to this panel. Unlike the
+    /// Dock's own zoom, the shell drives it directly so the overlay transition
+    /// stays the single source of truth.
+    fn set_zoomed_state(&mut self, zoomed: bool, cx: &mut Context<Self>) {
+        self.zoomed = zoomed;
+        match &self.content {
+            PaneDockContent::Editor(pane) => {
+                pane.update(cx, |pane, cx| pane.set_pane_zoomed(zoomed, cx));
+            }
+            PaneDockContent::Diff(pane) => {
+                pane.update(cx, |pane, cx| pane.set_pane_zoomed(zoomed, cx));
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 }
 
@@ -795,8 +956,7 @@ impl BasePanel for DockPanePanel {
     }
 
     fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, cx: &mut Context<Self>) {
-        self.zoomed = zoomed;
-        cx.notify();
+        self.set_zoomed_state(zoomed, cx);
     }
 }
 
@@ -885,37 +1045,8 @@ impl Panel for DockPanePanel {
             }
             match button {
                 TerminalTitleButton::Zoom => {
-                    let owner = owner.clone();
-                    let tab_id = tab_id.clone();
-                    let pane_id = pane_id.clone();
-                    buttons.push(
-                        Button::new(SharedString::from(format!(
-                            "terminal-title-zoom-{}",
-                            self.pane_id
-                        )))
-                        .icon(if self.zoomed {
-                            IconName::Minimize2
-                        } else {
-                            IconName::Maximize2
-                        })
-                        .tooltip(title_button_tooltip(
-                            if self.zoomed {
-                                tr("还原窗格")
-                            } else {
-                                tr("最大化窗格")
-                            },
-                            shortcuts.get("toggle_pane_zoom").map(String::as_str),
-                        ))
-                        .ghost()
-                        .xsmall()
-                        .tab_stop(false)
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            let _ = owner.update(cx, |app, cx| {
-                                app.dock_pane_toggle_zoom(&tab_id, &pane_id, cx);
-                            });
-                        }),
-                    );
+                    let control = PaneZoomControl::new(owner.clone(), &tab_id, &pane_id);
+                    buttons.push(control.button("terminal-title-zoom", self.zoomed, cx));
                 }
                 TerminalTitleButton::LineTimestamps if is_terminal => {
                     let owner = owner.clone();
@@ -1097,9 +1228,35 @@ impl Render for DockPanePanel {
                     .into_any_element()
             }
             PaneDockContent::Editor(pane) => {
-                div().size_full().child(pane.clone()).into_any_element()
+                let owner = self.owner.clone();
+                let tab_id = self.tab_id.clone();
+                let pane_id = self.pane_id.clone();
+                div()
+                    .id(("dock-pane-activate", cx.entity().entity_id()))
+                    .size_full()
+                    .capture_any_mouse_down(move |_, window, cx| {
+                        let _ = owner.update(cx, |app, cx| {
+                            app.dock_pane_activate(&tab_id, &pane_id, window, cx);
+                        });
+                    })
+                    .child(pane.clone())
+                    .into_any_element()
             }
-            PaneDockContent::Diff(pane) => div().size_full().child(pane.clone()).into_any_element(),
+            PaneDockContent::Diff(pane) => {
+                let owner = self.owner.clone();
+                let tab_id = self.tab_id.clone();
+                let pane_id = self.pane_id.clone();
+                div()
+                    .id(("dock-pane-activate", cx.entity().entity_id()))
+                    .size_full()
+                    .capture_any_mouse_down(move |_, window, cx| {
+                        let _ = owner.update(cx, |app, cx| {
+                            app.dock_pane_activate(&tab_id, &pane_id, window, cx);
+                        });
+                    })
+                    .child(pane.clone())
+                    .into_any_element()
+            }
             PaneDockContent::DeferredTerminal {
                 title,
                 remote_available,
@@ -1172,6 +1329,16 @@ pub(crate) struct PaneDockLab {
     tab_id: String,
     area: Entity<DockArea>,
     panels: HashMap<String, Entity<DockPanePanel>>,
+    group_shared: PaneGroupShared,
+    /// Bounds of the whole pane area, in window coordinates, recorded by the
+    /// root element's prepaint. Zoom rectangles are local to this box.
+    container_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// Layout-owned zoom target mirrored from the snapshot.
+    zoom_target: Option<String>,
+    /// Geometry transition currently drawing the zoomed pane over the Dock.
+    zoom_overlay: Option<PaneZoomOverlay>,
+    zoom_seq: u64,
+    zoom_retry_scheduled: bool,
     source_root: Option<PaneNode>,
     source_active: Option<String>,
     signatures: HashMap<String, (SharedString, bool)>,
@@ -1194,8 +1361,11 @@ impl PaneDockLab {
             zoomed,
             seeds,
         } = snapshot;
+        let group_shared = PaneGroupShared::default();
         let area = cx.new(|cx| {
-            DockArea::new(key, Some(1), window, cx).with_renderer(Rc::new(CobDeckDockRenderer))
+            DockArea::new(key, Some(1), window, cx).with_renderer(Rc::new(CobDeckDockRenderer {
+                shared: group_shared.clone(),
+            }))
         });
         let panels = seeds
             .into_iter()
@@ -1254,6 +1424,12 @@ impl PaneDockLab {
             tab_id,
             area,
             panels,
+            group_shared,
+            container_bounds: Rc::new(RefCell::new(None)),
+            zoom_target: None,
+            zoom_overlay: None,
+            zoom_seq: 0,
+            zoom_retry_scheduled: false,
             source_root: root,
             source_active: active,
             signatures,
@@ -1261,18 +1437,65 @@ impl PaneDockLab {
             _dock_sub: dock_sub,
         };
         view.refresh_dock_state(window, cx);
-        view.sync_zoom(zoomed.as_deref(), window, cx);
+        view.apply_zoom(zoomed.as_deref(), cx);
         view
     }
 
-    fn pane_is_zoomed(&self, pane_id: &str, cx: &App) -> bool {
-        let Some(zoomed_group) = self.area.read(cx).zoomed_group() else {
-            return false;
-        };
-        self.panels
+    fn full_local_rect(&self) -> Option<ZoomRect> {
+        let bounds = (*self.container_bounds.borrow())?;
+        Some(ZoomRect {
+            left: 0.0,
+            top: 0.0,
+            width: bounds.size.width.as_f32(),
+            height: bounds.size.height.as_f32(),
+        })
+    }
+
+    fn slot_local_rect(&self, pane_id: &str) -> Option<ZoomRect> {
+        let container = (*self.container_bounds.borrow())?;
+        let slot = self
+            .group_shared
+            .pane_bounds
+            .borrow()
             .get(pane_id)
-            .and_then(|panel| panel.read(cx).source)
-            == Some(zoomed_group)
+            .copied()?;
+        Some(ZoomRect {
+            left: (slot.origin.x - container.origin.x).as_f32(),
+            top: (slot.origin.y - container.origin.y).as_f32(),
+            width: slot.size.width.as_f32(),
+            height: slot.size.height.as_f32(),
+        })
+    }
+
+    fn next_zoom_seq(&mut self) -> u64 {
+        self.zoom_seq = self.zoom_seq.wrapping_add(1);
+        self.zoom_seq
+    }
+
+    fn set_presented_pane(&mut self, pane_id: Option<&str>, cx: &mut Context<Self>) {
+        let next = pane_id.map(str::to_string);
+        let previous = self.group_shared.presented.replace(next.clone());
+        if previous == next {
+            return;
+        }
+        // Rebuilding the affected groups applies or lifts the suppression:
+        // the overlay owns the panel view while it is presented.
+        if let Some(panel) = previous.and_then(|id| self.panels.get(&id)).cloned() {
+            panel.update(cx, |_, cx| cx.notify());
+        }
+        if let Some(panel) = pane_id.and_then(|id| self.panels.get(id)).cloned() {
+            panel.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn set_panel_zoom_indicator(&self, pane_id: &str, zoomed: bool, cx: &mut Context<Self>) {
+        if let Some(panel) = self.panels.get(pane_id).cloned() {
+            panel.update(cx, |panel, cx| panel.set_zoomed_state(zoomed, cx));
+        }
+    }
+
+    fn pane_is_zoomed(&self, pane_id: &str, _cx: &App) -> bool {
+        self.zoom_target.as_deref() == Some(pane_id)
     }
 
     /// Clear a zoom left on a cached tab/workspace Dock unless it already
@@ -1280,36 +1503,140 @@ impl PaneDockLab {
     pub(crate) fn clear_zoom_unless_pane(
         &mut self,
         pane_id: &str,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.pane_is_zoomed(pane_id, cx) {
             return;
         }
-        self.area.update(cx, |area, cx| {
-            if area.is_zoomed() {
-                area.set_zoomed_out(window, cx);
-            }
-        });
+        if let Some(old) = self.zoom_target.take() {
+            self.set_panel_zoom_indicator(&old, false, cx);
+        }
+        self.clear_zoom_overlay(cx);
     }
 
     #[cfg(test)]
-    pub(crate) fn is_zoomed(&self, cx: &App) -> bool {
-        self.area.read(cx).is_zoomed()
+    pub(crate) fn is_zoomed(&self, _cx: &App) -> bool {
+        self.zoom_target.is_some()
     }
 
-    /// Apply the layout-owned zoom to the Dock. `DockArea` makes repeated
-    /// requests for the same target a no-op, so every sync can reconcile
-    /// unconditionally without tracking a second zoom flag here.
-    fn sync_zoom(&mut self, zoomed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
-        let target = zoomed
-            .and_then(|pane_id| self.panels.get(pane_id))
-            .and_then(|panel| panel.read(cx).source);
-        self.area.update(cx, |area, cx| match target {
-            Some(node) => area.set_zoomed_in(node, window, cx),
-            None if area.is_zoomed() => area.set_zoomed_out(window, cx),
-            None => {}
+    fn begin_zoom_enter(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let Some(full) = self.full_local_rect() else {
+            // The Dock has not painted its bounds yet; apply_zoom retries on
+            // the next render.
+            return;
+        };
+        let slot = self.slot_local_rect(pane_id).unwrap_or(full);
+        if !self.panels.contains_key(pane_id) {
+            return;
+        }
+        let seq = self.next_zoom_seq();
+        self.zoom_overlay = Some(PaneZoomOverlay {
+            pane_id: pane_id.to_string(),
+            seq,
+            from: slot,
+            to: full,
+            exiting: false,
         });
+        self.set_presented_pane(Some(pane_id), cx);
+        self.set_panel_zoom_indicator(pane_id, true, cx);
+        cx.notify();
+    }
+
+    fn begin_zoom_exit(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let Some(full) = self.full_local_rect() else {
+            self.clear_zoom_overlay(cx);
+            return;
+        };
+        let slot = self.slot_local_rect(pane_id).unwrap_or(full);
+        if cx.reduce_motion() || slot == full {
+            self.clear_zoom_overlay(cx);
+            return;
+        }
+        let seq = self.next_zoom_seq();
+        self.zoom_overlay = Some(PaneZoomOverlay {
+            pane_id: pane_id.to_string(),
+            seq,
+            from: full,
+            to: slot,
+            exiting: true,
+        });
+        self.set_presented_pane(Some(pane_id), cx);
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(PANE_ZOOM_TRANSITION_DURATION)
+                .await;
+            let _ = weak.update(cx, |lab, cx| {
+                if lab
+                    .zoom_overlay
+                    .as_ref()
+                    .is_some_and(|overlay| overlay.seq == seq && overlay.exiting)
+                {
+                    lab.clear_zoom_overlay(cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn clear_zoom_overlay(&mut self, cx: &mut Context<Self>) {
+        let Some(overlay) = self.zoom_overlay.take() else {
+            return;
+        };
+        self.set_panel_zoom_indicator(&overlay.pane_id, false, cx);
+        self.set_presented_pane(None, cx);
+        cx.notify();
+    }
+
+    /// Reconcile the layout-owned zoom target with the overlay presentation.
+    /// A maximized pane is drawn by the overlay over the still-split Dock so
+    /// its rectangle can animate from the pane's slot to the whole pane area
+    /// (and back) without re-laying-out the terminal on every frame.
+    fn apply_zoom(&mut self, zoomed: Option<&str>, cx: &mut Context<Self>) {
+        let target = zoomed.map(str::to_string);
+        if self.zoom_target != target {
+            let previous = self.zoom_target.take();
+            self.zoom_target = target.clone();
+            match target.as_deref() {
+                Some(pane_id) => {
+                    if let Some(old) = previous {
+                        self.set_panel_zoom_indicator(&old, false, cx);
+                    }
+                    // Drop any leftover exit/enter overlay before expanding
+                    // the new target.
+                    if let Some(overlay) = self.zoom_overlay.take() {
+                        self.set_panel_zoom_indicator(&overlay.pane_id, false, cx);
+                    }
+                    self.set_presented_pane(None, cx);
+                    self.begin_zoom_enter(pane_id, cx);
+                }
+                None => {
+                    if let Some(pane_id) = self
+                        .zoom_overlay
+                        .as_ref()
+                        .map(|overlay| overlay.pane_id.clone())
+                        .or(previous)
+                    {
+                        self.begin_zoom_exit(&pane_id, cx);
+                    } else {
+                        self.clear_zoom_overlay(cx);
+                    }
+                }
+            }
+            return;
+        }
+        // Retry a pending entry once the Dock has recorded its bounds.
+        if let Some(pane_id) = self.zoom_target.clone() {
+            let needs_overlay = self
+                .zoom_overlay
+                .as_ref()
+                .is_none_or(|overlay| overlay.exiting || overlay.pane_id != pane_id);
+            if needs_overlay {
+                self.begin_zoom_enter(&pane_id, cx);
+            }
+        }
     }
 
     pub(crate) fn sync(
@@ -1360,7 +1687,7 @@ impl PaneDockLab {
             self.source_root = root;
             self.source_active = active;
             self.signatures = panel_signatures(&self.panels, cx);
-            self.sync_zoom(zoomed, window, cx);
+            self.apply_zoom(zoomed, cx);
             return;
         }
 
@@ -1369,14 +1696,7 @@ impl PaneDockLab {
             && let Some(panel) = self.panels.get(pane_id)
         {
             let panel_id = gpui_kit::component::dock::PanelId::from(panel.entity_id());
-            let keep_zoom = self.pane_is_zoomed(pane_id, cx);
             self.area.update(cx, |area, cx| {
-                // Activating another pane from outside the Dock (for example a
-                // session row in the sidebar) must reveal the split layout.
-                // Activating the zoomed pane itself keeps that zoom.
-                if area.is_zoomed() && !keep_zoom {
-                    area.set_zoomed_out(window, cx);
-                }
                 area.select_panel(panel_id, window, cx);
             });
             self.source_active = active;
@@ -1387,7 +1707,7 @@ impl PaneDockLab {
             self.signatures = signatures;
             self.area.update(cx, |_, cx| cx.notify());
         }
-        self.sync_zoom(zoomed, window, cx);
+        self.apply_zoom(zoomed, cx);
     }
 
     fn apply_incremental_layout_change(
@@ -1419,9 +1739,6 @@ impl PaneDockLab {
                 let added_handle = panel_handle(added_panel);
                 self.syncing_root = true;
                 self.area.update(cx, |area, cx| {
-                    if area.is_zoomed() {
-                        area.set_zoomed_out(window, cx);
-                    }
                     // There is no public API to register a detached panel.
                     // Add it to the first group, then immediately move it to
                     // the requested slot. Both edits settle before the next
@@ -1447,9 +1764,6 @@ impl PaneDockLab {
                 };
                 self.syncing_root = true;
                 self.area.update(cx, |area, cx| {
-                    if area.is_zoomed() {
-                        area.set_zoomed_out(window, cx);
-                    }
                     area.remove_panel(removed_panel, window, cx);
                 });
                 self.syncing_root = false;
@@ -1533,8 +1847,92 @@ impl PaneDockLab {
 }
 
 impl Render for PaneDockLab {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.area.clone())
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let container_bounds = self.container_bounds.clone();
+        let full = self.full_local_rect();
+        if let (Some(overlay), Some(full)) = (self.zoom_overlay.as_mut(), full)
+            && !overlay.exiting
+        {
+            overlay.to = full;
+        }
+        let mut root = div()
+            .id("cobdeck-pane-zoom-root")
+            .relative()
+            .size_full()
+            .on_prepaint(move |bounds, _, _| {
+                *container_bounds.borrow_mut() = Some(bounds);
+            })
+            .child(self.area.clone());
+
+        if let (Some(overlay), Some(full)) = (self.zoom_overlay.clone(), full)
+            && let Some(panel) = self.panels.get(&overlay.pane_id).cloned()
+        {
+            // The card clips a full-area view of the pane. Animate only the
+            // clip rectangle, so panes (terminals above all) are not laid out
+            // at every intermediate size during the transition.
+            let title_bar = self
+                .group_shared
+                .contexts
+                .borrow()
+                .get(&overlay.pane_id)
+                .cloned()
+                .map(|group| pane_group_title_bar(&group, window, cx));
+            let card = div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .w(px(full.width))
+                .h(px(full.height))
+                .flex()
+                .flex_col()
+                .children(title_bar)
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(panel),
+                );
+            let frame = div()
+                .absolute()
+                .overflow_hidden()
+                .bg(cx.theme().background)
+                .occlude()
+                .child(card);
+            let element = EffectTransition::new(PANE_ZOOM_TRANSITION_DURATION)
+                .ease(cubic_bezier(0.22, 1.0, 0.36, 1.0))
+                .slide_x(px(overlay.from.left), px(overlay.to.left))
+                .slide_y(px(overlay.from.top), px(overlay.to.top))
+                .width(px(overlay.from.width), px(overlay.to.width))
+                .height(px(overlay.from.height), px(overlay.to.height))
+                .apply(frame, ("cobdeck-pane-zoom-overlay", overlay.seq))
+                .into_any_element();
+            root = root.child(element);
+        }
+
+        let waiting_for_bounds = self.zoom_target.is_some() && self.zoom_overlay.is_none();
+        if waiting_for_bounds && !self.zoom_retry_scheduled {
+            // The pane area's bounds arrive in this frame's prepaint; retry
+            // shortly so a restored zoom gets its overlay without a stale
+            // first-frame rectangle.
+            self.zoom_retry_scheduled = true;
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let _ = weak.update(cx, |lab, cx| {
+                    lab.zoom_retry_scheduled = false;
+                    if let Some(target) = lab.zoom_target.clone() {
+                        lab.apply_zoom(Some(target.as_str()), cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        root
     }
 }
 
@@ -2008,6 +2406,23 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn reduce_motion_restores_without_a_zoom_transition(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (lab, cx) = open_dock(cx, zoomed_snapshot("p1", "p1"));
+        assert!(cx.read(|cx| lab.read(cx).is_zoomed(cx)));
+
+        cx.update(|window, cx| {
+            lab.update(cx, |lab, cx| lab.sync(snapshot("p1"), window, cx));
+        });
+
+        assert!(!cx.read(|cx| lab.read(cx).is_zoomed(cx)));
+        assert!(
+            cx.read(|cx| lab.read(cx).zoom_overlay.is_none()),
+            "reduced motion must drop the overlay instead of animating it back"
+        );
+    }
+
+    #[gpui_kit::test]
     fn layout_zoom_snapshot_reconciles_dock_zoom_in_both_directions(cx: &mut TestAppContext) {
         let (lab, cx) = open_dock(cx, snapshot("p1"));
         assert!(!cx.read(|cx| lab.read(cx).is_zoomed(cx)));
@@ -2025,14 +2440,10 @@ mod tests {
             });
         });
         assert!(cx.read(|cx| {
-            let area = lab.read(cx).area.read(cx);
-            area.zoomed_group().is_some_and(|group| {
-                lab.read(cx)
-                    .panels
-                    .get("p2")
-                    .and_then(|panel| panel.read(cx).source)
-                    == Some(group)
-            })
+            lab.read(cx)
+                .zoom_overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay.pane_id == "p2" && !overlay.exiting)
         }));
 
         cx.update(|window, cx| {
