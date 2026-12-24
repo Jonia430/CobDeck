@@ -10,8 +10,8 @@
 //! - `agent.list` returns one [`AgentSnapshot`] per hosted session.
 //! - `agent.snapshot` always returns the current complete snapshot, including
 //!   the pending interaction queue and the canonical program status records
-//!   reported through OSC 7501 (empty for sessions without an agent or without
-//!   any record), so a reconnecting client can restore its view without
+//!   reported through OSC 7501 (empty when no record has been reported), so a
+//!   reconnecting client can restore its view without
 //!   replaying intermediate changes.
 //! - Every change of the snapshot (status, task, title, agent, exit code,
 //!   working directory, pending queue or program status records) is pushed on
@@ -128,7 +128,7 @@ pub struct AgentSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<PendingInteraction>,
     /// Canonical program status records in first-reported order; empty when
-    /// the session has no agent or has reported no records.
+    /// no record has been reported.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub program_status: Vec<ProgramStatusRecord>,
 }

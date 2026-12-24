@@ -463,7 +463,8 @@ impl AgentHost {
     /// Fold one metadata update into the session snapshot, reconciling
     /// `meta.pending_interactions` into the pending queue. Unchanged state is a
     /// no-op (no `seq` bump, persistence or publish); any observable change of
-    /// status, title, task, agent, exit code, cwd or pending state advances
+    /// status, title, task, agent, exit code, cwd, pending state or program
+    /// status records advances
     /// `seq` once, persists once and publishes one complete snapshot. Unknown
     /// sessions (for example a late monitor event after close) are ignored.
     pub fn sync_session(&self, session_id: SessionId, meta: &SessionMeta, cwd: Option<String>) {
