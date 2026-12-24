@@ -29,20 +29,39 @@
 //! The latest applied frame, generation and acknowledged sequence are retained
 //! in [`ServerSessionControl::resume_state`] so the next desktop wave can
 //! reconnect with a fresh client and pass them as [`SessionResume`].
+//!
+//! When the server advertises the `agent` capability, the driver also consumes
+//! `cob-server-client`'s [`AgentWatch`](cob_server_client::AgentWatch) in a
+//! separate task. Every complete [`AgentSnapshot`] (the initial baseline and
+//! each `agent.changed` push) is folded into the projection `SessionMeta`:
+//! status, agent identity, task, exit code and the pending interaction queue.
+//! Snapshots without an agent keep the plain terminal projection. Watch setup
+//! failures and watch stream errors only log and degrade to terminal-only
+//! updates; they never fail or disconnect the terminal session. After a
+//! reconnect, the new watch's baseline restores the complete agent state.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use cob_agent::SessionStatus;
+use cob_agent::{
+    AgentRef, DEFAULT_AGENT_COLOR, Kind, PendingInteraction as AgentPendingInteraction,
+    SessionMeta, SessionStatus, resolve_registry,
+};
 use cob_server_client::{Client, ClientError, SessionUpdate};
-use cob_server_protocol::{SessionAttachParams, SessionEventDto, SessionInput};
+use cob_server_protocol::{
+    AgentIdentity, AgentSnapshot, AgentStatusDto, CAPABILITY_AGENT, ErrorCode, PendingInteraction,
+    ProtocolError, SessionAttachParams, SessionEventDto, SessionInput,
+};
 use cob_session::{
     ProjectionCommand, ProjectionPeer, SessionEvent, SessionHandle, spawn_projection,
 };
 use cob_term_core::Frame;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+
+/// Snapshots buffered between the agent watch task and the session driver.
+const AGENT_WATCH_QUEUE: usize = 16;
 
 use crate::layout_store::ServerSessionIdentity;
 
@@ -293,6 +312,39 @@ impl ServerSessionControl {
             }
         }
     }
+
+    /// Resolve one pending server-side interaction through `agent.respond` and
+    /// return the authoritative snapshot after the reply is queued.
+    ///
+    /// There is no desktop UI caller yet; the upcoming pending-interaction
+    /// prompt surface will call this with the user's reply. Offline or closing
+    /// sessions report the same client errors as other session RPCs.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn respond_interaction(
+        &self,
+        interaction_id: &str,
+        input: SessionInput,
+    ) -> Result<AgentSnapshot, ClientError> {
+        if self.shared.closing.load(Ordering::SeqCst) || *self.shared.stop_tx.borrow() {
+            return Err(ClientError::Closed);
+        }
+        let session_id = &self.shared.session_id;
+        let result = self
+            .shared
+            .client
+            .agent_respond(session_id, interaction_id, input)
+            .await?;
+        if result.snapshot.session_id.as_str() != session_id.as_str() {
+            return Err(ClientError::Protocol(ProtocolError::new(
+                ErrorCode::Internal,
+                format!(
+                    "agent.respond returned session {} for requested {session_id}",
+                    result.snapshot.session_id
+                ),
+            )));
+        }
+        Ok(result.snapshot)
+    }
 }
 
 /// Spawn a projection session driven by an already handshaken server client.
@@ -360,9 +412,190 @@ async fn run_driver(
     shared.finish(end);
 }
 
+/// Live agent watch owned by one session driver.
+///
+/// Dropping the handle signals the watch task to stop, so ending the driver by
+/// any path (exit, detach, close or disconnect) tears the watch down too.
+struct AgentWatchSession {
+    snapshots: mpsc::Receiver<AgentSnapshot>,
+    stop: watch::Sender<bool>,
+}
+
+impl Drop for AgentWatchSession {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+    }
+}
+
+/// Start the non-blocking agent watch for an attached session.
+///
+/// Servers without the `agent` capability keep the plain terminal projection
+/// and receive no `agent.*` request.
+fn start_agent_watch(
+    shared: &Arc<ControlShared>,
+    session_id: &str,
+    label: &str,
+) -> Option<AgentWatchSession> {
+    let supported = shared
+        .client
+        .welcome()
+        .capabilities
+        .iter()
+        .any(|capability| capability == CAPABILITY_AGENT);
+    if !supported {
+        log::debug!(
+            "server session {session_id} ({label}) has no agent capability; keeping terminal projection"
+        );
+        return None;
+    }
+
+    let (snapshots_tx, snapshots) = mpsc::channel(AGENT_WATCH_QUEUE);
+    let (stop, stop_rx) = watch::channel(false);
+    crate::runtime::runtime().spawn(run_agent_watch(
+        Arc::clone(&shared.client),
+        session_id.to_string(),
+        label.to_string(),
+        snapshots_tx,
+        stop_rx,
+    ));
+    Some(AgentWatchSession { snapshots, stop })
+}
+
+/// Forward the baseline and every accepted `agent.changed` snapshot to the
+/// session driver until the driver ends, the connection closes or the stream
+/// fails. Failures only log: the terminal session is owned by `session.*`.
+async fn run_agent_watch(
+    client: Arc<Client>,
+    session_id: String,
+    label: String,
+    snapshots: mpsc::Sender<AgentSnapshot>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut watch = tokio::select! {
+        _ = stop.changed() => return,
+        result = client.watch_agent(&session_id) => match result {
+            Ok(watch) => watch,
+            Err(error) => {
+                log::warn!(
+                    "server session {session_id} ({label}) agent watch unavailable; keeping terminal projection: {error}"
+                );
+                return;
+            }
+        },
+    };
+
+    let mut next = Some(watch.snapshot().clone());
+    loop {
+        let snapshot = match next.take() {
+            Some(snapshot) => snapshot,
+            None => tokio::select! {
+                _ = stop.changed() => return,
+                result = watch.recv() => match result {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        log::warn!(
+                            "server session {session_id} ({label}) agent watch stopped; keeping last projection: {error}"
+                        );
+                        return;
+                    }
+                },
+            },
+        };
+        if snapshots.send(snapshot).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Wait for the next agent snapshot, or stay pending when the watch is absent.
+async fn next_agent_snapshot(watch: &mut Option<AgentWatchSession>) -> Option<AgentSnapshot> {
+    match watch {
+        Some(watch) => watch.snapshots.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Fold one complete authoritative snapshot into the projection metadata.
+///
+/// `title` and `cwd` remain owned by terminal `session.event` handling; a
+/// snapshot without an agent keeps the plain terminal projection.
+fn apply_agent_snapshot(meta: &mut SessionMeta, snapshot: AgentSnapshot) {
+    meta.status = agent_status(snapshot.status);
+    meta.task = snapshot.task;
+    if let Some(exit_code) = snapshot.exit_code {
+        meta.exit_code = Some(exit_code);
+    }
+    match snapshot.agent {
+        Some(identity) => {
+            meta.agent = Some(agent_ref(&identity));
+            meta.pending_interactions = snapshot
+                .pending
+                .iter()
+                .map(project_pending_interaction)
+                .collect();
+        }
+        None => {
+            meta.agent = None;
+            meta.pending_interactions.clear();
+        }
+    }
+}
+
+fn agent_status(status: AgentStatusDto) -> SessionStatus {
+    match status {
+        AgentStatusDto::Starting => SessionStatus::Starting,
+        AgentStatusDto::Unknown => SessionStatus::Unknown,
+        AgentStatusDto::Working => SessionStatus::Working,
+        AgentStatusDto::Thinking => SessionStatus::Thinking,
+        AgentStatusDto::Waiting => SessionStatus::Waiting,
+        AgentStatusDto::Blocked => SessionStatus::Blocked,
+        AgentStatusDto::Idle => SessionStatus::Idle,
+        AgentStatusDto::Exited => SessionStatus::Exited,
+        AgentStatusDto::Error => SessionStatus::Error,
+    }
+}
+
+fn agent_ref(identity: &AgentIdentity) -> AgentRef {
+    let mut agent = match resolve_registry(&[], &[])
+        .into_iter()
+        .find(|agent| agent.definition.id == identity.id)
+    {
+        Some(registered) => registered.agent_ref(),
+        None => AgentRef::new(
+            identity.id.clone(),
+            identity.name.clone().unwrap_or_else(|| identity.id.clone()),
+            identity.id.clone(),
+            DEFAULT_AGENT_COLOR,
+        ),
+    };
+    if let Some(name) = &identity.name {
+        agent.name = name.clone();
+    }
+    agent.version = identity.version.clone();
+    agent
+}
+
+fn project_pending_interaction(pending: &PendingInteraction) -> AgentPendingInteraction {
+    let kind = match pending.kind.as_str() {
+        "permission" => Some(Kind::Permission),
+        "question" => Some(Kind::Question),
+        "auth" => Some(Kind::Auth),
+        _ => None,
+    };
+    AgentPendingInteraction {
+        id: pending.id.clone(),
+        kind,
+        progress: None,
+        app: None,
+        title: None,
+        msg: Some(pending.prompt.clone()),
+    }
+}
+
 enum Step {
     Update(Result<SessionUpdate, ClientError>),
     Command(Option<ProjectionCommand>),
+    Agent(Option<AgentSnapshot>),
     Stop,
 }
 
@@ -409,15 +642,30 @@ async fn drive(
         generation: attached.generation(),
         last_acked_seq: attached.seq(),
     });
+    let mut agent_watch = start_agent_watch(shared, session_id, label);
 
     loop {
         let step = tokio::select! {
             result = attached.recv() => Step::Update(result),
             command = peer.commands.recv() => Step::Command(command),
+            snapshot = next_agent_snapshot(&mut agent_watch) => Step::Agent(snapshot),
             _ = stop_rx.changed() => Step::Stop,
         };
         match step {
             Step::Stop => return ServerSessionEnd::Closed,
+            Step::Agent(Some(snapshot)) => {
+                if let Some(handle) = handle.upgrade() {
+                    let mut meta = (*handle.meta()).clone();
+                    apply_agent_snapshot(&mut meta, snapshot);
+                    peer.publish_meta(meta);
+                }
+            }
+            Step::Agent(None) => {
+                log::debug!(
+                    "server session {session_id} ({label}) agent watch closed; keeping last projection"
+                );
+                agent_watch = None;
+            }
             Step::Update(Ok(SessionUpdate::Event(event))) => match event {
                 SessionEventDto::Exited { code } => {
                     if let Some(handle) = handle.upgrade() {
@@ -620,14 +868,16 @@ pub(crate) mod test_support {
 
     use cob_server_client::ClientIdentity;
     use cob_server_protocol::{
-        ClientMessage, ErrorCode, METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE,
-        METHOD_SESSION_CREATE, METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_RESIZE,
-        METHOD_SESSION_SET_PALETTE, PROTOCOL_VERSION, PlatformInfo, ProtocolError, ServerMessage,
-        SessionAckParams, SessionAttachMode, SessionAttachResult, SessionCloseParams,
-        SessionCreateResult, SessionDetachParams, SessionEventDto, SessionEventEnvelope,
-        SessionInfo, SessionInput, SessionInputParams, SessionResizeParams,
-        SessionSetPaletteParams, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA, TerminalDeltaEnvelope,
-        TerminalFrame, TerminalFrameDelta, TerminalPalette, decode, encode,
+        AgentChangedEnvelope, AgentRespondParams, AgentSnapshotParams, CAPABILITY_AGENT,
+        ClientMessage, ErrorCode, METHOD_AGENT_RESPOND, METHOD_AGENT_SNAPSHOT, METHOD_SESSION_ACK,
+        METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE, METHOD_SESSION_DETACH,
+        METHOD_SESSION_INPUT, METHOD_SESSION_RESIZE, METHOD_SESSION_SET_PALETTE, PROTOCOL_VERSION,
+        PlatformInfo, ProtocolError, ServerMessage, SessionAckParams, SessionAttachMode,
+        SessionAttachResult, SessionCloseParams, SessionCreateResult, SessionDetachParams,
+        SessionEventDto, SessionEventEnvelope, SessionInfo, SessionInput, SessionInputParams,
+        SessionResizeParams, SessionSetPaletteParams, TOPIC_AGENT_CHANGED, TOPIC_SESSION_EVENT,
+        TOPIC_TERMINAL_DELTA, TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta,
+        TerminalPalette, decode, encode,
     };
     use cob_term_core::{CellData, Frame, FrameData, FrameDelta, Palette};
     use serde_json::Value;
@@ -638,6 +888,29 @@ pub(crate) mod test_support {
     pub(crate) const SESSION_ID: &str = "s-1";
     pub(crate) const LABEL: &str = "remote";
     pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Scripted answers for the `agent.*` RPCs of [`start_server_with_agent`].
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct AgentScript {
+        /// Baseline `agent.snapshot` result as JSON.
+        pub(crate) snapshot: Option<Value>,
+        /// Successful `agent.respond` result (`AgentRespondResult`) as JSON.
+        pub(crate) respond: Option<Value>,
+    }
+
+    impl AgentScript {
+        pub(crate) fn snapshot(snapshot: Value) -> Self {
+            Self {
+                snapshot: Some(snapshot),
+                respond: None,
+            }
+        }
+
+        pub(crate) fn with_respond(mut self, respond: Value) -> Self {
+            self.respond = Some(respond);
+            self
+        }
+    }
 
     pub(crate) fn session_info(session_id: &str) -> SessionInfo {
         SessionInfo {
@@ -732,6 +1005,25 @@ pub(crate) mod test_support {
         }
     }
 
+    /// Build an `AgentSnapshot` from JSON so protocol additions with serde
+    /// defaults never need a struct literal in these tests.
+    pub(crate) fn agent_snapshot(value: Value) -> AgentSnapshot {
+        serde_json::from_value(value).expect("valid agent snapshot")
+    }
+
+    pub(crate) fn agent_changed_message(snapshot: &AgentSnapshot) -> ServerMessage {
+        let envelope = AgentChangedEnvelope {
+            session_id: snapshot.session_id.clone(),
+            seq: snapshot.seq,
+            snapshot: snapshot.clone(),
+        };
+        ServerMessage::Event {
+            topic: TOPIC_AGENT_CHANGED.to_string(),
+            seq: snapshot.seq,
+            payload: serde_json::to_value(envelope).expect("serialize agent changed envelope"),
+        }
+    }
+
     async fn read_wire<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Option<Vec<u8>> {
         let mut frame = Vec::new();
         let read = reader.read_until(b'\n', &mut frame).await.ok()?;
@@ -821,7 +1113,7 @@ pub(crate) mod test_support {
         attach_result: SessionAttachResult,
         errors: HashMap<String, ProtocolError>,
     ) -> (Client, TestServer) {
-        start_server_scripted(create_session, Vec::new(), attach_result, errors).await
+        start_server_scripted(create_session, Vec::new(), attach_result, errors, None).await
     }
 
     /// Like [`start_server_with_create`], but consumes `attach_script` for
@@ -832,7 +1124,17 @@ pub(crate) mod test_support {
         attach_result: SessionAttachResult,
         errors: HashMap<String, ProtocolError>,
     ) -> (Client, TestServer) {
-        start_server_scripted(create_session, attach_script, attach_result, errors).await
+        start_server_scripted(create_session, attach_script, attach_result, errors, None).await
+    }
+
+    /// Start a scripted server that advertises the `agent` capability and
+    /// answers `agent.snapshot`/`agent.respond` from `agent_script`.
+    pub(crate) async fn start_server_with_agent(
+        attach_result: SessionAttachResult,
+        errors: HashMap<String, ProtocolError>,
+        agent_script: AgentScript,
+    ) -> (Client, TestServer) {
+        start_server_scripted(None, Vec::new(), attach_result, errors, Some(agent_script)).await
     }
 
     async fn start_server_scripted(
@@ -840,12 +1142,18 @@ pub(crate) mod test_support {
         attach_script: Vec<Result<SessionAttachResult, ProtocolError>>,
         attach_result: SessionAttachResult,
         errors: HashMap<String, ProtocolError>,
+        agent_script: Option<AgentScript>,
     ) -> (Client, TestServer) {
         let create_session = create_session.unwrap_or_else(|| attach_result.session.clone());
         let (client_side, server_side) = duplex(256 * 1024);
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMessage>();
         let (request_tx, request_rx) = mpsc::unbounded_channel::<(String, Value)>();
         let (read_half, write_half) = tokio::io::split(server_side);
+
+        let mut capabilities = vec!["session".to_string(), "terminal".to_string()];
+        if agent_script.is_some() {
+            capabilities.push(CAPABILITY_AGENT.to_string());
+        }
 
         let writer_task = tokio::spawn(async move {
             let mut writer = write_half;
@@ -874,7 +1182,7 @@ pub(crate) mod test_support {
                     os: "linux".to_string(),
                     arch: "x86_64".to_string(),
                 },
-                capabilities: vec!["session".to_string(), "terminal".to_string()],
+                capabilities,
                 heartbeat_interval_ms: 15_000,
             });
 
@@ -882,6 +1190,12 @@ pub(crate) mod test_support {
                 match decode::<ClientMessage>(&frame).expect("decode client message") {
                     ClientMessage::Request { id, method, params } => {
                         let _ = request_tx.send((method.clone(), params));
+                        let unknown_method = || {
+                            ProtocolError::new(
+                                ErrorCode::UnknownMethod,
+                                format!("unknown method {method}"),
+                            )
+                        };
                         let reply = if let Some(error) = errors.get(&method) {
                             ServerMessage::response_err(id, error.clone())
                         } else {
@@ -926,13 +1240,23 @@ pub(crate) mod test_support {
                                         .expect("serialize operation result"),
                                     )
                                 }
-                                _ => ServerMessage::response_err(
-                                    id,
-                                    ProtocolError::new(
-                                        ErrorCode::UnknownMethod,
-                                        format!("unknown method {method}"),
-                                    ),
-                                ),
+                                METHOD_AGENT_SNAPSHOT => match agent_script
+                                    .as_ref()
+                                    .and_then(|script| script.snapshot.as_ref())
+                                {
+                                    Some(snapshot) => {
+                                        ServerMessage::response_ok(id, snapshot.clone())
+                                    }
+                                    None => ServerMessage::response_err(id, unknown_method()),
+                                },
+                                METHOD_AGENT_RESPOND => match agent_script
+                                    .as_ref()
+                                    .and_then(|script| script.respond.as_ref())
+                                {
+                                    Some(result) => ServerMessage::response_ok(id, result.clone()),
+                                    None => ServerMessage::response_err(id, unknown_method()),
+                                },
+                                _ => ServerMessage::response_err(id, unknown_method()),
                             }
                         };
                         let _ = reader_out.send(reply);
@@ -983,6 +1307,20 @@ pub(crate) mod test_support {
     pub(crate) async fn expect_attach_params(server: &mut TestServer) -> SessionAttachParams {
         let params = server.expect_request(METHOD_SESSION_ATTACH).await;
         serde_json::from_value(params).expect("attach params")
+    }
+
+    pub(crate) async fn expect_agent_snapshot_request(
+        server: &mut TestServer,
+    ) -> AgentSnapshotParams {
+        let params = server.expect_request(METHOD_AGENT_SNAPSHOT).await;
+        serde_json::from_value(params).expect("agent.snapshot params")
+    }
+
+    pub(crate) async fn expect_meta_event(handle: &SessionHandle) -> Arc<SessionMeta> {
+        match next_event(handle).await {
+            SessionEvent::Meta => handle.meta(),
+            other => panic!("expected Meta event, got {other:?}"),
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1375,6 +1713,799 @@ pub(crate) mod test_support {
         }
         assert!(control.resume_state().is_none());
         assert!(handle.frames().peek().is_none());
+
+        drop(handle);
+        drop(control);
+        server.finish().await;
+    }
+
+    #[test]
+    fn agent_status_dto_maps_every_variant() {
+        for (dto, expected) in [
+            (AgentStatusDto::Starting, SessionStatus::Starting),
+            (AgentStatusDto::Unknown, SessionStatus::Unknown),
+            (AgentStatusDto::Working, SessionStatus::Working),
+            (AgentStatusDto::Thinking, SessionStatus::Thinking),
+            (AgentStatusDto::Waiting, SessionStatus::Waiting),
+            (AgentStatusDto::Blocked, SessionStatus::Blocked),
+            (AgentStatusDto::Idle, SessionStatus::Idle),
+            (AgentStatusDto::Exited, SessionStatus::Exited),
+            (AgentStatusDto::Error, SessionStatus::Error),
+        ] {
+            assert_eq!(agent_status(dto), expected);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_baseline_maps_to_projection_meta() {
+        let frame0 = session_frame(&[], 1);
+        let attach_result = snapshot_attach_result(SESSION_ID, frame0.clone(), 3, 2);
+        let baseline = serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 4,
+            "status": "blocked",
+            "agent": { "id": "claude", "name": "Claude Remote", "version": "2.1.0" },
+            "title": "agent title",
+            "task": "run cargo test",
+            "cwd": "/srv/app",
+            "exit_code": 3,
+            "running": true,
+            "pending": [
+                { "id": "p-1", "kind": "permission", "prompt": "Allow edit?", "created_seq": 4 },
+                { "id": "p-2", "kind": "question", "prompt": "Which file?", "created_seq": 5 },
+                { "id": "p-3", "kind": "auth", "prompt": "Unlock?", "created_seq": 6 },
+                { "id": "p-4", "kind": "other", "prompt": "Other?", "created_seq": 7 }
+            ]
+        });
+        let (client, mut server) = start_server_with_agent(
+            attach_result,
+            HashMap::new(),
+            AgentScript::snapshot(baseline),
+        )
+        .await;
+        let (handle, control) = spawn_server_session(
+            Arc::new(client),
+            SESSION_ID.to_string(),
+            LABEL.to_string(),
+            None,
+        );
+
+        let params = expect_attach_params(&mut server).await;
+        assert_eq!(params.session_id, SESSION_ID);
+        let frame = wait_frame(&handle).await;
+        assert_frame_eq(&frame, &frame0);
+        let params = expect_agent_snapshot_request(&mut server).await;
+        assert_eq!(params.session_id, SESSION_ID);
+
+        let meta = expect_meta_event(&handle).await;
+        assert_eq!(meta.status, SessionStatus::Blocked);
+        assert_eq!(meta.task.as_deref(), Some("run cargo test"));
+        assert_eq!(meta.exit_code, Some(3));
+        assert_eq!(
+            meta.title, None,
+            "the snapshot title must not replace the terminal title"
+        );
+        assert!(
+            handle.current_dir().is_none(),
+            "the snapshot cwd waits for terminal meta handling"
+        );
+        assert_eq!(
+            meta.agent,
+            Some(AgentRef {
+                id: "claude".to_string(),
+                name: "Claude Remote".to_string(),
+                command: "claude".to_string(),
+                color: "#d97757".to_string(),
+                version: Some("2.1.0".to_string()),
+            })
+        );
+        let pending = &meta.pending_interactions;
+        assert_eq!(pending.len(), 4);
+        assert_eq!(
+            pending
+                .iter()
+                .map(|pending| pending.id.as_str())
+                .collect::<Vec<_>>(),
+            ["p-1", "p-2", "p-3", "p-4"]
+        );
+        assert_eq!(
+            pending
+                .iter()
+                .map(|pending| pending.kind)
+                .collect::<Vec<_>>(),
+            [
+                Some(Kind::Permission),
+                Some(Kind::Question),
+                Some(Kind::Auth),
+                None
+            ]
+        );
+        for (pending, prompt) in
+            pending
+                .iter()
+                .zip(["Allow edit?", "Which file?", "Unlock?", "Other?"])
+        {
+            assert_eq!(pending.msg.as_deref(), Some(prompt));
+            assert_eq!(pending.progress, None);
+            assert_eq!(pending.app, None);
+            assert_eq!(pending.title, None);
+        }
+
+        drop(handle);
+        drop(control);
+        server.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_changed_push_updates_meta_and_emits_event() {
+        let frame0 = session_frame(&[], 1);
+        let attach_result = snapshot_attach_result(SESSION_ID, frame0, 1, 1);
+        let baseline = serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 1,
+            "status": "working",
+            "agent": { "id": "claude", "version": "2.0.0" },
+            "task": "old task",
+            "running": true,
+            "pending": [
+                { "id": "old-1", "kind": "permission", "prompt": "Old?", "created_seq": 1 }
+            ]
+        });
+        let (client, mut server) = start_server_with_agent(
+            attach_result,
+            HashMap::new(),
+            AgentScript::snapshot(baseline),
+        )
+        .await;
+        let (handle, control) = spawn_server_session(
+            Arc::new(client),
+            SESSION_ID.to_string(),
+            LABEL.to_string(),
+            None,
+        );
+        expect_attach_params(&mut server).await;
+        wait_frame(&handle).await;
+        expect_agent_snapshot_request(&mut server).await;
+        let meta = expect_meta_event(&handle).await;
+        assert_eq!(meta.status, SessionStatus::Working);
+        assert_eq!(
+            meta.agent.as_ref().map(|agent| agent.id.as_str()),
+            Some("claude")
+        );
+        assert_eq!(meta.pending_interactions.len(), 1);
+
+        server.push(event_message(
+            2,
+            SESSION_ID,
+            SessionEventDto::Meta {
+                title: "shell title".to_string(),
+                cwd: Some("/work".to_string()),
+            },
+        ));
+        let meta = expect_meta_event(&handle).await;
+        assert_eq!(meta.title.as_deref(), Some("shell title"));
+        assert_eq!(handle.current_dir(), Some(PathBuf::from("/work")));
+
+        let changed = agent_snapshot(serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 2,
+            "status": "blocked",
+            "agent": { "id": "codex", "version": "0.9.0" },
+            "title": "ignored agent title",
+            "task": "new task",
+            "exit_code": 0,
+            "running": false,
+            "pending": [
+                { "id": "q-1", "kind": "question", "prompt": "Continue?", "created_seq": 2 },
+                { "id": "q-2", "kind": "auth", "prompt": "Sign in?", "created_seq": 2 }
+            ]
+        }));
+        server.push(agent_changed_message(&changed));
+        let meta = expect_meta_event(&handle).await;
+        assert_eq!(meta.status, SessionStatus::Blocked);
+        assert_eq!(meta.task.as_deref(), Some("new task"));
+        assert_eq!(meta.exit_code, Some(0));
+        assert_eq!(
+            meta.title.as_deref(),
+            Some("shell title"),
+            "the snapshot title must not override the terminal title"
+        );
+        assert_eq!(
+            meta.agent,
+            Some(AgentRef {
+                id: "codex".to_string(),
+                name: "Codex".to_string(),
+                command: "codex".to_string(),
+                color: "#9ae6b4".to_string(),
+                version: Some("0.9.0".to_string()),
+            })
+        );
+        assert_eq!(meta.pending_interactions.len(), 2);
+        assert_eq!(meta.pending_interactions[0].id, "q-1");
+        assert_eq!(meta.pending_interactions[0].kind, Some(Kind::Question));
+        assert_eq!(
+            meta.pending_interactions[0].msg.as_deref(),
+            Some("Continue?")
+        );
+        assert_eq!(meta.pending_interactions[1].id, "q-2");
+        assert_eq!(meta.pending_interactions[1].kind, Some(Kind::Auth));
+        assert_eq!(
+            meta.pending_interactions[1].msg.as_deref(),
+            Some("Sign in?")
+        );
+
+        drop(handle);
+        drop(control);
+        server.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_agent_snapshot_clears_agent_and_pending() {
+        let frame0 = session_frame(&[], 1);
+        let attach_result = snapshot_attach_result(SESSION_ID, frame0, 1, 1);
+        let baseline = serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 1,
+            "status": "working",
+            "agent": { "id": "mystery" },
+            "task": "explore",
+            "running": true,
+            "pending": [
+                { "id": "p-1", "kind": "permission", "prompt": "Allow?", "created_seq": 1 }
+            ]
+        });
+        let (client, mut server) = start_server_with_agent(
+            attach_result,
+            HashMap::new(),
+            AgentScript::snapshot(baseline),
+        )
+        .await;
+        let (handle, control) = spawn_server_session(
+            Arc::new(client),
+            SESSION_ID.to_string(),
+            LABEL.to_string(),
+            None,
+        );
+        expect_attach_params(&mut server).await;
+        wait_frame(&handle).await;
+        expect_agent_snapshot_request(&mut server).await;
+        let meta = expect_meta_event(&handle).await;
+        assert_eq!(
+            meta.agent,
+            Some(AgentRef {
+                id: "mystery".to_string(),
+                name: "mystery".to_string(),
+                command: "mystery".to_string(),
+                color: DEFAULT_AGENT_COLOR.to_string(),
+                version: None,
+            })
+        );
+        assert_eq!(meta.pending_interactions.len(), 1);
+
+        let plain = agent_snapshot(serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 2,
+            "status": "idle",
+            "running": true,
+            "pending": [
+                { "id": "orphan", "kind": "question", "prompt": "No agent?", "created_seq": 2 }
+            ]
+        }));
+        server.push(agent_changed_message(&plain));
+        let meta = expect_meta_event(&handle).await;
+        assert_eq!(meta.status, SessionStatus::Idle);
+        assert_eq!(meta.task, None);
+        assert_eq!(meta.agent, None);
+        assert!(
+            meta.pending_interactions.is_empty(),
+            "a snapshot without an agent keeps the terminal projection"
+        );
+
+        drop(handle);
+        drop(control);
+        server.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missing_agent_snapshot_degrades_without_failing_session() {
+        let frame0 = session_frame(&[], 1);
+        let frame1 = session_frame(&[(0, 'A')], 2);
+        let attach_result = snapshot_attach_result(SESSION_ID, frame0.clone(), 1, 1);
+        let mut errors = HashMap::new();
+        errors.insert(
+            METHOD_AGENT_SNAPSHOT.to_string(),
+            ProtocolError::new(ErrorCode::UnknownMethod, "unknown method agent.snapshot"),
+        );
+        let (client, mut server) =
+            start_server_with_agent(attach_result, errors, AgentScript::default()).await;
+        let (handle, control) = spawn_server_session(
+            Arc::new(client),
+            SESSION_ID.to_string(),
+            LABEL.to_string(),
+            None,
+        );
+        expect_attach_params(&mut server).await;
+        let frame = wait_frame(&handle).await;
+        assert_frame_eq(&frame, &frame0);
+        let params = expect_agent_snapshot_request(&mut server).await;
+        assert_eq!(params.session_id, SESSION_ID);
+
+        let delta = delta_between(&frame0, &frame1);
+        server.push(delta_message(
+            10,
+            &TerminalDeltaEnvelope {
+                session_id: SESSION_ID.to_string(),
+                generation: 1,
+                seq: 2,
+                delta,
+            },
+        ));
+        let params = server.expect_request(METHOD_SESSION_ACK).await;
+        let ack: SessionAckParams = serde_json::from_value(params).expect("ack params");
+        assert_eq!(ack.session_id, SESSION_ID);
+        assert_eq!(ack.seq, 2);
+        let frame = wait_frame(&handle).await;
+        assert_frame_eq(&frame, &frame1);
+
+        server.push(event_message(11, SESSION_ID, SessionEventDto::Bell));
+        match next_event(&handle).await {
+            SessionEvent::Bell => {}
+            other => panic!("expected Bell, got {other:?}"),
+        }
+        let meta = handle.meta();
+        assert_eq!(meta.status, SessionStatus::Starting);
+        assert_eq!(meta.agent, None);
+        assert!(meta.pending_interactions.is_empty());
+
+        drop(handle);
+        let params = server.expect_request(METHOD_SESSION_DETACH).await;
+        let params: SessionDetachParams =
+            serde_json::from_value(params).expect("session.detach params");
+        assert_eq!(params.session_id, SESSION_ID);
+        assert_eq!(wait_end(&control).await, ServerSessionEnd::Detached);
+        assert!(
+            server.try_next_request().is_err(),
+            "an unavailable agent watch must not be retried"
+        );
+        drop(control);
+        server.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn malformed_agent_push_degrades_without_failing_session() {
+        let frame0 = session_frame(&[], 1);
+        let attach_result = snapshot_attach_result(SESSION_ID, frame0.clone(), 1, 1);
+        let baseline = serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 1,
+            "status": "working",
+            "agent": { "id": "claude", "version": "2.1.0" },
+            "task": "work",
+            "running": true
+        });
+        let (client, mut server) = start_server_with_agent(
+            attach_result,
+            HashMap::new(),
+            AgentScript::snapshot(baseline),
+        )
+        .await;
+        let (handle, control) = spawn_server_session(
+            Arc::new(client),
+            SESSION_ID.to_string(),
+            LABEL.to_string(),
+            None,
+        );
+        expect_attach_params(&mut server).await;
+        wait_frame(&handle).await;
+        expect_agent_snapshot_request(&mut server).await;
+        let meta = expect_meta_event(&handle).await;
+        assert_eq!(meta.status, SessionStatus::Working);
+
+        server.push(ServerMessage::Event {
+            topic: TOPIC_AGENT_CHANGED.to_string(),
+            seq: 2,
+            payload: serde_json::json!({ "not": "an envelope" }),
+        });
+        let valid = agent_snapshot(serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 3,
+            "status": "blocked",
+            "agent": { "id": "claude", "version": "2.1.0" },
+            "task": "should be ignored",
+            "running": true
+        }));
+        server.push(agent_changed_message(&valid));
+        server.push(event_message(12, SESSION_ID, SessionEventDto::Bell));
+        match next_event(&handle).await {
+            SessionEvent::Bell => {}
+            other => panic!("expected Bell, got {other:?}"),
+        }
+        let meta = handle.meta();
+        assert_eq!(meta.status, SessionStatus::Working);
+        assert_eq!(meta.task.as_deref(), Some("work"));
+
+        let frame1 = session_frame(&[(0, 'B')], 2);
+        let delta = delta_between(&frame0, &frame1);
+        server.push(delta_message(
+            13,
+            &TerminalDeltaEnvelope {
+                session_id: SESSION_ID.to_string(),
+                generation: 1,
+                seq: 2,
+                delta,
+            },
+        ));
+        let params = server.expect_request(METHOD_SESSION_ACK).await;
+        let ack: SessionAckParams = serde_json::from_value(params).expect("ack params");
+        assert_eq!(ack.seq, 2);
+        let frame = wait_frame(&handle).await;
+        assert_frame_eq(&frame, &frame1);
+
+        drop(handle);
+        drop(control);
+        server.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resume_watch_baseline_restores_agent_and_pending() {
+        let frame0 = session_frame(&[(0, 'A')], 10);
+        let attach_result = snapshot_attach_result(SESSION_ID, frame0.clone(), 7, 3);
+        let baseline = serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 5,
+            "status": "blocked",
+            "agent": { "id": "claude", "name": "Claude Remote", "version": "2.1.0" },
+            "task": "first task",
+            "running": true,
+            "pending": [
+                { "id": "p-1", "kind": "permission", "prompt": "Allow edit?", "created_seq": 5 }
+            ]
+        });
+        let (client, mut server) = start_server_with_agent(
+            attach_result,
+            HashMap::new(),
+            AgentScript::snapshot(baseline),
+        )
+        .await;
+        let (handle, control) = spawn_server_session(
+            Arc::new(client),
+            SESSION_ID.to_string(),
+            LABEL.to_string(),
+            None,
+        );
+        expect_attach_params(&mut server).await;
+        let frame = wait_frame(&handle).await;
+        assert_frame_eq(&frame, &frame0);
+        expect_agent_snapshot_request(&mut server).await;
+        let meta = expect_meta_event(&handle).await;
+        assert_eq!(
+            meta.agent.as_ref().map(|agent| agent.id.as_str()),
+            Some("claude")
+        );
+        assert_eq!(meta.pending_interactions.len(), 1);
+        let resume = control.resume_state().expect("resume state");
+        assert_eq!((resume.generation, resume.last_acked_seq), (3, 7));
+
+        server.disconnect();
+        assert!(matches!(
+            wait_end(&control).await,
+            ServerSessionEnd::Disconnected(_)
+        ));
+        drop(handle);
+        drop(control);
+        server.finish().await;
+
+        let resumed_attach = SessionAttachResult {
+            session: session_info(SESSION_ID),
+            mode: SessionAttachMode::Resume,
+            snapshot: None,
+            seq: 7,
+            generation: 3,
+            deltas: Vec::new(),
+        };
+        let recovered = serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 11,
+            "status": "waiting",
+            "agent": { "id": "codex", "version": "0.9.0" },
+            "task": "recovered task",
+            "running": true,
+            "pending": [
+                { "id": "q-1", "kind": "question", "prompt": "Continue?", "created_seq": 11 },
+                { "id": "q-2", "kind": "auth", "prompt": "Sign in?", "created_seq": 12 }
+            ]
+        });
+        let (client, mut server) = start_server_with_agent(
+            resumed_attach,
+            HashMap::new(),
+            AgentScript::snapshot(recovered),
+        )
+        .await;
+        let (handle, control) = spawn_server_session(
+            Arc::new(client),
+            SESSION_ID.to_string(),
+            LABEL.to_string(),
+            Some(resume),
+        );
+        let params = expect_attach_params(&mut server).await;
+        assert_eq!(params.session_id, SESSION_ID);
+        assert_eq!(params.last_acked_seq, Some(7));
+        assert_eq!(params.generation, Some(3));
+        let frame = wait_frame(&handle).await;
+        assert_frame_eq(&frame, &frame0);
+        expect_agent_snapshot_request(&mut server).await;
+
+        let meta = expect_meta_event(&handle).await;
+        assert_eq!(meta.status, SessionStatus::Waiting);
+        assert_eq!(meta.task.as_deref(), Some("recovered task"));
+        assert_eq!(
+            meta.agent,
+            Some(AgentRef {
+                id: "codex".to_string(),
+                name: "Codex".to_string(),
+                command: "codex".to_string(),
+                color: "#9ae6b4".to_string(),
+                version: Some("0.9.0".to_string()),
+            })
+        );
+        assert_eq!(
+            meta.pending_interactions
+                .iter()
+                .map(|pending| pending.id.as_str())
+                .collect::<Vec<_>>(),
+            ["q-1", "q-2"]
+        );
+        assert_eq!(meta.pending_interactions[0].kind, Some(Kind::Question));
+        assert_eq!(
+            meta.pending_interactions[0].msg.as_deref(),
+            Some("Continue?")
+        );
+        assert_eq!(meta.pending_interactions[1].kind, Some(Kind::Auth));
+
+        let changed = agent_snapshot(serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 12,
+            "status": "working",
+            "agent": { "id": "codex", "version": "0.9.0" },
+            "task": "recovered task",
+            "running": true
+        }));
+        server.push(agent_changed_message(&changed));
+        let meta = expect_meta_event(&handle).await;
+        assert_eq!(meta.status, SessionStatus::Working);
+        assert!(meta.pending_interactions.is_empty());
+
+        drop(handle);
+        drop(control);
+        server.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn respond_interaction_sends_request_and_returns_snapshot() {
+        let frame0 = session_frame(&[], 1);
+        let attach_result = snapshot_attach_result(SESSION_ID, frame0, 1, 1);
+        let baseline = serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 1,
+            "status": "blocked",
+            "agent": { "id": "claude", "version": "2.1.0" },
+            "task": "await approval",
+            "running": true,
+            "pending": [
+                { "id": "p-1", "kind": "permission", "prompt": "Allow edit?", "created_seq": 1 }
+            ]
+        });
+        let after = serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 2,
+            "status": "working",
+            "agent": { "id": "claude", "version": "2.1.0" },
+            "task": "continue",
+            "running": true
+        });
+        let script = AgentScript::snapshot(baseline)
+            .with_respond(serde_json::json!({ "snapshot": after.clone() }));
+        let (client, mut server) =
+            start_server_with_agent(attach_result, HashMap::new(), script).await;
+        let (handle, control) = spawn_server_session(
+            Arc::new(client),
+            SESSION_ID.to_string(),
+            LABEL.to_string(),
+            None,
+        );
+        expect_attach_params(&mut server).await;
+        wait_frame(&handle).await;
+        expect_agent_snapshot_request(&mut server).await;
+        let meta = expect_meta_event(&handle).await;
+        assert_eq!(meta.status, SessionStatus::Blocked);
+        assert_eq!(meta.pending_interactions.len(), 1);
+
+        let snapshot = control
+            .respond_interaction("p-1", SessionInput::text("always"))
+            .await
+            .expect("agent.respond succeeds");
+        let params = server.expect_request(METHOD_AGENT_RESPOND).await;
+        let params: AgentRespondParams =
+            serde_json::from_value(params).expect("agent.respond params");
+        assert_eq!(params.session_id, SESSION_ID);
+        assert_eq!(params.interaction_id, "p-1");
+        assert_eq!(params.input, SessionInput::text("always"));
+        assert_eq!(snapshot, agent_snapshot(after));
+
+        drop(handle);
+        drop(control);
+        server.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn respond_interaction_passes_through_server_errors() {
+        let frame0 = session_frame(&[], 1);
+        let attach_result = snapshot_attach_result(SESSION_ID, frame0, 1, 1);
+        let baseline = serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 1,
+            "status": "blocked",
+            "agent": { "id": "claude" },
+            "running": true,
+            "pending": [
+                { "id": "p-1", "kind": "permission", "prompt": "Allow?", "created_seq": 1 }
+            ]
+        });
+        let mut errors = HashMap::new();
+        errors.insert(
+            METHOD_AGENT_RESPOND.to_string(),
+            ProtocolError::new(ErrorCode::NotFound, "interaction not found: p-9"),
+        );
+        let (client, mut server) =
+            start_server_with_agent(attach_result, errors, AgentScript::snapshot(baseline)).await;
+        let (handle, control) = spawn_server_session(
+            Arc::new(client),
+            SESSION_ID.to_string(),
+            LABEL.to_string(),
+            None,
+        );
+        expect_attach_params(&mut server).await;
+        wait_frame(&handle).await;
+        expect_agent_snapshot_request(&mut server).await;
+        expect_meta_event(&handle).await;
+
+        let error = control
+            .respond_interaction("p-9", SessionInput::text("no"))
+            .await
+            .expect_err("server errors are returned unchanged");
+        match error {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::NotFound);
+                assert!(
+                    error.message.contains("interaction not found: p-9"),
+                    "{}",
+                    error.message
+                );
+            }
+            other => panic!("expected protocol error, got {other:?}"),
+        }
+        let params = server.expect_request(METHOD_AGENT_RESPOND).await;
+        let params: AgentRespondParams =
+            serde_json::from_value(params).expect("agent.respond params");
+        assert_eq!(params.session_id, SESSION_ID);
+        assert_eq!(params.interaction_id, "p-9");
+        assert_eq!(params.input, SessionInput::text("no"));
+
+        drop(handle);
+        drop(control);
+        server.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn respond_interaction_rejects_mismatched_snapshot_session() {
+        let frame0 = session_frame(&[], 1);
+        let attach_result = snapshot_attach_result(SESSION_ID, frame0, 1, 1);
+        let baseline = serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 1,
+            "status": "idle",
+            "running": true
+        });
+        let mismatched = serde_json::json!({
+            "snapshot": {
+                "session_id": "other-session",
+                "seq": 2,
+                "status": "idle",
+                "running": true
+            }
+        });
+        let script = AgentScript::snapshot(baseline).with_respond(mismatched);
+        let (client, mut server) =
+            start_server_with_agent(attach_result, HashMap::new(), script).await;
+        let (handle, control) = spawn_server_session(
+            Arc::new(client),
+            SESSION_ID.to_string(),
+            LABEL.to_string(),
+            None,
+        );
+        expect_attach_params(&mut server).await;
+        wait_frame(&handle).await;
+        expect_agent_snapshot_request(&mut server).await;
+        expect_meta_event(&handle).await;
+
+        let error = control
+            .respond_interaction("p-1", SessionInput::text("yes"))
+            .await
+            .expect_err("a mismatched snapshot session is a protocol error");
+        match error {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::Internal);
+                assert!(error.message.contains("other-session"), "{}", error.message);
+            }
+            other => panic!("expected protocol error, got {other:?}"),
+        }
+        let params = server.expect_request(METHOD_AGENT_RESPOND).await;
+        let params: AgentRespondParams =
+            serde_json::from_value(params).expect("agent.respond params");
+        assert_eq!(params.interaction_id, "p-1");
+
+        drop(handle);
+        drop(control);
+        server.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn respond_interaction_rejects_closing_and_closed_sessions() {
+        let frame0 = session_frame(&[], 1);
+        let attach_result = snapshot_attach_result(SESSION_ID, frame0, 1, 1);
+        let baseline = serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 1,
+            "status": "blocked",
+            "agent": { "id": "claude" },
+            "running": true,
+            "pending": [
+                { "id": "p-1", "kind": "permission", "prompt": "Allow?", "created_seq": 1 }
+            ]
+        });
+        let (client, mut server) = start_server_with_agent(
+            attach_result,
+            HashMap::new(),
+            AgentScript::snapshot(baseline),
+        )
+        .await;
+        let (handle, control) = spawn_server_session(
+            Arc::new(client),
+            SESSION_ID.to_string(),
+            LABEL.to_string(),
+            None,
+        );
+        expect_attach_params(&mut server).await;
+        wait_frame(&handle).await;
+        expect_agent_snapshot_request(&mut server).await;
+        expect_meta_event(&handle).await;
+
+        control.mark_closing();
+        let error = control
+            .respond_interaction("p-1", SessionInput::text("yes"))
+            .await
+            .expect_err("a closing session cannot respond");
+        assert!(matches!(error, ClientError::Closed), "got {error:?}");
+        assert!(
+            server.try_next_request().is_err(),
+            "a closing session must not send agent.respond"
+        );
+
+        control.close().await.expect("close succeeds");
+        let params = server.expect_request(METHOD_SESSION_CLOSE).await;
+        let params: SessionCloseParams =
+            serde_json::from_value(params).expect("session.close params");
+        assert_eq!(params.session_id, SESSION_ID);
+        assert_eq!(wait_end(&control).await, ServerSessionEnd::Closed);
+        let error = control
+            .respond_interaction("p-1", SessionInput::text("yes"))
+            .await
+            .expect_err("a closed session cannot respond");
+        assert!(matches!(error, ClientError::Closed), "got {error:?}");
+        assert!(
+            server.try_next_request().is_err(),
+            "a closed session must not send agent.respond"
+        );
 
         drop(handle);
         drop(control);
