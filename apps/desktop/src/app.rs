@@ -7139,6 +7139,7 @@ impl DeckApp {
                 .layouts
                 .save_merged(&slot.state.layouts_path, &live, &ids);
         }
+        self.drop_host_pane_docks(host_id);
         self.host_order.retain(|id| id != host_id);
         self.collapsed_hosts.remove(host_id);
         self.hosts.remove(host_id);
@@ -7191,6 +7192,7 @@ impl DeckApp {
             self.active_host = None;
             self.active_host_error = None;
         }
+        self.drop_host_pane_docks(host_id);
         self.host_order.retain(|id| id != host_id);
         let was_collapsed = self.collapsed_hosts.remove(host_id);
         self.hosts.remove(host_id);
@@ -9374,6 +9376,7 @@ impl DeckApp {
     }
 
     fn remove_workspace_now(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
         let was_active = self.active_ws == id;
         if self.workspaces.remove(id).is_none() {
             return;
@@ -9381,7 +9384,14 @@ impl DeckApp {
         if was_active {
             self.cancel_search();
         }
-        self.spaces.remove(id);
+        if let Some(space) = self.spaces.remove(id) {
+            for pane in space.panes.values() {
+                if let Some(terminal) = pane.terminal() {
+                    terminal.update(cx, |pane, cx| pane.kill(cx));
+                }
+            }
+        }
+        self.drop_workspace_pane_docks(&host_id, id);
         self.layouts.workspaces.remove(id);
         self.removed_layouts.push(id.to_string());
         self.save_workspaces();
@@ -9404,10 +9414,15 @@ impl DeckApp {
     /// Remove a workspace for transfer to another window, stopping any search
     /// that belonged to it before its state leaves this app context.
     fn detach_space_for_handover(&mut self, id: &str) -> Option<Space> {
+        let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
         if self.active_ws == id {
             self.cancel_search();
         }
-        self.spaces.remove(id)
+        let space = self.spaces.remove(id)?;
+        // The destination window builds its own Dock panels. Keeping this
+        // window's cached Dock would pin the transferred pane entities.
+        self.drop_workspace_pane_docks(&host_id, id);
+        Some(space)
     }
 
     /// Hand one workspace to a new window without restarting its shells: the
@@ -10403,30 +10418,37 @@ impl DeckApp {
     }
 
     fn close_tabs_now(&mut self, tab_ids: &[String], window: &mut Window, cx: &mut Context<Self>) {
-        let Some(space) = self.current_space_mut() else {
-            return;
-        };
-        let mut removed_any = false;
-        for tab_id in tab_ids {
-            space.clear_preview_tab(tab_id);
-            let Some(removed) = space.layout.remove_tab(tab_id) else {
-                continue;
+        let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
+        let workspace_id = self.active_ws.clone();
+        let mut removed_tabs = Vec::new();
+        {
+            let Some(space) = self.current_space_mut() else {
+                return;
             };
-            removed_any = true;
-            for pane_id in removed.leaves() {
-                if let Some(PaneItem {
-                    kind: PaneKind::Terminal(terminal),
-                    ..
-                }) = space.panes.remove(pane_id)
-                {
-                    terminal.update(cx, |terminal, cx| terminal.kill(cx));
+            for tab_id in tab_ids {
+                space.clear_preview_tab(tab_id);
+                let Some(removed) = space.layout.remove_tab(tab_id) else {
+                    continue;
+                };
+                removed_tabs.push(tab_id.clone());
+                for pane_id in removed.leaves() {
+                    if let Some(PaneItem {
+                        kind: PaneKind::Terminal(terminal),
+                        ..
+                    }) = space.panes.remove(pane_id)
+                    {
+                        terminal.update(cx, |terminal, cx| terminal.kill(cx));
+                    }
+                    space.pending_remote_panes.remove(pane_id);
+                    space.deferred_remote_terminals.remove(pane_id);
                 }
-                space.pending_remote_panes.remove(pane_id);
-                space.deferred_remote_terminals.remove(pane_id);
             }
         }
-        if !removed_any {
+        if removed_tabs.is_empty() {
             return;
+        }
+        for tab_id in &removed_tabs {
+            self.drop_pane_dock(&host_id, &workspace_id, tab_id);
         }
         self.focus_active_tab(window, cx);
         self.reconcile_marks(cx);
@@ -10471,26 +10493,34 @@ impl DeckApp {
     }
 
     fn close_pane_now(&mut self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(space) = self.current_space_mut() else {
-            return;
+        let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
+        let workspace_id = self.active_ws.clone();
+        let tab_id = {
+            let Some(space) = self.current_space_mut() else {
+                return;
+            };
+            let Some(tab_id) = space.layout.pane_tab(pane_id).map(|tab| tab.id.clone()) else {
+                return;
+            };
+            space.layout.remove_pane(&tab_id, pane_id);
+            if let Some(PaneItem {
+                kind: PaneKind::Terminal(terminal),
+                ..
+            }) = space.panes.remove(pane_id)
+            {
+                terminal.update(cx, |terminal, cx| terminal.kill(cx));
+            }
+            space.pending_remote_panes.remove(pane_id);
+            space.deferred_remote_terminals.remove(pane_id);
+            if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
+                space.layout.remove_tab(&tab_id);
+                space.clear_preview_tab(&tab_id);
+            }
+            tab_id
         };
-        let Some(tab_id) = space.layout.pane_tab(pane_id).map(|tab| tab.id.clone()) else {
-            return;
-        };
-        space.layout.remove_pane(&tab_id, pane_id);
-        if let Some(PaneItem {
-            kind: PaneKind::Terminal(terminal),
-            ..
-        }) = space.panes.remove(pane_id)
-        {
-            terminal.update(cx, |terminal, cx| terminal.kill(cx));
-        }
-        space.pending_remote_panes.remove(pane_id);
-        space.deferred_remote_terminals.remove(pane_id);
-        if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
-            space.layout.remove_tab(&tab_id);
-            space.clear_preview_tab(&tab_id);
-        }
+        // Drop the cached Dock even when the tab survives: its panels hold
+        // strong references to the pane entities just removed.
+        self.drop_pane_dock(&host_id, &workspace_id, &tab_id);
         self.focus_active_tab(window, cx);
         self.reconcile_marks(cx);
         self.sync_pane_visibility(cx);
@@ -10572,39 +10602,49 @@ impl DeckApp {
     }
 
     fn close_all_files_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(space) = self.current_space_mut() else {
-            return;
+        let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
+        let workspace_id = self.active_ws.clone();
+        let affected_tabs = {
+            let Some(space) = self.current_space_mut() else {
+                return;
+            };
+            let targets: Vec<(String, Vec<String>)> = space
+                .layout
+                .tabs
+                .iter()
+                .filter_map(|tab| {
+                    let file_panes = tab
+                        .leaves()
+                        .into_iter()
+                        .filter(|pane_id| {
+                            space.panes.get(*pane_id).is_some_and(PaneItem::is_file)
+                                || space.pending_remote_panes.contains_key(*pane_id)
+                        })
+                        .map(str::to_string)
+                        .collect::<Vec<_>>();
+                    (!file_panes.is_empty()).then(|| (tab.id.clone(), file_panes))
+                })
+                .collect();
+            if targets.is_empty() {
+                return;
+            }
+            let mut affected = Vec::new();
+            for (tab_id, pane_ids) in targets {
+                for pane_id in pane_ids {
+                    space.layout.remove_pane(&tab_id, &pane_id);
+                    space.panes.remove(&pane_id);
+                    space.pending_remote_panes.remove(&pane_id);
+                }
+                if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
+                    space.layout.remove_tab(&tab_id);
+                    space.clear_preview_tab(&tab_id);
+                }
+                affected.push(tab_id);
+            }
+            affected
         };
-        let targets: Vec<(String, Vec<String>)> = space
-            .layout
-            .tabs
-            .iter()
-            .filter_map(|tab| {
-                let file_panes = tab
-                    .leaves()
-                    .into_iter()
-                    .filter(|pane_id| {
-                        space.panes.get(*pane_id).is_some_and(PaneItem::is_file)
-                            || space.pending_remote_panes.contains_key(*pane_id)
-                    })
-                    .map(str::to_string)
-                    .collect::<Vec<_>>();
-                (!file_panes.is_empty()).then(|| (tab.id.clone(), file_panes))
-            })
-            .collect();
-        if targets.is_empty() {
-            return;
-        }
-        for (tab_id, pane_ids) in targets {
-            for pane_id in pane_ids {
-                space.layout.remove_pane(&tab_id, &pane_id);
-                space.panes.remove(&pane_id);
-                space.pending_remote_panes.remove(&pane_id);
-            }
-            if space.layout.tab(&tab_id).is_some_and(TabLayout::is_empty) {
-                space.layout.remove_tab(&tab_id);
-                space.clear_preview_tab(&tab_id);
-            }
+        for tab_id in &affected_tabs {
+            self.drop_pane_dock(&host_id, &workspace_id, tab_id);
         }
         self.focus_active_tab(window, cx);
         self.reconcile_marks(cx);
@@ -10686,6 +10726,21 @@ impl DeckApp {
         self.sync_pane_visibility(cx);
         self.persist_layouts(cx);
         cx.notify();
+    }
+
+    fn drop_pane_dock(&mut self, host_id: &str, workspace_id: &str, tab_id: &str) {
+        self.pane_docks
+            .remove(&pane_dock_key(host_id, workspace_id, tab_id));
+    }
+
+    fn drop_workspace_pane_docks(&mut self, host_id: &str, workspace_id: &str) {
+        let prefix = format!("{host_id}:{workspace_id}:");
+        self.pane_docks.retain(|key, _| !key.starts_with(&prefix));
+    }
+
+    fn drop_host_pane_docks(&mut self, host_id: &str) {
+        let prefix = format!("{host_id}:");
+        self.pane_docks.retain(|key, _| !key.starts_with(&prefix));
     }
 
     /// A cached tab/workspace Dock can still be zoomed while it is not the
@@ -17626,6 +17681,197 @@ mod deferred_restore_tests {
         cx.run_until_parked();
     }
 
+    fn stress_count(name: &str, default: usize) -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(default)
+    }
+
+    fn wait_for_remote_panes_settled(
+        cx: &mut gpui_kit::VisualTestContext,
+        app: &Entity<DeckApp>,
+        workspace_id: &str,
+        expected: usize,
+        timeout: Duration,
+    ) -> (usize, usize, usize) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            cx.run_until_parked();
+            let (panes, connected, failed) = cx.update(|_, cx| {
+                let app = app.read(cx);
+                let space = &app.spaces[workspace_id];
+                let panes = space.panes.len();
+                let (connected, failed) = space
+                    .panes
+                    .values()
+                    .filter_map(super::PaneItem::terminal)
+                    .map(|pane| pane.read(cx))
+                    .fold((0, 0), |(connected, failed), pane| {
+                        if pane.is_connected() {
+                            (connected + 1, failed)
+                        } else if pane.is_connecting() {
+                            (connected, failed)
+                        } else if pane.connect_error_message().is_some() {
+                            (connected, failed + 1)
+                        } else {
+                            (connected, failed)
+                        }
+                    });
+                (panes, connected, failed)
+            });
+            if panes == expected && connected + failed == expected {
+                return (panes, connected, failed);
+            }
+            if Instant::now() >= deadline {
+                return (panes, connected, failed);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn workspace_tab_ids(
+        app: &Entity<DeckApp>,
+        cx: &gpui_kit::App,
+        workspace_id: &str,
+    ) -> Vec<String> {
+        app.read(cx).spaces[workspace_id]
+            .layout
+            .tabs
+            .iter()
+            .map(|tab| tab.id.clone())
+            .collect()
+    }
+
+    #[gpui_kit::test]
+    fn ssh_pane_creation_stops_at_transport_limit_cleanly(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let mut server = crate::runtime::runtime()
+            .block_on(TestSshServer::start())
+            .expect("test SSH server");
+        server.config.max_transports = 4;
+        let initial = crate::runtime::runtime()
+            .block_on(server.connect())
+            .expect("initial shell");
+        let control = initial.control.clone();
+        let (app, workspace_id, cx) = open_remote_app(cx, &server, initial, 0);
+        const PANES: usize = 6;
+
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                for _ in 1..PANES {
+                    app.split_active(super::SplitDirection::Row, false, window, cx);
+                }
+            });
+        });
+
+        let (panes, connected, failed) =
+            wait_for_remote_panes_settled(cx, &app, &workspace_id, PANES, Duration::from_secs(20));
+        assert_eq!(panes, PANES);
+        assert_eq!(connected, 4, "one shell per transport fills max_transports");
+        assert_eq!(
+            failed,
+            PANES - 4,
+            "extra panes must fail instead of hanging"
+        );
+        cx.update(|_, cx| {
+            let space = &app.read(cx).spaces[&workspace_id];
+            for pane in space.panes.values().filter_map(super::PaneItem::terminal) {
+                let pane = pane.read(cx);
+                if let Some(error) = pane.connect_error_message() {
+                    assert!(
+                        error.contains("transport limit reached"),
+                        "unexpected limit error: {error}"
+                    );
+                }
+            }
+        });
+
+        let tab_ids = cx.update(|_, cx| workspace_tab_ids(&app, cx, &workspace_id));
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.close_tabs_now(&tab_ids, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = app.read(cx);
+            assert!(app.spaces[&workspace_id].panes.is_empty());
+            assert!(app.pane_docks.is_empty());
+        });
+        crate::runtime::runtime().block_on(control.shutdown());
+        server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    #[ignore = "opt-in stress test: opens many SSH shells against the in-process server; set COBDECK_STRESS_SSH_PANES"]
+    fn ssh_pane_creation_stress(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let count = stress_count("COBDECK_STRESS_SSH_PANES", 16);
+        let (mut server, initial) = start_server_and_session();
+        let control = initial.control.clone();
+        let (app, workspace_id, cx) = open_remote_app(cx, &server, initial, 0);
+        let created = Instant::now();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                for _ in 1..count {
+                    app.split_active(super::SplitDirection::Row, false, window, cx);
+                }
+            });
+        });
+        let creation = created.elapsed();
+        let (panes, connected, failed) = wait_for_remote_panes_settled(
+            cx,
+            &app,
+            &workspace_id,
+            count,
+            Duration::from_secs(30 + count as u64 * 2),
+        );
+        assert_eq!(panes, count);
+        assert_eq!(
+            connected, count,
+            "every SSH pane must connect ({failed} failed)"
+        );
+        assert_eq!(
+            server.shell_requests.load(Ordering::SeqCst),
+            count,
+            "one shell channel per pane"
+        );
+        println!(
+            "ssh pane stress: {count} panes created in {creation:?} ({:.1} ms/pane), \
+             connected in {:?} ({:.1} ms/pane)",
+            creation.as_secs_f64() * 1000.0 / count as f64,
+            created.elapsed(),
+            created.elapsed().as_secs_f64() * 1000.0 / count as f64
+        );
+
+        let tab_ids = cx.update(|_, cx| workspace_tab_ids(&app, cx, &workspace_id));
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.close_tabs_now(&tab_ids, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let app = app.read(cx);
+            assert!(app.spaces[&workspace_id].panes.is_empty());
+            assert!(app.pane_docks.is_empty());
+        });
+        crate::runtime::runtime().block_on(control.shutdown());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.active_connections.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            server.active_connections.load(Ordering::SeqCst),
+            0,
+            "closing panes and shutting the pool must close every SSH transport"
+        );
+        server.disconnect_all();
+    }
+
     fn click_deferred_pane(
         app: &Entity<DeckApp>,
         cx: &mut gpui_kit::VisualTestContext,
@@ -19091,6 +19337,171 @@ mod session_pane_zoom_tests {
             assert_eq!(new_tab.leaves(), vec!["b"]);
             assert_eq!(space.layout.active_tab.as_deref(), Some(ids[1]));
             assert!(!app.pane_docks.contains_key(&key));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_tab_releases_its_cached_pane_dock(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_id = shell.workspace_a.clone();
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "1", "p1"));
+        layout.add_tab(TabLayout::new("t2", "2", "p2"));
+        set_layout(&mut shell, &workspace_id, layout.clone());
+        let key = install_dock(
+            &mut shell,
+            &workspace_id,
+            "t1",
+            snapshot_for(&layout, "t1", "p1"),
+        );
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.close_tabs_now(&["t1".to_string()], window, cx);
+            });
+        });
+
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            assert!(app.spaces[&workspace_id].layout.tab("t1").is_none());
+            assert!(!app.pane_docks.contains_key(&key));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_last_pane_releases_its_cached_pane_dock(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_id = shell.workspace_a.clone();
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "1", "p1"));
+        set_layout(&mut shell, &workspace_id, layout.clone());
+        let key = install_dock(
+            &mut shell,
+            &workspace_id,
+            "t1",
+            snapshot_for(&layout, "t1", "p1"),
+        );
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.close_pane_now("p1", window, cx);
+            });
+        });
+
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            assert!(app.spaces[&workspace_id].layout.tab("t1").is_none());
+            assert!(!app.pane_docks.contains_key(&key));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn deleting_a_workspace_releases_its_cached_pane_docks(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_id = shell.workspace_b.clone();
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "1", "p1"));
+        let key = install_dock(
+            &mut shell,
+            &workspace_id,
+            "t1",
+            snapshot_for(&layout, "t1", "p1"),
+        );
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.remove_workspace_now(&workspace_id, window, cx);
+            });
+        });
+
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            assert!(app.workspaces.get(&workspace_id).is_none());
+            assert!(!app.spaces.contains_key(&workspace_id));
+            assert!(!app.pane_docks.contains_key(&key));
+        });
+    }
+
+    fn stress_count(name: &str, default: usize) -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(default)
+    }
+
+    fn pane_tree_depth(node: Option<&PaneNode>) -> usize {
+        match node {
+            None => 0,
+            Some(PaneNode::Leaf { .. }) => 1,
+            Some(PaneNode::Split { first, second, .. }) => {
+                1 + pane_tree_depth(Some(first)).max(pane_tree_depth(Some(second)))
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    #[ignore = "opt-in stress test: spawns local shells; set COBDECK_STRESS_LOCAL_PANES to scale"]
+    fn local_pane_creation_stress(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let shell = open_shell(cx);
+        let workspace_id = shell.workspace_a.clone();
+        let count = stress_count("COBDECK_STRESS_LOCAL_PANES", 16);
+        let created = std::time::Instant::now();
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.create_terminal_tab(Some("stress".into()), window, cx);
+                for _ in 1..count {
+                    app.split_active(SplitDirection::Row, false, window, cx);
+                }
+            });
+        });
+        let creation = created.elapsed();
+        let render_started = std::time::Instant::now();
+        shell.cx.run_until_parked();
+        let render = render_started.elapsed();
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            let space = &app.spaces[&workspace_id];
+            assert_eq!(space.panes.len(), count);
+            let connected = space
+                .panes
+                .values()
+                .filter_map(super::PaneItem::terminal)
+                .filter(|pane| pane.read(cx).is_connected())
+                .count();
+            assert_eq!(connected, count, "every local shell must reach ready state");
+            let depth =
+                pane_tree_depth(space.layout.tabs.first().and_then(|tab| tab.root.as_ref()));
+            assert_eq!(depth, count, "active-pane splits form a linear chain");
+            println!(
+                "local pane stress: {count} panes in {creation:?} ({:.1} ms/pane), \
+                 skewed tree depth {depth}, one render pass {render:?}",
+                creation.as_secs_f64() * 1000.0 / count as f64
+            );
+        });
+        let tab_ids: Vec<String> = shell.cx.update(|_, cx| {
+            shell.app.read(cx).spaces[&workspace_id]
+                .layout
+                .tabs
+                .iter()
+                .map(|tab| tab.id.clone())
+                .collect()
+        });
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.close_tabs_now(&tab_ids, window, cx);
+            });
+        });
+        shell.cx.run_until_parked();
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            let space = &app.spaces[&workspace_id];
+            assert!(space.panes.is_empty(), "closed panes must leave the space");
+            assert!(
+                app.pane_docks.is_empty(),
+                "closed tabs must release their cached Dock and pane entities"
+            );
         });
     }
 

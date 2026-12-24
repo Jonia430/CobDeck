@@ -1472,6 +1472,10 @@ impl Actor {
         // Only a loop that ended without an explicit exit (a command channel
         // closing, for example) was killed; a normal exit already finished.
         if !self.exited {
+            // The handle may have been dropped without a `Kill` command fitting
+            // in the bounded queue. Close the PTY/stream explicitly instead of
+            // relying on backend destruction to terminate the child.
+            self.backend.close();
             self.publish_now();
             self.finish(None, true);
         }

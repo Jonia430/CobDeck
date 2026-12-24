@@ -41,6 +41,18 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=resources/cobdeck.rc");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // GPUI paints nested elements recursively and its frame path needs a
+        // large stack frame per level. A window with many split panes can
+        // reach hundreds of levels, overflowing the default 1 MB Windows
+        // main-thread stack during painting (0xC000041D via __chkstk). Reserve
+        // 16 MB; Windows commits the pages lazily as the stack grows.
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg-bin=cobdeck=/STACK:16777216");
+        } else {
+            println!("cargo:rustc-link-arg-bin=cobdeck=--stack=16777216");
+        }
+    }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         // Task Manager and Explorer read the friendly name and version from
         // VERSIONINFO; without it they fall back to the raw file name. The
         // values come from cob-brand so the resource cannot drift from the
