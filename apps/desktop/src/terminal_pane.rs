@@ -1837,6 +1837,9 @@ impl TerminalPane {
         self.pending_shell = None;
         self.view = None;
         self._view_subscription = None;
+        // Dropping the visibility sender wakes a hidden remote watcher out of
+        // `changed()` immediately instead of leaving its task alive.
+        self.remote_visibility = None;
         self.context_menu = None;
         self.pending_context_menu = None;
         self.connecting = false;
@@ -2037,6 +2040,16 @@ impl TerminalPane {
     #[cfg(test)]
     pub fn is_connected(&self) -> bool {
         self.session.is_some() && !self.connecting
+    }
+
+    #[cfg(test)]
+    pub fn is_connecting(&self) -> bool {
+        self.connecting
+    }
+
+    #[cfg(test)]
+    pub fn connect_error_message(&self) -> Option<&str> {
+        self.connect_error.as_deref()
     }
 
     /// Consume the pending "focus when connected" request. Returns true only

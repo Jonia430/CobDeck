@@ -2281,27 +2281,48 @@ fn build_node_layout(
             };
             DockLayout::tabs().panel_view(panel_handle(panel.clone()), cx)
         }
+        PaneNode::Split { direction, .. } => {
+            // GPUI draws nested elements recursively, and every nested split
+            // level costs stack. `cob-layout` keeps splits binary, so repeated
+            // splits in one direction form a deep chain; project the whole
+            // same-axis chain as one n-ary Dock split instead. This keeps the
+            // rendered tree depth tied to direction changes rather than pane
+            // count, preserving each child's share of the 1_000 px budget.
+            let mut children = Vec::new();
+            collect_layout_children(node, *direction, 1.0, &mut children);
+            let total = 1_000.0;
+            let mut layout = match direction {
+                cob_layout::SplitDirection::Row => DockLayout::h_split(),
+                cob_layout::SplitDirection::Column => DockLayout::v_split(),
+            };
+            for (child, weight) in children {
+                let child = build_node_layout(child, panels, cx);
+                layout = layout.child(child, Some(px(total * weight)));
+            }
+            layout
+        }
+    }
+}
+
+fn collect_layout_children<'a>(
+    node: &'a PaneNode,
+    direction: cob_layout::SplitDirection,
+    weight: f32,
+    children: &mut Vec<(&'a PaneNode, f32)>,
+) {
+    match node {
         PaneNode::Split {
-            direction,
+            direction: child_direction,
             ratio,
             first,
             second,
             ..
-        } => {
-            let first = build_node_layout(first, panels, cx);
-            let second = build_node_layout(second, panels, cx);
-            let total = 1_000.0;
-            let first_size = px(total * ratio);
-            let second_size = px(total * (1.0 - ratio));
-            match direction {
-                cob_layout::SplitDirection::Row => DockLayout::h_split()
-                    .child(first, Some(first_size))
-                    .child(second, Some(second_size)),
-                cob_layout::SplitDirection::Column => DockLayout::v_split()
-                    .child(first, Some(first_size))
-                    .child(second, Some(second_size)),
-            }
+        } if *child_direction == direction => {
+            let ratio = ratio.clamp(cob_layout::MIN_RATIO, cob_layout::MAX_RATIO);
+            collect_layout_children(first, direction, weight * ratio, children);
+            collect_layout_children(second, direction, weight * (1.0 - ratio), children);
         }
+        _ => children.push((node, weight)),
     }
 }
 
@@ -2516,6 +2537,110 @@ mod tests {
             split("dock-1-1", SplitDirection::Row, 0.5, leaf("p2"), leaf("p3")),
         );
         assert!(same_pane_structure(Some(&left_nested), Some(&right_nested)));
+    }
+
+    #[test]
+    fn same_axis_split_chains_flatten_into_one_dock_split() {
+        let chain = split(
+            "s1",
+            SplitDirection::Row,
+            0.5,
+            split("s2", SplitDirection::Row, 0.4, leaf("p1"), leaf("p2")),
+            split("s3", SplitDirection::Row, 0.5, leaf("p3"), leaf("p4")),
+        );
+        let mut children = Vec::new();
+        collect_layout_children(&chain, SplitDirection::Row, 1.0, &mut children);
+        let panes: Vec<_> = children
+            .iter()
+            .map(|(node, weight)| match node {
+                PaneNode::Leaf { pane_id } => (pane_id.as_str(), *weight),
+                _ => panic!("same-axis chain should flatten to leaves"),
+            })
+            .collect();
+        assert_eq!(
+            panes.iter().map(|(pane, _)| *pane).collect::<Vec<_>>(),
+            ["p1", "p2", "p3", "p4"]
+        );
+        for ((pane, weight), expected) in panes.iter().zip([0.2f32, 0.3, 0.25, 0.25]) {
+            assert!(
+                (weight - expected).abs() < 0.001,
+                "{pane}: {weight} != {expected}"
+            );
+        }
+
+        let alternating = split(
+            "s1",
+            SplitDirection::Row,
+            0.5,
+            leaf("p1"),
+            split("s2", SplitDirection::Column, 0.5, leaf("p2"), leaf("p3")),
+        );
+        let mut children = Vec::new();
+        collect_layout_children(&alternating, SplitDirection::Row, 1.0, &mut children);
+        assert_eq!(children.len(), 2);
+        assert!(matches!(
+            children[1].0,
+            PaneNode::Split {
+                direction: SplitDirection::Column,
+                ..
+            }
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn a_long_same_axis_split_chain_renders_as_a_flat_dock(cx: &mut TestAppContext) {
+        const PANES: usize = 128;
+        let mut root = leaf("p0");
+        let mut seeds = vec![PaneDockSeed::new(
+            "p0".to_string(),
+            "0".into(),
+            PaneDockContent::Missing("0".into()),
+        )];
+        for index in 1..PANES {
+            let pane_id = format!("p{index}");
+            root = split(
+                &format!("s{index}"),
+                SplitDirection::Row,
+                0.5,
+                root,
+                leaf(&pane_id),
+            );
+            seeds.push(PaneDockSeed::new(
+                pane_id.clone(),
+                index.to_string().into(),
+                PaneDockContent::Missing(index.to_string().into()),
+            ));
+        }
+        let snapshot = PaneDockSnapshot {
+            root: Some(root),
+            active: Some(format!("p{}", PANES - 1)),
+            zoomed: None,
+            seeds,
+        };
+        let (lab, cx) = open_dock(cx, snapshot);
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let lab = lab.read(cx);
+            assert_eq!(lab.panels.len(), PANES);
+            let tree = lab
+                .area
+                .read(cx)
+                .layout(DockPlacement::Center)
+                .expect("dock layout");
+            fn depth(node: &gpui_kit::component::dock::PaneNode) -> usize {
+                match node.kind() {
+                    PaneRef::Split { children, .. } => {
+                        1 + children.iter().map(depth).max().unwrap_or(0)
+                    }
+                    PaneRef::Tabs { .. } => 1,
+                }
+            }
+            assert!(
+                depth(tree.root()) <= 3,
+                "128 same-axis splits must render as one flat split, depth {}",
+                depth(tree.root())
+            );
+        });
     }
 
     #[test]
