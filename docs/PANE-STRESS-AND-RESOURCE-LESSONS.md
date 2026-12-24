@@ -49,6 +49,9 @@
    - 未丢弃 `remote_visibility` sender，隐藏中的远端 watcher 只能等待超时或下一次探测自行退出。
 3. **session actor 通道关闭兜底**
    - `SessionHandle::drop` 使用 `try_send(Kill)`；命令队列满时 Kill 发不出去，actor 因通道关闭退出时没有显式 `backend.close()`，本地 PTY/job 与 SSH channel 只能依赖析构。现在在未显式退出分支补上 `backend.close()`。
+4. **SFTP 子系统被拒绝时 channel 未关闭**
+   - `SshControl::sftp` 打开 session channel 后直接请求 `sftp` 子系统；服务端拒绝、握手超时或异常时，早期返回只 drop 了 `russh::Channel`（其没有自动发送 CHANNEL_CLOSE 的析构），服务端会留下一个已无租约的 session slot，直到整条 transport 断开。
+   - 现复用 `PendingChannel`（原 `PendingShellChannel`）守卫，在任何提前退出路径上异步发送 CHANNEL_CLOSE；`TestSshServer` 也显式拒绝 SFTP 子系统，避免测试等待 10 s 超时。
 
 ### 2.4 修复文件
 
@@ -61,6 +64,7 @@
   - 缓存回收测试与压力测试（见下文）。
 - `apps/desktop/src/terminal_pane.rs`：`kill` 清理菜单与 visibility sender；补充测试用连接状态访问器。
 - `crates/cob-session/src/actor.rs`：通道关闭时显式 `backend.close()`。
+- `crates/cob-ssh/src/lib.rs`：SFTP 打开失败路径使用 `PendingChannel` 关闭 channel。
 
 ## 3. 测试覆盖
 
@@ -74,6 +78,7 @@
 | `app::session_pane_zoom_tests::closing_the_last_pane_releases_its_cached_pane_dock` | 关闭最后一个 pane 后 tab 与缓存一起释放 |
 | `app::session_pane_zoom_tests::deleting_a_workspace_releases_its_cached_pane_docks` | 删除工作区后缓存释放 |
 | `app::deferred_restore_tests::ssh_pane_creation_stops_at_transport_limit_cleanly` | SSH 传输上限：`max_transports=4` 时创建 6 个 pane，4 个连接成功、2 个配置错误（`transport limit reached`），不挂起不崩溃；关闭后清理缓存 |
+| `cob_ssh::tests::a_refused_sftp_subsystem_closes_its_channel`（`crates/cob-ssh/tests/ssh_e2e.rs`） | 服务端拒绝 SFTP 子系统后客户端立即关闭该 session channel，服务端打开的 channel 数回到仅剩 shell 的 1 个 |
 
 ### 3.2 压力测试（默认 `#[ignore]`，按需运行）
 
@@ -101,7 +106,7 @@ cargo test -p cobdeck local_pane_creation_stress -- --ignored --nocapture
 - 使用 `cob-ssh::test_support::TestSshServer` 进程内 SSH 服务器，覆盖真实 TCP、host key 信任、公钥认证、session channel、PTY、shell 请求和终端 actor 全链路；
 - 默认创建 16 个 SSH pane；`COBDECK_STRESS_SSH_PANES` 可调大（默认池上限 `DEFAULT_MAX_TRANSPORTS = 512`，每个 transport 一个 shell，因此默认最多 512 个 SSH shell）；
 - 输出：实体创建耗时、全部连接完成耗时及每 pane 毫秒数；
-- 断言：每个 pane 成功连接；`server.shell_requests == pane 数`；关闭全部 tab 后 `pane_docks` 为空；关闭 SSH 池后 `server.active_connections == 0`（无残留 transport）。
+- 断言：每个 pane 成功连接；`server.shell_requests == pane 数`；关闭全部 tab 后 `pane_docks` 为空，且**不 shutdown 连接池**时 `server.active_shell_channels == 0`、`server.active_channels == 0`（pane 的 shell channel 与失败的 SFTP channel 都已关闭）；空闲窗口后 transport 自动回收到 1 条且池保持 `Healthy`；最后 `shutdown` 后 `server.active_connections == 0`、`server.active_channels == 0`（无残留 transport/channel）。
 
 ```powershell
 . .\scripts\env.ps1
@@ -121,7 +126,7 @@ $env:COBDECK_REAL_SSH_PASSWORD = "<password>"
 cargo test -p cob-ssh --test real_ssh_regression -- --ignored --nocapture
 ```
 
-该测试默认真实打开 100 个 shell（4 工作区 × 25 pane；`COBDECK_REAL_SSH_PANES` 可调大，例如 256），验证连接池跨 `MaxSessions` 扩容与重连。实测 256 个连接通过；512 在约 290 个连接时服务端拒绝新 channel，属服务端资源上限而非客户端 `max_transports`。
+该测试默认真实打开 100 个 shell（4 工作区 × 25 pane；`COBDECK_REAL_SSH_PANES` 可调大，例如 256），验证连接池跨 `MaxSessions` 扩容与重连；每轮关闭连接池后，再以一条新连接执行 `ps -eo user:32=,tty=,args=`，要求远端 `sshd: <user>@` 会话进程数与 `pts/*` 交互 shell 进程数回到基线（本次实测 1 个 sshd 会话进程 / 2 个 csh 包装 shell 进程）。实测 100 与 256 个连接通过；512 在约 290 个连接时服务端拒绝新 channel，属服务端资源上限而非客户端 `max_transports`。高并发关闭后旧 shell 在低配 VPS 上可能晚于 15 s 才退净，清理检查使用 60 s 上限并等待基线稳定后比较。
 
 ### 3.3 上限说明
 
@@ -157,3 +162,17 @@ cargo test -p cob-ssh --test real_ssh_regression -- --ignored --nocapture
 - 压力测试实测（Windows，debug 测试构建，默认规模 16 pane）：
   - 本地：16 个 pane 创建耗时 1.22 s（76.6 ms/pane），偏斜树深度 16，首次 render/park 3.9 s；全部 connected，关闭后 `space.panes` / `pane_docks` 为空
   - SSH（进程内服务器）：16 个 pane 实体创建耗时 375.8 ms（23.5 ms/pane），全部连接耗时 2.03 s（126.9 ms/pane）；关闭并 shutdown 连接池后 `server.active_connections == 0`
+
+### 5.1 SSH 关闭残留复核（2026-12-24 补测）
+
+- `cargo test -p cob-ssh`：lib 20 passed，`ssh_e2e` 28 passed（含新增 `a_refused_sftp_subsystem_closes_its_channel`），其余 opt-in ignored 不变。
+- `cargo test -p cobdeck`：295 passed / 5 failed / 2 ignored；5 个失败仍是上文列出的分支既有用例。
+- 进程内 SSH 压力（debug 测试构建，直接运行测试二进制）：
+  - 16 pane：实体创建 144.5 ms（9.0 ms/pane），全部连接 912.1 ms；关闭全部 tab 后 shell channel 0、总 channel 0，空闲回收 1 条 transport 用时 462.8 ms，`shutdown` 20.8 ms，测试总耗时 1.46 s。
+  - 64 pane：创建 710.0 ms，连接 11.19 s；channel 0，1 条 transport（469.7 ms），`shutdown` 20.2 ms。
+  - 128 pane：创建 1.27 s，连接 33.88 s；channel 0，1 条 transport（521.2 ms），`shutdown` 20.3 ms。
+  - 256 pane：创建 3.27 s，连接 176.95 s；channel 0，1 条 transport（473.0 ms），`shutdown` 20.3 ms。
+- 真实主机（`cobcsh@123.57.46.125`，OpenSSH 8.0 / csh 包装）：
+  - 8 pane：6.57 s 通过，清理后会话/pty 进程与基线一致。
+  - 100 pane（默认）：70.62 s 通过；两轮关闭后远端均为 `sshd` 会话进程 1、`pts` 进程 2，与基线一致。
+  - 256 pane：首次在 15 s 清理窗口内曾见 18 个旧 pty 进程未退出（此时 `sshd` 会话进程已回落到 1）；放宽到 30 s 后 234.74 s 通过，清理后同样会话进程 1、`pts` 进程 2，与基线一致。判断为服务端集中回收滞后而非客户端残留；最终代码改为等待基线稳定并使用 60 s 上限，随后在 100 pane 复测通过。

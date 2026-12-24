@@ -5,6 +5,7 @@
 //! has handed out, so UI tests can assert that panes are created on demand
 //! rather than all at once.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -57,6 +58,8 @@ impl TryCryptoRng for TestRng {}
 struct Counters {
     connections: Arc<AtomicUsize>,
     active_connections: Arc<AtomicUsize>,
+    active_channels: Arc<AtomicUsize>,
+    active_shell_channels: Arc<AtomicUsize>,
     shell_requests: Arc<AtomicUsize>,
     channel_opens: Arc<AtomicUsize>,
     hang_shells: Arc<AtomicBool>,
@@ -76,12 +79,36 @@ impl russh::server::Server for TestServer {
             .fetch_add(1, Ordering::SeqCst);
         TestHandler {
             counters: self.counters.clone(),
+            open_channels: HashMap::new(),
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestChannelKind {
+    Other,
+    Shell,
+}
+
 struct TestHandler {
     counters: Counters,
+    open_channels: HashMap<ChannelId, TestChannelKind>,
+}
+
+impl TestHandler {
+    /// Remove a channel from the open gauge. Both sides may initiate close:
+    /// `channel_close` covers client-initiated closes, while `exec_request`
+    /// closes its channel itself; the map keeps the decrement to exactly one.
+    fn finish_channel(&mut self, channel: ChannelId) {
+        if let Some(kind) = self.open_channels.remove(&channel) {
+            self.counters.active_channels.fetch_sub(1, Ordering::SeqCst);
+            if kind == TestChannelKind::Shell {
+                self.counters
+                    .active_shell_channels
+                    .fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 impl Drop for TestHandler {
@@ -89,6 +116,24 @@ impl Drop for TestHandler {
         self.counters
             .active_connections
             .fetch_sub(1, Ordering::SeqCst);
+        // Connections can drop without a final channel-close callback; keep
+        // the global channel gauges accurate in that case too.
+        let open = self.open_channels.len();
+        if open > 0 {
+            self.counters
+                .active_channels
+                .fetch_sub(open, Ordering::SeqCst);
+        }
+        let shells = self
+            .open_channels
+            .values()
+            .filter(|kind| **kind == TestChannelKind::Shell)
+            .count();
+        if shells > 0 {
+            self.counters
+                .active_shell_channels
+                .fetch_sub(shells, Ordering::SeqCst);
+        }
     }
 }
 
@@ -109,12 +154,24 @@ impl ServerHandler for TestHandler {
 
     async fn channel_open_session(
         &mut self,
-        _channel: Channel<Msg>,
+        channel: Channel<Msg>,
         reply: ChannelOpenHandle,
         _session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
         self.counters.channel_opens.fetch_add(1, Ordering::SeqCst);
+        self.open_channels
+            .insert(channel.id(), TestChannelKind::Other);
+        self.counters.active_channels.fetch_add(1, Ordering::SeqCst);
         reply.accept().await;
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        self.finish_channel(channel);
         Ok(())
     }
 
@@ -139,6 +196,12 @@ impl ServerHandler for TestHandler {
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
         self.counters.shell_requests.fetch_add(1, Ordering::SeqCst);
+        if self.open_channels.get(&channel) == Some(&TestChannelKind::Other) {
+            self.open_channels.insert(channel, TestChannelKind::Shell);
+            self.counters
+                .active_shell_channels
+                .fetch_add(1, Ordering::SeqCst);
+        }
         if self.counters.hang_shells.load(Ordering::SeqCst) {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while self.counters.hang_shells.load(Ordering::SeqCst)
@@ -167,12 +230,26 @@ impl ServerHandler for TestHandler {
             session.exit_status_request(channel, 0)?;
             session.eof(channel)?;
             session.close(channel)?;
+            self.finish_channel(channel);
             return Ok(());
         }
         session.data(channel, b"exec-ok\n".to_vec())?;
         session.exit_status_request(channel, 0)?;
         session.eof(channel)?;
         session.close(channel)?;
+        self.finish_channel(channel);
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        _name: &str,
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        // This server has no SFTP subsystem; answer immediately so clients
+        // fail fast instead of waiting for the subsystem timeout.
+        session.channel_failure(channel)?;
         Ok(())
     }
 
@@ -194,6 +271,10 @@ pub struct TestSshServer {
     pub config: SshConfig,
     pub connections: Arc<AtomicUsize>,
     pub active_connections: Arc<AtomicUsize>,
+    /// Session channels the server has accepted and not yet seen close.
+    pub active_channels: Arc<AtomicUsize>,
+    /// Open session channels that answered a shell request.
+    pub active_shell_channels: Arc<AtomicUsize>,
     pub shell_requests: Arc<AtomicUsize>,
     pub channel_opens: Arc<AtomicUsize>,
     /// While set, shell requests are counted but held unanswered until the
@@ -221,6 +302,8 @@ impl TestSshServer {
         let counters = Counters {
             connections: Arc::new(AtomicUsize::new(0)),
             active_connections: Arc::new(AtomicUsize::new(0)),
+            active_channels: Arc::new(AtomicUsize::new(0)),
+            active_shell_channels: Arc::new(AtomicUsize::new(0)),
             shell_requests: Arc::new(AtomicUsize::new(0)),
             channel_opens: Arc::new(AtomicUsize::new(0)),
             hang_shells: Arc::new(AtomicBool::new(false)),
@@ -266,6 +349,8 @@ impl TestSshServer {
             config,
             connections: counters.connections,
             active_connections: counters.active_connections,
+            active_channels: counters.active_channels,
+            active_shell_channels: counters.active_shell_channels,
             shell_requests: counters.shell_requests,
             channel_opens: counters.channel_opens,
             hang_shells: counters.hang_shells,

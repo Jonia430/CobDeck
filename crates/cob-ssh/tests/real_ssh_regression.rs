@@ -10,12 +10,13 @@
 //!   COBDECK_REAL_SSH_HOST=... \
 //!   COBDECK_REAL_SSH_USER=... \
 //!   COBDECK_REAL_SSH_PASSWORD=... \
-//!   COBDECK_REAL_SSH_PANES=200 \        # optional, default 100
 //!   cargo test -p cob-ssh --test real_ssh_regression -- --ignored --nocapture
+//!
+//! `COBDECK_REAL_SSH_PANES` overrides the shell count (default 100).
 
 use std::time::Duration;
 
-use cob_ssh::{SshAuth, SshConfig, SshSession, connect_session};
+use cob_ssh::{SshAuth, SshConfig, SshControl, SshSession, connect_session};
 
 const WORKSPACES: usize = 4;
 const DEFAULT_PANES: usize = 100;
@@ -101,15 +102,94 @@ async fn wait_until_disconnected(control: &cob_ssh::SshControl, timeout: Duratio
     false
 }
 
+/// Count the remote login sessions and interactive-shell processes owned by
+/// `user`. One steady connection contributes the same counts every time, so
+/// comparing against a baseline detects transports or shells left behind after
+/// the panes and pool are closed.
+async fn remote_process_counts(control: &SshControl, user: &str) -> (usize, usize) {
+    let output = control
+        .exec(
+            "ps -eo user:32=,tty=,args=",
+            Duration::from_secs(10),
+            512 * 1024,
+        )
+        .await
+        .expect("remote process snapshot");
+    assert!(
+        !output.timed_out && !output.rejected && !output.truncated,
+        "remote ps failed: {}",
+        output.stderr_text()
+    );
+    let session_prefix = format!("sshd: {user}@");
+    let mut sessions = 0;
+    let mut pty_processes = 0;
+    for line in output.stdout_text().lines() {
+        let mut fields = line.split_whitespace();
+        let Some(owner) = fields.next() else { continue };
+        let Some(tty) = fields.next() else { continue };
+        if owner != user {
+            continue;
+        }
+        if line.contains(&session_prefix) {
+            sessions += 1;
+        }
+        if tty.starts_with("pts/") {
+            pty_processes += 1;
+        }
+    }
+    (sessions, pty_processes)
+}
+
+async fn steady_remote_process_counts(control: &SshControl, user: &str) -> (usize, usize) {
+    let mut previous = remote_process_counts(control, user).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let next = remote_process_counts(control, user).await;
+        if next == previous {
+            return next;
+        }
+        previous = next;
+    }
+    previous
+}
+
+async fn wait_for_remote_cleanup(
+    control: &SshControl,
+    user: &str,
+    baseline: (usize, usize),
+    timeout: Duration,
+) -> (usize, usize) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let counts = remote_process_counts(control, user).await;
+        if counts == baseline || tokio::time::Instant::now() >= deadline {
+            return counts;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn remote_ps_table(control: &SshControl, user: &str) -> String {
+    let command = format!("ps -eo user:32=,pid=,ppid=,tty=,stat=,lstart=,args= | grep '^{user}'");
+    match control
+        .exec(&command, Duration::from_secs(10), 1024 * 1024)
+        .await
+    {
+        Ok(output) => output.stdout_text(),
+        Err(error) => format!("ps failed: {error:#}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires COBDECK_REAL_SSH_HOST, COBDECK_REAL_SSH_USER and COBDECK_REAL_SSH_PASSWORD"]
-async fn real_server_four_workspaces_with_100_terminals_reconnect() {
+async fn real_server_terminals_reconnect_and_release() {
     let total_panes = std::env::var("COBDECK_REAL_SSH_PANES")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_PANES);
-    tokio::time::timeout(Duration::from_secs(180 + total_panes as u64 * 2), async {
+    tokio::time::timeout(Duration::from_secs(240 + total_panes as u64 * 2), async {
         let host = required_env("COBDECK_REAL_SSH_HOST");
         let user = required_env("COBDECK_REAL_SSH_USER");
         let password = required_env("COBDECK_REAL_SSH_PASSWORD");
@@ -121,7 +201,7 @@ async fn real_server_four_workspaces_with_100_terminals_reconnect() {
         let config = SshConfig {
             host,
             port,
-            user,
+            user: user.clone(),
             auth: SshAuth::Password(password.into()),
             cols: 80,
             rows: 24,
@@ -138,9 +218,14 @@ async fn real_server_four_workspaces_with_100_terminals_reconnect() {
             .await
             .expect("initial real SSH connection");
         let first_control = first.control.clone();
+        let baseline = steady_remote_process_counts(&first_control, &user).await;
+        eprintln!(
+            "real SSH baseline: {} sshd session processes / {} pty processes",
+            baseline.0, baseline.1
+        );
         let original = open_and_verify_panes_eagerly(first, &config, total_panes).await;
         assert_eq!(original.len(), total_panes);
-        eprintln!("real SSH connected: 4 workspaces / {total_panes} terminals");
+        eprintln!("real SSH connected: {WORKSPACES} workspaces / {total_panes} terminals");
 
         first_control.shutdown().await;
         assert!(
@@ -155,14 +240,56 @@ async fn real_server_four_workspaces_with_100_terminals_reconnect() {
             .await
             .expect("real SSH reconnect");
         let reconnected_control = reconnected.control.clone();
+        let after_first = wait_for_remote_cleanup(
+            &reconnected_control,
+            &user,
+            baseline,
+            Duration::from_secs(60),
+        )
+        .await;
+        if after_first != baseline {
+            eprintln!(
+                "remote processes after first round:\n{}",
+                remote_ps_table(&reconnected_control, &user).await
+            );
+        }
+        assert_eq!(
+            after_first, baseline,
+            "closing the first pool left remote sessions or shells behind"
+        );
         let restored = open_and_verify_panes_eagerly(reconnected, &config, total_panes).await;
         assert_eq!(restored.len(), total_panes);
-        eprintln!("real SSH reconnected: 4 workspaces / {total_panes} terminals");
+        eprintln!("real SSH reconnected: {WORKSPACES} workspaces / {total_panes} terminals");
 
         for pane in restored {
             pane.terminal.kill();
         }
         reconnected_control.shutdown().await;
+
+        // A single fresh connection has the same steady-state process
+        // counts as the baseline, so any extra remote session or pty
+        // process is residue from the closed panes.
+        let probe = connect_session(config.clone())
+            .await
+            .expect("real SSH cleanup probe");
+        let after_second =
+            wait_for_remote_cleanup(&probe.control, &user, baseline, Duration::from_secs(60)).await;
+        if after_second != baseline {
+            eprintln!(
+                "remote processes after second round:\n{}",
+                remote_ps_table(&probe.control, &user).await
+            );
+        }
+        assert_eq!(
+            after_second, baseline,
+            "closing the second pool left remote sessions or shells behind"
+        );
+        eprintln!(
+            "real SSH cleanup: sessions={}, pty_processes={} (matches baseline)",
+            after_second.0, after_second.1
+        );
+        probe.terminal.kill();
+        probe.control.shutdown().await;
     })
     .await
     .unwrap_or_else(|_| panic!("real SSH {total_panes}-terminal regression timed out"));

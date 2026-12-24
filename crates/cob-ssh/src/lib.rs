@@ -499,15 +499,15 @@ struct LinkState {
     idle_since: Option<std::time::Instant>,
 }
 
-/// A shell channel that sends CHANNEL_CLOSE if the open future is dropped or
-/// returns early. A plain `russh::Channel` has no `Drop` that tells the server
-/// to release the session, so cancelling a pending pane open would otherwise
-/// leak a server-side session slot on the shared transport.
-struct PendingShellChannel {
+/// A session channel that sends CHANNEL_CLOSE if the open future is dropped
+/// or returns early. A plain `russh::Channel` has no `Drop` that tells the
+/// server to release the session, so a cancelled or failed open would
+/// otherwise leak a server-side session slot on the shared transport.
+struct PendingChannel {
     channel: Option<Channel<russh::client::Msg>>,
 }
 
-impl PendingShellChannel {
+impl PendingChannel {
     fn new(channel: Channel<russh::client::Msg>) -> Self {
         Self {
             channel: Some(channel),
@@ -527,7 +527,7 @@ impl PendingShellChannel {
     }
 }
 
-impl Drop for PendingShellChannel {
+impl Drop for PendingChannel {
     fn drop(&mut self) {
         if let Some(channel) = self.channel.take()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -1478,7 +1478,7 @@ impl SshControl {
             lease,
             link,
         } = self.open_session_at(ChannelKind::Shell, deadline).await?;
-        let mut channel = PendingShellChannel::new(channel);
+        let mut channel = PendingChannel::new(channel);
         request_shell_pty(channel.channel_mut(), config, deadline).await?;
         timeout_at(
             channel_setup_deadline(deadline),
@@ -1968,19 +1968,25 @@ impl SshControl {
             bail!("SSH connection is closed; reconnect required");
         }
         let OpenedSessionChannel {
-            mut channel,
+            channel,
             lease,
             link,
         } = self
             .open_session_at_locked(ChannelKind::Sftp, deadline)
             .await?;
-        timeout_at(deadline, channel.request_subsystem(true, "sftp"))
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out requesting the SFTP subsystem"))?
-            .context("failed to request the SFTP subsystem")?;
+        // Close the channel on any early exit (timeout, refusal, or a failed
+        // handshake) so the server does not keep an unused session slot open.
+        let mut channel = PendingChannel::new(channel);
+        timeout_at(
+            deadline,
+            channel.channel_mut().request_subsystem(true, "sftp"),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out requesting the SFTP subsystem"))?
+        .context("failed to request the SFTP subsystem")?;
         timeout_at(deadline, async {
             loop {
-                match channel.wait().await {
+                match channel.channel_mut().wait().await {
                     Some(ChannelMsg::Success) => return Ok::<(), anyhow::Error>(()),
                     Some(ChannelMsg::Failure) => bail!("server refused the SFTP subsystem"),
                     Some(ChannelMsg::Close) | None => bail!("channel closed during SFTP handshake"),
@@ -1992,10 +1998,13 @@ impl SshControl {
         .map_err(|_| anyhow::anyhow!("timed out waiting for the SFTP subsystem"))??;
         // Bounded by the same deadline: a server that never answers INIT must
         // not block every later `sftp()` call on this connection.
-        let sftp = timeout_at(deadline, SftpSession::new(channel.into_stream()))
-            .await
-            .map_err(|_| anyhow::anyhow!("timed out initializing SFTP"))?
-            .context("failed to initialize SFTP")?;
+        let sftp = timeout_at(
+            deadline,
+            SftpSession::new(channel.into_channel().into_stream()),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out initializing SFTP"))?
+        .context("failed to initialize SFTP")?;
         sftp.set_timeout(30);
         let sftp = Arc::new(sftp);
         if self.inner.closed.load(Ordering::SeqCst) {

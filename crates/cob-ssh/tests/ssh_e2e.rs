@@ -103,6 +103,7 @@ struct EchoServer {
     max_sessions: usize,
     connections: Option<Arc<AtomicUsize>>,
     active_connections: Option<Arc<AtomicUsize>>,
+    active_channels: Option<Arc<AtomicUsize>>,
     peak_channels: Option<Arc<AtomicUsize>>,
     reject_next_resource: Option<Arc<AtomicBool>>,
     reject_auth: Option<Arc<AtomicBool>>,
@@ -126,6 +127,7 @@ impl EchoServer {
             max_sessions: usize::MAX,
             connections: None,
             active_connections: None,
+            active_channels: None,
             peak_channels: None,
             reject_next_resource: None,
             reject_auth: None,
@@ -164,6 +166,7 @@ impl russh::server::Server for EchoServer {
             dynamic_shells: self.dynamic_shells,
             max_sessions: self.max_sessions,
             active_connections: self.active_connections.clone(),
+            active_channels: self.active_channels.clone(),
             peak_channels: self.peak_channels.clone(),
             reject_next_resource: self.reject_next_resource.clone(),
             reject_auth: self.reject_auth.clone(),
@@ -188,6 +191,7 @@ struct EchoHandler {
     dynamic_shells: bool,
     max_sessions: usize,
     active_connections: Option<Arc<AtomicUsize>>,
+    active_channels: Option<Arc<AtomicUsize>>,
     peak_channels: Option<Arc<AtomicUsize>>,
     reject_next_resource: Option<Arc<AtomicBool>>,
     reject_auth: Option<Arc<AtomicBool>>,
@@ -209,6 +213,11 @@ impl Drop for EchoHandler {
     fn drop(&mut self) {
         if let Some(active) = &self.active_connections {
             active.fetch_sub(1, Ordering::SeqCst);
+        }
+        if self.open_channels > 0
+            && let Some(active) = &self.active_channels
+        {
+            active.fetch_sub(self.open_channels, Ordering::SeqCst);
         }
     }
 }
@@ -286,6 +295,9 @@ impl ServerHandler for EchoHandler {
             return Ok(());
         }
         self.open_channels += 1;
+        if let Some(active) = &self.active_channels {
+            active.fetch_add(1, Ordering::SeqCst);
+        }
         if let Some(peak) = &self.peak_channels {
             peak.fetch_max(self.open_channels, Ordering::SeqCst);
         }
@@ -298,7 +310,22 @@ impl ServerHandler for EchoHandler {
         _channel: ChannelId,
         _session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
-        self.open_channels = self.open_channels.saturating_sub(1);
+        if self.open_channels > 0 {
+            self.open_channels -= 1;
+            if let Some(active) = &self.active_channels {
+                active.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        _name: &str,
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_failure(channel)?;
         Ok(())
     }
 
@@ -2032,4 +2059,39 @@ async fn unhealthy_link_fails_existing_shells_and_reaps_transport() {
     );
     shells.push(healthy_shell);
     kill_and_shutdown(&control, shells).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_sftp_subsystem_closes_its_channel() {
+    let active_channels = Arc::new(AtomicUsize::new(0));
+    let server = EchoServer {
+        active_channels: Some(active_channels.clone()),
+        ..EchoServer::new()
+    };
+    let (session, _config, _dir) = spawn_and_connect(server, |_| {}).await;
+    assert_eq!(
+        active_channels.load(Ordering::SeqCst),
+        1,
+        "the initial shell channel must be the only open channel"
+    );
+
+    let error = match session.control.sftp().await {
+        Ok(_) => panic!("the test server refuses SFTP"),
+        Err(error) => error,
+    };
+    assert!(
+        format!("{error:#}").contains("server refused the SFTP subsystem"),
+        "unexpected SFTP error: {error:#}"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while active_channels.load(Ordering::SeqCst) != 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        active_channels.load(Ordering::SeqCst),
+        1,
+        "a refused SFTP subsystem must close its session channel"
+    );
+    session.control.shutdown().await;
 }

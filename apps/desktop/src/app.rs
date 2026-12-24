@@ -17808,7 +17808,14 @@ mod deferred_restore_tests {
     fn ssh_pane_creation_stress(cx: &mut TestAppContext) {
         init_gpui(cx);
         let count = stress_count("COBDECK_STRESS_SSH_PANES", 16);
-        let (mut server, initial) = start_server_and_session();
+        let (mut server, initial) = crate::runtime::runtime().block_on(async {
+            let mut server = TestSshServer::start().await.expect("test SSH server");
+            // Short idle window so the test can observe excess pooled
+            // transports being reaped once every pane shell is closed.
+            server.config.idle_transport_timeout = Duration::from_millis(400);
+            let session = server.connect().await.expect("initial shell");
+            (server, session)
+        });
         let control = initial.control.clone();
         let (app, workspace_id, cx) = open_remote_app(cx, &server, initial, 0);
         let created = Instant::now();
@@ -17857,9 +17864,69 @@ mod deferred_restore_tests {
             assert!(app.spaces[&workspace_id].panes.is_empty());
             assert!(app.pane_docks.is_empty());
         });
+
+        // Closing panes must close their shell channels on the server before
+        // the connection pool itself is shut down. The in-process server
+        // refuses SFTP, so the workspace's failed SFTP request must also
+        // close its channel instead of leaving it open on the shared
+        // transport; no session channel should remain at all.
+        let cleanup_started = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (server.active_shell_channels.load(Ordering::SeqCst) != 0
+            || server.active_channels.load(Ordering::SeqCst) != 0)
+            && Instant::now() < deadline
+        {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!(
+            "ssh pane cleanup before shutdown: active_shell_channels={}, active_channels={}, active_connections={}",
+            server.active_shell_channels.load(Ordering::SeqCst),
+            server.active_channels.load(Ordering::SeqCst),
+            server.active_connections.load(Ordering::SeqCst),
+        );
+        assert_eq!(
+            server.active_shell_channels.load(Ordering::SeqCst),
+            0,
+            "closing SSH panes must close every shell channel"
+        );
+        assert_eq!(
+            server.active_channels.load(Ordering::SeqCst),
+            0,
+            "no session channel may stay open after the panes close"
+        );
+        let shells_closed = cleanup_started.elapsed();
+
+        // The pool keeps one idle transport for later shells and reaps the
+        // rest once they stay channel-free past the idle window.
+        let reap_started = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server.active_connections.load(Ordering::SeqCst) > 1 && Instant::now() < deadline {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            server.active_connections.load(Ordering::SeqCst),
+            1,
+            "idle shell transports must be reaped back to one pooled connection"
+        );
+        assert!(
+            control.is_connected_now(),
+            "the pool must stay connected for later panes"
+        );
+        let transports_reaped = reap_started.elapsed();
+        println!(
+            "ssh pane cleanup: 0 shell channels in {shells_closed:?}, \
+             1 pooled transport in {transports_reaped:?}"
+        );
+
+        let shutdown_started = Instant::now();
         crate::runtime::runtime().block_on(control.shutdown());
         let deadline = Instant::now() + Duration::from_secs(5);
-        while server.active_connections.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+        while (server.active_connections.load(Ordering::SeqCst) != 0
+            || server.active_channels.load(Ordering::SeqCst) != 0)
+            && Instant::now() < deadline
+        {
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -17867,6 +17934,15 @@ mod deferred_restore_tests {
             server.active_connections.load(Ordering::SeqCst),
             0,
             "closing panes and shutting the pool must close every SSH transport"
+        );
+        assert_eq!(
+            server.active_channels.load(Ordering::SeqCst),
+            0,
+            "shutting the pool must leave no open SSH channel behind"
+        );
+        println!(
+            "ssh pane cleanup: pool shutdown in {:?}",
+            shutdown_started.elapsed()
         );
         server.disconnect_all();
     }

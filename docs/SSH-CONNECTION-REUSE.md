@@ -255,7 +255,7 @@ UI：
 测试：
 
 - `crates/cob-ssh/tests/ssh_e2e.rs`：单连接多 shell、超出容量自动扩展 transport、4 个工作区 × 25 个终端按需逐一建立、SSH 服务端整连接断开并在同一端口重启后按 pane 重新建立、anchor 读回、`shutdown` 后拒绝新通道。**前置**：现有 `EchoServer` + `SYNTHETIC_PS`（固定 echo/合成 ps）要改造——按 exec 命令里的 uuid 返回不同 anchor PID、支持多条 shell channel、能被关掉再重启同一端口；真实 `ps` 仍走 opt-in 的 `remote_probe_e2e`。
-- `crates/cob-ssh/tests/real_ssh_regression.rs`：默认忽略的真实主机验收；从 `COBDECK_REAL_SSH_HOST` / `COBDECK_REAL_SSH_USER` / `COBDECK_REAL_SSH_PASSWORD`（可选 `COBDECK_REAL_SSH_PORT`）读取凭据，4 个工作区 × 25 个终端按需逐一建立，关闭连接池后再逐一重建。
+- `crates/cob-ssh/tests/real_ssh_regression.rs`：默认忽略的真实主机验收；从 `COBDECK_REAL_SSH_HOST` / `COBDECK_REAL_SSH_USER` / `COBDECK_REAL_SSH_PASSWORD`（可选 `COBDECK_REAL_SSH_PORT`，shell 数由 `COBDECK_REAL_SSH_PANES` 控制，默认 100）读取凭据，按 4 个工作区标签逐一建立并在关闭连接池后重建；每轮关闭后用新连接检查远端 `sshd: <user>@` 会话进程和 `pts` shell 进程数回到基线，确认无残留。
 - `apps/desktop/src/layout_store.rs`：4 个远程工作区各保存 25 个终端 pane，重载后 100 个 pane 与 cwd 元数据完整保留；主机断开清理只释放 live session，不删除工作区和布局。
 - `crates/cob-agent`：`identify_agent(root=pid)` 的远端快照用例；无 anchor 时 `Unavailable`；旧启发式用例保持。
 - `crates/cob-remote/tests/sftp_e2e.rs`：两个 `RemoteFs` 根共用一个 `SftpSession`；reconnect 后旧 subsystem 被丢弃、新 subsystem 可用。
