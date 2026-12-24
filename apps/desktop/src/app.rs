@@ -3129,6 +3129,30 @@ const SIDEBAR_GROUP_HEADER_HEIGHT: f32 = 32.0;
 /// strip), so it is one pixel taller to end on the same line.
 const TOOL_HEADER_HEIGHT: f32 = TAB_STRIP_HEIGHT + 1.0;
 const GIT_LOG_LIMIT: usize = 15;
+/// Remote `status`/`log` output cap. The local backend reads the whole output,
+/// and a large monorepo can emit tens of thousands of status records; a low
+/// cap here would truncate the channel and fail the panel for no good reason.
+const REMOTE_GIT_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Outcome of the remote commit/push pair, which runs as two separate execs
+/// so cancelling a push never loses track of an already-created commit.
+enum RemoteCommitOutcome {
+    Committed,
+    Pushed,
+    CommitFailed(String),
+    CommitCancelled,
+    PushCancelled,
+    PushFailed(String),
+}
+
+fn remote_exec_failure(output: &cob_ssh::ExecOutput, fallback: String) -> String {
+    let stderr = output.stderr_text();
+    if stderr.trim().is_empty() {
+        fallback
+    } else {
+        stderr.trim().to_string()
+    }
+}
 /// Refresh the session actor's 2s drag-hold timeout well before it expires.
 const PTY_DRAG_HOLD_REFRESH: Duration = Duration::from_millis(500);
 /// Quiet time after a workspace switch before its Git status is reloaded.
@@ -5234,10 +5258,24 @@ struct Space {
     search_options: SearchQueryOptions,
     /// Inverse of the file mutations made in this workspace, newest last.
     undo: Vec<FileUndo>,
-    /// A commit is in flight; the GIT panel disables its buttons.
+    /// A commit or push is in flight; the GIT panel disables its buttons.
     git_committing: bool,
+    /// The in-flight operation is a standalone push rather than a commit.
+    git_pushing: bool,
     /// The last commit failure, kept until the next successful commit.
     git_message_error: Option<SharedString>,
+    /// Cancellation flag for the in-flight remote Git status/log refresh.
+    /// A newer refresh, a workspace/host switch, or a drop supersedes it so
+    /// slow reads never pile up or outlive the workspace.
+    remote_git_cancel: Option<Arc<AtomicBool>>,
+    /// Shared cancellation token for remote Git writes (stage/discard/commit)
+    /// in this workspace. A plain workspace switch leaves writes running; the
+    /// token is set only when the workspace or host is torn down or moved to
+    /// another window, where the old task's result can no longer land.
+    remote_write_cancel: Arc<AtomicBool>,
+    /// Cancellation token for the in-flight remote commit/push or standalone
+    /// push, exposed through the GIT panel's cancel action.
+    remote_commit_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Space {
@@ -5280,7 +5318,11 @@ impl Space {
             search_options: SearchQueryOptions::default(),
             undo: Vec::new(),
             git_committing: false,
+            git_pushing: false,
             git_message_error: None,
+            remote_git_cancel: None,
+            remote_write_cancel: Arc::new(AtomicBool::new(false)),
+            remote_commit_cancel: None,
         })
     }
 
@@ -5323,8 +5365,39 @@ impl Space {
             search_options: SearchQueryOptions::default(),
             undo: Vec::new(),
             git_committing: false,
+            git_pushing: false,
             git_message_error: None,
+            remote_git_cancel: None,
+            remote_write_cancel: Arc::new(AtomicBool::new(false)),
+            remote_commit_cancel: None,
         }
+    }
+
+    /// Cancel only the remote Git status/log read. Used for an ordinary
+    /// workspace switch: reads are safe to abandon, while an in-flight write
+    /// (a long `git add -A` or commit on a huge repository) should finish
+    /// instead of being killed mid-index-update.
+    fn cancel_remote_reads(&mut self) {
+        if let Some(cancel) = self.remote_git_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Cancel all remote Git work owned by this workspace. Called when the
+    /// workspace or host is torn down, moved to another window, or loses its
+    /// active state in a way that cannot deliver the old task's result. A
+    /// fresh write token is installed so the workspace can run new operations
+    /// if it is shown again. `git_committing` is cleared because no pending
+    /// completion will be able to update this workspace after the move.
+    fn cancel_remote_git(&mut self) {
+        self.cancel_remote_reads();
+        self.remote_write_cancel.store(true, Ordering::Relaxed);
+        self.remote_write_cancel = Arc::new(AtomicBool::new(false));
+        if let Some(cancel) = self.remote_commit_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.git_committing = false;
+        self.git_pushing = false;
     }
 
     fn is_remote(&self) -> bool {
@@ -6006,6 +6079,17 @@ mod recent_workspace_tests {
     }
 }
 
+/// Dropping a workspace must release any remote Git exec still running for
+/// it; the closure tasks hold SSH control clones and channel leases.
+impl Drop for Space {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.remote_git_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.remote_write_cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Everything a window remembers for one host that is not the active host.
 /// The active host's copies live in the flat `DeckApp` fields, exactly as in a
 /// single-host window; switching takes this struct out and installs the next
@@ -6141,6 +6225,9 @@ impl DeckApp {
         for slot in self.hosts.values_mut() {
             slot.state.kill_sessions();
         }
+        // Every space is gone; drop every cached Dock so their panels cannot
+        // pin killed terminal/editor entities while the window tears down.
+        self.pane_docks.clear();
     }
 }
 
@@ -6592,7 +6679,10 @@ impl DeckApp {
         self.persist_layouts(cx);
         // Background hosts keep their sessions alive but stop painting; the
         // next `sync_pane_visibility` only sees the host that is installed.
-        for space in self.spaces.values() {
+        for space in self.spaces.values_mut() {
+            // Remote Git status and writes belong to the host being left;
+            // cancel them so no channel stays leased after the switch.
+            space.cancel_remote_git();
             for pane in space.panes.values() {
                 if let Some(terminal) = pane.terminal() {
                     terminal.update(cx, |pane, cx| pane.set_visible(false, cx));
@@ -6606,8 +6696,9 @@ impl DeckApp {
             // check; clear its flag so switching back retries immediately.
             for space in state.spaces.values_mut() {
                 space.backend_connecting = false;
-                // The commit itself continues on the old host; its result is
-                // dropped, so the panel must not stay disabled forever.
+                // Remote Git writes on the outgoing host were cancelled above;
+                // the panel must not stay disabled if switching back races
+                // with the old task's cleanup.
                 space.git_committing = false;
             }
             let error = self.active_host_error.take();
@@ -6879,6 +6970,9 @@ impl DeckApp {
                 self.persist_layouts(cx);
                 self.cancel_search();
                 self.spaces.clear();
+                // The dead host's spaces are discarded; drop their cached
+                // Docks as well so their panels cannot pin killed panes.
+                self.drop_host_pane_docks(&host_id);
                 self.host_generation = self.host_generation.wrapping_add(1);
                 self.git_generation = self.git_generation.wrapping_add(1);
             }
@@ -6915,6 +7009,9 @@ impl DeckApp {
                 .any(|space| !space.layout.tabs.is_empty());
         if previous_dead {
             slot.state.spaces.clear();
+            // Drop the background host's cached Docks before rebuilding its
+            // spaces against the new control.
+            self.drop_host_pane_docks(&host_id);
         }
         slot.state.remote = Some(remote);
         if live {
@@ -7045,6 +7142,10 @@ impl DeckApp {
             slot.connection = HostConnection::Disconnected;
             slot.error = None;
         }
+        // Both the active and background branches cleared this host's spaces;
+        // release every cached Dock keyed under it so their panels cannot pin
+        // the killed terminal/editor entities.
+        self.drop_host_pane_docks(host_id);
         cx.notify();
     }
 
@@ -7230,7 +7331,17 @@ impl DeckApp {
             })
         });
         match created {
-            Ok((handle, _)) => {
+            Ok((handle, moved_app)) => {
+                // The handover succeeded: cancel the remote Git tasks of this
+                // window now. Doing it earlier would abort work even when the
+                // new window could not be created and the host stayed here.
+                moved_app.update(cx, |app, cx| {
+                    for space in app.spaces.values_mut() {
+                        space.cancel_remote_git();
+                    }
+                    app.refresh_tool_panels(cx);
+                    cx.notify();
+                });
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
             }
             Err(error) => {
@@ -8313,6 +8424,11 @@ impl DeckApp {
         self.active_ws = id.to_string();
         if previous_ws != self.active_ws {
             self.cancel_search();
+            if let Some(space) = self.spaces.get_mut(&previous_ws) {
+                // A workspace switch abandons the old status read but lets an
+                // in-flight write finish on the server.
+                space.cancel_remote_reads();
+            }
         }
         // Clicking through workspaces must not fsync `workspaces.json` per
         // click; only the workspace the user settles on is written.
@@ -9384,7 +9500,8 @@ impl DeckApp {
         if was_active {
             self.cancel_search();
         }
-        if let Some(space) = self.spaces.remove(id) {
+        if let Some(mut space) = self.spaces.remove(id) {
+            space.cancel_remote_git();
             for pane in space.panes.values() {
                 if let Some(terminal) = pane.terminal() {
                     terminal.update(cx, |pane, cx| pane.kill(cx));
@@ -9418,7 +9535,8 @@ impl DeckApp {
         if self.active_ws == id {
             self.cancel_search();
         }
-        let space = self.spaces.remove(id)?;
+        let mut space = self.spaces.remove(id)?;
+        space.cancel_remote_git();
         // The destination window builds its own Dock panels. Keeping this
         // window's cached Dock would pin the transferred pane entities.
         self.drop_workspace_pane_docks(&host_id, id);
@@ -9672,10 +9790,16 @@ impl DeckApp {
                 .and_then(|preview_kind| space.reusable_preview_tab_id(preview_kind, cx))
         });
         if let Some(tab_id) = preview_tab_id {
-            if let Some(space) = self.spaces.get_mut(ws_id) {
-                if space.replace_preview_file_pane(&tab_id, &pane_id, &title) {
-                    return true;
-                }
+            let replaced = self
+                .spaces
+                .get_mut(ws_id)
+                .is_some_and(|space| space.replace_preview_file_pane(&tab_id, &pane_id, &title));
+            if replaced {
+                // The preview tab keeps its id while its pane is replaced;
+                // drop the cached Dock that still references the old pane.
+                let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
+                self.drop_pane_dock(&host_id, ws_id, &tab_id);
+                return true;
             }
         }
 
@@ -14168,7 +14292,13 @@ impl DeckApp {
     /// Remote status runs `git -C <root> status --porcelain=v2` over an exec
     /// channel and parses it with the same `cob-git` parser as the local
     /// backend, so both GIT panels show one model.
+    ///
+    /// No fixed timeout is applied: on a very large repository `git status`
+    /// can take minutes, and a short deadline only kills healthy work. A
+    /// newer refresh cancels the one in flight so stale commands do not pile
+    /// up on the server.
     fn refresh_remote_git(&mut self, cx: &mut Context<Self>) {
+        let ws_id = self.active_ws.clone();
         let Some(remote) = self
             .current_space()
             .and_then(Space::backend)
@@ -14181,27 +14311,46 @@ impl DeckApp {
         let control = remote.control().clone();
         self.git_generation = self.git_generation.wrapping_add(1);
         let generation = self.git_generation;
-        let root_for_task = root.clone();
+        let host_generation = self.host_generation;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Some(space) = self.spaces.get_mut(&ws_id)
+            && let Some(previous) = space.remote_git_cancel.replace(cancel_flag.clone())
+        {
+            previous.store(true, Ordering::Relaxed);
+        }
+        let exec_cancel: cob_ssh::ExecCancel =
+            Arc::new(move || cancel_flag.load(Ordering::Relaxed));
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
-            let command = cob_gitcmd::status(&root_for_task).shell(cob_session::posix_quote);
+            let command = cob_gitcmd::env_shell(
+                &cob_gitcmd::status(&root),
+                cob_gitcmd::REMOTE_READ_ENV,
+                cob_session::posix_quote,
+            );
             let output = control
-                .exec(&command, Duration::from_secs(8), 2 * 1024 * 1024)
+                .exec_unbounded(&command, REMOTE_GIT_OUTPUT_LIMIT, Some(exec_cancel.clone()))
                 .await;
             let commits = match &output {
                 Ok(output)
-                    if output.exit_status == Some(0) && !output.rejected && !output.timed_out =>
+                    if output.exit_status == Some(0)
+                        && !output.rejected
+                        && !output.timed_out
+                        && !output.cancelled =>
                 {
-                    let command = cob_gitcmd::log(&root_for_task, GIT_LOG_LIMIT)
-                        .shell(cob_session::posix_quote);
+                    let command = cob_gitcmd::env_shell(
+                        &cob_gitcmd::log(&root, GIT_LOG_LIMIT),
+                        cob_gitcmd::REMOTE_READ_ENV,
+                        cob_session::posix_quote,
+                    );
                     match control
-                        .exec(&command, Duration::from_secs(8), 2 * 1024 * 1024)
+                        .exec_unbounded(&command, REMOTE_GIT_OUTPUT_LIMIT, Some(exec_cancel))
                         .await
                     {
                         Ok(output)
                             if output.exit_status == Some(0)
                                 && !output.rejected
-                                && !output.timed_out =>
+                                && !output.timed_out
+                                && !output.cancelled =>
                         {
                             parse_log(&output.stdout_text())
                         }
@@ -14210,56 +14359,85 @@ impl DeckApp {
                 }
                 _ => Vec::new(),
             };
-            let _ = tx.send((output, commits)).await;
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok((output, commits)) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.git_generation != generation {
-                    return;
-                }
-                let Some(space) = this.current_space_mut() else {
-                    return;
-                };
-                match output {
-                    Ok(output)
-                        if output.exit_status == Some(0)
-                            && !output.rejected
-                            && !output.timed_out =>
-                    {
-                        space.git = GitInfo::from_status(
-                            parse_status(&output.stdout_text(), PathBuf::from(&root)),
+            // Status output can be tens of megabytes on a large monorepo;
+            // copy and parse it on the blocking pool, never on the UI thread
+            // or on an SSH runtime worker.
+            let git = match output {
+                Ok(output)
+                    if output.exit_status == Some(0)
+                        && !output.rejected
+                        && !output.timed_out
+                        && !output.cancelled =>
+                {
+                    let root = PathBuf::from(&root);
+                    match tokio::task::spawn_blocking(move || {
+                        let mut git = GitInfo::from_status(
+                            parse_status(&output.stdout_text(), root),
                             commits,
                         );
                         if !output.stderr.is_empty() {
-                            space.git.error = Some(output.stderr_text().into());
+                            git.error = Some(output.stderr_text().into());
                         }
-                    }
-                    Ok(output) => {
-                        let stderr = output.stderr_text();
-                        if stderr.to_ascii_lowercase().contains("not a git repository") {
-                            space.git = GitInfo::default();
-                        } else {
-                            space.git = GitInfo {
-                                repo: true,
-                                error: Some(if stderr.trim().is_empty() {
-                                    tr("远程 Git 命令失败").into()
-                                } else {
-                                    stderr.into()
-                                }),
-                                ..GitInfo::default()
-                            };
-                        }
-                    }
-                    Err(error) => {
-                        space.git = GitInfo {
+                        git
+                    })
+                    .await
+                    {
+                        Ok(git) => Some(git),
+                        Err(error) => Some(GitInfo {
                             repo: true,
-                            error: Some(format!("{error:#}").into()),
+                            error: Some(
+                                tr_args(
+                                    "远程 Git 状态解析失败：{error}",
+                                    &[("error", error.to_string())],
+                                )
+                                .into(),
+                            ),
                             ..GitInfo::default()
-                        };
+                        }),
                     }
+                }
+                Ok(output) if output.cancelled => None,
+                Ok(output) => {
+                    let stderr = output.stderr_text();
+                    if stderr.to_ascii_lowercase().contains("not a git repository") {
+                        Some(GitInfo::default())
+                    } else {
+                        Some(GitInfo {
+                            repo: true,
+                            error: Some(if stderr.trim().is_empty() {
+                                tr("远程 Git 命令失败").into()
+                            } else {
+                                stderr.into()
+                            }),
+                            ..GitInfo::default()
+                        })
+                    }
+                }
+                Err(error) => Some(GitInfo {
+                    repo: true,
+                    error: Some(format!("{error:#}").into()),
+                    ..GitInfo::default()
+                }),
+            };
+            let _ = tx.send(git).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(git) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.host_generation != host_generation
+                    || this.git_generation != generation
+                    || this.active_ws != ws_id
+                {
+                    return;
+                }
+                let Some(space) = this.spaces.get_mut(&ws_id) else {
+                    return;
+                };
+                space.remote_git_cancel = None;
+                if let Some(git) = git {
+                    space.git = git;
                 }
                 this.refresh_tool_panels(cx);
                 cx.notify();
@@ -14589,16 +14767,17 @@ impl DeckApp {
         build: impl FnOnce(&str) -> Result<Vec<cob_gitcmd::GitCommand>, cob_gitcmd::GitCommandError>,
         cx: &mut Context<Self>,
     ) {
-        let Some(remote) = self
-            .current_space()
-            .and_then(Space::backend)
-            .and_then(Backend::remote)
-            .cloned()
-        else {
-            return;
+        let ws_id = self.active_ws.clone();
+        let (remote, write_cancel) = match self.spaces.get(&ws_id) {
+            Some(space) => match space.backend().and_then(Backend::remote).cloned() {
+                Some(remote) => (remote, space.remote_write_cancel.clone()),
+                None => return,
+            },
+            None => return,
         };
         let root = remote.root().to_string();
         let control = remote.control().clone();
+        let host_generation = self.host_generation;
         let commands = match build(&root) {
             Ok(commands) => commands,
             Err(error) => {
@@ -14609,11 +14788,22 @@ impl DeckApp {
         if commands.is_empty() {
             return;
         }
-        let command = cob_gitcmd::shell_and(&commands, cob_session::posix_quote);
+        let command = cob_gitcmd::env_shell_and(
+            &commands,
+            cob_gitcmd::REMOTE_WRITE_ENV,
+            cob_session::posix_quote,
+        );
+        let exec_cancel: cob_ssh::ExecCancel =
+            Arc::new(move || write_cancel.load(Ordering::Relaxed));
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
+            // Writes must never be killed by a timeout: on a huge repository
+            // `git add -A` can run for minutes, and killing it mid-write could
+            // leave `index.lock` behind. A plain workspace switch lets the
+            // write finish; the token only flips when the workspace or host is
+            // torn down or moved, and pinned env keeps prompts away.
             let output = control
-                .exec(&command, Duration::from_secs(15), 256 * 1024)
+                .exec_unbounded(&command, 256 * 1024, Some(exec_cancel))
                 .await;
             let _ = tx.send(output).await;
         });
@@ -14622,7 +14812,11 @@ impl DeckApp {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if let Ok(output) = output
+                if this.host_generation != host_generation {
+                    return;
+                }
+                if let Ok(output) = &output
+                    && !output.cancelled
                     && (output.exit_status != Some(0) || !output.stderr.is_empty())
                 {
                     let message = output.stderr_text();
@@ -14635,7 +14829,10 @@ impl DeckApp {
                         }
                     );
                 }
-                this.refresh_git(cx);
+                let cancelled = matches!(&output, Ok(output) if output.cancelled);
+                if !cancelled && this.active_ws == ws_id && this.spaces.contains_key(&ws_id) {
+                    this.refresh_git(cx);
+                }
             });
         })
         .detach();
@@ -14664,6 +14861,7 @@ impl DeckApp {
         }
         if let Some(space) = self.spaces.get_mut(&ws) {
             space.git_committing = true;
+            space.git_pushing = false;
             space.git_message_error = None;
         }
         self.refresh_tool_panels(cx);
@@ -14675,42 +14873,75 @@ impl DeckApp {
         }
     }
 
+    /// Cancel the in-flight remote commit/push or standalone push from the
+    /// GIT panel. The task reports back as cancelled and restores the button.
+    pub(crate) fn cancel_commit_git(&mut self, ws: &str, cx: &mut Context<Self>) {
+        if self.active_ws != ws {
+            return;
+        }
+        let Some(space) = self.spaces.get_mut(ws) else {
+            return;
+        };
+        let Some(cancel) = &space.remote_commit_cancel else {
+            return;
+        };
+        cancel.store(true, Ordering::Relaxed);
+        cx.notify();
+    }
+
     fn finish_commit(
         &mut self,
         ws: &str,
         result: Result<(), String>,
         push: bool,
+        submitted: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let active = self.active_ws == ws && self.spaces.contains_key(ws);
         match result {
             Ok(()) => {
-                self.commit_message
-                    .update(cx, |state, cx| state.set_value("", window, cx));
+                // The commit box is shared across workspaces. Never clear a
+                // draft typed for another workspace, or text edited while the
+                // commit was running.
+                if active && self.commit_message.read(cx).value().trim() == submitted {
+                    self.commit_message
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                }
                 if let Some(space) = self.spaces.get_mut(ws) {
                     space.git_committing = false;
+                    space.git_pushing = false;
                     space.git_message_error = None;
+                    space.remote_commit_cancel = None;
                 }
-                window.push_notification(
-                    Notification::info(if push {
-                        tr("已提交并推送")
-                    } else {
-                        tr("已提交")
-                    }),
-                    cx,
-                );
+                if active {
+                    window.push_notification(
+                        Notification::info(if push {
+                            tr("已提交并推送")
+                        } else {
+                            tr("已提交")
+                        }),
+                        cx,
+                    );
+                }
             }
             Err(error) => {
                 if let Some(space) = self.spaces.get_mut(ws) {
                     space.git_committing = false;
+                    space.git_pushing = false;
                     space.git_message_error = Some(error.clone().into());
+                    space.remote_commit_cancel = None;
                 }
-                window.push_notification(Notification::error(error), cx);
+                if active {
+                    window.push_notification(Notification::error(error), cx);
+                }
             }
         }
-        self.refresh_git(cx);
-        self.refresh_tool_panels(cx);
-        cx.notify();
+        if active {
+            self.refresh_git(cx);
+            self.refresh_tool_panels(cx);
+            cx.notify();
+        }
     }
 
     fn commit_local_git(
@@ -14722,9 +14953,10 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let Some(root) = self.spaces.get(&ws).map(|space| space.root.clone()) else {
-            self.finish_commit(&ws, Err(tr("工作区不存在")), push, window, cx);
+            self.finish_commit(&ws, Err(tr("工作区不存在")), push, &message, window, cx);
             return;
         };
+        let submitted = message.clone();
         let host_generation = self.host_generation;
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn_blocking(move || {
@@ -14752,7 +14984,7 @@ impl DeckApp {
                 if this.host_generation != host_generation {
                     return;
                 }
-                this.finish_commit(&ws, result, push, window, cx);
+                this.finish_commit(&ws, result, push, &submitted, window, cx);
             });
         })
         .detach();
@@ -14766,29 +14998,311 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(remote) = self
-            .spaces
-            .get(&ws)
-            .and_then(Space::backend)
-            .and_then(Backend::remote)
-            .cloned()
-        else {
-            self.finish_commit(&ws, Err(tr("远程文件后端尚未就绪")), push, window, cx);
+        let Some((remote, write_cancel)) = self.spaces.get(&ws).and_then(|space| {
+            space
+                .backend()
+                .and_then(Backend::remote)
+                .cloned()
+                .map(|remote| (remote, space.remote_write_cancel.clone()))
+        }) else {
+            self.finish_commit(
+                &ws,
+                Err(tr("远程文件后端尚未就绪")),
+                push,
+                &message,
+                window,
+                cx,
+            );
             return;
         };
         let root = remote.root().to_string();
         let control = remote.control().clone();
+        let submitted = message.clone();
+        let commit_cancel = Arc::new(AtomicBool::new(false));
+        if let Some(space) = self.spaces.get_mut(&ws) {
+            space.remote_commit_cancel = Some(commit_cancel.clone());
+        }
+        // Expose the cancel action in the GIT panel while this commit runs.
+        self.refresh_tool_panels(cx);
+        cx.notify();
         let commit = cob_gitcmd::CommitFlags::default().message(&root, &message);
-        let command = if push {
-            cob_gitcmd::shell_and(&[commit, cob_gitcmd::push(&root)], cob_session::posix_quote)
-        } else {
-            commit.shell(cob_session::posix_quote)
+        let commit_command = cob_gitcmd::env_shell(
+            &commit,
+            cob_gitcmd::REMOTE_WRITE_ENV,
+            cob_session::posix_quote,
+        );
+        let push_command = push.then(|| {
+            cob_gitcmd::env_shell(
+                &cob_gitcmd::push(&root),
+                cob_gitcmd::REMOTE_WRITE_ENV,
+                cob_session::posix_quote,
+            )
+        });
+        let exec_cancel: cob_ssh::ExecCancel = Arc::new(move || {
+            commit_cancel.load(Ordering::Relaxed) || write_cancel.load(Ordering::Relaxed)
+        });
+        let host_generation = self.host_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn(async move {
+            // Commit and push are separate execs: a push failure or cancel
+            // must not look like a failed commit, and an already-created
+            // commit must remain retryable through the standalone push action.
+            // Hooks and a network push can outlast any fixed deadline.
+            let outcome = match control
+                .exec_unbounded(&commit_command, 512 * 1024, Some(exec_cancel.clone()))
+                .await
+            {
+                Ok(output) if output.cancelled => RemoteCommitOutcome::CommitCancelled,
+                Ok(output)
+                    if output.exit_status == Some(0) && !output.rejected && !output.timed_out =>
+                {
+                    match push_command {
+                        None => RemoteCommitOutcome::Committed,
+                        Some(push_command) => match control
+                            .exec_unbounded(&push_command, 512 * 1024, Some(exec_cancel))
+                            .await
+                        {
+                            Ok(output) if output.cancelled => RemoteCommitOutcome::PushCancelled,
+                            Ok(output)
+                                if output.exit_status == Some(0)
+                                    && !output.rejected
+                                    && !output.timed_out =>
+                            {
+                                RemoteCommitOutcome::Pushed
+                            }
+                            Ok(output) => RemoteCommitOutcome::PushFailed(remote_exec_failure(
+                                &output,
+                                tr("远程 Git 推送失败"),
+                            )),
+                            Err(error) => RemoteCommitOutcome::PushFailed(format!("{error:#}")),
+                        },
+                    }
+                }
+                Ok(output) => RemoteCommitOutcome::CommitFailed(remote_exec_failure(
+                    &output,
+                    tr("远程 Git 提交失败"),
+                )),
+                Err(error) => RemoteCommitOutcome::CommitFailed(format!("{error:#}")),
+            };
+            let _ = tx.send(outcome).await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(outcome) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                this.finish_remote_commit(&ws, outcome, &submitted, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_remote_commit(
+        &mut self,
+        ws: &str,
+        outcome: RemoteCommitOutcome,
+        submitted: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.active_ws == ws && self.spaces.contains_key(ws);
+        let clear_draft = active && self.commit_message.read(cx).value().trim() == submitted;
+        let reset = |space: &mut Space| {
+            space.git_committing = false;
+            space.git_pushing = false;
+            space.remote_commit_cancel = None;
         };
+        match outcome {
+            RemoteCommitOutcome::Committed => {
+                self.finish_commit(ws, Ok(()), false, submitted, window, cx);
+            }
+            RemoteCommitOutcome::Pushed => {
+                self.finish_commit(ws, Ok(()), true, submitted, window, cx);
+            }
+            RemoteCommitOutcome::CommitFailed(error) => {
+                self.finish_commit(ws, Err(error), false, submitted, window, cx);
+            }
+            RemoteCommitOutcome::CommitCancelled => {
+                if let Some(space) = self.spaces.get_mut(ws) {
+                    reset(space);
+                    space.git_message_error = None;
+                }
+                if active {
+                    window.push_notification(Notification::info(tr("已取消提交")), cx);
+                    // The commit may have landed before the channel closed;
+                    // refresh so the panel reflects the real repository state.
+                    self.refresh_git(cx);
+                    self.refresh_tool_panels(cx);
+                    cx.notify();
+                }
+            }
+            RemoteCommitOutcome::PushCancelled => {
+                if let Some(space) = self.spaces.get_mut(ws) {
+                    reset(space);
+                    space.git_message_error = None;
+                }
+                if clear_draft {
+                    self.commit_message
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                }
+                if active {
+                    window.push_notification(Notification::info(tr("提交已完成，已取消推送")), cx);
+                    self.refresh_git(cx);
+                    self.refresh_tool_panels(cx);
+                    cx.notify();
+                }
+            }
+            RemoteCommitOutcome::PushFailed(error) => {
+                let message = tr_args("提交已完成，推送失败：{error}", &[("error", error)]);
+                if let Some(space) = self.spaces.get_mut(ws) {
+                    reset(space);
+                    space.git_message_error = Some(message.clone().into());
+                }
+                if clear_draft {
+                    self.commit_message
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                }
+                if active {
+                    window.push_notification(Notification::error(message), cx);
+                    self.refresh_git(cx);
+                    self.refresh_tool_panels(cx);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Push the current branch on its own. This is the recovery path after a
+    /// commit succeeded but its push failed or was cancelled.
+    pub(crate) fn push_git(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ws = self.active_ws.clone();
+        if self
+            .spaces
+            .get(&ws)
+            .is_some_and(|space| space.git_committing)
+        {
+            return;
+        }
+        let Some(space) = self.spaces.get_mut(&ws) else {
+            return;
+        };
+        space.git_committing = true;
+        space.git_pushing = true;
+        space.git_message_error = None;
+        self.refresh_tool_panels(cx);
+        cx.notify();
+        if self.is_remote() {
+            self.push_remote_git(ws, window, cx);
+        } else {
+            self.push_local_git(ws, window, cx);
+        }
+    }
+
+    fn finish_push(
+        &mut self,
+        ws: &str,
+        result: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.active_ws == ws && self.spaces.contains_key(ws);
+        match result {
+            Ok(()) => {
+                if let Some(space) = self.spaces.get_mut(ws) {
+                    space.git_committing = false;
+                    space.git_pushing = false;
+                    space.git_message_error = None;
+                    space.remote_commit_cancel = None;
+                }
+                if active {
+                    window.push_notification(Notification::info(tr("已推送")), cx);
+                }
+            }
+            Err(error) => {
+                if let Some(space) = self.spaces.get_mut(ws) {
+                    space.git_committing = false;
+                    space.git_pushing = false;
+                    space.git_message_error = Some(error.clone().into());
+                    space.remote_commit_cancel = None;
+                }
+                if active {
+                    window.push_notification(
+                        Notification::error(tr_args("推送失败：{error}", &[("error", error)])),
+                        cx,
+                    );
+                }
+            }
+        }
+        if active {
+            self.refresh_git(cx);
+            self.refresh_tool_panels(cx);
+            cx.notify();
+        }
+    }
+
+    fn push_local_git(&mut self, ws: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.spaces.get(&ws).map(|space| space.root.clone()) else {
+            self.finish_push(&ws, Err(tr("工作区不存在")), window, cx);
+            return;
+        };
+        let host_generation = self.host_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        crate::runtime::runtime().spawn_blocking(move || {
+            let result = GitRepo::new(&root)
+                .and_then(|repo| repo.push())
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            let _ = tx.send_blocking(result);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.host_generation != host_generation {
+                    return;
+                }
+                this.finish_push(&ws, result, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn push_remote_git(&mut self, ws: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((remote, write_cancel)) = self.spaces.get(&ws).and_then(|space| {
+            space
+                .backend()
+                .and_then(Backend::remote)
+                .cloned()
+                .map(|remote| (remote, space.remote_write_cancel.clone()))
+        }) else {
+            self.finish_push(&ws, Err(tr("远程文件后端尚未就绪")), window, cx);
+            return;
+        };
+        let root = remote.root().to_string();
+        let control = remote.control().clone();
+        let commit_cancel = Arc::new(AtomicBool::new(false));
+        if let Some(space) = self.spaces.get_mut(&ws) {
+            space.remote_commit_cancel = Some(commit_cancel.clone());
+        }
+        self.refresh_tool_panels(cx);
+        cx.notify();
+        let command = cob_gitcmd::env_shell(
+            &cob_gitcmd::push(&root),
+            cob_gitcmd::REMOTE_WRITE_ENV,
+            cob_session::posix_quote,
+        );
+        let exec_cancel: cob_ssh::ExecCancel = Arc::new(move || {
+            commit_cancel.load(Ordering::Relaxed) || write_cancel.load(Ordering::Relaxed)
+        });
         let host_generation = self.host_generation;
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
             let output = control
-                .exec(&command, Duration::from_secs(30), 512 * 1024)
+                .exec_unbounded(&command, 512 * 1024, Some(exec_cancel))
                 .await;
             let _ = tx.send(output).await;
         });
@@ -14796,27 +15310,37 @@ impl DeckApp {
             let Ok(output) = rx.recv().await else {
                 return;
             };
+            let cancelled = matches!(&output, Ok(output) if output.cancelled);
             let result = match output {
                 Ok(output)
-                    if output.exit_status == Some(0) && !output.rejected && !output.timed_out =>
+                    if output.exit_status == Some(0)
+                        && !output.rejected
+                        && !output.timed_out
+                        && !output.cancelled =>
                 {
                     Ok(())
                 }
-                Ok(output) => {
-                    let stderr = output.stderr_text();
-                    Err(if stderr.trim().is_empty() {
-                        tr("远程 Git 提交失败").to_string()
-                    } else {
-                        stderr.trim().to_string()
-                    })
-                }
+                Ok(output) => Err(remote_exec_failure(&output, tr("远程 Git 推送失败"))),
                 Err(error) => Err(format!("{error:#}")),
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.host_generation != host_generation {
                     return;
                 }
-                this.finish_commit(&ws, result, push, window, cx);
+                if cancelled {
+                    if let Some(space) = this.spaces.get_mut(&ws) {
+                        space.git_committing = false;
+                        space.git_pushing = false;
+                        space.remote_commit_cancel = None;
+                    }
+                    if this.active_ws == ws && this.spaces.contains_key(&ws) {
+                        window.push_notification(Notification::info(tr("已取消推送")), cx);
+                        this.refresh_tool_panels(cx);
+                        cx.notify();
+                    }
+                    return;
+                }
+                this.finish_push(&ws, result, window, cx);
             });
         })
         .detach();
@@ -17421,9 +17945,11 @@ fn take_deferred_remote_terminal(
 #[cfg(test)]
 mod deferred_restore_tests {
     use super::{
-        DeckApp, HashMap, HostConnection, HostIdentity, HostSlot, HostState, Layout, PaneItem,
-        PaneRecord, PersistedPaneKind, RemoteWindow, SshAuthChoice, TabLayout,
-        deferred_remote_title, should_defer_remote_terminal, take_deferred_remote_terminal,
+        DeckApp, HashMap, HostConnection, HostIdentity, HostSlot, HostState, Layout,
+        PaneDockContent, PaneDockLab, PaneDockSeed, PaneDockSnapshot, PaneItem, PaneRecord,
+        PersistedPaneKind, RemoteWindow, SharedString, SshAuthChoice, TabLayout,
+        deferred_remote_title, pane_dock_key, should_defer_remote_terminal,
+        take_deferred_remote_terminal,
     };
     use crate::layout_store::{LayoutStore, WorkspaceLayout};
     use crate::prefs::{self, Prefs};
@@ -17741,6 +18267,223 @@ mod deferred_restore_tests {
             .iter()
             .map(|tab| tab.id.clone())
             .collect()
+    }
+
+    fn install_host_dock(
+        app: &Entity<DeckApp>,
+        cx: &mut gpui_kit::VisualTestContext,
+        host_id: &str,
+        workspace_id: &str,
+        tab_id: &str,
+        active_pane: &str,
+    ) -> String {
+        let key = pane_dock_key(host_id, workspace_id, tab_id);
+        let dock_key = key.clone();
+        let dock_tab = tab_id.to_string();
+        let active_pane = active_pane.to_string();
+        let dock_workspace = workspace_id.to_string();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let snapshot = {
+                    let space = app.spaces.get(&dock_workspace).expect("workspace");
+                    let tab = space.layout.tab(&dock_tab).expect("tab");
+                    let seeds = tab
+                        .leaves()
+                        .into_iter()
+                        .map(|pane_id| {
+                            let label = SharedString::from(pane_id.to_string());
+                            PaneDockSeed::new(
+                                pane_id.to_string(),
+                                label.clone(),
+                                PaneDockContent::Missing(label),
+                            )
+                        })
+                        .collect();
+                    PaneDockSnapshot {
+                        root: tab.root.clone(),
+                        active: Some(active_pane),
+                        zoomed: None,
+                        seeds,
+                    }
+                };
+                let owner = cx.entity().downgrade();
+                let dock = cx.new(|cx| {
+                    PaneDockLab::new(
+                        owner,
+                        dock_key.clone().into(),
+                        dock_tab.clone(),
+                        snapshot,
+                        window,
+                        cx,
+                    )
+                });
+                app.pane_docks.insert(dock_key.clone(), dock);
+            });
+        });
+        key
+    }
+
+    #[gpui_kit::test]
+    fn disconnecting_a_host_releases_its_cached_pane_docks(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let (mut server, initial) = start_server_and_session();
+        let (app, workspace_id, cx) = open_remote_app(cx, &server, initial, 1);
+        let host_id = HostIdentity::new(
+            server.config.user.clone(),
+            server.config.host.clone(),
+            server.config.port,
+        )
+        .id();
+        let key = install_host_dock(&app, cx, &host_id, &workspace_id, "t0", "p0");
+
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.disconnect_host(&host_id, window, cx);
+                assert!(!app.remote_connected());
+                assert!(app.spaces.is_empty());
+                assert!(
+                    !app.pane_docks.contains_key(&key),
+                    "disconnecting a host must drop its cached Docks"
+                );
+                assert!(app.pane_docks.is_empty());
+            });
+        });
+        server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    fn rejoining_a_dead_host_releases_its_cached_pane_docks(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let (mut server, initial) = start_server_and_session();
+        let (app, workspace_id, cx) = open_remote_app(cx, &server, initial, 1);
+        let host_id = HostIdentity::new(
+            server.config.user.clone(),
+            server.config.host.clone(),
+            server.config.port,
+        )
+        .id();
+        let control = cx.update(|_, cx| {
+            app.read(cx)
+                .remote
+                .as_ref()
+                .expect("remote window")
+                .control
+                .clone()
+        });
+        let key = install_host_dock(&app, cx, &host_id, &workspace_id, "t0", "p0");
+
+        server.disconnect_all();
+        wait_until_down(&control);
+        let port = server.config.port;
+        let mut server = restart_server(server);
+        assert_eq!(server.config.port, port);
+        let session = crate::runtime::runtime()
+            .block_on(server.connect())
+            .expect("new shell");
+        let start = crate::remote::RemoteStart {
+            session,
+            config: server.config.clone(),
+            home: "/srv/work".to_string(),
+        };
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.join_host(start, window, cx).expect("rejoin host");
+                assert!(
+                    !app.pane_docks.contains_key(&key),
+                    "rebuilding a dead host's spaces must drop its cached Docks"
+                );
+                assert!(app.pane_docks.is_empty());
+            });
+        });
+        server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    fn a_server_limit_error_explains_itself_and_retry_works_after_closing_a_pane(
+        cx: &mut TestAppContext,
+    ) {
+        init_gpui(cx);
+        let (mut server, initial) = start_server_and_session();
+        server.max_shell_channels.store(1, Ordering::SeqCst);
+        let (app, workspace_id, cx) = open_remote_app(cx, &server, initial, 0);
+
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.split_active(super::SplitDirection::Row, false, window, cx);
+            });
+        });
+        let (panes, connected, failed) =
+            wait_for_remote_panes_settled(cx, &app, &workspace_id, 2, Duration::from_secs(10));
+        assert_eq!(panes, 2);
+        assert_eq!(connected, 1);
+        assert_eq!(failed, 1, "the second pane must fail at the server limit");
+
+        let (connected_id, (failed_id, message)) = cx.update(|_, cx| {
+            let app = app.read(cx);
+            let mut connected_id = None;
+            let mut failed_pane = None;
+            for (id, item) in &app.spaces[&workspace_id].panes {
+                let Some(terminal) = item.terminal() else {
+                    continue;
+                };
+                let pane = terminal.read(cx);
+                if pane.is_connected() {
+                    connected_id = Some(id.clone());
+                } else if let Some(error) = pane.connect_error_message() {
+                    failed_pane = Some((id.clone(), error.to_string()));
+                }
+            }
+            (
+                connected_id.expect("one connected pane"),
+                failed_pane.expect("one failed pane"),
+            )
+        });
+        assert!(
+            message.contains("SSH 服务端限制"),
+            "unexpected error message: {message}"
+        );
+        assert!(
+            message.contains("关闭不再使用的终端后重试"),
+            "unexpected error message: {message}"
+        );
+
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.close_pane_now(&connected_id, window, cx);
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while server.active_shell_channels.load(Ordering::SeqCst) != 0 && Instant::now() < deadline
+        {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            server.active_shell_channels.load(Ordering::SeqCst),
+            0,
+            "closing the old pane must release the server shell slot"
+        );
+
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let pane = app
+                    .current_space()
+                    .and_then(|space| space.panes.get(&failed_id))
+                    .and_then(PaneItem::terminal)
+                    .cloned()
+                    .expect("failed terminal pane");
+                pane.update(cx, |pane, cx| pane.restart_from_ui(window, cx));
+            });
+        });
+        let (panes, connected, failed) =
+            wait_for_remote_panes_settled(cx, &app, &workspace_id, 1, Duration::from_secs(10));
+        assert_eq!(
+            (panes, connected, failed),
+            (1, 1, 0),
+            "retry must connect once the old pane freed the server slot"
+        );
+        assert_eq!(server.active_shell_channels.load(Ordering::SeqCst), 1);
+        server.disconnect_all();
     }
 
     #[gpui_kit::test]
@@ -19126,9 +19869,11 @@ impl Overlay {
 mod session_pane_zoom_tests {
     use super::{
         DeckApp, Layout, LayoutStore, PaneDockContent, PaneDockLab, PaneDockSeed, PaneDockSnapshot,
-        PaneNode, Prefs, SharedString, Space, SplitDirection, TabDrag, TabLayout,
+        PaneKindTag, PaneNode, Prefs, SharedString, Space, SplitDirection, TabDrag, TabLayout,
         TabLayoutDropPreview, WorkspaceSet, pane_dock_key, prefs,
     };
+    use crate::backend::FsReply;
+    use crate::editor::EditorPane;
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
     use std::{cell::RefCell, rc::Rc};
     use tempfile::TempDir;
@@ -19452,6 +20197,66 @@ mod session_pane_zoom_tests {
                 !app.pane_docks.contains_key(&key),
                 "the surviving source tab must not keep a stale Dock for the moved pane"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn replacing_a_preview_file_pane_releases_its_cached_dock(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_id = shell.workspace_a.clone();
+        let root = shell
+            .cx
+            .update(|_, cx| shell.app.read(cx).spaces[&workspace_id].root.clone());
+        std::fs::write(root.join("one.rs"), "fn one() {}\n").expect("write one.rs");
+        std::fs::write(root.join("two.rs"), "fn two() {}\n").expect("write two.rs");
+
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("preview", "Preview", "old"));
+        set_layout(&mut shell, &workspace_id, layout.clone());
+        let key = install_dock(
+            &mut shell,
+            &workspace_id,
+            "preview",
+            snapshot_for(&layout, "preview", "old"),
+        );
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                {
+                    let space = app.spaces.get_mut(&workspace_id).expect("workspace a");
+                    let backend = space.backend.clone().expect("local backend");
+                    let FsReply::Ready(Ok(content)) = backend.read_file("one.rs") else {
+                        panic!("local read of one.rs");
+                    };
+                    let editor =
+                        cx.new(|cx| EditorPane::new(window, cx, &content, backend.clone()));
+                    DeckApp::install_editor(space, "old".to_string(), editor, window, cx);
+                    space.preview_file_tab_id = Some("preview".to_string());
+                    let FsReply::Ready(Ok(content)) = backend.read_file("two.rs") else {
+                        panic!("local read of two.rs");
+                    };
+                    let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
+                    DeckApp::install_editor(space, "new".to_string(), editor, window, cx);
+                }
+                assert!(app.place_file_tab(
+                    &workspace_id,
+                    "two.rs".to_string(),
+                    "new".to_string(),
+                    PaneKindTag::Editor,
+                    cx,
+                ));
+                assert!(
+                    !app.pane_docks.contains_key(&key),
+                    "replacing the preview pane must drop its cached Dock"
+                );
+            });
+        });
+
+        shell.cx.update(|_, cx| {
+            let space = &shell.app.read(cx).spaces[&workspace_id];
+            let tab = space.layout.tab("preview").expect("preview tab");
+            assert_eq!(tab.leaves(), vec!["new"]);
+            assert!(!space.panes.contains_key("old"));
         });
     }
 
@@ -22488,6 +23293,8 @@ impl DeckApp {
             error: space.git.error.clone(),
             message: self.commit_message.clone(),
             committing: space.git_committing,
+            pushing: space.git_pushing,
+            can_cancel_commit: space.remote_commit_cancel.is_some(),
             message_error: space.git_message_error.clone(),
         };
         for (panel, kind) in

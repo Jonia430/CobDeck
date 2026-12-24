@@ -60,6 +60,8 @@ struct Counters {
     active_connections: Arc<AtomicUsize>,
     active_channels: Arc<AtomicUsize>,
     active_shell_channels: Arc<AtomicUsize>,
+    /// Maximum concurrent shell channels; zero means unlimited.
+    max_shell_channels: Arc<AtomicUsize>,
     shell_requests: Arc<AtomicUsize>,
     channel_opens: Arc<AtomicUsize>,
     hang_shells: Arc<AtomicBool>,
@@ -159,6 +161,15 @@ impl ServerHandler for TestHandler {
         _session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
         self.counters.channel_opens.fetch_add(1, Ordering::SeqCst);
+        let max_shells = self.counters.max_shell_channels.load(Ordering::SeqCst);
+        if max_shells > 0
+            && self.counters.active_shell_channels.load(Ordering::SeqCst) >= max_shells
+        {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
         self.open_channels
             .insert(channel.id(), TestChannelKind::Other);
         self.counters.active_channels.fetch_add(1, Ordering::SeqCst);
@@ -275,6 +286,9 @@ pub struct TestSshServer {
     pub active_channels: Arc<AtomicUsize>,
     /// Open session channels that answered a shell request.
     pub active_shell_channels: Arc<AtomicUsize>,
+    /// Maximum concurrent shell channels; zero means unlimited. Additional
+    /// channel opens are refused with `AdministrativelyProhibited`.
+    pub max_shell_channels: Arc<AtomicUsize>,
     pub shell_requests: Arc<AtomicUsize>,
     pub channel_opens: Arc<AtomicUsize>,
     /// While set, shell requests are counted but held unanswered until the
@@ -304,6 +318,7 @@ impl TestSshServer {
             active_connections: Arc::new(AtomicUsize::new(0)),
             active_channels: Arc::new(AtomicUsize::new(0)),
             active_shell_channels: Arc::new(AtomicUsize::new(0)),
+            max_shell_channels: Arc::new(AtomicUsize::new(0)),
             shell_requests: Arc::new(AtomicUsize::new(0)),
             channel_opens: Arc::new(AtomicUsize::new(0)),
             hang_shells: Arc::new(AtomicBool::new(false)),
@@ -351,6 +366,7 @@ impl TestSshServer {
             active_connections: counters.active_connections,
             active_channels: counters.active_channels,
             active_shell_channels: counters.active_shell_channels,
+            max_shell_channels: counters.max_shell_channels,
             shell_requests: counters.shell_requests,
             channel_opens: counters.channel_opens,
             hang_shells: counters.hang_shells,

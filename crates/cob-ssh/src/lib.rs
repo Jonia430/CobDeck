@@ -84,8 +84,59 @@ pub const DEFAULT_MAX_TRANSPORTS: usize = 512;
 pub const DEFAULT_IDLE_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTH_BACKOFF_BASE: Duration = Duration::from_millis(500);
 const AUTH_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Retry a server-side ResourceShortage only briefly before reporting a
+/// server limit; a saturated sshd would otherwise keep a pane spinning until
+/// the 60 s shell-open deadline.
+const SERVER_RESOURCE_RETRY_WINDOW: Duration = Duration::from_secs(2);
 /// Bound transport teardown so the idle reaper cannot hang on a half-open link.
 const LINK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The SSH server refused or stopped accepting a new SSH session channel or
+/// connection because of a server-side limit (process, pty, login, or
+/// `MaxStartups` pressure). This is distinct from the local `max_transports`
+/// pool cap.
+#[derive(Debug, Clone)]
+pub struct ServerLimitError {
+    detail: String,
+}
+
+impl ServerLimitError {
+    fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+        }
+    }
+
+    /// Short explanation suitable for a localized error line.
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl fmt::Display for ServerLimitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SSH server limit: {}", self.detail)
+    }
+}
+
+impl std::error::Error for ServerLimitError {}
+
+/// Return the server-limit cause in an error chain, if any.
+pub fn server_limit_error(error: &anyhow::Error) -> Option<&ServerLimitError> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ServerLimitError>())
+}
+
+fn server_limit(detail: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ServerLimitError::new(detail))
+}
+
+fn is_channel_open_timeout(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string().contains("timed out opening SSH channel"))
+}
 
 /// Aggregate health of a pooled SSH control connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -965,6 +1016,7 @@ impl SshControl {
         kind: ChannelKind,
         deadline: Instant,
     ) -> anyhow::Result<OpenedSessionChannel> {
+        let mut shortage_deadline: Option<Instant> = None;
         loop {
             if self.inner.closed.load(Ordering::SeqCst) {
                 bail!("SSH connection is closed; reconnect required");
@@ -1063,6 +1115,13 @@ impl SshControl {
                             == Some(ChannelRejection::ResourceShortage)
                             && Instant::now() < deadline =>
                     {
+                        let limit_deadline = *shortage_deadline
+                            .get_or_insert_with(|| Instant::now() + SERVER_RESOURCE_RETRY_WINDOW);
+                        if Instant::now() >= limit_deadline {
+                            return Err(server_limit(
+                                "server ran out of resources for a new SSH session channel (process, pty, or memory limit)",
+                            ));
+                        }
                         sleep(TRANSIENT_CHANNEL_RETRY_DELAY).await;
                         continue;
                     }
@@ -1073,8 +1132,12 @@ impl SshControl {
                 return Err(error);
             }
             if saw_resource_shortage {
-                if Instant::now() >= deadline {
-                    bail!("server temporarily ran out of resources for an SSH channel");
+                let limit_deadline = *shortage_deadline
+                    .get_or_insert_with(|| Instant::now() + SERVER_RESOURCE_RETRY_WINDOW);
+                if Instant::now() >= deadline || Instant::now() >= limit_deadline {
+                    return Err(server_limit(
+                        "server ran out of resources for new SSH session channels (process, pty, or memory limit)",
+                    ));
                 }
                 sleep(TRANSIENT_CHANNEL_RETRY_DELAY).await;
                 continue;
@@ -1114,6 +1177,10 @@ impl SshControl {
         deadline: Instant,
     ) -> anyhow::Result<OpenedSessionChannel> {
         let kind = ChannelKind::Shell;
+        // A closed pane leaves an idle single-use shell transport behind.
+        // Reclaim those before growing so a server at its connection/login
+        // limit can accept the replacement without waiting for the idle sweep.
+        reap_idle_shell_transports(&self.inner).await;
         loop {
             if self.inner.closed.load(Ordering::SeqCst) {
                 bail!("SSH connection is closed; reconnect required");
@@ -1358,7 +1425,19 @@ impl SshControl {
             Err(error) => {
                 drop(lease);
                 link.shutdown().await;
-                return Err(error);
+                let detail = match channel_rejection(&error) {
+                    Some(ChannelRejection::SessionLimit) => {
+                        "server refused a new SSH session channel (session, process, or login limit reached)"
+                    }
+                    Some(ChannelRejection::ResourceShortage) => {
+                        "server ran out of resources for a new SSH session channel (process, pty, or memory limit)"
+                    }
+                    None if is_channel_open_timeout(&error) => {
+                        "server did not answer a new SSH session channel in time (possible connection, process, or login limit)"
+                    }
+                    None => return Err(error),
+                };
+                return Err(server_limit(detail));
             }
         };
         if self.inner.closed.load(Ordering::SeqCst) {
@@ -1516,7 +1595,38 @@ impl SshControl {
         max_output: usize,
         cancel: Option<ExecCancel>,
     ) -> anyhow::Result<ExecOutput> {
-        let deadline = Instant::now() + timeout;
+        self.exec_inner(command, Some(timeout), max_output, cancel)
+            .await
+    }
+
+    /// Execute a one-shot remote command without an overall deadline.
+    ///
+    /// Channel setup stays bounded, and the command stops when the transport
+    /// fails or the `cancel` probe returns true. Use this for work whose
+    /// runtime scales with the repository, such as Git commands on very large
+    /// repositories: there is no fixed timeout that can kill a healthy
+    /// command, while the caller can still abandon it when it is superseded.
+    pub async fn exec_unbounded(
+        &self,
+        command: &str,
+        max_output: usize,
+        cancel: Option<ExecCancel>,
+    ) -> anyhow::Result<ExecOutput> {
+        self.exec_inner(command, None, max_output, cancel).await
+    }
+
+    async fn exec_inner(
+        &self,
+        command: &str,
+        timeout: Option<Duration>,
+        max_output: usize,
+        cancel: Option<ExecCancel>,
+    ) -> anyhow::Result<ExecOutput> {
+        let setup_deadline = match timeout {
+            Some(timeout) => Instant::now() + timeout,
+            None => Instant::now() + CHANNEL_SETUP_TIMEOUT,
+        };
+        let run_deadline = timeout.map(|_| setup_deadline);
         let opened = tokio::select! {
             biased;
             _ = wait_cancelled(cancel.as_ref()) => {
@@ -1525,10 +1635,26 @@ impl SshControl {
                     ..ExecOutput::default()
                 });
             }
-            opened = self.open_session_at(ChannelKind::Control, deadline) => opened?,
+            opened = self.open_session_at(ChannelKind::Control, setup_deadline) => opened?,
         };
         let OpenedSessionChannel { channel, lease, .. } = opened;
-        Self::run_exec(channel, lease, command, deadline, max_output, cancel).await
+        // An unbounded command gets a fresh setup budget for the exec request
+        // itself; otherwise a slow channel open would leave the healthy
+        // command with almost no time to send its request.
+        let request_deadline = match timeout {
+            Some(_) => setup_deadline,
+            None => Instant::now() + CHANNEL_SETUP_TIMEOUT,
+        };
+        Self::run_exec(
+            channel,
+            lease,
+            command,
+            request_deadline,
+            run_deadline,
+            max_output,
+            cancel,
+        )
+        .await
     }
 
     /// Run a no-PTY exec probe on a specific transport. An anchorless
@@ -1556,8 +1682,16 @@ impl SshControl {
             };
             match link.open_channel(deadline).await {
                 Ok(channel) => {
-                    return Self::run_exec(channel, lease, command, deadline, max_output, None)
-                        .await;
+                    return Self::run_exec(
+                        channel,
+                        lease,
+                        command,
+                        deadline,
+                        Some(deadline),
+                        max_output,
+                        None,
+                    )
+                    .await;
                 }
                 Err(error) => {
                     drop(lease);
@@ -1580,7 +1714,8 @@ impl SshControl {
         mut channel: Channel<russh::client::Msg>,
         mut lease: ChannelLease,
         command: &str,
-        deadline: Instant,
+        request_deadline: Instant,
+        run_deadline: Option<Instant>,
         max_output: usize,
         cancel: Option<ExecCancel>,
     ) -> anyhow::Result<ExecOutput> {
@@ -1588,7 +1723,7 @@ impl SshControl {
         // the idle reaper never closes a transport with a live exec on it.
         // Bound the exec request itself. A server that never answers it used
         // to leave callers (agent probes, split-cwd probes) waiting forever.
-        let request = timeout_at(deadline, channel.exec(true, command));
+        let request = timeout_at(request_deadline, channel.exec(true, command));
         tokio::select! {
             biased;
             _ = wait_link_failed(&mut lease.link_failed) => {
@@ -1610,7 +1745,12 @@ impl SshControl {
         }
         let mut output = ExecOutput::default();
         let mut link_failed = false;
-        let deadline = tokio::time::sleep_until(deadline);
+        let deadline = async move {
+            match run_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::pin!(deadline);
         loop {
             tokio::select! {
@@ -2048,6 +2188,49 @@ impl SshControl {
         for link in links {
             let _ = timeout(LINK_SHUTDOWN_TIMEOUT, link.shutdown()).await;
         }
+    }
+}
+
+/// Close idle transports that already consumed their single-use shell slot.
+/// Opening a new shell after the user closed an old pane calls this first so
+/// a server at its connection/login limit can accept the replacement promptly
+/// instead of waiting for the periodic idle sweep. Retiring the last idle
+/// shell transport as well lets a server limited to a single login accept the
+/// replacement; if the replacement connection then fails, the pool reports
+/// `Down` and the normal host reconnect path recovers it.
+async fn reap_idle_shell_transports(inner: &Arc<ControlInner>) {
+    if inner.closed.load(Ordering::SeqCst) {
+        return;
+    }
+    let mut retire = Vec::new();
+    {
+        let mut pool = inner
+            .pool
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut keep = Vec::with_capacity(pool.links.len());
+        for link in pool.links.drain(..) {
+            let is_candidate = link.shell_used.load(Ordering::SeqCst)
+                && link.budget.total.available_permits() == TOTAL_CHANNEL_BUDGET;
+            if is_candidate {
+                let mut state = link
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !state.retiring && !link.is_unhealthy() && link.is_alive_now() {
+                    state.retiring = true;
+                    drop(state);
+                    retire.push(link);
+                    continue;
+                }
+            }
+            keep.push(link);
+        }
+        pool.links = keep;
+    }
+    for link in retire {
+        log::debug!("retiring an idle single-use shell transport before opening a new shell");
+        let _ = timeout(LINK_SHUTDOWN_TIMEOUT, link.shutdown()).await;
     }
 }
 

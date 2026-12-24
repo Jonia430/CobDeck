@@ -544,12 +544,21 @@ impl TerminalPane {
         let session = match result {
             Ok(Ok(session)) => session,
             Ok(Err(error)) => {
+                let server_limit =
+                    cob_ssh::server_limit_error(&error).map(|limit| limit.detail().to_string());
                 let error = format!("{error:#}");
                 log::warn!(
                     "1.0 SSH pane {} {label}: reconnect failed: {error}",
                     self.pane_id
                 );
-                self.connect_error = Some(tr_args("连接失败：{error}", &[("error", error)]).into());
+                self.connect_error = Some(match server_limit {
+                    Some(detail) => tr_args(
+                        "SSH 服务端限制：{detail}。关闭不再使用的终端后重试。",
+                        &[("detail", detail)],
+                    )
+                    .into(),
+                    None => tr_args("连接失败：{error}", &[("error", error)]).into(),
+                });
                 self.focus_on_ready = false;
                 cx.notify();
                 cx.emit(PaneEvent::Changed);

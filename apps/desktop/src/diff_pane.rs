@@ -12,13 +12,15 @@
 //! deliberately not reproduced here (see `docs/1.0-REFACTOR.md`, P5). If the
 //! native component is not enough, those actions can be added back later.
 
-use std::{cell::Cell, ops::Range, rc::Rc, time::Duration};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{cell::Cell, future::Future, ops::Range, rc::Rc, time::Duration};
 
 use cob_fs::{FsError, LocalFs};
 use cob_git::{CommitDetail, FileDiff, GitRepo};
 use cob_gitcmd::{GitCommand, PathPlatform, diff_paths, ls_files};
 use cob_remote::{RemoteFs, RemoteFsError};
-use cob_ssh::{ExecOutput, SshControl};
+use cob_ssh::{ExecCancel, ExecOutput, SshControl};
 use gpui_kit::base::AutoScroll;
 use gpui_kit::component::diff::{
     Diff, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
@@ -48,7 +50,6 @@ use crate::runtime;
 
 const REMOTE_DIFF_LIMIT: usize = 2 * 1024 * 1024;
 const REMOTE_GIT_STATUS_LIMIT: usize = 64 * 1024;
-const REMOTE_GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const SELECTION_SCROLL_EDGE: Pixels = px(16.0);
 const SELECTION_SCROLL_RAMP: Pixels = px(80.0);
 const SELECTION_SCROLL_MIN_STEP: Pixels = px(12.0);
@@ -203,6 +204,10 @@ pub struct DiffPane {
     error: Option<SharedString>,
     /// Guards an older asynchronous read from replacing a newer load.
     load_generation: u64,
+    /// Cancels the remote Git exec of the current load when a newer load or
+    /// pane close supersedes it. Without this a huge repository would leave
+    /// old `git diff` processes running on the server and holding channels.
+    load_cancel: Option<Arc<AtomicBool>>,
     /// `focus` ran before the viewer existed; focus it once it is built.
     focus_on_load: bool,
     /// The exact patch is retained so find can locate lines without relying on
@@ -320,6 +325,7 @@ impl DiffPane {
             empty: false,
             error: None,
             load_generation: 0,
+            load_cancel: None,
             focus_on_load: false,
             patch_text: String::new(),
             mode: kit_diff_mode(cx.global::<Prefs>().diff_mode),
@@ -512,6 +518,11 @@ impl DiffPane {
     pub(crate) fn load(&mut self, cx: &mut Context<Self>) {
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
+        if let Some(cancel) = self.load_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let load_cancel = Arc::new(AtomicBool::new(false));
+        self.load_cancel = Some(load_cancel.clone());
         let path = self.path.clone();
         let orig_path = self.orig_path.clone();
         let staged = self.staged;
@@ -547,14 +558,17 @@ impl DiffPane {
             Backend::Remote(_) => {
                 let backend = self.backend.clone();
                 runtime::runtime().spawn(async move {
+                    let cancel: ExecCancel = Arc::new(move || load_cancel.load(Ordering::Relaxed));
                     let result = if let Some(revision) = commit {
-                        load_remote_commit(backend, revision).await
+                        load_remote_commit(backend, revision, cancel).await
                     } else {
                         match comparison_left {
-                            Some(left) => load_remote_comparison(backend, left, path)
+                            Some(left) => load_remote_comparison(backend, left, path, cancel)
                                 .await
                                 .map(diff_document),
-                            None => load_remote_diff(backend, path, orig_path, staged).await,
+                            None => {
+                                load_remote_diff(backend, path, orig_path, staged, cancel).await
+                            }
                         }
                     };
                     let _ = tx.send(result).await;
@@ -1024,6 +1038,14 @@ impl DiffPane {
     }
 }
 
+impl Drop for DiffPane {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.load_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// One local file diff. Runs on a worker: it spawns several Git processes.
 fn load_local_diff(
     root: &std::path::Path,
@@ -1087,7 +1109,11 @@ fn load_local_comparison(
     )))
 }
 
-async fn load_remote_commit(backend: Backend, revision: String) -> Result<DiffDocument, String> {
+async fn load_remote_commit(
+    backend: Backend,
+    revision: String,
+    cancel: ExecCancel,
+) -> Result<DiffDocument, String> {
     let remote = backend
         .remote()
         .cloned()
@@ -1095,13 +1121,8 @@ async fn load_remote_commit(backend: Backend, revision: String) -> Result<DiffDo
     let command =
         cob_gitcmd::show_commit(remote.root(), &revision).map_err(|error| error.to_string())?;
     let command = remote_git_shell(&command);
-    let output = exec_remote_git(
-        remote.control(),
-        &command,
-        REMOTE_GIT_TIMEOUT,
-        REMOTE_DIFF_LIMIT,
-    )
-    .await?;
+    let output =
+        exec_remote_git(remote.control(), &command, REMOTE_DIFF_LIMIT, Some(cancel)).await?;
     if output.exit_status != Some(0) {
         return Err(remote_git_failure(&output));
     }
@@ -1118,6 +1139,7 @@ async fn load_remote_diff(
     path: String,
     orig_path: Option<String>,
     staged: bool,
+    cancel: ExecCancel,
 ) -> Result<DiffDocument, String> {
     let remote = backend
         .remote()
@@ -1135,8 +1157,8 @@ async fn load_remote_diff(
     let output = exec_remote_git(
         remote.control(),
         &command,
-        REMOTE_GIT_TIMEOUT,
         REMOTE_DIFF_LIMIT,
+        Some(cancel.clone()),
     )
     .await?;
     if output.exit_status != Some(0) {
@@ -1148,14 +1170,16 @@ async fn load_remote_diff(
     if !output.stdout.is_empty() {
         return Ok(remote_patch_document(&output.stdout, false));
     }
-    if staged || remote_file_is_tracked(remote.control(), remote.root(), &path).await? {
+    if staged
+        || remote_file_is_tracked(remote.control(), remote.root(), &path, cancel.clone()).await?
+    {
         return Ok(DiffDocument::Empty);
     }
 
     // `git diff` intentionally omits untracked files. They have no index side,
     // so read the working copy through SFTP and synthesize the added-file
     // patch with the same FileDiff model used by local comparisons.
-    let (new, truncated) = read_remote_working(&remote, &path).await?;
+    let (new, truncated) = read_remote_working(&remote, &path, &cancel).await?;
     Ok(diff_document(Some(FileDiff::build(
         &path,
         &path,
@@ -1166,11 +1190,31 @@ async fn load_remote_diff(
     ))))
 }
 
+/// Poll `cancel` while a remote future is pending, returning `None` when it
+/// fires. Dropping the future matches the search path's SFTP cancellation.
+async fn cancellable<T, F: Future<Output = T>>(future: F, cancel: &ExecCancel) -> Option<T> {
+    tokio::pin!(future);
+    loop {
+        if cancel() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            output = &mut future => return Some(output),
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    }
+}
+
 async fn read_remote_comparison_file(
     remote: &RemoteFs,
     path: &str,
+    cancel: &ExecCancel,
 ) -> Result<(Option<Vec<u8>>, bool), String> {
-    match remote.read_file(path).await {
+    let Some(read) = cancellable(remote.read_file(path), cancel).await else {
+        return Err(tr("远程 Git 命令已取消").to_string());
+    };
+    match read {
         Ok(file) => Ok((Some(file.bytes), false)),
         Err(RemoteFsError::TooLarge(_)) => Ok((None, true)),
         Err(error) => Err(comparison_read_error(path, error)),
@@ -1181,13 +1225,15 @@ async fn load_remote_comparison(
     backend: Backend,
     left_path: String,
     right_path: String,
+    cancel: ExecCancel,
 ) -> Result<Option<FileDiff>, String> {
     let remote = backend
         .remote()
         .cloned()
         .ok_or_else(|| tr("远程 diff 缺少 SFTP 后端").to_string())?;
-    let (left, left_truncated) = read_remote_comparison_file(&remote, &left_path).await?;
-    let (right, right_truncated) = read_remote_comparison_file(&remote, &right_path).await?;
+    let (left, left_truncated) = read_remote_comparison_file(&remote, &left_path, &cancel).await?;
+    let (right, right_truncated) =
+        read_remote_comparison_file(&remote, &right_path, &cancel).await?;
     Ok(Some(FileDiff::compare(
         &right_path,
         &left_path,
@@ -1200,20 +1246,25 @@ async fn load_remote_comparison(
 fn remote_git_shell(command: &GitCommand) -> String {
     // A diff click must never wait on a pager, credential prompt or a promisor
     // lazy fetch; failures should return promptly with Git's own error text.
-    format!(
-        "env GIT_PAGER=cat GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 {}",
-        command.shell(cob_session::posix_quote)
+    // Optional lock writes are disabled so a read never rewrites a huge index.
+    cob_gitcmd::env_shell(
+        command,
+        cob_gitcmd::REMOTE_READ_ENV,
+        cob_session::posix_quote,
     )
 }
 
 async fn exec_remote_git(
     control: &SshControl,
     command: &str,
-    timeout: Duration,
     max_output: usize,
+    cancel: Option<ExecCancel>,
 ) -> Result<ExecOutput, String> {
+    // No overall deadline: on a huge repository `git diff`/`git show` can run
+    // for minutes with no output before the first byte. The caller cancels
+    // superseded loads, and transport failure ends the exec on its own.
     let output = control
-        .exec(command, timeout, max_output)
+        .exec_unbounded(command, max_output, cancel)
         .await
         .map_err(|error| {
             tr_args(
@@ -1221,11 +1272,8 @@ async fn exec_remote_git(
                 &[("error", format!("{error:#}"))],
             )
         })?;
-    if output.timed_out {
-        return Err(tr_args(
-            "远程 Git 命令超时（{seconds} 秒）",
-            &[("seconds", timeout.as_secs().to_string())],
-        ));
+    if output.cancelled {
+        return Err(tr("远程 Git 命令已取消").to_string());
     }
     if output.rejected {
         return Err(tr("SSH 服务端拒绝了远程 Git 请求").to_string());
@@ -1254,16 +1302,11 @@ async fn remote_file_is_tracked(
     control: &SshControl,
     root: &str,
     path: &str,
+    cancel: ExecCancel,
 ) -> Result<bool, String> {
     let command = ls_files(root, path, PathPlatform::Posix).map_err(|error| error.to_string())?;
     let command = remote_git_shell(&command);
-    let output = exec_remote_git(
-        control,
-        &command,
-        REMOTE_GIT_TIMEOUT,
-        REMOTE_GIT_STATUS_LIMIT,
-    )
-    .await?;
+    let output = exec_remote_git(control, &command, REMOTE_GIT_STATUS_LIMIT, Some(cancel)).await?;
     match output.exit_status {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -1274,8 +1317,12 @@ async fn remote_file_is_tracked(
 async fn read_remote_working(
     remote: &RemoteFs,
     path: &str,
+    cancel: &ExecCancel,
 ) -> Result<(Option<Vec<u8>>, bool), String> {
-    match remote.read_file(path).await {
+    let Some(read) = cancellable(remote.read_file(path), cancel).await else {
+        return Err(tr("远程 Git 命令已取消").to_string());
+    };
+    match read {
         Ok(file) => {
             let truncated = file.truncated || file.bytes.len() >= REMOTE_DIFF_LIMIT;
             Ok((Some(file.bytes), truncated))

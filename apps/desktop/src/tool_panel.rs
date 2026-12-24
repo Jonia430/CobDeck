@@ -429,6 +429,10 @@ pub(crate) struct GitToolData {
     /// The commit-message input; Enter in it commits.
     pub message: Entity<InputState>,
     pub committing: bool,
+    /// The in-flight operation is a standalone push rather than a commit.
+    pub pushing: bool,
+    /// The in-flight commit/push is remote and can be cancelled from the panel.
+    pub can_cancel_commit: bool,
     pub message_error: Option<SharedString>,
 }
 
@@ -1700,6 +1704,8 @@ impl ToolPanel {
         let commit_count = data.commits.len();
         let message = data.message.clone();
         let committing = data.committing;
+        let pushing = data.pushing;
+        let can_cancel_commit = data.can_cancel_commit;
         let graph_open = self.git_graph_open;
         let commit_list = self.git_commits.as_ref();
         let selected_file = self.git_selected_file.clone();
@@ -2231,6 +2237,7 @@ impl ToolPanel {
                                     .dropdown_menu(move |menu, _, _| {
                                         let commit_weak = menu_weak.clone();
                                         let push_weak = menu_weak.clone();
+                                        let push_only_weak = menu_weak.clone();
                                         menu.item(
                                             PopupMenuItem::new(tr("提交"))
                                                 .disabled(committing)
@@ -2255,12 +2262,52 @@ impl ToolPanel {
                                                     });
                                                 }),
                                         )
+                                        .item(
+                                            PopupMenuItem::new(tr("推送"))
+                                                .disabled(committing)
+                                                .on_click(move |_, window, cx| {
+                                                    let weak = push_only_weak.clone();
+                                                    window.defer(cx, move |window, cx| {
+                                                        let _ = weak.update(cx, |this, cx| {
+                                                            this.push_git(window, cx);
+                                                        });
+                                                    });
+                                                }),
+                                        )
                                     })
                             }))
-                            .children(
-                                committing
-                                    .then(|| Label::new(tr("提交中…")).text_xs().text_color(muted)),
-                            ),
+                            .children(committing.then(|| {
+                                let cancel_weak = weak.clone();
+                                let cancel_ws = ws_id.clone();
+                                let row = h_flex().gap_1().items_center().child(
+                                    Label::new(if pushing {
+                                        tr("推送中…")
+                                    } else {
+                                        tr("提交中…")
+                                    })
+                                    .text_xs()
+                                    .text_color(muted),
+                                );
+                                if can_cancel_commit {
+                                    row.child(
+                                        Button::new("v1-git-commit-cancel")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(tr("取消"))
+                                            .on_click(move |_, window, cx| {
+                                                let weak = cancel_weak.clone();
+                                                let ws = cancel_ws.clone();
+                                                window.defer(cx, move |_window, cx| {
+                                                    let _ = weak.update(cx, |this, cx| {
+                                                        this.cancel_commit_git(&ws, cx);
+                                                    });
+                                                });
+                                            }),
+                                    )
+                                } else {
+                                    row
+                                }
+                            })),
                     ),
             )
             .child(
