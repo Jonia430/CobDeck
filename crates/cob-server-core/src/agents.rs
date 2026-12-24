@@ -42,11 +42,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
-use cob_agent::{AgentRef, SessionMeta, SessionStatus};
+use cob_agent::{AgentRef, ProgramState, SessionMeta, SessionStatus};
 use cob_persist::write_atomic;
 use cob_server_protocol::{
     AgentChangedEnvelope, AgentIdentity, AgentListResult, AgentSnapshot, AgentStatusDto, ErrorCode,
-    PendingInteraction, ProtocolError,
+    PendingInteraction, ProgramStateDto, ProgramStatusRecord, ProtocolError,
 };
 use cob_session::SessionId;
 use log::warn;
@@ -217,6 +217,33 @@ fn identity_from(agent: &AgentRef) -> AgentIdentity {
     }
 }
 
+fn program_state_dto(state: ProgramState) -> ProgramStateDto {
+    match state {
+        ProgramState::Idle => ProgramStateDto::Idle,
+        ProgramState::Working => ProgramStateDto::Working,
+        ProgramState::Done => ProgramStateDto::Done,
+        ProgramState::Blocked => ProgramStateDto::Blocked,
+        ProgramState::Error => ProgramStateDto::Error,
+    }
+}
+
+/// Map canonical OSC 7501 records in first-reported order, preserving the root
+/// record's empty id and the optional fields verbatim.
+fn program_status_records(meta: &SessionMeta) -> Vec<ProgramStatusRecord> {
+    meta.program_status
+        .iter()
+        .map(|record| ProgramStatusRecord {
+            id: record.id.clone(),
+            state: program_state_dto(record.record.state),
+            kind: record.record.kind.map(|kind| kind.label().to_string()),
+            progress: record.record.progress,
+            app: record.record.app.clone(),
+            title: record.record.title.clone(),
+            msg: record.record.msg.clone(),
+        })
+        .collect()
+}
+
 /// Normalize `SessionMeta` plus the live cwd into one snapshot. `agent` is
 /// `None` for an unknown or non-agent session, keeping the terminal
 /// projection while still exposing the status from the session metadata.
@@ -238,6 +265,7 @@ fn snapshot_from_meta(
         exit_code: meta.exit_code,
         running: meta.exit_code.is_none() && meta.ended_ms.is_none(),
         pending,
+        program_status: program_status_records(meta),
     }
 }
 
@@ -973,6 +1001,7 @@ mod tests {
             exit_code: None,
             running: true,
             pending: Vec::new(),
+            program_status: Vec::new(),
         };
         write_atomic(
             &agents_dir.join("42.json"),
@@ -1423,5 +1452,172 @@ mod tests {
 
         host.remove_session(21);
         assert!(!path.exists());
+    }
+
+    fn program_record(
+        id: &str,
+        state: ProgramState,
+        kind: Option<cob_agent::Kind>,
+        progress: Option<u8>,
+        app: Option<&str>,
+        title: Option<&str>,
+        msg: Option<&str>,
+    ) -> cob_agent::ProgramRecord {
+        cob_agent::ProgramRecord {
+            id: id.to_string(),
+            record: cob_agent::Record {
+                state,
+                kind,
+                progress,
+                app: app.map(str::to_string),
+                title: title.map(str::to_string),
+                msg: msg.map(str::to_string),
+            },
+        }
+    }
+
+    #[test]
+    fn program_status_records_map_in_order_with_root_id_and_optional_fields() {
+        let host = AgentHost::new();
+        let mut state = meta("claude", SessionStatus::Blocked);
+        state.agent = Some(claude_agent());
+        state.program_status = vec![
+            program_record(
+                "",
+                ProgramState::Blocked,
+                Some(cob_agent::Kind::Permission),
+                Some(80),
+                Some("claude"),
+                Some("Root"),
+                Some("Allow?"),
+            ),
+            program_record(
+                "us-east/push",
+                ProgramState::Working,
+                None,
+                Some(40),
+                None,
+                None,
+                Some("Pushing"),
+            ),
+            program_record(
+                "task",
+                ProgramState::Done,
+                None,
+                None,
+                Some("codex"),
+                None,
+                None,
+            ),
+        ];
+        host.register_session(31, &state, None);
+
+        let snapshot = host.snapshot(31).unwrap();
+        assert_eq!(
+            snapshot.program_status,
+            vec![
+                ProgramStatusRecord {
+                    id: String::new(),
+                    state: ProgramStateDto::Blocked,
+                    kind: Some("permission".into()),
+                    progress: Some(80),
+                    app: Some("claude".into()),
+                    title: Some("Root".into()),
+                    msg: Some("Allow?".into()),
+                },
+                ProgramStatusRecord {
+                    id: "us-east/push".into(),
+                    state: ProgramStateDto::Working,
+                    kind: None,
+                    progress: Some(40),
+                    app: None,
+                    title: None,
+                    msg: Some("Pushing".into()),
+                },
+                ProgramStatusRecord {
+                    id: "task".into(),
+                    state: ProgramStateDto::Done,
+                    kind: None,
+                    progress: None,
+                    app: Some("codex".into()),
+                    title: None,
+                    msg: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn program_status_only_change_bumps_once_publishes_and_persists() {
+        let temp = tempfile::tempdir().unwrap();
+        let agents_dir = temp.path().join("state").join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let host = AgentHost::new().with_state_dir(&agents_dir);
+        let stream = host.agent_stream();
+
+        let mut state = meta("claude", SessionStatus::Blocked);
+        state.agent = Some(claude_agent());
+        host.register_session(32, &state, None);
+        let initial = host.snapshot(32).unwrap();
+        assert_eq!(initial.seq, 1);
+        assert!(initial.program_status.is_empty());
+        assert_eq!(stream.drain().pushes.len(), 1);
+
+        state.program_status = vec![program_record(
+            "deploy",
+            ProgramState::Blocked,
+            Some(cob_agent::Kind::Question),
+            Some(10),
+            Some("deploy"),
+            Some("Deploy"),
+            Some("Continue?"),
+        )];
+        host.sync_session(32, &state, None);
+        let snapshot = host.snapshot(32).unwrap();
+        assert_eq!(snapshot.seq, 2);
+        assert_eq!(snapshot.program_status.len(), 1);
+        let pushes = stream.drain();
+        assert_eq!(pushes.pushes.len(), 1);
+        assert_eq!(pushes.pushes[0].seq, 2);
+        assert_eq!(pushes.pushes[0].snapshot, snapshot);
+
+        let path = agents_dir.join("32.json");
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["program_status"][0]["id"], "deploy");
+        assert_eq!(raw["program_status"][0]["state"], "blocked");
+        assert_eq!(raw["program_status"][0]["kind"], "question");
+        assert_eq!(raw["program_status"][0]["progress"], 10);
+        let written: AgentSnapshot =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written, snapshot);
+
+        // Unchanged metadata, including unchanged records, is a no-op.
+        host.sync_session(32, &state, None);
+        assert_eq!(host.snapshot(32).unwrap().seq, 2);
+        assert!(stream.drain().pushes.is_empty());
+
+        // Clearing the records is another single bump and the empty list is
+        // omitted from the persisted JSON again.
+        state.program_status.clear();
+        host.sync_session(32, &state, None);
+        let snapshot = host.snapshot(32).unwrap();
+        assert_eq!(snapshot.seq, 3);
+        assert!(snapshot.program_status.is_empty());
+        assert_eq!(stream.drain().pushes.len(), 1);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(raw.get("program_status").is_none());
+    }
+
+    #[test]
+    fn no_agent_session_keeps_program_status_empty() {
+        let host = AgentHost::new();
+        let mut state = meta("bash", SessionStatus::Idle);
+        state.program_status = Vec::new();
+        host.register_session(33, &state, None);
+        let snapshot = host.snapshot(33).unwrap();
+        assert_eq!(snapshot.agent, None);
+        assert!(snapshot.program_status.is_empty());
     }
 }

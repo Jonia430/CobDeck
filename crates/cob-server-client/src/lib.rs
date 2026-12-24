@@ -1130,14 +1130,14 @@ mod tests {
         AgentStatusDto, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SNAPSHOT,
         METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE,
         METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_LIST, METHOD_SESSION_RESIZE,
-        METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT, PendingInteraction, SessionAckParams,
-        SessionAttachMode, SessionAttachParams, SessionAttachResult, SessionCreateParams,
-        SessionCreateResult, SessionDetachParams, SessionEventDto, SessionEventEnvelope,
-        SessionInfo, SessionInput, SessionInputParams, SessionListResult, SessionResizeParams,
-        SessionSetPaletteParams, TOPIC_AGENT_CHANGED, TOPIC_FILES_CHANGED, TOPIC_SESSION_EVENT,
-        TOPIC_TERMINAL_DELTA, TOPIC_TERMINAL_SNAPSHOT, TerminalDeltaEnvelope, TerminalFrame,
-        TerminalFrameDelta, TerminalPalette, TerminalSnapshotEnvelope, TerminalSnapshotParams,
-        TerminalSnapshotResult,
+        METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT, PendingInteraction, ProgramStateDto,
+        ProgramStatusRecord, SessionAckParams, SessionAttachMode, SessionAttachParams,
+        SessionAttachResult, SessionCreateParams, SessionCreateResult, SessionDetachParams,
+        SessionEventDto, SessionEventEnvelope, SessionInfo, SessionInput, SessionInputParams,
+        SessionListResult, SessionResizeParams, SessionSetPaletteParams, TOPIC_AGENT_CHANGED,
+        TOPIC_FILES_CHANGED, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA, TOPIC_TERMINAL_SNAPSHOT,
+        TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta, TerminalPalette,
+        TerminalSnapshotEnvelope, TerminalSnapshotParams, TerminalSnapshotResult,
     };
     use cob_term_core::{CellData, Frame, FrameData, FrameDelta, Palette};
     use serde_json::json;
@@ -2934,6 +2934,15 @@ mod tests {
             exit_code: None,
             running: true,
             pending: Vec::new(),
+            program_status: vec![ProgramStatusRecord {
+                id: String::new(),
+                state: ProgramStateDto::Working,
+                kind: None,
+                progress: Some(40),
+                app: Some("claude".into()),
+                title: Some("Root task".into()),
+                msg: Some("Working".into()),
+            }],
         }
     }
 
@@ -3094,6 +3103,78 @@ mod tests {
         let update = watch.recv().await.unwrap();
         assert_eq!(update, pushed);
         assert_eq!(watch.snapshot(), &pushed);
+        assert_eq!(watch.snapshot().program_status.len(), 1);
+        client.close().await;
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_snapshot_and_push_preserve_program_status_records() {
+        let mut baseline = agent_snapshot("s-1", 1, AgentStatusDto::Blocked);
+        baseline.program_status = vec![
+            ProgramStatusRecord {
+                id: String::new(),
+                state: ProgramStateDto::Blocked,
+                kind: Some("permission".into()),
+                progress: None,
+                app: Some("claude".into()),
+                title: None,
+                msg: Some("Allow edit?".into()),
+            },
+            ProgramStatusRecord {
+                id: "task/child".into(),
+                state: ProgramStateDto::Working,
+                kind: None,
+                progress: Some(60),
+                app: None,
+                title: Some("Nested".into()),
+                msg: None,
+            },
+        ];
+        let pushed = AgentSnapshot {
+            seq: 2,
+            status: AgentStatusDto::Working,
+            program_status: vec![ProgramStatusRecord {
+                id: "task/child".into(),
+                state: ProgramStateDto::Done,
+                kind: None,
+                progress: None,
+                app: None,
+                title: Some("Nested".into()),
+                msg: Some("Finished".into()),
+            }],
+            ..baseline.clone()
+        };
+        let server_baseline = baseline.clone();
+        let server_pushed = pushed.clone();
+        let (client, server) = scripted_client(move |mut server| {
+            let baseline = server_baseline.clone();
+            let pushed = server_pushed.clone();
+            async move {
+                let (id, _) = server.expect_request(METHOD_AGENT_SNAPSHOT).await;
+                server.reply_ok(id, &baseline).await;
+                server
+                    .send_agent_changed(40, &agent_envelope(&pushed))
+                    .await;
+                let methods = server.drain_until_goodbye().await;
+                assert!(methods.is_empty(), "unexpected requests: {methods:?}");
+            }
+        })
+        .await;
+
+        let mut watch = client.watch_agent("s-1").await.unwrap();
+        assert_eq!(watch.snapshot().program_status, baseline.program_status);
+        assert_eq!(watch.snapshot().program_status[0].id, "");
+        assert_eq!(
+            watch.snapshot().program_status[1].progress,
+            Some(60),
+            "progress is preserved"
+        );
+        let update = watch.recv().await.unwrap();
+        assert_eq!(update, pushed);
+        assert_eq!(update.program_status.len(), 1);
+        assert_eq!(update.program_status[0].state, ProgramStateDto::Done);
+        assert_eq!(update.program_status[0].msg.as_deref(), Some("Finished"));
         client.close().await;
         server.await.unwrap();
     }
