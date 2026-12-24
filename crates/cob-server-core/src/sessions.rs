@@ -1052,6 +1052,16 @@ impl SessionHost {
         Ok(snapshot)
     }
 
+    /// Acknowledge the session's `finished_unread` latch by sending
+    /// `Command::MarkSeen` to the session actor. The actor clears the latch in
+    /// its tracker and publishes a metadata update, which the agent host folds
+    /// into the snapshot. An unknown session returns `NotFound`.
+    pub fn mark_seen(&self, id: SessionId) -> Result<(), SessionHostError> {
+        let hosted = self.hosted(id)?;
+        hosted.handle.mark_seen();
+        Ok(())
+    }
+
     /// Explicitly resize the authoritative terminal grid.
     pub fn resize(&self, id: SessionId, cols: u16, rows: u16) -> Result<(), SessionHostError> {
         if cols == 0 || rows == 0 {
@@ -1697,6 +1707,24 @@ mod tests {
             host.agents().snapshot(id),
             Err(crate::AgentHostError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn mark_seen_accepts_registered_sessions_and_rejects_unknown_ids() {
+        let host = SessionHost::new();
+        let mut cleanup = Cleanup::new(&host);
+        let unknown = 9_999_999;
+        assert_eq!(
+            host.mark_seen(unknown),
+            Err(SessionHostError::NotFound(unknown))
+        );
+
+        let handle = host.create(long_lived("mark-seen")).expect("spawn");
+        let id = cleanup.track(handle.id());
+        host.mark_seen(id).expect("mark seen on registered session");
+
+        host.close(id).expect("close");
+        assert_eq!(host.mark_seen(id), Err(SessionHostError::NotFound(id)));
     }
 
     #[test]

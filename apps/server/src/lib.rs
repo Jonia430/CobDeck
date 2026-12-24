@@ -22,7 +22,7 @@ use cob_server_protocol::{
     AgentSnapshotParams, CAPABILITY_AGENT, CAPABILITY_ECHO, CAPABILITY_EVENTS, CAPABILITY_FILES,
     CAPABILITY_GIT, CAPABILITY_HEALTH, CAPABILITY_SEARCH, CAPABILITY_SESSION, CAPABILITY_TERMINAL,
     CAPABILITY_WORKSPACE, ClientMessage, DEFAULT_HEARTBEAT_INTERVAL_MS, ErrorCode,
-    EventsLaggedPayload, HealthResult, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND,
+    EventsLaggedPayload, HealthResult, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SEEN,
     METHOD_AGENT_SNAPSHOT, METHOD_EVENTS_SUBSCRIBE, METHOD_EVENTS_UNSUBSCRIBE, METHOD_FILES_FIND,
     METHOD_FILES_SEARCH, METHOD_GIT_BRANCHES, METHOD_GIT_DIFF, METHOD_GIT_LOG, METHOD_GIT_SHOW,
     METHOD_GIT_STATUS, METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE,
@@ -822,6 +822,7 @@ impl Connection {
             METHOD_AGENT_LIST => Some(self.agent_list(id)),
             METHOD_AGENT_SNAPSHOT => Some(self.agent_snapshot(id, params)),
             METHOD_AGENT_RESPOND => Some(self.agent_respond(id, params)),
+            METHOD_AGENT_SEEN => Some(self.agent_seen(id, params)),
             other if other == METHOD_FILES_SEARCH || other == METHOD_FILES_FIND => {
                 self.spawn_search(id, other, params);
                 None
@@ -1211,6 +1212,25 @@ impl Connection {
         // The resulting snapshot is also delivered as an `agent.changed` push,
         // so do not advance the delivered cursor for the RPC response.
         let result = resolved.map(|snapshot| AgentRespondResult { snapshot });
+        session_result(id, result)
+    }
+
+    fn agent_seen(&mut self, id: u64, params: &serde_json::Value) -> ServerMessage {
+        let params: AgentSnapshotParams = match parse_session_params(id, params) {
+            Ok(params) => params,
+            Err(response) => return response,
+        };
+        let session_id = match parse_session_id(&params.session_id) {
+            Ok(session_id) => session_id,
+            Err(error) => return ServerMessage::response_err(id, error),
+        };
+        self.ensure_agent_stream();
+        let result = self
+            .core
+            .sessions()
+            .mark_seen(session_id)
+            .map(|()| OperationResult::ok())
+            .map_err(ProtocolError::from);
         session_result(id, result)
     }
 
@@ -3809,5 +3829,68 @@ mod tests {
             }),
         );
         assert_eq!(error.code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn agent_seen_acknowledges_session_and_reports_errors() {
+        let core = Arc::new(Core::new());
+        let _cleanup = SessionCleanup::new(&core);
+        let mut connection = Connection::with_core(session_config(), Arc::clone(&core));
+        let created: SessionCreateResult = serde_json::from_value(request_ok(
+            &mut connection,
+            1,
+            METHOD_SESSION_CREATE,
+            json!({ "label": "agent-seen", "cols": 80, "rows": 24 }),
+        ))
+        .unwrap();
+        let session_id = created.session.session_id.clone();
+
+        let initial: AgentSnapshot = serde_json::from_value(request_ok(
+            &mut connection,
+            2,
+            METHOD_AGENT_SNAPSHOT,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        assert!(!initial.finished_unread);
+
+        // A valid acknowledgement returns the generic operation result, not a
+        // snapshot.
+        let acknowledged = request_ok(
+            &mut connection,
+            3,
+            METHOD_AGENT_SEEN,
+            json!({ "session_id": session_id }),
+        );
+        assert_eq!(acknowledged, json!({ "ok": true }));
+        assert!(acknowledged.get("snapshot").is_none());
+
+        let after: AgentSnapshot = serde_json::from_value(request_ok(
+            &mut connection,
+            4,
+            METHOD_AGENT_SNAPSHOT,
+            json!({ "session_id": session_id }),
+        ))
+        .unwrap();
+        assert!(!after.finished_unread);
+
+        // Unknown sessions report not_found; malformed parameters report
+        // invalid_params.
+        let error = request_err(
+            &mut connection,
+            5,
+            METHOD_AGENT_SEEN,
+            json!({ "session_id": "999999" }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+        let error = request_err(
+            &mut connection,
+            6,
+            METHOD_AGENT_SEEN,
+            json!({ "session_id": "missing" }),
+        );
+        assert_eq!(error.code, ErrorCode::NotFound);
+        let error = request_err(&mut connection, 7, METHOD_AGENT_SEEN, json!({}));
+        assert_eq!(error.code, ErrorCode::InvalidParams);
     }
 }

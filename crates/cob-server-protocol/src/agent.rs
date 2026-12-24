@@ -9,18 +9,22 @@
 //!
 //! - `agent.list` returns one [`AgentSnapshot`] per hosted session.
 //! - `agent.snapshot` always returns the current complete snapshot, including
-//!   the pending interaction queue and the canonical program status records
-//!   reported through OSC 7501 (empty when no record has been reported), so a
-//!   reconnecting client can restore its view without
-//!   replaying intermediate changes.
+//!   the `finished_unread` latch, the pending interaction queue and the
+//!   canonical program status records reported through OSC 7501 (empty when no
+//!   record has been reported), so a reconnecting client can restore its view
+//!   without replaying intermediate changes.
 //! - Every change of the snapshot (status, task, title, agent, exit code,
-//!   working directory, pending queue or program status records) is pushed on
-//!   topic [`TOPIC_AGENT_CHANGED`] with a [`AgentChangedEnvelope`] payload
-//!   carrying the new sequence number.
+//!   working directory, finished-unread latch, pending queue or program status
+//!   records) is pushed on topic [`TOPIC_AGENT_CHANGED`] with a
+//!   [`AgentChangedEnvelope`] payload carrying the new sequence number.
 //! - `agent.respond` resolves one pending interaction by id, writes the reply
 //!   through the session's ordered input queue and returns the resulting
 //!   snapshot. A repeated or unknown interaction id is `not_found` and writes
 //!   nothing.
+//! - `agent.seen` acknowledges the session's `finished_unread` latch: the
+//!   server clears the latch in the session tracker and the resulting
+//!   [`AgentSnapshot`] change is pushed on [`TOPIC_AGENT_CHANGED`]. An unknown
+//!   session is `not_found`.
 //! - Malformed parameters map to `invalid_params`; an unknown session or
 //!   interaction maps to `not_found`.
 //!
@@ -37,6 +41,12 @@ pub const CAPABILITY_AGENT: &str = "agent";
 pub const METHOD_AGENT_LIST: &str = "agent.list";
 pub const METHOD_AGENT_SNAPSHOT: &str = "agent.snapshot";
 pub const METHOD_AGENT_RESPOND: &str = "agent.respond";
+/// `agent.seen` takes [`AgentSnapshotParams`] and returns [`crate::OperationResult`]:
+/// it acknowledges the session's `finished_unread` latch, clears it and
+/// publishes the resulting snapshot change on [`TOPIC_AGENT_CHANGED`]. An
+/// unknown session is `not_found`; malformed parameters map to
+/// `invalid_params`.
+pub const METHOD_AGENT_SEEN: &str = "agent.seen";
 
 /// Topic of snapshots pushed when a session's agent state changes.
 pub const TOPIC_AGENT_CHANGED: &str = "agent.changed";
@@ -125,6 +135,10 @@ pub struct AgentSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     pub running: bool,
+    /// Latched after an agent turn finished with output the user has not
+    /// acknowledged yet; cleared through `agent.seen`.
+    #[serde(default)]
+    pub finished_unread: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<PendingInteraction>,
     /// Canonical program status records in first-reported order; empty when
@@ -139,7 +153,7 @@ pub struct AgentListResult {
     pub agents: Vec<AgentSnapshot>,
 }
 
-/// Parameters of `agent.snapshot`.
+/// Parameters of `agent.snapshot` and `agent.seen`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSnapshotParams {
     pub session_id: String,
@@ -200,6 +214,7 @@ mod tests {
             cwd: Some("/srv/app".into()),
             exit_code: None,
             running: true,
+            finished_unread: true,
             pending: vec![PendingInteraction {
                 id: "p-1".into(),
                 kind: "permission".into(),
@@ -235,6 +250,7 @@ mod tests {
         assert_eq!(METHOD_AGENT_LIST, "agent.list");
         assert_eq!(METHOD_AGENT_SNAPSHOT, "agent.snapshot");
         assert_eq!(METHOD_AGENT_RESPOND, "agent.respond");
+        assert_eq!(METHOD_AGENT_SEEN, "agent.seen");
         assert_eq!(TOPIC_AGENT_CHANGED, "agent.changed");
     }
 
@@ -266,6 +282,7 @@ mod tests {
         let snapshot = sample_snapshot();
         let value = json_round_trip(&snapshot);
         assert!(value.get("exit_code").is_none());
+        assert_eq!(value["finished_unread"], true);
         assert_eq!(value["agent"]["id"], "claude");
         assert_eq!(value["pending"][0]["created_seq"], 4);
         assert_eq!(value["program_status"][0]["id"], "");
@@ -287,9 +304,11 @@ mod tests {
         assert_eq!(minimal.task, None);
         assert_eq!(minimal.cwd, None);
         assert_eq!(minimal.exit_code, None);
+        assert!(!minimal.finished_unread);
         assert!(minimal.pending.is_empty());
         assert!(minimal.program_status.is_empty());
         let minimal_wire = serde_json::to_value(&minimal).unwrap();
+        assert_eq!(minimal_wire["finished_unread"], false);
         let object = minimal_wire.as_object().unwrap();
         for key in [
             "agent",
@@ -422,6 +441,31 @@ mod tests {
         assert_eq!(wire["program_status"].as_array().unwrap().len(), 2);
         assert_eq!(wire["program_status"][0]["id"], "");
         assert_eq!(wire["program_status"][1]["id"], "task/child");
+    }
+
+    #[test]
+    fn finished_unread_round_trips_and_defaults_false_for_legacy_payloads() {
+        let mut snapshot = sample_snapshot();
+        snapshot.finished_unread = true;
+        let wire = json_round_trip(&snapshot);
+        assert_eq!(wire["finished_unread"], true);
+
+        // Legacy payloads predating `finished_unread` decode as false and
+        // re-serialize the field explicitly.
+        let legacy: AgentSnapshot = serde_json::from_value(serde_json::json!({
+            "session_id": "8",
+            "seq": 2,
+            "status": "idle",
+            "running": true
+        }))
+        .unwrap();
+        assert!(!legacy.finished_unread);
+        let rewired = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(rewired["finished_unread"], false);
+
+        snapshot.finished_unread = false;
+        let wire = json_round_trip(&snapshot);
+        assert_eq!(wire["finished_unread"], false);
     }
 
     #[test]

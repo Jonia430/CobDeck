@@ -2,8 +2,9 @@
 //!
 //! [`AgentHost`] normalizes the existing session metadata into one
 //! [`AgentSnapshot`] per hosted session: mapped status, identified agent (if
-//! any), title/task/cwd/exit code, a per-session monotonic `seq` and the pending
-//! interactive prompt queue. It does not keep a second status tracker or a
+//! any), title/task/cwd/exit code, the `finished_unread` latch, a per-session
+//! monotonic `seq`, the pending interactive prompt queue and the canonical
+//! program status records. It does not keep a second status tracker or a
 //! terminal: every update is derived from the session handle's
 //! `SessionMeta`/`current_dir()` through [`cob_agent::SessionStatus`].
 //!
@@ -264,6 +265,7 @@ fn snapshot_from_meta(
         cwd,
         exit_code: meta.exit_code,
         running: meta.exit_code.is_none() && meta.ended_ms.is_none(),
+        finished_unread: meta.finished_unread,
         pending,
         program_status: program_status_records(meta),
     }
@@ -463,10 +465,10 @@ impl AgentHost {
     /// Fold one metadata update into the session snapshot, reconciling
     /// `meta.pending_interactions` into the pending queue. Unchanged state is a
     /// no-op (no `seq` bump, persistence or publish); any observable change of
-    /// status, title, task, agent, exit code, cwd, pending state or program
-    /// status records advances
-    /// `seq` once, persists once and publishes one complete snapshot. Unknown
-    /// sessions (for example a late monitor event after close) are ignored.
+    /// status, title, task, agent, exit code, cwd, `finished_unread`, pending
+    /// state or program status records advances `seq` once, persists once and
+    /// publishes one complete snapshot. Unknown sessions (for example a late
+    /// monitor event after close) are ignored.
     pub fn sync_session(&self, session_id: SessionId, meta: &SessionMeta, cwd: Option<String>) {
         let mut sessions = lock_unpoisoned(&self.sessions);
         let Some(state) = sessions.get_mut(&session_id) else {
@@ -1001,6 +1003,7 @@ mod tests {
             cwd: None,
             exit_code: None,
             running: true,
+            finished_unread: false,
             pending: Vec::new(),
             program_status: Vec::new(),
         };
@@ -1609,6 +1612,57 @@ mod tests {
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(raw.get("program_status").is_none());
+    }
+
+    #[test]
+    fn finished_unread_change_bumps_once_persists_and_publishes() {
+        let temp = tempfile::tempdir().unwrap();
+        let agents_dir = temp.path().join("state").join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let host = AgentHost::new().with_state_dir(&agents_dir);
+        let stream = host.agent_stream();
+
+        let mut state = meta("claude", SessionStatus::Idle);
+        state.agent = Some(claude_agent());
+        state.finished_unread = true;
+        host.register_session(41, &state, None);
+        let initial = host.snapshot(41).unwrap();
+        assert!(initial.finished_unread);
+        assert_eq!(initial.seq, 1);
+        let pushed = stream.drain();
+        assert_eq!(pushed.pushes.len(), 1);
+        assert!(pushed.pushes[0].snapshot.finished_unread);
+
+        let path = agents_dir.join("41.json");
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["finished_unread"], true);
+        let written: AgentSnapshot =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written, initial);
+
+        // Unchanged metadata, including the latch, is a no-op.
+        host.sync_session(41, &state, None);
+        assert_eq!(host.snapshot(41).unwrap().seq, 1);
+        assert!(stream.drain().pushes.is_empty());
+
+        // Changing only `finished_unread` bumps once, persists once and
+        // publishes one complete snapshot.
+        state.finished_unread = false;
+        host.sync_session(41, &state, None);
+        let snapshot = host.snapshot(41).unwrap();
+        assert_eq!(snapshot.seq, 2);
+        assert!(!snapshot.finished_unread);
+        let pushed = stream.drain();
+        assert_eq!(pushed.pushes.len(), 1);
+        assert_eq!(pushed.pushes[0].seq, 2);
+        assert_eq!(pushed.pushes[0].snapshot, snapshot);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["finished_unread"], false);
+        let written: AgentSnapshot =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(written, snapshot);
     }
 
     #[test]

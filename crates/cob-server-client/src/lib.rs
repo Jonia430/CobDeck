@@ -1127,17 +1127,18 @@ mod tests {
     use super::*;
     use cob_server_protocol::{
         AgentChangedEnvelope, AgentIdentity, AgentListResult, AgentRespondResult, AgentSnapshot,
-        AgentStatusDto, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SNAPSHOT,
-        METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE,
-        METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_LIST, METHOD_SESSION_RESIZE,
-        METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT, PendingInteraction, ProgramStateDto,
-        ProgramStatusRecord, SessionAckParams, SessionAttachMode, SessionAttachParams,
-        SessionAttachResult, SessionCreateParams, SessionCreateResult, SessionDetachParams,
-        SessionEventDto, SessionEventEnvelope, SessionInfo, SessionInput, SessionInputParams,
-        SessionListResult, SessionResizeParams, SessionSetPaletteParams, TOPIC_AGENT_CHANGED,
-        TOPIC_FILES_CHANGED, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA, TOPIC_TERMINAL_SNAPSHOT,
-        TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta, TerminalPalette,
-        TerminalSnapshotEnvelope, TerminalSnapshotParams, TerminalSnapshotResult,
+        AgentStatusDto, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SEEN,
+        METHOD_AGENT_SNAPSHOT, METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE,
+        METHOD_SESSION_CREATE, METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_LIST,
+        METHOD_SESSION_RESIZE, METHOD_SESSION_SET_PALETTE, METHOD_TERMINAL_SNAPSHOT,
+        OperationResult, PendingInteraction, ProgramStateDto, ProgramStatusRecord,
+        SessionAckParams, SessionAttachMode, SessionAttachParams, SessionAttachResult,
+        SessionCreateParams, SessionCreateResult, SessionDetachParams, SessionEventDto,
+        SessionEventEnvelope, SessionInfo, SessionInput, SessionInputParams, SessionListResult,
+        SessionResizeParams, SessionSetPaletteParams, TOPIC_AGENT_CHANGED, TOPIC_FILES_CHANGED,
+        TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA, TOPIC_TERMINAL_SNAPSHOT, TerminalDeltaEnvelope,
+        TerminalFrame, TerminalFrameDelta, TerminalPalette, TerminalSnapshotEnvelope,
+        TerminalSnapshotParams, TerminalSnapshotResult,
     };
     use cob_term_core::{CellData, Frame, FrameData, FrameDelta, Palette};
     use serde_json::json;
@@ -2933,6 +2934,7 @@ mod tests {
             cwd: Some("/srv/app".into()),
             exit_code: None,
             running: true,
+            finished_unread: false,
             pending: Vec::new(),
             program_status: vec![ProgramStatusRecord {
                 id: String::new(),
@@ -3025,6 +3027,19 @@ mod tests {
                     )
                     .await;
 
+                let (id, params) = server.expect_request(METHOD_AGENT_SEEN).await;
+                assert_eq!(params, json!({"session_id": "s-1"}));
+                server.reply_ok(id, &OperationResult::ok()).await;
+
+                let (id, params) = server.expect_request(METHOD_AGENT_SEEN).await;
+                assert_eq!(params, json!({"session_id": "missing"}));
+                server
+                    .reply_error(
+                        id,
+                        ProtocolError::new(ErrorCode::NotFound, "session not found: missing"),
+                    )
+                    .await;
+
                 let methods = server.drain_until_goodbye().await;
                 assert!(methods.is_empty(), "unexpected requests: {methods:?}");
             }
@@ -3063,6 +3078,14 @@ mod tests {
                 assert_eq!(error.message, "unknown input kind");
             }
             other => panic!("expected invalid_params, got {other:?}"),
+        }
+        client.agent_seen("s-1").await.unwrap();
+        match client.agent_seen("missing").await.unwrap_err() {
+            ClientError::Protocol(error) => {
+                assert_eq!(error.code, ErrorCode::NotFound);
+                assert_eq!(error.message, "session not found: missing");
+            }
+            other => panic!("expected not_found, got {other:?}"),
         }
         client.close().await;
         server.await.unwrap();

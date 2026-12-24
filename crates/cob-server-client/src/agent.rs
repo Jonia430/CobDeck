@@ -7,8 +7,8 @@
 
 use cob_server_protocol::{
     AgentChangedEnvelope, AgentListResult, AgentRespondParams, AgentRespondResult, AgentSnapshot,
-    AgentSnapshotParams, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SNAPSHOT,
-    SessionInput, TOPIC_AGENT_CHANGED,
+    AgentSnapshotParams, METHOD_AGENT_LIST, METHOD_AGENT_RESPOND, METHOD_AGENT_SEEN,
+    METHOD_AGENT_SNAPSHOT, OperationResult, SessionInput, TOPIC_AGENT_CHANGED,
 };
 use tokio::sync::mpsc;
 
@@ -52,6 +52,22 @@ impl Client {
             },
         )
         .await
+    }
+
+    /// `agent.seen` RPC: acknowledge the session's `finished_unread` latch.
+    ///
+    /// The server clears the latch and pushes the resulting snapshot change on
+    /// `agent.changed`. Protocol errors such as `not_found` pass through.
+    pub async fn agent_seen(&self, session_id: &str) -> Result<(), ClientError> {
+        let _: OperationResult = self
+            .request_typed(
+                METHOD_AGENT_SEEN,
+                &AgentSnapshotParams {
+                    session_id: session_id.to_string(),
+                },
+            )
+            .await?;
+        Ok(())
     }
 
     /// Watch one session's authoritative agent state and return a typed push

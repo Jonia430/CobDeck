@@ -17,9 +17,12 @@
 //!
 //! Local-only [`ProjectionCommand`] variants are ignored by this adapter:
 //! `Scroll`, `ScrollToBottom`, `ScrollTo`, `Search`, `CopyRange`, `Focus`, `SetAgent`,
-//! `MarkSeen`, `HoldPty`, `HoldResize`, `SetCellSize`, `SetLineTimestamps`,
+//! `HoldPty`, `HoldResize`, `SetCellSize`, `SetLineTimestamps`,
 //! `SetFrameInterval`, and `SetVisible`. They either belong to the local UI or
-//! have no authoritative-server counterpart.
+//! have no authoritative-server counterpart. `MarkSeen` is forwarded as
+//! `agent.seen` when the server advertises the `agent` capability and the
+//! projected session currently has `finished_unread` latched; otherwise it is
+//! a no-op. The cleared latch arrives through the `agent.changed` push.
 //!
 //! A `Kill` (including the one the projection relay emits when the handle is
 //! dropped) detaches the session with `session.detach`, leaving the remote
@@ -34,11 +37,13 @@
 //! `cob-server-client`'s [`AgentWatch`](cob_server_client::AgentWatch) in a
 //! separate task. Every complete [`AgentSnapshot`] (the initial baseline and
 //! each `agent.changed` push) is folded into the projection `SessionMeta`:
-//! status, agent identity, task, exit code and the pending interaction queue.
-//! Snapshots without an agent keep the plain terminal projection. Watch setup
-//! failures and watch stream errors only log and degrade to terminal-only
-//! updates; they never fail or disconnect the terminal session. After a
-//! reconnect, the new watch's baseline restores the complete agent state.
+//! status, agent identity, task, exit code, the `finished_unread` latch, the
+//! pending interaction queue and the canonical program status records.
+//! Snapshots without an agent keep the plain terminal projection and clear
+//! agent, pending and program status state. Watch setup failures and watch
+//! stream errors only log and degrade to terminal-only updates; they never
+//! fail or disconnect the terminal session. After a reconnect, the new watch's
+//! baseline restores the complete agent state.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -47,12 +52,13 @@ use std::sync::{Arc, Mutex, Weak};
 
 use cob_agent::{
     AgentRef, DEFAULT_AGENT_COLOR, Kind, PendingInteraction as AgentPendingInteraction,
-    SessionMeta, SessionStatus, resolve_registry,
+    ProgramRecord, ProgramState, Record, SessionMeta, SessionStatus, resolve_registry,
 };
 use cob_server_client::{Client, ClientError, SessionUpdate};
 use cob_server_protocol::{
     AgentIdentity, AgentSnapshot, AgentStatusDto, CAPABILITY_AGENT, ErrorCode, PendingInteraction,
-    ProtocolError, SessionAttachParams, SessionEventDto, SessionInput,
+    ProgramStateDto, ProgramStatusRecord, ProtocolError, SessionAttachParams, SessionEventDto,
+    SessionInput,
 };
 use cob_session::{
     ProjectionCommand, ProjectionPeer, SessionEvent, SessionHandle, spawn_projection,
@@ -427,6 +433,16 @@ impl Drop for AgentWatchSession {
     }
 }
 
+/// Whether the handshaken server advertises the `agent` capability.
+fn supports_agent(shared: &ControlShared) -> bool {
+    shared
+        .client
+        .welcome()
+        .capabilities
+        .iter()
+        .any(|capability| capability == CAPABILITY_AGENT)
+}
+
 /// Start the non-blocking agent watch for an attached session.
 ///
 /// Servers without the `agent` capability keep the plain terminal projection
@@ -436,12 +452,7 @@ fn start_agent_watch(
     session_id: &str,
     label: &str,
 ) -> Option<AgentWatchSession> {
-    let supported = shared
-        .client
-        .welcome()
-        .capabilities
-        .iter()
-        .any(|capability| capability == CAPABILITY_AGENT);
+    let supported = supports_agent(shared);
     if !supported {
         log::debug!(
             "server session {session_id} ({label}) has no agent capability; keeping terminal projection"
@@ -518,10 +529,12 @@ async fn next_agent_snapshot(watch: &mut Option<AgentWatchSession>) -> Option<Ag
 /// Fold one complete authoritative snapshot into the projection metadata.
 ///
 /// `title` and `cwd` remain owned by terminal `session.event` handling; a
-/// snapshot without an agent keeps the plain terminal projection.
+/// snapshot without an agent keeps the plain terminal projection and clears
+/// agent, pending and program status state.
 fn apply_agent_snapshot(meta: &mut SessionMeta, snapshot: AgentSnapshot) {
     meta.status = agent_status(snapshot.status);
     meta.task = snapshot.task;
+    meta.finished_unread = snapshot.finished_unread;
     if let Some(exit_code) = snapshot.exit_code {
         meta.exit_code = Some(exit_code);
     }
@@ -533,10 +546,16 @@ fn apply_agent_snapshot(meta: &mut SessionMeta, snapshot: AgentSnapshot) {
                 .iter()
                 .map(project_pending_interaction)
                 .collect();
+            meta.program_status = snapshot
+                .program_status
+                .iter()
+                .map(project_program_record)
+                .collect();
         }
         None => {
             meta.agent = None;
             meta.pending_interactions.clear();
+            meta.program_status.clear();
         }
     }
 }
@@ -576,19 +595,46 @@ fn agent_ref(identity: &AgentIdentity) -> AgentRef {
 }
 
 fn project_pending_interaction(pending: &PendingInteraction) -> AgentPendingInteraction {
-    let kind = match pending.kind.as_str() {
-        "permission" => Some(Kind::Permission),
-        "question" => Some(Kind::Question),
-        "auth" => Some(Kind::Auth),
-        _ => None,
-    };
     AgentPendingInteraction {
         id: pending.id.clone(),
-        kind,
+        kind: interaction_kind(&pending.kind),
         progress: None,
         app: None,
         title: None,
         msg: Some(pending.prompt.clone()),
+    }
+}
+
+fn interaction_kind(kind: &str) -> Option<Kind> {
+    match kind {
+        "permission" => Some(Kind::Permission),
+        "question" => Some(Kind::Question),
+        "auth" => Some(Kind::Auth),
+        _ => None,
+    }
+}
+
+fn program_state(state: ProgramStateDto) -> ProgramState {
+    match state {
+        ProgramStateDto::Idle => ProgramState::Idle,
+        ProgramStateDto::Working => ProgramState::Working,
+        ProgramStateDto::Done => ProgramState::Done,
+        ProgramStateDto::Blocked => ProgramState::Blocked,
+        ProgramStateDto::Error => ProgramState::Error,
+    }
+}
+
+fn project_program_record(record: &ProgramStatusRecord) -> ProgramRecord {
+    ProgramRecord {
+        id: record.id.clone(),
+        record: Record {
+            state: program_state(record.state),
+            kind: record.kind.as_deref().and_then(interaction_kind),
+            progress: record.progress,
+            app: record.app.clone(),
+            title: record.title.clone(),
+            msg: record.msg.clone(),
+        },
     }
 }
 
@@ -721,7 +767,7 @@ async fn drive(
             }
             Step::Command(Some(command)) => {
                 if let Some(end) =
-                    handle_command(shared, peer, session_id, label, command, stop_rx).await
+                    handle_command(shared, handle, peer, session_id, label, command, stop_rx).await
                 {
                     return end;
                 }
@@ -746,6 +792,7 @@ async fn drive(
 
 async fn handle_command(
     shared: &Arc<ControlShared>,
+    handle: &Weak<SessionHandle>,
     peer: &ProjectionPeer,
     session_id: &str,
     label: &str,
@@ -788,6 +835,18 @@ async fn handle_command(
                 Err(error) => rpc_end(peer, session_id, label, error),
             }
         }
+        ProjectionCommand::MarkSeen => {
+            let finished_unread = handle
+                .upgrade()
+                .is_some_and(|handle| handle.meta().finished_unread);
+            if !finished_unread || !supports_agent(shared) {
+                return None;
+            }
+            match client.agent_seen(session_id).await {
+                Ok(()) => None,
+                Err(error) => rpc_end(peer, session_id, label, error),
+            }
+        }
         ProjectionCommand::Kill => {
             if shared.closing.load(Ordering::SeqCst) || *stop_rx.borrow() {
                 return Some(ServerSessionEnd::Closed);
@@ -811,7 +870,6 @@ async fn handle_command(
         | ProjectionCommand::CopyRange(_)
         | ProjectionCommand::Focus(_)
         | ProjectionCommand::SetAgent { .. }
-        | ProjectionCommand::MarkSeen
         | ProjectionCommand::SetLineTimestamps(_)
         | ProjectionCommand::SetFrameInterval(_)
         | ProjectionCommand::SetVisible(_) => None,
@@ -869,15 +927,15 @@ pub(crate) mod test_support {
     use cob_server_client::ClientIdentity;
     use cob_server_protocol::{
         AgentChangedEnvelope, AgentRespondParams, AgentSnapshotParams, CAPABILITY_AGENT,
-        ClientMessage, ErrorCode, METHOD_AGENT_RESPOND, METHOD_AGENT_SNAPSHOT, METHOD_SESSION_ACK,
-        METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE, METHOD_SESSION_DETACH,
-        METHOD_SESSION_INPUT, METHOD_SESSION_RESIZE, METHOD_SESSION_SET_PALETTE, PROTOCOL_VERSION,
-        PlatformInfo, ProtocolError, ServerMessage, SessionAckParams, SessionAttachMode,
-        SessionAttachResult, SessionCloseParams, SessionCreateResult, SessionDetachParams,
-        SessionEventDto, SessionEventEnvelope, SessionInfo, SessionInput, SessionInputParams,
-        SessionResizeParams, SessionSetPaletteParams, TOPIC_AGENT_CHANGED, TOPIC_SESSION_EVENT,
-        TOPIC_TERMINAL_DELTA, TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta,
-        TerminalPalette, decode, encode,
+        ClientMessage, ErrorCode, METHOD_AGENT_RESPOND, METHOD_AGENT_SEEN, METHOD_AGENT_SNAPSHOT,
+        METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE,
+        METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_RESIZE,
+        METHOD_SESSION_SET_PALETTE, PROTOCOL_VERSION, PlatformInfo, ProtocolError, ServerMessage,
+        SessionAckParams, SessionAttachMode, SessionAttachResult, SessionCloseParams,
+        SessionCreateResult, SessionDetachParams, SessionEventDto, SessionEventEnvelope,
+        SessionInfo, SessionInput, SessionInputParams, SessionResizeParams,
+        SessionSetPaletteParams, TOPIC_AGENT_CHANGED, TOPIC_SESSION_EVENT, TOPIC_TERMINAL_DELTA,
+        TerminalDeltaEnvelope, TerminalFrame, TerminalFrameDelta, TerminalPalette, decode, encode,
     };
     use cob_term_core::{CellData, Frame, FrameData, FrameDelta, Palette};
     use serde_json::Value;
@@ -896,6 +954,8 @@ pub(crate) mod test_support {
         pub(crate) snapshot: Option<Value>,
         /// Successful `agent.respond` result (`AgentRespondResult`) as JSON.
         pub(crate) respond: Option<Value>,
+        /// Successful `agent.seen` result (`OperationResult`) as JSON.
+        pub(crate) seen: Option<Value>,
     }
 
     impl AgentScript {
@@ -903,11 +963,17 @@ pub(crate) mod test_support {
             Self {
                 snapshot: Some(snapshot),
                 respond: None,
+                seen: None,
             }
         }
 
         pub(crate) fn with_respond(mut self, respond: Value) -> Self {
             self.respond = Some(respond);
+            self
+        }
+
+        pub(crate) fn with_seen(mut self, seen: Value) -> Self {
+            self.seen = Some(seen);
             self
         }
     }
@@ -1252,6 +1318,13 @@ pub(crate) mod test_support {
                                 METHOD_AGENT_RESPOND => match agent_script
                                     .as_ref()
                                     .and_then(|script| script.respond.as_ref())
+                                {
+                                    Some(result) => ServerMessage::response_ok(id, result.clone()),
+                                    None => ServerMessage::response_err(id, unknown_method()),
+                                },
+                                METHOD_AGENT_SEEN => match agent_script
+                                    .as_ref()
+                                    .and_then(|script| script.seen.as_ref())
                                 {
                                     Some(result) => ServerMessage::response_ok(id, result.clone()),
                                     None => ServerMessage::response_err(id, unknown_method()),
@@ -1750,11 +1823,37 @@ pub(crate) mod test_support {
             "cwd": "/srv/app",
             "exit_code": 3,
             "running": true,
+            "finished_unread": true,
             "pending": [
                 { "id": "p-1", "kind": "permission", "prompt": "Allow edit?", "created_seq": 4 },
                 { "id": "p-2", "kind": "question", "prompt": "Which file?", "created_seq": 5 },
                 { "id": "p-3", "kind": "auth", "prompt": "Unlock?", "created_seq": 6 },
                 { "id": "p-4", "kind": "other", "prompt": "Other?", "created_seq": 7 }
+            ],
+            "program_status": [
+                {
+                    "id": "",
+                    "state": "blocked",
+                    "kind": "permission",
+                    "progress": 80,
+                    "app": "claude",
+                    "title": "Root task",
+                    "msg": "Allow edit?"
+                },
+                {
+                    "id": "us-east/push",
+                    "state": "working",
+                    "kind": "question",
+                    "progress": 40,
+                    "app": "deploy",
+                    "title": "US East",
+                    "msg": "Pushing image"
+                },
+                {
+                    "id": "task/child",
+                    "state": "done",
+                    "kind": "other"
+                }
             ]
         });
         let (client, mut server) = start_server_with_agent(
@@ -1830,6 +1929,71 @@ pub(crate) mod test_support {
             assert_eq!(pending.app, None);
             assert_eq!(pending.title, None);
         }
+        assert!(meta.finished_unread);
+        let program = &meta.program_status;
+        assert_eq!(program.len(), 3);
+        assert_eq!(
+            program
+                .iter()
+                .map(|record| record.id.as_str())
+                .collect::<Vec<_>>(),
+            ["", "us-east/push", "task/child"]
+        );
+        assert_eq!(
+            program
+                .iter()
+                .map(|record| record.record.state)
+                .collect::<Vec<_>>(),
+            [
+                ProgramState::Blocked,
+                ProgramState::Working,
+                ProgramState::Done
+            ]
+        );
+        assert_eq!(
+            program
+                .iter()
+                .map(|record| record.record.kind)
+                .collect::<Vec<_>>(),
+            [Some(Kind::Permission), Some(Kind::Question), None]
+        );
+        assert_eq!(
+            (
+                program[0].record.progress,
+                program[0].record.app.as_deref(),
+                program[0].record.title.as_deref(),
+                program[0].record.msg.as_deref(),
+            ),
+            (
+                Some(80),
+                Some("claude"),
+                Some("Root task"),
+                Some("Allow edit?"),
+            )
+        );
+        assert_eq!(
+            (
+                program[1].record.progress,
+                program[1].record.app.as_deref(),
+                program[1].record.title.as_deref(),
+                program[1].record.msg.as_deref(),
+            ),
+            (
+                Some(40),
+                Some("deploy"),
+                Some("US East"),
+                Some("Pushing image"),
+            )
+        );
+        assert_eq!(
+            (
+                program[2].record.progress,
+                program[2].record.app.as_deref(),
+                program[2].record.title.as_deref(),
+                program[2].record.msg.as_deref(),
+            ),
+            (None, None, None, None)
+        );
 
         drop(handle);
         drop(control);
@@ -1950,8 +2114,12 @@ pub(crate) mod test_support {
             "agent": { "id": "mystery" },
             "task": "explore",
             "running": true,
+            "finished_unread": true,
             "pending": [
                 { "id": "p-1", "kind": "permission", "prompt": "Allow?", "created_seq": 1 }
+            ],
+            "program_status": [
+                { "id": "", "state": "blocked", "kind": "permission", "progress": 25 }
             ]
         });
         let (client, mut server) = start_server_with_agent(
@@ -1981,6 +2149,8 @@ pub(crate) mod test_support {
             })
         );
         assert_eq!(meta.pending_interactions.len(), 1);
+        assert_eq!(meta.program_status.len(), 1);
+        assert!(meta.finished_unread);
 
         let plain = agent_snapshot(serde_json::json!({
             "session_id": SESSION_ID,
@@ -1989,6 +2159,9 @@ pub(crate) mod test_support {
             "running": true,
             "pending": [
                 { "id": "orphan", "kind": "question", "prompt": "No agent?", "created_seq": 2 }
+            ],
+            "program_status": [
+                { "id": "orphan", "state": "blocked", "kind": "question" }
             ]
         }));
         server.push(agent_changed_message(&plain));
@@ -2000,9 +2173,174 @@ pub(crate) mod test_support {
             meta.pending_interactions.is_empty(),
             "a snapshot without an agent keeps the terminal projection"
         );
+        assert!(
+            meta.program_status.is_empty(),
+            "a snapshot without an agent clears program status records"
+        );
+        assert!(!meta.finished_unread);
 
         drop(handle);
         drop(control);
+        server.finish().await;
+    }
+
+    #[test]
+    fn program_state_dto_maps_every_variant() {
+        for (dto, expected) in [
+            (ProgramStateDto::Idle, ProgramState::Idle),
+            (ProgramStateDto::Working, ProgramState::Working),
+            (ProgramStateDto::Done, ProgramState::Done),
+            (ProgramStateDto::Blocked, ProgramState::Blocked),
+            (ProgramStateDto::Error, ProgramState::Error),
+        ] {
+            assert_eq!(program_state(dto), expected);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mark_seen_forwards_agent_seen_and_push_clears_finished_unread() {
+        let frame0 = session_frame(&[], 1);
+        let attach_result = snapshot_attach_result(SESSION_ID, frame0, 1, 1);
+        let baseline = serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 1,
+            "status": "idle",
+            "agent": { "id": "claude", "version": "2.1.0" },
+            "task": "finished task",
+            "running": true,
+            "finished_unread": true
+        });
+        let cleared = agent_snapshot(serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 2,
+            "status": "idle",
+            "agent": { "id": "claude", "version": "2.1.0" },
+            "task": "finished task",
+            "running": true,
+            "finished_unread": false
+        }));
+        let script = AgentScript::snapshot(baseline).with_seen(serde_json::json!({ "ok": true }));
+        let (client, mut server) =
+            start_server_with_agent(attach_result, HashMap::new(), script).await;
+        let (handle, control) = spawn_server_session(
+            Arc::new(client),
+            SESSION_ID.to_string(),
+            LABEL.to_string(),
+            None,
+        );
+        expect_attach_params(&mut server).await;
+        wait_frame(&handle).await;
+        expect_agent_snapshot_request(&mut server).await;
+        let meta = expect_meta_event(&handle).await;
+        assert!(meta.finished_unread);
+
+        handle.mark_seen();
+        let params = server.expect_request(METHOD_AGENT_SEEN).await;
+        let params: AgentSnapshotParams =
+            serde_json::from_value(params).expect("agent.seen params");
+        assert_eq!(params.session_id, SESSION_ID);
+        assert!(
+            handle.meta().finished_unread,
+            "the projection latch clears only when the server push arrives"
+        );
+
+        server.push(agent_changed_message(&cleared));
+        let meta = expect_meta_event(&handle).await;
+        assert!(!meta.finished_unread);
+        assert_eq!(meta.task.as_deref(), Some("finished task"));
+
+        drop(handle);
+        drop(control);
+        server.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mark_seen_without_finished_unread_does_not_send_agent_seen() {
+        let frame0 = session_frame(&[], 1);
+        let attach_result = snapshot_attach_result(SESSION_ID, frame0, 1, 1);
+        let baseline = serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 1,
+            "status": "idle",
+            "agent": { "id": "claude", "version": "2.1.0" },
+            "running": true,
+            "finished_unread": false
+        });
+        let script = AgentScript::snapshot(baseline).with_seen(serde_json::json!({ "ok": true }));
+        let (client, mut server) =
+            start_server_with_agent(attach_result, HashMap::new(), script).await;
+        let (handle, control) = spawn_server_session(
+            Arc::new(client),
+            SESSION_ID.to_string(),
+            LABEL.to_string(),
+            None,
+        );
+        expect_attach_params(&mut server).await;
+        wait_frame(&handle).await;
+        expect_agent_snapshot_request(&mut server).await;
+        let meta = expect_meta_event(&handle).await;
+        assert!(!meta.finished_unread);
+
+        handle.mark_seen();
+        // The ordered follow-up input RPC proves no agent.seen was sent first.
+        handle.write(b"x");
+        let params = server.expect_request(METHOD_SESSION_INPUT).await;
+        let params: SessionInputParams = serde_json::from_value(params).expect("session.input");
+        assert_eq!(params.session_id, SESSION_ID);
+        assert_eq!(params.input, SessionInput::bytes(b"x"));
+
+        drop(handle);
+        drop(control);
+        server.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mark_seen_without_agent_capability_does_not_send_agent_seen() {
+        let frame0 = session_frame(&[], 1);
+        let attach_result = snapshot_attach_result(SESSION_ID, frame0, 1, 1);
+        // A server without the `agent` capability never answers agent.* RPCs.
+        let (client, mut server) = start_server(attach_result, HashMap::new()).await;
+        let (handle, peer) = spawn_projection(LABEL.to_string());
+        let handle = Arc::new(handle);
+        let mut meta = (*handle.meta()).clone();
+        meta.finished_unread = true;
+        peer.publish_meta(meta);
+        assert!(handle.meta().finished_unread);
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (end_tx, _end_rx) = watch::channel(None::<ServerSessionEnd>);
+        let shared = Arc::new(ControlShared {
+            client: Arc::new(client),
+            session_id: SESSION_ID.to_string(),
+            resume: Mutex::new(None),
+            closing: AtomicBool::new(false),
+            attach_not_found: AtomicBool::new(false),
+            stop_tx,
+            end_tx,
+        });
+        let end = handle_command(
+            &shared,
+            &Arc::downgrade(&handle),
+            &peer,
+            SESSION_ID,
+            LABEL,
+            ProjectionCommand::MarkSeen,
+            &stop_rx,
+        )
+        .await;
+        assert!(end.is_none());
+
+        // A follow-up RPC on the same client proves no agent.seen was queued.
+        shared
+            .client
+            .session_detach(SESSION_ID)
+            .await
+            .expect("detach");
+        server.expect_request(METHOD_SESSION_DETACH).await;
+
+        drop(shared);
+        drop(handle);
+        drop(peer);
         server.finish().await;
     }
 
