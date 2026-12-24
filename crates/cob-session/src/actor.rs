@@ -2370,11 +2370,14 @@ mod tests {
     /// queue deterministically instead of racing a fast actor.
     struct GatedBackend {
         gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        entered: Arc<AtomicUsize>,
         writes: Arc<AtomicUsize>,
+        closes: Arc<AtomicUsize>,
     }
 
     impl Backend for GatedBackend {
         fn write(&mut self, _bytes: &[u8]) -> anyhow::Result<()> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
             let (lock, wake) = &*self.gate;
             let mut open = lock.lock().expect("gate lock");
             while !*open {
@@ -2388,7 +2391,9 @@ mod tests {
             Ok(())
         }
 
-        fn close(&mut self) {}
+        fn close(&mut self) {
+            self.closes.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     #[test]
@@ -2397,7 +2402,9 @@ mod tests {
         let writes = Arc::new(AtomicUsize::new(0));
         let backend: Box<dyn Backend> = Box::new(GatedBackend {
             gate: gate.clone(),
+            entered: Arc::new(AtomicUsize::new(0)),
             writes: writes.clone(),
+            closes: Arc::new(AtomicUsize::new(0)),
         });
         let (_feed_tx, feed_rx) = crossbeam_channel::bounded(FEED_CAPACITY);
         let handle = spawn_actor(
@@ -2466,6 +2473,75 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(sent.load(Ordering::SeqCst), total);
+    }
+
+    #[test]
+    fn a_dropped_handle_closes_the_backend_when_kill_cannot_be_queued() {
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let backend: Box<dyn Backend> = Box::new(GatedBackend {
+            gate: gate.clone(),
+            entered: entered.clone(),
+            writes: writes.clone(),
+            closes: closes.clone(),
+        });
+        let (_feed_tx, feed_rx) = crossbeam_channel::bounded(FEED_CAPACITY);
+        let handle = spawn_actor(
+            ActorConfig {
+                cols: 20,
+                rows: 4,
+                scrollback: 100,
+                label: "disconnect".to_string(),
+                kind: SessionKind::Local,
+                shell_pid: None,
+                palette: Palette::default(),
+                black_background_is_default: false,
+            },
+            backend,
+            feed_rx,
+        )
+        .expect("spawn actor");
+
+        // Wait until the actor is blocked inside the first write, then fill
+        // every remaining command slot so `SessionHandle::drop`'s
+        // `try_send(Kill)` cannot fit.
+        handle.write(b"x");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while entered.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the actor never started writing");
+            thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..COMMAND_CAPACITY {
+            handle.write(b"x");
+        }
+        drop(handle);
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+
+        {
+            let (lock, wake) = &*gate;
+            *lock.lock().expect("gate lock") = true;
+            wake.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while closes.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the actor exited on a closed command channel without closing its backend"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            closes.load(Ordering::SeqCst),
+            1,
+            "close must run exactly once"
+        );
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            COMMAND_CAPACITY + 1,
+            "queued writes must drain before the channel disconnect"
+        );
     }
 
     #[test]

@@ -76,9 +76,10 @@ const _: () = assert!(
     SHELLS_PER_TRANSPORT + SFTP_CHANNEL_BUDGET + RESERVED_CONTROL_CHANNELS <= TOTAL_CHANNEL_BUDGET
 );
 /// Default upper bound on authenticated transports in one pool. With one
-/// shell per transport this leaves room for 128 terminals; transports are
-/// still opened only on demand.
-pub const DEFAULT_MAX_TRANSPORTS: usize = 128;
+/// shell per transport this leaves room for 512 terminals per host; transports
+/// are still opened only on demand, so a smaller session never pays for the
+/// bound.
+pub const DEFAULT_MAX_TRANSPORTS: usize = 512;
 /// Default time an idle transport beyond the first is kept before closing.
 pub const DEFAULT_IDLE_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTH_BACKOFF_BASE: Duration = Duration::from_millis(500);

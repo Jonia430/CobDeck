@@ -187,7 +187,7 @@ UI：
 ### 6.5 容量与第二条连接
 
 - 当前每条 transport 预算为总 10、固定 1 个 shell、SFTP 1，并保留 exec/探针控制容量；在 OpenSSH 默认 `MaxSessions=10` 下每个终端独占一条 transport，同时保留共享 SFTP 与控制通道容量。shell 槽一次性使用，占用后后续终端自动认证下一条 transport，不再向用户返回 `MaxSessions` 配额错误。
-- 已实现连接池：`RemoteWindow.control` 维护按需扩容的 transport pool，关闭 pane 只关闭该 shell channel，transport 的 shell 槽已永久消费、不再承载新 shell，transport 仍可服务控制/SFTP 或被空闲回收；探针锚点是 PID，不受 transport 归属影响；link 不健康时既有 channel 立即失败，单 channel 输出背压由独立 reader 隔离；空闲 transport 自动收缩到至少一条，池总量受 `max_transports` 限制（默认 128），认证失败按指数退避。后续只保留显式 `MaxSessions` 探测。
+- 已实现连接池：`RemoteWindow.control` 维护按需扩容的 transport pool，关闭 pane 只关闭该 shell channel，transport 的 shell 槽已永久消费、不再承载新 shell，transport 仍可服务控制/SFTP 或被空闲回收；探针锚点是 PID，不受 transport 归属影响；link 不健康时既有 channel 立即失败，单 channel 输出背压由独立 reader 隔离；空闲 transport 自动收缩到至少一条，池总量受 `max_transports` 限制（默认 512），认证失败按指数退避。后续只保留显式 `MaxSessions` 探测。
 
 ### 6.6 文档与测试同步
 

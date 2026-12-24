@@ -11216,11 +11216,10 @@ impl DeckApp {
             return;
         }
         space.clear_preview_tab(&source_tab_id);
-        let source_removed = space.layout.tab(&source_tab_id).is_none();
-        if source_removed {
-            self.pane_docks
-                .remove(&pane_dock_key(&host_id, &workspace_id, &source_tab_id));
-        }
+        // Drop the source tab's cached Dock even when the tab survives: its
+        // panels hold a strong reference to the pane that just moved into the
+        // new tab, which would otherwise pin the pane after it is closed.
+        self.drop_pane_dock(&host_id, &workspace_id, &source_tab_id);
         self.focus_active_tab(window, cx);
         self.reconcile_marks(cx);
         self.sync_pane_visibility(cx);
@@ -19341,6 +19340,46 @@ mod session_pane_zoom_tests {
     }
 
     #[gpui_kit::test]
+    fn dragging_a_pane_out_of_a_split_tab_releases_the_source_dock(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_id = shell.workspace_a.clone();
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "1", "a"));
+        assert!(layout.split_pane("t1", "a", SplitDirection::Row, "s1", "b", 0.5));
+        set_layout(&mut shell, &workspace_id, layout.clone());
+        let key = install_dock(
+            &mut shell,
+            &workspace_id,
+            "t1",
+            snapshot_for(&layout, "t1", "a"),
+        );
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.detach_pane_into_new_tab("b", Some(1), window, cx);
+            });
+        });
+
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            let space = &app.spaces[&workspace_id];
+            let source = space.layout.tab("t1").expect("source tab survives");
+            assert_eq!(source.leaves(), vec!["a"]);
+            let new_tab = space
+                .layout
+                .tabs
+                .iter()
+                .find(|tab| tab.id != "t1")
+                .expect("pane moved into a new tab");
+            assert_eq!(new_tab.leaves(), vec!["b"]);
+            assert!(
+                !app.pane_docks.contains_key(&key),
+                "the surviving source tab must not keep a stale Dock for the moved pane"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     fn closing_a_tab_releases_its_cached_pane_dock(cx: &mut TestAppContext) {
         let mut shell = open_shell(cx);
         let workspace_id = shell.workspace_a.clone();
@@ -19419,6 +19458,54 @@ mod session_pane_zoom_tests {
             assert!(app.workspaces.get(&workspace_id).is_none());
             assert!(!app.spaces.contains_key(&workspace_id));
             assert!(!app.pane_docks.contains_key(&key));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn deleting_a_workspace_kills_its_terminals(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_id = shell.workspace_b.clone();
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "1", "p1"));
+        set_layout(&mut shell, &workspace_id, layout.clone());
+        let key = install_dock(
+            &mut shell,
+            &workspace_id,
+            "t1",
+            snapshot_for(&layout, "t1", "p1"),
+        );
+        let terminal = shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                let root = app.spaces[&workspace_id].root.clone();
+                let space = app.spaces.get_mut(&workspace_id).expect("workspace b");
+                super::DeckApp::install_local_terminal(space, "p1".to_string(), root, window, cx)
+            })
+        });
+        shell.cx.update(|_, cx| {
+            assert!(
+                terminal.read(cx).is_connected(),
+                "local pane starts with a live session"
+            );
+        });
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                app.remove_workspace_now(&workspace_id, window, cx);
+            });
+        });
+
+        shell.cx.update(|_, cx| {
+            let app = shell.app.read(cx);
+            assert!(app.workspaces.get(&workspace_id).is_none());
+            assert!(!app.spaces.contains_key(&workspace_id));
+            assert!(!app.pane_docks.contains_key(&key));
+            // The test keeps its own Entity handle: dropping the Space alone
+            // leaves the pane's session alive, so this only clears after the
+            // workspace deletion explicitly killed the terminal.
+            assert!(
+                !terminal.read(cx).is_connected(),
+                "deleting a workspace must kill its terminals"
+            );
         });
     }
 

@@ -99,7 +99,7 @@ cargo test -p cobdeck local_pane_creation_stress -- --ignored --nocapture
 #### SSH 压力：`ssh_pane_creation_stress`
 
 - 使用 `cob-ssh::test_support::TestSshServer` 进程内 SSH 服务器，覆盖真实 TCP、host key 信任、公钥认证、session channel、PTY、shell 请求和终端 actor 全链路；
-- 默认创建 16 个 SSH pane；`COBDECK_STRESS_SSH_PANES` 可调大（默认池上限 `DEFAULT_MAX_TRANSPORTS = 128`，每个 transport 一个 shell，因此默认最多 128 个 SSH shell）；
+- 默认创建 16 个 SSH pane；`COBDECK_STRESS_SSH_PANES` 可调大（默认池上限 `DEFAULT_MAX_TRANSPORTS = 512`，每个 transport 一个 shell，因此默认最多 512 个 SSH shell）；
 - 输出：实体创建耗时、全部连接完成耗时及每 pane 毫秒数；
 - 断言：每个 pane 成功连接；`server.shell_requests == pane 数`；关闭全部 tab 后 `pane_docks` 为空；关闭 SSH 池后 `server.active_connections == 0`（无残留 transport）。
 
@@ -121,13 +121,13 @@ $env:COBDECK_REAL_SSH_PASSWORD = "<password>"
 cargo test -p cob-ssh --test real_ssh_regression -- --ignored --nocapture
 ```
 
-该测试会真实打开 100 个 shell（4 工作区 × 25 pane），验证连接池跨 `MaxSessions` 扩容与重连。
+该测试默认真实打开 100 个 shell（4 工作区 × 25 pane；`COBDECK_REAL_SSH_PANES` 可调大，例如 256），验证连接池跨 `MaxSessions` 扩容与重连。实测 256 个连接通过；512 在约 290 个连接时服务端拒绝新 channel，属服务端资源上限而非客户端 `max_transports`。
 
 ### 3.3 上限说明
 
 - **UI 栈深度**：同方向 split 已展平；交替方向 split 深度受 16 MB 栈保留约束，远高于此前 1 MB 下的崩溃阈值。
 - **本地 pane**：没有应用内硬上限，受系统资源约束；压力测试用于测量目标规模与速度。
-- **SSH pane**：软上限为 `max_transports`（默认 128），按“每 transport 一个交互 shell”规划；达到上限时返回明确错误，不静默挂起。上限行为由 `ssh_pane_creation_stops_at_transport_limit_cleanly` 固定验证。
+- **SSH pane**：软上限为 `max_transports`（默认 512），按“每 transport 一个交互 shell”规划；达到上限时返回明确错误，不静默挂起。上限行为由 `ssh_pane_creation_stops_at_transport_limit_cleanly` 固定验证。
 
 ## 4. 本次教训（检查清单）
 
