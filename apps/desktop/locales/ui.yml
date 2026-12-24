@@ -1870,3 +1870,48 @@ _version: 2
 "工作区「{name}」超过 {days} 天未打开，已回收 {count} 个远端会话并恢复布局":
   en: "Workspace \"{name}\" was not opened for more than {days} days; reclaimed {count} remote session(s) and restored the layout"
   zh-CN: "工作区「{name}」超过 {days} 天未打开，已回收 {count} 个远端会话并恢复布局"
+"权限":
+  en: "Permission"
+  zh-CN: "权限"
+"提问":
+  en: "Question"
+  zh-CN: "提问"
+"认证":
+  en: "Auth"
+  zh-CN: "认证"
+"其他":
+  en: "Other"
+  zh-CN: "其他"
+"待处理交互":
+  en: "Pending interaction"
+  zh-CN: "待处理交互"
+"主状态":
+  en: "Main status"
+  zh-CN: "主状态"
+"上一条":
+  en: "Previous"
+  zh-CN: "上一条"
+"下一条":
+  en: "Next"
+  zh-CN: "下一条"
+"发送":
+  en: "Send"
+  zh-CN: "发送"
+"发送中…":
+  en: "Sending…"
+  zh-CN: "发送中…"
+"发送失败：{error}":
+  en: "Send failed: {error}"
+  zh-CN: "发送失败：{error}"
+"还有 {count} 条":
+  en: "{count} more"
+  zh-CN: "还有 {count} 条"
+"完成":
+  en: "Done"
+  zh-CN: "完成"
+"受阻":
+  en: "Blocked"
+  zh-CN: "受阻"
+"输入回复…":
+  en: "Type a reply…"
+  zh-CN: "输入回复…"

@@ -23,14 +23,15 @@ use gpui_kit::Focusable as _;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::Button,
+    input::{InputEvent, InputState},
     label::Label,
     menu::{PopupMenu, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Pixels, Point,
-    Render, SharedString, Subscription, Window, anchored, deferred, div, px,
+    AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, KeyDownEvent,
+    Pixels, Point, Render, SharedString, Subscription, Window, anchored, deferred, div, px,
 };
 
 use crate::command_history::CommandHistoryStore;
@@ -40,6 +41,7 @@ use crate::server_session::{
     ServerSessionControl, ServerSessionEnd, ServerSessionRecord, ServerSessionScope,
     spawn_server_session,
 };
+use crate::ui::agent_prompt::{self, PendingPromptState};
 
 /// Signal to the shell: title/status changed, the pane was activated, a turn
 /// finished while hidden, or Ctrl+wheel requested a zoom step.
@@ -188,6 +190,13 @@ pub struct TerminalPane {
     /// At most one automatic replacement is attempted when a persisted server
     /// session identity returns `NotFound`.
     server_not_found_fallback_used: bool,
+    /// Selection, in-flight reply and error state of the server prompt bar.
+    agent_prompt: PendingPromptState,
+    /// Single-line reply input, created lazily once a window is available.
+    agent_prompt_input: Option<Entity<InputState>>,
+    _agent_prompt_input_sub: Option<Subscription>,
+    /// Watches one in-flight `agent.respond` result; dropped on reset.
+    _agent_prompt_task: gpui_kit::Task<()>,
     /// Initial SSH shell adopted when a pending pane falls back to SFTP.
     pending_shell: Option<cob_ssh::SshSession>,
     /// The connecting placeholder was focused (or the user clicked retry), so
@@ -274,6 +283,10 @@ impl TerminalPane {
             server_session: None,
             server_scope: None,
             server_not_found_fallback_used: false,
+            agent_prompt: PendingPromptState::default(),
+            agent_prompt_input: None,
+            _agent_prompt_input_sub: None,
+            _agent_prompt_task: cx.spawn(async move |_, _| {}),
             pending_shell: None,
             focus_on_ready: false,
             pending_context_menu: None,
@@ -339,6 +352,10 @@ impl TerminalPane {
             server_session,
             server_scope: scope,
             server_not_found_fallback_used: false,
+            agent_prompt: PendingPromptState::default(),
+            agent_prompt_input: None,
+            _agent_prompt_input_sub: None,
+            _agent_prompt_task: cx.spawn(async move |_, _| {}),
             pending_shell,
             focus_on_ready: false,
             pending_context_menu: None,
@@ -403,6 +420,10 @@ impl TerminalPane {
             server_session,
             server_scope: scope,
             server_not_found_fallback_used: false,
+            agent_prompt: PendingPromptState::default(),
+            agent_prompt_input: None,
+            _agent_prompt_input_sub: None,
+            _agent_prompt_task: cx.spawn(async move |_, _| {}),
             pending_shell: None,
             focus_on_ready: false,
             pending_context_menu: None,
@@ -500,6 +521,10 @@ impl TerminalPane {
             server_session: None,
             server_scope: None,
             server_not_found_fallback_used: false,
+            agent_prompt: PendingPromptState::default(),
+            agent_prompt_input: None,
+            _agent_prompt_input_sub: None,
+            _agent_prompt_task: cx.spawn(async move |_, _| {}),
             pending_shell: None,
             focus_on_ready: false,
             pending_context_menu: None,
@@ -523,6 +548,7 @@ impl TerminalPane {
     }
 
     fn install_view(&mut self, cx: &mut Context<Self>) {
+        self.reset_agent_prompt(cx);
         let Some(session) = self.session.clone() else {
             return;
         };
@@ -580,6 +606,7 @@ impl TerminalPane {
         match event {
             TerminalViewEvent::MetaChanged => {
                 self.sync_finished(cx);
+                self.sync_agent_prompt();
                 cx.emit(PaneEvent::Changed);
             }
             TerminalViewEvent::Activated => cx.emit(PaneEvent::Activated),
@@ -639,6 +666,189 @@ impl TerminalPane {
         // the local edge tracker does not stay stuck at `true` while waiting
         // for the actor's follow-up metadata event.
         self.finished_unread = meta.finished_unread && !acknowledged;
+    }
+
+    fn reset_agent_prompt(&mut self, cx: &mut Context<Self>) {
+        self.agent_prompt.reset();
+        self.agent_prompt_input = None;
+        self._agent_prompt_input_sub = None;
+        self._agent_prompt_task = cx.spawn(async move |_, _| {});
+    }
+
+    fn drop_agent_prompt_input(&mut self) {
+        self.agent_prompt_input = None;
+        self._agent_prompt_input_sub = None;
+    }
+
+    fn sync_agent_prompt(&mut self) {
+        let Some(session) = &self.session else {
+            self.agent_prompt.reset();
+            self.drop_agent_prompt_input();
+            return;
+        };
+        let pending = session.meta().pending_interactions.clone();
+        if self.agent_prompt.sync_queue(&pending).is_none() {
+            self.drop_agent_prompt_input();
+        }
+    }
+
+    fn ensure_agent_prompt_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(input) = &self.agent_prompt_input {
+            return input.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("输入回复…")));
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| match event {
+                InputEvent::PressEnter { .. } => this.submit_agent_reply(cx),
+                InputEvent::Change => {
+                    let current = this.session.as_ref().and_then(|session| {
+                        let pending = session.meta().pending_interactions.clone();
+                        agent_prompt::current_pending(&pending, this.agent_prompt.selected)
+                            .map(|item| item.id.clone())
+                    });
+                    this.agent_prompt.draft_for = current;
+                    cx.notify();
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
+        self.agent_prompt_input = Some(input.clone());
+        self._agent_prompt_input_sub = Some(subscription);
+        input
+    }
+
+    fn step_agent_prompt(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = self
+            .session
+            .as_ref()
+            .map(|session| session.meta().pending_interactions.clone())
+            .unwrap_or_default();
+        if pending.is_empty() {
+            return;
+        }
+        let moved = if forward {
+            self.agent_prompt.select_next(pending.len())
+        } else {
+            self.agent_prompt.select_previous(pending.len())
+        };
+        if !moved {
+            return;
+        }
+        self.agent_prompt.error = None;
+        self.agent_prompt.draft_for = pending
+            .get(self.agent_prompt.selected)
+            .map(|item| item.id.clone());
+        if let Some(input) = self.agent_prompt_input.clone() {
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    fn agent_prompt_escape(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key != "escape" {
+            return;
+        }
+        let Some(input) = &self.agent_prompt_input else {
+            return;
+        };
+        if window.focused(cx).as_ref() != Some(&input.focus_handle(cx)) {
+            return;
+        }
+        cx.stop_propagation();
+        let target = self.focus_handle(cx);
+        window.focus(&target, cx);
+    }
+
+    fn submit_agent_reply(&mut self, cx: &mut Context<Self>) {
+        if !self.is_server() || self.agent_prompt.is_sending() {
+            return;
+        }
+        let Some(control) = self.server_control.clone() else {
+            return;
+        };
+        let pending = self
+            .session
+            .as_ref()
+            .map(|session| session.meta().pending_interactions.clone())
+            .unwrap_or_default();
+        let Some(current) = agent_prompt::current_pending(&pending, self.agent_prompt.selected)
+        else {
+            return;
+        };
+        let interaction_id = current.id.clone();
+        let text = self
+            .agent_prompt_input
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        let Some(input) = agent_prompt::reply_input(&text) else {
+            return;
+        };
+        if !self.agent_prompt.begin_send(&interaction_id) {
+            return;
+        }
+        let generation = self.remote_connect_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        let reply_id = interaction_id.clone();
+        crate::runtime::runtime().spawn(async move {
+            let result = control
+                .respond_interaction(&reply_id, input)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result).await;
+        });
+        self._agent_prompt_task = cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_agent_reply(generation, &interaction_id, result, window, cx);
+            });
+        });
+        cx.notify();
+    }
+
+    fn finish_agent_reply(
+        &mut self,
+        generation: u64,
+        interaction_id: &str,
+        result: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_connect_generation != generation
+            || !self.is_server()
+            || self.server_control.is_none()
+        {
+            self.agent_prompt.abort_send(interaction_id);
+            return;
+        }
+        let succeeded = result.is_ok();
+        if !self.agent_prompt.finish_send(interaction_id, result.err()) {
+            return;
+        }
+        if succeeded && let Some(input) = self.agent_prompt_input.clone() {
+            let had_focus = window.focused(cx).as_ref() == Some(&input.focus_handle(cx));
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+            if had_focus {
+                let target = self.focus_handle(cx);
+                window.focus(&target, cx);
+            }
+        }
+        cx.notify();
+        cx.emit(PaneEvent::Changed);
     }
 
     fn start_remote(
@@ -997,6 +1207,7 @@ impl TerminalPane {
         else {
             return;
         };
+        self.reset_agent_prompt(cx);
         let generation = self.remote_connect_generation;
         let record = self.server_session.clone();
         let label = config.label();
@@ -1162,6 +1373,7 @@ impl TerminalPane {
         if self.remote_connect_generation != generation {
             return;
         }
+        self.reset_agent_prompt(cx);
         let label = self.remote_label();
         match end {
             ServerSessionEnd::Exited { code } => {
@@ -1256,6 +1468,7 @@ impl TerminalPane {
     }
 
     fn finish_ended_server_session(&mut self, cx: &mut Context<Self>) {
+        self.reset_agent_prompt(cx);
         self.server_control = None;
         self.clear_server_session_record(cx);
         self.session = None;
@@ -1302,6 +1515,7 @@ impl TerminalPane {
         let Some(control) = self.server_control.take() else {
             return;
         };
+        self.reset_agent_prompt(cx);
         // Mark closing before the RPC starts so an immediate UI removal's
         // handle drop ends Closed instead of detaching the session.
         control.mark_closing();
@@ -1354,6 +1568,7 @@ impl TerminalPane {
         if let Some(session) = self.session.take() {
             session.kill();
         }
+        self.reset_agent_prompt(cx);
         self.server_control = None;
         self.view = None;
         self._view_subscription = None;
@@ -1617,6 +1832,7 @@ impl TerminalPane {
         if let Some(session) = self.session.take() {
             session.kill();
         }
+        self.reset_agent_prompt(cx);
         self.server_control = None;
         self.pending_shell = None;
         self.view = None;
@@ -1884,6 +2100,7 @@ impl TerminalPane {
         if let Some(session) = self.session.take() {
             session.kill();
         }
+        self.reset_agent_prompt(cx);
         self.server_control = None;
         self.view = None;
         self._view_subscription = None;
@@ -2150,38 +2367,95 @@ impl Render for TerminalPane {
 
         let remote_ended = self.is_remote() && self.exit.is_some();
         let reconnect_armed = self.remote_reconnect.armed();
+        let agent_meta = self.session.as_ref().map(|session| session.meta());
+        let is_server = self.is_server();
+        let has_server_control = self.server_control.is_some();
+        let show_agent_prompt = agent_meta.as_ref().is_some_and(|meta| {
+            agent_prompt::should_show_prompt_bar(
+                is_server,
+                has_server_control,
+                &meta.pending_interactions,
+                &meta.program_status,
+            )
+        });
+        let prompt_input = if show_agent_prompt
+            && agent_meta
+                .as_ref()
+                .is_some_and(|meta| !meta.pending_interactions.is_empty())
+        {
+            Some(self.ensure_agent_prompt_input(window, cx))
+        } else {
+            None
+        };
+        let agent_prompt_bar = if show_agent_prompt {
+            let meta = agent_meta.as_ref().expect("agent metadata checked");
+            let can_send = prompt_input
+                .as_ref()
+                .is_some_and(|input| !input.read(cx).value().trim().is_empty());
+            let bar = agent_prompt::PromptBarView {
+                pending: &meta.pending_interactions,
+                selected: self.agent_prompt.selected,
+                input: prompt_input.as_ref(),
+                can_send,
+                sending: self.agent_prompt.is_sending(),
+                error: self.agent_prompt.error.as_deref(),
+                program_status: &meta.program_status,
+            };
+            let actions = agent_prompt::PromptBarActions {
+                previous: cx.listener(|this, _: &gpui_kit::ClickEvent, window, cx| {
+                    this.step_agent_prompt(false, window, cx)
+                }),
+                next: cx.listener(|this, _: &gpui_kit::ClickEvent, window, cx| {
+                    this.step_agent_prompt(true, window, cx)
+                }),
+                send: cx.listener(|this, _: &gpui_kit::ClickEvent, _window, cx| {
+                    this.submit_agent_reply(cx)
+                }),
+                escape: cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    this.agent_prompt_escape(event, window, cx)
+                }),
+            };
+            Some(agent_prompt::render_prompt_bar(bar, actions, cx))
+        } else {
+            None
+        };
+        let bottom_overlay = remote_ended || agent_prompt_bar.is_some();
         div()
             .size_full()
             .relative()
             .child(view)
             .children(context_menu)
-            .children(remote_ended.then(|| {
+            .children(bottom_overlay.then(|| {
                 v_flex()
                     .absolute()
                     .left_0()
                     .right_0()
                     .bottom_0()
-                    .p_2()
-                    .items_center()
-                    .bg(cx.theme().popover)
-                    .gap_2()
-                    .child(
-                        Label::new(if reconnect_armed {
-                            tr("再按一次 Enter 重新连接")
-                        } else {
-                            tr("按 Enter 确认重新连接")
-                        })
-                        .text_xs()
-                        .text_color(cx.theme().warning),
-                    )
-                    .child(
-                        Button::new("v1-remote-reconnect")
-                            .xsmall()
-                            .label(tr("重新连接"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.restart_from_ui(window, cx);
-                            })),
-                    )
+                    .children(remote_ended.then(|| {
+                        v_flex()
+                            .p_2()
+                            .items_center()
+                            .bg(cx.theme().popover)
+                            .gap_2()
+                            .child(
+                                Label::new(if reconnect_armed {
+                                    tr("再按一次 Enter 重新连接")
+                                } else {
+                                    tr("按 Enter 确认重新连接")
+                                })
+                                .text_xs()
+                                .text_color(cx.theme().warning),
+                            )
+                            .child(
+                                Button::new("v1-remote-reconnect")
+                                    .xsmall()
+                                    .label(tr("重新连接"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.restart_from_ui(window, cx);
+                                    })),
+                            )
+                    }))
+                    .children(agent_prompt_bar)
             }))
             .into_any_element()
     }
@@ -2216,18 +2490,19 @@ mod tests {
     use crate::server_session::{
         ServerSessionKey, ServerSessionRegistry, ServerSessionScope,
         test_support::{
-            SESSION_ID, TestServer, assert_frame_eq, delta_between, delta_message, event_message,
-            session_frame, session_info, snapshot_attach_result, start_server,
-            start_server_with_attach_script, start_server_with_create,
+            AgentScript, SESSION_ID, TestServer, assert_frame_eq, delta_between, delta_message,
+            event_message, session_frame, session_info, snapshot_attach_result, start_server,
+            start_server_with_agent, start_server_with_attach_script, start_server_with_create,
         },
     };
     use cob_agent::SessionStatus;
     use cob_server_protocol::{
-        ErrorCode, METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE,
-        METHOD_SESSION_CREATE, METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_RESIZE,
-        ProtocolError, SessionAckParams, SessionAttachMode, SessionAttachParams,
-        SessionAttachResult, SessionCreateParams, SessionDetachParams, SessionEventDto,
-        SessionInput, SessionInputParams, SessionResizeParams, TerminalDeltaEnvelope,
+        AgentRespondParams, ErrorCode, METHOD_AGENT_RESPOND, METHOD_AGENT_SNAPSHOT,
+        METHOD_SESSION_ACK, METHOD_SESSION_ATTACH, METHOD_SESSION_CLOSE, METHOD_SESSION_CREATE,
+        METHOD_SESSION_DETACH, METHOD_SESSION_INPUT, METHOD_SESSION_RESIZE, ProtocolError,
+        SessionAckParams, SessionAttachMode, SessionAttachParams, SessionAttachResult,
+        SessionCreateParams, SessionDetachParams, SessionEventDto, SessionInput,
+        SessionInputParams, SessionResizeParams, TerminalDeltaEnvelope,
     };
     use cob_session::ProcessActivity;
     use cob_term_core::{Frame, Palette};
@@ -3402,5 +3677,132 @@ mod tests {
             pane.update(cx, |pane, cx| pane.kill(cx));
         });
         ssh_server.disconnect_all();
+    }
+
+    #[gpui_kit::test]
+    fn server_pane_prompt_bar_shows_pending_interaction_and_sends_reply(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let (mut ssh_server, config, control) = remote_config_and_control();
+        let frame0 = session_frame(&[(0, 'P')], 10);
+        let attach_result = snapshot_attach_result(SESSION_ID, frame0, 5, 3);
+        let baseline = serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 1,
+            "status": "blocked",
+            "agent": { "id": "claude", "version": "2.1.0" },
+            "task": "approve edit",
+            "running": true,
+            "pending": [
+                { "id": "p-1", "kind": "permission", "prompt": "Allow edit?", "created_seq": 1 }
+            ]
+        });
+        let after = serde_json::json!({
+            "session_id": SESSION_ID,
+            "seq": 2,
+            "status": "working",
+            "agent": { "id": "claude", "version": "2.1.0" },
+            "running": true
+        });
+        let script =
+            AgentScript::snapshot(baseline).with_respond(serde_json::json!({ "snapshot": after }));
+        let (client, mut server) = crate::runtime::runtime().block_on(start_server_with_agent(
+            attach_result,
+            HashMap::new(),
+            script,
+        ));
+        let registry = ServerSessionRegistry::new();
+        let scope = ServerSessionScope {
+            registry,
+            key: ServerSessionKey {
+                workspace_id: "ws-1".into(),
+                pane_id: "p-prompt".into(),
+            },
+        };
+        let control_for_pane = control.clone();
+        let (pane, cx) = add_pane(cx, move |cx| {
+            TerminalPane::new_server(
+                cx,
+                "p-prompt".into(),
+                config,
+                control_for_pane,
+                Some("/srv".into()),
+                "/home/tester".into(),
+                Arc::new(client),
+                Some(scope),
+                px(14.0),
+                Palette::default(),
+                false,
+            )
+        });
+        let _: SessionCreateParams =
+            serde_json::from_value(wait_request(&mut server, METHOD_SESSION_CREATE, cx))
+                .expect("create params");
+        let _: SessionAttachParams =
+            serde_json::from_value(wait_request(&mut server, METHOD_SESSION_ATTACH, cx))
+                .expect("attach params");
+        let _: cob_server_protocol::AgentSnapshotParams =
+            serde_json::from_value(wait_request(&mut server, METHOD_AGENT_SNAPSHOT, cx))
+                .expect("agent.snapshot params");
+        wait_for_pane(cx, &pane, "pending interaction projection", |pane| {
+            pane.session
+                .as_ref()
+                .is_some_and(|session| session.meta().pending_interactions.len() == 1)
+                && pane.server_control.is_some()
+                && pane.view.is_some()
+        });
+
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds("v1-agent-prompt-bar").is_some(),
+            "a pending interaction must render the prompt bar"
+        );
+
+        cx.update(|window, cx| {
+            pane.update(cx, |pane, cx| {
+                let input = pane
+                    .agent_prompt_input
+                    .clone()
+                    .expect("prompt input created on render");
+                input.update(cx, |state, cx| {
+                    state.set_value("yes", window, cx);
+                    state.focus(window, cx);
+                });
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("enter");
+        let respond: AgentRespondParams =
+            serde_json::from_value(wait_request(&mut server, METHOD_AGENT_RESPOND, cx))
+                .expect("agent.respond params");
+        assert_eq!(respond.session_id, SESSION_ID);
+        assert_eq!(respond.interaction_id, "p-1");
+        assert_eq!(respond.input, SessionInput::text("yes\r"));
+        wait_for_pane(cx, &pane, "reply settled", |pane| {
+            !pane.agent_prompt.is_sending()
+        });
+        cx.update(|_window, cx| {
+            let pane = pane.read(cx);
+            let input = pane
+                .agent_prompt_input
+                .as_ref()
+                .expect("prompt input stays mounted");
+            assert_eq!(input.read(cx).value().as_ref(), "");
+            assert!(pane.agent_prompt.error.is_none());
+        });
+
+        server.disconnect();
+        ssh_server.disconnect_all();
+        wait_for_pane(cx, &pane, "server pane disconnected", |pane| {
+            pane.session.is_none() && pane.server_control.is_none()
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds("v1-agent-prompt-bar").is_none(),
+            "the prompt bar must disappear once the server session ends"
+        );
     }
 }
