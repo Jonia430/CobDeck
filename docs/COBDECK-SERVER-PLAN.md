@@ -235,7 +235,7 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 ## 10. 下一步与当前待办
 
-> 2026-12-24 第三十五阶段后更新。M0 与 M1 已收口（M1 共二十四个阶段），M2 第一至七阶段（T22–T25、T28–T31、T32–T34、T35、T36、T37、T38 及 §44，§38–§44）与 M3 第一波 T39、T40（§45）、第二波 T41、T42（§46）、第三波 T43、T44（§47）、第四波 T45、T46（§48）已合入；具体落地记录见 §11–§48，各阶段限制见对应 `x.3`/`x.4` 小节。M1 按 §7 验收口径收口：工作区文件树/事件/文件操作、搜索与传输协议/ServerFs、gix 监控与 Git 状态/diff/写操作、桌面 GIT 面板与 diff 走 Server、必要系统 Git fallback 均已实现并测试。M2 第一波交付协议契约/帧模型/投影句柄/持久 daemon 传输/`SessionHost`；第二波交付服务端会话权威 RPC 与推送、客户端会话 API 与 `AttachedSession`、`cob-term-gpui` 手工 resize 策略与显式 resize、bootstrap `--attach` 持久启动；第三波交付 `AttachedSession` 消费 `terminal.snapshot` 推送重同步、桌面端服务端会话投影适配模块 `server_session.rs` 与真实 daemon/attach 会话生命周期端到端验收（编号 token/resize 快照/detach/close）；第四波完成桌面端接线：远程 pane 走服务端权威投影会话、共享 Client、Manual 几何与显式 resize API、detach/close、断线按 `resume_state()` 新 Client resume、移除 `server_session` 的 `#[allow(dead_code)]`；第五波完成桌面重启重附着：`layouts.json` 的 `PaneRecord` 持久化服务端会话身份（session_id+label，不写 Frame/resume），重启恢复以 Snapshot 模式 attach 既有会话，陈旧 NotFound 清除记录并仅重建一次，关闭/退出先持久化再 detach，删除 pane/tab/工作区清理 registry；第六波在 Windows 上完成第五波构建/测试验证并修正陈旧会话回退分支字段名（§43），同时交付本地控制面纯协议 crate `cob-control-protocol`（待办 7 首切片，仅协议契约）。M2 代码切片与产品确认项已收口（第七阶段完成显式关闭确认、关闭工作区与空闲会话 TTL 兜底回收，§44），真实桌面窗口 + 真实 SSH 主机的端到端验收仍为外部阻塞项。M3 第一波 T39、T40（§45）与第二波 T41、T42（§46：服务端 AgentHost 规范待处理交互对账与 `agent.respond` 实际 PTY 写入验收、客户端 typed `agent.*` API 与 `AgentWatch` 推送消费）、第三波 T43、T44（§47：`AgentSnapshot.program_status` 独立多记录字段；桌面端服务端会话适配器消费 `AgentWatch` 折叠进投影 `SessionMeta`、重连恢复与 `respond_interaction` API）、第四波 T45、T46（§48：`AgentSnapshot.finished_unread` 与 `agent.seen` 确认 RPC；T46 的终端 pane 底部 Agent 交互条与 `program_status` 多记录展示已按产品决定回退——Agent CLI 自带交互，见 §48.3）已合入。桌面下载续传 UI **不属于 M1 验收口径**，列为后续可选增强。当前待办按优先级排列：
+> 2026-12-25 第三十六阶段后更新。M0 与 M1 已收口（M1 共二十四个阶段），M2 第一至七阶段（T22–T25、T28–T31、T32–T34、T35、T36、T37、T38 及 §44，§38–§44）与 M3 第一波 T39、T40（§45）、第二波 T41、T42（§46）、第三波 T43、T44（§47）、第四波 T45、T46（§48）及 M4 第一波 T47、T48（§50）已合入；具体落地记录见 §11–§50，各阶段限制见对应 `x.3`/`x.4` 小节。M1 按 §7 验收口径收口：工作区文件树/事件/文件操作、搜索与传输协议/ServerFs、gix 监控与 Git 状态/diff/写操作、桌面 GIT 面板与 diff 走 Server、必要系统 Git fallback 均已实现并测试。M2 第一波交付协议契约/帧模型/投影句柄/持久 daemon 传输/`SessionHost`；第二波交付服务端会话权威 RPC 与推送、客户端会话 API 与 `AttachedSession`、`cob-term-gpui` 手工 resize 策略与显式 resize、bootstrap `--attach` 持久启动；第三波交付 `AttachedSession` 消费 `terminal.snapshot` 推送重同步、桌面端服务端会话投影适配模块 `server_session.rs` 与真实 daemon/attach 会话生命周期端到端验收（编号 token/resize 快照/detach/close）；第四波完成桌面端接线：远程 pane 走服务端权威投影会话、共享 Client、Manual 几何与显式 resize API、detach/close、断线按 `resume_state()` 新 Client resume、移除 `server_session` 的 `#[allow(dead_code)]`；第五波完成桌面重启重附着：`layouts.json` 的 `PaneRecord` 持久化服务端会话身份（session_id+label，不写 Frame/resume），重启恢复以 Snapshot 模式 attach 既有会话，陈旧 NotFound 清除记录并仅重建一次，关闭/退出先持久化再 detach，删除 pane/tab/工作区清理 registry；第六波在 Windows 上完成第五波构建/测试验证并修正陈旧会话回退分支字段名（§43），同时交付本地控制面纯协议 crate `cob-control-protocol`（待办 7 首切片，仅协议契约）。M2 代码切片与产品确认项已收口（第七阶段完成显式关闭确认、关闭工作区与空闲会话 TTL 兜底回收，§44），真实桌面窗口 + 真实 SSH 主机的端到端验收仍为外部阻塞项。M3 第一波 T39、T40（§45）与第二波 T41、T42（§46：服务端 AgentHost 规范待处理交互对账与 `agent.respond` 实际 PTY 写入验收、客户端 typed `agent.*` API 与 `AgentWatch` 推送消费）、第三波 T43、T44（§47：`AgentSnapshot.program_status` 独立多记录字段；桌面端服务端会话适配器消费 `AgentWatch` 折叠进投影 `SessionMeta`、重连恢复与 `respond_interaction` API）、第四波 T45、T46（§48：`AgentSnapshot.finished_unread` 与 `agent.seen` 确认 RPC；T46 的终端 pane 底部 Agent 交互条与 `program_status` 多记录展示已按产品决定回退——Agent CLI 自带交互，见 §48.3）已合入；M4 第一波 T47、T48（§50：服务端 host capability/`host.info`/`host.list_dirs`/`host.canonical_dir` 与 `agent.discover` RPC/typed client；桌面移除远端 Git SSH exec 路径，远端 Git 面板/写操作/提交/diff 只走 server 后端）已合入。桌面下载续传 UI **不属于 M1 验收口径**，列为后续可选增强。当前待办按优先级排列：
 
 1. **M2 终端与会话（代码与产品确认项已收口；余真实主机验收）**
    - 已合入（§38–§42）：`cob-server-protocol::session`（含 `TerminalSnapshotEnvelope`/`TOPIC_TERMINAL_SNAPSHOT`）、`cob-term-core::projection`、`cob-session::spawn_projection`、`apps/server` 的 `--daemon`/`--attach` 与 `session.*`/`terminal.*` RPC/推送、`cob-server-core::SessionHost` 权威帧/seq/generation/增量保留/ack/推送流、`cob-server-client` typed 会话 API 与 `AttachedSession`（快照/续传增量回放、seq/generation 校验、`terminal.snapshot` 重同步与 `SessionUpdate::Snapshot`）、`cob-term-gpui` `ResizePolicy::{Auto,Manual}` 与 `TerminalView::resize_session`、`cob-server-bootstrap` 启动命令切 `--attach`、桌面端 `server_session.rs` 适配层（`spawn_server_session`/`ServerSessionControl`：帧发布/事件/ack/命令映射/resume 状态/detach→close）、`apps/server/tests/session_lifecycle.rs` 真实 daemon/attach 编号 token 端到端验收；桌面端远程 pane 已接入该投影会话（共享 `ServerFs::client()`、backend 解析前占位/SFTP 回退、`ResizePolicy::Manual` + 显式 `resize_server_session` API、普通关闭 detach/侧栏关闭会话 `session.close`、运行时 `ServerSessionRegistry` 与断线/主机重建后新 Client resume、移除 `#[allow(dead_code)]`）；第五波完成桌面重启重附着（`layout_store.rs` `ServerSessionIdentity`/`PaneRecord.server_session` 可选字段向后兼容、`ServerSessionRecord::from_identity`/`registry.put_if_absent`/`remove_workspace`/`scope.seed`、`attach_not_found` + 陈旧 NotFound 仅回退新建一次、`PaneEvent::ServerSessionChanged` 触发布局持久化、`kill_all_sessions` 先持久化再 detach、删除 pane/tab/工作区清理 registry）；第六波在 Windows 上验证第五波（`terminal_pane.rs` 字段名修正为既有 `server_not_found_fallback_used`、基线 `pane_dock.rs` rustfmt 格式整理；`cargo test --workspace` 71 个测试二进制全部通过、fmt/层检查通过，§43）；第七阶段按产品确认收口：显式 resize 保持窄范围 API 不加桌面入口、侧栏“关闭会话”二次确认并显式结束、删除/关闭 pane/tab 显式 `session.close`、关闭工作区与 `last_opened_at`/空闲回收（默认 7 天/设置页“工作区会话保留”）、服务端 `SessionInfo` 活动/脱离字段与 `SessionHost::reap_idle_detached` 兜底（§44）。
@@ -249,7 +249,7 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
    - 下一步优先：① 真实 Agent（Claude Code/Codex/OpenCode）OSC 7501 上报与查询应答实测，评估 P2 屏幕采样降频与 Explain/UI 多记录展示；② 真实桌面窗口 + 真实 SSH 主机端到端验收（外部阻塞）；③ 桌面端不再新增交互/回复 UI（Agent CLI 自带交互；`respond_interaction` 仅保留为 typed API）。
    - 未验证/限制：T46 的终端底部交互条/`program_status` 多记录展示与 `MetaKey` 扩展已按产品决定回退（`00c2aa5`），`pending_interactions`/`program_status` 仍随快照投影到 `SessionMeta` 但不提供桌面 UI；`finished_unread` 已接通服务端/桌面状态点但真实 Agent 端到端未实测；不承诺 server/整机重启恢复运行中 Agent（§8 非目标）；T43/T45 提到 `cobdeck-server` 少数既有搜索/长搜索测试在并发负载下偶发失败、重跑通过，集成门禁未复现；外部阻塞同 M2（Unix socket、跨平台 server 二进制资产）。
 3. **桌面端接入 server（M1 已完成，保留部署阻塞）**
-   - `Backend` 已有 `Server(ServerFs)` 变体并委托文件读写、搜索、事件与分块传输、Git 读写（§34）；`diff_pane.rs` 与 `app.rs` GIT 面板已接入 `ServerFs` 查询/写操作（§35）；远程窗口连接已按 `remote_server::connect_backend` 先探测远端目标并优先选择随包 server 二进制，探测失败或缺少对应资产时回退 SFTP（§36）；Server 工作区已接入服务端事件订阅（`files.changed`/`git.changed`/`events.lagged`，含 lag 回补、reset 全量刷新、通道关闭清理与重连重新订阅）驱动 FILES/GIT 自动刷新（§37）。
+   - `Backend` 已有 `Server(ServerFs)` 变体并委托文件读写、搜索、事件与分块传输、Git 读写（§34）；`diff_pane.rs` 与 `app.rs` GIT 面板已接入 `ServerFs` 查询/写操作（§35）；远程窗口连接已按 `remote_server::connect_backend` 先探测远端目标并优先选择随包 server 二进制，探测失败或缺少对应资产时回退 SFTP（§36）；Server 工作区已接入服务端事件订阅（`files.changed`/`git.changed`/`events.lagged`，含 lag 回补、reset 全量刷新、通道关闭清理与重连重新订阅）驱动 FILES/GIT 自动刷新（§37）；M4 第一波（§50）已移除桌面远端 Git 的 SSH exec 路径，远端 Git 面板/写操作/提交/diff 只走 Server（SFTP 回退返回本地化错误），目录选择器/工作区根校验/登录 home/远端 Agent 扫描接线及 SFTP 文件后端、普通 SSH 终端回退仍待后续 M4 波次清理。
    - 打包内置各目标平台（Linux musl x86_64/aarch64、macOS x86_64/aarch64）的 `cobdeck-server` 二进制仍是外部阻塞：本机仅有 Windows GNU 目标，`build.ps1 -Package` 已能在 `apps/desktop/resources/server/<target>/cobdeck-server` 存在时复制到发行目录，但资产产物需由外部构建环境/CI 提供；真实 SSH 主机上的探测、上传权限与打包验证尚未实测。
    - 桌面下载续传 UI 调用方（`begin_download`/`resume_download`/`download_cancel` 续传与进度）尚未接入；该项不属于 M1 验收，留作后续可选增强。
 4. **桌面回收站与删除 UI**
@@ -276,7 +276,7 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
    - 推进顺序：共享协议 crate（已完成）→ 桌面本地控制面 → `cobdeck ctl` CLI（MVP）→ MCP server（`cobdeck mcp`）→ tmux 兼容 shim（PATH 前置 + `$TMUX`/`$TMUX_PANE` 翻译 `split-window`/`send-keys`/`capture-pane`/`list-panes` 子集，用于只认 tmux 的官方多 agent 功能）→ skill/指令一键安装 → 远程 pane 控制面（经 `cobdeck-server` 协议扩展）。与 M3 相关但不由 M3 验收口径约束，暂列独立待办。
 9. **后续里程碑**
    - M1 已于 2026-12-20 第二十四阶段后按 §7 验收口径收口（§34–§37）；剩余外部阻塞为跨平台 `cobdeck-server` 二进制资产与真实 SSH 主机端到端验证；桌面下载续传 UI 作为后续可选增强，不阻塞 M1。
-   - M2 第一至七阶段 T22–T25、T28–T31、T32–T34、T35、T36、T37、T38 已合入（§38–§44），桌面端投影接线、桌面重启重附着、Windows 构建验证与产品确认的会话生命周期收口已完成；按 §7 剩余真实主机断线恢复端到端（外部阻塞）。M3 第一波 T39、T40（§45）、第二波 T41、T42（§46）、第三波 T43、T44（§47）与第四波 T45、T46（§48）已合入，后续做真实桌面观测/UI 微调、真实 Agent 上报验证与 P2 项评估；M4 清理桌面按功能拆分的 remote exec/SFTP 路径并统一 Backend。待办 8 控制面已完成协议 crate，下一步为桌面本地控制面。
+   - M2 第一至七阶段 T22–T25、T28–T31、T32–T34、T35、T36、T37、T38 已合入（§38–§44），桌面端投影接线、桌面重启重附着、Windows 构建验证与产品确认的会话生命周期收口已完成；按 §7 剩余真实主机断线恢复端到端（外部阻塞）。M3 第一波 T39、T40（§45）、第二波 T41、T42（§46）、第三波 T43、T44（§47）与第四波 T45、T46（§48）已合入，后续做真实桌面观测/UI 微调、真实 Agent 上报验证与 P2 项评估；M4 第一波 T47、T48（§50）已合入（服务端 host/agent.discover RPC 与桌面远端 Git 去 SSH exec），后续清理目录选择器/home/Agent 扫描接线、SFTP 文件后端与普通 SSH 终端回退并统一 Backend。待办 8 控制面已完成协议 crate，下一步为桌面本地控制面。
 10. **M4 完成后文档整理（接口文档 + UI 交互文档，为后续切换 UI 框架做准备）**
    - 时机：全部 M4 阶段合入后再执行，以最终代码为准一次性整理；在此之前不在每波同步维护。
    - Server 接口文档：梳理全部 `cobdeck-server` 对外接口（`cob-server-protocol` 的 capability/RPC 方法/推送 topic、请求与响应 DTO、事件/快照/envelope 字段、错误码、版本与握手、会话/终端/Agent/Git/Files/搜索/传输语义及取消、重试、权限与限制），按协议模块组织，标明桌面端调用方与稳定度，方便后续切换 UI 框架时明确“有哪些接口可用、各自契约是什么”。同时覆盖 `cob-server-client` typed API 与 `cob-server-bootstrap` 启动/附着流程的调用入口。
@@ -410,7 +410,7 @@ Desktop (cobdeck)
 - **职责**：workspace root 校验与规范化；按 root 管理文件观察者、Git 观察者、搜索/索引缓存、终端会话和 Agent 注册表；管理打开/关闭生命周期和事件 generation/seq。
 - **共享观察者**：每个 workspace 只保留一个权威文件观察者（基于 `notify`），负责防抖、事件合并、忽略规则和顺序编号；Files 与 Git 共用这份变化源，Git 状态/索引/refs 缓存按 generation 失效，不再各自维护 watcher。
 - **现有位置**：桌面 `apps/desktop/src/app.rs` 的 `files_watcher`（仅跟随活跃本地工作区，随面板显示启停）；远端目前没有统一 watcher，依赖逐项 SFTP/exec。`cob-workspace` 中工作区列表、侧边栏分组/顺序/选中仍属于桌面状态；server 只管理“已打开 root”的运行时。
-- **不归 server**：侧边栏工作区分组与顺序、tab/split/dock 布局、面板显隐。
+- **不归 server**：侧边栏工作区分组与顺序、tab/split/dock 布局、面板显隐。（2026-12-25 目标调整：tab/split/pane 布局与全部 pane 类型改由 server 会话树持有，见 §49；本条仅描述 §13 当时的实现边界。）
 
 ### 13.2 Files 与文件监控
 
@@ -1512,3 +1512,89 @@ Desktop (cobdeck)
 - **真实环境**：真实 Agent（Claude Code/Codex/OpenCode）OSC 7501 上报/查询应答实测、P2 屏幕采样降频与 Explain/UI 多记录展示、真实桌面窗口 + 真实 SSH 主机端到端验收（外部阻塞）未做。
 - **已知 flaky**：T43/T45 提到 `cobdeck-server` 少数既有搜索/长搜索取消测试在并发共享负载下偶发失败、单独与全量重跑通过，集成门禁未复现；若复现先单独重跑确认。
 - 外部阻塞：Unix socket 分支未实测；libghostty-vt 仍只有 Windows GNU 预编译静态库，Linux/macOS `cobdeck-server` 二进制资产仍由外部构建/CI 提供；不承诺 server/整机重启恢复运行中 Agent（§8 非目标）。
+
+## 49. 远端会话层级目标模型：SessionManager / Session / Workspace / Tab / Pane / Agent（2026-12-25 确定）
+
+> 状态：**方向已确认，尚未实现**。在 M2/M3 已落地的终端投影会话、AgentHost、workspace 运行态与 `--attach` 传输之上扩展；替代 §13.1“布局不归 server”的旧边界。实现波次与任务切片待后续规划。
+
+### 49.1 层级与职责
+
+参考 Herdr 的 `Session → Workspace → Tab → Pane → Agent` 层级；CobDeck 以 **Workspace 为最顶层业务单元**（没有 Herdr 中位于 Workspace 之上的持久 Session 分组），一个 user session 下包含多个 Workspace：
+
+```text
+cobdeck-server（每 Linux 用户一个 daemon，~/.cobdeck，单实例锁）
+  └─ SessionManager：按 SSH 认证用户路由到该用户的 Session，管理其全部 Session 生命周期
+       └─ Session（首版仅一个默认 Session；后续可创建命名 Session）
+            └─ Workspace（root、名称、attached/detached、last_active、Tab 树）
+                 └─ Tab（顺序、标题、split 树与比例、active pane）
+                      └─ Pane（终端、编辑器、Diff 及后续新增类型统一建模）
+                           └─ Agent（沿用 AgentHost，按 Pane 归属）
+```
+
+- **SessionManager**：位于 server 端、按 Linux 用户隔离（每用户独立的 `~/.cobdeck` 与私有端点）；SSH 连接以用户身份认证后进入 server 协议，manager 根据该用户决定连接的 Session。首版只有默认 Session；后续支持新建命名 Session 与选择。
+- **Session**：顶层持久单元，持有 Workspace 列表与布局树；client 的 attach 单位是 Session。
+- **Workspace**：root、名称、`attached`/`detached` 状态、`last_active_at`，以及其下 Tab 树和 workspace 运行态（文件 watcher、事件日志等）。
+- **Tab**：顺序、标题、递归 split 树（含比例）与 active pane。
+- **Pane**：**所有 pane 类型统一建模并纳入 server 布局树**——终端 pane、编辑器 pane、diff pane，以及后续新增的 pane 类型。终端 pane 关联其权威终端会话（现有 `SessionHost` 的 PTY/VT/scrollback/进程）；编辑器、diff 等 pane 至少保存类型、位置、标题、文件路径/操作身份等服务端布局与生命周期所需状态。
+- **Agent**：继续挂在 pane 上（现有 `AgentHost` 按终端会话维护快照/待处理/`program_status`/`finished_unread`）。
+
+### 49.2 布局权威与 client 边界
+
+- **Tab/Pane 布局由 server 持有与持久化**，不再由 client 本地 `layouts.json` 作为归属来源：workspace、tab、pane 树、tab 标题与顺序、split 比例、active pane、pane 类型与身份全部归 Session；布局变更经 server RPC 执行并广播给同一 Session 的其他 client。
+- Layout（Session → Workspace → Tab → Pane 树与身份）落盘保存在 server 状态目录，仅占磁盘、不占运行资源；运行中的 PTY/VT/进程仍只保内存。
+- Client 只负责渲染、输入/IME、主题、字体、侧栏宽度等本地显示偏好，以及把 Session 快照/增量投影到 UI；`layouts.json` 退化为缓存或移除。
+- 现有协议中的 `session.*` 实际是 **pane 级终端会话**，引入顶层 Session 后需要下沉/改名（如 `pane.*` / `terminal.*`）以消除命名冲突；具体命名与 `protocol_version` 迁移在实现波次确定。
+
+### 49.3 attach / detach 与 UI 可见性
+
+- Client 启动流程：SSH 以 user 身份连接服务器 → 连接 server → SessionManager 按 user 路由到默认 Session（存在多个命名 Session 时由 UI 弹窗选择，默认选中默认 Session，回车直接打开）→ client attach 该 Session → 返回 Session 快照并显示到 UI。
+- UI 中 detach 一个 Workspace（类似当前“关闭工作区”）：server 将其标记为 `detached`。其下进程、终端会话、Agent 继续在 server 运行，但 **detached 的 Workspace 不 attach，其 tab/pane 内容与终端画面在 UI 中完全不显示**（下次 client 连接时只对 attached 的 Workspace 建立附着并返回内容）；manager 保留其 Workspace 元数据与布局文件，仅提供可重新打开的入口，只有用户再次打开该 Workspace 时才重新 attach 并恢复显示其 tab/pane 布局与存活终端内容。
+- 同用户多个 client 默认共享同一个默认 Session：布局与 workspace attach/detach 状态是 Session 级权威状态，由 server 广播同步；任一 client detach 对共享该 Session 的其他 client 同样生效。
+- 支持在同一用户下新建命名 Session；后续连接时若存在多个 Session，弹出选择框（默认默认 Session，回车打开）；首版只有一个默认 Session，但协议与 manager 按多 Session 设计。
+
+### 49.4 回收与 server 生命周期
+
+1. **Workspace 回收**：回收 **detached 且超过 N 天未激活** 的 Workspace；N 由设置配置并保存在 server 侧，默认 **7 天**。attached 但长期无输入的 Workspace 不回收。回收动作 = 关闭（终止）该 Workspace 下运行的程序/终端会话/Agent 并释放运行态；**布局文件保留在磁盘**，不占运行性能。
+2. **Session 回收**：若一个 Session 长时间无人激活，同样需要回收（关闭其全部运行中程序、释放 Session 运行时），阈值与配置方式在实现时确定（与设置项统一存储于 server）。回收后布局文件仍保留，后续重连可恢复布局。
+3. **空转自动退出**：当没有任何 Session 保留（全部 Session 已回收/关闭）时，server 自动关闭退出，等待下一次用户连接时按需重新启动并创建 Session（复用现有 `--attach` 在端点缺失时拉起 daemon 的机制）。
+4. 重连/恢复：从 server 持久化的布局文件恢复 Session → Workspace → Tab → Pane 树；已回收的终端 pane 不恢复原进程（程序已关闭），按新会话/占位规则重新启动；仍存活的终端 pane 以快照 re-attach。
+5. 桌面端现有 `workspace_session_idle_days` 懒回收与 server 现有 pane 级 `reap_idle_detached` 应合并收敛到 SessionManager 的 Workspace/Session 级规则，避免两套 TTL 语义冲突；`prefs.json` 的保留天数设置改为同步到 server 侧存储。
+
+### 49.5 与现状（M2/M3）的差距与可复用部分
+
+可复用：每用户 `~/.cobdeck` 单实例 daemon、SSH `--attach` stdio 桥与 `cob-server-bootstrap`、`SessionHost`（PTY/VT/scrollback/快照/增量/ack/附件计数）、`AgentHost`、workspace 运行态（root/watcher/事件日志）、`cob-server-client` 的 typed API 与重连 resume。
+
+需要新增/改造：
+
+- server 增加 SessionManager 与顶层 Session 实体（含 Session 快照/选择/创建/命名/回收）；现有已打开 workspace 从全局 `Core` 改为归属到 Session。
+- Workspace/Tab/Pane 树与全部 pane 类型的建模、布局 RPC、布局变更事件广播、布局文件持久化；`layouts.json` 与 `PaneRecord.server_session` 归属映射退场。
+- Workspace 级 `attached`/`detached` 状态与 attach/detach RPC；Session 快照按 attached 过滤。
+- Workspace TTL（detached 且 N 天，默认 7，server 存储可配）与 Session 无激活回收、空 Session 自动退出。
+- 多 client 共享 Session 的布局/状态同步；多 Session 选择弹窗（默认 Session + Enter）。
+- 现有 pane 级 `session.*` 命名迁移与协议版本处理。
+- 编辑器/diff 等非终端 pane 纳入 server 树后的具体状态字段与生命周期语义在任务书中细化。
+
+## 50. M4 第一波落地记录（2026-12-25）
+
+范围：M4 第一波（服务端 host 级 RPC 与 `agent.discover` typed client；桌面移除远端 Git SSH exec 路径，远端 Git 面板/写操作/提交/diff 只走 server 后端）；经集成分支 `integration/m4-wave-1`（提交 `8c9d7dd`、`9fc7897`、集成注释小修 `fcd8801`；基于 `develop 1c390cf`）合入 `develop`。
+
+### 50.1 新增与调整
+
+- **`crates/cob-server-protocol/src/host.rs`（新增）/ `lib.rs` / `agent.rs`（T47，`feat/server-host-rpc`，合入 `8c9d7dd`）**：新增 `CAPABILITY_HOST = "host"` 与 `host.info`/`host.list_dirs`/`host.canonical_dir` 常量及 DTO（`HostInfoResult`、`HostPathParams`、`HostDirEntry`、`HostListDirsResult`、`HostDirResult`）；`agent.rs` 新增 `METHOD_AGENT_DISCOVER = "agent.discover"`、`AgentDiscoveryResult`/`AgentDiscoveryEntry`/`AgentHealthDto`（ok/missing/probe_failed，可选字段缺省省略）；模块文档与协议测试补齐。
+- **`crates/cob-server-core/src/host.rs`（新增）/ `lib.rs` / `workspace.rs`（T47，合入 `8c9d7dd`）**：实现 `host_info`（`with_home_dir` 覆盖；默认 `HOME`→当前目录）、`canonical_dir`/`list_dirs`（绝对路径且无 NUL、canonicalize、仅直接子目录、不跟随符号链接、大小写不敏感排序+精确 tie-break、上限 2000；错误复用既有 `ErrorCode`）与 `discover_agents`（复用 `cob_agent::discover_local`/`resolve_registry`，保持 registry 顺序）；`Core::dispatch` 支持四个方法；core 不新增 `dirs` 依赖、`Cargo.lock` 无改动。
+- **`apps/server/src/lib.rs` / `main.rs`（T47，合入 `8c9d7dd`）**：`ServerConfig::new()` capabilities 增加 `CAPABILITY_HOST`；`server_host_home()` 解析 `HOME`→`dirs::home_dir()`→当前目录并在 `build_core`/`Connection::new` 注入 `Core::with_home_dir`；`Connection` 分发 host RPC，`agent.discover` 通过新增 `JobKind::AgentDiscovery` 在后台 worker 执行（不阻塞心跳，Cancel 语义对齐只读查询）。新增/扩展连接层与 main 测试。
+- **`crates/cob-server-client/src/host.rs`（新增）/ `lib.rs` / `agent.rs`（T47，合入 `8c9d7dd`）**：新增 typed `host_info`/`host_list_dirs`/`host_canonical_dir`/`agent_discover`，复用既有 `request`/`request_typed`/`decode_result` 与错误透传；新增 scripted 测试覆盖往返、协议错误透传与畸形结果。
+- **`apps/desktop/src/app.rs` / `diff_pane.rs` / `locales/ui.yml`（T48，`feat/desktop-git-server-only`，合入 `9fc7897`）**：删除 `refresh_remote_git`/`remote_git_commands`/`commit_remote_git`/`remote_discard_commands` 与 diff_pane 全部远端 Git SSH exec 加载/取文件助手（`load_remote_*`/`exec_remote_git`/`remote_git_failure` 等），远端 Git 面板、暂存/取消暂存/丢弃/提交与 diff 只走 `Backend::Server`；SFTP `Backend::Remote` 回退不启动远端 Git 命令（面板不刷新、变更操作日志早退、提交与 diff 返回本地化错误「远程 Git 需要 server 后端」）；新增该中英文 i18n 条目，替换 1 个远端 diff 测试并移除被删路径专用 2 个单测。
+- **集成修正（`fcd8801`）**：仅 `apps/server/src/lib.rs` 注释补充 `agent.discover` 到取消语义说明，无行为变化。
+
+### 50.2 测试
+
+- 集成门禁（`integration/m4-wave-1 @ fcd8801`，基于 `develop 1c390cf`）：`cargo fmt --all -- --check` 通过；`CARGO_TARGET_DIR=D:/workspace/cob-deck/target CARGO_BUILD_JOBS=8 cargo test --workspace --no-run` 与 `cargo test --workspace` 通过（71 个 test result ok）；`powershell.exe -File scripts/check-layers.ps1` 通过（环境无 `pwsh`）；release/package 未跑。
+- 切片测试：T47 `cob-server-protocol` 33/0（新增 3）、`cob-server-core` 107/0（新增 5）、`cob-server-client` 41/0（新增 3）、`cobdeck-server` 76/0（新增 6）；T48 `cobdeck` 411/0（替换 1、删除 2）；各自 fmt/layers 通过。
+- 清理：集成后按 `cob-worktree-cleanup`（`reference=integration/m4-wave-1`、`protect=I17-integration`）删除 `T47-server-host-rpc`、`T48-desktop-git-server-only` 与已合入的 `I16-integration`；保留主仓库、外部 codex worktree、`I17-integration`、`reports` 与本地分支，未用 `--force`。
+
+### 50.3 M4 尚未完成
+
+- **桌面剩余 remote SFTP/exec 路径**：目录选择器（`cob_remote::list_remote_dirs`）、工作区根校验（`cob_remote::canonical_remote_dir`）、登录 home 探测（`remote::connect` 的 `pwd` exec）与远端 Agent 扫描（`scan_remote_agents` 的 `command -v` exec）尚未接线到 T47 新增的 `host.*`/`agent.discover` RPC；SFTP 工作区文件后端 `Backend::Remote`/`RemoteFs`、diff SFTP 路径、普通 SSH 终端回退（`TerminalPane::new_remote`/`from_remote_session`/`pending_shell`）与 `cob-remote` 文件操作仍存在，待后续波次清理。
+- **本地与远程共享**：本地 workspace 仍走 `LocalFs`/本地 Git/本地终端，尚未按 §12/§49 收敛到同一 core 接口；后续切片需在清理回退后评估进程内本地 host。
+- **验证说明**：T47 权限拒绝路径未单测；真实 SSH 主机/真实 Agent 环境验证仍为外部阻塞（同 §45–§48）；T48 在 SFTP 回退下 GIT 面板为空/写操作早退属清理期过渡行为。
