@@ -351,10 +351,8 @@ enum AuxClickAction {
 /// The subset of `SessionMeta` the shell renders. `SessionMeta` also carries
 /// byte/activity counters that change with every output chunk; comparing the
 /// whole snapshot would repaint the root several times a second while a
-/// command streams output. Pending interactions and canonical program status
-/// records stay in because the server pane's prompt bar and status rows only
-/// refresh when a metadata change is published.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// command streams output.
+#[derive(Clone, PartialEq, Eq)]
 struct MetaKey {
     agent: Option<AgentRef>,
     status: SessionStatus,
@@ -362,10 +360,6 @@ struct MetaKey {
     /// The sidebar's workspace counts change when a finished turn is
     /// acknowledged, even if agent, status and title stay the same.
     finished_unread: bool,
-    /// Pending interactions shown in the server pane's prompt bar.
-    pending_interactions: Vec<cob_agent::PendingInteraction>,
-    /// Canonical OSC 7501 records shown in the server pane's status rows.
-    program_status: Vec<cob_agent::ProgramRecord>,
 }
 
 impl MetaKey {
@@ -375,8 +369,6 @@ impl MetaKey {
             status: meta.status,
             title: meta.title.clone(),
             finished_unread: meta.finished_unread,
-            pending_interactions: meta.pending_interactions.clone(),
-            program_status: meta.program_status.clone(),
         }
     }
 }
@@ -3705,145 +3697,6 @@ mod tests {
             middle_click_action: TerminalMiddleClickAction::None,
             line_timestamps: false,
         }
-    }
-
-    fn meta() -> SessionMeta {
-        SessionMeta {
-            name: "test".to_string(),
-            title: Some("title".to_string()),
-            task: None,
-            status: SessionStatus::Working,
-            started_at: std::time::Instant::now(),
-            status_since_ms: 0,
-            last_output_ms: None,
-            last_input_ms: None,
-            bytes_out: 0,
-            activity: [0; cob_agent::ACTIVITY_BUCKETS],
-            exit_code: None,
-            ended_ms: None,
-            agent: None,
-            agent_source: None,
-            finished_unread: false,
-            diagnostics: Default::default(),
-            program_status: Vec::new(),
-            pending_interactions: Vec::new(),
-        }
-    }
-
-    fn pending(
-        id: &str,
-        kind: Option<cob_agent::Kind>,
-        msg: &str,
-    ) -> cob_agent::PendingInteraction {
-        cob_agent::PendingInteraction {
-            id: id.to_string(),
-            kind,
-            progress: None,
-            app: None,
-            title: None,
-            msg: Some(msg.to_string()),
-        }
-    }
-
-    fn program(
-        id: &str,
-        state: cob_agent::ProgramState,
-        progress: Option<u8>,
-        title: Option<&str>,
-        msg: Option<&str>,
-    ) -> cob_agent::ProgramRecord {
-        cob_agent::ProgramRecord {
-            id: id.to_string(),
-            record: cob_agent::Record {
-                state,
-                kind: None,
-                progress,
-                app: None,
-                title: title.map(str::to_string),
-                msg: msg.map(str::to_string),
-            },
-        }
-    }
-
-    #[test]
-    fn meta_key_tracks_pending_interactions_and_program_status() {
-        use cob_agent::{Kind, ProgramState};
-
-        let base = meta();
-        assert_eq!(MetaKey::of(&base), MetaKey::of(&base.clone()));
-
-        let mut pending_added = base.clone();
-        pending_added.pending_interactions = vec![pending("p1", Some(Kind::Permission), "Allow?")];
-        assert_ne!(MetaKey::of(&base), MetaKey::of(&pending_added));
-
-        let mut pending_removed = pending_added.clone();
-        pending_removed.pending_interactions.clear();
-        assert_ne!(MetaKey::of(&pending_added), MetaKey::of(&pending_removed));
-
-        let mut kind_changed = pending_added.clone();
-        kind_changed.pending_interactions[0].kind = Some(Kind::Question);
-        assert_ne!(MetaKey::of(&pending_added), MetaKey::of(&kind_changed));
-
-        let mut prompt_changed = pending_added.clone();
-        prompt_changed.pending_interactions[0].msg = Some("Deny?".to_string());
-        assert_ne!(MetaKey::of(&pending_added), MetaKey::of(&prompt_changed));
-
-        let mut pending_same_two = pending_added.clone();
-        pending_same_two.pending_interactions = vec![
-            pending("p1", Some(Kind::Permission), "Allow?"),
-            pending("p2", Some(Kind::Auth), "Second?"),
-        ];
-        let mut pending_reordered = pending_same_two.clone();
-        pending_reordered.pending_interactions.swap(0, 1);
-        assert_ne!(
-            MetaKey::of(&pending_same_two),
-            MetaKey::of(&pending_reordered)
-        );
-
-        let mut program_added = base.clone();
-        program_added.program_status = vec![program(
-            "a",
-            ProgramState::Working,
-            Some(10),
-            Some("Build"),
-            None,
-        )];
-        assert_ne!(MetaKey::of(&base), MetaKey::of(&program_added));
-
-        let mut state_changed = program_added.clone();
-        state_changed.program_status[0].record.state = ProgramState::Done;
-        assert_ne!(MetaKey::of(&program_added), MetaKey::of(&state_changed));
-
-        let mut progress_changed = program_added.clone();
-        progress_changed.program_status[0].record.progress = Some(20);
-        assert_ne!(MetaKey::of(&program_added), MetaKey::of(&progress_changed));
-
-        let mut title_changed = program_added.clone();
-        title_changed.program_status[0].record.title = Some("Test".to_string());
-        assert_ne!(MetaKey::of(&program_added), MetaKey::of(&title_changed));
-
-        let mut msg_changed = program_added.clone();
-        msg_changed.program_status[0].record.msg = Some("Running".to_string());
-        assert_ne!(MetaKey::of(&program_added), MetaKey::of(&msg_changed));
-
-        let mut program_same_two = program_added.clone();
-        program_same_two.program_status = vec![
-            program("a", ProgramState::Working, Some(10), Some("Build"), None),
-            program("b", ProgramState::Idle, None, None, None),
-        ];
-        let mut program_reordered = program_same_two.clone();
-        program_reordered.program_status.swap(0, 1);
-        assert_ne!(
-            MetaKey::of(&program_same_two),
-            MetaKey::of(&program_reordered)
-        );
-
-        // Non-rendered counters keep the key stable while output streams.
-        let mut counters = base.clone();
-        counters.bytes_out = 4096;
-        counters.activity[0] = 12;
-        counters.status_since_ms = 99;
-        assert_eq!(MetaKey::of(&base), MetaKey::of(&counters));
     }
 
     #[test]

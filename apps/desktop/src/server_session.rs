@@ -322,8 +322,10 @@ impl ServerSessionControl {
     /// Resolve one pending server-side interaction through `agent.respond` and
     /// return the authoritative snapshot after the reply is queued.
     ///
-    /// The server pane's prompt bar calls this with the user's reply. Offline
+    /// The terminal program owns its own interaction UI, so the desktop shell
+    /// keeps this as a thin typed API for a future structured consumer. Offline
     /// or closing sessions report the same client errors as other session RPCs.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn respond_interaction(
         &self,
         interaction_id: &str,
