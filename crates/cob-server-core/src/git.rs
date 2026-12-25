@@ -129,7 +129,19 @@ fn log_with_git(
     })
 }
 
-pub fn show(
+pub(crate) fn show(
+    workspace_id: &str,
+    root: &Path,
+    generation: u64,
+    params: GitShowParams,
+) -> Result<GitShowResult, CoreError> {
+    let mut result = show_native(workspace_id, root, generation, params)?;
+    (result.patch, result.truncated) = truncate_patch(result.patch);
+    Ok(result)
+}
+
+/// Local views share commit lookup and metadata without imposing the wire size cap.
+pub fn show_native(
     workspace_id: &str,
     root: &Path,
     generation: u64,
@@ -141,7 +153,6 @@ pub fn show(
     }
     let repo = open_repo(root)?;
     let detail = repo.commit_detail(revision).map_err(CoreError::from_git)?;
-    let (patch, truncated) = truncate_patch(detail.patch);
     Ok(GitShowResult {
         workspace_id: workspace_id.to_string(),
         generation,
@@ -149,8 +160,8 @@ pub fn show(
         author: detail.author,
         date: detail.date,
         message: detail.message,
-        patch,
-        truncated,
+        patch: detail.patch,
+        truncated: false,
     })
 }
 

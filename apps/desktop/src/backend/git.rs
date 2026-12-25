@@ -57,7 +57,7 @@ impl Backend {
             Self::Local(w) => {
                 let revision = revision.to_owned();
                 native(w, false, move |root| {
-                    git::show(
+                    git::show_native(
                         LOCAL,
                         root,
                         0,
