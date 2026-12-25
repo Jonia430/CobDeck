@@ -2,9 +2,25 @@
 //! restored from the desktop cache before the server snapshot arrives.
 use super::*;
 use cob_server_protocol::{SessionSnapshot, TOPIC_TREE_CHANGED, TreeUpdate, WorkspaceSnapshot};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// Optimistically queued saves depend on the previous save succeeding.
+// Otherwise the next expected revision could match another client's edit.
+#[derive(Clone, Default)]
+struct SaveChain(Arc<AtomicBool>);
+
+impl SaveChain {
+    fn invalidate(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+    fn is_invalid(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 enum Command {
-    Save(TreeUpdate),
+    Save(TreeUpdate, SaveChain),
+    Refresh,
     Open(String),
     Detach(String),
     Rename(String, String),
@@ -17,6 +33,8 @@ pub(super) struct Tree {
     pending: Option<String>,
     rows: HashMap<String, WorkspaceSnapshot>,
     days: u32,
+    chains: HashMap<String, SaveChain>,
+    deferred: HashSet<String>,
 }
 
 impl Tree {
@@ -30,7 +48,7 @@ impl Tree {
         let Some(row) = self.rows.get_mut(id) else {
             return;
         };
-        if !row.attached || row.layout.as_ref() == Some(layout) {
+        if self.deferred.contains(id) || !row.attached || row.layout.as_ref() == Some(layout) {
             return;
         }
         let update = TreeUpdate {
@@ -38,7 +56,13 @@ impl Tree {
             expected_revision: row.revision,
             layout: layout.clone(),
         };
-        if self.tx.try_send(Command::Save(update)).is_ok() {
+        let chain = self.chains.entry(id.to_owned()).or_default();
+        if !chain.is_invalid()
+            && self
+                .tx
+                .try_send(Command::Save(update, chain.clone()))
+                .is_ok()
+        {
             row.layout = Some(layout.clone());
             row.revision += 1;
         }
@@ -73,7 +97,19 @@ async fn drive(
             request = rx.recv() => {
                 let Ok(request) = request else {break};
                 let result = match request {
-                    Command::Save(update)=>client.update_tree(&update).await.map(|_|()).map_err(|e|e.to_string()),
+                    Command::Refresh => {
+                        let fresh = client.attach_tree().await.map_err(|e| e.to_string())?;
+                        revision = fresh.revision;
+                        if out.send(Ok((fresh, false))).await.is_err() {break}
+                        continue;
+                    }
+                    Command::Save(update, chain) => {
+                        if chain.is_invalid() {continue}
+                        client.update_tree(&update).await.map(|_|()).map_err(|e| {
+                            chain.invalidate();
+                            e.to_string()
+                        })
+                    }
                     Command::Rename(id,name)=>client.rename_tree_workspace(id,name).await.map(|_|()).map_err(|e|e.to_string()),
                     Command::Detach(id)=>client.detach_workspace(id).await.map(|_|()).map_err(|e|e.to_string()),
                     Command::Retention(days)=>client.set_tree_retention(days).await.map(|_|()).map_err(|e|e.to_string()),
@@ -130,6 +166,8 @@ impl DeckApp {
             pending: Some(id.to_owned()),
             rows: HashMap::new(),
             days: 0,
+            chains: HashMap::new(),
+            deferred: HashSet::new(),
         });
         let worker = client.clone();
         crate::runtime::runtime().spawn(async move {
@@ -213,11 +251,18 @@ impl DeckApp {
             if row.attached && first.is_none() && !self.hidden_workspaces.contains(&id) {
                 first = Some(id.clone());
             }
+            // A recovery snapshot must roll back the rejected chain only.
+            // Other workspaces may still have optimistic writes in the queue.
+            let rejected = force && tree.chains.get(&id).is_some_and(SaveChain::is_invalid);
+            if rejected {
+                tree.chains.remove(&id);
+            }
             if let Some(old) = tree.rows.get(&id) {
-                if !force && old.revision > row.revision {
+                if !rejected && !tree.deferred.contains(&id) && old.revision > row.revision {
                     continue;
                 }
                 if old.attached == row.attached && old.layout == row.layout {
+                    tree.deferred.remove(&id);
                     tree.rows.insert(id, row);
                     continue;
                 }
@@ -227,9 +272,39 @@ impl DeckApp {
                 .get(&id)
                 .is_some_and(|s| s.panes.values().any(|p| p.is_dirty(cx)))
             {
-                log::warn!("deferring remote layout for workspace with unsaved editors");
+                if tree.deferred.insert(id.clone()) {
+                    log::warn!("deferring remote layout for workspace with unsaved editors");
+                    // A quiet server may never push another revision. Fetch its
+                    // latest view once the editor has been saved or discarded.
+                    let client = tree.client.clone();
+                    cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor().timer(Duration::from_secs(1)).await;
+                            let pending = this.update(cx, |app, cx| {
+                                let Some(tree) = app.tree.as_ref().filter(|t| {
+                                    Arc::ptr_eq(&t.client, &client) && t.deferred.contains(&id)
+                                }) else {
+                                    return false;
+                                };
+                                if app
+                                    .spaces
+                                    .get(&id)
+                                    .is_some_and(|s| s.panes.values().any(|p| p.is_dirty(cx)))
+                                {
+                                    return true;
+                                }
+                                tree.tx.try_send(Command::Refresh).is_ok()
+                            });
+                            if pending.ok() != Some(true) {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
                 continue;
             }
+            tree.deferred.remove(&id);
             self.workspaces.set_closed(&id, !row.attached);
             invalidate.push(id.clone());
             self.spaces.remove(&id);
@@ -279,5 +354,21 @@ impl DeckApp {
         }
         self.save_workspaces();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SaveChain;
+
+    #[test]
+    fn failed_save_invalidates_only_its_queued_successors() {
+        let first = SaveChain::default();
+        let next = first.clone();
+        let other_workspace = SaveChain::default();
+        first.invalidate();
+        assert!(next.is_invalid());
+        assert!(!other_workspace.is_invalid());
+        assert!(!SaveChain::default().is_invalid());
     }
 }

@@ -635,22 +635,23 @@ impl Core {
             manager.open(&info)?;
             return Ok(info);
         }
-        let id = manager
+        let saved = manager
             .session
             .workspaces
             .iter()
-            .find(|ws| Path::new(&ws.root) == canonical)
-            .map(|ws| ws.id.clone())
-            .unwrap_or_else(|| {
-                inner.next_id += 1;
-                format!("ws-{}", inner.next_id)
-            });
-        let name = canonical
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| canonical.display().to_string());
+            .find(|ws| Path::new(&ws.root) == canonical);
+        let id = saved.map(|ws| ws.id.clone()).unwrap_or_else(|| {
+            inner.next_id += 1;
+            format!("ws-{}", inner.next_id)
+        });
+        let name = saved.map(|ws| ws.name.clone()).unwrap_or_else(|| {
+            canonical
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| canonical.display().to_string())
+        });
         let state = Arc::new(WorkspaceState::with_transfer_log_limits(
             id.clone(),
             self.transfer_progress_log_limit,
@@ -860,8 +861,17 @@ impl Core {
                     .iter_mut()
                     .find(|r| r.id == change.workspace_id)
                     .ok_or_else(|| CoreError::workspace_not_found(&change.workspace_id))?;
-                row.name = change.name.trim().to_owned();
+                let name = change.name.trim();
+                row.name = name.to_owned();
                 manager.commit(next)?;
+                if let Some(runtime) = self
+                    .lock_inner()
+                    .workspaces
+                    .iter_mut()
+                    .find(|w| w.id == change.workspace_id)
+                {
+                    runtime.name = name.to_owned();
+                }
                 to_value(&true)
             }
             METHOD_TREE_DETACH => {
@@ -2310,6 +2320,78 @@ mod tests {
                 assert_eq!(entry.health, AgentHealthDto::Missing, "{}", entry.id);
             }
         }
+    }
+
+    #[test]
+    fn tree_rename_survives_detach_reap_and_daemon_restart() {
+        use cob_server_protocol::METHOD_TREE_RENAME;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let open_store = || Core::new().with_session_store(state.path().into()).unwrap();
+        let core = open_store();
+        core.client_connected();
+        let root = dir.path().to_string_lossy();
+        let a = core.open_workspace(&root).unwrap();
+        let b = core
+            .open_workspace(&other.path().to_string_lossy())
+            .unwrap();
+        core.call(
+            METHOD_TREE_RENAME,
+            &json!({"workspace_id":a.id,"name":" project "}),
+        )
+        .unwrap();
+        assert_eq!(core.list_workspaces()[0].name, "project");
+        assert_eq!(core.open_workspace(&root).unwrap().name, "project");
+        core.call(METHOD_TREE_DETACH, &json!({"workspace_id":a.id}))
+            .unwrap();
+        assert!(!core.reap_sessions(u64::MAX, 1));
+        assert_eq!(core.list_workspaces(), vec![b]);
+        let reopened = core.open_workspace(&root).unwrap();
+        assert_eq!(reopened.id, a.id);
+        assert_eq!(reopened.name, "project");
+        core.client_disconnected();
+        assert!(core.reap_sessions(u64::MAX, 1));
+        drop(core);
+        let restored = open_store();
+        assert_eq!(restored.open_workspace(&root).unwrap().name, "project");
+        assert_eq!(restored.list_workspaces().len(), 2);
+    }
+
+    #[test]
+    fn concurrent_tree_writers_have_one_winner_per_workspace_revision() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new();
+        let ws = core.open_workspace(&dir.path().to_string_lossy()).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let write = |title: &str| {
+            let update = json!({"workspace_id":ws.id,"expected_revision":0,
+                "layout":{"layout":{"tabs":[{"id":"a","title":title,
+                "root":{"type":"leaf","pane_id":"p"}}]},
+                "panes":{"p":{"kind":"editor","path":"README.md"}}}});
+            barrier.wait();
+            core.call(METHOD_TREE_UPDATE, &update)
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| write("A"));
+            let b = scope.spawn(|| write("B"));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let (winner, loser, title) = if first.is_ok() {
+            (first, second, "A")
+        } else {
+            (second, first, "B")
+        };
+        assert_eq!(winner.unwrap(), 1);
+        assert_eq!(loser.unwrap_err().code, ErrorCode::Conflict);
+        let snapshot = core.tree_since(0).unwrap();
+        assert_eq!(snapshot.workspaces[0].revision, 1);
+        assert_eq!(
+            snapshot.workspaces[0].layout.as_ref().unwrap().layout.tabs[0].title,
+            title
+        );
     }
 
     #[test]
