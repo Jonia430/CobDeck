@@ -287,6 +287,12 @@ Linux 开发机只做代码修改，未编译；以下为代码级证据，Windo
 - **双账号多主机真机验证**（`123.57.46.125`，`root` + `cobcsh`）：两个账号分别登录，root 并入 cobcsh 窗口后两行都显示“已连接”，root 使用自己的 `/root` 工作区与独立状态目录；两个方向切换主机正常，断开的 root 行点击后用保存凭据自动重连。
 - **自动化**：`cargo test -p cobdeck` 66 项、strict clippy、`cargo fmt --check`、`check-layers` 通过。
 
+## 验证记录（2026-12-25，官方 gpui 0.3.0 迁移）
+
+- **依赖**：`gpui-kit` 0.11 → 1.1（feature `gpui-fast` → `gpui-pre`），官方 `gpui =0.3.0` 取代 `gpui-fast 0.1.19`；`cob-term-gpui` 直接依赖 `gpui =0.3.0`；`reqwest` 改回标准包；`notify` 统一为 9；`tree-sitter` 对齐到 0.27.2；`bca-tree-sitter-tcl` 升到 2.7.0。
+- **适配**：`gpui_kit::open_window` 改为异步 `Task`，主窗口、SSH 新窗口、远程窗口恢复和 host/workspace 弹出窗口都在 `cx.spawn_in` 中处理结果；`fxc-shim` 支持新渲染器的 `/Fo` `.cso` 输出与 `/Od /Zi`；Settings 页面列表成为新的 tab stop，键盘焦点管理跳过它并记录侧栏焦点句柄；MSRV 升到 1.101。
+- **自动化**：`cargo check --workspace --all-targets`、`cargo test -p cobdeck`（397 通过 / 0 失败 / 1 忽略）、`cargo fmt --all -- --check`、`scripts/check-layers.ps1` 通过。
+
 ## 尚未实现（明确的 1.0 边界）
 
 - 后台主机工作区仍以导航列表显示，尚未提供活动主机同等的分组头和右键菜单；

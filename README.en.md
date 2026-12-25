@@ -55,7 +55,7 @@ Local sessions run over PTY and remote sessions connect directly over SSH. Files
 
 | Layer | Implementation |
 | --- | --- |
-| UI | gpui-kit 0.11 / gpui-fast 0.1.19 (Zed GPUI fork) |
+| UI | gpui-kit 1.1 / official gpui 0.3.0 |
 | Terminal kernel | libghostty-vt 1.0.1 |
 | PTY / SSH | portable-pty 0.9 / russh 0.64 |
 | Async | Tokio |

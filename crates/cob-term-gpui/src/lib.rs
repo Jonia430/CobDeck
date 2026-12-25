@@ -625,11 +625,11 @@ pub struct TerminalView {
     /// the final selected characters.
     ///
     /// It is display state only. Keys are never gated on a composition: the
-    /// platform already routes a key the IME owns to the IME (gpui-fast drops
-    /// `VK_PROCESSKEY` key-downs), so any `KeyDownEvent` that reaches this view
-    /// belongs to the terminal. A composition flag used to gate them here, and
-    /// a commit or cancel that left it set swallowed Backspace, Enter and the
-    /// arrows until the next typed character cleared it.
+    /// platform already routes a key the IME owns to the IME (GPUI does not
+    /// restore `VK_PROCESSKEY` key-downs), so any `KeyDownEvent` that reaches
+    /// this view belongs to the terminal. A composition flag used to gate them
+    /// here, and a commit or cancel that left it set swallowed Backspace,
+    /// Enter and the arrows until the next typed character cleared it.
     ime_preedit: String,
     /// UTF-16 caret range inside `ime_preedit`, as reported by the platform.
     ime_preedit_selection: Option<Range<usize>>,
@@ -1423,7 +1423,7 @@ impl TerminalView {
         // fall through to WM_CHAR below, so repeats are not inserted twice.
         //
         // A key the IME owns never arrives here: the platform sends it to the
-        // IME first (gpui-fast does not restore `VK_PROCESSKEY`), so whatever
+        // IME first (GPUI does not restore `VK_PROCESSKEY`), so whatever
         // reaches this view belongs to the terminal. Never gate these keys on a
         // composition flag: a commit that left the flag set used to swallow
         // Backspace, Enter and the arrows until the next typed character.

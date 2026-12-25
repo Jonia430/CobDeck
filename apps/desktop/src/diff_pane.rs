@@ -12,7 +12,7 @@
 //! deliberately not reproduced here (see `docs/1.0-REFACTOR.md`, P5). If the
 //! native component is not enough, those actions can be added back later.
 
-use std::{cell::Cell, ops::Range, rc::Rc, time::Duration};
+use std::{cell::Cell, ops::Range, rc::Rc};
 
 use cob_fs::{FsError, LocalFs};
 use cob_git::{CommitDetail, FileDiff};
@@ -1740,7 +1740,8 @@ mod tests {
             "no selection from {start:?} to {edge:?}; source={source:?}, body={body:?}"
         );
 
-        cx.executor().advance_clock(Duration::from_millis(240));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(240));
         cx.run_until_parked();
         draw(cx);
 

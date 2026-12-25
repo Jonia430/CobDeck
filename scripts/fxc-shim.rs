@@ -1,10 +1,11 @@
 //! Minimal `fxc.exe` replacement for the Windows build.
 //!
-//! GPUI's build script shells out to the Windows SDK's `fxc.exe` when release
-//! shaders are embedded (`debug-assertions = false`). Requiring a full Windows
-//! SDK is unnecessary because the shader compiler ships with Windows as
-//! `d3dcompiler_47.dll`; this tool implements the small `fxc` command line GPUI
-//! uses (`/T`, `/E`, `/Fh`, `/Vn`, `/O3`) directly on top of `D3DCompileFromFile`.
+//! GPUI's build script shells out to the Windows SDK's `fxc.exe` when it
+//! compiles HLSL shaders (debug builds compile too; release embeds the
+//! bytecode). Requiring a full Windows SDK is unnecessary because the shader
+//! compiler ships with Windows as `d3dcompiler_47.dll`; this tool implements
+//! the small `fxc` command line GPUI uses (`/T`, `/E`, `/Fo`, `/Fh`, `/Vn`,
+//! `/O3`, `/Od`, `/Zi`) directly on top of `D3DCompileFromFile`.
 //!
 //! `scripts/env.ps1` builds this file with `rustc` into `target/tools/fxc.exe`
 //! and points `GPUI_FXC_PATH` at it. It is intentionally dependency-free so it
@@ -17,6 +18,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
 
+const D3DCOMPILE_DEBUG: u32 = 0x0000_0001;
+const D3DCOMPILE_SKIP_OPTIMIZATION: u32 = 0x0000_0002;
 const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 0x0000_8000;
 /// `D3D_COMPILE_STANDARD_FILE_INCLUDE` from d3dcompiler.h.
 const D3D_COMPILE_STANDARD_FILE_INCLUDE: *const std::ffi::c_void = 1usize as *const _;
@@ -88,8 +91,11 @@ fn main() {
     let mut target: Option<String> = None;
     let mut entry: Option<String> = None;
     let mut header: Option<OsString> = None;
+    let mut object: Option<OsString> = None;
     let mut variable: Option<String> = None;
     let mut shader: Option<OsString> = None;
+    let mut debug = false;
+    let mut skip_optimization = false;
 
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -111,6 +117,12 @@ fn main() {
                         .into_owned(),
                 );
             }
+            "/Fo" | "-Fo" => {
+                object = Some(
+                    args.next()
+                        .unwrap_or_else(|| fail("/Fo needs an output path")),
+                );
+            }
             "/Fh" | "-Fh" => {
                 header = Some(
                     args.next()
@@ -125,8 +137,10 @@ fn main() {
                         .into_owned(),
                 );
             }
-            "/O3" | "-O3" => {
-                // The shim always compiles with optimization level 3.
+            "/Od" | "-Od" => skip_optimization = true,
+            "/Zi" | "-Zi" => debug = true,
+            "/O3" | "-O3" | "/O1" | "-O1" | "/O2" | "-O2" => {
+                // Explicit optimization flags select the default /O3 path.
             }
             _ if flag.starts_with('/') || flag.starts_with('-') => {
                 // Ignore flags a later GPUI version may add.
@@ -135,16 +149,28 @@ fn main() {
         }
     }
 
-    let (Some(target), Some(entry), Some(header), Some(variable), Some(shader)) =
-        (target, entry, header, variable, shader)
-    else {
-        fail("usage: fxc /T <profile> /E <entry> /Fh <header> /Vn <name> /O3 <shader>");
+    let (Some(target), Some(entry), Some(shader)) = (target, entry, shader) else {
+        fail("usage: fxc /T <profile> /E <entry> /Fo <object> [/Fh <header> /Vn <name>] <shader>");
     };
+    if header.is_none() && object.is_none() {
+        fail("either /Fo or /Fh is required");
+    }
+    if header.is_some() && variable.is_none() {
+        fail("/Fh needs /Vn");
+    }
 
     let shader = Path::new(&shader);
     let shader_wide = wide(shader);
     let entry = ascii_nul(&entry);
     let target = ascii_nul(&target);
+    let mut flags = if skip_optimization {
+        D3DCOMPILE_SKIP_OPTIMIZATION
+    } else {
+        D3DCOMPILE_OPTIMIZATION_LEVEL3
+    };
+    if debug {
+        flags |= D3DCOMPILE_DEBUG;
+    }
 
     let mut code: *mut std::ffi::c_void = ptr::null_mut();
     let mut errors: *mut std::ffi::c_void = ptr::null_mut();
@@ -155,7 +181,7 @@ fn main() {
             D3D_COMPILE_STANDARD_FILE_INCLUDE,
             entry.as_ptr(),
             target.as_ptr(),
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            flags,
             0,
             &mut code,
             &mut errors,
@@ -178,35 +204,45 @@ fn main() {
     }
 
     let bytes = unsafe { blob_bytes(code) };
-    let output = File::create(Path::new(&header)).unwrap_or_else(|error| {
-        fail(format!(
-            "cannot create {}: {error}",
-            Path::new(&header).display()
-        ))
-    });
-    let mut output = BufWriter::new(output);
-
-    writeln!(output, "const BYTE {variable}[] =").unwrap();
-    writeln!(output, "{{").unwrap();
-    for (index, byte) in bytes.iter().enumerate() {
-        if index % 16 == 0 {
-            write!(output, "    ").unwrap();
-        }
-        write!(output, "0x{byte:02x},").unwrap();
-        if index % 16 == 15 || index + 1 == bytes.len() {
-            writeln!(output).unwrap();
-        } else {
-            write!(output, " ").unwrap();
-        }
+    let mut result = Ok(());
+    if let Some(object) = object {
+        result = write_object(Path::new(&object), bytes);
     }
-    writeln!(output, "}};").unwrap();
-
-    let flush = output.flush();
+    if result.is_ok()
+        && let (Some(header), Some(variable)) = (header, variable)
+    {
+        result = write_header(Path::new(&header), &variable, bytes);
+    }
     unsafe { release_blob(code) };
-    if let Err(error) = flush {
-        fail(format!(
-            "cannot write {}: {error}",
-            Path::new(&header).display()
-        ));
+    if let Err(error) = result {
+        fail(error);
     }
+}
+
+fn write_object(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+fn write_header(path: &Path, variable: &str, bytes: &[u8]) -> Result<(), String> {
+    let output = File::create(path)
+        .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+    let mut output = BufWriter::new(output);
+    let write = |output: &mut BufWriter<File>| -> std::io::Result<()> {
+        writeln!(output, "const BYTE {variable}[] =")?;
+        writeln!(output, "{{")?;
+        for (index, byte) in bytes.iter().enumerate() {
+            if index % 16 == 0 {
+                write!(output, "    ")?;
+            }
+            write!(output, "0x{byte:02x},")?;
+            if index % 16 == 15 || index + 1 == bytes.len() {
+                writeln!(output)?;
+            } else {
+                write!(output, " ")?;
+            }
+        }
+        writeln!(output, "}};")?;
+        output.flush()
+    };
+    write(&mut output).map_err(|error| format!("cannot write {}: {error}", path.display()))
 }

@@ -190,7 +190,7 @@ fn main() {
                     })
                 },
             )
-            .expect("failed to open the CobDeck 1.0 window");
+            .detach_and_log_err(cx);
             cx.activate(true);
         });
 }

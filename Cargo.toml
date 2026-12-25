@@ -37,7 +37,7 @@ members = [
 version = "0.2.6"
 edition = "2024"
 license = "MIT"
-rust-version = "1.90"
+rust-version = "1.101"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -62,8 +62,8 @@ dirs = "6.0"
 # Matches the version gpui-kit already links, so `set_locale` switches the
 # component copy and the 1.0 shell's catalog through one store.
 rust-i18n = "4.2"
-notify = "8"
-# 0.90 is the newest gix that keeps the workspace MSRV of 1.90.
+notify = "9"
+# Pinned on the 0.90 line for the workspace's status/revision feature set.
 gix = { version = "0.90", default-features = false, features = ["status", "revision", "sha1", "parallel"] }
 trash = "5"
 ignore = "0.4"

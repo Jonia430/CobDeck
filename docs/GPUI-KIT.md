@@ -1,5 +1,8 @@
 # gpui-kit 复用评估
 
+> **2026-12-25 更新**：桌面壳已升级到 `gpui-kit 1.1` + 官方 `gpui 0.3.0`（feature 名仍为 `gpui-pre`），
+> `gpui-fast` 依赖已移除；下文 0.11 / gpui-fast 时期的兼容性核对为历史记录。
+
 更新于 2026-12-03。**KIT-1 已落地**：`gpui-base 0.11.0` 已接入，Markdown 预览改由 `TextView` 渲染；KIT-2/KIT-3 仍是计划；KIT-5 的 1.0 第一版、P1 编辑器闭环与 P2 DockArea/分屏已在 `apps/desktop` 落地。状态约定沿用 [REQUIREMENTS-2026-11-27.md](REQUIREMENTS-2026-11-27.md)：`待确认` / `待办` / `进行中` / `已完成` / `不实施` / `待讨论`。
 
 结论先行：

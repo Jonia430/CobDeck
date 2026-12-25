@@ -21,7 +21,7 @@ libghostty-vt 是唯一终端内核。
 
 需要：
 
-1. **Rust GNU 工具链**
+1. **Rust GNU 工具链**（stable ≥ 1.101；gpui-macros 0.3.0 使用该版本稳定的字符串 API）
    ```powershell
    rustup toolchain install stable-x86_64-pc-windows-gnu
    rustup default stable-x86_64-pc-windows-gnu

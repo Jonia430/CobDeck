@@ -9,7 +9,7 @@
 
 ## 框架版本
 
-GUI 框架使用 `gpui-fast` 0.1.19（`gpui-fast` / `gpui-fast-platform`，Longbridge 维护的 Zed GPUI fork），入口为 `gpui_platform::application()`，依赖精确锁定 `=0.1.19`。采用原因、验证状态、官方版本的备份分支（`backup/gpui-official`，tag `archive/gpui-official-2026-11-25`）与回滚步骤见 [`GPUI-FAST.md`](GPUI-FAST.md)。
+GUI 框架使用官方 `gpui` 0.3.0（Zed 的 GPU 加速 UI 框架），经 `gpui-kit` 1.1（feature `gpui-pre`，沿用旧名）引入；入口为 `gpui_kit::application()`，`crates/cob-term-gpui` 直接依赖 `gpui =0.3.0`。2026-12-25 前曾使用 `gpui-fast` 0.1.19 分支，历史记录与当时的原因、回滚点见 [`GPUI-FAST.md`](GPUI-FAST.md)。
 
 ##  crate 边界
 

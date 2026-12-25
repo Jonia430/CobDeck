@@ -1,5 +1,8 @@
 # 本地运行 gpui-kit 官方 Gallery
 
+> **2026-12-25 更新**：CobDeck 已迁移到 `gpui-kit 1.1` + 官方 `gpui 0.3.0`；下文按
+> `gpui-kit 0.11` / `gpui-fast` 记录的上游提交与 feature 命令仅供历史参考。
+
 gpui-kit 的官方组件示例是一个原生桌面应用，入口是上游仓库的 `crates/story`。
 运行后会直接打开标题为 **GPUI Component** 的窗口，不提供 localhost 或网页地址。
 

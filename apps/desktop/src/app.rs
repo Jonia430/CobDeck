@@ -6370,6 +6370,10 @@ pub struct DeckApp {
     /// Non-tab-stop anchor at the start of the Settings card, used to enter
     /// its tab order at the search box after the dialog or page changes.
     settings_focus: FocusHandle,
+    /// gpui-kit 1.1 makes the Settings page list a tab stop between the
+    /// search box and the page content. Remember it so content navigation
+    /// does not treat the page list as a page control.
+    settings_sidebar_focus: Option<FocusHandle>,
     /// Keystroke interceptors are process-wide. Each shell instance handles
     /// only events from the window that owns it.
     window_id: WindowId,
@@ -7423,71 +7427,76 @@ impl DeckApp {
                 DeckApp::new_host_handover(window, cx, moved_identity, state)
             })
         });
-        match created {
+        let host_id = host_id.to_string();
+        cx.spawn_in(window, async move |this, cx| match created.await {
             Ok((handle, _)) => {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    if is_active {
+                        match this.host_order.first().cloned() {
+                            Some(next) => this.switch_host(&next, window, cx),
+                            None => {
+                                this.record_last_session();
+                                window.remove_window();
+                                return;
+                            }
+                        }
+                    }
+                    this.reconcile_marks(cx);
+                    this.record_last_session();
+                    cx.notify();
+                });
             }
             Err(error) => {
                 log::warn!("1.0 remote: host handover failed: {error}");
-                if let Some(state) = handover.borrow_mut().take() {
-                    if was_collapsed {
-                        self.collapsed_hosts.insert(host_id.to_string());
-                    }
-                    let connected = state
-                        .remote
-                        .as_ref()
-                        .is_some_and(|remote| remote.control.is_connected_now());
-                    if is_active {
-                        let id = identity.id();
-                        if !self.host_order.contains(&id) {
-                            self.host_order.insert(0, id);
+                let _ = this.update_in(cx, move |this, window, cx| {
+                    if let Some(state) = handover.borrow_mut().take() {
+                        if was_collapsed {
+                            this.collapsed_hosts.insert(host_id);
                         }
-                        self.active_host = Some(identity);
-                        state.install(self);
-                        let active = self.active_ws.clone();
-                        self.activate_workspace(&active, window, cx);
-                    } else {
-                        let id = identity.id();
-                        if !self.host_order.contains(&id) {
-                            self.host_order.push(id.clone());
-                        }
-                        self.hosts.insert(
-                            id,
-                            HostSlot {
-                                identity,
-                                connection: if connected {
-                                    HostConnection::Connected
-                                } else {
-                                    HostConnection::Disconnected
+                        let connected = state
+                            .remote
+                            .as_ref()
+                            .is_some_and(|remote| remote.control.is_connected_now());
+                        if is_active {
+                            let id = identity.id();
+                            if !this.host_order.contains(&id) {
+                                this.host_order.insert(0, id);
+                            }
+                            this.active_host = Some(identity);
+                            state.install(this);
+                            let active = this.active_ws.clone();
+                            this.activate_workspace(&active, window, cx);
+                        } else {
+                            let id = identity.id();
+                            if !this.host_order.contains(&id) {
+                                this.host_order.push(id.clone());
+                            }
+                            this.hosts.insert(
+                                id,
+                                HostSlot {
+                                    identity,
+                                    connection: if connected {
+                                        HostConnection::Connected
+                                    } else {
+                                        HostConnection::Disconnected
+                                    },
+                                    error: None,
+                                    ever_connected: true,
+                                    state,
                                 },
-                                error: None,
-                                ever_connected: true,
-                                state,
-                            },
-                        );
+                            );
+                        }
                     }
-                }
-                window.push_notification(
-                    Notification::error(tr("无法打开新窗口，主机保留在当前窗口")),
-                    cx,
-                );
-                cx.notify();
-                return;
+                    window.push_notification(
+                        Notification::error(tr("无法打开新窗口，主机保留在当前窗口")),
+                        cx,
+                    );
+                    cx.notify();
+                });
             }
-        }
-        if is_active {
-            match self.host_order.first().cloned() {
-                Some(next) => self.switch_host(&next, window, cx),
-                None => {
-                    self.record_last_session();
-                    window.remove_window();
-                    return;
-                }
-            }
-        }
-        self.reconcile_marks(cx);
-        self.record_last_session();
-        cx.notify();
+        })
+        .detach();
     }
 
     /// Ask before a destructive host action. The action is deferred because it
@@ -8199,6 +8208,7 @@ impl DeckApp {
             settings_generation: 0,
             settings_nav: None,
             settings_search_focus: None,
+            settings_sidebar_focus: None,
             settings_focus_goal: SettingsFocusGoal::Search,
             settings_focus_applied: None,
             agent_views: Vec::new(),
@@ -9922,35 +9932,41 @@ impl DeckApp {
                 )
             })
         });
-        match handle {
+        let workspace_id = id.to_string();
+        cx.spawn_in(window, async move |this, cx| match handle.await {
             Ok((handle, _)) => {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
-                self.hidden_workspaces.insert(id.to_string());
-                if self.active_ws == id {
-                    let next = self
-                        .workspaces
-                        .workspaces()
-                        .iter()
-                        .find(|workspace| !self.hidden_workspaces.contains(&workspace.id))
-                        .map(|workspace| workspace.id.clone());
-                    if let Some(next) = next {
-                        self.activate_workspace(&next, window, cx);
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    this.hidden_workspaces.insert(workspace_id.clone());
+                    if this.active_ws == workspace_id {
+                        let next = this
+                            .workspaces
+                            .workspaces()
+                            .iter()
+                            .find(|workspace| !this.hidden_workspaces.contains(&workspace.id))
+                            .map(|workspace| workspace.id.clone());
+                        if let Some(next) = next {
+                            this.activate_workspace(&next, window, cx);
+                        }
                     }
-                }
-                self.persist_layouts(cx);
-                self.refresh_tool_panels(cx);
-                cx.notify();
+                    this.persist_layouts(cx);
+                    this.refresh_tool_panels(cx);
+                    cx.notify();
+                });
             }
             Err(_error) => {
-                if let Some(space) = slot.borrow_mut().take() {
-                    self.spaces.insert(id.to_string(), space);
-                }
-                window.push_notification(
-                    Notification::error(tr("无法打开新窗口，工作区保留在当前窗口")),
-                    cx,
-                );
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Some(space) = slot.borrow_mut().take() {
+                        this.spaces.insert(workspace_id, space);
+                    }
+                    window.push_notification(
+                        Notification::error(tr("无法打开新窗口，工作区保留在当前窗口")),
+                        cx,
+                    );
+                });
             }
-        }
+        })
+        .detach();
     }
 
     /// Re-create the per-entity subscriptions a moved `Space` used to have in
@@ -15777,6 +15793,7 @@ impl DeckApp {
     fn reset_settings_keyboard_state(&mut self) {
         self.settings_nav = None;
         self.settings_search_focus = None;
+        self.settings_sidebar_focus = None;
         self.settings_focus_goal = SettingsFocusGoal::Search;
         self.settings_focus_applied = None;
     }
@@ -15818,6 +15835,10 @@ impl DeckApp {
             SettingsFocusGoal::Content => {
                 window.focus_next(cx);
                 self.remember_settings_search(window, cx);
+                // gpui-kit 1.1 makes the Settings page list a keyboard tab
+                // stop between the search box and the page content.
+                window.focus_next(cx);
+                self.settings_sidebar_focus = window.focused(cx);
                 window.focus_next(cx);
             }
         }
@@ -15847,6 +15868,7 @@ impl DeckApp {
         focused != self.settings_focus
             && focused.tab_stop
             && Some(&focused) != self.settings_search_focus_handle().as_ref()
+            && self.settings_sidebar_focus.as_ref() != Some(&focused)
             && self.settings_focus.contains_focused(window, cx)
     }
 
@@ -16009,6 +16031,17 @@ impl DeckApp {
                     .is_some_and(|input| input.value(cx).is_empty());
                 if query_empty {
                     self.enter_settings_nav(0, window, cx);
+                    return true;
+                }
+                if !keystroke.modifiers.shift {
+                    // Skip the Settings page list, which gpui-kit 1.1 puts
+                    // between the search box and the page content in the tab
+                    // order. Tab from a filtered search still enters the
+                    // matching content first.
+                    window.focus_next(cx);
+                    self.settings_sidebar_focus = window.focused(cx);
+                    window.focus_next(cx);
+                    cx.notify();
                     return true;
                 }
             }
@@ -16704,29 +16737,57 @@ impl DeckApp {
             let Ok(result) = rx.recv().await else {
                 return;
             };
-            let _ = this.update_in(cx, |this, window, cx| {
-                let current =
-                    this.startup_generation == generation && this.startup_remote.is_some();
-                match result {
-                    Ok(start) => {
-                        if !current {
-                            return;
+            match result {
+                Ok(start) => {
+                    let opened = this.update_in(cx, move |this, _window, cx| {
+                        if this.startup_generation != generation || this.startup_remote.is_none() {
+                            return None;
                         }
-                        match this.open_remote_window_with_hosts(start, startup_hosts.clone(), cx) {
-                            Ok(()) => {
+                        Some(this.open_remote_window_with_hosts(start, startup_hosts, cx))
+                    });
+                    let Ok(Some(opened)) = opened else {
+                        return;
+                    };
+                    match opened.await {
+                        Ok((handle, _)) => {
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if this.startup_generation != generation
+                                    || this.startup_remote.is_none()
+                                {
+                                    let _ =
+                                        handle.update(cx, |_, window, _| window.remove_window());
+                                    return;
+                                }
+                                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                                this.dismiss_ssh(cx);
                                 this.startup_remote = None;
                                 window.remove_window();
-                            }
-                            Err(error) => this.finish_remote_restore_failure(&error, window, cx),
+                            });
                         }
-                    }
-                    Err(error) => {
-                        if current {
-                            this.finish_remote_restore_failure(&error, window, cx);
+                        Err(error) => {
+                            let message = tr_args(
+                                "无法打开 SSH 窗口：{error}",
+                                &[("error", error.to_string())],
+                            );
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if this.startup_generation != generation
+                                    || this.startup_remote.is_none()
+                                {
+                                    return;
+                                }
+                                this.finish_remote_restore_failure(&message, window, cx);
+                            });
                         }
                     }
                 }
-            });
+                Err(error) => {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.startup_generation == generation && this.startup_remote.is_some() {
+                            this.finish_remote_restore_failure(&error, window, cx);
+                        }
+                    });
+                }
+            }
         })
         .detach();
         cx.notify();
@@ -16916,9 +16977,9 @@ impl DeckApp {
             };
             match result {
                 Ok(start) => {
-                    let _ = this.update_in(cx, |this, window, cx| {
+                    let to_open = this.update_in(cx, |this, window, cx| {
                         if this.ssh_generation != generation {
-                            return;
+                            return None;
                         }
                         if let Some(form) = &mut this.ssh_form {
                             form.connecting = false;
@@ -16967,32 +17028,74 @@ impl DeckApp {
                             && (this.hosts.contains_key(&host_id)
                                 || this.active_host_id().as_deref() == Some(host_id.as_str())
                                 || cx.global::<Prefs>().multi_host_window);
-                        let opened = if join {
-                            this.join_host(start, window, cx)
+                        if join {
+                            match this.join_host(start, window, cx) {
+                                Ok(()) => {
+                                    // The form is content inside a gpui-kit native
+                                    // dialog. Dropping `ssh_form` alone leaves the
+                                    // dialog shell open with an empty body, so close
+                                    // both the shell overlay and its dialog.
+                                    this.close_overlays(window, cx);
+                                }
+                                Err(error) => {
+                                    this.abort_remote_reconnect_waiters(
+                                        &host_id,
+                                        Some(error.clone()),
+                                        cx,
+                                    );
+                                    if let Some(form) = &mut this.ssh_form {
+                                        form.error = Some(error.into());
+                                    }
+                                }
+                            }
+                            cx.notify();
+                            None
                         } else {
-                            this.open_remote_window(start, cx)
-                        };
-                        match opened {
-                            Ok(()) => {
+                            Some((host_id, this.open_remote_window(start, cx)))
+                        }
+                    });
+                    let Ok(Some((host_id, opened))) = to_open else {
+                        return;
+                    };
+                    match opened.await {
+                        Ok((handle, _)) => {
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if this.ssh_generation != generation {
+                                    let _ =
+                                        handle.update(cx, |_, window, _| window.remove_window());
+                                    return;
+                                }
+                                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                                this.dismiss_ssh(cx);
                                 // The form is content inside a gpui-kit native
                                 // dialog. Dropping `ssh_form` alone leaves the
                                 // dialog shell open with an empty body, so close
                                 // both the shell overlay and its dialog.
                                 this.close_overlays(window, cx);
-                            }
-                            Err(error) => {
+                                cx.notify();
+                            });
+                        }
+                        Err(error) => {
+                            let message = tr_args(
+                                "无法打开 SSH 窗口：{error}",
+                                &[("error", error.to_string())],
+                            );
+                            let _ = this.update_in(cx, |this, _window, cx| {
+                                if this.ssh_generation != generation {
+                                    return;
+                                }
                                 this.abort_remote_reconnect_waiters(
                                     &host_id,
-                                    Some(error.clone()),
+                                    Some(message.clone()),
                                     cx,
                                 );
                                 if let Some(form) = &mut this.ssh_form {
-                                    form.error = Some(error.into());
+                                    form.error = Some(message.into());
                                 }
-                            }
+                                cx.notify();
+                            });
                         }
-                        cx.notify();
-                    });
+                    }
                 }
                 Err(error) => {
                     let _ = this.update_in(cx, |this, _window, cx| {
@@ -17020,7 +17123,7 @@ impl DeckApp {
         &mut self,
         start: crate::remote::RemoteStart,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
+    ) -> gpui_kit::Task<anyhow::Result<(gpui_kit::AnyWindowHandle, Entity<DeckApp>)>> {
         self.open_remote_window_with_hosts(start, Vec::new(), cx)
     }
 
@@ -17031,7 +17134,7 @@ impl DeckApp {
         start: crate::remote::RemoteStart,
         other_hosts: Vec<HostRef>,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
+    ) -> gpui_kit::Task<anyhow::Result<(gpui_kit::AnyWindowHandle, Entity<DeckApp>)>> {
         let remote = RemoteWindow {
             user: start.config.user.clone(),
             host: start.config.host.clone(),
@@ -17057,18 +17160,9 @@ impl DeckApp {
             )),
             ..TitleBar::window_options()
         };
-        let handle = gpui_kit::open_window(options, cx, move |window, cx| {
+        gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| DeckApp::new_remote(window, cx, remote, other_hosts.clone()))
         })
-        .map_err(|error| {
-            tr_args(
-                "无法打开 SSH 窗口：{error}",
-                &[("error", error.to_string())],
-            )
-        })?;
-        let _ = handle.0.update(cx, |_, window, _| window.activate_window());
-        self.dismiss_ssh(cx);
-        Ok(())
     }
 
     /// Open another local workspace window. A remote window never has to be
@@ -17089,23 +17183,24 @@ impl DeckApp {
             )),
             ..TitleBar::window_options()
         };
-        match gpui_kit::open_window(options, cx, |window, cx| {
+        let opened = gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| DeckApp::new(window, cx))
-        }) {
+        });
+        cx.spawn_in(window, async move |this, cx| match opened.await {
             Ok((handle, _)) => {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                let _ = this.update_in(cx, |_this, _window, cx| {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                });
             }
             Err(error) => {
                 log::warn!("1.0 window: opening a local window failed: {error}");
-                window.push_notification(
-                    Notification::error(tr_args(
-                        "无法打开本地窗口：{error}",
-                        &[("error", error.to_string())],
-                    )),
-                    cx,
-                );
+                let message = tr_args("无法打开本地窗口：{error}", &[("error", error.to_string())]);
+                let _ = this.update_in(cx, |_this, window, cx| {
+                    window.push_notification(Notification::error(message), cx);
+                });
             }
-        }
+        })
+        .detach();
     }
 
     fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {

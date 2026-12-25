@@ -6,7 +6,7 @@ This file gives coding agents the repository-specific rules they need before cha
 
 CobDeck is a native Rust terminal workspace. The production desktop shell is
 `apps/desktop` (Cargo package and binary `cobdeck`), built with
-`gpui-kit` 0.11 on `gpui-fast` 0.1.19. The old 0.x shell was removed on
+`gpui-kit` 1.1 on official `gpui` 0.3.0. The old 0.x shell was removed on
 2026-12-13; its final source remains on the `cobdeck-v0.1` branch. Do not add a
 second desktop application.
 
