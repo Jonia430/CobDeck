@@ -1351,6 +1351,9 @@ _version: 2
 "远程文件后端尚未就绪":
   en: "The remote file backend is not ready yet"
   zh-CN: "远程文件后端尚未就绪"
+"远程 Git 需要 server 后端":
+  en: "Remote Git requires the server backend"
+  zh-CN: "远程 Git 需要 server 后端"
 "远程目录的绝对路径（例如 /srv/app）…":
   en: "Absolute path of the remote folder (e.g. /srv/app)…"
   zh-CN: "远程目录的绝对路径（例如 /srv/app）…"

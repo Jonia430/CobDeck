@@ -17,7 +17,7 @@ use cob_agent::{
 };
 use cob_connections::{RecentEntry, RecentStore};
 use cob_fs::{Cancellation, DeleteOutcome, Entry, EntryKind, FindHit, FsError};
-use cob_git::{CommitOptions, GitCommit, GitRepo, GitStatus, parse_log, parse_status};
+use cob_git::{CommitOptions, GitCommit, GitRepo, GitStatus};
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use cob_search::SearchOptions;
 use cob_secret::SecretString;
@@ -3661,48 +3661,6 @@ fn git_discard_paths(targets: &[(String, Option<String>, char)]) -> Vec<String> 
     paths
 }
 
-/// Build the remote shell commands that discard one section's changes.
-///
-/// A staged entry is unstaged first, then the working tree is restored for
-/// tracked paths or cleaned for paths that become untracked (added, renamed
-/// and copied files). An unstaged discard skips the reset step.
-fn remote_discard_commands(
-    root: &str,
-    targets: &[(String, Option<String>, char)],
-    staged: bool,
-) -> Result<Vec<cob_gitcmd::GitCommand>, cob_gitcmd::GitCommandError> {
-    let platform = cob_gitcmd::PathPlatform::Posix;
-    let mut commands = Vec::new();
-    if staged {
-        let mut unstage = Vec::new();
-        let mut seen = HashSet::new();
-        for (path, orig, _) in targets {
-            if seen.insert(path.clone()) {
-                unstage.push(path.clone());
-            }
-            if let Some(orig) = orig.as_ref().filter(|orig| *orig != path)
-                && seen.insert(orig.clone())
-            {
-                unstage.push(orig.clone());
-            }
-        }
-        if !unstage.is_empty() {
-            commands.push(cob_gitcmd::unstage_paths(root, &unstage, platform)?);
-        }
-    }
-    for (path, orig, code) in targets {
-        if matches!(code, '?' | 'A' | 'R' | 'C') {
-            commands.push(cob_gitcmd::clean(root, path, platform)?);
-        } else {
-            commands.push(cob_gitcmd::restore_worktree(root, path, platform)?);
-        }
-        if let Some(orig) = orig.as_ref().filter(|orig| *orig != path) {
-            commands.push(cob_gitcmd::restore_worktree(root, orig, platform)?);
-        }
-    }
-    Ok(commands)
-}
-
 #[cfg(test)]
 mod delete_dialog_tests {
     use super::DeleteDialogMode;
@@ -3741,7 +3699,7 @@ mod delete_dialog_tests {
 
 #[cfg(test)]
 mod git_discard_tests {
-    use super::{GitFileRow, expand_git_section_paths, remote_discard_commands};
+    use super::{GitFileRow, expand_git_section_paths};
 
     fn row(path: &str, staged: bool) -> GitFileRow {
         GitFileRow {
@@ -3751,13 +3709,6 @@ mod git_discard_tests {
             orig_path: None,
             staged,
         }
-    }
-
-    fn command_lines(commands: &[cob_gitcmd::GitCommand]) -> Vec<String> {
-        commands
-            .iter()
-            .map(|command| command.shell(cob_session::posix_quote))
-            .collect()
     }
 
     #[test]
@@ -3774,33 +3725,6 @@ mod git_discard_tests {
             expand_git_section_paths(&files, &["src/new.rs".to_string()], true),
             vec!["src/new.rs".to_string()]
         );
-    }
-
-    #[test]
-    fn remote_discard_restores_tracked_files_and_cleans_untracked_ones() {
-        let unstaged = remote_discard_commands(
-            "/repo",
-            &[
-                ("tracked.rs".to_string(), None, 'M'),
-                ("new.rs".to_string(), None, '?'),
-            ],
-            false,
-        )
-        .unwrap();
-        let lines = command_lines(&unstaged);
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("restore --worktree --"), "{lines:?}");
-        assert!(lines[1].contains("clean -f --"), "{lines:?}");
-    }
-
-    #[test]
-    fn remote_discard_of_a_staged_add_unstages_then_cleans() {
-        let staged =
-            remote_discard_commands("/repo", &[("added.rs".to_string(), None, 'A')], true).unwrap();
-        let lines = command_lines(&staged);
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].contains("reset --"), "{lines:?}");
-        assert!(lines[1].contains("clean -f --"), "{lines:?}");
     }
 }
 
@@ -15350,8 +15274,13 @@ impl DeckApp {
     /// change already reloaded themselves.
     fn reload_git_info(&mut self, cx: &mut Context<Self>) {
         self.git_generation = self.git_generation.wrapping_add(1);
+        if let Some(server) = self.current_server_backend() {
+            self.refresh_server_git(server, cx);
+            return;
+        }
         if self.is_remote() {
-            self.refresh_remote_git(cx);
+            // SFTP remote workspaces keep an empty GIT panel; remote Git
+            // requires the server backend.
             return;
         }
         // One `load_git` spawns several Git processes; on a slow machine that
@@ -15367,8 +15296,11 @@ impl DeckApp {
         if !self.tool_visible {
             return;
         }
+        if let Some(server) = self.current_server_backend() {
+            self.refresh_server_git(server, cx);
+            return;
+        }
         if self.is_remote() {
-            self.refresh_remote_git(cx);
             return;
         }
         self.load_local_git(true, cx);
@@ -15452,113 +15384,6 @@ impl DeckApp {
         .detach();
     }
 
-    /// Remote status runs `git -C <root> status --porcelain=v2` over an exec
-    /// channel and parses it with the same `cob-git` parser as the local
-    /// backend, so both GIT panels show one model.
-    fn refresh_remote_git(&mut self, cx: &mut Context<Self>) {
-        if let Some(server) = self.current_server_backend() {
-            self.refresh_server_git(server, cx);
-            return;
-        }
-        let Some(remote) = self
-            .current_space()
-            .and_then(Space::backend)
-            .and_then(Backend::remote)
-            .cloned()
-        else {
-            return;
-        };
-        let root = remote.root().to_string();
-        let control = remote.control().clone();
-        self.git_generation = self.git_generation.wrapping_add(1);
-        let generation = self.git_generation;
-        let root_for_task = root.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        crate::runtime::runtime().spawn(async move {
-            let command = cob_gitcmd::status(&root_for_task).shell(cob_session::posix_quote);
-            let output = control
-                .exec(&command, Duration::from_secs(8), 2 * 1024 * 1024)
-                .await;
-            let commits = match &output {
-                Ok(output)
-                    if output.exit_status == Some(0) && !output.rejected && !output.timed_out =>
-                {
-                    let command = cob_gitcmd::log(&root_for_task, GIT_LOG_LIMIT)
-                        .shell(cob_session::posix_quote);
-                    match control
-                        .exec(&command, Duration::from_secs(8), 2 * 1024 * 1024)
-                        .await
-                    {
-                        Ok(output)
-                            if output.exit_status == Some(0)
-                                && !output.rejected
-                                && !output.timed_out =>
-                        {
-                            parse_log(&output.stdout_text())
-                        }
-                        _ => Vec::new(),
-                    }
-                }
-                _ => Vec::new(),
-            };
-            let _ = tx.send((output, commits)).await;
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok((output, commits)) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.git_generation != generation {
-                    return;
-                }
-                let Some(space) = this.current_space_mut() else {
-                    return;
-                };
-                match output {
-                    Ok(output)
-                        if output.exit_status == Some(0)
-                            && !output.rejected
-                            && !output.timed_out =>
-                    {
-                        space.git = GitInfo::from_status(
-                            parse_status(&output.stdout_text(), PathBuf::from(&root)),
-                            commits,
-                        );
-                        if !output.stderr.is_empty() {
-                            space.git.error = Some(output.stderr_text().into());
-                        }
-                    }
-                    Ok(output) => {
-                        let stderr = output.stderr_text();
-                        if stderr.to_ascii_lowercase().contains("not a git repository") {
-                            space.git = GitInfo::default();
-                        } else {
-                            space.git = GitInfo {
-                                repo: true,
-                                error: Some(if stderr.trim().is_empty() {
-                                    tr("远程 Git 命令失败").into()
-                                } else {
-                                    stderr.into()
-                                }),
-                                ..GitInfo::default()
-                            };
-                        }
-                    }
-                    Err(error) => {
-                        space.git = GitInfo {
-                            repo: true,
-                            error: Some(format!("{error:#}").into()),
-                            ..GitInfo::default()
-                        };
-                    }
-                }
-                this.refresh_tool_panels(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     /// Reload the status and every open diff in the active workspace. Used
     /// when something outside a diff tab may have changed repository state.
     fn refresh_git(&mut self, cx: &mut Context<Self>) {
@@ -15591,7 +15416,7 @@ impl DeckApp {
             return;
         }
         if self.is_remote() {
-            self.remote_git_commands(|root| Ok(vec![cob_gitcmd::stage_all(root)]), cx);
+            log::warn!("1.0 git: stage all requires the server backend for remote workspaces");
             return;
         }
         let Some(done) = self.spawn_local_git_op(|repo| repo.stage_all()) else {
@@ -15622,10 +15447,7 @@ impl DeckApp {
             return;
         }
         if self.is_remote() {
-            self.remote_git_commands(
-                |root| Ok(vec![cob_gitcmd::GitCommand::new(root).literal("reset")]),
-                cx,
-            );
+            log::warn!("1.0 git: unstage all requires the server backend for remote workspaces");
             return;
         }
         let Some(done) = self.spawn_local_git_op(|repo| repo.unstage_all()) else {
@@ -15684,16 +15506,8 @@ impl DeckApp {
             return;
         }
         if is_remote {
-            self.remote_git_commands(
-                move |root| {
-                    let command = if staged {
-                        cob_gitcmd::unstage_paths(root, &paths, cob_gitcmd::PathPlatform::Posix)?
-                    } else {
-                        cob_gitcmd::stage_paths(root, &paths, cob_gitcmd::PathPlatform::Posix)?
-                    };
-                    Ok(vec![command])
-                },
-                cx,
+            log::warn!(
+                "1.0 git: file stage toggle requires the server backend for remote workspaces"
             );
             return;
         }
@@ -15832,8 +15646,7 @@ impl DeckApp {
             // `cob-server-core`'s `git.discard` delegates to the same
             // `GitRepo::discard` / `discard_staged` methods as the local
             // backend, so the server takes the local target list (rename
-            // target plus its source) rather than the shell command split
-            // used by the SFTP remote branch.
+            // target plus its source) rather than building shell commands.
             let op_paths = git_discard_paths(&targets);
             self.spawn_server_git_op(
                 server,
@@ -15845,10 +15658,7 @@ impl DeckApp {
             return;
         }
         if is_remote {
-            self.remote_git_commands(
-                move |root| remote_discard_commands(root, &targets, staged),
-                cx,
-            );
+            log::warn!("1.0 git: discard requires the server backend for remote workspaces");
             return;
         }
         let op_paths = git_discard_paths(&targets);
@@ -15961,64 +15771,6 @@ impl DeckApp {
         Some(rx)
     }
 
-    /// Run one fire-and-forget Git mutation batch on the remote and reload status.
-    fn remote_git_commands(
-        &mut self,
-        build: impl FnOnce(&str) -> Result<Vec<cob_gitcmd::GitCommand>, cob_gitcmd::GitCommandError>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(remote) = self
-            .current_space()
-            .and_then(Space::backend)
-            .and_then(Backend::remote)
-            .cloned()
-        else {
-            return;
-        };
-        let root = remote.root().to_string();
-        let control = remote.control().clone();
-        let commands = match build(&root) {
-            Ok(commands) => commands,
-            Err(error) => {
-                log::warn!("1.0 remote git: invalid command: {error}");
-                return;
-            }
-        };
-        if commands.is_empty() {
-            return;
-        }
-        let command = cob_gitcmd::shell_and(&commands, cob_session::posix_quote);
-        let (tx, rx) = async_channel::bounded(1);
-        crate::runtime::runtime().spawn(async move {
-            let output = control
-                .exec(&command, Duration::from_secs(15), 256 * 1024)
-                .await;
-            let _ = tx.send(output).await;
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(output) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if let Ok(output) = output
-                    && (output.exit_status != Some(0) || !output.stderr.is_empty())
-                {
-                    let message = output.stderr_text();
-                    log::warn!(
-                        "1.0 remote git: command failed: {}",
-                        if message.trim().is_empty() {
-                            "no stderr"
-                        } else {
-                            message.trim()
-                        }
-                    );
-                }
-                this.refresh_git(cx);
-            });
-        })
-        .detach();
-    }
-
     /// Commit the staged index with the GIT panel's message. The message is
     /// cleared only after Git accepts the commit, so a failure keeps the
     /// user's text for a retry.
@@ -16046,8 +15798,22 @@ impl DeckApp {
         }
         self.refresh_tool_panels(cx);
         cx.notify();
-        if self.is_remote() {
-            self.commit_remote_git(ws, message, push, window, cx);
+        let server = self
+            .spaces
+            .get(&ws)
+            .and_then(Space::backend)
+            .and_then(Backend::server)
+            .cloned();
+        if let Some(server) = server {
+            self.commit_server_git(server, ws, message, push, window, cx);
+        } else if self.is_remote() {
+            self.finish_commit(
+                &ws,
+                Err(tr("远程 Git 需要 server 后端").into()),
+                push,
+                window,
+                cx,
+            );
         } else {
             self.commit_local_git(ws, message, push, window, cx);
         }
@@ -16125,80 +15891,6 @@ impl DeckApp {
         cx.spawn_in(window, async move |this, cx| {
             let Ok(result) = rx.recv().await else {
                 return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.host_generation != host_generation {
-                    return;
-                }
-                this.finish_commit(&ws, result, push, window, cx);
-            });
-        })
-        .detach();
-    }
-
-    fn commit_remote_git(
-        &mut self,
-        ws: String,
-        message: String,
-        push: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let server = self
-            .spaces
-            .get(&ws)
-            .and_then(Space::backend)
-            .and_then(Backend::server)
-            .cloned();
-        if let Some(server) = server {
-            self.commit_server_git(server, ws, message, push, window, cx);
-            return;
-        }
-        let Some(remote) = self
-            .spaces
-            .get(&ws)
-            .and_then(Space::backend)
-            .and_then(Backend::remote)
-            .cloned()
-        else {
-            self.finish_commit(&ws, Err(tr("远程文件后端尚未就绪")), push, window, cx);
-            return;
-        };
-        let root = remote.root().to_string();
-        let control = remote.control().clone();
-        let commit = cob_gitcmd::CommitFlags::default().message(&root, &message);
-        let command = if push {
-            cob_gitcmd::shell_and(&[commit, cob_gitcmd::push(&root)], cob_session::posix_quote)
-        } else {
-            commit.shell(cob_session::posix_quote)
-        };
-        let host_generation = self.host_generation;
-        let (tx, rx) = async_channel::bounded(1);
-        crate::runtime::runtime().spawn(async move {
-            let output = control
-                .exec(&command, Duration::from_secs(30), 512 * 1024)
-                .await;
-            let _ = tx.send(output).await;
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(output) = rx.recv().await else {
-                return;
-            };
-            let result = match output {
-                Ok(output)
-                    if output.exit_status == Some(0) && !output.rejected && !output.timed_out =>
-                {
-                    Ok(())
-                }
-                Ok(output) => {
-                    let stderr = output.stderr_text();
-                    Err(if stderr.trim().is_empty() {
-                        tr("远程 Git 提交失败").to_string()
-                    } else {
-                        stderr.trim().to_string()
-                    })
-                }
-                Err(error) => Err(format!("{error:#}")),
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.host_generation != host_generation {

@@ -16,9 +16,6 @@ use std::{cell::Cell, ops::Range, rc::Rc, time::Duration};
 
 use cob_fs::{FsError, LocalFs};
 use cob_git::{CommitDetail, FileDiff, GitRepo};
-use cob_gitcmd::{GitCommand, PathPlatform, diff_paths, ls_files};
-use cob_remote::{RemoteFs, RemoteFsError};
-use cob_ssh::{ExecOutput, SshControl};
 use gpui_kit::base::AutoScroll;
 use gpui_kit::component::diff::{
     Diff, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
@@ -49,8 +46,6 @@ use crate::server_backend::ServerFs;
 use crate::server_git::commit_detail_from_protocol;
 
 const REMOTE_DIFF_LIMIT: usize = 2 * 1024 * 1024;
-const REMOTE_GIT_STATUS_LIMIT: usize = 64 * 1024;
-const REMOTE_GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const SELECTION_SCROLL_EDGE: Pixels = px(16.0);
 const SELECTION_SCROLL_RAMP: Pixels = px(80.0);
 const SELECTION_SCROLL_MIN_STEP: Pixels = px(12.0);
@@ -168,6 +163,12 @@ fn patch_is_binary(patch: &str) -> bool {
     patch
         .lines()
         .any(|line| line.starts_with("Binary files ") || line == "GIT binary patch")
+}
+
+/// Result for an SFTP-only remote workspace: remote Git requires the server
+/// backend and must not fall back to SSH exec.
+fn sftp_fallback_error() -> Result<DiffDocument, String> {
+    Err(tr("远程 Git 需要 server 后端").to_string())
 }
 
 fn remote_patch_document(bytes: &[u8], truncated: bool) -> DiffDocument {
@@ -547,20 +548,7 @@ impl DiffPane {
                     .detach();
             }
             Backend::Remote(_) => {
-                let backend = self.backend.clone();
-                runtime::runtime().spawn(async move {
-                    let result = if let Some(revision) = commit {
-                        load_remote_commit(backend, revision).await
-                    } else {
-                        match comparison_left {
-                            Some(left) => load_remote_comparison(backend, left, path)
-                                .await
-                                .map(diff_document),
-                            None => load_remote_diff(backend, path, orig_path, staged).await,
-                        }
-                    };
-                    let _ = tx.send(result).await;
-                });
+                let _ = tx.try_send(sftp_fallback_error());
             }
             Backend::Server(fs) => {
                 let fs = fs.clone();
@@ -1107,116 +1095,6 @@ fn load_local_comparison(
     )))
 }
 
-async fn load_remote_commit(backend: Backend, revision: String) -> Result<DiffDocument, String> {
-    let remote = backend
-        .remote()
-        .cloned()
-        .ok_or_else(|| tr("远程 diff 缺少 SFTP 后端").to_string())?;
-    let command =
-        cob_gitcmd::show_commit(remote.root(), &revision).map_err(|error| error.to_string())?;
-    let command = remote_git_shell(&command);
-    let output = exec_remote_git(
-        remote.control(),
-        &command,
-        REMOTE_GIT_TIMEOUT,
-        REMOTE_DIFF_LIMIT,
-    )
-    .await?;
-    if output.exit_status != Some(0) {
-        return Err(remote_git_failure(&output));
-    }
-    if output.truncated || output.stdout.len() >= REMOTE_DIFF_LIMIT {
-        return Ok(DiffDocument::Truncated);
-    }
-    Ok(commit_document(cob_git::parse_commit_detail(
-        &output.stdout_text(),
-    )))
-}
-
-async fn load_remote_diff(
-    backend: Backend,
-    path: String,
-    orig_path: Option<String>,
-    staged: bool,
-) -> Result<DiffDocument, String> {
-    let remote = backend
-        .remote()
-        .cloned()
-        .ok_or_else(|| tr("远程 diff 缺少 SFTP 后端").to_string())?;
-    let command = diff_paths(
-        remote.root(),
-        &path,
-        orig_path.as_deref(),
-        staged,
-        PathPlatform::Posix,
-    )
-    .map_err(|error| error.to_string())?;
-    let command = remote_git_shell(&command);
-    let output = exec_remote_git(
-        remote.control(),
-        &command,
-        REMOTE_GIT_TIMEOUT,
-        REMOTE_DIFF_LIMIT,
-    )
-    .await?;
-    if output.exit_status != Some(0) {
-        return Err(remote_git_failure(&output));
-    }
-    if output.truncated || output.stdout.len() >= REMOTE_DIFF_LIMIT {
-        return Ok(DiffDocument::Truncated);
-    }
-    if !output.stdout.is_empty() {
-        return Ok(remote_patch_document(&output.stdout, false));
-    }
-    if staged || remote_file_is_tracked(remote.control(), remote.root(), &path).await? {
-        return Ok(DiffDocument::Empty);
-    }
-
-    // `git diff` intentionally omits untracked files. They have no index side,
-    // so read the working copy through SFTP and synthesize the added-file
-    // patch with the same FileDiff model used by local comparisons.
-    let (new, truncated) = read_remote_working(&remote, &path).await?;
-    Ok(diff_document(Some(FileDiff::build(
-        &path,
-        &path,
-        false,
-        None,
-        new.as_deref(),
-        truncated,
-    ))))
-}
-
-async fn read_remote_comparison_file(
-    remote: &RemoteFs,
-    path: &str,
-) -> Result<(Option<Vec<u8>>, bool), String> {
-    match remote.read_file(path).await {
-        Ok(file) => Ok((Some(file.bytes), false)),
-        Err(RemoteFsError::TooLarge(_)) => Ok((None, true)),
-        Err(error) => Err(comparison_read_error(path, error)),
-    }
-}
-
-async fn load_remote_comparison(
-    backend: Backend,
-    left_path: String,
-    right_path: String,
-) -> Result<Option<FileDiff>, String> {
-    let remote = backend
-        .remote()
-        .cloned()
-        .ok_or_else(|| tr("远程 diff 缺少 SFTP 后端").to_string())?;
-    let (left, left_truncated) = read_remote_comparison_file(&remote, &left_path).await?;
-    let (right, right_truncated) = read_remote_comparison_file(&remote, &right_path).await?;
-    Ok(Some(FileDiff::compare(
-        &right_path,
-        &left_path,
-        left.as_deref(),
-        right.as_deref(),
-        left_truncated || right_truncated,
-    )))
-}
-
 async fn load_server_diff(
     fs: &ServerFs,
     path: &str,
@@ -1277,95 +1155,6 @@ async fn load_server_comparison(
         right.as_deref(),
         left_truncated || right_truncated,
     )))
-}
-
-fn remote_git_shell(command: &GitCommand) -> String {
-    // A diff click must never wait on a pager, credential prompt or a promisor
-    // lazy fetch; failures should return promptly with Git's own error text.
-    format!(
-        "env GIT_PAGER=cat GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 {}",
-        command.shell(cob_session::posix_quote)
-    )
-}
-
-async fn exec_remote_git(
-    control: &SshControl,
-    command: &str,
-    timeout: Duration,
-    max_output: usize,
-) -> Result<ExecOutput, String> {
-    let output = control
-        .exec(command, timeout, max_output)
-        .await
-        .map_err(|error| {
-            tr_args(
-                "无法执行远程 Git 命令：{error}",
-                &[("error", format!("{error:#}"))],
-            )
-        })?;
-    if output.timed_out {
-        return Err(tr_args(
-            "远程 Git 命令超时（{seconds} 秒）",
-            &[("seconds", timeout.as_secs().to_string())],
-        ));
-    }
-    if output.rejected {
-        return Err(tr("SSH 服务端拒绝了远程 Git 请求").to_string());
-    }
-    Ok(output)
-}
-
-fn remote_git_failure(output: &ExecOutput) -> String {
-    let stderr = output.stderr_text();
-    let stderr = stderr.trim();
-    if stderr.is_empty() {
-        let code = output
-            .exit_status
-            .map(|code| code.to_string())
-            .unwrap_or_else(|| "?".to_string());
-        tr_args("远程 Git 命令失败（退出码 {code}）", &[("code", code)])
-    } else {
-        tr_args(
-            "远程 Git 命令失败：{error}",
-            &[("error", stderr.to_string())],
-        )
-    }
-}
-
-async fn remote_file_is_tracked(
-    control: &SshControl,
-    root: &str,
-    path: &str,
-) -> Result<bool, String> {
-    let command = ls_files(root, path, PathPlatform::Posix).map_err(|error| error.to_string())?;
-    let command = remote_git_shell(&command);
-    let output = exec_remote_git(
-        control,
-        &command,
-        REMOTE_GIT_TIMEOUT,
-        REMOTE_GIT_STATUS_LIMIT,
-    )
-    .await?;
-    match output.exit_status {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(remote_git_failure(&output)),
-    }
-}
-
-async fn read_remote_working(
-    remote: &RemoteFs,
-    path: &str,
-) -> Result<(Option<Vec<u8>>, bool), String> {
-    match remote.read_file(path).await {
-        Ok(file) => {
-            let truncated = file.truncated || file.bytes.len() >= REMOTE_DIFF_LIMIT;
-            Ok((Some(file.bytes), truncated))
-        }
-        Err(RemoteFsError::NotFound(_)) => Ok((None, false)),
-        Err(RemoteFsError::TooLarge(_)) => Ok((None, true)),
-        Err(error) => Err(format!("{error:?}")),
-    }
 }
 
 fn diff_find_matches(patch: &str, files: &[DiffFile], query: &str) -> Vec<DiffMatch> {
@@ -2412,28 +2201,12 @@ mod tests {
         assert!(params.iter().all(|params| params.workspace_id == "ws-7"));
     }
 
-    #[tokio::test]
-    async fn remote_loaders_still_require_an_sftp_backend() {
-        let root = tempfile::tempdir().unwrap();
-        let backend = Backend::local(root.path()).unwrap();
-        let expected = tr("远程 diff 缺少 SFTP 后端").to_string();
-        assert_eq!(
-            load_remote_diff(backend.clone(), "a.txt".into(), None, false)
-                .await
-                .unwrap_err(),
-            expected
-        );
-        assert_eq!(
-            load_remote_comparison(backend.clone(), "a.txt".into(), "b.txt".into())
-                .await
-                .unwrap_err(),
-            expected
-        );
-        assert_eq!(
-            load_remote_commit(backend, "HEAD".into())
-                .await
-                .unwrap_err(),
-            expected
-        );
+    #[test]
+    fn sftp_fallback_reports_that_remote_git_requires_the_server_backend() {
+        let expected = tr("远程 Git 需要 server 后端").to_string();
+        assert_eq!(sftp_fallback_error().unwrap_err(), expected);
+        // An SFTP workspace must point at the server backend instead of the
+        // old missing-SFTP-loader message.
+        assert_ne!(expected, tr("远程 diff 缺少 SFTP 后端").to_string());
     }
 }
