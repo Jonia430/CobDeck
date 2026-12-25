@@ -12,9 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use cob_agent::{
-    AgentHealth, AgentView, DiscoveryOptions, discover_local, resolve_registry, searchable_bins,
-};
+use cob_agent::{AgentHealth, AgentView, DiscoveryOptions, discover_local, resolve_registry};
 use cob_connections::{RecentEntry, RecentStore};
 use cob_fs::{Cancellation, DeleteOutcome, Entry, EntryKind, FindHit, FsError};
 use cob_git::{CommitOptions, GitCommit, GitRepo, GitStatus};
@@ -23,7 +21,7 @@ use cob_search::SearchOptions;
 use cob_secret::SecretString;
 use cob_server_client::Client;
 use cob_server_protocol::{GitLogResult, GitStatusResult};
-use cob_ssh::{ConnectionState, SshAuth, SshConfig, SshControl, SshSession};
+use cob_ssh::{ConnectionState, SshAuth, SshConfig, SshControl};
 use cob_workspace::{SidebarNode, Workspace, WorkspaceSet};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::motion::{Presence, PresencePhase, Transition};
@@ -91,7 +89,6 @@ use crate::palette::terminal_palette;
 use crate::pane_dock::{PaneDockContent, PaneDockLab, PaneDockSeed, PaneDockSnapshot};
 use crate::prefs::{self, Prefs};
 use crate::remote::{RemoteWindow, SshFormAuth, SshFormData, expand_remote_tilde};
-use crate::remote_server::ConnectBackendError;
 use crate::search_model::{
     ContentFileRow, SearchMode, SearchQueryOptions, SearchToggle, group_search_hits, hit_count,
 };
@@ -493,7 +490,7 @@ impl PaletteFileTarget {
 struct RemotePaletteLookup {
     /// The query whose probe is stored in `resolved`.
     query: String,
-    /// Bumped per query/close; a late SFTP probe for an older query is dropped.
+    /// Bumped per query/close; a late Server probe for an older query is dropped.
     generation: u64,
     resolved: Option<RemotePalettePath>,
 }
@@ -3666,7 +3663,7 @@ mod delete_dialog_tests {
     use super::DeleteDialogMode;
 
     #[test]
-    fn delete_dialog_mode_matrix_covers_local_sftp_and_server() {
+    fn delete_dialog_mode_matrix_covers_local_and_remote_capabilities() {
         // Local backend with a usable system trash.
         assert_eq!(
             DeleteDialogMode::from_capabilities(false, true),
@@ -3677,7 +3674,7 @@ mod delete_dialog_tests {
             DeleteDialogMode::from_capabilities(false, false),
             DeleteDialogMode::LocalPermanent
         );
-        // SFTP remote workspace: remote and no trash capability.
+        // Remote workspace without trash support: remote and no trash capability.
         assert_eq!(
             DeleteDialogMode::from_capabilities(true, false),
             DeleteDialogMode::RemotePermanent
@@ -5400,7 +5397,7 @@ async fn unique_copy_destination(
     Err(FsError::Exists(join_rel(dir, name)))
 }
 
-/// A restored remote editor or diff waiting for the workspace's SFTP backend
+/// A restored remote editor or diff waiting for the workspace's Server backend
 /// (and, for editors, its asynchronous file read). The full [`PaneRecord`] is
 /// kept so a layout write while the pane is still pending cannot drop its kind
 /// or path and turn the tab into a terminal on the next restore.
@@ -5457,8 +5454,6 @@ enum RemotePaneBackend {
     /// Backend resolution is still in flight; the pane waits on its
     /// connecting placeholder until the workspace backend is known.
     Pending,
-    /// SFTP fallback: open a plain SSH shell on the shared control.
-    Sftp,
     /// Server authority: create/attach projected sessions on this shared
     /// handshaken client.
     Server(Arc<Client>),
@@ -5493,13 +5488,10 @@ struct Space {
     /// handed to a local filesystem or Git call.
     root: PathBuf,
     remote_root: Option<String>,
-    /// `None` while a remote workspace's SFTP handle is still resolving.
+    /// `None` while a remote workspace's Server handle is still resolving.
     backend: Option<Backend>,
-    /// An SFTP connect is in flight; a second activation must not open one.
+    /// A Server connect is in flight; a second activation must not open one.
     backend_connecting: bool,
-    /// A failed backend attempt chose the SFTP plan; pending panes may use
-    /// the existing plain SSH shell fallback instead of waiting forever.
-    remote_shell_fallback: bool,
     /// Last failure of a server-selected backend plan, shown on pending panes.
     remote_backend_error: Option<String>,
     layout: Layout,
@@ -5513,7 +5505,7 @@ struct Space {
     /// Invalidates an earlier async file read when the user opens another file
     /// before it finishes.
     preview_open_generation: u64,
-    /// Editor and diff panes waiting for the workspace's SFTP backend before
+    /// Editor and diff panes waiting for the workspace's Server backend before
     /// their remote content can be read.
     pending_remote_panes: HashMap<String, PendingRemotePane>,
     /// Restored remote terminal records stay dormant until the user activates
@@ -5560,7 +5552,6 @@ impl Space {
             remote_root: None,
             backend: Some(backend),
             backend_connecting: false,
-            remote_shell_fallback: false,
             remote_backend_error: None,
             layout: Layout::new(),
             panes: HashMap::new(),
@@ -5583,7 +5574,7 @@ impl Space {
     }
 
     /// A remote workspace starts without a file backend; the window resolves
-    /// one SFTP handle and installs it, then loads the root listing.
+    /// one Server handle and installs it, then loads the root listing.
     fn new_remote(
         window: &mut Window,
         cx: &mut Context<DeckApp>,
@@ -5605,7 +5596,6 @@ impl Space {
             remote_root: Some(root),
             backend: None,
             backend_connecting: false,
-            remote_shell_fallback: false,
             remote_backend_error: None,
             layout: Layout::new(),
             panes: HashMap::new(),
@@ -5991,10 +5981,10 @@ mod ssh_one_key_select_tests {
 struct RemotePicker {
     /// The input text the current suggestions belong to.
     query: String,
-    dirs: Vec<cob_remote::RemoteDirEntry>,
+    dirs: Vec<cob_server_protocol::HostDirEntry>,
     loading: bool,
     error: Option<SharedString>,
-    /// Bumped per query; a late SFTP reply for an older query is dropped.
+    /// Bumped per query; a late Server reply for an older query is dropped.
     generation: u64,
 }
 
@@ -6327,8 +6317,6 @@ struct HostState {
     /// session list. Runtime-only, but follows the host across host switches.
     session_manual_order: Vec<SessionKey>,
     removed_layouts: Vec<String>,
-    /// A connection that opened this host but has not filled its first pane.
-    pending_session: Option<SshSession>,
     /// Runtime-only server-session resume records for this host's panes.
     server_sessions: ServerSessionRegistry,
 }
@@ -6356,7 +6344,6 @@ impl HostState {
             hidden_workspaces: HashSet::new(),
             session_manual_order: Vec::new(),
             removed_layouts: Vec::new(),
-            pending_session: None,
             server_sessions: ServerSessionRegistry::new(),
         }
     }
@@ -6376,14 +6363,12 @@ impl HostState {
             hidden_workspaces: std::mem::take(&mut app.hidden_workspaces),
             session_manual_order: std::mem::take(&mut app.session_manual_order),
             removed_layouts: std::mem::take(&mut app.removed_layouts),
-            pending_session: app.pending_session.take(),
             server_sessions: std::mem::take(&mut app.server_sessions),
         }
     }
 
     /// Put this host's state back into the flat fields. The caller activates
-    /// its workspace, which opens the SFTP backend and consumes any pending
-    /// session.
+    /// its workspace and opens the workspace backend.
     fn install(self, app: &mut DeckApp) {
         app.remote = self.remote;
         app.workspaces = self.workspaces;
@@ -6396,7 +6381,6 @@ impl HostState {
         app.hidden_workspaces = self.hidden_workspaces;
         app.session_manual_order = self.session_manual_order;
         app.removed_layouts = self.removed_layouts;
-        app.pending_session = self.pending_session;
         app.server_sessions = self.server_sessions;
     }
 
@@ -6405,7 +6389,6 @@ impl HostState {
     /// host generation check.
     fn kill_sessions(&mut self) {
         self.spaces.clear();
-        self.pending_session = None;
         self.remote = None;
     }
 }
@@ -6471,7 +6454,6 @@ impl DeckApp {
         }
 
         self.spaces.clear();
-        self.pending_session = None;
         self.remote = None;
         for slot in self.hosts.values_mut() {
             slot.state.kill_sessions();
@@ -6507,7 +6489,7 @@ type UpdateChannelSelect = SelectState<SearchableVec<&'static str>>;
 enum DeleteDialogMode {
     /// The backend can move entries to its system trash.
     Trash,
-    /// SFTP remote workspace: no trash, permanent delete only.
+    /// Remote workspace without trash support: no trash, permanent delete only.
     RemotePermanent,
     /// Local workspace without a usable system trash.
     LocalPermanent,
@@ -6570,6 +6552,8 @@ pub struct DeckApp {
     active_host_error: Option<String>,
     /// Bumped on every host switch. An async result that would mutate the
     /// flat per-host state compares it and drops itself.
+    #[cfg(test)]
+    transport_fixture_home: Option<String>,
     host_generation: u64,
     /// Runtime-only server-session resume records for the active host.
     server_sessions: ServerSessionRegistry,
@@ -6736,9 +6720,6 @@ pub struct DeckApp {
     pending_window_close: bool,
     /// Downloaded installer waiting for unsaved changes to be resolved.
     pending_install: Option<PathBuf>,
-    /// The window's first SSH shell, consumed by the active workspace's first
-    /// restored pane (or by a new tab when the layout is empty).
-    pending_session: Option<SshSession>,
     /// A deferred pane the user activated while the host was down. It is
     /// activated as soon as the host reconnect succeeds.
     pending_deferred_activation: Option<PendingDeferredActivation>,
@@ -6976,7 +6957,7 @@ impl DeckApp {
         let was_connected = self.remote_connected();
         if let Some(identity) = self.active_host.take() {
             let mut state = HostState::take_active(self);
-            // An SFTP handshake still in flight is dropped by the generation
+            // A Server handshake still in flight is dropped by the generation
             // check; clear its flag so switching back retries immediately.
             for space in state.spaces.values_mut() {
                 space.backend_connecting = false;
@@ -7092,8 +7073,19 @@ impl DeckApp {
         }
         let generation = self.host_generation;
         let (tx, rx) = async_channel::bounded(1);
+        #[cfg(test)]
+        let fixture_home = self.transport_fixture_home.clone();
         crate::runtime::runtime().spawn(async move {
-            let _ = tx.send(crate::remote::connect(config).await).await;
+            let _ = tx
+                .send(
+                    crate::remote::connect(
+                        config,
+                        #[cfg(test)]
+                        fixture_home,
+                    )
+                    .await,
+                )
+                .await;
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = match rx.recv().await {
@@ -7117,9 +7109,6 @@ impl DeckApp {
                 if this.host_generation != generation
                     || this.host_identity(&identity.id()).is_none()
                 {
-                    if let Ok(ref start) = result {
-                        start.session.terminal.kill();
-                    }
                     return;
                 }
                 match result {
@@ -7225,11 +7214,11 @@ impl DeckApp {
             host: start.config.host.clone(),
             port: start.config.port,
             home: start.home.clone(),
+            client: start.client.clone(),
             config: start.config.clone(),
             control: start.session.control.clone(),
         };
         let home = start.home.clone();
-        let session = start.session;
         if self.active_host_id().as_deref() == Some(host_id.as_str()) {
             let live = self.remote_connected()
                 && self
@@ -7242,9 +7231,6 @@ impl DeckApp {
             self.remote = Some(remote);
             self.active_host_error = None;
             if live {
-                // The host is already connected and painted; the extra shell
-                // this form opened would have no pane to live in.
-                session.terminal.kill();
                 self.record_last_session();
                 return Ok(());
             }
@@ -7262,7 +7248,6 @@ impl DeckApp {
                 self.host_generation = self.host_generation.wrapping_add(1);
                 self.git_generation = self.git_generation.wrapping_add(1);
             }
-            self.pending_session = Some(session);
             let active = match self.ensure_host_workspace(&home) {
                 Some(id) => id,
                 None => return Err(tr("无法打开远程工作区").to_string()),
@@ -7287,12 +7272,6 @@ impl DeckApp {
             .remote
             .as_ref()
             .is_some_and(|remote| !remote.control.is_connected_now());
-        let live = !previous_dead
-            && slot
-                .state
-                .spaces
-                .values()
-                .any(|space| !space.layout.tabs.is_empty());
         if previous_dead {
             let now = unix_now_secs();
             if !slot.state.active_ws.is_empty() {
@@ -7303,13 +7282,6 @@ impl DeckApp {
             slot.state.spaces.clear();
         }
         slot.state.remote = Some(remote);
-        if live {
-            // Already connected in the background; keep its panes and drop
-            // the redundant shell.
-            session.terminal.kill();
-        } else {
-            slot.state.pending_session = Some(session);
-        }
         slot.connection = HostConnection::Connected;
         slot.error = None;
         slot.ever_connected = true;
@@ -7405,7 +7377,6 @@ impl DeckApp {
             self.cancel_search();
             self.stop_files_watcher();
             self.persist_layouts(cx);
-            self.pending_session = None;
             for space in self.spaces.values() {
                 for pane in space.panes.values() {
                     if let Some(terminal) = pane.terminal() {
@@ -8081,13 +8052,11 @@ impl DeckApp {
     }
 
     /// A window for one SSH host. Its workspaces and layouts live under
-    /// `remote/<user>@<host>-<port>/`; the initial shell becomes the active
-    /// workspace's first pane instead of a second connection.
+    /// `remote/<user>@<host>-<port>/`.
     pub fn new_remote(
         window: &mut Window,
         cx: &mut Context<Self>,
         remote: RemoteWindow,
-        initial: SshSession,
         other_hosts: Vec<HostRef>,
     ) -> Self {
         let workspaces_path =
@@ -8112,7 +8081,6 @@ impl DeckApp {
             layouts_path,
             Some(remote),
         );
-        app.pending_session = Some(initial);
         // The other hosts of a restored window come back as disconnected
         // rows; only the active host reconnected. They keep their saved
         // workspaces and layouts in this window's registry.
@@ -8227,7 +8195,6 @@ impl DeckApp {
             hidden_workspaces,
             session_manual_order,
             removed_layouts,
-            pending_session,
             server_sessions,
         } = state;
         let mut app = Self::assemble(
@@ -8250,7 +8217,6 @@ impl DeckApp {
         app.hidden_workspaces = hidden_workspaces;
         app.session_manual_order = session_manual_order;
         app.removed_layouts = removed_layouts;
-        app.pending_session = pending_session;
         for (id, space) in app.spaces.iter_mut() {
             Self::resubscribe_space(space, id, window, cx);
         }
@@ -8363,6 +8329,8 @@ impl DeckApp {
             collapsed_hosts: HashSet::new(),
             remote_window,
             active_host_error: None,
+            #[cfg(test)]
+            transport_fixture_home: None,
             host_generation: 0,
             server_sessions: ServerSessionRegistry::new(),
             root_focus: cx.focus_handle(),
@@ -8441,7 +8409,6 @@ impl DeckApp {
             pending_close: None,
             pending_window_close: false,
             pending_install: None,
-            pending_session: None,
             pending_deferred_activation: None,
             _add_ws_sub: None,
             _commit_sub: commit_sub,
@@ -8769,7 +8736,7 @@ impl DeckApp {
         if needs_tab && (!self.is_remote() || self.remote_connected()) {
             self.create_terminal_tab(None, window, cx);
         }
-        // A previous SFTP handshake may have failed or been dropped while the
+        // A previous Server handshake may have failed or been dropped while the
         // workspace was in the background; opening it retries the backend.
         if self.is_remote()
             && let Some(root) = self
@@ -9032,7 +8999,7 @@ impl DeckApp {
         self.spaces.insert(id.to_string(), space);
     }
 
-    /// Resolve the workspace's SFTP backend and load the FILES root. Results
+    /// Resolve the workspace's Server backend and load the FILES root. Results
     /// are dropped when another workspace took over while the channel opened.
     fn connect_remote_backend(
         &mut self,
@@ -9047,8 +9014,7 @@ impl DeckApp {
         if !remote.control.is_connected_now() {
             return;
         }
-        let control = remote.control.clone();
-        let home = remote.home.clone();
+        let client = remote.client.clone();
         let Some(space) = self.spaces.get_mut(&ws_id) else {
             return;
         };
@@ -9057,16 +9023,18 @@ impl DeckApp {
         }
         space.backend_connecting = true;
         let host_generation = self.host_generation;
-        // Connecting opens an SSH probe or SFTP channel with
-        // `tokio::time::timeout`, which panics on GPUI's executor (no Tokio
-        // reactor). The connect runs on the process runtime and only its
-        // result comes back here.
+        // Run the RPC on Tokio and share the authenticated host connection.
         let connect_root = root.clone();
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
-            let _ = tx
-                .send(crate::remote_server::connect_backend(control, connect_root, home).await)
-                .await;
+            let connected = match client {
+                Some(client) => crate::server_backend::ServerFs::open(client, &connect_root)
+                    .await
+                    .map(Backend::Server)
+                    .map_err(|error| error.to_string()),
+                None => Err(tr("????? SSH ??").to_string()),
+            };
+            let _ = tx.send(connected).await;
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(connected) = rx.recv().await else {
@@ -9075,7 +9043,6 @@ impl DeckApp {
             let backend = match connected {
                 Ok(backend) => backend,
                 Err(error) => {
-                    let sftp_fallback = matches!(error, ConnectBackendError::Sftp(_));
                     let message = format!("{error}");
                     let _ = this.update_in(cx, |this, window, cx| {
                         if this.host_generation != host_generation {
@@ -9086,26 +9053,15 @@ impl DeckApp {
                                 return;
                             };
                             space.backend_connecting = false;
-                            if sftp_fallback {
-                                space.remote_shell_fallback = true;
-                                space.remote_backend_error = None;
-                            } else {
-                                space.remote_backend_error = Some(message.clone());
-                            }
+                            space.remote_backend_error = Some(message.clone());
                             pending_remote_terminals(space)
                         };
-                        if sftp_fallback {
-                            for pane in pending {
-                                pane.update(cx, |pane, cx| pane.attach_sftp_backend(cx));
-                            }
-                        } else {
-                            let pane_error: SharedString =
-                                tr_args("连接失败：{error}", &[("error", message.clone())]).into();
-                            for pane in pending {
-                                pane.update(cx, |pane, cx| {
-                                    pane.backend_failed(pane_error.clone(), cx);
-                                });
-                            }
+                        let pane_error: SharedString =
+                            tr_args("连接失败：{error}", &[("error", message.clone())]).into();
+                        for pane in pending {
+                            pane.update(cx, |pane, cx| {
+                                pane.backend_failed(pane_error.clone(), cx);
+                            });
                         }
                         window.push_notification(
                             Notification::error(tr_args(
@@ -9128,7 +9084,6 @@ impl DeckApp {
                     };
                     space.backend_connecting = false;
                     space.remote_backend_error = None;
-                    space.remote_shell_fallback = false;
                     space.backend = Some(backend);
                     let server_client = space
                         .backend
@@ -9142,10 +9097,6 @@ impl DeckApp {
                         pane.update(cx, |pane, cx| {
                             pane.attach_server_backend(client.clone(), cx)
                         });
-                    }
-                } else {
-                    for pane in pending {
-                        pane.update(cx, |pane, cx| pane.attach_sftp_backend(cx));
                     }
                 }
                 this.restore_pending_remote_panes(&ws_id, window, cx);
@@ -9217,7 +9168,7 @@ impl DeckApp {
                     persist_now = false;
                     let path = record.path.clone().unwrap_or_default();
                     // Keep the record pending until the read settles: another
-                    // layout write while the SFTP read is in flight must still
+                    // layout write while the Server read is in flight must still
                     // describe this tab as a file, not a terminal.
                     space
                         .pending_remote_panes
@@ -9294,7 +9245,6 @@ impl DeckApp {
                                             pane_id_for_task,
                                             context,
                                             start,
-                                            None,
                                             window,
                                             cx,
                                         );
@@ -10322,7 +10272,6 @@ impl DeckApp {
     ) {
         let pane_id = self.fresh_id('p');
         let tab_id = self.fresh_id('t');
-        let pending = self.pending_session.take();
         let remote = self.remote.clone();
         let registry = self.server_sessions.clone();
         let workspace_id = self.active_ws.clone();
@@ -10335,19 +10284,8 @@ impl DeckApp {
                 .remote_root
                 .clone()
                 .filter(|root| root != &remote.home);
-            Self::install_remote_terminal(
-                space,
-                pane_id.clone(),
-                context,
-                start,
-                pending,
-                window,
-                cx,
-            );
+            Self::install_remote_terminal(space, pane_id.clone(), context, start, window, cx);
         } else {
-            if let Some(session) = pending {
-                session.terminal.kill();
-            }
             let cwd = space.root.clone();
             Self::install_local_terminal(space, pane_id.clone(), cwd, window, cx);
         }
@@ -10473,14 +10411,12 @@ impl DeckApp {
         pane
     }
 
-    /// A remote pane. `session` is the window's first shell on startup; later
-    /// panes open another shell channel on the same authenticated transport.
+    /// Create a projected session once the workspace backend is ready.
     fn install_remote_terminal(
         space: &mut Space,
         pane_id: String,
         context: RemotePaneContext,
         start_dir: Option<String>,
-        session: Option<SshSession>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalPane> {
@@ -10490,7 +10426,6 @@ impl DeckApp {
             pane_id,
             context,
             start_dir,
-            session,
             line_timestamps,
             window,
             cx,
@@ -10503,7 +10438,6 @@ impl DeckApp {
         pane_id: String,
         context: RemotePaneContext,
         start_dir: Option<String>,
-        session: Option<SshSession>,
         line_timestamps: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -10522,24 +10456,19 @@ impl DeckApp {
         let backend_error = space.remote_backend_error.clone();
         let pane_for_terminal = pane_id.clone();
         let pane = cx.new(|cx| match backend {
-            RemotePaneBackend::Server(client) => {
-                if let Some(session) = session {
-                    session.terminal.kill();
-                }
-                TerminalPane::new_server(
-                    cx,
-                    pane_for_terminal,
-                    config,
-                    control,
-                    start_dir,
-                    home,
-                    client,
-                    Some(scope),
-                    font_size,
-                    palette,
-                    line_timestamps,
-                )
-            }
+            RemotePaneBackend::Server(client) => TerminalPane::new_server(
+                cx,
+                pane_for_terminal,
+                config,
+                control,
+                start_dir,
+                home,
+                client,
+                Some(scope),
+                font_size,
+                palette,
+                line_timestamps,
+            ),
             RemotePaneBackend::Pending => TerminalPane::new_remote_pending(
                 cx,
                 pane_for_terminal,
@@ -10547,34 +10476,11 @@ impl DeckApp {
                 control,
                 start_dir,
                 home,
-                session,
                 Some(scope),
                 font_size,
                 palette,
                 line_timestamps,
             ),
-            RemotePaneBackend::Sftp => match session {
-                Some(session) => TerminalPane::from_remote_session(
-                    cx,
-                    pane_for_terminal,
-                    config,
-                    start_dir,
-                    session,
-                    font_size,
-                    palette,
-                    line_timestamps,
-                ),
-                None => TerminalPane::new_remote(
-                    cx,
-                    pane_for_terminal,
-                    config,
-                    control,
-                    start_dir,
-                    font_size,
-                    palette,
-                    line_timestamps,
-                ),
-            },
         });
         Self::add_terminal_item(space, pane_id, pane.clone(), window, cx);
         if is_pending && let Some(error) = backend_error {
@@ -10821,15 +10727,7 @@ impl DeckApp {
                 space.deferred_remote_terminals.insert(pane_id, record);
                 continue;
             }
-            master_record_restore(
-                space,
-                &pane_id,
-                record,
-                remote.clone(),
-                &mut self.pending_session,
-                window,
-                cx,
-            );
+            master_record_restore(space, &pane_id, record, remote.clone(), window, cx);
         }
         // Older 1.0 builds stored the shell name as the tab title. Treat a
         // single terminal whose saved title still equals that shell name as
@@ -10871,16 +10769,7 @@ impl DeckApp {
             let pane_id = self.fresh_id('p');
             if let Some(context) = remote {
                 let start = space.remote_root.clone();
-                let session = self.pending_session.take();
-                Self::install_remote_terminal(
-                    space,
-                    pane_id.clone(),
-                    context,
-                    start,
-                    session,
-                    window,
-                    cx,
-                );
+                Self::install_remote_terminal(space, pane_id.clone(), context, start, window, cx);
             } else {
                 let cwd = space.root.clone();
                 Self::install_local_terminal(space, pane_id.clone(), cwd, window, cx);
@@ -11595,7 +11484,7 @@ impl DeckApp {
                 .starts_with('/')
                 .then_some(cwd)
                 .or_else(|| space.remote_root.clone());
-            Self::install_remote_terminal(space, pane.clone(), context, start, None, window, cx);
+            Self::install_remote_terminal(space, pane.clone(), context, start, window, cx);
         } else {
             Self::install_local_terminal(space, pane.clone(), PathBuf::from(cwd), window, cx);
         }
@@ -11749,15 +11638,7 @@ impl DeckApp {
             return false;
         };
         let context = remote_pane_context_from(space, &remote, &registry, &workspace_id);
-        master_record_restore(
-            space,
-            pane_id,
-            record,
-            Some(context),
-            &mut self.pending_session,
-            window,
-            cx,
-        );
+        master_record_restore(space, pane_id, record, Some(context), window, cx);
         self.reconcile_marks(cx);
         self.persist_layouts(cx);
         cx.notify();
@@ -12455,8 +12336,7 @@ impl DeckApp {
 
     /// Watch the active workspace while the right dock is visible. Local
     /// workspaces use the recursive `notify` watcher; server workspaces use
-    /// the connection's event subscription; SFTP has neither and relies on
-    /// the manual refresh action.
+    /// the connection's event subscription.
     fn restart_files_watcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_files_watcher();
         if !self.tool_visible {
@@ -12915,7 +12795,7 @@ impl DeckApp {
             .unwrap_or_default();
         expanded.sort();
         let Some(backend) = self.current_space().and_then(Space::backend).cloned() else {
-            // A failed SFTP handshake leaves the workspace without a backend;
+            // A failed Server handshake leaves the workspace without a backend;
             // Refresh retries it instead of leaving FILES empty forever.
             if self.is_remote()
                 && let Some(root) = self
@@ -13213,7 +13093,7 @@ impl DeckApp {
     }
 
     /// Open an absolute remote file that is outside the active workspace by
-    /// rooting a standalone SFTP backend at its parent directory.
+    /// rooting a standalone Server backend at its parent directory.
     fn open_external_remote_file(
         &mut self,
         ws_id: &str,
@@ -13252,10 +13132,7 @@ impl DeckApp {
         }
 
         let backend = self.spaces.get(ws_id).and_then(Space::backend);
-        let control = backend
-            .and_then(|backend| backend.remote())
-            .map(|remote| remote.control().clone())
-            .or_else(|| self.remote.as_ref().map(|remote| remote.control.clone()));
+        let control = backend.and_then(Backend::server).map(ServerFs::client);
         let Some(control) = control else {
             if backend.is_none() {
                 window.push_notification(
@@ -14036,7 +13913,7 @@ impl DeckApp {
                 })
                 .detach();
             }
-            Backend::Remote(_) | Backend::Server(_) => {
+            Backend::Server(_) => {
                 let ws_id_for_task = ws_id.clone();
                 let query_for_task = query.clone();
                 let cancel_for_task = cancel.clone();
@@ -15279,8 +15156,6 @@ impl DeckApp {
             return;
         }
         if self.is_remote() {
-            // SFTP remote workspaces keep an empty GIT panel; remote Git
-            // requires the server backend.
             return;
         }
         // One `load_git` spawns several Git processes; on a slow machine that
@@ -15355,7 +15230,7 @@ impl DeckApp {
 
     /// Refresh the GIT panel from the server's `git.status` and `git.log`
     /// queries. Generation, active-workspace and host-generation tickets drop
-    /// late results the same way the local and SFTP refreshes do.
+    /// late results the same way the local and Server refreshes do.
     fn refresh_server_git(&mut self, server: ServerFs, cx: &mut Context<Self>) {
         let ws_id = self.active_ws.clone();
         let host_generation = self.host_generation;
@@ -16034,7 +15909,7 @@ impl DeckApp {
     }
 
     /// Called from the palette query callback. Local path candidates are
-    /// resolved in `palette_card`; remote candidates need an SFTP probe.
+    /// resolved in `palette_card`; remote candidates need a Server probe.
     fn palette_query_changed(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.palette_active() {
             return;
@@ -16064,7 +15939,7 @@ impl DeckApp {
         let backend = space.backend().cloned();
         let root = backend
             .as_ref()
-            .and_then(|backend| backend.remote())
+            .and_then(|backend| backend.server())
             .map(|remote| remote.root().to_string())
             .or_else(|| space.remote_root.clone());
         let Some(root) = root else {
@@ -16080,9 +15955,8 @@ impl DeckApp {
         };
         let control = backend
             .as_ref()
-            .and_then(|backend| backend.remote())
-            .map(|remote| remote.control().clone())
-            .or_else(|| self.remote.as_ref().map(|remote| remote.control.clone()));
+            .and_then(Backend::server)
+            .map(ServerFs::client);
         match &target {
             RemotePalettePath::Workspace { .. } if backend.is_none() => return,
             RemotePalettePath::External { .. } if control.is_none() => return,
@@ -16090,7 +15964,7 @@ impl DeckApp {
         }
         let host_generation = self.host_generation;
         cx.spawn_in(window, async move |this, cx| {
-            // Typing a path must not cost one SFTP round trip per keystroke.
+            // Typing a path must not cost one RPC round trip per keystroke.
             cx.background_executor()
                 .timer(Duration::from_millis(120))
                 .await;
@@ -16203,29 +16077,20 @@ impl DeckApp {
             return;
         };
         let registry = resolve_registry(&[], &[]);
-        let mut probe_bins = Vec::new();
-        for agent in &registry {
-            for bin in searchable_bins(&agent.definition) {
-                if !probe_bins.iter().any(|candidate| candidate == bin) {
-                    probe_bins.push(bin.to_string());
-                }
-            }
-        }
-        let bins = probe_bins
-            .iter()
-            .map(|bin| cob_session::posix_quote(bin))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let script = format!(
-            "for b in {bins}; do p=$(command -v \"$b\" 2>/dev/null) || p=\"\"; printf '%s\\t%s\\n' \"$b\" \"$p\"; done"
-        );
         let host_generation = self.host_generation;
         let (tx, rx) = async_channel::bounded(1);
         crate::runtime::runtime().spawn(async move {
-            let result = remote
-                .control
-                .exec(&script, Duration::from_secs(8), 512 * 1024)
-                .await;
+            let result = match remote.client {
+                Some(client) => client
+                    .agent_discover()
+                    .await
+                    .map(|r| r.agents)
+                    .unwrap_or_else(|error| {
+                        log::warn!("agent.discover failed: {error}");
+                        Vec::new()
+                    }),
+                None => Vec::new(),
+            };
             let _ = tx.send(result).await;
         });
         cx.spawn(async move |this, cx| {
@@ -16236,41 +16101,24 @@ impl DeckApp {
                 if this.host_generation != host_generation || !this.is_remote() {
                     return;
                 }
-                let paths: HashMap<String, String> = result
-                    .ok()
-                    .filter(|output| {
-                        output.exit_status == Some(0) && !output.rejected && !output.timed_out
-                    })
-                    .map(|output| {
-                        output
-                            .stdout_text()
-                            .lines()
-                            .filter_map(|line| line.split_once('\t'))
-                            .filter_map(|(bin, path)| {
-                                let path = path.trim();
-                                (!path.is_empty()).then(|| (bin.to_string(), path.to_string()))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 this.agent_views = registry
                     .into_iter()
-                    .map(|agent| {
-                        let path = searchable_bins(&agent.definition)
-                            .into_iter()
-                            .find_map(|bin| paths.get(bin).cloned());
-                        let installed = path.is_some();
-                        AgentView {
+                    .filter_map(|agent| {
+                        use cob_server_protocol::AgentHealthDto;
+                        let entry = result
+                            .iter()
+                            .find(|entry| entry.id == agent.definition.id)?;
+                        Some(AgentView {
                             agent,
-                            installed,
-                            path: path.map(PathBuf::from),
-                            version: None,
-                            health: if installed {
-                                AgentHealth::Ok
-                            } else {
-                                AgentHealth::Missing
+                            installed: entry.installed,
+                            path: entry.path.as_ref().map(PathBuf::from),
+                            version: entry.version.clone(),
+                            health: match entry.health {
+                                AgentHealthDto::Ok => AgentHealth::Ok,
+                                AgentHealthDto::Missing => AgentHealth::Missing,
+                                AgentHealthDto::ProbeFailed => AgentHealth::ProbeFailed,
                             },
-                        }
+                        })
                     })
                     .collect();
                 this.agents_scanning = false;
@@ -16855,7 +16703,7 @@ impl DeckApp {
             // A new remote workspace starts at the login directory, the way a
             // fresh shell does, rather than at the workspace that happens to
             // be active. `~` is what the input shows; adding it expands to the
-            // home path reported by the remote `pwd`.
+            // home path reported by the remote `host.info`.
             if let Some(input) = self.add_ws_input.clone() {
                 input.update(cx, |state, cx| state.set_value("~/", window, cx));
             }
@@ -16873,9 +16721,7 @@ impl DeckApp {
     ///
     /// This deliberately does not use the workspace-scoped [`Backend`]: that
     /// backend is rooted at the current workspace and rejects absolute paths,
-    /// so it can never reach a sibling directory. The window's control channel
-    /// opens a temporary SFTP session instead, which is why the picker can
-    /// start at `~` and walk anywhere the account may read.
+    /// so the picker uses the host directory RPC instead.
     fn sync_remote_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_remote() {
             return;
@@ -16909,14 +16755,18 @@ impl DeckApp {
             cx.notify();
             return;
         };
-        let Some(control) = self.remote.as_ref().map(|remote| remote.control.clone()) else {
+        let Some(client) = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.client.clone())
+        else {
             self.remote_picker.loading = false;
             self.remote_picker.error = Some(tr("没有活动的 SSH 连接").into());
             cx.notify();
             return;
         };
         cx.spawn_in(window, async move |this, cx| {
-            // Typing quickly must not cost one SFTP round trip per keystroke:
+            // Typing quickly must not cost one RPC round trip per keystroke:
             // wait for a short pause, then list only the final query. A newer
             // keystroke bumps the generation and this task bails out.
             cx.background_executor()
@@ -16932,7 +16782,10 @@ impl DeckApp {
             }
             let (tx, rx) = async_channel::bounded(1);
             crate::runtime::runtime().spawn(async move {
-                let result = cob_remote::list_remote_dirs(&control, &parent).await;
+                let result = client
+                    .host_list_dirs(&parent)
+                    .await
+                    .map(|listing| listing.dirs);
                 let _ = tx.send(result).await;
             });
             let Ok(result) = rx.recv().await else {
@@ -17410,8 +17263,19 @@ impl DeckApp {
         let generation = self.startup_generation;
         let startup_hosts = startup.hosts.clone();
         let (tx, rx) = async_channel::bounded(1);
+        #[cfg(test)]
+        let fixture_home = self.transport_fixture_home.clone();
         crate::runtime::runtime().spawn(async move {
-            let _ = tx.send(crate::remote::connect(config).await).await;
+            let _ = tx
+                .send(
+                    crate::remote::connect(
+                        config,
+                        #[cfg(test)]
+                        fixture_home,
+                    )
+                    .await,
+                )
+                .await;
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(result) = rx.recv().await else {
@@ -17423,7 +17287,6 @@ impl DeckApp {
                 match result {
                     Ok(start) => {
                         if !current {
-                            start.session.terminal.kill();
                             return;
                         }
                         match this.open_remote_window_with_hosts(start, startup_hosts.clone(), cx) {
@@ -17610,8 +17473,19 @@ impl DeckApp {
         self.ssh_generation = self.ssh_generation.wrapping_add(1);
         let generation = self.ssh_generation;
         let (tx, rx) = async_channel::bounded(1);
+        #[cfg(test)]
+        let fixture_home = self.transport_fixture_home.clone();
         crate::runtime::runtime().spawn(async move {
-            let _ = tx.send(crate::remote::connect(config).await).await;
+            let _ = tx
+                .send(
+                    crate::remote::connect(
+                        config,
+                        #[cfg(test)]
+                        fixture_home,
+                    )
+                    .await,
+                )
+                .await;
         });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(result) = rx.recv().await else {
@@ -17718,7 +17592,7 @@ impl DeckApp {
     }
 
     /// Open the host in its own window. A remote window never mixes local
-    /// panes; the first SSH shell fills its active workspace.
+    /// panes with Server sessions.
     fn open_remote_window(
         &mut self,
         start: crate::remote::RemoteStart,
@@ -17740,6 +17614,7 @@ impl DeckApp {
             host: start.config.host.clone(),
             port: start.config.port,
             home: start.home.clone(),
+            client: start.client.clone(),
             config: start.config.clone(),
             control: start.session.control.clone(),
         };
@@ -17759,9 +17634,8 @@ impl DeckApp {
             )),
             ..TitleBar::window_options()
         };
-        let session = start.session;
         let handle = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| DeckApp::new_remote(window, cx, remote, session, other_hosts.clone()))
+            cx.new(|cx| DeckApp::new_remote(window, cx, remote, other_hosts.clone()))
         })
         .map_err(|error| {
             tr_args(
@@ -17851,20 +17725,27 @@ impl DeckApp {
         if self.is_remote() {
             // Match 0.x/VS Code: resolve and check the typed directory before
             // adding it, so a typo cannot create a workspace that only fails
-            // when its SFTP backend tries to connect.
+            // when its Server backend tries to connect.
             let home = self
                 .remote
                 .as_ref()
                 .map(|remote| remote.home.clone())
                 .unwrap_or_default();
             let expanded = expand_remote_tilde(&raw, &home);
-            let Some(control) = self.remote.as_ref().map(|remote| remote.control.clone()) else {
+            let Some(client) = self
+                .remote
+                .as_ref()
+                .and_then(|remote| remote.client.clone())
+            else {
                 self.workspace_add_failed(tr("没有活动的 SSH 连接").to_string(), window, cx);
                 return;
             };
             let (tx, rx) = async_channel::bounded(1);
             crate::runtime::runtime().spawn(async move {
-                let result = cob_remote::canonical_remote_dir(&control, &expanded).await;
+                let result = client
+                    .host_canonical_dir(&expanded)
+                    .await
+                    .map(|dir| dir.path);
                 let _ = tx.send(result).await;
             });
             cx.spawn_in(window, async move |this, cx| {
@@ -18539,15 +18420,15 @@ fn take_deferred_remote_terminal(
 #[cfg(test)]
 mod deferred_restore_tests {
     use super::{
-        DeckApp, HashMap, HostConnection, HostIdentity, HostSlot, HostState, Layout, PaneItem,
-        PaneRecord, PersistedPaneKind, RemoteWindow, SshAuthChoice, TabLayout,
-        deferred_remote_title, should_defer_remote_terminal, take_deferred_remote_terminal,
+        DeckApp, HashMap, HostConnection, HostIdentity, HostSlot, HostState, Layout, PaneRecord,
+        PersistedPaneKind, RemoteWindow, SshAuthChoice, TabLayout, deferred_remote_title,
+        should_defer_remote_terminal, take_deferred_remote_terminal,
     };
     use crate::layout_store::{LayoutStore, WorkspaceLayout};
     use crate::prefs::{self, Prefs};
     use crate::search_model::SearchMode;
+    use cob_ssh::SshControl;
     use cob_ssh::test_support::TestSshServer;
-    use cob_ssh::{SshControl, SshSession};
     use cob_workspace::WorkspaceSet;
     use gpui_kit::{AppContext as _, Entity, TestAppContext};
     use std::cell::RefCell;
@@ -18679,10 +18560,12 @@ mod deferred_restore_tests {
         (workspaces, store, remote.id)
     }
 
-    fn start_server_and_session() -> (TestSshServer, SshSession) {
+    fn start_server_and_session() -> (TestSshServer, cob_ssh::SshConnection) {
         crate::runtime::runtime().block_on(async {
             let server = TestSshServer::start().await.expect("test SSH server");
-            let session = server.connect().await.expect("initial shell");
+            let session = cob_ssh::connect_control(server.config.clone())
+                .await
+                .unwrap();
             (server, session)
         })
     }
@@ -18699,13 +18582,14 @@ mod deferred_restore_tests {
         })
     }
 
-    fn remote_window(server: &TestSshServer, session: &SshSession) -> RemoteWindow {
+    fn remote_window(server: &TestSshServer, session: &cob_ssh::SshConnection) -> RemoteWindow {
         RemoteWindow {
             user: server.config.user.clone(),
             host: server.config.host.clone(),
             port: server.config.port,
             home: "/srv/work".to_string(),
             config: server.config.clone(),
+            client: None,
             control: session.control.clone(),
         }
     }
@@ -18713,7 +18597,7 @@ mod deferred_restore_tests {
     fn open_remote_app<'a>(
         cx: &'a mut TestAppContext,
         server: &TestSshServer,
-        initial: SshSession,
+        initial: cob_ssh::SshConnection,
         count: usize,
     ) -> (Entity<DeckApp>, String, &'a mut gpui_kit::VisualTestContext) {
         let (workspaces, layouts, workspace_id) = remote_fixture(server, count);
@@ -18738,7 +18622,6 @@ mod deferred_restore_tests {
                 );
                 app.last_session_path = last_session_path;
                 app.test_state_dir = state_dir.take();
-                app.pending_session = Some(initial);
                 app.reconcile_marks(cx);
                 app.init_tool_dock(window, cx);
                 let active = app.active_ws.clone();
@@ -18783,298 +18666,6 @@ mod deferred_restore_tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-    }
-
-    fn wait_for_shells(
-        server: &TestSshServer,
-        expected: usize,
-        cx: &mut gpui_kit::VisualTestContext,
-    ) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while server.shell_requests.load(Ordering::SeqCst) < expected && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-            cx.run_until_parked();
-        }
-        cx.run_until_parked();
-    }
-
-    /// Wait for the SSH server to receive `expected` shell requests without
-    /// parking the GPUI executor. `open_shell` returns after sending the shell
-    /// request rather than waiting for the server's reply, so leaving the
-    /// foreground result undriven keeps the pane in its connecting placeholder
-    /// while a test arranges focus.
-    fn wait_for_shell_requests(server: &TestSshServer, expected: usize) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while server.shell_requests.load(Ordering::SeqCst) < expected && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn stress_count(name: &str, default: usize) -> usize {
-        std::env::var(name)
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(default)
-    }
-
-    fn wait_for_remote_panes_settled(
-        cx: &mut gpui_kit::VisualTestContext,
-        app: &Entity<DeckApp>,
-        workspace_id: &str,
-        expected: usize,
-        timeout: Duration,
-    ) -> (usize, usize, usize) {
-        let deadline = Instant::now() + timeout;
-        loop {
-            cx.run_until_parked();
-            let (panes, connected, failed) = cx.update(|_, cx| {
-                let app = app.read(cx);
-                let space = &app.spaces[workspace_id];
-                let panes = space.panes.len();
-                let (connected, failed) = space
-                    .panes
-                    .values()
-                    .filter_map(super::PaneItem::terminal)
-                    .map(|pane| pane.read(cx))
-                    .fold((0, 0), |(connected, failed), pane| {
-                        if pane.is_connected() {
-                            (connected + 1, failed)
-                        } else if pane.is_connecting() {
-                            (connected, failed)
-                        } else if pane.connect_error_message().is_some() {
-                            (connected, failed + 1)
-                        } else {
-                            (connected, failed)
-                        }
-                    });
-                (panes, connected, failed)
-            });
-            if panes == expected && connected + failed == expected {
-                return (panes, connected, failed);
-            }
-            if Instant::now() >= deadline {
-                return (panes, connected, failed);
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn workspace_tab_ids(
-        app: &Entity<DeckApp>,
-        cx: &gpui_kit::App,
-        workspace_id: &str,
-    ) -> Vec<String> {
-        app.read(cx).spaces[workspace_id]
-            .layout
-            .tabs
-            .iter()
-            .map(|tab| tab.id.clone())
-            .collect()
-    }
-
-    #[gpui_kit::test]
-    fn ssh_pane_creation_stops_at_transport_limit_cleanly(cx: &mut TestAppContext) {
-        init_gpui(cx);
-        let mut server = crate::runtime::runtime()
-            .block_on(TestSshServer::start())
-            .expect("test SSH server");
-        server.config.max_transports = 4;
-        let initial = crate::runtime::runtime()
-            .block_on(server.connect())
-            .expect("initial shell");
-        let control = initial.control.clone();
-        let (app, workspace_id, cx) = open_remote_app(cx, &server, initial, 0);
-        const PANES: usize = 6;
-
-        cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                for _ in 1..PANES {
-                    app.split_active(super::SplitDirection::Row, false, window, cx);
-                }
-            });
-        });
-
-        let (panes, connected, failed) =
-            wait_for_remote_panes_settled(cx, &app, &workspace_id, PANES, Duration::from_secs(20));
-        assert_eq!(panes, PANES);
-        assert_eq!(connected, 4, "one shell per transport fills max_transports");
-        assert_eq!(
-            failed,
-            PANES - 4,
-            "extra panes must fail instead of hanging"
-        );
-        cx.update(|_, cx| {
-            let space = &app.read(cx).spaces[&workspace_id];
-            for pane in space.panes.values().filter_map(super::PaneItem::terminal) {
-                let pane = pane.read(cx);
-                if let Some(error) = pane.connect_error_message() {
-                    assert!(
-                        error.contains("transport limit reached"),
-                        "unexpected limit error: {error}"
-                    );
-                }
-            }
-        });
-
-        let tab_ids = cx.update(|_, cx| workspace_tab_ids(&app, cx, &workspace_id));
-        cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                app.close_tabs_now(&tab_ids, window, cx);
-            });
-        });
-        cx.run_until_parked();
-        cx.update(|_, cx| {
-            let app = app.read(cx);
-            assert!(app.spaces[&workspace_id].panes.is_empty());
-            assert!(app.pane_docks.is_empty());
-        });
-        crate::runtime::runtime().block_on(control.shutdown());
-        server.disconnect_all();
-    }
-
-    #[gpui_kit::test]
-    #[ignore = "opt-in stress test: opens many SSH shells against the in-process server; set COBDECK_STRESS_SSH_PANES"]
-    fn ssh_pane_creation_stress(cx: &mut TestAppContext) {
-        init_gpui(cx);
-        let count = stress_count("COBDECK_STRESS_SSH_PANES", 16);
-        let (mut server, initial) = crate::runtime::runtime().block_on(async {
-            let mut server = TestSshServer::start().await.expect("test SSH server");
-            // Short idle window so the test can observe excess pooled
-            // transports being reaped once every pane shell is closed.
-            server.config.idle_transport_timeout = Duration::from_millis(400);
-            let session = server.connect().await.expect("initial shell");
-            (server, session)
-        });
-        let control = initial.control.clone();
-        let (app, workspace_id, cx) = open_remote_app(cx, &server, initial, 0);
-        let created = Instant::now();
-        cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                for _ in 1..count {
-                    app.split_active(super::SplitDirection::Row, false, window, cx);
-                }
-            });
-        });
-        let creation = created.elapsed();
-        let (panes, connected, failed) = wait_for_remote_panes_settled(
-            cx,
-            &app,
-            &workspace_id,
-            count,
-            Duration::from_secs(30 + count as u64 * 2),
-        );
-        assert_eq!(panes, count);
-        assert_eq!(
-            connected, count,
-            "every SSH pane must connect ({failed} failed)"
-        );
-        assert_eq!(
-            server.shell_requests.load(Ordering::SeqCst),
-            count,
-            "one shell channel per pane"
-        );
-        println!(
-            "ssh pane stress: {count} panes created in {creation:?} ({:.1} ms/pane), \
-             connected in {:?} ({:.1} ms/pane)",
-            creation.as_secs_f64() * 1000.0 / count as f64,
-            created.elapsed(),
-            created.elapsed().as_secs_f64() * 1000.0 / count as f64
-        );
-
-        let tab_ids = cx.update(|_, cx| workspace_tab_ids(&app, cx, &workspace_id));
-        cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                app.close_tabs_now(&tab_ids, window, cx);
-            });
-        });
-        cx.run_until_parked();
-        cx.update(|_, cx| {
-            let app = app.read(cx);
-            assert!(app.spaces[&workspace_id].panes.is_empty());
-            assert!(app.pane_docks.is_empty());
-        });
-
-        // Closing panes must close their shell channels on the server before
-        // the connection pool itself is shut down. The in-process server
-        // refuses SFTP, so the workspace's failed SFTP request must also
-        // close its channel instead of leaving it open on the shared
-        // transport; no session channel should remain at all.
-        let cleanup_started = Instant::now();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while (server.active_shell_channels.load(Ordering::SeqCst) != 0
-            || server.active_channels.load(Ordering::SeqCst) != 0)
-            && Instant::now() < deadline
-        {
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        println!(
-            "ssh pane cleanup before shutdown: active_shell_channels={}, active_channels={}, active_connections={}",
-            server.active_shell_channels.load(Ordering::SeqCst),
-            server.active_channels.load(Ordering::SeqCst),
-            server.active_connections.load(Ordering::SeqCst),
-        );
-        assert_eq!(
-            server.active_shell_channels.load(Ordering::SeqCst),
-            0,
-            "closing SSH panes must close every shell channel"
-        );
-        assert_eq!(
-            server.active_channels.load(Ordering::SeqCst),
-            0,
-            "no session channel may stay open after the panes close"
-        );
-        let shells_closed = cleanup_started.elapsed();
-
-        // The pool keeps one idle transport for later shells and reaps the
-        // rest once they stay channel-free past the idle window.
-        let reap_started = Instant::now();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while server.active_connections.load(Ordering::SeqCst) > 1 && Instant::now() < deadline {
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(
-            server.active_connections.load(Ordering::SeqCst),
-            1,
-            "idle shell transports must be reaped back to one pooled connection"
-        );
-        assert!(
-            control.is_connected_now(),
-            "the pool must stay connected for later panes"
-        );
-        let transports_reaped = reap_started.elapsed();
-        println!(
-            "ssh pane cleanup: 0 shell channels in {shells_closed:?}, \
-             1 pooled transport in {transports_reaped:?}"
-        );
-
-        let shutdown_started = Instant::now();
-        crate::runtime::runtime().block_on(control.shutdown());
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while (server.active_connections.load(Ordering::SeqCst) != 0
-            || server.active_channels.load(Ordering::SeqCst) != 0)
-            && Instant::now() < deadline
-        {
-            cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(
-            server.active_connections.load(Ordering::SeqCst),
-            0,
-            "closing panes and shutting the pool must close every SSH transport"
-        );
-        assert_eq!(
-            server.active_channels.load(Ordering::SeqCst),
-            0,
-            "shutting the pool must leave no open SSH channel behind"
-        );
-        println!(
-            "ssh pane cleanup: pool shutdown in {:?}",
-            shutdown_started.elapsed()
-        );
-        server.disconnect_all();
     }
 
     fn click_deferred_pane(
@@ -19128,7 +18719,6 @@ mod deferred_restore_tests {
                     hidden_workspaces: Default::default(),
                     session_manual_order: Vec::new(),
                     removed_layouts: Vec::new(),
-                    pending_session: None,
                     server_sessions: crate::server_session::ServerSessionRegistry::new(),
                 };
                 app.hosts.insert(
@@ -19184,15 +18774,15 @@ mod deferred_restore_tests {
     }
 
     #[gpui_kit::test]
-    fn remote_restore_creates_a_shell_only_for_an_activated_pane(cx: &mut TestAppContext) {
+    fn remote_restore_activates_panes_without_plain_shells(cx: &mut TestAppContext) {
         init_gpui(cx);
         let (mut server, initial) = start_server_and_session();
         let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 100);
 
         assert_eq!(
             server.shell_requests.load(Ordering::SeqCst),
-            1,
-            "connecting opens the initial shell"
+            0,
+            "login must not open a shell"
         );
         cx.update(|window, cx| {
             app.update(cx, |app, cx| {
@@ -19212,315 +18802,21 @@ mod deferred_restore_tests {
         });
         assert_eq!(
             server.shell_requests.load(Ordering::SeqCst),
-            1,
-            "the first activated pane consumes the initial connection shell"
+            0,
+            "activation must wait for Server"
         );
 
         click_deferred_pane(&app, cx, "t43", "p43");
-        wait_for_shells(&server, 2, cx);
         assert_eq!(
             server.shell_requests.load(Ordering::SeqCst),
-            2,
-            "activating one more deferred pane must open exactly one shell"
+            0,
+            "another pane must also wait for Server"
         );
         cx.update(|_window, cx| {
             app.update(cx, |app, cx| {
                 let space = app.current_space().expect("active remote workspace");
                 assert_eq!(space.panes.len(), 2);
                 assert_eq!(space.deferred_remote_terminals.len(), 98);
-                app.kill_all_sessions(cx);
-            });
-        });
-        server.disconnect_all();
-    }
-
-    fn wait_for_terminal_connected(
-        app: &Entity<DeckApp>,
-        cx: &mut gpui_kit::VisualTestContext,
-        pane_id: &str,
-    ) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            cx.run_until_parked();
-            let ready = cx.update(|_window, cx| {
-                app.update(cx, |app, cx| {
-                    app.current_space()
-                        .and_then(|space| space.panes.get(pane_id))
-                        .and_then(PaneItem::terminal)
-                        .is_some_and(|pane| pane.read(cx).is_connected())
-                })
-            });
-            if ready || Instant::now() >= deadline {
-                return ready;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    #[gpui_kit::test]
-    fn connecting_a_deferred_pane_focuses_the_terminal_view(cx: &mut TestAppContext) {
-        init_gpui(cx);
-        let (mut server, initial) = start_server_and_session();
-        let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 2);
-
-        // The first pane reuses the initial connection shell, so its view is
-        // installed immediately.
-        click_deferred_pane(&app, cx, "t0", "p0");
-        cx.run_until_parked();
-        let focus_p0 = cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                let pane = app
-                    .current_space()
-                    .and_then(|space| space.panes.get("p0"))
-                    .and_then(PaneItem::terminal)
-                    .expect("p0 terminal");
-                let pane = pane.read(cx);
-                assert!(pane.is_connected());
-                let expected = pane.focus_handle(cx);
-                assert_eq!(window.focused(cx), Some(expected.clone()));
-                expected
-            })
-        });
-
-        // The second pane waits for a new SSH shell. Once it opens, keyboard
-        // focus must move from the connecting placeholder to the terminal view.
-        click_deferred_pane(&app, cx, "t1", "p1");
-        wait_for_shells(&server, 2, cx);
-        assert!(
-            wait_for_terminal_connected(&app, cx, "p1"),
-            "the second deferred pane did not connect"
-        );
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                let focus_p1 = {
-                    let pane = app
-                        .current_space()
-                        .and_then(|space| space.panes.get("p1"))
-                        .and_then(PaneItem::terminal)
-                        .expect("p1 terminal");
-                    pane.read(cx).focus_handle(cx)
-                };
-                assert_ne!(focus_p1, focus_p0);
-                assert_eq!(
-                    window.focused(cx),
-                    Some(focus_p1),
-                    "focus must land in the newly connected terminal view"
-                );
-                app.kill_all_sessions(cx);
-            });
-        });
-        server.disconnect_all();
-    }
-
-    #[gpui_kit::test]
-    fn a_finished_connection_does_not_steal_focus_from_another_control(cx: &mut TestAppContext) {
-        init_gpui(cx);
-        let (mut server, initial) = start_server_and_session();
-        let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 2);
-
-        click_deferred_pane(&app, cx, "t0", "p0");
-        cx.run_until_parked();
-        server.hang_shells.store(true, Ordering::SeqCst);
-        click_deferred_pane(&app, cx, "t1", "p1");
-        wait_for_shell_requests(&server, 2);
-        assert_eq!(server.shell_requests.load(Ordering::SeqCst), 2);
-
-        let placeholder = cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                let pane = app
-                    .current_space()
-                    .and_then(|space| space.panes.get("p1"))
-                    .and_then(PaneItem::terminal)
-                    .expect("p1 terminal");
-                assert!(!pane.read(cx).is_connected());
-                let placeholder = pane.read(cx).focus_handle(cx);
-                assert_eq!(window.focused(cx), Some(placeholder.clone()));
-                placeholder
-            })
-        });
-        let other = cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                let other = app.root_focus.clone();
-                window.focus(&other, cx);
-                other
-            })
-        });
-
-        server.hang_shells.store(false, Ordering::SeqCst);
-        assert!(
-            wait_for_terminal_connected(&app, cx, "p1"),
-            "the second deferred pane did not connect"
-        );
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                let view_focus = {
-                    let pane = app
-                        .current_space()
-                        .and_then(|space| space.panes.get("p1"))
-                        .and_then(PaneItem::terminal)
-                        .expect("p1 terminal");
-                    pane.read(cx).focus_handle(cx)
-                };
-                assert_ne!(view_focus, placeholder);
-                assert_ne!(view_focus, other);
-                assert_eq!(
-                    window.focused(cx),
-                    Some(other.clone()),
-                    "a finished connection must not steal focus from the control the user chose"
-                );
-                app.kill_all_sessions(cx);
-            });
-        });
-        server.disconnect_all();
-    }
-
-    #[gpui_kit::test]
-    fn an_open_overlay_keeps_focus_when_a_connection_finishes(cx: &mut TestAppContext) {
-        init_gpui(cx);
-        let (mut server, initial) = start_server_and_session();
-        let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 2);
-
-        click_deferred_pane(&app, cx, "t0", "p0");
-        cx.run_until_parked();
-        server.hang_shells.store(true, Ordering::SeqCst);
-        click_deferred_pane(&app, cx, "t1", "p1");
-        wait_for_shell_requests(&server, 2);
-        assert_eq!(server.shell_requests.load(Ordering::SeqCst), 2);
-
-        let placeholder = cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                let placeholder = {
-                    let pane = app
-                        .current_space()
-                        .and_then(|space| space.panes.get("p1"))
-                        .and_then(PaneItem::terminal)
-                        .expect("p1 terminal");
-                    assert!(!pane.read(cx).is_connected());
-                    pane.read(cx).focus_handle(cx)
-                };
-                assert_eq!(window.focused(cx), Some(placeholder.clone()));
-                app.settings_open = true;
-                placeholder
-            })
-        });
-
-        server.hang_shells.store(false, Ordering::SeqCst);
-        assert!(
-            wait_for_terminal_connected(&app, cx, "p1"),
-            "the second deferred pane did not connect"
-        );
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                let view_focus = {
-                    let pane = app
-                        .current_space()
-                        .and_then(|space| space.panes.get("p1"))
-                        .and_then(PaneItem::terminal)
-                        .expect("p1 terminal");
-                    pane.read(cx).focus_handle(cx)
-                };
-                assert_ne!(view_focus, placeholder);
-                assert_eq!(
-                    window.focused(cx),
-                    Some(placeholder),
-                    "an open overlay must keep focus out of the connecting terminal"
-                );
-                app.settings_open = false;
-                app.kill_all_sessions(cx);
-            });
-        });
-        server.disconnect_all();
-    }
-
-    #[gpui_kit::test]
-    fn retrying_an_error_placeholder_focuses_the_terminal_when_connected(cx: &mut TestAppContext) {
-        init_gpui(cx);
-        let (mut server, initial) = start_server_and_session();
-        let (app, _workspace, cx) = open_remote_app(cx, &server, initial, 2);
-
-        click_deferred_pane(&app, cx, "t0", "p0");
-        cx.run_until_parked();
-        server.hang_shells.store(true, Ordering::SeqCst);
-        click_deferred_pane(&app, cx, "t1", "p1");
-        wait_for_shell_requests(&server, 2);
-        assert_eq!(server.shell_requests.load(Ordering::SeqCst), 2);
-
-        // Fail the pending connection so the pane shows the retry placeholder.
-        cx.update(|_window, cx| {
-            app.update(cx, |app, cx| {
-                let pane = app
-                    .current_space()
-                    .and_then(|space| space.panes.get("p1"))
-                    .and_then(PaneItem::terminal)
-                    .cloned()
-                    .expect("p1 terminal");
-                pane.update(cx, |pane, cx| {
-                    pane.reconnect_aborted(Some("连接失败".into()), cx);
-                });
-            });
-        });
-        // The retry button hands focus to the placeholder before restarting.
-        cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                let pane = app
-                    .current_space()
-                    .and_then(|space| space.panes.get("p1"))
-                    .and_then(PaneItem::terminal)
-                    .cloned()
-                    .expect("p1 terminal");
-                pane.update(cx, |pane, cx| pane.restart_from_ui(window, cx));
-            });
-        });
-        wait_for_shell_requests(&server, 3);
-        assert_eq!(
-            server.shell_requests.load(Ordering::SeqCst),
-            3,
-            "retry must start one fresh shell request"
-        );
-
-        let placeholder = cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                let pane = app
-                    .current_space()
-                    .and_then(|space| space.panes.get("p1"))
-                    .and_then(PaneItem::terminal)
-                    .expect("p1 terminal");
-                assert!(!pane.read(cx).is_connected());
-                let placeholder = pane.read(cx).focus_handle(cx);
-                assert_eq!(
-                    window.focused(cx),
-                    Some(placeholder.clone()),
-                    "the retry button hands focus to the connecting placeholder"
-                );
-                placeholder
-            })
-        });
-
-        server.hang_shells.store(false, Ordering::SeqCst);
-        assert!(
-            wait_for_terminal_connected(&app, cx, "p1"),
-            "the retried shell did not connect"
-        );
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            app.update(cx, |app, cx| {
-                let view_focus = {
-                    let pane = app
-                        .current_space()
-                        .and_then(|space| space.panes.get("p1"))
-                        .and_then(PaneItem::terminal)
-                        .expect("p1 terminal");
-                    pane.read(cx).focus_handle(cx)
-                };
-                assert_ne!(view_focus, placeholder);
-                assert_eq!(
-                    window.focused(cx),
-                    Some(view_focus),
-                    "focus must enter the terminal after the retried connection completes"
-                );
                 app.kill_all_sessions(cx);
             });
         });
@@ -19534,6 +18830,12 @@ mod deferred_restore_tests {
         init_gpui(cx);
         let (server, initial) = start_server_and_session();
         let (app, workspace_id, cx) = open_remote_app(cx, &server, initial, 2);
+        // TestSshServer supports shell channels only, without Server deployment.
+        cx.update(|_, cx| {
+            app.update(cx, |app, _| {
+                app.transport_fixture_home = Some("/srv/work".into())
+            })
+        });
         let host_id = HostIdentity::new(
             server.config.user.clone(),
             server.config.host.clone(),
@@ -19619,7 +18921,6 @@ mod deferred_restore_tests {
                     Some(HostConnection::Connected)
                 );
                 assert!(app.pending_deferred_activation.is_none());
-                assert!(app.pending_session.is_none());
                 let space = app.spaces.get(&workspace_id).expect("rebuilt workspace");
                 assert_eq!(space.deferred_remote_terminals.len(), 1);
                 assert!(space.deferred_remote_terminals.contains_key("p0"));
@@ -19629,8 +18930,8 @@ mod deferred_restore_tests {
         });
         assert_eq!(
             server.shell_requests.load(Ordering::SeqCst),
-            1,
-            "the reconnect shell is reused by the pending pane; no extra shell is opened"
+            0,
+            "reconnecting must not open a shell"
         );
         server.disconnect_all();
     }
@@ -19677,6 +18978,12 @@ mod deferred_restore_tests {
         init_gpui(cx);
         let (server, initial) = start_server_and_session();
         let (app, workspace_id, cx) = open_remote_app(cx, &server, initial, 2);
+        // TestSshServer supports shell channels only, without Server deployment.
+        cx.update(|_, cx| {
+            app.update(cx, |app, _| {
+                app.transport_fixture_home = Some("/srv/work".into())
+            })
+        });
         let identity = HostIdentity::new(
             server.config.user.clone(),
             server.config.host.clone(),
@@ -19726,7 +19033,6 @@ mod deferred_restore_tests {
                     app.host_connection(&host_id),
                     Some(HostConnection::Connected)
                 );
-                assert!(app.pending_session.is_none());
                 let space = app.spaces.get(&workspace_id).expect("rebuilt workspace");
                 assert_eq!(space.deferred_remote_terminals.len(), 1);
                 assert!(space.deferred_remote_terminals.contains_key("p0"));
@@ -19734,7 +19040,7 @@ mod deferred_restore_tests {
                 app.kill_all_sessions(cx);
             });
         });
-        assert_eq!(server.shell_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(server.shell_requests.load(Ordering::SeqCst), 0);
         server.disconnect_all();
     }
 }
@@ -19747,14 +19053,7 @@ fn remote_pane_context_from(
 ) -> RemotePaneContext {
     let backend = match &space.backend {
         Some(Backend::Server(fs)) => RemotePaneBackend::Server(fs.client()),
-        Some(Backend::Remote(_)) => RemotePaneBackend::Sftp,
-        Some(Backend::Local(_)) | None => {
-            if space.remote_shell_fallback || !crate::remote_server::server_assets_possible() {
-                RemotePaneBackend::Sftp
-            } else {
-                RemotePaneBackend::Pending
-            }
-        }
+        _ => RemotePaneBackend::Pending,
     };
     RemotePaneContext {
         config: remote.config.clone(),
@@ -19780,7 +19079,6 @@ fn master_record_restore(
     pane_id: &str,
     record: PaneRecord,
     remote: Option<RemotePaneContext>,
-    pending: &mut Option<SshSession>,
     window: &mut Window,
     cx: &mut Context<DeckApp>,
 ) {
@@ -19824,13 +19122,11 @@ fn master_record_restore(
             .filter(|cwd| cwd.starts_with('/'))
             .or_else(|| space.remote_root.clone());
         let title = record.title.clone();
-        let session = pending.take();
         let pane = DeckApp::install_remote_terminal_with_line_timestamps(
             space,
             pane_id.to_string(),
             context,
             start,
-            session,
             show_line_timestamps,
             window,
             cx,

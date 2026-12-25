@@ -1,10 +1,10 @@
 //! One Tokio runtime for all SSH work in the 1.0 shell.
 //!
 //! GPUI futures run on GPUI's own executor, which has no Tokio reactor, so
-//! every SSH connect, SFTP call and remote Git exec is spawned here and its
+//! every SSH connect, Server RPC and remote Git request is spawned here and its
 //! result comes back through an `async_channel`. The runtime lives for the
 //! whole process so the per-session channel tasks keep running after
-//! `connect_session` returns.
+//! `connect_control` returns.
 
 use std::sync::OnceLock;
 use std::thread::available_parallelism;
@@ -15,7 +15,7 @@ static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 pub fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
-        // Workers service every SSH pane's channel, SFTP operations and exec
+        // Workers service Server sessions, file operations and host
         // probes at once. CPU-heavy work stays on the blocking pool, so this
         // only has to cover concurrency.
         let workers = available_parallelism()

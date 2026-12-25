@@ -165,12 +165,6 @@ fn patch_is_binary(patch: &str) -> bool {
         .any(|line| line.starts_with("Binary files ") || line == "GIT binary patch")
 }
 
-/// Result for an SFTP-only remote workspace: remote Git requires the server
-/// backend and must not fall back to SSH exec.
-fn sftp_fallback_error() -> Result<DiffDocument, String> {
-    Err(tr("远程 Git 需要 server 后端").to_string())
-}
-
 fn remote_patch_document(bytes: &[u8], truncated: bool) -> DiffDocument {
     if truncated || bytes.len() >= REMOTE_DIFF_LIMIT {
         return DiffDocument::Truncated;
@@ -546,9 +540,6 @@ impl DiffPane {
                         let _ = tx.send(result).await;
                     })
                     .detach();
-            }
-            Backend::Remote(_) => {
-                let _ = tx.try_send(sftp_fallback_error());
             }
             Backend::Server(fs) => {
                 let fs = fs.clone();
@@ -2199,14 +2190,5 @@ mod tests {
             ]
         );
         assert!(params.iter().all(|params| params.workspace_id == "ws-7"));
-    }
-
-    #[test]
-    fn sftp_fallback_reports_that_remote_git_requires_the_server_backend() {
-        let expected = tr("远程 Git 需要 server 后端").to_string();
-        assert_eq!(sftp_fallback_error().unwrap_err(), expected);
-        // An SFTP workspace must point at the server backend instead of the
-        // old missing-SFTP-loader message.
-        assert_ne!(expected, tr("远程 diff 缺少 SFTP 后端").to_string());
     }
 }

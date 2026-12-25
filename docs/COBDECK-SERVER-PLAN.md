@@ -1598,3 +1598,17 @@ cobdeck-server（每 Linux 用户一个 daemon，~/.cobdeck，单实例锁）
 - **桌面剩余 remote SFTP/exec 路径**：目录选择器（`cob_remote::list_remote_dirs`）、工作区根校验（`cob_remote::canonical_remote_dir`）、登录 home 探测（`remote::connect` 的 `pwd` exec）与远端 Agent 扫描（`scan_remote_agents` 的 `command -v` exec）尚未接线到 T47 新增的 `host.*`/`agent.discover` RPC；SFTP 工作区文件后端 `Backend::Remote`/`RemoteFs`、diff SFTP 路径、普通 SSH 终端回退（`TerminalPane::new_remote`/`from_remote_session`/`pending_shell`）与 `cob-remote` 文件操作仍存在，待后续波次清理。
 - **本地与远程共享**：本地 workspace 仍走 `LocalFs`/本地 Git/本地终端，尚未按 §12/§49 收敛到同一 core 接口；后续切片需在清理回退后评估进程内本地 host。
 - **验证说明**：T47 权限拒绝路径未单测；真实 SSH 主机/真实 Agent 环境验证仍为外部阻塞（同 §45–§48）；T48 在 SFTP 回退下 GIT 面板为空/写操作早退属清理期过渡行为。
+
+## 51. M4 第二波（2026-12-25，工作区变更）
+
+- 桌面登录先通过 SFTP realpath 定位部署目录，握手后以 `host.info` 返回的 home 为准。需要匹配的 Server 资产，部署失败会中止登录。
+- 目录建议与根校验使用 `host.list_dirs`、`host.canonical_dir`。Agent 扫描按 registry id 映射 `agent.discover` 的安装状态、路径、版本及探测健康状态。
+- 登录连接供工作区 `ServerFs::open` 复用。两个仅模拟 SSH shell 的重连测试显式提供测试 home，未覆盖部署或 Server 重连。
+- 待验收：真实主机部署、断网恢复、多工作区事件隔离、真实 Agent 探测。仍需清理旧 SFTP 文件与 diff 路径、普通 SSH 终端及旧测试依赖，推进 §49 会话树与本地 core 统一。
+
+## 52. M4 第三波（2026-12-25，工作区变更）
+
+- 桌面文件后端仅保留 Local 和 Server。远端搜索、Diff、工作区外文件探测和读写均走 Server。外部文件以父目录打开工作区，文件操作只传相对路径。
+- 登录使用 `connect_control`，不请求 PTY。终端等待工作区就绪后创建或恢复 Server 会话，连接失败显示错误并允许重试。删除普通 shell 回退、旧进程轮询和依赖普通 shell 的测试。
+- 桌面已移除 `cob-remote` 依赖。独立库和 SSH shell API 仍保留，部署前仍用 SFTP 定位 home 和传输资产。
+- 本轮验证范围为本地测试。真实部署、断网恢复、多工作区隔离及 §49 会话树与本地 core 统一仍待推进。

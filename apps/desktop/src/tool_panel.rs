@@ -54,7 +54,7 @@ pub(crate) struct FilesToolData {
     /// The window's file clipboard, so Paste is disabled when it holds a path
     /// from another backend.
     pub clipboard: Option<FileClipboard>,
-    /// This workspace's backend is SFTP; drags and clipboard entries from the
+    /// This workspace's backend is remote; drags and clipboard entries from the
     /// other backend are refused by the shell.
     pub remote: bool,
     /// The same Git snapshot as the GIT panel, reduced to the one-letter

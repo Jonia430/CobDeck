@@ -1435,7 +1435,6 @@ dependencies = [
  "cob-history",
  "cob-layout",
  "cob-persist",
- "cob-remote",
  "cob-search",
  "cob-secret",
  "cob-server-bootstrap",

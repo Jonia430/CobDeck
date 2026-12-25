@@ -125,7 +125,7 @@ fn line_byte_range(source: &str, line: usize) -> Range<usize> {
 /// Where a document's relative image URLs resolve from.
 ///
 /// Local documents use `base_dir` + `root`. Remote documents have no local
-/// canonical root, so the editor prefetches them over SFTP and passes the
+/// canonical root, so the editor prefetches them over Server RPC and passes the
 /// resulting URL-to-temp-file map through `remote_images`.
 #[derive(Clone, Copy, Default)]
 pub struct ImageBases<'a> {
@@ -144,7 +144,7 @@ pub struct RemoteImageTarget {
 }
 
 /// Relative image URLs outside fenced and inline code that a remote editor can
-/// safely fetch through its workspace-rooted SFTP backend.
+/// safely fetch through its workspace-rooted Server RPC backend.
 pub fn remote_image_targets(document_path: &str, markdown: &str) -> Vec<RemoteImageTarget> {
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
@@ -371,6 +371,22 @@ fn local_image_path(bases: ImageBases<'_>, url: &str) -> Option<PathBuf> {
         .then_some(candidate)
 }
 
+// Keep POSIX separators even when the desktop runs on Windows.
+fn remote_relative_path(path: &str) -> Option<String> {
+    if path.starts_with('/') || path.chars().any(char::is_control) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => return None,
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
 /// Workspace-relative POSIX path for a remote Markdown image URL.
 fn remote_image_path(document_path: &str, url: &str) -> Option<String> {
     let url = url.trim();
@@ -385,7 +401,7 @@ fn remote_image_path(document_path: &str, url: &str) -> Option<String> {
     if !is_image_extension(Path::new(url).extension().and_then(|ext| ext.to_str())) {
         return None;
     }
-    let document = cob_remote::normalize_rel(document_path).ok()?;
+    let document = remote_relative_path(document_path)?;
     let parent = document
         .rsplit_once('/')
         .map(|(parent, _)| parent)
@@ -395,7 +411,7 @@ fn remote_image_path(document_path: &str, url: &str) -> Option<String> {
     } else {
         format!("{parent}/{url}")
     };
-    cob_remote::normalize_rel(&joined).ok()
+    remote_relative_path(&joined)
 }
 
 /// Extensions GPUI's image cache can decode.

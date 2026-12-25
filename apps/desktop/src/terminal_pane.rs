@@ -1,19 +1,18 @@
 //! Transport and lifecycle adapter for the shared `cob-term-gpui` widget.
 //!
-//! PTY/SSH creation, remote reconnects, Agent polling and pane status remain
+//! PTY creation, Server session reconnects and pane status remain
 //! application concerns. Keyboard, IME, selection, clipboard, search,
 //! scrollback and history suggestions are owned by `cob-term-gpui`.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cob_agent::{SessionStatus, resolve_registry};
+use cob_agent::SessionStatus;
 use cob_server_client::Client;
 use cob_server_protocol::SessionCreateParams;
 use cob_session::{ProcessActivity, SessionConfig, SessionHandle, spawn_local};
-use cob_ssh::{ShellAnchor, ShellLink, SshConfig, SshControl};
+use cob_ssh::{SshConfig, SshControl};
 use cob_term_gpui::{
     ResizePolicy, TerminalCommand, TerminalConfig, TerminalMiddleClickAction,
     TerminalRightClickAction, TerminalSelectionAction, TerminalShortcutResolver, TerminalStyle,
@@ -80,11 +79,6 @@ impl EventEmitter<PaneEvent> for TerminalPane {}
 enum Transport {
     Local {
         cwd: PathBuf,
-    },
-    Remote {
-        config: SshConfig,
-        start_dir: Option<String>,
-        control: SshControl,
     },
     /// Remote pane created while the workspace backend was still resolving.
     PendingRemote {
@@ -163,10 +157,6 @@ pub struct TerminalPane {
     history: Arc<CommandHistoryStore>,
     shortcut: TerminalShortcutResolver,
     visible: bool,
-    /// Tells the remote process watcher whether this pane is on screen. Hidden
-    /// panes stop their 2-second probe loop; a known background agent keeps a
-    /// slow 15-second check so completion can still be noticed.
-    remote_visibility: Option<tokio::sync::watch::Sender<bool>>,
     exit: Option<Option<i32>>,
     connecting: bool,
     connect_error: Option<SharedString>,
@@ -174,9 +164,6 @@ pub struct TerminalPane {
     remote_reconnect: RemoteReconnect,
     /// Invalidates a late connection result after a newer retry or a kill.
     remote_connect_generation: u64,
-    /// Dropping or signalling this closes the old Tokio handshake instead of
-    /// leaving it alive after the UI entity has moved on.
-    remote_connect_cancel: Option<async_channel::Sender<()>>,
     /// Control side of the attached authoritative server session.
     server_control: Option<Arc<ServerSessionControl>>,
     /// Retained server session identity and latest resume state. Present while
@@ -188,8 +175,6 @@ pub struct TerminalPane {
     /// At most one automatic replacement is attempted when a persisted server
     /// session identity returns `NotFound`.
     server_not_found_fallback_used: bool,
-    /// Initial SSH shell adopted when a pending pane falls back to SFTP.
-    pending_shell: Option<cob_ssh::SshSession>,
     /// The connecting placeholder was focused (or the user clicked retry), so
     /// the terminal view should take keyboard focus once the shell connects,
     /// unless focus has moved to another control in the meantime.
@@ -224,68 +209,9 @@ impl TerminalPane {
         )
     }
 
-    pub fn new_remote(
-        cx: &mut Context<Self>,
-        pane_id: String,
-        config: SshConfig,
-        control: SshControl,
-        start_dir: Option<String>,
-        font_size: Pixels,
-        palette: cob_term_core::Palette,
-        line_timestamps: bool,
-    ) -> Self {
-        let history = CommandHistoryStore::load(prefs::remote_history_path(
-            &config.user,
-            &config.host,
-            config.port,
-        ));
-        let transport = Transport::Remote {
-            config: config.clone(),
-            start_dir,
-            control,
-        };
-        let base_title = SharedString::from("ssh");
-        let (visibility_tx, _) = tokio::sync::watch::channel(false);
-        let (task, cancel) = Self::start_remote(&pane_id, &transport, palette, 1, cx);
-        Self {
-            pane_id,
-            session: None,
-            transport,
-            view: None,
-            _view_subscription: None,
-            focus: cx.focus_handle(),
-            base_title,
-            custom_title: None,
-            font_size,
-            palette,
-            line_timestamps,
-            history,
-            shortcut: shortcut_resolver(cx),
-            visible: false,
-            remote_visibility: Some(visibility_tx),
-            exit: None,
-            connecting: true,
-            connect_error: None,
-            finished_unread: false,
-            remote_reconnect: RemoteReconnect::default(),
-            remote_connect_generation: 1,
-            remote_connect_cancel: Some(cancel),
-            server_control: None,
-            server_session: None,
-            server_scope: None,
-            server_not_found_fallback_used: false,
-            pending_shell: None,
-            focus_on_ready: false,
-            pending_context_menu: None,
-            context_menu: None,
-            _task: task,
-        }
-    }
-
     /// A remote pane whose workspace backend has not resolved yet. It stays
     /// on the connecting placeholder until the window resolves the backend
-    /// and calls [`Self::attach_server_backend`] or
-    /// [`Self::attach_sftp_backend`].
+    /// and calls [`Self::attach_server_backend`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_remote_pending(
         cx: &mut Context<Self>,
@@ -294,7 +220,6 @@ impl TerminalPane {
         control: SshControl,
         start_dir: Option<String>,
         home: String,
-        pending_shell: Option<cob_ssh::SshSession>,
         scope: Option<ServerSessionScope>,
         font_size: Pixels,
         palette: cob_term_core::Palette,
@@ -327,19 +252,16 @@ impl TerminalPane {
             history,
             shortcut: shortcut_resolver(cx),
             visible: false,
-            remote_visibility: None,
             exit: None,
             connecting: true,
             connect_error: None,
             finished_unread: false,
             remote_reconnect: RemoteReconnect::default(),
             remote_connect_generation: 1,
-            remote_connect_cancel: None,
             server_control: None,
             server_session,
             server_scope: scope,
             server_not_found_fallback_used: false,
-            pending_shell,
             focus_on_ready: false,
             pending_context_menu: None,
             context_menu: None,
@@ -391,74 +313,22 @@ impl TerminalPane {
             history,
             shortcut: shortcut_resolver(cx),
             visible: false,
-            remote_visibility: None,
             exit: None,
             connecting: true,
             connect_error: None,
             finished_unread: false,
             remote_reconnect: RemoteReconnect::default(),
             remote_connect_generation: 1,
-            remote_connect_cancel: None,
             server_control: None,
             server_session,
             server_scope: scope,
             server_not_found_fallback_used: false,
-            pending_shell: None,
             focus_on_ready: false,
             pending_context_menu: None,
             context_menu: None,
             _task: cx.spawn(async move |_, _| {}),
         };
         pane.begin_server_start(Some(shared_client), cx);
-        pane
-    }
-
-    pub fn from_remote_session(
-        cx: &mut Context<Self>,
-        pane_id: String,
-        config: SshConfig,
-        start_dir: Option<String>,
-        session: cob_ssh::SshSession,
-        font_size: Pixels,
-        palette: cob_term_core::Palette,
-        line_timestamps: bool,
-    ) -> Self {
-        let history = CommandHistoryStore::load(prefs::remote_history_path(
-            &config.user,
-            &config.host,
-            config.port,
-        ));
-        let control = session.control.clone();
-        let shell_link = session.link.clone();
-        let handle = Arc::new(session.terminal);
-        handle.set_palette(palette);
-        let (visibility_tx, visibility_rx) = tokio::sync::watch::channel(false);
-        Self::spawn_remote_agent_watch(
-            handle.clone(),
-            control.clone(),
-            shell_link,
-            Some(visibility_rx),
-        );
-        let base_title = SharedString::from("ssh");
-        if let Some(dir) = start_dir.as_deref().filter(|dir| dir.starts_with('/')) {
-            handle.write_text(format!("cd -- {}\r", cob_session::posix_quote(dir)));
-        }
-        let mut pane = Self::with_session(
-            pane_id,
-            Transport::Remote {
-                config,
-                start_dir,
-                control,
-            },
-            handle,
-            history,
-            base_title,
-            font_size,
-            palette,
-            line_timestamps,
-            cx,
-        );
-        pane.remote_visibility = Some(visibility_tx);
         pane
     }
 
@@ -488,19 +358,16 @@ impl TerminalPane {
             history,
             shortcut: shortcut_resolver(cx),
             visible: false,
-            remote_visibility: None,
             exit: None,
             connecting: false,
             connect_error: None,
             finished_unread: false,
             remote_reconnect: RemoteReconnect::default(),
             remote_connect_generation: 0,
-            remote_connect_cancel: None,
             server_control: None,
             server_session: None,
             server_scope: None,
             server_not_found_fallback_used: false,
-            pending_shell: None,
             focus_on_ready: false,
             pending_context_menu: None,
             context_menu: None,
@@ -589,9 +456,9 @@ impl TerminalPane {
             }
             TerminalViewEvent::Exited(code) => {
                 let label = match &self.transport {
-                    Transport::Remote { config, .. }
-                    | Transport::PendingRemote { config, .. }
-                    | Transport::Server { config, .. } => config.label(),
+                    Transport::PendingRemote { config, .. } | Transport::Server { config, .. } => {
+                        config.label()
+                    }
                     Transport::Local { .. } => self.title().to_string(),
                 };
                 log::warn!("1.0 SSH pane {label}: terminal view exited ({code:?})");
@@ -601,9 +468,9 @@ impl TerminalPane {
             }
             TerminalViewEvent::Error => {
                 let label = match &self.transport {
-                    Transport::Remote { config, .. }
-                    | Transport::PendingRemote { config, .. }
-                    | Transport::Server { config, .. } => config.label(),
+                    Transport::PendingRemote { config, .. } | Transport::Server { config, .. } => {
+                        config.label()
+                    }
                     Transport::Local { .. } => self.title().to_string(),
                 };
                 log::warn!("1.0 SSH pane {label}: terminal view reported an error");
@@ -641,184 +508,11 @@ impl TerminalPane {
         self.finished_unread = meta.finished_unread && !acknowledged;
     }
 
-    fn start_remote(
-        pane_id: &str,
-        transport: &Transport,
-        palette: cob_term_core::Palette,
-        generation: u64,
-        cx: &mut Context<Self>,
-    ) -> (gpui_kit::Task<()>, async_channel::Sender<()>) {
-        let Transport::Remote {
-            config, control, ..
-        } = transport
-        else {
-            unreachable!("start_remote is only used by a remote pane");
-        };
-        let config = config.clone();
-        let control = control.clone();
-        let label = config.label();
-        log::info!("1.0 SSH pane {pane_id} {label}: opening shell (generation {generation})");
-        let log_pane_id = pane_id.to_string();
-        let (tx, rx) = async_channel::bounded(1);
-        let (cancel_tx, cancel_rx) = async_channel::bounded(1);
-        crate::runtime::runtime().spawn(async move {
-            let open = control.open_shell(&config);
-            tokio::pin!(open);
-            // Do not drop a half-open shell future on cancellation: the SSH
-            // channel may already exist on the pool, and the server would only
-            // learn about it through CHANNEL_CLOSE. Let the open settle briefly
-            // and close the resulting shell instead of leaking a session slot.
-            let open_result = tokio::select! {
-                _ = cancel_rx.recv() => {
-                    log::info!("1.0 SSH pane {log_pane_id} {label}: shell open cancelled");
-                    None
-                }
-                result = tokio::time::timeout(
-                    crate::remote::SSH_SHELL_OPEN_TIMEOUT,
-                    open.as_mut(),
-                ) => Some(result),
-            };
-            let result = match open_result {
-                Some(result) => result,
-                None => {
-                    match tokio::time::timeout(Duration::from_secs(5), open.as_mut()).await {
-                        Ok(Ok(session)) => {
-                            session.terminal.kill();
-                            log::info!(
-                                "1.0 SSH pane {log_pane_id} {label}: cancelled shell closed"
-                            );
-                        }
-                        Ok(Err(error)) => {
-                            log::debug!(
-                                "1.0 SSH pane {log_pane_id} {label}: cancelled shell open ended: {error:#}"
-                            );
-                        }
-                        Err(_) => {
-                            log::warn!(
-                                "1.0 SSH pane {log_pane_id} {label}: cancelled shell open did not settle within 5s"
-                            );
-                        }
-                    }
-                    return;
-                }
-            };
-            let _ = tx.send(result).await;
-        });
-        let task = cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.finish_remote(result, palette, generation, cx)
-            });
-        });
-        (task, cancel_tx)
-    }
-
-    fn finish_remote(
-        &mut self,
-        result: Result<Result<cob_ssh::SshSession, anyhow::Error>, tokio::time::error::Elapsed>,
-        palette: cob_term_core::Palette,
-        generation: u64,
-        cx: &mut Context<Self>,
-    ) {
-        let label = self.remote_label();
-        log::info!(
-            "1.0 SSH pane {} {label}: shell result arrived (generation {generation})",
-            self.pane_id
-        );
-        if self.remote_connect_generation != generation {
-            log::info!(
-                "1.0 SSH pane {} {label}: discarded stale shell result (current generation {})",
-                self.pane_id,
-                self.remote_connect_generation
-            );
-            if let Ok(Ok(session)) = result {
-                session.terminal.kill();
-            }
-            return;
-        }
-        self.remote_connect_cancel = None;
-        self.connecting = false;
-        let session = match result {
-            Ok(Ok(session)) => session,
-            Ok(Err(error)) => {
-                let error = format!("{error:#}");
-                log::warn!(
-                    "1.0 SSH pane {} {label}: reconnect failed: {error}",
-                    self.pane_id
-                );
-                self.connect_error = Some(tr_args("连接失败：{error}", &[("error", error)]).into());
-                self.focus_on_ready = false;
-                cx.notify();
-                cx.emit(PaneEvent::Changed);
-                return;
-            }
-            Err(_) => {
-                log::warn!("1.0 SSH pane {} {label}: reconnect timed out", self.pane_id);
-                self.connect_error = Some(tr("连接超时").into());
-                self.focus_on_ready = false;
-                cx.notify();
-                cx.emit(PaneEvent::Changed);
-                return;
-            }
-        };
-        self.finish_remote_session(session, palette, cx);
-    }
-
-    /// Install an already-open SFTP shell session (initial connect, retry, or
-    /// a pending pane's fallback).
-    fn finish_remote_session(
-        &mut self,
-        session: cob_ssh::SshSession,
-        palette: cob_term_core::Palette,
-        cx: &mut Context<Self>,
-    ) {
-        let label = self.remote_label();
-        let control = session.control.clone();
-        let shell_link = session.link.clone();
-        let handle = Arc::new(session.terminal);
-        handle.set_palette(palette);
-        Self::spawn_remote_agent_watch(
-            handle.clone(),
-            control,
-            shell_link,
-            self.remote_visibility
-                .as_ref()
-                .map(|sender| sender.subscribe()),
-        );
-        self.remote_connect_cancel = None;
-        self.connecting = false;
-        self.palette = palette;
-        self.session = Some(handle.clone());
-        self.base_title = SharedString::from("ssh");
-        self.connect_error = None;
-        self.exit = None;
-        self.remote_reconnect.reset();
-        if let Transport::Remote {
-            start_dir: Some(dir),
-            ..
-        } = &self.transport
-            && dir.starts_with('/')
-        {
-            handle.write_text(format!("cd -- {}\r", cob_session::posix_quote(dir)));
-        }
-        log::info!("1.0 SSH pane {} {label}: shell connected", self.pane_id);
-        self.install_view(cx);
-        cx.notify();
-        cx.emit(PaneEvent::Changed);
-        if self.focus_on_ready && self.visible {
-            cx.emit(PaneEvent::Connected);
-        } else {
-            self.focus_on_ready = false;
-        }
-    }
-
     fn remote_label(&self) -> String {
         match &self.transport {
-            Transport::Remote { config, .. }
-            | Transport::PendingRemote { config, .. }
-            | Transport::Server { config, .. } => config.label(),
+            Transport::PendingRemote { config, .. } | Transport::Server { config, .. } => {
+                config.label()
+            }
             Transport::Local { .. } => self.title().to_string(),
         }
     }
@@ -892,9 +586,6 @@ impl TerminalPane {
         else {
             return;
         };
-        if let Some(shell) = self.pending_shell.take() {
-            shell.terminal.kill();
-        }
         self.transport = Transport::Server {
             config,
             start_dir,
@@ -911,65 +602,6 @@ impl TerminalPane {
         self.connect_error = None;
         self.begin_server_start(Some(client), cx);
         cx.notify();
-    }
-
-    /// Resolve a pending pane's backend to the existing SFTP shell path.
-    /// A pane that already retained a server session resumes that session
-    /// instead of opening a new shell.
-    pub(crate) fn attach_sftp_backend(&mut self, cx: &mut Context<Self>) {
-        let Transport::PendingRemote {
-            config,
-            start_dir,
-            control,
-            home,
-        } = self.transport.clone()
-        else {
-            return;
-        };
-        let resume_record = self
-            .server_session
-            .clone()
-            .or_else(|| self.lookup_server_record());
-        if let Some(record) = resume_record {
-            if let Some(shell) = self.pending_shell.take() {
-                shell.terminal.kill();
-            }
-            self.transport = Transport::Server {
-                config,
-                start_dir,
-                control,
-                home,
-                client: None,
-            };
-            self.server_session = Some(record);
-            self.server_not_found_fallback_used = false;
-            self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
-            self.connecting = true;
-            self.connect_error = None;
-            self.begin_server_start(None, cx);
-            cx.notify();
-            return;
-        }
-        self.transport = Transport::Remote {
-            config,
-            start_dir,
-            control,
-        };
-        self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
-        self.connect_error = None;
-        if let Some(session) = self.pending_shell.take() {
-            let (visibility_tx, _) = tokio::sync::watch::channel(self.visible);
-            self.remote_visibility = Some(visibility_tx);
-            self.finish_remote_session(session, self.palette, cx);
-        } else {
-            self.connecting = true;
-            let generation = self.remote_connect_generation;
-            let (task, cancel) =
-                Self::start_remote(&self.pane_id, &self.transport, self.palette, generation, cx);
-            self._task = task;
-            self.remote_connect_cancel = Some(cancel);
-            cx.notify();
-        }
     }
 
     /// Show a backend-resolution error on a pending pane so the user can
@@ -1077,7 +709,6 @@ impl TerminalPane {
             }
             return;
         }
-        self.remote_connect_cancel = None;
         match outcome {
             Ok(started) => {
                 self.connecting = false;
@@ -1214,7 +845,6 @@ impl TerminalPane {
                         self.connecting = true;
                         self.focus_on_ready = false;
                         self.remote_reconnect.reset();
-                        self.remote_connect_cancel = None;
                         self.connect_error = None;
                         self.remote_connect_generation =
                             self.remote_connect_generation.wrapping_add(1);
@@ -1246,7 +876,6 @@ impl TerminalPane {
                 self.connecting = false;
                 self.focus_on_ready = false;
                 self.remote_reconnect.reset();
-                self.remote_connect_cancel = None;
                 self.connect_error =
                     Some(tr_args("连接失败：{error}", &[("error", message)]).into());
                 cx.notify();
@@ -1268,7 +897,6 @@ impl TerminalPane {
         self.connect_error = None;
         self.focus_on_ready = false;
         self.remote_reconnect.reset();
-        self.remote_connect_cancel = None;
         cx.notify();
         cx.emit(PaneEvent::Changed);
     }
@@ -1369,194 +997,9 @@ impl TerminalPane {
         true
     }
 
-    fn spawn_remote_agent_watch(
-        session: Arc<SessionHandle>,
-        control: SshControl,
-        shell_link: ShellLink,
-        mut visibility: Option<tokio::sync::watch::Receiver<bool>>,
-    ) {
-        let weak = Arc::downgrade(&session);
-        drop(session);
-        let registry = resolve_registry(&[], &[]);
-        crate::runtime::runtime().spawn(async move {
-            let mut anchor: Option<ShellAnchor> = None;
-            let mut announced = None;
-            let mut versions: HashMap<(String, u32, Option<String>), Option<String>> =
-                HashMap::new();
-            let mut visible = visibility.as_ref().is_none_or(|rx| *rx.borrow());
-            let mut busy = false;
-            // Run one immediate snapshot to learn the shell identity even if
-            // this pane starts hidden; later hidden/idle panes stay quiet.
-            let mut force_probe = true;
-            loop {
-                let Some(handle) = weak.upgrade() else {
-                    break;
-                };
-                if handle.meta().exit_code.is_some() || !control.is_connected().await {
-                    break;
-                }
-                drop(handle);
-                if !visible && !busy && !force_probe {
-                    match visibility.as_mut() {
-                        Some(rx) => match rx.changed().await {
-                            Ok(()) => {
-                                visible = *rx.borrow();
-                                force_probe = true;
-                                continue;
-                            }
-                            Err(_) => break,
-                        },
-                        None => {
-                            visible = true;
-                            force_probe = true;
-                            continue;
-                        }
-                    }
-                }
-                let mut observation = control
-                    .probe_processes_for_shell(
-                        &shell_link,
-                        anchor.as_ref(),
-                        &registry,
-                        Duration::from_secs(4),
-                        512 * 1024,
-                    )
-                    .await;
-                if observation.is_none() && anchor.is_some() {
-                    let fresh = control
-                        .probe_processes_for_shell(
-                            &shell_link,
-                            None,
-                            &registry,
-                            Duration::from_secs(4),
-                            512 * 1024,
-                        )
-                        .await;
-                    if let Some(fresh) = fresh {
-                        // The anchored shell disappeared (for example a nested
-                        // shell exited, or the first snapshot caught a
-                        // transient subshell). Re-learn on this connection.
-                        anchor = None;
-                        observation = Some(fresh);
-                        log::debug!(
-                            "ssh pane: anchored process probe failed; re-learning shell identity"
-                        );
-                    }
-                }
-                if let Some(observation) = observation {
-                    if let Some(identity) = observation.anchor_identity.clone() {
-                        let next = ShellAnchor::from(identity);
-                        if anchor.as_ref() != Some(&next) {
-                            log::debug!(
-                                "ssh pane: promoted shell anchor from process snapshot (pid {})",
-                                next.pid
-                            );
-                            anchor = Some(next);
-                        }
-                    }
-                    let Some(handle) = weak.upgrade() else {
-                        break;
-                    };
-                    if let Some(processes) = observation.running_processes {
-                        handle.observe_process_activity(ProcessActivity::observed(processes));
-                    }
-                    busy = observation.agent.is_some()
-                        || observation.running_processes.is_some_and(|count| count > 0);
-                    if let Some(mut found) = observation.agent {
-                        if announced.as_deref() != Some(found.agent.id.as_str()) {
-                            log::debug!(
-                                "ssh pane: agent {} attributed from remote process {} (pid {})",
-                                found.agent.id,
-                                found.name,
-                                found.pid
-                            );
-                        }
-                        announced = Some(found.agent.id.clone());
-                        let version_key =
-                            (found.agent.id.clone(), found.pid, found.started_at.clone());
-                        if let Some(Some(version)) = versions.get(&version_key) {
-                            found.agent.version = Some(version.clone());
-                        }
-                        handle.set_agent_from_process(Some(found.agent.clone()));
-                        if let std::collections::hash_map::Entry::Vacant(entry) =
-                            versions.entry(version_key)
-                        {
-                            let version = control
-                                .probe_agent_version(
-                                    &found.agent.command,
-                                    Duration::from_secs(4),
-                                    64 * 1024,
-                                )
-                                .await;
-                            entry.insert(version.clone());
-                            if version.is_some()
-                                && let Some(handle) = weak.upgrade()
-                            {
-                                found.agent.version = version;
-                                handle.set_agent_from_process(Some(found.agent));
-                            }
-                        }
-                    } else {
-                        announced = None;
-                        handle.set_agent_from_process(None);
-                    }
-                    if let Some(shell) = observation.shell_identity.as_ref() {
-                        if !shell.name.is_empty() {
-                            handle.report_shell_name(shell.name.clone());
-                        }
-                        // Current-directory probes only matter while the pane
-                        // is on screen; hidden panes refresh on next activation.
-                        if visible
-                            && let Some(cwd) = control
-                                .shell_cwd_for_pid(shell, Duration::from_secs(4), 4096)
-                                .await
-                        {
-                            handle.report_cwd(PathBuf::from(cwd));
-                        }
-                    }
-                }
-                force_probe = false;
-                // Keep the 2-second cadence whenever the pane is visible or
-                // has a live agent/foreground process, so hidden agents notify
-                // promptly. Idle hidden panes stop probing until shown again.
-                let interval = if visible || busy {
-                    Some(Duration::from_secs(2))
-                } else {
-                    None
-                };
-                match (visibility.as_mut(), interval) {
-                    (Some(rx), Some(interval)) => {
-                        tokio::select! {
-                            _ = tokio::time::sleep(interval) => {}
-                            changed = rx.changed() => {
-                                if changed.is_err() {
-                                    break;
-                                }
-                                visible = *rx.borrow();
-                                force_probe = true;
-                            }
-                        }
-                    }
-                    (None, Some(interval)) => {
-                        tokio::time::sleep(interval).await;
-                    }
-                    (Some(_), None) => {
-                        // The next iteration blocks on `visibility.changed()`.
-                    }
-                    (None, None) => {
-                        visible = true;
-                        force_probe = true;
-                    }
-                }
-            }
-        });
-    }
-
     pub fn title(&self) -> SharedString {
         let remote_shell = match (&self.transport, &self.session) {
-            (Transport::Remote { .. } | Transport::Server { .. }, Some(session)) => {
-                session.shell_name()
-            }
+            (Transport::Server { .. }, Some(session)) => session.shell_name(),
             _ => None,
         };
         match remote_shell {
@@ -1608,9 +1051,6 @@ impl TerminalPane {
     pub fn kill(&mut self, cx: &mut Context<Self>) {
         log::info!("1.0 SSH pane {}: kill", self.pane_id);
         self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
-        if let Some(cancel) = self.remote_connect_cancel.take() {
-            let _ = cancel.try_send(());
-        }
         // Capture the latest resume state before dropping the handle; a
         // projection handle's Kill only detaches the remote session.
         self.capture_server_session_state();
@@ -1618,12 +1058,10 @@ impl TerminalPane {
             session.kill();
         }
         self.server_control = None;
-        self.pending_shell = None;
         self.view = None;
         self._view_subscription = None;
         // Dropping the visibility sender wakes a hidden remote watcher out of
         // `changed()` immediately instead of leaving its task alive.
-        self.remote_visibility = None;
         self.context_menu = None;
         self.pending_context_menu = None;
         self.connecting = false;
@@ -1685,9 +1123,6 @@ impl TerminalPane {
         }
         log::info!("1.0 SSH pane {}: visible={visible}", self.pane_id);
         self.visible = visible;
-        if let Some(visibility) = &self.remote_visibility {
-            visibility.send_replace(visible);
-        }
         if let Some(session) = &self.session {
             session.set_visible(visible);
             if visible {
@@ -1741,9 +1176,9 @@ impl TerminalPane {
     pub fn cwd_display(&self) -> String {
         match &self.transport {
             Transport::Local { cwd } => cwd.display().to_string(),
-            Transport::Remote { start_dir, .. }
-            | Transport::PendingRemote { start_dir, .. }
-            | Transport::Server { start_dir, .. } => start_dir.clone().unwrap_or_default(),
+            Transport::PendingRemote { start_dir, .. } | Transport::Server { start_dir, .. } => {
+                start_dir.clone().unwrap_or_default()
+            }
         }
     }
 
@@ -1753,25 +1188,21 @@ impl TerminalPane {
             .and_then(|session| session.current_dir())
             .or_else(|| match &self.transport {
                 Transport::Local { cwd } => Some(cwd.clone()),
-                Transport::Remote { .. }
-                | Transport::PendingRemote { .. }
-                | Transport::Server { .. } => None,
+                Transport::PendingRemote { .. } | Transport::Server { .. } => None,
             })
     }
 
     pub fn is_remote(&self) -> bool {
         matches!(
             self.transport,
-            Transport::Remote { .. } | Transport::PendingRemote { .. } | Transport::Server { .. }
+            Transport::PendingRemote { .. } | Transport::Server { .. }
         )
     }
 
     /// `(user, host, port)` of the remote transport, `None` for a local pane.
     pub fn remote_endpoint(&self) -> Option<(&str, &str, u16)> {
         match &self.transport {
-            Transport::Remote { config, .. }
-            | Transport::PendingRemote { config, .. }
-            | Transport::Server { config, .. } => {
+            Transport::PendingRemote { config, .. } | Transport::Server { config, .. } => {
                 Some((config.user.as_str(), config.host.as_str(), config.port))
             }
             Transport::Local { .. } => None,
@@ -1827,11 +1258,6 @@ impl TerminalPane {
     }
 
     #[cfg(test)]
-    pub fn is_connecting(&self) -> bool {
-        self.connecting
-    }
-
-    #[cfg(test)]
     pub fn connect_error_message(&self) -> Option<&str> {
         self.connect_error.as_deref()
     }
@@ -1882,9 +1308,6 @@ impl TerminalPane {
     }
 
     fn restart(&mut self, cx: &mut Context<Self>) {
-        if let Some(cancel) = self.remote_connect_cancel.take() {
-            let _ = cancel.try_send(());
-        }
         // Preserve the latest resume state before dropping the old control.
         // A retry attaches the same server session on a fresh client instead
         // of creating a replacement session.
@@ -1920,38 +1343,12 @@ impl TerminalPane {
                 self.connecting = true;
                 self.focus_on_ready = true;
                 self.connect_error = None;
-                self.remote_connect_cancel = None;
                 self._task = cx.spawn(async move |_, _| {});
                 if control.is_connected_now() {
                     cx.emit(PaneEvent::BackendRetryRequested);
                 } else {
                     cx.emit(PaneEvent::ReconnectRequested);
                 }
-            }
-            Transport::Remote { control, .. } if !control.is_connected_now() => {
-                // Retrying against the same dead control can never succeed;
-                // ask the window to run the host reconnect path instead.
-                self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
-                self.connecting = true;
-                self.focus_on_ready = true;
-                self.connect_error = None;
-                self.remote_connect_cancel = None;
-                self._task = cx.spawn(async move |_, _| {});
-                cx.emit(PaneEvent::ReconnectRequested);
-            }
-            Transport::Remote { .. } => {
-                self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
-                self.connecting = true;
-                self.focus_on_ready = true;
-                let (task, cancel) = Self::start_remote(
-                    &self.pane_id,
-                    &self.transport,
-                    self.palette,
-                    self.remote_connect_generation,
-                    cx,
-                );
-                self._task = task;
-                self.remote_connect_cancel = Some(cancel);
             }
             Transport::Server {
                 control, client, ..
@@ -1963,7 +1360,6 @@ impl TerminalPane {
                 if !control.is_connected_now() {
                     // The pooled SSH control is down; only the host reconnect
                     // path can provide a new control/client.
-                    self.remote_connect_cancel = None;
                     self._task = cx.spawn(async move |_, _| {});
                     cx.emit(PaneEvent::ReconnectRequested);
                 } else {
@@ -2311,207 +1707,6 @@ mod tests {
         ));
     }
 
-    #[gpui_kit::test]
-    fn dead_control_retry_requests_host_reconnect_and_cancel_returns_to_retry(
-        cx: &mut TestAppContext,
-    ) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::prefs::install(cx);
-        });
-        cx.executor().allow_parking();
-        let (mut server, initial) = crate::runtime::runtime().block_on(async {
-            let server = cob_ssh::test_support::TestSshServer::start()
-                .await
-                .expect("test server");
-            let session = server.connect().await.expect("initial shell");
-            (server, session)
-        });
-        let control = initial.control.clone();
-        let pane_control = control.clone();
-        let config = server.config.clone();
-        initial.terminal.kill();
-        // Keep the transport alive but leave the new shell request pending so
-        // the pane remains in its connecting state.
-        server.hang_shells.store(true, Ordering::SeqCst);
-        let slot = Rc::new(RefCell::new(None));
-        let slot_for_view = slot.clone();
-        // `add_window` does not park GPUI's executor, so the shell result
-        // stays pending until this test deliberately pumps it.
-        let window = cx.add_window(move |window, cx| {
-            let pane = cx.new(|cx| {
-                TerminalPane::new_remote(
-                    cx,
-                    "p1".to_string(),
-                    config.clone(),
-                    pane_control.clone(),
-                    None,
-                    px(14.0),
-                    cob_term_core::Palette::default(),
-                    false,
-                )
-            });
-            *slot_for_view.borrow_mut() = Some(pane.clone());
-            gpui_kit::base::Root::new(pane, window, cx)
-        });
-        let pane = slot.borrow_mut().take().expect("pane entity");
-        let mut cx = gpui_kit::VisualTestContext::from_window(*window, cx);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        // `open_shell` returns after sending the shell request, not after the
-        // server answers. Do not park the GPUI executor here, so the connect
-        // result stays pending and the pane remains in its connecting state.
-        while server.shell_requests.load(Ordering::SeqCst) < 2
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(
-            server.shell_requests.load(Ordering::SeqCst),
-            2,
-            "the new shell request must stay pending on the hung server"
-        );
-        pane.update(&mut cx, |pane, cx| {
-            assert!(pane.connecting);
-            pane.reconnect_aborted(Some("连接失败".into()), cx);
-            assert!(
-                !pane.connecting,
-                "cancel/failure must restore the retry state"
-            );
-            assert_eq!(pane.connect_error.as_deref(), Some("连接失败"));
-        });
-        cx.update(|window, cx| {
-            pane.update(cx, |pane, cx| {
-                pane.grab_focus(window, cx);
-                assert!(
-                    !pane.take_connect_focus(window, cx),
-                    "an error placeholder must not arm connect focus"
-                );
-            });
-        });
-
-        // With the pool closed, retry must request a host reconnect rather
-        // than opening another shell on the dead control.
-        let requests_before = server.shell_requests.load(Ordering::SeqCst);
-        crate::runtime::runtime().block_on(control.shutdown());
-        pane.update(&mut cx, |pane, cx| {
-            pane.restart(cx);
-            assert!(pane.connecting);
-            assert!(pane.session.is_none());
-        });
-        std::thread::sleep(Duration::from_millis(100));
-        cx.run_until_parked();
-        assert_eq!(
-            server.shell_requests.load(Ordering::SeqCst),
-            requests_before,
-            "retry against a dead control must not open a shell on it"
-        );
-        pane.update(&mut cx, |pane, cx| {
-            pane.reconnect_aborted(None, cx);
-            assert!(!pane.connecting);
-        });
-        server.disconnect_all();
-    }
-
-    #[gpui_kit::test]
-    fn enter_reconnect_accepts_lost_focus_after_the_old_view_is_dropped(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::prefs::install(cx);
-        });
-        cx.executor().allow_parking();
-        let (mut server, initial) = crate::runtime::runtime().block_on(async {
-            let server = cob_ssh::test_support::TestSshServer::start()
-                .await
-                .expect("test server");
-            let session = server.connect().await.expect("initial shell");
-            (server, session)
-        });
-        let control = initial.control.clone();
-        let config = server.config.clone();
-        initial.terminal.kill();
-        let slot = Rc::new(RefCell::new(None));
-        let slot_for_view = slot.clone();
-        let (_, cx) = cx.add_window_view(move |window, cx| {
-            let pane = cx.new(|cx| {
-                TerminalPane::new_remote(
-                    cx,
-                    "p1".to_string(),
-                    config.clone(),
-                    control.clone(),
-                    None,
-                    px(14.0),
-                    cob_term_core::Palette::default(),
-                    false,
-                )
-            });
-            *slot_for_view.borrow_mut() = Some(pane.clone());
-            gpui_kit::base::Root::new(pane, window, cx)
-        });
-        let pane = slot.borrow_mut().take().expect("pane entity");
-        let wait_connected = |cx: &mut gpui_kit::VisualTestContext| -> bool {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            loop {
-                cx.run_until_parked();
-                let connected = cx.update(|_window, cx| {
-                    pane.update(cx, |pane, _| pane.session.is_some() && !pane.connecting)
-                });
-                if connected || std::time::Instant::now() >= deadline {
-                    return connected;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        };
-        assert!(wait_connected(cx), "the remote shell did not connect");
-        cx.update(|window, cx| {
-            pane.update(cx, |pane, cx| {
-                pane.set_visible(true, cx);
-                pane.grab_focus(window, cx);
-                let focus = pane.focus_handle(cx);
-                assert_eq!(window.focused(cx), Some(focus));
-                assert!(
-                    !pane.focus_on_ready,
-                    "a connected terminal does not arm connect focus"
-                );
-                pane.exit = Some(Some(0));
-            });
-        });
-        // `set_visible(true)` schedules a short frame refresh that keeps a
-        // clone of the current terminal view alive. Advance the test clock
-        // past it so the reconnect really drops the old view and clears its
-        // focus handle.
-        cx.executor().advance_clock(Duration::from_millis(60));
-        cx.run_until_parked();
-
-        // First Enter arms the confirm prompt; the second restarts the pane
-        // and destroys the old terminal view.
-        cx.update(|_window, cx| {
-            pane.update(cx, |pane, cx| pane.handle_remote_reconnect_enter(cx));
-        });
-        std::thread::sleep(Duration::from_millis(35));
-        cx.update(|_window, cx| {
-            pane.update(cx, |pane, cx| pane.handle_remote_reconnect_enter(cx));
-        });
-        assert!(wait_connected(cx), "the reconnected shell did not connect");
-        cx.update(|window, cx| {
-            pane.update(cx, |pane, cx| {
-                assert_eq!(
-                    window.focused(cx),
-                    None,
-                    "dropping the old view must clear its focus handle"
-                );
-                assert!(pane.focus_on_ready);
-                assert!(
-                    pane.take_connect_focus(window, cx),
-                    "losing the old focus handle must still hand focus to the new view"
-                );
-                pane.grab_focus(window, cx);
-                let focus = pane.focus_handle(cx);
-                assert_eq!(window.focused(cx), Some(focus));
-            });
-        });
-        server.disconnect_all();
-    }
-
     fn init_gpui(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -2529,22 +1724,13 @@ mod tests {
             let server = cob_ssh::test_support::TestSshServer::start()
                 .await
                 .expect("test SSH server");
-            let session = server.connect().await.expect("initial shell");
+            let session = cob_ssh::connect_control(server.config.clone())
+                .await
+                .unwrap();
             (server, session)
         });
         let config = server.config.clone();
         let control = session.control.clone();
-        // Wait for the initial shell request to be counted so tests that
-        // compare shell counts start from a settled baseline.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while server.shell_requests.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            server.shell_requests.load(Ordering::SeqCst) > 0,
-            "test SSH server did not accept the initial shell request"
-        );
-        session.terminal.kill();
         (server, config, control)
     }
 
@@ -3352,7 +2538,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn pending_remote_pane_falls_back_to_sftp_shell(cx: &mut TestAppContext) {
+    fn failed_backend_keeps_pending_pane_without_opening_shell(cx: &mut TestAppContext) {
         init_gpui(cx);
         let (mut ssh_server, config, control) = remote_config_and_control();
         let before = ssh_server.shell_requests.load(Ordering::SeqCst);
@@ -3361,7 +2547,7 @@ mod tests {
             registry,
             key: ServerSessionKey {
                 workspace_id: "ws-1".into(),
-                pane_id: "p-sftp".into(),
+                pane_id: "p-pending".into(),
             },
         };
         let config_for_pane = config.clone();
@@ -3369,12 +2555,11 @@ mod tests {
         let (pane, cx) = add_pane(cx, move |cx| {
             TerminalPane::new_remote_pending(
                 cx,
-                "p-sftp".into(),
+                "p-pending".into(),
                 config_for_pane,
                 control_for_pane,
                 None,
                 "/srv/work".into(),
-                None,
                 Some(scope),
                 px(14.0),
                 Palette::default(),
@@ -3395,22 +2580,10 @@ mod tests {
         );
 
         cx.update(|_window, cx| {
-            pane.update(cx, |pane, cx| pane.attach_sftp_backend(cx));
+            pane.update(cx, |pane, cx| pane.backend_failed("unavailable".into(), cx));
+            assert_eq!(pane.read(cx).connect_error_message(), Some("unavailable"));
         });
-        wait_for_pane(cx, &pane, "sftp shell connected", |pane| {
-            pane.is_connected() && pane.view.is_some()
-        });
-        assert_eq!(ssh_server.shell_requests.load(Ordering::SeqCst), before + 1);
-        cx.update(|_window, cx| {
-            let pane = pane.read(cx);
-            assert!(matches!(pane.transport, Transport::Remote { .. }));
-            assert!(pane.server_session.is_none());
-            assert_eq!(
-                pane.view.as_ref().expect("view").read(cx).resize_policy(),
-                ResizePolicy::Auto,
-                "SFTP shells keep automatic pane resizing"
-            );
-        });
+        assert_eq!(ssh_server.shell_requests.load(Ordering::SeqCst), before);
         cx.update(|_window, cx| {
             pane.update(cx, |pane, cx| pane.kill(cx));
         });

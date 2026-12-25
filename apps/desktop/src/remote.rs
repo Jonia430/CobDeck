@@ -12,16 +12,12 @@ use std::time::Duration;
 
 use crate::i18n::tr;
 use cob_secret::SecretString;
-use cob_ssh::{SshAuth, SshConfig, SshControl, SshSession};
+use cob_ssh::{SshAuth, SshConfig, SshConnection, SshControl};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// How long the form waits for a TCP/SSH handshake before reporting a
 /// timeout. Authentication and channel setup are bounded inside `cob-ssh`.
 pub(crate) const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// A restored remote window can establish several pooled transports and many
-/// terminal channels. This is deliberately separate from the first transport's
-/// login timeout.
-pub(crate) const SSH_SHELL_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// Initial grid until the first frame measures the pane. SSH needs a PTY size
 /// at connect time; the measured grid replaces it immediately.
 pub(crate) const DEFAULT_COLS: u16 = 120;
@@ -88,10 +84,10 @@ impl SshFormData {
 /// A live connection plus everything the remote window needs to open more
 /// tabs on the same host.
 pub(crate) struct RemoteStart {
-    pub(crate) session: SshSession,
+    pub(crate) session: SshConnection,
     /// Resolved config (aliases expanded) used for every later tab.
     pub(crate) config: SshConfig,
-    /// The login directory the shell reported.
+    pub(crate) client: Option<std::sync::Arc<cob_server_client::Client>>,
     pub(crate) home: String,
 }
 
@@ -136,51 +132,65 @@ fn expand_home(path: &std::path::Path) -> PathBuf {
 }
 
 /// Connect, then read the login directory before opening the window.
-pub(crate) async fn connect(config: SshConfig) -> Result<RemoteStart, String> {
+pub(crate) async fn connect(
+    config: SshConfig,
+    #[cfg(test)] fixture_home: Option<String>,
+) -> Result<RemoteStart, String> {
     let session = {
         let _slot = acquire_ssh_handshake_slot(&config).await;
         tokio::time::timeout(
             SSH_CONNECT_TIMEOUT,
-            cob_ssh::connect_session(config.clone()),
+            cob_ssh::connect_control(config.clone()),
         )
         .await
         .map_err(|_| tr("SSH 连接超时").to_string())?
         .map_err(|error| format!("{error:#}"))?
     };
-    let control = session.control.clone();
-    let pwd = tokio::time::timeout(
-        Duration::from_secs(6),
-        control.exec("pwd", Duration::from_secs(6), 4096),
-    )
-    .await;
-    let pwd = match pwd {
-        Ok(Ok(output)) => output.stdout_text().trim().to_string(),
-        Ok(Err(error)) => return Err(format!("{error:#}")),
-        Err(_) => return Err(tr("读取远程目录超时").to_string()),
-    };
-    if !pwd.starts_with('/') {
-        return Err(tr("远程 pwd 没有返回绝对路径").to_string());
+    #[cfg(test)]
+    if let Some(home) = fixture_home {
+        return Ok(RemoteStart {
+            session,
+            config,
+            home,
+            client: None,
+        });
+    }
+    // Deployment needs an absolute directory before host.info is available.
+    let bootstrap = tokio::time::timeout(Duration::from_secs(6), async {
+        Ok::<_, anyhow::Error>(session.control.sftp().await?.canonicalize(".").await?)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    let client = crate::remote_server::connect_server_client(&session.control, &bootstrap)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let home = client
+        .host_info()
+        .await
+        .map_err(|error| error.to_string())?
+        .home;
+    if !home.starts_with('/') || home.contains('\0') {
+        return Err(format!("Invalid host.info home: {home:?}"));
     }
     Ok(RemoteStart {
+        client: Some(client),
         session,
         config,
-        home: pwd,
+        home,
     })
 }
 
-/// A remote window's identity and transport pool. Workspaces, file operations
-/// and terminal panes share authenticated SSH transports; each pane owns only
-/// its shell channel. An additional transport is added only when the existing
-/// ones have no shell capacity, so saved multi-workspace layouts are not capped
-/// by one server `MaxSessions`.
+/// Remote workspaces and panes share one authenticated Server client.
 #[derive(Clone)]
 pub(crate) struct RemoteWindow {
     pub(crate) user: String,
     pub(crate) host: String,
     pub(crate) port: u16,
-    /// Login directory reported by `pwd`.
+    /// Absent only in transport-only tests.
+    pub(crate) client: Option<std::sync::Arc<cob_server_client::Client>>,
     pub(crate) home: String,
-    /// Resolved connection config used for every new shell.
+    /// Resolved connection config used for reconnects.
     pub(crate) config: SshConfig,
     pub(crate) control: SshControl,
 }

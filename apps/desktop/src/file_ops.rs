@@ -2,7 +2,7 @@
 //! stack and the name/path validation every prompt shares.
 //!
 //! The panel and the shell only move these values around; the filesystem work
-//! stays in `crate::backend`, which dispatches to `cob-fs` locally and SFTP
+//! stays in `crate::backend`, which dispatches to `cob-fs` locally and Server RPC
 //! remotely. Keeping the decisions here makes them testable without a window.
 
 use gpui_kit::component::ActiveTheme as _;
@@ -15,7 +15,7 @@ use cob_agent::ShellKind;
 /// Files copied or cut in the FILES panel.
 ///
 /// The clipboard belongs to one backend: a local path copied in a local
-/// workspace must never be pasted into an SFTP workspace, where the same
+/// workspace must never be pasted into a remote workspace, where the same
 /// string would address a server file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileClipboard {

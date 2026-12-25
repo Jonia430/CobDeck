@@ -94,7 +94,6 @@ cob-git = { path = "crates/cob-git" }
 cob-gitcmd = { path = "crates/cob-gitcmd" }
 cob-history = { path = "crates/cob-history" }
 cob-search = { path = "crates/cob-search" }
-cob-remote = { path = "crates/cob-remote" }
 cob-secret = { path = "crates/cob-secret" }
 cob-connections = { path = "crates/cob-connections" }
 cob-server-protocol = { path = "crates/cob-server-protocol" }

@@ -2432,17 +2432,34 @@ pub async fn connect(config: SshConfig) -> anyhow::Result<SessionHandle> {
 
 /// Connect and return both the terminal and the shared control channel.
 pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
-    let remote_ip = resolve_remote_ip(&config.host, config.port).await;
-    let (session, warning) = connect_transport(&config).await?;
-    let control = SshControl::new(config.clone(), session);
-    // The shell starts exactly where sshd starts it (the login directory).
-    // Nothing is written to the PTY before the user types: no `cd`, no
-    // startup command, no output parsing.
+    let SshConnection {
+        control,
+        remote_ip,
+        warning,
+    } = connect_control(config.clone()).await?;
     let mut shell = control
         .open_shell_with_remote_ip(&config, remote_ip)
         .await?;
     shell.warning = warning;
     Ok(shell)
+}
+
+pub struct SshConnection {
+    pub control: SshControl,
+    pub remote_ip: Option<String>,
+    pub warning: Option<String>,
+}
+
+/// Authenticate without requesting a PTY or starting a shell.
+pub async fn connect_control(config: SshConfig) -> anyhow::Result<SshConnection> {
+    let remote_ip = resolve_remote_ip(&config.host, config.port).await;
+    let (session, warning) = connect_transport(&config).await?;
+    let control = SshControl::new(config.clone(), session);
+    Ok(SshConnection {
+        control,
+        remote_ip,
+        warning,
+    })
 }
 
 /// Open and authenticate one transport. The first transport is used by

@@ -256,7 +256,7 @@ pub struct EditorPane {
     /// Prefetched local temp files for relative images in a remote Markdown
     /// document, keyed by the URL exactly as written in the source.
     remote_markdown_images: HashMap<String, PathBuf>,
-    /// Remote image URLs currently being fetched, to avoid duplicate SFTP
+    /// Remote image URLs currently being fetched, to avoid duplicate Server RPC
     /// requests when preview is toggled while the open-time prefetch runs.
     remote_markdown_fetching: HashSet<String>,
     /// Invalidates an in-flight prefetch after reload or rename.

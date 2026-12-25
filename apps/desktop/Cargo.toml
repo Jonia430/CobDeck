@@ -47,7 +47,6 @@ cob-config.workspace = true
 cob-history.workspace = true
 cob-secret.workspace = true
 cob-connections.workspace = true
-cob-remote.workspace = true
 cob-search.workspace = true
 cob-gitcmd.workspace = true
 cob-layout.workspace = true

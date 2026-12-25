@@ -1,11 +1,4 @@
-//! One workspace file backend: the local `cob-fs` reader or the SFTP
-//! `cob-remote` reader.
-//!
-//! `LocalFs` is synchronous and `RemoteFs` runs on the Tokio runtime, so a
-//! caller receives an [`FsReply`]: a finished local result or a channel that
-//! delivers the remote one later. This keeps one copy of the file logic in the
-//! shell instead of a local and a remote branch at every call site.
-//!
+//! Local and Server workspace file operations.
 //! Remote reads/writes always run off the UI thread. A local directory
 //! listing also runs on the blocking pool; a local file read stays
 //! synchronous because opening a file is short, while a local save is only
@@ -20,20 +13,11 @@ use cob_fs::{
     Cancellation, DeleteOutcome, Entry, EntryKind, FileContent, FindHit, FsError, LineEnding,
     Listing, LocalFs, TextEncoding, WriteResult,
 };
-use cob_remote::{RemoteEntry, RemoteFs, RemoteFsError, RemoteKind, RemoteListing, RemoteStat};
 use cob_search::SearchOptions;
-use cob_search::ignore_rules::IgnoreRules;
-use cob_search::plan::{
-    IGNORE_FILE_LIMIT, MARKER, ParseCaps, RemoteSearchOutput, RemoteStageStatus, SIGPIPE_EXIT,
-    SearchMode, SearchPlan, parse_grep_lines, split_remote_status,
-};
-use cob_server_bootstrap::ServerTarget;
-use cob_server_client::ClientIdentity;
-use cob_ssh::SshControl;
+use cob_server_client::Client;
 
-use crate::i18n::tr;
 use crate::runtime;
-use crate::search_model::{ContentFileRow, group_remote_hits};
+use crate::search_model::ContentFileRow;
 use crate::server_backend::ServerFs;
 
 /// Remote content hits plus the walk caps the local backend also reports.
@@ -82,7 +66,6 @@ impl<T> FsReply<T> {
 #[derive(Clone)]
 pub(crate) enum Backend {
     Local(LocalFs),
-    Remote(RemoteFs),
     Server(ServerFs),
 }
 
@@ -127,47 +110,17 @@ impl Backend {
         Ok((backend, backend_path, content))
     }
 
-    /// Resolve a remote workspace root over SFTP. Fails when the root is not
-    /// an absolute directory on the server.
-    pub(crate) async fn connect_remote(control: SshControl, root: String) -> anyhow::Result<Self> {
-        RemoteFs::connect(control, root).await.map(Self::Remote)
-    }
-
-    /// Bootstrap, launch and handshake `cobdeck-server` over SSH, then open
-    /// `root` as a server workspace. Mirrors [`Self::connect_remote`] but
-    /// delegates filesystem RPCs to the server instead of SFTP.
-    pub(crate) async fn connect_server(
-        control: SshControl,
-        root: String,
-        home: String,
-        version: String,
-        server_binary: &[u8],
-        expected_target: Option<ServerTarget>,
-    ) -> anyhow::Result<Self> {
-        let (fs, _install) = ServerFs::open_via_ssh(
-            &control,
-            &root,
-            &home,
-            &version,
-            server_binary,
-            expected_target,
-            ClientIdentity::default(),
-        )
-        .await?;
-        Ok(Self::Server(fs))
-    }
-
     /// Check whether an absolute remote path names a readable file. This runs
     /// on the SSH runtime so the command palette can probe a path outside the
     /// active workspace without blocking the render thread.
-    pub(crate) async fn remote_absolute_file_exists(control: SshControl, absolute: &str) -> bool {
+    pub(crate) async fn remote_absolute_file_exists(client: Arc<Client>, absolute: &str) -> bool {
         let Ok((parent, name)) = split_remote_absolute(absolute) else {
             return false;
         };
-        let Ok(fs) = RemoteFs::connect(control, parent).await else {
+        let Ok(fs) = ServerFs::open(client, &parent).await else {
             return false;
         };
-        matches!(fs.stat(&name).await, Ok(stat) if stat.kind == RemoteKind::File)
+        matches!(fs.stat(&name).resolve().await, Ok(entry) if entry.kind == EntryKind::File)
     }
 
     /// Open one explicit remote file outside the active workspace. The
@@ -175,44 +128,28 @@ impl Backend {
     /// [`Self::external_local_file`], so reload and save keep the usual
     /// containment checks.
     pub(crate) async fn external_remote_file(
-        control: SshControl,
+        client: Arc<Client>,
         absolute: &str,
     ) -> Result<(Self, String, FileContent), FsError> {
         let (parent, name) = split_remote_absolute(absolute)?;
-        let fs = RemoteFs::connect(control, parent)
-            .await
-            .map_err(|error| FsError::Io(format!("{error:#}")))?;
+        let fs = ServerFs::open(client, &parent).await?;
         let root = fs.root().to_string();
-        let file = fs.read_file(&name).await.map_err(map_remote_error)?;
-        let mut content = content_from_remote(&root, file);
+        let mut content = fs.read_file(&name).resolve().await?;
         let canonical = remote_abs_path(&root, &name);
         content.path = canonical.clone();
         content.abs_path = PathBuf::from(canonical);
         content.root = None;
-        Ok((Self::Remote(fs), name, content))
+        Ok((Self::Server(fs), name, content))
     }
 
     pub(crate) fn is_remote(&self) -> bool {
-        matches!(self, Self::Remote(_) | Self::Server(_))
-    }
-
-    /// The SFTP filesystem when this backend drives one. Callers that need
-    /// SFTP (raw `SshControl`, remote exec) must branch on [`Self::is_remote`]
-    /// and check [`Self::server`] separately: a `Server` backend reaches the
-    /// host through server RPCs and has no `RemoteFs`. Callers that need
-    /// containment must branch on [`Self::is_remote`] first: a remote root is
-    /// not a local path.
-    pub(crate) fn remote(&self) -> Option<&RemoteFs> {
-        match self {
-            Self::Local(_) | Self::Server(_) => None,
-            Self::Remote(fs) => Some(fs),
-        }
+        matches!(self, Self::Server(_))
     }
 
     /// The `cobdeck-server` filesystem when this backend drives one.
     pub(crate) fn server(&self) -> Option<&ServerFs> {
         match self {
-            Self::Local(_) | Self::Remote(_) => None,
+            Self::Local(_) => None,
             Self::Server(fs) => Some(fs),
         }
     }
@@ -227,16 +164,6 @@ impl Backend {
                 let path = path.to_string();
                 blocking(move || fs.list(&path, show_hidden))
             }
-            Self::Remote(fs) => {
-                let fs = fs.clone();
-                let path = path.to_string();
-                pending(async move {
-                    fs.list(&path, show_hidden)
-                        .await
-                        .map(|listing| listing_from_remote(fs.root(), listing))
-                        .map_err(map_remote_error)
-                })
-            }
             Self::Server(fs) => fs.list(path, show_hidden),
         }
     }
@@ -244,16 +171,6 @@ impl Backend {
     pub(crate) fn read_file(&self, path: &str) -> FsReply<FileContent> {
         match self {
             Self::Local(fs) => FsReply::Ready(fs.read_file(path)),
-            Self::Remote(fs) => {
-                let fs = fs.clone();
-                let path = path.to_string();
-                pending(async move {
-                    fs.read_file(&path)
-                        .await
-                        .map(|file| content_from_remote(fs.root(), file))
-                        .map_err(map_remote_error)
-                })
-            }
             Self::Server(fs) => fs.read_file(path),
         }
     }
@@ -265,19 +182,6 @@ impl Backend {
             Self::Local(_) => FsReply::Ready(Err(FsError::Unsupported(
                 "local images are read from their absolute path".to_string(),
             ))),
-            Self::Remote(fs) => {
-                let fs = fs.clone();
-                let path = path.to_string();
-                pending(async move {
-                    fs.read_file(&path)
-                        .await
-                        .map(|file| RemoteImage {
-                            bytes: file.bytes,
-                            etag: file.etag,
-                        })
-                        .map_err(map_remote_error)
-                })
-            }
             Self::Server(fs) => {
                 let fs = fs.clone();
                 let path = path.to_string();
@@ -312,25 +216,6 @@ impl Backend {
                 expected_etag,
                 force,
             )),
-            Self::Remote(fs) => {
-                let fs = fs.clone();
-                let path = path.to_string();
-                let text = text.to_string();
-                let expected = expected_etag.map(str::to_string);
-                pending(async move {
-                    fs.write_file_encoded(&path, &text, encoding, eol, expected.as_deref(), force)
-                        .await
-                        .map(|etag| WriteResult {
-                            etag,
-                            // SFTP does not return a modified time; the editor
-                            // keeps the size it sent and refreshes on reload.
-                            mtime: 0,
-                            size: text.len() as u64,
-                            line_count: text.lines().count().max(1),
-                        })
-                        .map_err(map_remote_error)
-                })
-            }
             Self::Server(fs) => {
                 fs.write_file_encoded(path, text, encoding, eol, expected_etag, force)
             }
@@ -340,16 +225,6 @@ impl Backend {
     pub(crate) fn stat(&self, path: &str) -> FsReply<Entry> {
         match self {
             Self::Local(fs) => FsReply::Ready(fs.stat(path)),
-            Self::Remote(fs) => {
-                let fs = fs.clone();
-                let path = path.to_string();
-                pending(async move {
-                    fs.stat(&path)
-                        .await
-                        .map(|stat| entry_from_remote_stat(fs.root(), stat))
-                        .map_err(map_remote_error)
-                })
-            }
             Self::Server(fs) => fs.stat(path),
         }
     }
@@ -364,11 +239,6 @@ impl Backend {
                 Err(FsError::NotFound(_)) => Ok(false),
                 Err(error) => Err(error),
             }),
-            Self::Remote(fs) => {
-                let fs = fs.clone();
-                let path = path.to_string();
-                pending(async move { fs.exists(&path).await.map_err(map_remote_error) })
-            }
             Self::Server(fs) => fs.exists(path),
         }
     }
@@ -397,93 +267,6 @@ impl Backend {
                         .map_err(|error| FsError::Io(error.to_string())),
                 )
             }
-            Self::Remote(fs) => {
-                let remote = fs.clone();
-                let query = query.to_string();
-                let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-                pending(async move {
-                    cob_search::validate_remote_query(&query, &options)
-                        .map_err(|error| FsError::Io(error.to_string()))?;
-                    let mut options = options;
-                    options.timeout_ms = timeout_ms;
-                    let limit = options.limit.clamp(1, 200);
-                    let plan = SearchPlan::new(options, SearchMode::Names { limit });
-                    let rules = if plan.options().use_gitignore {
-                        match load_remote_ignore_rules(&remote, &plan, timeout, cancel.as_ref())
-                            .await?
-                        {
-                            Some(rules) => rules,
-                            None => return Ok(NameSearchResult::default()),
-                        }
-                    } else {
-                        IgnoreRules::new()
-                    };
-                    let plan = plan.with_extra_exclude_dirs(rules.dir_exclude_names());
-                    let command =
-                        plan.remote_command(remote.root(), &query, cob_session::posix_quote);
-                    let output = remote
-                        .control()
-                        .exec_cancellable(&command, timeout, 1024 * 1024, cancel_probe(cancel))
-                        .await
-                        .map_err(|error| FsError::Io(format!("{error:#}")))?;
-                    if output.cancelled {
-                        return Ok(NameSearchResult::default());
-                    }
-                    if output.rejected {
-                        return Err(FsError::Io(tr("SSH 服务端拒绝了远程搜索请求")));
-                    }
-                    let (stderr, statuses) = split_remote_status(&output.stderr_text());
-                    let name_sigpipe =
-                        stage_sigpipe(&statuses, "name-filter") || stage_sigpipe(&statuses, "find");
-                    // On timeout the name list has not printed its marker yet;
-                    // parse the names that already arrived so a large tree still
-                    // shows partial matches instead of an error.
-                    let mut stdout = output.stdout_text();
-                    if (output.timed_out || output.truncated) && !stdout.contains(MARKER) {
-                        stdout = complete_output_lines(stdout);
-                        stdout.push_str(MARKER);
-                        stdout.push('\n');
-                    }
-                    let mut parsed = plan
-                        .parse_remote(
-                            &stdout,
-                            &query,
-                            ParseCaps {
-                                // Keep the full server-side name list before
-                                // dropping ignored paths so they cannot crowd
-                                // out the visible hits.
-                                file_hits: ParseCaps::default().name_lines,
-                                ..ParseCaps::default()
-                            },
-                        )
-                        .ok_or_else(|| {
-                            FsError::Io(remote_failure_message(&stderr, &tr("远程搜索失败")))
-                        })?;
-                    if name_search_failure(&statuses, !parsed.files.is_empty()).is_some() {
-                        return Err(FsError::Io(remote_failure_message(
-                            &stderr,
-                            &tr("远程搜索失败"),
-                        )));
-                    }
-                    if !rules.is_empty() {
-                        parsed
-                            .files
-                            .retain(|hit| !rules.is_ignored(&hit.path, false));
-                        parsed
-                            .contents
-                            .retain(|hit| !rules.is_ignored(&hit.path, false));
-                    }
-                    let over_limit = parsed.files.len() > limit;
-                    parsed.files.truncate(limit);
-                    let mut result = name_search_result(
-                        parsed,
-                        output.truncated || name_sigpipe,
-                        output.timed_out,
-                    );
-                    result.truncated |= over_limit;
-                    Ok(result)
-                })
-            }
             Self::Server(fs) => fs.find_names(query, options, timeout, cancel),
         }
     }
@@ -493,7 +276,6 @@ impl Backend {
     pub(crate) fn can_recycle(&self) -> bool {
         match self {
             Self::Local(fs) => fs.can_recycle(),
-            Self::Remote(_) => false,
             Self::Server(_) => true,
         }
     }
@@ -501,11 +283,6 @@ impl Backend {
     pub(crate) fn create_file(&self, path: &str) -> FsReply<()> {
         match self {
             Self::Local(fs) => FsReply::Ready(fs.create_file(path).map(|_| ())),
-            Self::Remote(fs) => {
-                let fs = fs.clone();
-                let path = path.to_string();
-                pending(async move { fs.create_file(&path).await.map_err(map_remote_error) })
-            }
             Self::Server(fs) => fs.create_file(path),
         }
     }
@@ -513,11 +290,6 @@ impl Backend {
     pub(crate) fn create_dir(&self, path: &str) -> FsReply<()> {
         match self {
             Self::Local(fs) => FsReply::Ready(fs.create_dir(path).map(|_| ())),
-            Self::Remote(fs) => {
-                let fs = fs.clone();
-                let path = path.to_string();
-                pending(async move { fs.create_dir(&path).await.map_err(map_remote_error) })
-            }
             Self::Server(fs) => fs.create_dir(path),
         }
     }
@@ -525,12 +297,6 @@ impl Backend {
     pub(crate) fn rename(&self, from: &str, to: &str) -> FsReply<()> {
         match self {
             Self::Local(fs) => FsReply::Ready(fs.rename(from, to)),
-            Self::Remote(fs) => {
-                let fs = fs.clone();
-                let from = from.to_string();
-                let to = to.to_string();
-                pending(async move { fs.rename(&from, &to).await.map_err(map_remote_error) })
-            }
             Self::Server(fs) => fs.rename(from, to),
         }
     }
@@ -538,19 +304,12 @@ impl Backend {
     pub(crate) fn copy(&self, from: &str, to: &str) -> FsReply<()> {
         match self {
             Self::Local(fs) => FsReply::Ready(fs.copy(from, to)),
-            Self::Remote(fs) => {
-                let fs = fs.clone();
-                let from = from.to_string();
-                let to = to.to_string();
-                pending(async move { fs.copy(&from, &to).await.map_err(map_remote_error) })
-            }
             Self::Server(fs) => fs.copy(from, to),
         }
     }
 
     /// Delete one entry, preferring the system trash on a local backend and
-    /// the server host's trash on a `Server` backend. SFTP has no trash, so a
-    /// remote delete is always permanent and the UI must have asked first.
+    /// the server host's trash on a `Server` backend.
     pub(crate) fn delete(
         &self,
         path: &str,
@@ -577,28 +336,15 @@ impl Backend {
                     )
                 }
             }
-            Self::Remote(fs) => {
-                let fs = fs.clone();
-                let path = path.to_string();
-                pending(async move {
-                    fs.delete(&path, recursive)
-                        .await
-                        .map(|()| DeleteOutcome::Permanent)
-                        .map_err(map_remote_error)
-                })
-            }
             Self::Server(fs) => fs.delete(path, recursive, trash),
         }
     }
 
     /// Restore the most recently trashed copy of `path` from the local or
-    /// server host's system trash. SFTP has no trash to restore from.
+    /// server host's system trash.
     pub(crate) fn restore_trash(&self, path: &str) -> FsReply<()> {
         match self {
             Self::Local(fs) => FsReply::Ready(fs.restore_from_trash(path)),
-            Self::Remote(_) => FsReply::Ready(Err(FsError::Unsupported(
-                "a remote delete cannot be undone".to_string(),
-            ))),
             Self::Server(fs) => fs.restore_trash(path),
         }
     }
@@ -617,355 +363,8 @@ impl Backend {
             Self::Local(_) => FsReply::Ready(Err(FsError::Unsupported(
                 "local content search runs on the background executor".to_string(),
             ))),
-            Self::Remote(fs) => {
-                let remote = fs.clone();
-                let query = query.to_string();
-                pending(async move {
-                    cob_search::validate_remote_query(&query, &options)
-                        .map_err(|error| FsError::Io(error.to_string()))?;
-                    let limit = options.limit.clamp(1, 20_000);
-                    // When ignored files are filtered on the client, fetch
-                    // extra server-side matches so ignored paths cannot fill
-                    // the head cap and hide real hits.
-                    let scan_limit = if options.use_gitignore {
-                        limit.saturating_mul(10).min(20_000)
-                    } else {
-                        limit
-                    };
-                    let plan = SearchPlan::new(options, SearchMode::Content { limit: scan_limit });
-                    let rules = if plan.options().use_gitignore {
-                        match load_remote_ignore_rules(&remote, &plan, timeout, cancel.as_ref())
-                            .await?
-                        {
-                            Some(rules) => rules,
-                            None => return Ok(RemoteContentResult::default()),
-                        }
-                    } else {
-                        IgnoreRules::new()
-                    };
-                    let plan = plan.with_extra_exclude_dirs(rules.dir_exclude_names());
-                    let command =
-                        plan.remote_command(remote.root(), &query, cob_session::posix_quote);
-                    let output = remote
-                        .control()
-                        .exec_cancellable(&command, timeout, 4 * 1024 * 1024, cancel_probe(cancel))
-                        .await
-                        .map_err(|error| FsError::Io(format!("{error:#}")))?;
-                    if output.cancelled {
-                        return Ok(RemoteContentResult::default());
-                    }
-                    if output.rejected {
-                        return Err(FsError::Io(tr("SSH 服务端拒绝了远程搜索请求")));
-                    }
-                    let (stderr, statuses) = split_remote_status(&output.stderr_text());
-                    let include_hidden = plan.options().hidden;
-                    let grep_sigpipe = stage_sigpipe(&statuses, "grep");
-                    // A timeout or output cap still has useful matches from the
-                    // lines that arrived; mirror the local walker and return
-                    // them with the cap flag instead of discarding the search.
-                    if output.timed_out || output.truncated {
-                        let text = complete_output_lines(output.stdout_text());
-                        return Ok(remote_content_result(
-                            &text,
-                            scan_limit,
-                            limit,
-                            include_hidden,
-                            &rules,
-                            output.truncated || grep_sigpipe,
-                            output.timed_out,
-                            &query,
-                            plan.options(),
-                        ));
-                    }
-                    if content_search_failure(&statuses).is_some() {
-                        return Err(FsError::Io(remote_failure_message(
-                            &stderr,
-                            &tr("远程内容搜索失败"),
-                        )));
-                    }
-                    // grep exits 1 for "no matches", which is a valid empty
-                    // result; anything else is a real failure. Status tags
-                    // cover the pipeline case, where the shell only reports
-                    // `head`'s exit status.
-                    if statuses.is_empty() && !matches!(output.exit_status, Some(0) | Some(1)) {
-                        return Err(FsError::Io(remote_failure_message(
-                            &stderr,
-                            &tr("远程内容搜索失败"),
-                        )));
-                    }
-                    let text = output.stdout_text();
-                    Ok(remote_content_result(
-                        &text,
-                        scan_limit,
-                        limit,
-                        include_hidden,
-                        &rules,
-                        grep_sigpipe,
-                        false,
-                        &query,
-                        plan.options(),
-                    ))
-                })
-            }
             Self::Server(fs) => fs.search_content(query, options, timeout, cancel),
         }
-    }
-}
-
-/// Upper bound for the ignore-file discovery phase before the search itself
-/// starts. A slow link must not turn `.gitignore` loading into a second full
-/// search timeout; whatever rules arrived so far are still used.
-const REMOTE_IGNORE_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
-
-enum Guarded<T> {
-    Done(T),
-    Cancelled,
-    TimedOut,
-}
-
-/// Await one remote future while honoring a deadline and the search's
-/// cooperative cancellation. Polling cancellation keeps the wait at most one
-/// interval, so a stalled SFTP read cannot outlive the Cancel button.
-async fn guarded_remote<T, F>(
-    future: F,
-    deadline: tokio::time::Instant,
-    cancel: Option<&Cancellation>,
-) -> Guarded<T>
-where
-    F: std::future::Future<Output = T>,
-{
-    tokio::pin!(future);
-    loop {
-        if cancel.is_some_and(Cancellation::is_cancelled) {
-            return Guarded::Cancelled;
-        }
-        if cancel.is_some() {
-            tokio::select! {
-                result = &mut future => return Guarded::Done(result),
-                _ = tokio::time::sleep_until(deadline) => return Guarded::TimedOut,
-                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-            }
-        } else {
-            tokio::select! {
-                result = &mut future => return Guarded::Done(result),
-                _ = tokio::time::sleep_until(deadline) => return Guarded::TimedOut,
-            }
-        }
-    }
-}
-
-/// Fetch the workspace's ignore files over SFTP and compile them for
-/// client-side filtering. Returns `None` when the cancellation probe fired
-/// while listing ignore files.
-async fn load_remote_ignore_rules(
-    remote: &RemoteFs,
-    plan: &SearchPlan,
-    timeout: Duration,
-    cancel: Option<&Cancellation>,
-) -> Result<Option<IgnoreRules>, FsError> {
-    let mut rules = IgnoreRules::new();
-    let deadline = tokio::time::Instant::now() + timeout.min(REMOTE_IGNORE_DISCOVERY_TIMEOUT);
-    match guarded_remote(remote.read_file(".git/info/exclude"), deadline, cancel).await {
-        Guarded::Done(Ok(exclude)) => {
-            rules.add_file(".git/info/exclude", &exclude.text);
-        }
-        Guarded::Done(Err(error)) => {
-            log::debug!("cannot read remote .git/info/exclude: {error}");
-        }
-        Guarded::Cancelled => return Ok(None),
-        Guarded::TimedOut => {
-            log::debug!("remote ignore discovery timed out reading .git/info/exclude");
-            return Ok(Some(rules));
-        }
-    }
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        return Ok(Some(rules));
-    }
-    let command = plan.ignore_files_command(remote.root(), cob_session::posix_quote);
-    let output = match remote
-        .control()
-        .exec_cancellable(
-            &command,
-            remaining,
-            512 * 1024,
-            cancel_probe(cancel.cloned()),
-        )
-        .await
-    {
-        Ok(output) => output,
-        Err(error) => {
-            log::debug!("remote ignore discovery failed: {error:#}");
-            return Ok(Some(rules));
-        }
-    };
-    if output.cancelled {
-        return Ok(None);
-    }
-    if output.rejected {
-        return Err(FsError::Io(tr("SSH 服务端拒绝了远程搜索请求")));
-    }
-    let text = if output.timed_out || output.truncated {
-        complete_output_lines(output.stdout_text())
-    } else {
-        output.stdout_text()
-    };
-    let mut paths: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| line.trim_start_matches("./").to_string())
-        .collect();
-    // Parent rules must be added before nested ones so ignore files inside an
-    // ignored directory can be skipped.
-    paths.sort_by(|left, right| {
-        let left_depth = left.matches('/').count();
-        let right_depth = right.matches('/').count();
-        left_depth.cmp(&right_depth).then_with(|| left.cmp(right))
-    });
-    paths.dedup();
-    if output.timed_out || output.truncated {
-        log::debug!("remote ignore discovery was cut off; using partial ignore rules");
-    }
-    if paths.len() > IGNORE_FILE_LIMIT {
-        paths.truncate(IGNORE_FILE_LIMIT);
-        log::debug!(
-            "remote ignore discovery hit the {IGNORE_FILE_LIMIT}-file cap; later ignore files were skipped"
-        );
-    }
-    for path in paths {
-        if tokio::time::Instant::now() >= deadline {
-            log::debug!("remote ignore discovery timed out before reading {path}");
-            break;
-        }
-        match guarded_remote(remote.read_file(&path), deadline, cancel).await {
-            Guarded::Done(Ok(file)) => {
-                rules.add_file(&path, &file.text);
-            }
-            Guarded::Done(Err(error)) => {
-                log::debug!("cannot read remote ignore file {path}: {error}");
-            }
-            Guarded::Cancelled => return Ok(None),
-            Guarded::TimedOut => {
-                log::debug!("remote ignore discovery timed out reading {path}");
-                break;
-            }
-        }
-    }
-    Ok(Some(rules))
-}
-
-/// Parse grep output, drop ignored hits, and cap the result to `limit`. The
-/// parser asks for one extra line so an exact fit is not mistaken for a
-/// truncated result.
-#[allow(clippy::too_many_arguments)]
-fn remote_content_result(
-    text: &str,
-    scan_limit: usize,
-    limit: usize,
-    include_hidden: bool,
-    rules: &IgnoreRules,
-    output_truncated: bool,
-    timed_out: bool,
-    query: &str,
-    options: &SearchOptions,
-) -> RemoteContentResult {
-    let mut hits = parse_grep_lines(
-        text,
-        scan_limit.saturating_add(1),
-        include_hidden,
-        query,
-        options,
-    );
-    let raw_truncated = hits.len() > scan_limit;
-    if !rules.is_empty() {
-        hits.retain(|hit| !rules.is_ignored(&hit.path, false));
-    }
-    let truncated = output_truncated || raw_truncated || hits.len() > limit;
-    hits.truncate(limit);
-    RemoteContentResult {
-        files: group_remote_hits(&hits),
-        truncated,
-        timed_out,
-    }
-}
-
-fn stage_sigpipe(statuses: &[RemoteStageStatus], stage: &str) -> bool {
-    statuses
-        .iter()
-        .any(|status| status.stage == stage && status.code == SIGPIPE_EXIT)
-}
-
-/// Whether the tagged pipeline stages reported a real failure. A nonzero grep
-/// status beyond "no matches" (1) and SIGPIPE (141, the cap was reached) is an
-/// error; a nonzero `cd` status means the workspace root was unreachable.
-fn content_search_failure(statuses: &[RemoteStageStatus]) -> Option<&RemoteStageStatus> {
-    statuses.iter().find(|status| match status.stage.as_str() {
-        "cd" => true,
-        "grep" => status.code != 0 && status.code != 1 && status.code != SIGPIPE_EXIT,
-        _ => false,
-    })
-}
-
-fn name_search_failure(
-    statuses: &[RemoteStageStatus],
-    files_found: bool,
-) -> Option<&RemoteStageStatus> {
-    statuses.iter().find(|status| match status.stage.as_str() {
-        "cd" => true,
-        "name-filter" => status.code != 0 && status.code != 1 && status.code != SIGPIPE_EXIT,
-        // `find` returns 1 after permission errors even when other files were
-        // listed; only fail when nothing usable came back or the command
-        // itself could not run. SIGPIPE means `head` hit the cap and closed
-        // the pipe, which is a truncated success.
-        "find" => {
-            status.code != 0 && status.code != SIGPIPE_EXIT && (status.code > 1 || !files_found)
-        }
-        _ => false,
-    })
-}
-
-fn remote_failure_message(stderr: &str, fallback: &str) -> String {
-    if stderr.trim().is_empty() {
-        fallback.to_string()
-    } else {
-        stderr.trim().to_string()
-    }
-}
-
-/// Map the shell's cooperative cancellation into the SSH exec probe.
-fn cancel_probe(cancel: Option<Cancellation>) -> Option<cob_ssh::ExecCancel> {
-    cancel.map(|cancel| Arc::new(move || cancel.is_cancelled()) as cob_ssh::ExecCancel)
-}
-
-/// Drop an incomplete trailing line left by a timeout or output cap.
-fn complete_output_lines(text: String) -> String {
-    if text.is_empty() || text.ends_with('\n') {
-        return text;
-    }
-    let keep = text.rfind('\n').map_or(0, |index| index + 1);
-    text[..keep].to_string()
-}
-
-fn name_search_result(
-    parsed: RemoteSearchOutput,
-    output_truncated: bool,
-    timed_out: bool,
-) -> NameSearchResult {
-    let hits = parsed
-        .files
-        .into_iter()
-        .map(|hit| FindHit {
-            path: hit.path,
-            name: hit.name,
-            kind: EntryKind::File,
-            score: 0,
-        })
-        .collect();
-    NameSearchResult {
-        hits,
-        truncated: output_truncated || parsed.truncated,
-        timed_out,
     }
 }
 
@@ -994,36 +393,6 @@ where
         let _ = tx.send(result).await;
     });
     FsReply::Pending(rx)
-}
-
-fn map_remote_error(error: RemoteFsError) -> FsError {
-    match error {
-        RemoteFsError::BadPath(path) => FsError::BadPath(path),
-        RemoteFsError::NotFound(path) => FsError::NotFound(path),
-        RemoteFsError::IsDirectory(path) => FsError::IsDirectory(path),
-        RemoteFsError::TooLarge(path) => FsError::TooLarge(path),
-        RemoteFsError::Exists(path) => FsError::Exists(path),
-        RemoteFsError::Conflict {
-            current_etag,
-            mtime,
-            size,
-        } => FsError::Conflict {
-            current_etag,
-            mtime,
-            size,
-        },
-        RemoteFsError::Cancelled => FsError::Io("transfer cancelled".to_string()),
-        RemoteFsError::Sftp(message) => FsError::Io(message),
-    }
-}
-
-fn entry_kind(kind: RemoteKind) -> EntryKind {
-    match kind {
-        RemoteKind::File => EntryKind::File,
-        RemoteKind::Dir => EntryKind::Dir,
-        RemoteKind::Symlink => EntryKind::Symlink,
-        RemoteKind::Other => EntryKind::Other,
-    }
 }
 
 /// Absolute POSIX path for a workspace-relative remote entry. Only display
@@ -1060,78 +429,6 @@ fn split_remote_absolute(path: &str) -> Result<(String, String), FsError> {
         parent.to_string()
     };
     Ok((parent, name.to_string()))
-}
-
-fn listing_from_remote(root: &str, listing: RemoteListing) -> Listing {
-    Listing {
-        path: listing.path,
-        abs_path: PathBuf::from(remote_abs_path(root, "")),
-        entries: listing
-            .entries
-            .into_iter()
-            .map(|entry| entry_from_remote_entry(root, entry))
-            .collect(),
-        truncated: listing.truncated,
-    }
-}
-
-fn entry_from_remote_entry(root: &str, entry: RemoteEntry) -> Entry {
-    Entry {
-        name: entry.name,
-        abs_path: PathBuf::from(remote_abs_path(root, &entry.path)),
-        path: entry.path,
-        kind: entry_kind(entry.kind),
-        size: entry.size,
-        mtime: entry.mtime,
-        has_children: entry.has_children,
-    }
-}
-
-fn entry_from_remote_stat(root: &str, stat: RemoteStat) -> Entry {
-    let name = stat
-        .path
-        .rsplit('/')
-        .next()
-        .unwrap_or(&stat.path)
-        .to_string();
-    Entry {
-        name,
-        abs_path: PathBuf::from(remote_abs_path(root, &stat.path)),
-        path: stat.path,
-        kind: entry_kind(stat.kind),
-        size: stat.size,
-        mtime: stat.mtime,
-        has_children: false,
-    }
-}
-
-/// `cob-fs` content from an SFTP read. The path stays workspace-relative and
-/// `root` is `None` because remote content has no local canonical root: image
-/// and Markdown containment must not treat a server path as a local file.
-pub(crate) fn content_from_remote(root: &str, file: cob_remote::RemoteFile) -> FileContent {
-    let language = cob_fs::language_for(
-        Path::new(&file.path)
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or(""),
-    )
-    .to_string();
-    FileContent {
-        abs_path: PathBuf::from(remote_abs_path(root, &file.path)),
-        root: None,
-        path: file.path,
-        line_count: file.text.lines().count().max(1),
-        text: file.text,
-        etag: file.etag,
-        mtime: file.mtime,
-        size: file.size,
-        language,
-        binary: file.binary,
-        image: file.image,
-        truncated: file.truncated,
-        encoding: file.encoding,
-        eol: file.eol,
-    }
 }
 
 #[cfg(test)]
@@ -1213,103 +510,6 @@ mod tests {
 
         std::fs::remove_file(root.join("present.txt")).unwrap();
         std::fs::remove_dir(root).unwrap();
-    }
-
-    #[test]
-    fn a_partial_trailing_line_is_dropped_from_interrupted_output() {
-        assert_eq!(
-            complete_output_lines("./a.rs:1:hit\n".to_string()),
-            "./a.rs:1:hit\n"
-        );
-        assert_eq!(
-            complete_output_lines("./a.rs:1:hit\n./b.rs:2:par".to_string()),
-            "./a.rs:1:hit\n"
-        );
-        assert_eq!(complete_output_lines("partial".to_string()), "");
-    }
-
-    #[test]
-    fn interrupted_name_results_preserve_cap_and_timeout_flags() {
-        let parsed = RemoteSearchOutput {
-            files: vec![cob_search::plan::RemoteFileHit {
-                path: "src/main.rs".to_string(),
-                name: "main.rs".to_string(),
-            }],
-            ..RemoteSearchOutput::default()
-        };
-
-        let capped = name_search_result(parsed.clone(), true, false);
-        assert!(capped.truncated);
-        assert!(!capped.timed_out);
-        assert_eq!(capped.hits[0].path, "src/main.rs");
-
-        let parsed_capped = name_search_result(
-            RemoteSearchOutput {
-                truncated: true,
-                ..parsed.clone()
-            },
-            false,
-            false,
-        );
-        assert!(parsed_capped.truncated);
-
-        let timed_out = name_search_result(parsed, false, true);
-        assert!(!timed_out.truncated);
-        assert!(timed_out.timed_out);
-    }
-
-    #[test]
-    fn remote_content_filters_gitignored_hits_before_applying_the_cap() {
-        let mut rules = IgnoreRules::new();
-        rules.add_file(".gitignore", "debug.log\n");
-        let options = SearchOptions::default();
-        let output = "./keep.txt:1:hit\n./debug.log:2:hit\n";
-        let result =
-            remote_content_result(output, 20, 10, true, &rules, false, false, "hit", &options);
-        assert_eq!(result.files.len(), 1);
-        assert_eq!(result.files[0].path, "keep.txt");
-        assert!(!result.truncated);
-
-        // Exactly at the visible cap is not a truncation.
-        let exact =
-            remote_content_result(output, 20, 1, true, &rules, false, false, "hit", &options);
-        assert_eq!(exact.files.len(), 1);
-        assert!(!exact.truncated);
-
-        let more = "./keep.txt:1:hit\n./other.txt:2:hit\n";
-        let capped =
-            remote_content_result(more, 20, 1, true, &rules, false, false, "hit", &options);
-        assert_eq!(capped.files.len(), 1);
-        assert!(capped.truncated);
-    }
-
-    #[test]
-    fn tagged_pipeline_failures_are_distinguished_from_empty_results() {
-        let (_, statuses) = split_remote_status("__COBDECK_EXIT__ grep 2\n");
-        assert!(content_search_failure(&statuses).is_some());
-
-        let (_, statuses) = split_remote_status("__COBDECK_EXIT__ grep 1\n");
-        assert!(content_search_failure(&statuses).is_none());
-
-        // SIGPIPE means `head` hit the cap: a truncated success.
-        let (_, statuses) = split_remote_status("__COBDECK_EXIT__ grep 141\n");
-        assert!(content_search_failure(&statuses).is_none());
-        assert!(stage_sigpipe(&statuses, "grep"));
-
-        let (_, statuses) = split_remote_status("__COBDECK_EXIT__ cd 1\n");
-        assert!(content_search_failure(&statuses).is_some());
-
-        let (_, statuses) = split_remote_status("__COBDECK_EXIT__ find 127\n");
-        assert!(name_search_failure(&statuses, false).is_some());
-        assert!(name_search_failure(&statuses, true).is_some());
-
-        let (_, statuses) = split_remote_status("__COBDECK_EXIT__ find 1\n");
-        assert!(name_search_failure(&statuses, false).is_some());
-        assert!(name_search_failure(&statuses, true).is_none());
-
-        let (_, statuses) = split_remote_status("__COBDECK_EXIT__ find 141\n");
-        assert!(name_search_failure(&statuses, false).is_none());
-        assert!(name_search_failure(&statuses, true).is_none());
     }
 
     #[test]
@@ -1475,19 +675,33 @@ mod tests {
         let (client_side, server_side) = tokio::io::duplex(64 * 1024);
         let requests = Arc::new(Mutex::new(Vec::new()));
         tokio::spawn(scripted_backend_server(server_side, requests.clone()));
-        let (client, welcome) = Client::connect(client_side, ClientIdentity::default())
-            .await
-            .unwrap();
+        let (client, welcome) =
+            Client::connect(client_side, cob_server_client::ClientIdentity::default())
+                .await
+                .unwrap();
         assert_eq!(welcome.protocol_version, PROTOCOL_VERSION);
         let fs = ServerFs::open(Arc::new(client), SERVER_ROOT).await.unwrap();
         (Backend::Server(fs), requests)
     }
 
     #[tokio::test]
+    async fn absolute_probe_opens_parent_and_stats_only_the_file_name() {
+        let (backend, requests) = open_backend_server().await;
+        let client = backend.server().unwrap().client();
+        assert!(
+            Backend::remote_absolute_file_exists(client.clone(), "/srv/project/note.txt").await
+        );
+        assert!(!Backend::remote_absolute_file_exists(client, "/srv/project/missing.txt").await);
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded[1].0, METHOD_WORKSPACE_OPEN);
+        assert_eq!(recorded[2].0, METHOD_FILES_STAT);
+        assert_eq!(recorded[2].1["path"], "note.txt");
+    }
+
+    #[tokio::test]
     async fn server_backend_is_remote_and_uses_server_trash() {
         let (backend, requests) = open_backend_server().await;
         assert!(backend.is_remote());
-        assert!(backend.remote().is_none());
         assert!(backend.server().is_some());
         assert!(backend.can_recycle());
 

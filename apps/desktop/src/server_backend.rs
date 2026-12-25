@@ -3,10 +3,7 @@
 //!
 //! The server is the authority for remote workspace files. This module only
 //! translates between the desktop `cob-fs`/`cob-search` models and the
-//! protocol DTOs and returns results through [`FsReply`], mirroring the
-//! local/SFTP backends so a later change can dispatch one more backend variant
-//! without moving file logic into the UI. `Backend` itself still exposes only
-//! `Local` and `Remote`.
+//! protocol DTOs and returns results through [`FsReply`].
 //!
 //! Search cancellation is client-side only: the desktop protocol client has
 //! no public per-request cancel call, and the server runs `files.search` /
@@ -14,8 +11,7 @@
 //! search therefore stops waiting immediately, but the server-side walk keeps
 //! running until it finishes or its own `timeout_ms` expires; its late reply
 //! is discarded. The desktop `timeout` argument is written into
-//! `options.timeout_ms` before the request, matching the local and SFTP
-//! backends.
+//! `options.timeout_ms` before the request, matching the local backend.
 //!
 //! Git write wrappers send the existing `git.*` mutation RPCs through the
 //! same request/error channel. They always send `idempotency_key: None` (the
@@ -148,34 +144,6 @@ impl ServerFs {
         Ok((Arc::new(client), install))
     }
 
-    /// Bootstrap, launch and handshake a server over SSH, then open `root`.
-    ///
-    /// `ensure_server` installs or verifies the matching server binary,
-    /// `open_stdio_stream` attaches the long-lived exec stream, and the
-    /// returned adapter owns the handshaken client for future RPCs.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn open_via_ssh(
-        control: &SshControl,
-        root: &str,
-        home: &str,
-        version: &str,
-        server_binary: &[u8],
-        expected_target: Option<ServerTarget>,
-        identity: ClientIdentity,
-    ) -> Result<(Self, ServerInstall), FsError> {
-        let (client, install) = Self::handshake_client(
-            control,
-            home,
-            version,
-            server_binary,
-            expected_target,
-            identity,
-        )
-        .await?;
-        let adapter = Self::open(client, root).await?;
-        Ok((adapter, install))
-    }
-
     pub(crate) fn workspace(&self) -> &WorkspaceInfo {
         &self.workspace
     }
@@ -235,7 +203,7 @@ impl ServerFs {
     }
 
     /// Whether an entry exists, treating a server `not_found` reply as
-    /// `false` just like the local and SFTP backends.
+    /// `false` just like the local backend.
     pub(crate) fn exists(&self, path: &str) -> FsReply<bool> {
         let backend = self.clone();
         let path = path.to_string();
@@ -432,7 +400,7 @@ impl ServerFs {
 
     /// File-name search through the server's `files.find` RPC.
     ///
-    /// Covers the same outcome flags as the local/SFTP backends: a cancelled
+    /// Covers the same outcome flags as the local backend: a cancelled
     /// search returns an empty result, a client-side RPC timeout returns an
     /// empty result with `timed_out` set, and a server-returned `timed_out` /
     /// `truncated` flag is preserved. As noted in the module docs, cancel
@@ -451,7 +419,7 @@ impl ServerFs {
                 return Ok(NameSearchResult::default());
             }
             let mut options = search_options_to_protocol(options);
-            // Match the local/SFTP backends: the desktop deadline is also the
+            // Match the local backend: the desktop deadline is also the
             // server-side search budget in `options.timeout_ms`.
             options.timeout_ms = timeout_millis(timeout);
             let params = FilesFindParams {
@@ -498,7 +466,7 @@ impl ServerFs {
                 return Ok(RemoteContentResult::default());
             }
             let mut options = search_options_to_protocol(options);
-            // Match the local/SFTP backends: the desktop deadline is also the
+            // Match the local backend: the desktop deadline is also the
             // server-side search budget in `options.timeout_ms`.
             options.timeout_ms = timeout_millis(timeout);
             let params = FilesSearchParams {
@@ -1605,7 +1573,7 @@ fn conflict_from_message(message: &str) -> FsError {
 
 /// Parse the `file changed on disk (etag ..., mtime ..., size ...)` message the
 /// server formats for a stale write, so the editor receives the same conflict
-/// revision fields as the local and SFTP backends.
+/// revision fields as the local backend.
 fn parse_conflict_details(message: &str) -> Option<(String, u64, u64)> {
     let rest = message.strip_prefix("file changed on disk (etag ")?;
     let rest = rest.strip_suffix(')')?;
