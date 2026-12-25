@@ -21,6 +21,9 @@ if ((Test-Path (Join-Path $cargoBin 'cargo.exe')) -and ($env:PATH -notlike "*$ca
 # Each entry: the package whose closure is inspected, and the names that must
 # not appear anywhere in it.
 $checks = @(
+    # Workspace operations travel through Server. Only bootstrap needs SFTP.
+    @{ Package = 'cobdeck'; Forbidden = @('cob-remote') },
+    @{ Package = 'cob-server-core'; Forbidden = @('gpui', 'cob-theme', 'cob-remote', 'cob-ssh') },
     @{ Package = 'cob-term-core'; Forbidden = @('gpui', 'cob-theme') },
     @{ Package = 'cob-session'; Forbidden = @('gpui', 'cob-theme') },
     @{ Package = 'cob-ssh'; Forbidden = @('gpui', 'cob-theme') },
@@ -76,7 +79,24 @@ foreach ($check in $checks) {
     }
 }
 
+# Guard direct calls as well as dependencies. cob-ssh remains available
+# to the desktop for authentication, connection state and disconnection.
+$forbiddenSshCalls = @(
+    '\.\s*(sftp|open_shell|open_exec_stream|exec(_cancellable|_unbounded|_with_stdin)?)\s*\(',
+    '\.\s*(probe_agent(_version)?|probe_processes(_for_shell)?|probe_shell_cwd|shell_cwd_for_pid)\s*\(',
+    '\bcob_ssh\s*::\s*connect(_session)?\s*\('
+)
+foreach ($file in Get-ChildItem -Path 'apps/desktop/src' -Recurse -File -Filter '*.rs') {
+    $source = (Get-Content -LiteralPath $file.FullName -Raw) -replace '(?m)^\s*//[^\n]*', ''
+    foreach ($pattern in $forbiddenSshCalls) {
+        if ($source -cmatch $pattern) {
+            Write-Host "check-layers: direct SSH operation '$($Matches[0])' in $($file.FullName)" -ForegroundColor Red
+            $failed = $true
+        }
+    }
+}
+
 if ($failed) { exit 1 }
 
-Write-Host "check-layers: OK (kernel stays display-agnostic; cob-theme stays render-free)" -ForegroundColor Green
+Write-Host "check-layers: OK (kernel stays display-agnostic; cob-theme stays render-free; desktop uses Server for remote operations)" -ForegroundColor Green
 exit 0

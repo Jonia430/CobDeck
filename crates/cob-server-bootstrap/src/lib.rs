@@ -97,6 +97,21 @@ impl<'a> SshServerTransport<'a> {
     pub fn new(control: &'a SshControl) -> Self {
         Self { control }
     }
+
+    /// Resolve the login directory for deployment before host.info is available.
+    /// Workspace operations use the connected Server after this step.
+    pub async fn deployment_home(&self) -> Result<String, BootstrapError> {
+        let home = self
+            .control
+            .sftp()
+            .await
+            .map_err(|error| BootstrapError::Remote(error.to_string()))?
+            .canonicalize(".")
+            .await
+            .map_err(|error| BootstrapError::Remote(format!("resolve login home: {error}")))?;
+        remote_state_root(&home)?;
+        Ok(home)
+    }
 }
 
 impl ServerTransport for SshServerTransport<'_> {
