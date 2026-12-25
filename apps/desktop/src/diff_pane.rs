@@ -15,7 +15,7 @@
 use std::{cell::Cell, ops::Range, rc::Rc, time::Duration};
 
 use cob_fs::{FsError, LocalFs};
-use cob_git::{CommitDetail, FileDiff, GitRepo};
+use cob_git::{CommitDetail, FileDiff};
 use gpui_kit::base::AutoScroll;
 use gpui_kit::component::diff::{
     Diff, DiffFile, DiffLinePosition, DiffMode, DiffSide, DiffSpanHighlight, DiffState,
@@ -515,51 +515,27 @@ impl DiffPane {
         let comparison_left = self.comparison_left.clone();
         let commit = self.commit.clone();
         let (tx, rx) = async_channel::bounded(1);
-        match &self.backend {
-            Backend::Local(fs) => {
-                let fs = fs.clone();
-                let path = path.clone();
-                let orig_path = orig_path.clone();
-                let comparison_left = comparison_left.clone();
-                let commit = commit.clone();
-                cx.background_executor()
-                    .spawn(async move {
-                        let result = if let Some(revision) = commit {
-                            load_local_commit(fs.root(), &revision).map(commit_document)
-                        } else {
-                            match comparison_left {
-                                Some(left) => {
-                                    load_local_comparison(fs, &left, &path).map(diff_document)
-                                }
-                                None => {
-                                    load_local_diff(fs.root(), &path, orig_path.as_deref(), staged)
-                                        .map(diff_document)
-                                }
-                            }
-                        };
-                        let _ = tx.send(result).await;
+        let backend = self.backend.clone();
+        runtime::runtime().spawn(async move {
+            let result = if let Some(revision) = commit {
+                load_git_commit(&backend, &revision).await
+            } else if let Some(left) = comparison_left {
+                match backend {
+                    Backend::Local(fs) => tokio::task::spawn_blocking(move || {
+                        load_local_comparison(&fs, &left, &path)
                     })
-                    .detach();
-            }
-            Backend::Server(fs) => {
-                let fs = fs.clone();
-                runtime::runtime().spawn(async move {
-                    let result = if let Some(revision) = commit {
-                        load_server_commit(&fs, &revision).await
-                    } else {
-                        match comparison_left {
-                            Some(left) => load_server_comparison(&fs, &left, &path)
-                                .await
-                                .map(diff_document),
-                            None => {
-                                load_server_diff(&fs, &path, orig_path.as_deref(), staged).await
-                            }
-                        }
-                    };
-                    let _ = tx.send(result).await;
-                });
-            }
-        }
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                    .map(diff_document),
+                    Backend::Server(fs) => load_server_comparison(&fs, &left, &path)
+                        .await
+                        .map(diff_document),
+                }
+            } else {
+                load_git_diff(&backend, &path, orig_path.as_deref(), staged).await
+            };
+            let _ = tx.send(result).await;
+        });
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.recv().await else {
                 return;
@@ -1023,36 +999,6 @@ impl DiffPane {
     }
 }
 
-/// One local file diff. Runs on a worker: it spawns several Git processes.
-fn load_local_diff(
-    root: &std::path::Path,
-    path: &str,
-    orig_path: Option<&str>,
-    staged: bool,
-) -> Result<Option<FileDiff>, String> {
-    let repo = GitRepo::new(root).map_err(|error| {
-        tr_args(
-            "无法打开 Git 仓库：{error}",
-            &[("error", error.to_string())],
-        )
-    })?;
-    repo.file_diff(path, orig_path, staged)
-        .map(Some)
-        .map_err(|error| tr_args("无法读取改动：{error}", &[("error", error.to_string())]))
-}
-
-/// One local commit's metadata and patch. Runs on a worker for the same reason.
-fn load_local_commit(root: &std::path::Path, revision: &str) -> Result<CommitDetail, String> {
-    let repo = GitRepo::new(root).map_err(|error| {
-        tr_args(
-            "无法打开 Git 仓库：{error}",
-            &[("error", error.to_string())],
-        )
-    })?;
-    repo.commit_detail(revision)
-        .map_err(|error| tr_args("无法读取提交：{error}", &[("error", error.to_string())]))
-}
-
 fn comparison_read_error(path: &str, error: impl std::fmt::Display) -> String {
     tr_args(
         "无法读取要对比的文件：{path}：{error}",
@@ -1071,12 +1017,12 @@ fn read_local_comparison_file(fs: &LocalFs, path: &str) -> Result<(Option<Vec<u8
 /// Read both local files as raw bytes so the same FileDiff model and kit Diff
 /// viewer used by Git changes handle encoding, binary detection and layout.
 fn load_local_comparison(
-    fs: LocalFs,
+    fs: &LocalFs,
     left_path: &str,
     right_path: &str,
 ) -> Result<Option<FileDiff>, String> {
-    let (left, left_truncated) = read_local_comparison_file(&fs, left_path)?;
-    let (right, right_truncated) = read_local_comparison_file(&fs, right_path)?;
+    let (left, left_truncated) = read_local_comparison_file(fs, left_path)?;
+    let (right, right_truncated) = read_local_comparison_file(fs, right_path)?;
     Ok(Some(FileDiff::compare(
         right_path,
         left_path,
@@ -1086,8 +1032,8 @@ fn load_local_comparison(
     )))
 }
 
-async fn load_server_diff(
-    fs: &ServerFs,
+async fn load_git_diff(
+    fs: &Backend,
     path: &str,
     orig_path: Option<&str>,
     staged: bool,
@@ -1109,7 +1055,7 @@ async fn load_server_diff(
     Ok(remote_patch_document(diff.text.as_bytes(), false))
 }
 
-async fn load_server_commit(fs: &ServerFs, revision: &str) -> Result<DiffDocument, String> {
+async fn load_git_commit(fs: &Backend, revision: &str) -> Result<DiffDocument, String> {
     let result = fs
         .git_show(revision)
         .resolve()
@@ -1670,7 +1616,7 @@ mod tests {
         fs::write(root.path().join("right.rs"), "right\n").unwrap();
         let fs = LocalFs::new(root.path()).unwrap();
 
-        let diff = load_local_comparison(fs, "left.rs", "right.rs")
+        let diff = load_local_comparison(&fs, "left.rs", "right.rs")
             .unwrap()
             .unwrap();
 
@@ -1890,8 +1836,8 @@ mod tests {
         assert_eq!(diff_document(Some(binary)), DiffDocument::Binary);
     }
 
-    #[test]
-    fn local_commit_document_carries_header_and_multi_file_patch() {
+    #[tokio::test]
+    async fn local_commit_document_carries_header_and_multi_file_patch() {
         let root = tempfile::tempdir().unwrap();
         git(root.path(), &["init", "--quiet"]);
         git(root.path(), &["config", "user.name", "CobDeck Test"]);
@@ -1911,7 +1857,8 @@ mod tests {
             &["commit", "--quiet", "-m", "change both\n\nbody line"],
         );
 
-        let detail = load_local_commit(root.path(), "HEAD").unwrap();
+        let backend = Backend::local(root.path()).unwrap();
+        let detail = commit_detail_from_protocol(backend.git_show("HEAD").resolve().await.unwrap());
         assert_eq!(detail.message, "change both\n\nbody line");
         let document = commit_document(detail);
         let DiffDocument::Commit { header, patch } = &document else {
@@ -1927,7 +1874,7 @@ mod tests {
             root.path(),
             &["commit", "--quiet", "--allow-empty", "-m", "empty"],
         );
-        let empty = commit_document(load_local_commit(root.path(), "HEAD").unwrap());
+        let empty = load_git_commit(&backend, "HEAD").await.unwrap();
         assert!(matches!(empty, DiffDocument::Commit { patch, .. } if patch.is_empty()));
     }
 
@@ -1987,35 +1934,42 @@ mod tests {
         .await;
 
         assert_eq!(
-            load_server_diff(&fs, "empty.txt", None, false)
+            load_git_diff(&Backend::Server(fs.clone()), "empty.txt", None, false)
                 .await
                 .unwrap(),
             DiffDocument::Empty
         );
         assert_eq!(
-            load_server_diff(&fs, "text.txt", None, true).await.unwrap(),
+            load_git_diff(&Backend::Server(fs.clone()), "text.txt", None, true)
+                .await
+                .unwrap(),
             DiffDocument::Patch(PATCH.to_string())
         );
         assert_eq!(
-            load_server_diff(&fs, "binary.bin", None, false)
+            load_git_diff(&Backend::Server(fs.clone()), "binary.bin", None, false)
                 .await
                 .unwrap(),
             DiffDocument::Binary
         );
         assert_eq!(
-            load_server_diff(&fs, "truncated.txt", None, false)
+            load_git_diff(&Backend::Server(fs.clone()), "truncated.txt", None, false)
                 .await
                 .unwrap(),
             DiffDocument::Truncated
         );
         assert_eq!(
-            load_server_diff(&fs, "renamed.txt", Some("old.txt"), false)
-                .await
-                .unwrap(),
+            load_git_diff(
+                &Backend::Server(fs.clone()),
+                "renamed.txt",
+                Some("old.txt"),
+                false
+            )
+            .await
+            .unwrap(),
             DiffDocument::Patch(PATCH.to_string())
         );
         assert_eq!(
-            load_server_diff(&fs, "missing.txt", None, false)
+            load_git_diff(&Backend::Server(fs.clone()), "missing.txt", None, false)
                 .await
                 .unwrap_err(),
             "not found: missing.txt"
@@ -2073,7 +2027,9 @@ mod tests {
         })
         .await;
 
-        let document = load_server_commit(&fs, "HEAD~1").await.unwrap();
+        let document = load_git_commit(&Backend::Server(fs.clone()), "HEAD~1")
+            .await
+            .unwrap();
         let DiffDocument::Commit { header, patch } = &document else {
             panic!("expected commit document");
         };
@@ -2083,11 +2039,15 @@ mod tests {
         assert_eq!(header.message, "subject\n\nbody line");
         assert!(patch.contains("@@ -1 +1 @@"), "{patch}");
         assert_eq!(
-            load_server_commit(&fs, "big").await.unwrap(),
+            load_git_commit(&Backend::Server(fs.clone()), "big")
+                .await
+                .unwrap(),
             DiffDocument::Truncated
         );
         assert_eq!(
-            load_server_commit(&fs, "missing").await.unwrap_err(),
+            load_git_commit(&Backend::Server(fs.clone()), "missing")
+                .await
+                .unwrap_err(),
             "not found: missing"
         );
 

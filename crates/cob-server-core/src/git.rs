@@ -21,7 +21,7 @@ use gix::bstr::{BStr, ByteSlice};
 
 use crate::error::{CoreError, is_not_repository_message};
 
-pub(crate) fn status(
+pub fn status(
     workspace_id: &str,
     root: &Path,
     generation: u64,
@@ -38,7 +38,7 @@ pub(crate) fn status(
     status_with_git(workspace_id, root, generation)
 }
 
-pub(crate) fn diff(
+pub fn diff(
     workspace_id: &str,
     root: &Path,
     generation: u64,
@@ -82,7 +82,7 @@ fn diff_with_git(
     })
 }
 
-pub(crate) fn log(
+pub fn log(
     workspace_id: &str,
     root: &Path,
     generation: u64,
@@ -129,7 +129,7 @@ fn log_with_git(
     })
 }
 
-pub(crate) fn show(
+pub fn show(
     workspace_id: &str,
     root: &Path,
     generation: u64,
@@ -209,7 +209,7 @@ fn branches_with_git(
     })
 }
 
-pub(crate) fn stage(root: &Path, params: GitPathsParams) -> Result<OperationResult, CoreError> {
+pub fn stage(root: &Path, params: GitPathsParams) -> Result<OperationResult, CoreError> {
     validate_paths(&params.paths)?;
     let repo = open_repo(root)?;
     if params.all {
@@ -220,7 +220,7 @@ pub(crate) fn stage(root: &Path, params: GitPathsParams) -> Result<OperationResu
     Ok(OperationResult::ok())
 }
 
-pub(crate) fn unstage(root: &Path, params: GitPathsParams) -> Result<OperationResult, CoreError> {
+pub fn unstage(root: &Path, params: GitPathsParams) -> Result<OperationResult, CoreError> {
     validate_paths(&params.paths)?;
     let repo = open_repo(root)?;
     if params.all {
@@ -231,7 +231,7 @@ pub(crate) fn unstage(root: &Path, params: GitPathsParams) -> Result<OperationRe
     Ok(OperationResult::ok())
 }
 
-pub(crate) fn discard(root: &Path, params: GitDiscardParams) -> Result<OperationResult, CoreError> {
+pub fn discard(root: &Path, params: GitDiscardParams) -> Result<OperationResult, CoreError> {
     validate_paths(&params.paths)?;
     if params.paths.is_empty() {
         return Ok(OperationResult::ok());
@@ -246,7 +246,7 @@ pub(crate) fn discard(root: &Path, params: GitDiscardParams) -> Result<Operation
     Ok(OperationResult::ok())
 }
 
-pub(crate) fn commit(
+pub fn commit(
     workspace_id: &str,
     root: &Path,
     params: GitCommitParams,
@@ -276,7 +276,7 @@ pub(crate) fn commit(
     })
 }
 
-pub(crate) fn push(root: &Path, _params: GitPushParams) -> Result<OperationResult, CoreError> {
+pub fn push(root: &Path, _params: GitPushParams) -> Result<OperationResult, CoreError> {
     let repo = open_repo(root)?;
     repo.push().map_err(CoreError::from_git)?;
     Ok(OperationResult::ok())
