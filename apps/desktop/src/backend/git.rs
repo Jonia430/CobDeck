@@ -177,19 +177,53 @@ mod tests {
 
     #[tokio::test]
     async fn local_git_uses_workspace_root_and_shared_result_types() {
-        let root=tempfile::tempdir().unwrap();
-        let other=tempfile::tempdir().unwrap();
-        let backend=Backend::local(root.path()).unwrap();
-        let outside=Backend::local(other.path()).unwrap();
-        assert!(std::process::Command::new("git").args(["init","--quiet"]).current_dir(root.path()).status().unwrap().success());
-        std::fs::write(root.path().join("sample.txt"),"one\n).unwrap();
-        let paths=vec!["sample.txt".to_string()];
-        backend.git_stage(paths.clone(),false).resolve().await.unwrap();
-        let status=backend.git_status().resolve().await.unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let backend = Backend::local(root.path()).unwrap();
+        let outside = Backend::local(other.path()).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(root.path().join("sample.txt"), "one\n").unwrap();
+        let paths = vec!["sample.txt".to_string()];
+        backend
+            .git_stage(paths.clone(), false)
+            .resolve()
+            .await
+            .unwrap();
+        let status = backend.git_status().resolve().await.unwrap();
         assert!(status.is_repo);
-        assert!(status.files.iter().any(|f|f.path=="sample.txt" && f.staged));
-        assert!(!outside.git_status().resolve().await.unwrap().is_repo);
-        backend.git_unstage(paths,false).resolve().await.unwrap();
-        assert!(backend.git_status().resolve().await.unwrap().files.iter().all(|f|!f.staged));
+        assert!(
+            status
+                .files
+                .iter()
+                .any(|f| f.path == "sample.txt" && f.staged)
+        );
+        assert!(
+            outside
+                .git_status()
+                .resolve()
+                .await
+                .unwrap()
+                .files
+                .iter()
+                .all(|f| f.path != "sample.txt")
+        );
+        backend.git_unstage(paths, false).resolve().await.unwrap();
+        assert!(
+            backend
+                .git_status()
+                .resolve()
+                .await
+                .unwrap()
+                .files
+                .iter()
+                .all(|f| !f.staged)
+        );
     }
 }
