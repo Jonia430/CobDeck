@@ -1,9 +1,5 @@
-//! SSH connection setup for the 1.0 shell.
-//!
-//! The form is chrome; this module owns the parts worth testing without a
-//! window: turning the fields into an [`SshConfig`], connecting on the Tokio
-//! runtime, and probing the login directory and shell that name the remote
-//! window and decide where its first tab starts.
+//! Authenticate the SSH control connection, bootstrap Server and read the
+//! login directory via host.info. Terminals are created separately by Server.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,8 +14,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// How long the form waits for a TCP/SSH handshake before reporting a
 /// timeout. Authentication and channel setup are bounded inside `cob-ssh`.
 pub(crate) const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Initial grid until the first frame measures the pane. SSH needs a PTY size
-/// at connect time; the measured grid replaces it immediately.
+/// Default grid in the SSH configuration. Control connections allocate no PTY.
 pub(crate) const DEFAULT_COLS: u16 = 120;
 pub(crate) const DEFAULT_ROWS: u16 = 32;
 pub(crate) const SCROLLBACK: usize = 10_000;
@@ -156,12 +151,11 @@ pub(crate) async fn connect(
         });
     }
     // Deployment needs an absolute directory before host.info is available.
-    let bootstrap = tokio::time::timeout(Duration::from_secs(6), async {
-        Ok::<_, anyhow::Error>(session.control.sftp().await?.canonicalize(".").await?)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())?;
+    let transport = cob_server_bootstrap::SshServerTransport::new(&session.control);
+    let bootstrap = tokio::time::timeout(Duration::from_secs(6), transport.deployment_home())
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
     let client = crate::remote_server::connect_server_client(&session.control, &bootstrap)
         .await
         .map_err(|error| format!("{error:#}"))?;
@@ -206,7 +200,7 @@ impl RemoteWindow {
 }
 
 /// Expand a leading `~` in a remote workspace path to the login directory the
-/// remote shell reported. Only a bare `~` and `~/...` are expanded; `~user`
+/// Server reported. Only a bare `~` and `~/...` are expanded; `~user`
 /// is left to the server, as it would be in a shell.
 pub(crate) fn expand_remote_tilde(raw: &str, home: &str) -> String {
     let raw = raw.trim();
