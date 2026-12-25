@@ -833,6 +833,49 @@ impl SessionHost {
 
     /// Spawn a local PTY session and register its handle by session id.
     pub fn create(&self, config: SessionConfig) -> Result<Arc<SessionHandle>, SessionHostError> {
+        let hosted = self.spawn_hosted(config)?;
+        let handle = Arc::clone(&hosted.handle);
+        let id = handle.id();
+        let wake = handle.wake().clone();
+        if let Err(error) = hosted.spawn_monitors(wake) {
+            self.agents.remove_session(id);
+            handle.kill();
+            return Err(SessionHostError::Spawn(format!(
+                "failed to start session monitors: {error}"
+            )));
+        }
+        // Wait briefly for the actor's initial frame so a fresh attach or
+        // snapshot sees an authoritative picture. A timeout still registers
+        // the session; late frames are folded in by the monitors.
+        let _ = hosted.wait_for_frame(INITIAL_FRAME_TIMEOUT);
+        self.lock_sessions().insert(id, hosted);
+        Ok(handle)
+    }
+
+    /// Create an in-process session for a direct terminal view. The view is
+    /// the sole consumer of frames, wakes and events. No protocol snapshot or
+    /// delta stream is built. Keep the session attached until the owner calls
+    /// [`Self::close`] or drops this host.
+    pub fn create_embedded(
+        &self,
+        config: SessionConfig,
+    ) -> Result<Arc<SessionHandle>, SessionHostError> {
+        let hosted = self.spawn_hosted(config)?;
+        hosted.mark_attached();
+        let handle = Arc::clone(&hosted.handle);
+        self.lock_sessions().insert(handle.id(), hosted);
+        Ok(handle)
+    }
+
+    /// Called by the direct view on metadata changes and exit. Late events
+    /// after close are ignored, just like those from server monitors.
+    pub fn sync_embedded(&self, id: SessionId) {
+        if let Ok(hosted) = self.hosted(id) {
+            hosted.sync_agent_snapshot();
+        }
+    }
+
+    fn spawn_hosted(&self, config: SessionConfig) -> Result<Arc<HostedSession>, SessionHostError> {
         let cols = config.cols.max(2);
         let rows = config.rows.max(1);
         // Spawn outside the registry lock: process creation can block and the
@@ -841,7 +884,6 @@ impl SessionHost {
             spawn_local(config).map_err(|error| SessionHostError::Spawn(error.to_string()))?;
         let id = handle.id();
         let handle = Arc::new(handle);
-        let wake = handle.wake().clone();
         let meta = handle.meta();
         let title = meta
             .title
@@ -861,19 +903,7 @@ impl SessionHost {
         // Register before the monitors start so a metadata event emitted
         // while the session spawns is folded into the initial agent snapshot.
         self.agents.register_session(id, &meta, cwd);
-        if let Err(error) = hosted.spawn_monitors(wake) {
-            self.agents.remove_session(id);
-            handle.kill();
-            return Err(SessionHostError::Spawn(format!(
-                "failed to start session monitors: {error}"
-            )));
-        }
-        // Wait briefly for the actor's initial frame so a fresh attach or
-        // snapshot sees an authoritative picture. A timeout still registers
-        // the session; late frames are folded in by the monitors.
-        let _ = hosted.wait_for_frame(INITIAL_FRAME_TIMEOUT);
-        self.lock_sessions().insert(id, hosted);
-        Ok(handle)
+        Ok(hosted)
     }
 
     /// Create a hosted session from `session.create` parameters.
@@ -1447,6 +1477,46 @@ mod tests {
     fn session_host_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<SessionHost>();
+    }
+
+    #[test]
+    fn embedded_view_owns_frames_and_events_and_syncs_agent_exit() {
+        let host = SessionHost::new();
+        let handle = host.create_embedded(short_lived("embedded")).unwrap();
+        let id = handle.id();
+        assert!(Arc::ptr_eq(&handle, &host.get(id).unwrap()));
+        assert!(host.session_info(id).unwrap().attached);
+        assert!(host.reap_idle_detached(u64::MAX, 1).is_empty());
+        assert!(host.agents().snapshot(id).is_ok());
+        assert!(wait_until(Duration::from_secs(15), || {
+            while let Ok(event) = handle.events().try_recv() {
+                if matches!(event, SessionEvent::Exited { .. }) {
+                    return true;
+                }
+            }
+            false
+        }));
+        assert!(handle.wake().try_recv().is_ok());
+        assert!(handle.frames().take().is_some());
+        host.sync_embedded(id);
+        let snapshot = host.agents().snapshot(id).unwrap();
+        assert_eq!(snapshot.exit_code, Some(7));
+        assert!(!snapshot.running);
+        host.close(id).unwrap();
+        host.sync_embedded(id);
+        assert!(host.agents().snapshot(id).is_err());
+        assert!(host.is_empty());
+    }
+
+    #[test]
+    fn dropping_embedded_host_ends_the_actor_with_a_live_view() {
+        let host = SessionHost::new();
+        let handle = host.create_embedded(long_lived("embedded")).unwrap();
+        drop(host);
+        assert!(wait_until(Duration::from_secs(10), || handle
+            .meta()
+            .ended_ms
+            .is_some()));
     }
 
     #[test]
