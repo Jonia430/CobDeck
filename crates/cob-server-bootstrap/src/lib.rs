@@ -88,6 +88,10 @@ pub trait ServerTransport {
     async fn upload(&self, path: &str, bytes: &[u8]) -> Result<(), BootstrapError>;
 }
 
+// The login shell sees only a fixed launcher. Pass scripts over stdin
+// for probes and installation, but preserve stdin for the attach protocol.
+const DEPLOYMENT_SHELL: &str = r#"/bin/sh -c 'if [ -x /bin/bash ]; then exec /bin/bash --noprofile --norc "$@"; else exec /bin/sh "$@"; fi' sh"#;
+
 /// SSH/SFTP implementation of [`ServerTransport`].
 pub struct SshServerTransport<'a> {
     control: &'a SshControl,
@@ -118,7 +122,12 @@ impl ServerTransport for SshServerTransport<'_> {
     async fn exec(&self, command: &str) -> Result<CommandOutput, BootstrapError> {
         let output = self
             .control
-            .exec(command, EXEC_TIMEOUT, EXEC_MAX_OUTPUT)
+            .exec_with_stdin(
+                &format!("{DEPLOYMENT_SHELL} -s"),
+                format!("{command}\n").as_bytes(),
+                EXEC_TIMEOUT,
+                EXEC_MAX_OUTPUT,
+            )
             .await
             .map_err(|error| BootstrapError::Remote(error.to_string()))?;
         if output.timed_out {
@@ -306,7 +315,7 @@ pub fn prepare_root_command(state_root: &str) -> String {
 pub fn remote_hash_command(path: &str) -> String {
     let path = shell_quote(path);
     format!(
-        "if [ -x {path} ]; then {{ command -v sha256sum >/dev/null 2>&1 && sha256sum {path} || shasum -a 256 {path}; }} 2>/dev/null; fi"
+        "if [ -x {path} ]; then {{ sha256sum < {path} || shasum -a 256 < {path}; }} 2>/dev/null; fi"
     )
 }
 
@@ -327,6 +336,38 @@ pub fn info_command(binary_path: &str) -> String {
     format!("{} --info", shell_quote(binary_path))
 }
 
+// SSH exec still goes through the login shell. Give it only a simple
+// invocation, keeping all control operators and expansions inside /bin/sh.
+fn attach_command(script: &str, paths: &[&str]) -> String {
+    // csh expands history even inside quotes, and fish interprets
+    // backslashes differently. Decode unusual paths only in the inner sh.
+    let encode = paths.iter().any(|path| path.contains(['!', '\\', '\'']));
+    let mut body = String::new();
+    if encode {
+        body.push_str("set --");
+        for index in 1..=paths.len() {
+            body.push_str(&format!(r#" "$(printf "%b" "${index}")""#));
+        }
+        body.push_str("; ");
+    }
+    body.push_str(script);
+    let mut command = format!("{DEPLOYMENT_SHELL} -c {} sh", shell_quote(&body));
+    for path in paths {
+        command.push(' ');
+        if encode {
+            use std::fmt::Write;
+            command.push('\'');
+            for byte in path.bytes() {
+                write!(command, "\\0{byte:03o}").unwrap();
+            }
+            command.push('\'');
+        } else {
+            command.push_str(&shell_quote(path));
+        }
+    }
+    command
+}
+
 /// Command for `SSH exec` that attaches the protocol over stdio.
 ///
 /// `--attach` bridges the exec stream to the persistent daemon, starting one
@@ -345,10 +386,9 @@ pub fn launch_stdio_command_with_ttl(
     let ttl = session_idle_ttl_secs
         .map(|secs| format!(" --session-idle-ttl-seconds {secs}"))
         .unwrap_or_default();
-    format!(
-        "exec {} --attach --state-dir {}{ttl}",
-        shell_quote(binary_path),
-        shell_quote(state_root)
+    attach_command(
+        &format!(r#"exec "$1" --attach --state-dir "$2"{ttl}"#),
+        &[binary_path, state_root],
     )
 }
 
@@ -1028,6 +1068,70 @@ mod tests {
     }
 
     #[test]
+    fn deployment_commands_run_in_available_login_shells() {
+        use std::process::Command;
+        for name in ["sh", "bash", "dash", "zsh", "csh", "tcsh", "fish", "ksh"] {
+            let shell = if cfg!(windows) {
+                format!(r"C:\Program Files\Git\usr\bin\{name}.exe")
+            } else {
+                name.to_owned()
+            };
+            let run = |cmd: &str, script: Option<&str>| {
+                use std::io::Write;
+                use std::process::Stdio;
+                let mut child = Command::new(&shell);
+                if cfg!(windows) {
+                    child.env("PATH", r"C:\Program Files\Git\usr\bin");
+                }
+                let mut process = child
+                    .args(["-c", cmd])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                if let Some(script) = script {
+                    writeln!(process.stdin.take().unwrap(), "{script}")?;
+                }
+                process.wait_with_output()
+            };
+            if matches!(run("exit 0", None), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                continue;
+            }
+            eprintln!("testing {shell}");
+            let check = |cmd: &str| {
+                let out = if cmd.starts_with(DEPLOYMENT_SHELL) {
+                    run(cmd, None)
+                } else {
+                    run(&format!("{DEPLOYMENT_SHELL} -s"), Some(cmd))
+                }
+                .unwrap();
+                assert!(out.status.success(), "{shell}: {cmd}: {out:?}");
+                String::from_utf8(out.stdout).unwrap()
+            };
+            assert_eq!(check(probe_target_command()).lines().count(), 2);
+            let dir = format!("test-shell-{} it's ! $x", uuid::Uuid::new_v4());
+            let temp = format!("{dir}/upload");
+            let path = format!("{dir}/server");
+            check(&prepare_root_command(&dir));
+            assert!(check(&remote_hash_command(&path)).is_empty());
+            let stub = b"#!/bin/sh\nprintf '%s\\n' \"$@\"\n";
+            std::fs::write(&temp, stub).unwrap();
+            check(&finalize_upload_command(&temp, &path));
+            assert_eq!(
+                parse_hash_output(&check(&remote_hash_command(&path))),
+                Some(sha256_hex(stub))
+            );
+            assert_eq!(check(&info_command(&path)).trim(), "--info");
+            assert_eq!(
+                check(&launch_stdio_command_with_ttl(&path, &dir, Some(42))),
+                format!("--attach\n--state-dir\n{dir}\n--session-idle-ttl-seconds\n42\n")
+            );
+            check(&cleanup_upload_command(&path));
+            std::fs::remove_dir(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn command_builders_quote_paths_with_spaces_and_quotes() {
         let root = remote_state_root("/home/it's me").unwrap();
         assert_eq!(root, "/home/it's me/.cobdeck");
@@ -1037,8 +1141,9 @@ mod tests {
             "single quote must be escaped: {command}"
         );
         let launch = launch_stdio_command(&format!("{root}/cobdeck-server-v0.2.4"), &root);
-        assert!(launch.starts_with("exec "));
-        assert!(launch.ends_with("--attach --state-dir '/home/it'\\''s me/.cobdeck'"));
+        assert!(launch.starts_with(DEPLOYMENT_SHELL));
+        assert!(launch.contains(r#"exec "$1" --attach --state-dir "$2""#));
+        assert!(!launch.contains("it's me"));
         assert!(
             !launch.contains("--stdio"),
             "launch must use the persistent daemon"
