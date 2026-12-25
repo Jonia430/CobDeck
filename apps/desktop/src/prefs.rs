@@ -9,7 +9,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use cob_config::{
     AutoSaveMode, TerminalMiddleClickAction, TerminalRightClickAction, TerminalSelectionAction,
@@ -430,22 +429,6 @@ fn normalize_workspace_session_idle_days(days: u32) -> u32 {
     } else {
         DEFAULT_WORKSPACE_SESSION_IDLE_DAYS
     }
-}
-
-/// Current workspace session retention in seconds for server launch/attach.
-/// Kept in a process-wide atomic so background Tokio tasks can read it.
-static WORKSPACE_SESSION_TTL_SECS: AtomicU64 =
-    AtomicU64::new(DEFAULT_WORKSPACE_SESSION_IDLE_DAYS as u64 * 86_400);
-
-pub fn workspace_session_ttl_secs() -> u64 {
-    WORKSPACE_SESSION_TTL_SECS.load(Ordering::Relaxed)
-}
-
-fn publish_workspace_session_ttl(prefs: &Prefs) {
-    WORKSPACE_SESSION_TTL_SECS.store(
-        prefs.workspace_session_idle_days as u64 * 86_400,
-        Ordering::Relaxed,
-    );
 }
 
 fn default_language() -> String {
@@ -1071,7 +1054,6 @@ fn save(prefs: &Prefs) {
 /// Load the prefs, install them as the global and apply the gpui-kit theme.
 pub fn install(cx: &mut App) {
     let prefs = load();
-    publish_workspace_session_ttl(&prefs);
     crate::i18n::set_language(&prefs.language);
     apply_theme(&prefs, cx);
     cx.set_global(prefs);
@@ -1094,7 +1076,6 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Prefs)) {
     prefs.workspace_session_idle_days =
         normalize_workspace_session_idle_days(prefs.workspace_session_idle_days);
     normalize_shortcuts(&mut prefs.shortcuts);
-    publish_workspace_session_ttl(&prefs);
     save(&prefs);
     crate::i18n::set_language(&prefs.language);
     apply_theme(&prefs, cx);

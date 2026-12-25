@@ -131,13 +131,9 @@ impl ServerFs {
         let install = ensure_server(&transport, home, version, server_binary, expected_target)
             .await
             .map_err(map_bootstrap_error)?;
-        let stream = open_stdio_stream_with_ttl(
-            control,
-            &install,
-            Some(crate::prefs::workspace_session_ttl_secs()),
-        )
-        .await
-        .map_err(map_bootstrap_error)?;
+        let stream = open_stdio_stream_with_ttl(control, &install, None)
+            .await
+            .map_err(map_bootstrap_error)?;
         let (client, _welcome) = Client::connect(stream, identity)
             .await
             .map_err(|error| map_client_error(error, home))?;

@@ -6513,7 +6513,10 @@ impl DeleteDialogMode {
     }
 }
 
+mod session_tree;
+
 pub struct DeckApp {
+    tree: Option<session_tree::Tree>,
     workspaces: WorkspaceSet,
     active_ws: String,
     spaces: HashMap<String, Space>,
@@ -6986,6 +6989,7 @@ impl DeckApp {
         };
         self.active_host = Some(target.identity.clone());
         self.active_host_error = target.error.take();
+        self.tree = None;
         target.state.install(self);
         // The host's panes were hidden while the theme may have changed; give
         // them the current palette and font size before they paint again.
@@ -8331,6 +8335,7 @@ impl DeckApp {
             active_host_error: None,
             #[cfg(test)]
             transport_fixture_home: None,
+            tree: None,
             host_generation: 0,
             server_sessions: ServerSessionRegistry::new(),
             root_focus: cx.focus_handle(),
@@ -8686,35 +8691,19 @@ impl DeckApp {
         if self.is_remote() && !self.remote_connected() {
             return;
         }
+        if self.await_tree(id, window, cx) {
+            return;
+        }
         if !self.workspaces.activate(id) {
             return;
         }
         let previous_ws = self.active_ws.clone();
         let now = unix_now_secs();
-        let ttl_days = u64::from(cx.global::<Prefs>().workspace_session_idle_days.max(1));
-        let ttl_secs = ttl_days.saturating_mul(86_400);
         // The workspace that was active until now was in use, so switching away
         // must not make it look idle since its original opening.
         if !previous_ws.is_empty() && previous_ws != id {
             self.workspaces.touch_opened(&previous_ws, now);
         }
-        let live_active = previous_ws == id && self.spaces.contains_key(id);
-        let last_opened = self
-            .workspaces
-            .get(id)
-            .map(Workspace::last_opened_at)
-            .unwrap_or(0);
-        let expired = !live_active && last_opened > 0 && now.saturating_sub(last_opened) > ttl_secs;
-        let workspace_name = self
-            .workspaces
-            .get(id)
-            .map(|workspace| workspace.name.clone())
-            .unwrap_or_default();
-        let reclaimed = if expired {
-            self.reclaim_expired_workspace_sessions(id, cx)
-        } else {
-            0
-        };
         self.workspaces.mark_opened(id, now);
         self.stop_files_watcher();
         self.active_ws = id.to_string();
@@ -8725,6 +8714,11 @@ impl DeckApp {
         // click; only the workspace the user settles on is written.
         self.schedule_workspace_save(cx);
         self.ensure_space(id, window, cx);
+        if self.tree.is_some() {
+            for pane_id in self.visible_pane_ids() {
+                self.restore_deferred_remote_terminal(&pane_id, window, cx);
+            }
+        }
         let files_unloaded = self
             .current_space()
             .is_some_and(|space| !space.files.children.contains_key(""));
@@ -8776,67 +8770,7 @@ impl DeckApp {
         self.focus_active_tab(window, cx);
         // Each workspace keeps its own SEARCH box, mode, toggles and rows.
         self.refresh_tool_panels(cx);
-        if reclaimed > 0 {
-            self.persist_layouts(cx);
-            window.push_notification(
-                Notification::info(tr_args(
-                    "工作区「{name}」超过 {days} 天未打开，已回收 {count} 个远端会话并恢复布局",
-                    &[
-                        ("name", workspace_name),
-                        ("days", ttl_days.to_string()),
-                        ("count", reclaimed.to_string()),
-                    ],
-                )),
-                cx,
-            );
-        }
         cx.notify();
-    }
-
-    /// Reclaim the remote server sessions of one idle workspace before its
-    /// layout is restored. Identity records are stripped from the saved layout
-    /// so restored terminal panes start fresh sessions instead of attaching.
-    fn reclaim_expired_workspace_sessions(&mut self, id: &str, cx: &mut Context<Self>) -> usize {
-        let mut ids = Vec::new();
-        if let Some(stored) = self.layouts.workspaces.get_mut(id) {
-            for record in stored.panes.values_mut() {
-                if let Some(identity) = record.server_session.take() {
-                    ids.push(identity.session_id);
-                }
-            }
-        }
-        if let Some(space) = self.spaces.remove(id) {
-            for record in space.deferred_remote_terminals.values() {
-                if let Some(identity) = record.server_session.as_ref() {
-                    ids.push(identity.session_id.clone());
-                }
-            }
-            for pending in space.pending_remote_panes.values() {
-                if let Some(identity) = pending.record().server_session.as_ref() {
-                    ids.push(identity.session_id.clone());
-                }
-            }
-            let terminals: Vec<Entity<TerminalPane>> = space
-                .panes
-                .values()
-                .filter_map(PaneItem::terminal)
-                .cloned()
-                .collect();
-            for terminal in &terminals {
-                if let Some((session_id, _)) = terminal.read(cx).server_session_identity() {
-                    ids.push(session_id.to_string());
-                }
-            }
-            for terminal in terminals {
-                terminal.update(cx, |pane, cx| pane.kill(cx));
-            }
-        }
-        self.server_sessions.remove_workspace(id);
-        ids.sort();
-        ids.dedup();
-        let count = ids.len();
-        self.close_server_sessions_by_id(ids);
-        count
     }
 
     /// Explicitly close server sessions that have no live pane handle (for
@@ -9955,7 +9889,7 @@ impl DeckApp {
                 !workspace.is_closed() && !self.hidden_workspaces.contains(&workspace.id)
             })
             .count();
-        if open_visible <= 1 {
+        if open_visible <= 1 && self.tree.is_none() {
             window.push_notification(Notification::error(tr("至少保留一个打开的工作区")), cx);
             return;
         }
@@ -9986,6 +9920,16 @@ impl DeckApp {
                 .collect();
             for terminal in terminals {
                 terminal.update(cx, |pane, cx| pane.kill(cx));
+            }
+        }
+        if let Some(tree) = self.tree.as_mut() {
+            tree.detach(id);
+            if let Some(host) = self.active_host_id() {
+                self.drop_workspace_pane_docks(&host, id);
+            }
+            if was_active && open_visible <= 1 {
+                self.stop_files_watcher();
+                self.active_ws.clear();
             }
         }
         self.workspaces.set_closed(id, true);
@@ -10852,6 +10796,11 @@ impl DeckApp {
                 }
             }
             workspaces.insert(id.clone(), WorkspaceLayout { layout, panes });
+        }
+        if let Some(tree) = self.tree.as_mut() {
+            for (id, layout) in &workspaces {
+                tree.save(id, layout);
+            }
         }
         self.layouts.update_open_workspaces(workspaces.clone());
         self.layouts.sidebar.width = self.sidebar_width;
@@ -15039,9 +14988,12 @@ impl DeckApp {
                     self.prompt_error(tr("名称不能为空"));
                     return;
                 }
-                if !self.workspaces.rename(&id, raw) {
+                if !self.workspaces.rename(&id, raw.clone()) {
                     self.prompt_error(tr("重命名失败"));
                     return;
+                }
+                if let Some(tree) = self.tree.as_mut() {
+                    tree.rename(&id, raw);
                 }
                 self.save_workspaces();
                 self.close_prompt(window, cx);
@@ -15828,6 +15780,9 @@ impl DeckApp {
     }
 
     fn apply_prefs(&mut self, cx: &mut Context<Self>) {
+        if let Some(tree) = self.tree.as_mut() {
+            tree.retention(cx.global::<Prefs>().workspace_session_idle_days.max(1));
+        }
         let palette = terminal_palette(cx);
         let font_size = px(prefs::terminal_size(cx));
         let preview_tabs = cx.global::<Prefs>().preview_tabs;
@@ -24667,7 +24622,7 @@ fn settings_view(
                             ),
                         )
                         .description(tr(
-                            "工作区超过该天数未打开时回收其远端会话，下次打开只恢复布局并提示",
+                            "工作区关闭或所有客户端断开达到该天数后，服务器结束相关进程并保留布局",
                         )),
                     ]),
                 ),

@@ -14,9 +14,11 @@ mod error;
 mod files;
 mod git;
 mod host;
+mod manager;
 mod search;
 mod sessions;
 mod transfer;
+pub use workspace::SessionManager;
 mod workspace;
 
 pub use agents::{AGENT_PUSH_QUEUE_LIMIT, AgentHost, AgentHostError, AgentPushDrain, AgentStream};

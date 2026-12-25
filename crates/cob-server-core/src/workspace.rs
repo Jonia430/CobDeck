@@ -45,9 +45,14 @@ use serde_json::Value;
 
 use crate::agents::AgentHost;
 use crate::error::CoreError;
+use crate::manager::{SessionState, now, terminal_ids};
 use crate::search::CancelSignal;
 use crate::sessions::SessionHost;
 use crate::{files, git, host, search, transfer};
+use cob_server_protocol::{
+    METHOD_TREE_ATTACH, METHOD_TREE_DETACH, METHOD_TREE_RETENTION, METHOD_TREE_UPDATE,
+    SessionSnapshot, TreeAttach, TreeRetention, TreeUpdate,
+};
 
 /// Maximum number of events retained per workspace for `events.since`.
 pub const EVENT_LOG_LIMIT: usize = 256;
@@ -122,11 +127,20 @@ pub struct RecordPayload {
     pub payload: Value,
 }
 
-/// Authority over every opened workspace in one server process.
-pub struct Core {
+/// One per private user endpoint. Only the default session is routable in v1.
+pub struct SessionManager {
+    default: Session,
+}
+
+struct Session {
+    state: Mutex<SessionState>,
     inner: Mutex<Inner>,
+    terminals: SessionHost,
+}
+
+pub struct Core {
+    manager: SessionManager,
     broadcast: Arc<Broadcast>,
-    sessions: SessionHost,
     transfers: Mutex<transfer::Transfers>,
     idempotency: Mutex<IdempotencyCache>,
     upload_progress_interval: Duration,
@@ -400,15 +414,104 @@ struct Workspace {
 }
 
 impl Core {
+    fn manager(&self) -> std::sync::MutexGuard<'_, SessionState> {
+        self.manager
+            .default
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn with_session_store(self, dir: PathBuf) -> std::io::Result<Self> {
+        let manager = SessionState::load(dir.join("default.json"))?;
+        self.lock_inner().next_id = manager
+            .session
+            .workspaces
+            .iter()
+            .filter_map(|ws| ws.id.strip_prefix("ws-")?.parse().ok())
+            .max()
+            .unwrap_or(0);
+        let roots: Vec<_> = manager
+            .session
+            .workspaces
+            .iter()
+            .filter(|ws| ws.attached)
+            .map(|ws| ws.root.clone())
+            .collect();
+        *self.manager() = manager;
+        for root in roots {
+            if let Err(e) = self.open_workspace(&root) {
+                log::warn!("restore workspace {root}: {e}");
+            }
+        }
+        Ok(self)
+    }
+
+    pub fn client_connected(&self) {
+        self.manager().clients += 1;
+    }
+    pub fn client_disconnected(&self) {
+        let mut manager = self.manager();
+        manager.clients -= 1;
+        if manager.clients == 0 {
+            manager.idle_since = now();
+        }
+    }
+
+    pub fn tree_since(&self, revision: u64) -> Option<SessionSnapshot> {
+        let manager = self.manager();
+        (manager.session.revision != revision).then(|| manager.snapshot())
+    }
+
+    /// Returns true once the last user session has expired.
+    pub fn reap_sessions(&self, time: u64, default_secs: u64) -> bool {
+        let mut manager = self.manager();
+        let ttl = if default_secs == 604800 {
+            u64::from(manager.session.idle_days) * 86400
+        } else {
+            default_secs
+        };
+        if ttl == 0 {
+            return false;
+        }
+        let expired = manager.clients == 0 && time.saturating_sub(manager.idle_since) >= ttl;
+        let mut changed = false;
+        for ws in &mut manager.session.workspaces {
+            if expired || (!ws.attached && time.saturating_sub(ws.last_active_at) >= ttl) {
+                if self.release_workspace(&ws.id) {
+                    for id in terminal_ids(ws) {
+                        let _ = self.manager.default.terminals.close(id);
+                    }
+                    crate::manager::clear_terminals(ws);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            manager.session.revision += 1;
+        }
+        if expired {
+            for handle in self.manager.default.terminals.list() {
+                let _ = self.manager.default.terminals.close(handle.id());
+            }
+        }
+        expired
+    }
+
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(Inner {
-                workspaces: Vec::new(),
-                next_id: 0,
-                git_locks: HashMap::new(),
-            }),
+            manager: SessionManager {
+                default: Session {
+                    state: Mutex::default(),
+                    inner: Mutex::new(Inner {
+                        workspaces: Vec::new(),
+                        next_id: 0,
+                        git_locks: HashMap::new(),
+                    }),
+                    terminals: SessionHost::new(),
+                },
+            },
             broadcast: Arc::new(Broadcast::new()),
-            sessions: SessionHost::new(),
             transfers: Mutex::new(transfer::Transfers::new()),
             idempotency: Mutex::new(IdempotencyCache::default()),
             upload_progress_interval: UPLOAD_PROGRESS_EVENT_INTERVAL,
@@ -474,20 +577,20 @@ impl Core {
     /// The server-wide local session registry. Sessions are independent of
     /// opened workspaces and client connections.
     pub fn sessions(&self) -> &SessionHost {
-        &self.sessions
+        &self.manager.default.terminals
     }
 
     /// The authoritative per-session agent-state host attached to
     /// [`Self::sessions`].
     pub fn agents(&self) -> &AgentHost {
-        self.sessions.agents()
+        self.manager.default.terminals.agents()
     }
 
     /// Configure the directory used to persist per-session agent snapshots.
     /// [`Core::new`] keeps agent state in memory with no disk dependency.
     pub fn with_agents_dir(mut self, dir: PathBuf) -> Self {
-        let sessions = std::mem::take(&mut self.sessions);
-        self.sessions = sessions.with_agents_dir(dir);
+        let sessions = std::mem::take(&mut self.manager.default.terminals);
+        self.manager.default.terminals = sessions.with_agents_dir(dir);
         self
     }
 
@@ -521,16 +624,27 @@ impl Core {
         }
         let fs = LocalFs::new(root).map_err(CoreError::from_fs)?;
         let canonical = fs.root().to_path_buf();
+        let mut manager = self.manager();
         let mut inner = self.lock_inner();
         if let Some(existing) = inner
             .workspaces
             .iter()
             .find(|workspace| workspace.root == canonical)
         {
-            return Ok(existing.info());
+            let info = existing.info();
+            manager.open(&info)?;
+            return Ok(info);
         }
-        inner.next_id += 1;
-        let id = format!("ws-{}", inner.next_id);
+        let id = manager
+            .session
+            .workspaces
+            .iter()
+            .find(|ws| Path::new(&ws.root) == canonical)
+            .map(|ws| ws.id.clone())
+            .unwrap_or_else(|| {
+                inner.next_id += 1;
+                format!("ws-{}", inner.next_id)
+            });
         let name = canonical
             .file_name()
             .and_then(|name| name.to_str())
@@ -552,6 +666,7 @@ impl Core {
             _watcher: watcher,
         };
         let info = workspace.info();
+        manager.open(&info)?;
         inner.workspaces.push(workspace);
         Ok(info)
     }
@@ -563,6 +678,22 @@ impl Core {
 
     /// Close one workspace. Returns `false` when the id is not open.
     pub fn close_workspace(&self, workspace_id: &str) -> bool {
+        let mut manager = self.manager();
+        if manager.detach(workspace_id).is_err() {
+            return false;
+        }
+        if manager
+            .session
+            .workspaces
+            .iter()
+            .any(|ws| ws.id == workspace_id && ws.layout.is_some())
+        {
+            return true;
+        }
+        self.release_workspace(workspace_id)
+    }
+
+    fn release_workspace(&self, workspace_id: &str) -> bool {
         let removed = {
             let mut inner = self.lock_inner();
             let Some(index) = inner
@@ -700,6 +831,54 @@ impl Core {
             METHOD_AGENT_DISCOVER => {
                 let result = host::discover_agents();
                 to_value(&result)
+            }
+            METHOD_TREE_ATTACH => {
+                let request: TreeAttach = parse_params(params)?;
+                let manager = self.manager();
+                if request.session_id != manager.session.session_id {
+                    return Err(ProtocolError::new(ErrorCode::NotFound, "unknown session"));
+                }
+                to_value(&manager.snapshot())
+            }
+            METHOD_TREE_UPDATE => {
+                let change: TreeUpdate = parse_params(params)?;
+                to_value(
+                    &self
+                        .manager()
+                        .update(change, &self.manager.default.terminals)?,
+                )
+            }
+            cob_server_protocol::METHOD_TREE_RENAME => {
+                let change: cob_server_protocol::TreeRename = parse_params(params)?;
+                if change.name.trim().is_empty() {
+                    return Err(CoreError::invalid_params("empty workspace name").into());
+                }
+                let mut manager = self.manager();
+                let mut next = manager.session.clone();
+                let row = next
+                    .workspaces
+                    .iter_mut()
+                    .find(|r| r.id == change.workspace_id)
+                    .ok_or_else(|| CoreError::workspace_not_found(&change.workspace_id))?;
+                row.name = change.name.trim().to_owned();
+                manager.commit(next)?;
+                to_value(&true)
+            }
+            METHOD_TREE_DETACH => {
+                let request: CloseWorkspaceParams = parse_params(params)?;
+                self.manager().detach(&request.workspace_id)?;
+                to_value(&true)
+            }
+            METHOD_TREE_RETENTION => {
+                let request: TreeRetention = parse_params(params)?;
+                if request.idle_days == 0 {
+                    return Err(CoreError::invalid_params("idle_days must be positive").into());
+                }
+                let mut manager = self.manager();
+                let mut next = manager.session.clone();
+                next.idle_days = request.idle_days;
+                manager.commit(next)?;
+                to_value(&true)
             }
             METHOD_WORKSPACE_OPEN => {
                 let params: OpenWorkspaceParams = parse_params(params)?;
@@ -1336,7 +1515,9 @@ impl Core {
     }
 
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner
+        self.manager
+            .default
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }

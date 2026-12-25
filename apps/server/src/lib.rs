@@ -80,6 +80,7 @@ impl ServerConfig {
                 CAPABILITY_TERMINAL.to_string(),
                 CAPABILITY_AGENT.to_string(),
                 CAPABILITY_HOST.to_string(),
+                cob_server_protocol::CAPABILITY_TREE.to_string(),
             ],
             heartbeat_interval: Duration::from_millis(DEFAULT_HEARTBEAT_INTERVAL_MS),
             session_idle_ttl_secs: DEFAULT_SESSION_IDLE_TTL_SECS,
@@ -462,6 +463,7 @@ struct AttachedSession {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.core.client_disconnected();
         for attached in self.attached_sessions.values() {
             self.core.sessions().mark_detached(attached.session);
         }
@@ -472,6 +474,7 @@ impl Drop for Connection {
 pub struct Connection {
     config: ServerConfig,
     core: Arc<Core>,
+    tree_revision: Option<u64>,
     subscriptions: HashMap<String, TopicFilter>,
     events_rx: Option<EventStream>,
     attached_sessions: HashMap<String, AttachedSession>,
@@ -503,7 +506,9 @@ impl Connection {
     pub fn with_core(config: ServerConfig, core: Arc<Core>) -> Self {
         let now = Instant::now();
         let interval = config.heartbeat_interval;
+        core.client_connected();
         Self {
+            tree_revision: None,
             config,
             core,
             subscriptions: HashMap::new(),
@@ -554,6 +559,19 @@ impl Connection {
         if let Some(events_rx) = self.events_rx.as_ref() {
             let drain = events_rx.drain();
             self.write_drain(out, drain)?;
+        }
+        if let Some(revision) = self.tree_revision
+            && let Some(snapshot) = self.core.tree_since(revision)
+        {
+            self.tree_revision = Some(snapshot.revision);
+            write_message(
+                out,
+                &ServerMessage::Event {
+                    topic: cob_server_protocol::TOPIC_TREE_CHANGED.into(),
+                    seq: snapshot.revision,
+                    payload: serde_json::json!(snapshot),
+                },
+            )?;
         }
         self.poll_session_pushes(out)?;
         self.poll_agent_pushes(out)?;
@@ -767,6 +785,11 @@ impl Connection {
         } else {
             self.next_ping_at.saturating_duration_since(now)
         };
+        let heartbeat = if self.tree_revision.is_some() {
+            heartbeat.min(Duration::from_millis(250))
+        } else {
+            heartbeat
+        };
         if self.pending.is_empty() {
             heartbeat
         } else {
@@ -870,6 +893,13 @@ impl Connection {
                 self.spawn_git_query(id, other, params);
                 None
             }
+            cob_server_protocol::METHOD_TREE_ATTACH => Some(match self.core.call(method, params) {
+                Ok(value) => {
+                    self.tree_revision = value["revision"].as_u64();
+                    ServerMessage::response_ok(id, value)
+                }
+                Err(error) => ServerMessage::response_err(id, error),
+            }),
             other => Some(match self.core.call(other, params) {
                 Ok(value) => ServerMessage::response_ok(id, value),
                 Err(error) => ServerMessage::response_err(id, error),
@@ -3032,6 +3062,111 @@ mod tests {
         let capabilities = ServerConfig::new().capabilities;
         assert!(capabilities.contains(&CAPABILITY_SESSION.to_string()));
         assert!(capabilities.contains(&CAPABILITY_TERMINAL.to_string()));
+    }
+
+    #[test]
+    fn shared_tree_conflicts_detach_reap_and_restore() {
+        use cob_server_protocol::*;
+        use serde_json::json;
+        let state = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let store = || {
+            Core::new()
+                .with_session_store(state.path().to_owned())
+                .unwrap()
+        };
+        let core = Arc::new(store());
+        let _cleanup = SessionCleanup::new(&core);
+        let mut a = Connection::with_core(session_config(), core.clone());
+        let mut b = Connection::with_core(session_config(), core.clone());
+        let attach = json!({"session_id":"default"});
+        assert_eq!(
+            request_err(
+                &mut b,
+                1,
+                METHOD_TREE_ATTACH,
+                json!({"session_id":"unknown"})
+            )
+            .code,
+            ErrorCode::NotFound
+        );
+        let first = request_ok(&mut b, 2, METHOD_TREE_ATTACH, attach.clone());
+        assert_eq!(first["idle_days"], 7);
+        let open = json!({"root":root.path()});
+        let id = request_ok(&mut a, 1, METHOD_WORKSPACE_OPEN, open.clone())["id"].clone();
+        let created = request_ok(
+            &mut a,
+            2,
+            METHOD_SESSION_CREATE,
+            json!({"cols":80,"rows":24}),
+        );
+        let terminal = created["session"]["session_id"].as_str().unwrap();
+        let layout = json!({
+            "layout":{"tabs":[{"id":"tab","title":"split","active_pane":"e",
+                "root":{"type":"split","split_id":"s","direction":"row","ratio":0.4,
+                    "first":{"type":"leaf","pane_id":"t"},"second":{"type":"leaf","pane_id":"e"}}},
+                {"id":"diff","title":"diff","root":{"type":"leaf","pane_id":"d"}}],"active_tab":"tab"},
+            "panes":{"t":PaneRecord::terminal("shell","/").with_server_session(terminal,"term"),
+                "e":PaneRecord::editor("editor","a.txt"),"d":PaneRecord::commit("diff","HEAD")}
+        });
+        let update = json!({"workspace_id":id,"expected_revision":0,"layout":layout});
+        let mut invalid = update.clone();
+        invalid["layout"]["panes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("t");
+        assert_eq!(
+            request_err(&mut a, 3, METHOD_TREE_UPDATE, invalid).code,
+            ErrorCode::InvalidParams
+        );
+        assert_eq!(request_ok(&mut a, 4, METHOD_TREE_UPDATE, update.clone()), 1);
+        assert_eq!(
+            request_err(&mut b, 3, METHOD_TREE_UPDATE, update).code,
+            ErrorCode::Conflict
+        );
+        let events = drain_events(&mut b, &mut vec![]);
+        let [ServerMessage::Event { topic, payload, .. }] = events.as_slice() else {
+            panic!("{events:?}")
+        };
+        assert_eq!(topic, TOPIC_TREE_CHANGED);
+        assert_eq!(
+            payload["workspaces"][0]["layout"]["panes"]["t"]["server_session"]["session_id"],
+            terminal
+        );
+        assert!(!core.reap_sessions(u64::MAX, 604800));
+        assert_eq!(core.sessions().len(), 1);
+        assert_eq!(
+            request_ok(&mut a, 5, METHOD_TREE_RETENTION, json!({"idle_days":2})),
+            true
+        );
+        assert_eq!(
+            request_ok(&mut a, 6, METHOD_TREE_DETACH, json!({"workspace_id":id})),
+            true
+        );
+        let detached = request_ok(&mut b, 4, METHOD_TREE_ATTACH, attach.clone());
+        let row = &detached["workspaces"][0];
+        assert_eq!(row["attached"], false);
+        assert!(row.get("layout").is_none());
+        let time = row["last_active_at"].as_u64().unwrap();
+        assert!(!core.reap_sessions(time + 172799, 604800));
+        assert_eq!(core.sessions().len(), 1);
+        assert!(!core.reap_sessions(time + 172800, 604800));
+        assert!(core.sessions().is_empty());
+        assert!(core.list_workspaces().is_empty());
+        drop(a);
+        drop(b);
+        assert!(core.reap_sessions(u64::MAX, 604800));
+        let restored = store();
+        assert_eq!(
+            restored.call(METHOD_WORKSPACE_OPEN, &open).unwrap()["id"],
+            id
+        );
+        let view = restored.call(METHOD_TREE_ATTACH, &attach).unwrap();
+        assert_eq!(view["idle_days"], 2);
+        let layout = &view["workspaces"][0]["layout"];
+        assert_eq!(layout["layout"]["tabs"][0]["active_pane"], "e");
+        assert_eq!(layout["panes"]["d"]["commit"], "HEAD");
+        assert!(layout["panes"]["t"].get("server_session").is_none());
     }
 
     #[test]

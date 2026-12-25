@@ -314,7 +314,7 @@ pub fn run_daemon(layout: &StateLayout, config: ServerConfig, core: Core) -> any
         other => anyhow::Error::new(other),
     })?;
     let endpoint = ipc_endpoint(layout).context("failed to derive the daemon endpoint")?;
-    let core = Arc::new(core);
+    let core = Arc::new(core.with_session_store(layout.sessions_dir())?);
     spawn_session_reaper(&core, config.session_idle_ttl_secs);
     match endpoint {
         #[cfg(unix)]
@@ -355,15 +355,9 @@ fn spawn_session_reaper(core: &Arc<Core>, ttl_secs: u64) {
         .spawn(move || {
             loop {
                 std::thread::sleep(interval);
-                let closed = core
-                    .sessions()
-                    .reap_idle_detached(unix_now_secs(), ttl_secs);
-                if !closed.is_empty() {
-                    log::info!(
-                        "daemon: reaped {} idle detached session(s): {:?}",
-                        closed.len(),
-                        closed
-                    );
+                if core.reap_sessions(unix_now_secs(), ttl_secs) {
+                    log::info!("daemon: last session expired");
+                    std::process::exit(0);
                 }
             }
         })

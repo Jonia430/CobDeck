@@ -320,7 +320,7 @@ fn serve_stdio(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         io::stdin(),
         io::stdout().lock(),
         config,
-        std::sync::Arc::new(build_core(&args, &layout)),
+        std::sync::Arc::new(build_core(&args, &layout).with_session_store(layout.sessions_dir())?),
     )?;
     Ok(())
 }

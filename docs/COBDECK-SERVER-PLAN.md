@@ -1515,7 +1515,11 @@ Desktop (cobdeck)
 
 ## 49. 远端会话层级目标模型：SessionManager / Session / Workspace / Tab / Pane / Agent（2026-12-25 确定）
 
-> 状态：**方向已确认，尚未实现**。在 M2/M3 已落地的终端投影会话、AgentHost、workspace 运行态与 `--attach` 传输之上扩展；替代 §13.1“布局不归 server”的旧边界。实现波次与任务切片待后续规划。
+> 状态：**默认 Session 首版已实现，待真实远端联调**。替代 §13.1 的旧布局边界。命名 Session 与选择弹窗留待后续。
+
+首版沿用协议 v1，新增 `tree` capability。连接用 `tree.attach` 选择 `default`，用 `workspace.open` 打开或重新附着工作区。`tree.update` 按工作区版本提交布局，冲突时重新读取快照。`tree.changed` 向同 Session 的客户端推送最新快照，分离工作区只返回元数据。另有 `tree.detachWorkspace`、`tree.renameWorkspace` 和 `tree.retention`。原 `session.*` 保留为终端 RPC。
+
+布局原子写入 server 的 `sessions_dir()/default.json`。运行中的终端编号只在当前 daemon 内有效。工作区从分离时起计时，Session 从最后一个连接断开时起计时，两者共用保留天数（默认 7 天）。远端桌面先读取服务器布局，本地布局仅作缓存。遇到未保存编辑器时暂缓替换该工作区，避免丢失编辑内容。
 
 ### 49.1 层级与职责
 

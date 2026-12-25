@@ -25,9 +25,11 @@ use serde_json::Value;
 mod agent;
 mod host;
 mod session;
+mod tree;
 pub use agent::*;
 pub use host::*;
 pub use session::*;
+pub use tree::*;
 
 /// Highest protocol version understood by this build.
 pub const PROTOCOL_VERSION: u32 = 1;

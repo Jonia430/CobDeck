@@ -138,6 +138,66 @@ async fn handshake_health_echo_heartbeat_and_graceful_close() {
 }
 
 #[tokio::test]
+async fn session_tree_survives_stdio_restart() {
+    use cob_server_protocol::*;
+    let state = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let open = OpenWorkspaceParams {
+        root: project.path().display().to_string(),
+    };
+    for restart in [false, true] {
+        let mut server = connect_command(
+            &mut server_command(state.path(), 1000),
+            ClientIdentity::default(),
+        )
+        .await
+        .unwrap();
+        eprintln!("stdio server pid {:?}", server.child.id());
+        let client = &server.client;
+        let mut events = client.event_receiver().await;
+        let initial = client.attach_tree().await.unwrap();
+        if restart {
+            assert_eq!(initial.idle_days, 14);
+            assert!(!initial.workspaces[0].attached);
+            assert!(initial.workspaces[0].layout.is_none());
+        }
+        let info: WorkspaceInfo = client
+            .request_typed(METHOD_WORKSPACE_OPEN, &open)
+            .await
+            .unwrap();
+        let event = timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.topic, TOPIC_TREE_CHANGED);
+        let snapshot: SessionSnapshot = serde_json::from_value(event.payload).unwrap();
+        let row = &snapshot.workspaces[0];
+        assert_eq!(row.id, info.id);
+        let layout: WorkspaceLayout = serde_json::from_value(serde_json::json!({
+            "layout":{"tabs":[{"id":"tab","title":"file","root":{"type":"leaf","pane_id":"edit"}}]},
+            "panes":{"edit":PaneRecord::editor("main.rs","src/main.rs")}
+        }))
+        .unwrap();
+        if restart {
+            assert_eq!(row.layout.as_ref(), Some(&layout));
+        } else {
+            client
+                .update_tree(&TreeUpdate {
+                    workspace_id: info.id.clone(),
+                    expected_revision: row.revision,
+                    layout,
+                })
+                .await
+                .unwrap();
+            assert!(client.set_tree_retention(14).await.unwrap());
+            assert!(client.detach_workspace(info.id).await.unwrap());
+        }
+        server.client.close().await;
+        assert!(wait_exit(&mut server.child).await.success());
+    }
+}
+
+#[tokio::test]
 async fn single_instance_lock_and_reconnect_after_clean_exit() {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = dir.path().join(".cobdeck");

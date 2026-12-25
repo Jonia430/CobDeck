@@ -1855,9 +1855,9 @@ _version: 2
 "工作区会话保留":
   en: "Workspace session retention"
   zh-CN: "工作区会话保留"
-"工作区超过该天数未打开时回收其远端会话，下次打开只恢复布局并提示":
-  en: "Reclaim a workspace's remote sessions after this many days without opening it; the next open restores the layout only and shows a notice"
-  zh-CN: "工作区超过该天数未打开时回收其远端会话，下次打开只恢复布局并提示"
+"工作区关闭或所有客户端断开达到该天数后，服务器结束相关进程并保留布局":
+  en: "After this many days with a workspace closed or all clients disconnected, the server stops the affected processes and keeps the layout."
+  zh-CN: "工作区关闭或所有客户端断开达到该天数后，服务器结束相关进程并保留布局"
 "{days} 天":
   en: "{days} days"
   zh-CN: "{days} 天"
