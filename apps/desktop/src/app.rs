@@ -3619,11 +3619,12 @@ fn remote_discard_commands(
     if staged {
         let mut unstage = Vec::new();
         let mut seen = HashSet::new();
-        for (path, orig, _) in targets {
+        for (path, orig, code) in targets {
             if seen.insert(path.clone()) {
                 unstage.push(path.clone());
             }
-            if let Some(orig) = orig.as_ref().filter(|orig| *orig != path)
+            if *code == 'R'
+                && let Some(orig) = orig.as_ref().filter(|orig| *orig != path)
                 && seen.insert(orig.clone())
             {
                 unstage.push(orig.clone());
@@ -3633,17 +3634,57 @@ fn remote_discard_commands(
             commands.push(cob_gitcmd::unstage_paths(root, &unstage, platform)?);
         }
     }
+    // Restore all rename sources before cleaning any destination. Without
+    // --force checkout-index refuses files created after the preflight.
     for (path, orig, code) in targets {
+        if *code == 'R'
+            && let Some(orig) = orig.as_ref().filter(|orig| *orig != path)
+        {
+            cob_gitcmd::check_path(orig, platform)?;
+            commands.push(
+                cob_gitcmd::GitCommand::new(root)
+                    .literal("checkout-index")
+                    .literal("--")
+                    .data(orig.clone()),
+            );
+        }
+    }
+    for (path, _, code) in targets {
         if matches!(code, '?' | 'A' | 'R' | 'C') {
             commands.push(cob_gitcmd::clean(root, path, platform)?);
         } else {
             commands.push(cob_gitcmd::restore_worktree(root, path, platform)?);
         }
-        if let Some(orig) = orig.as_ref().filter(|orig| *orig != path) {
-            commands.push(cob_gitcmd::restore_worktree(root, orig, platform)?);
-        }
     }
     Ok(commands)
+}
+
+fn remote_discard_script(
+    root: &str,
+    targets: &[(String, Option<String>, char)],
+    staged: bool,
+) -> Result<String, cob_gitcmd::GitCommandError> {
+    let commands = remote_discard_commands(root, targets, staged)?;
+    let mut script = String::new();
+    // Check the whole batch before reset. -L also catches dangling symlinks.
+    for (path, orig, code) in targets {
+        if *code == 'R'
+            && let Some(orig) = orig.as_ref().filter(|orig| *orig != path)
+        {
+            cob_gitcmd::check_path(orig, cob_gitcmd::PathPlatform::Posix)?;
+            let source = cob_session::posix_quote(&format!("{root}/{orig}"));
+            let warning = cob_session::posix_quote(&tr("原路径已被占用，已停止丢弃。"));
+            script.push_str(&format!(
+                "if [ -e {source} ] || [ -L {source} ]; then echo {warning} >&2; exit 1; fi; "
+            ));
+        }
+    }
+    script.push_str(&cob_gitcmd::env_shell_and(
+        &commands,
+        cob_gitcmd::REMOTE_WRITE_ENV,
+        cob_session::posix_quote,
+    ));
+    Ok(script)
 }
 
 #[cfg(test)]
@@ -3698,6 +3739,76 @@ mod git_discard_tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("restore --worktree --"), "{lines:?}");
         assert!(lines[1].contains("clean -f --"), "{lines:?}");
+    }
+
+    #[test]
+    fn remote_discard_preserves_occupied_rename_source_before_reset() {
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            output.stdout
+        };
+        let old = "old's file.txt";
+        let source = dir.path().join(old);
+        git(&["init", "-q"]);
+        std::fs::write(&source, "original").unwrap();
+        git(&["add", "--", old]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "initial",
+        ]);
+        git(&["mv", old, "new.txt"]);
+        std::fs::write(&source, "independent").unwrap();
+        let script =
+            super::remote_discard_script(".", &[("new.txt".into(), Some(old.into()), 'R')], true)
+                .unwrap();
+        let run = || {
+            let shell = if cfg!(windows)
+                && std::path::Path::new(r"C:\Program Files\Git\bin\sh.exe").exists()
+            {
+                r"C:\Program Files\Git\bin\sh.exe"
+            } else {
+                "sh"
+            };
+            Command::new(shell)
+                .current_dir(dir.path())
+                .args(["-c", &script])
+                .output()
+                .unwrap()
+        };
+        let before = git(&["status", "--porcelain"]);
+        assert!(!run().status.success());
+        assert_eq!(git(&["status", "--porcelain"]), before);
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "independent");
+        std::fs::remove_file(&source).unwrap();
+        let output = run();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "original");
+        assert!(git(&["status", "--porcelain"]).is_empty());
+    }
+
+    #[test]
+    fn remote_discard_copy_leaves_source_alone() {
+        let script = super::remote_discard_script(
+            ".",
+            &[("copy.txt".into(), Some("source.txt".into()), 'C')],
+            true,
+        )
+        .unwrap();
+        assert!(!script.contains("source.txt"));
+        assert!(script.contains("clean -f --"));
     }
 
     #[test]
@@ -14686,8 +14797,8 @@ impl DeckApp {
             return;
         }
         if space.is_remote() {
-            self.remote_git_commands(
-                move |root| remote_discard_commands(root, &targets, staged),
+            self.remote_git_script(
+                move |root| remote_discard_script(root, &targets, staged),
                 cx,
             );
             return;
@@ -14767,6 +14878,23 @@ impl DeckApp {
         build: impl FnOnce(&str) -> Result<Vec<cob_gitcmd::GitCommand>, cob_gitcmd::GitCommandError>,
         cx: &mut Context<Self>,
     ) {
+        self.remote_git_script(
+            |root| {
+                Ok(cob_gitcmd::env_shell_and(
+                    &build(root)?,
+                    cob_gitcmd::REMOTE_WRITE_ENV,
+                    cob_session::posix_quote,
+                ))
+            },
+            cx,
+        );
+    }
+
+    fn remote_git_script(
+        &mut self,
+        build: impl FnOnce(&str) -> Result<String, cob_gitcmd::GitCommandError>,
+        cx: &mut Context<Self>,
+    ) {
         let ws_id = self.active_ws.clone();
         let (remote, write_cancel) = match self.spaces.get(&ws_id) {
             Some(space) => match space.backend().and_then(Backend::remote).cloned() {
@@ -14778,21 +14906,16 @@ impl DeckApp {
         let root = remote.root().to_string();
         let control = remote.control().clone();
         let host_generation = self.host_generation;
-        let commands = match build(&root) {
+        let command = match build(&root) {
             Ok(commands) => commands,
             Err(error) => {
                 log::warn!("1.0 remote git: invalid command: {error}");
                 return;
             }
         };
-        if commands.is_empty() {
+        if command.is_empty() {
             return;
         }
-        let command = cob_gitcmd::env_shell_and(
-            &commands,
-            cob_gitcmd::REMOTE_WRITE_ENV,
-            cob_session::posix_quote,
-        );
         let exec_cancel: cob_ssh::ExecCancel =
             Arc::new(move || write_cancel.load(Ordering::Relaxed));
         let (tx, rx) = async_channel::bounded(1);
@@ -14815,22 +14938,20 @@ impl DeckApp {
                 if this.host_generation != host_generation {
                     return;
                 }
-                if let Ok(output) = &output
-                    && !output.cancelled
-                    && (output.exit_status != Some(0) || !output.stderr.is_empty())
+                if this.active_ws == ws_id
+                    && let Some(space) = this.spaces.get_mut(&ws_id)
                 {
-                    let message = output.stderr_text();
-                    log::warn!(
-                        "1.0 remote git: command failed: {}",
-                        if message.trim().is_empty() {
-                            "no stderr"
-                        } else {
-                            message.trim()
-                        }
-                    );
-                }
-                let cancelled = matches!(&output, Ok(output) if output.cancelled);
-                if !cancelled && this.active_ws == ws_id && this.spaces.contains_key(&ws_id) {
+                    let error = match output {
+                        Ok(output) if output.cancelled => return,
+                        Ok(output) if output.exit_status == Some(0) && !output.rejected => None,
+                        Ok(output) => Some(remote_exec_failure(&output, tr("远程 Git 命令失败"))),
+                        Err(error) => Some(format!("{error:#}")),
+                    };
+                    if let Some(error) = error {
+                        space.git_message_error = Some(error.into());
+                        this.refresh_tool_panels(cx);
+                        cx.notify();
+                    }
                     this.refresh_git(cx);
                 }
             });
@@ -15131,7 +15252,10 @@ impl DeckApp {
                     space.git_message_error = None;
                 }
                 if active {
-                    window.push_notification(Notification::info(tr("已取消提交")), cx);
+                    window.push_notification(
+                        Notification::info(tr("已停止等待提交。请核实提交记录后再重试。")),
+                        cx,
+                    );
                     // The commit may have landed before the channel closed;
                     // refresh so the panel reflects the real repository state.
                     self.refresh_git(cx);
@@ -15149,7 +15273,12 @@ impl DeckApp {
                         .update(cx, |state, cx| state.set_value("", window, cx));
                 }
                 if active {
-                    window.push_notification(Notification::info(tr("提交已完成，已取消推送")), cx);
+                    window.push_notification(
+                        Notification::info(tr(
+                            "提交已完成，已停止等待推送。请核实远端结果后再重试。",
+                        )),
+                        cx,
+                    );
                     self.refresh_git(cx);
                     self.refresh_tool_panels(cx);
                     cx.notify();
@@ -15334,7 +15463,11 @@ impl DeckApp {
                         space.remote_commit_cancel = None;
                     }
                     if this.active_ws == ws && this.spaces.contains_key(&ws) {
-                        window.push_notification(Notification::info(tr("已取消推送")), cx);
+                        window.push_notification(
+                            Notification::info(tr("已停止等待推送。请核实远端结果后再重试。")),
+                            cx,
+                        );
+                        this.refresh_git(cx);
                         this.refresh_tool_panels(cx);
                         cx.notify();
                     }

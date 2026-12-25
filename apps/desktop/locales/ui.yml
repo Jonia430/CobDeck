@@ -736,21 +736,24 @@ _version: 2
 "提交并推送":
   en: "Commit and push"
   zh-CN: "提交并推送"
-"提交已完成，已取消推送":
-  en: "The commit succeeded but the push was cancelled"
-  zh-CN: "提交已完成，已取消推送"
+"提交已完成，已停止等待推送。请核实远端结果后再重试。":
+  en: "Commit succeeded. Stopped waiting for push. Check the remote before retrying."
+  zh-CN: "提交已完成，已停止等待推送。请核实远端结果后再重试。"
 "推送":
   en: "Push"
   zh-CN: "推送"
 "推送中…":
   en: "Pushing…"
   zh-CN: "推送中…"
+"原路径已被占用，已停止丢弃。":
+  en: "The original path is occupied. Discard stopped."
+  zh-CN: "原路径已被占用，已停止丢弃。"
 "已推送":
   en: "Pushed"
   zh-CN: "已推送"
-"已取消推送":
-  en: "Push cancelled"
-  zh-CN: "已取消推送"
+"已停止等待推送。请核实远端结果后再重试。":
+  en: "Stopped waiting for push. Check the remote before retrying."
+  zh-CN: "已停止等待推送。请核实远端结果后再重试。"
 "推送失败：{error}":
   en: "Push failed: {error}"
   zh-CN: "推送失败：{error}"
@@ -1303,9 +1306,9 @@ _version: 2
 "远程 Git 推送失败":
   en: "The remote Git push failed"
   zh-CN: "远程 Git 推送失败"
-"已取消提交":
-  en: "Commit cancelled"
-  zh-CN: "已取消提交"
+"已停止等待提交。请核实提交记录后再重试。":
+  en: "Stopped waiting for commit. Check the commit history before retrying."
+  zh-CN: "已停止等待提交。请核实提交记录后再重试。"
 "读取远程目录超时":
   en: "Reading the remote folder timed out"
   zh-CN: "读取远程目录超时"
