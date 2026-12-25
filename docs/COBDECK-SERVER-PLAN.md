@@ -237,7 +237,7 @@ SSH exec: ~/.cobdeck/cobdeck-server-vX.Y.Z --stdio
 
 截至 2026-12-25，M0、M1 已收口。M2、M3 的代码已落地。M4 默认 Session 和本地进程内 host 已接入，实施范围见 §53–§55。接口和界面索引见 [Server API](SERVER-API.md) 与 [UI 交互](UI-INTERACTION.md)。
 
-1. **部署验收**。在 Linux musl 和 macOS 的 x86_64、aarch64 runner 执行 Server assets 工作流，验证四份产物、打包、真实 SSH 安装、权限、升级和失败重试。缺少对应资产会阻止登录。
+1. **部署验收**。在 Linux musl 和 macOS 的 x86_64、aarch64 runner 执行 Server assets 工作流，验证四份产物、打包、真实 SSH 安装、权限、升级和失败重试。仅首次部署或替换不兼容版本时需要本地资产。
 2. **M2 与默认 Session 实机验收**。真实桌面和 SSH 主机用编号输出验证断线重连、重启桌面、跨窗口布局冲突、分离重开、多工作区隔离、过期回收及 daemon 空转退出。daemon 重启只恢复布局。
 3. **M3 实机验收**。验证 Claude Code、Codex、OpenCode 的探测、OSC 7501 上报与应答、已读状态、重连。按 §48 保留 CLI 交互，评估 P2 采样降频。
 4. **文件验收与增强**。实机验证不支持回收站时保留原文件，以及可用时删除和撤销。下载续传 UI 仍为可选项。
@@ -1598,7 +1598,7 @@ cobdeck-server（每 Linux 用户一个 daemon，~/.cobdeck，单实例锁）
 - `ba01d46` 落地 §49 默认会话树，协议 v1 沿用终端 `session.*`。远端布局由 server 持久化，分离后只返回元数据。
 - 桌面按工作区串联乐观保存，冲突使后续依赖旧版本的保存失效。编辑器有未保存内容时延迟应用远端变更。服务端保留重命名后的工作区名称。
 - 新增并发更新、TTL 隔离、重启恢复以及双客户端通过同一 daemon 接收布局和分离广播的测试。
-- 四目标构建入口为 `.github/workflows/server-assets.yml` 和 `scripts/build-server.sh`。解包合并产物后执行 `scripts/build.ps1 -Package -ServerAssetsDir <目录>`。显式指定资产目录会校验完整性，开发打包允许缺少资产并告警。
+- 四目标构建入口为 `.github/workflows/server-assets.yml` 和 `scripts/build-server.sh`。解包合并产物后执行 `scripts/build.ps1 -Release -Package -ServerAssetsDir <目录>` 或 `scripts/installer.ps1 -Build -ServerAssetsDir <目录>`。默认目录为 `apps/desktop/resources/server`。两种打包均强制校验四个平台文件及其 SHA256SUMS。
 
 ## 54. 第二批集成与本地边界（2026-12-25）
 

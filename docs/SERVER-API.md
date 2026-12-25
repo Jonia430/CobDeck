@@ -11,8 +11,8 @@
 
 ## 建立连接
 
-1. 用 SSH 用户身份打开控制连接。通过 SFTP 确定部署 home，`probe_target` 识别 Linux musl 或 macOS 的 x86_64 / aarch64。桌面 `connect_server_client` 读取 `server/<target>/cobdeck-server`，调用 `ServerFs::handshake_client`。缺少目标资产会导致登录失败。
-2. `SshServerTransport` 配合 `ensure_server` 核对远端哈希，必要时上传临时文件并安装，`verify_server` 检查服务信息。`open_stdio_stream` / `open_stdio_stream_with_ttl` 经 SSH 执行 `--attach`，连接该用户的 daemon，缺失时按需拉起。直接 `--stdio` 可用于独立进程测试。远端文件和命令使用登录用户权限，信任边界为 SSH 和该用户的本地端点。工作区限制文件路径，不能用它隔离有权启动 shell 的调用方。
+1. 用 SSH 用户身份打开控制连接。通过 SSH 执行 `pwd -P` 确定部署 home，`probe_target` 识别 Linux musl 或 macOS 的 x86_64 / aarch64。桌面通过 `ensure_compatible_server` 检查版本路径上的可执行文件。版本、协议和平台匹配时直接复用，无需读取本地资产。
+2. 远端缺失或不兼容时读取 `server/<target>/cobdeck-server`，通过 SFTP 上传临时文件并原子安装，校验 SHA-256，`verify_server` 检查服务信息。`open_stdio_stream` / `open_stdio_stream_with_ttl` 经 SSH 执行 `--attach`，连接该用户的 daemon，缺失时按需拉起。直接 `--stdio` 可用于独立进程测试。远端文件和命令使用登录用户权限，信任边界为 SSH 和该用户的本地端点。工作区限制文件路径，不能用它隔离有权启动 shell 的调用方。
 3. [Client::connect](../crates/cob-server-client/src/lib.rs) 接收异步流，命令子进程可用 `connect_command`。协议为 UTF-8 NDJSON，每行一帧，最大 16 MiB。以下请求需依次等待 welcome 和 response，连接内请求 id 用 u64，不能重复使用尚未完成的 id。
 
 ```jsonl

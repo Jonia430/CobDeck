@@ -35,9 +35,9 @@ $serverAssets = Join-Path $root 'apps\desktop\resources\server'
 if ($ServerAssetsDir) {
     if (-not $Package) { throw '-ServerAssetsDir requires -Package.' }
     $serverAssets = (Resolve-Path -LiteralPath $ServerAssetsDir).Path
+}
+if ($Package) {
     $verifiedAssets = & (Join-Path $PSScriptRoot 'verify-server-assets.ps1') $serverAssets -PassThru
-} elseif ($Package -and -not (Test-Path $serverAssets -PathType Container)) {
-    Write-Warning 'Packaging without server assets. Remote workspaces will be unavailable.'
 }
 if ($Release -and (-not $env:GPUI_FXC_PATH -or -not (Test-Path $env:GPUI_FXC_PATH))) {
     throw 'release builds need fxc.exe or the fxc shim at target\tools\fxc.exe. Run .\scripts\build.ps1 -Release again after fixing the shim build.'
@@ -125,14 +125,10 @@ if ($Package) {
         Copy-Item (Join-Path $conptySource $name) (Join-Path $dist $name)
     }
 
-    if ($ServerAssetsDir) {
-        foreach ($asset in $verifiedAssets) {
-            $destination = Join-Path $dist "server\$($asset.Directory.Name)"
-            New-Item -ItemType Directory -Force $destination | Out-Null
-            Copy-Item -LiteralPath $asset.FullName -Destination $destination
-        }
-    } elseif (Test-Path $serverAssets -PathType Container) {
-        Copy-Item -LiteralPath $serverAssets -Destination (Join-Path $dist 'server') -Recurse -Force
+    foreach ($asset in $verifiedAssets) {
+        $destination = Join-Path $dist "server\$($asset.Directory.Name)"
+        New-Item -ItemType Directory -Force $destination | Out-Null
+        Copy-Item -LiteralPath $asset.FullName -Destination $destination
     }
 
     Copy-Item (Join-Path $root 'LICENSE') (Join-Path $dist 'LICENSE')

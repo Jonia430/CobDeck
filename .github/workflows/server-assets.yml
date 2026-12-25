@@ -8,6 +8,9 @@ on:
       - '.github/workflows/server-assets.yml'
       - 'scripts/build-server.sh'
       - 'scripts/verify-server-assets.ps1'
+      - 'scripts/build.ps1'
+      - 'scripts/installer.ps1'
+      - 'installer/cobdeck.iss'
       - 'crates/cob-term-core/build.rs'
 
 permissions:
@@ -59,4 +62,31 @@ jobs:
         with:
           name: cobdeck-server-assets
           path: target/server-assets/
+          if-no-files-found: error
+
+  windows:
+    needs: bundle
+    runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cobdeck-server-assets
+          path: target/server-assets
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils
+      - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - run: ./scripts/build.ps1 -Release -Package -ServerAssetsDir target/server-assets
+      - run: ./scripts/installer.ps1 -ServerAssetsDir target/server-assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cobdeck-windows
+          path: |
+            target/dist/*.zip
+            target/dist/CobDeck-Setup-*.exe
           if-no-files-found: error

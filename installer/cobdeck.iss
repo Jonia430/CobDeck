@@ -92,6 +92,10 @@ chinesesimplified.DeleteConfig=是否同时删除 CobDeck 的设置、工作区�
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+Source: "{#ServerAssetsDir}\x86_64-unknown-linux-musl\cobdeck-server"; DestDir: "{app}\server\x86_64-unknown-linux-musl"; Flags: ignoreversion
+Source: "{#ServerAssetsDir}\aarch64-unknown-linux-musl\cobdeck-server"; DestDir: "{app}\server\aarch64-unknown-linux-musl"; Flags: ignoreversion
+Source: "{#ServerAssetsDir}\x86_64-apple-darwin\cobdeck-server"; DestDir: "{app}\server\x86_64-apple-darwin"; Flags: ignoreversion
+Source: "{#ServerAssetsDir}\aarch64-apple-darwin\cobdeck-server"; DestDir: "{app}\server\aarch64-apple-darwin"; Flags: ignoreversion
 Source: "{#RepoRoot}\target\release\{#AppSourceExeName}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
 ; Vendored ConPTY host (Microsoft, MIT): portable-pty prefers it over the
 ; inbox host, which drops cursor moves made while a program hides the cursor.

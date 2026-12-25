@@ -15,12 +15,19 @@ param(
     [switch]$Sign,
     [switch]$SelfSigned,
     [string]$Iscc = '',
-    [string]$Version = ''
+    [string]$Version = '',
+    [string]$ServerAssetsDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+
+if (-not $ServerAssetsDir) {
+    $ServerAssetsDir = Join-Path $root 'apps\desktop\resources\server'
+}
+& (Join-Path $PSScriptRoot 'verify-server-assets.ps1') $ServerAssetsDir
+$ServerAssetsDir = (Resolve-Path -LiteralPath $ServerAssetsDir).Path
 
 $iss = Join-Path $root 'installer\cobdeck.iss'
 if (-not (Test-Path $iss)) { throw "installer script not found: $iss" }
@@ -109,7 +116,7 @@ New-Item -ItemType Directory -Force $outDir | Out-Null
 
 Write-Host "Inno Setup: $Iscc"
 Write-Host "version: $Version"
-& $Iscc "/DAppVersion=$Version" "/DAppNumericVersion=$numericVersion" $iss
+& $Iscc "/DServerAssetsDir=$ServerAssetsDir" "/DAppVersion=$Version" "/DAppNumericVersion=$numericVersion" $iss
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $setup = Join-Path $outDir ("CobDeck-Setup-" + $Version + "-x64.exe")

@@ -4,10 +4,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cob_server_bootstrap::{ServerTarget, SshServerTransport, probe_target};
+use cob_server_bootstrap::{ServerTarget, SshServerTransport, ensure_compatible_server};
 use cob_server_client::{Client, ClientIdentity};
 use cob_ssh::SshControl;
 
+use crate::i18n::tr;
 use crate::server_backend::ServerFs;
 
 /// Environment variable that overrides the directory holding per-target server
@@ -109,18 +110,25 @@ pub(crate) async fn connect_server_client(
     control: &SshControl,
     home: &str,
 ) -> anyhow::Result<Arc<Client>> {
-    let target = probe_target(&SshServerTransport::new(control)).await?;
-    let binary = load_server_asset(target)?;
-    let (client, _install) = ServerFs::handshake_client(
-        control,
-        home,
-        cob_brand::VERSION,
-        &binary,
-        Some(target),
-        ClientIdentity::default(),
-    )
-    .await?;
-    Ok(client)
+    let result: anyhow::Result<Arc<Client>> = async {
+        let install = ensure_compatible_server(
+            &SshServerTransport::new(control),
+            home,
+            cob_brand::VERSION,
+            |target| load_server_asset(target).map_err(anyhow::Error::from),
+        )
+        .await?;
+        Ok(ServerFs::handshake_client(control, home, &install, ClientIdentity::default()).await?)
+    }
+    .await;
+    result.map_err(|error| {
+        let label = if error.is::<ServerAssetError>() {
+            tr("本地安装包不完整，请重新安装包含 Server 的完整版本")
+        } else {
+            tr("Server 部署失败")
+        };
+        error.context(label.to_string())
+    })
 }
 
 #[cfg(test)]

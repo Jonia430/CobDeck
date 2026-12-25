@@ -193,6 +193,18 @@ _version: 2
 "无法读取该 SSH 窗格的当前目录。请确认远程 shell 仍在运行后重试。":
   en: "Could not read the current directory of this SSH pane. Confirm the remote shell is still running and retry."
   zh-CN: "无法读取该 SSH 窗格的当前目录。请确认远程 shell 仍在运行后重试。"
+"SSH 认证失败":
+  en: "SSH authentication failed"
+  zh-CN: "SSH 认证失败"
+"SSH 连接失败":
+  en: "SSH connection failed"
+  zh-CN: "SSH 连接失败"
+"Server 部署失败":
+  en: "Server deployment failed"
+  zh-CN: "Server 部署失败"
+"本地安装包不完整，请重新安装包含 Server 的完整版本":
+  en: "Incomplete installation. Reinstall the full package with Server assets"
+  zh-CN: "本地安装包不完整，请重新安装包含 Server 的完整版本"
 "SSH 连接超时":
   en: "SSH connection timed out"
   zh-CN: "SSH 连接超时"

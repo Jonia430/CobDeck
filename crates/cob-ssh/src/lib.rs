@@ -2708,7 +2708,9 @@ async fn connect_transport(
                 "ssh authentication timed out after {}s",
                 AUTH_TIMEOUT.as_secs()
             )
-        })??;
+        })
+        .and_then(|result| result)
+        .context(AuthenticationFailed)?;
     let warning = warning.lock().await.clone();
     Ok((session, warning))
 }
@@ -2729,6 +2731,15 @@ async fn resolve_remote_ip(host: &str, port: u16) -> Option<String> {
     .ok()?
     .next()
     .map(|address| address.ip().to_string())
+}
+
+#[derive(Debug)]
+pub struct AuthenticationFailed;
+
+impl fmt::Display for AuthenticationFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SSH authentication failed")
+    }
 }
 
 async fn authenticate(

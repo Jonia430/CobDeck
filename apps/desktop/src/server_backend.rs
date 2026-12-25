@@ -44,10 +44,7 @@ use cob_fs::{
 use cob_git::CommitOptions;
 use cob_search::SearchOptions;
 use cob_search::plan::RemoteContentHit;
-use cob_server_bootstrap::{
-    BootstrapError, ServerInstall, ServerTarget, SshServerTransport, ensure_server,
-    open_stdio_stream_with_ttl,
-};
+use cob_server_bootstrap::{BootstrapError, ServerInstall, open_stdio_stream_with_ttl};
 use cob_server_client::{Client, ClientError, ClientIdentity, EventView};
 use cob_server_protocol::{
     CreateFileParams, CreateKind, DeleteFileParams, DeleteFileResult, DownloadBeginParams,
@@ -122,22 +119,16 @@ impl ServerFs {
     pub(crate) async fn handshake_client(
         control: &SshControl,
         home: &str,
-        version: &str,
-        server_binary: &[u8],
-        expected_target: Option<ServerTarget>,
+        install: &ServerInstall,
         identity: ClientIdentity,
-    ) -> Result<(Arc<Client>, ServerInstall), FsError> {
-        let transport = SshServerTransport::new(control);
-        let install = ensure_server(&transport, home, version, server_binary, expected_target)
-            .await
-            .map_err(map_bootstrap_error)?;
-        let stream = open_stdio_stream_with_ttl(control, &install, None)
+    ) -> Result<Arc<Client>, FsError> {
+        let stream = open_stdio_stream_with_ttl(control, install, None)
             .await
             .map_err(map_bootstrap_error)?;
         let (client, _welcome) = Client::connect(stream, identity)
             .await
             .map_err(|error| map_client_error(error, home))?;
-        Ok((Arc::new(client), install))
+        Ok(Arc::new(client))
     }
 
     pub(crate) fn workspace(&self) -> &WorkspaceInfo {

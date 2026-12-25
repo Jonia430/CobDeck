@@ -139,7 +139,14 @@ pub(crate) async fn connect(
         )
         .await
         .map_err(|_| tr("SSH 连接超时").to_string())?
-        .map_err(|error| format!("{error:#}"))?
+        .map_err(|error| {
+            let stage = if error.is::<cob_ssh::AuthenticationFailed>() {
+                tr("SSH 认证失败")
+            } else {
+                tr("SSH 连接失败")
+            };
+            format!("{stage}: {error:#}")
+        })?
     };
     #[cfg(test)]
     if let Some(home) = fixture_home {
@@ -154,15 +161,15 @@ pub(crate) async fn connect(
     let transport = cob_server_bootstrap::SshServerTransport::new(&session.control);
     let bootstrap = tokio::time::timeout(Duration::from_secs(6), transport.deployment_home())
         .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| format!("{} (SSH pwd): {error}", tr("Server 部署失败")))?
+        .map_err(|error| format!("{}: {error}", tr("Server 部署失败")))?;
     let client = crate::remote_server::connect_server_client(&session.control, &bootstrap)
         .await
         .map_err(|error| format!("{error:#}"))?;
     let home = client
         .host_info()
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("{} (host.info): {error}", tr("Server 部署失败")))?
         .home;
     if !home.starts_with('/') || home.contains('\0') {
         return Err(format!("Invalid host.info home: {home:?}"));

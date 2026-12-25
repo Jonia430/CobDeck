@@ -101,14 +101,14 @@ impl<'a> SshServerTransport<'a> {
     /// Resolve the login directory for deployment before host.info is available.
     /// Workspace operations use the connected Server after this step.
     pub async fn deployment_home(&self) -> Result<String, BootstrapError> {
-        let home = self
-            .control
-            .sftp()
-            .await
-            .map_err(|error| BootstrapError::Remote(error.to_string()))?
-            .canonicalize(".")
-            .await
-            .map_err(|error| BootstrapError::Remote(format!("resolve login home: {error}")))?;
+        let output = self.exec("pwd -P").await?;
+        if !output.success {
+            return Err(BootstrapError::CommandFailed {
+                step: "resolve login home",
+                stderr: output.stderr,
+            });
+        }
+        let home = output.stdout.trim_end_matches(['\r', '\n']).to_owned();
         remote_state_root(&home)?;
         Ok(home)
     }
@@ -537,6 +537,62 @@ pub async fn ensure_server<T: ServerTransport>(
         });
     }
 
+    upload_server(transport, home, version, target, binary, local_hash).await
+}
+
+/// Resolve a bundled asset only when the versioned remote executable cannot
+/// serve this client. Transport errors must never trigger a replacement.
+pub async fn ensure_compatible_server<T: ServerTransport, E: From<BootstrapError>>(
+    transport: &T,
+    home: &str,
+    version: &str,
+    load: impl FnOnce(ServerTarget) -> Result<Vec<u8>, E>,
+) -> Result<ServerInstall, E> {
+    let target = probe_target(transport).await?;
+    let state_root = remote_state_root(home)?;
+    let binary_path = remote_binary_path(home, version)?;
+    if let Some(sha256) = remote_hash(transport, &binary_path).await? {
+        match verify_server(transport, &binary_path, version, target).await {
+            Ok(info) => {
+                return Ok(ServerInstall {
+                    target,
+                    state_root,
+                    binary_path,
+                    sha256,
+                    uploaded: false,
+                    info,
+                });
+            }
+            Err(
+                BootstrapError::InvalidInfo { .. }
+                | BootstrapError::ServerInfoMismatch { .. }
+                | BootstrapError::CommandFailed { .. },
+            ) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let binary = load(target)?;
+    Ok(upload_server(
+        transport,
+        home,
+        version,
+        target,
+        &binary,
+        sha256_hex(&binary),
+    )
+    .await?)
+}
+
+async fn upload_server<T: ServerTransport>(
+    transport: &T,
+    home: &str,
+    version: &str,
+    target: ServerTarget,
+    binary: &[u8],
+    local_hash: String,
+) -> Result<ServerInstall, BootstrapError> {
+    let state_root = remote_state_root(home)?;
+    let binary_path = remote_binary_path(home, version)?;
     let root_output = transport.exec(&prepare_root_command(&state_root)).await?;
     if !root_output.success {
         return Err(BootstrapError::CommandFailed {
@@ -842,6 +898,44 @@ mod tests {
         assert!(!second.uploaded);
         assert_eq!(*host.uploads.borrow(), 1, "second call must not upload");
         assert_eq!(first.binary_path, second.binary_path);
+    }
+
+    #[tokio::test]
+    async fn desktop_deploys_once_then_reuses_without_local_assets() {
+        for target in [
+            ServerTarget::LinuxX86_64,
+            ServerTarget::LinuxAarch64,
+            ServerTarget::MacosX86_64,
+            ServerTarget::MacosAarch64,
+        ] {
+            let host = FakeHost::new(target);
+            let first = ensure_compatible_server(&host, "/home/tester", VERSION, |detected| {
+                assert_eq!(detected, target);
+                Ok::<_, BootstrapError>(BINARY.to_vec())
+            })
+            .await
+            .unwrap();
+            assert!(first.uploaded);
+            let second = ensure_compatible_server(
+                &host,
+                "/home/tester",
+                VERSION,
+                |_| -> Result<_, BootstrapError> { panic!("unexpected asset read") },
+            )
+            .await
+            .unwrap();
+            assert!(!second.uploaded);
+            assert_eq!(second.sha256, first.sha256);
+            assert_eq!(*host.uploads.borrow(), 1);
+            *host.info_override.borrow_mut() = Some(sample_info(target, "old"));
+            let replaced = ensure_compatible_server(&host, "/home/tester", VERSION, |_| {
+                host.info_override.borrow_mut().take();
+                Ok::<_, BootstrapError>(BINARY.to_vec())
+            })
+            .await
+            .unwrap();
+            assert!(replaced.uploaded);
+        }
     }
 
     #[tokio::test]
