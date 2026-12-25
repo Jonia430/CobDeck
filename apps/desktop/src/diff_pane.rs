@@ -1673,6 +1673,8 @@ mod tests {
             gpui_kit::init(cx);
             prefs::install(cx);
         });
+        // Git completes on the desktop runtime, which may wake GPUI from another thread.
+        cx.executor().allow_parking();
         let root = long_diff_repository();
         let backend = Backend::local(&root).unwrap();
         let (_, cx) = cx.add_window_view(move |window, cx| {
@@ -1681,21 +1683,28 @@ mod tests {
             let harness = cx.new(|_| DiffPaneHarness { pane });
             gpui_kit::base::Root::new(harness, window, cx)
         });
-        for _ in 0..4 {
+        // Backend reads complete on the OS worker pool, outside GPUI's
+        // deterministic executor. Wait for actual geometry before dragging.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let source = loop {
             draw(cx);
-        }
-
-        let body = cx
-            .debug_bounds("v1-diff-selection-autoscroll")
-            .expect("the diff viewport is painted");
-        let source = cx
-            .update(|window, _| {
+            if let Some(bounds) = cx.update(|window, _| {
                 gpui_kit::base::test_support::find_all(window, &[], &ElementId::from("source"))
                     .into_iter()
                     .map(|source| source.bounds())
                     .find(|bounds| bounds.size.width > px(1000.0))
-            })
-            .expect("the long source line is painted");
+            }) {
+                break bounds;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the long source line is painted"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let body = cx
+            .debug_bounds("v1-diff-selection-autoscroll")
+            .expect("the diff viewport is painted");
         let before = source_lefts(cx);
         let start = point(source.left() + px(4.0), source.center().y);
         let edge = point(body.right() - px(2.0), source.center().y);
