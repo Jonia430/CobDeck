@@ -11,10 +11,12 @@ use std::time::Duration;
 use async_channel::Receiver;
 use cob_fs::{
     Cancellation, DeleteOutcome, Entry, EntryKind, FileContent, FindHit, FsError, LineEnding,
-    Listing, LocalFs, TextEncoding, WriteResult,
+    Listing, TextEncoding, WriteResult,
 };
 use cob_search::SearchOptions;
 use cob_server_client::Client;
+use cob_server_core::NativeWorkspace;
+mod git;
 
 use crate::runtime;
 use crate::search_model::ContentFileRow;
@@ -65,13 +67,13 @@ impl<T> FsReply<T> {
 
 #[derive(Clone)]
 pub(crate) enum Backend {
-    Local(LocalFs),
+    Local(NativeWorkspace),
     Server(ServerFs),
 }
 
 impl Backend {
     pub(crate) fn local(root: &Path) -> Result<Self, FsError> {
-        LocalFs::new(root).map(Self::Local)
+        NativeWorkspace::new(root).map(Self::Local)
     }
 
     /// Open one explicit local file that is outside the active workspace.

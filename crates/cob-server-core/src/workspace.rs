@@ -408,7 +408,7 @@ struct Workspace {
     id: String,
     root: PathBuf,
     name: String,
-    fs: LocalFs,
+    fs: NativeWorkspace,
     state: Arc<WorkspaceState>,
     _watcher: Option<WorkspaceWatcher>,
 }
@@ -622,7 +622,7 @@ impl Core {
         if root.trim().is_empty() {
             return Err(CoreError::invalid_params("workspace root is empty"));
         }
-        let fs = LocalFs::new(root).map_err(CoreError::from_fs)?;
+        let fs = NativeWorkspace::new(root).map_err(CoreError::from_fs)?;
         let canonical = fs.root().to_path_buf();
         let mut manager = self.manager();
         let mut inner = self.lock_inner();
@@ -657,7 +657,11 @@ impl Core {
             self.transfer_progress_log_limit,
             self.transfer_lifecycle_log_limit,
         ));
-        let watcher = start_watcher(&canonical, &id, state.clone(), self.broadcast.clone());
+        let watcher = {
+            let state = state.clone();
+            let broadcast = self.broadcast.clone();
+            fs.watch(move |batch| broadcast.publish(state.publish_batch(&batch)))
+        };
         let workspace = Workspace {
             id,
             root: canonical,
@@ -1544,7 +1548,7 @@ impl Default for Core {
 struct WorkspaceHandle {
     id: String,
     root: PathBuf,
-    fs: LocalFs,
+    fs: NativeWorkspace,
     state: Arc<WorkspaceState>,
 }
 
@@ -1931,7 +1935,31 @@ enum WatchMessage {
     Stop,
 }
 
-struct WorkspaceWatcher {
+/// Native filesystem root shared by the daemon and in-process desktop.
+/// Opening an external file should never start a watcher. Both hosts hold
+/// a separate subscription for the desired lifetime.
+#[derive(Clone)]
+pub struct NativeWorkspace(LocalFs);
+
+impl std::ops::Deref for NativeWorkspace {
+    type Target = LocalFs;
+    fn deref(&self) -> &LocalFs {
+        &self.0
+    }
+}
+
+impl NativeWorkspace {
+    pub fn new(root: impl Into<PathBuf>) -> Result<Self, cob_fs::FsError> {
+        LocalFs::new(root).map(Self)
+    }
+    /// The sink runs on the coalescing worker, outside the notify callback.
+    pub fn watch(&self, sink: impl FnMut(WatchBatch) + Send + 'static) -> Option<WorkspaceWatcher> {
+        start_watcher(self.root(), sink)
+    }
+}
+
+/// Drop to stop this subscription, including its debounce worker.
+pub struct WorkspaceWatcher {
     stop_tx: Option<mpsc::Sender<WatchMessage>>,
     _watcher: notify::RecommendedWatcher,
 }
@@ -1946,9 +1974,7 @@ impl Drop for WorkspaceWatcher {
 
 fn start_watcher(
     root: &Path,
-    workspace_id: &str,
-    state: Arc<WorkspaceState>,
-    broadcast: Arc<Broadcast>,
+    sink: impl FnMut(WatchBatch) + Send + 'static,
 ) -> Option<WorkspaceWatcher> {
     let (msg_tx, msg_rx) = mpsc::channel();
     let callback_tx = msg_tx.clone();
@@ -1957,7 +1983,7 @@ fn start_watcher(
     }) {
         Ok(watcher) => watcher,
         Err(error) => {
-            log::warn!("workspace watcher for {workspace_id}: {error}");
+            log::warn!("workspace watcher for {}: {error}", root.display());
             return None;
         }
     };
@@ -1969,7 +1995,7 @@ fn start_watcher(
     let spawn = std::thread::Builder::new()
         .name("cobdeck-workspace-watch".to_string())
         .spawn(move || {
-            run_watch_loop(msg_rx, watch_root, state, broadcast);
+            run_watch_loop(msg_rx, watch_root, sink);
         });
     if let Err(error) = spawn {
         log::warn!("workspace watcher thread: {error}");
@@ -1984,8 +2010,7 @@ fn start_watcher(
 fn run_watch_loop(
     msg_rx: mpsc::Receiver<WatchMessage>,
     watch_root: PathBuf,
-    state: Arc<WorkspaceState>,
-    broadcast: Arc<Broadcast>,
+    mut sink: impl FnMut(WatchBatch),
 ) {
     loop {
         let first = match msg_rx.recv() {
@@ -2010,16 +2035,16 @@ fn run_watch_loop(
         if batch.paths.is_empty() && !batch.overflow {
             continue;
         }
-        broadcast.publish(state.publish_batch(&batch));
+        sink(batch);
     }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-struct WatchBatch {
-    paths: Vec<String>,
-    tree_paths: Vec<String>,
-    overflow: bool,
-    git_changed: bool,
+pub struct WatchBatch {
+    pub paths: Vec<String>,
+    pub tree_paths: Vec<String>,
+    pub overflow: bool,
+    pub git_changed: bool,
 }
 
 fn collect_watch_event(
@@ -2095,6 +2120,67 @@ mod tests {
         AgentDiscoveryResult, AgentHealthDto, HostInfoResult, HostListDirsResult,
     };
 
+    #[test]
+    fn watcher_batches_do_not_filter_path_names() {
+        let root = Path::new("workspace");
+        let paths = HashSet::from([
+            PathBuf::from(root.join("tmp/a.txt")),
+            PathBuf::from(root.join("target/debug/app.exe")),
+            PathBuf::from(root.join("node_modules/pkg/a.js")),
+            PathBuf::from(root.join(".git/index")),
+        ]);
+        assert_eq!(
+            prepare_watch_batch(root, paths.clone(), paths, false),
+            WatchBatch {
+                paths: vec![
+                    ".git/index".to_string(),
+                    "node_modules/pkg/a.js".to_string(),
+                    "target/debug/app.exe".to_string(),
+                    "tmp/a.txt".to_string(),
+                ],
+                tree_paths: vec![
+                    ".git/index".to_string(),
+                    "node_modules/pkg/a.js".to_string(),
+                    "target/debug/app.exe".to_string(),
+                    "tmp/a.txt".to_string(),
+                ],
+                overflow: false,
+                git_changed: true,
+            }
+        );
+    }
+
+    #[test]
+    fn content_only_events_refresh_git_without_invalidating_the_tree() {
+        let root = Path::new("workspace");
+        let paths = HashSet::from([PathBuf::from(root.join("src/main.rs"))]);
+        assert_eq!(
+            prepare_watch_batch(root, paths, HashSet::new(), false),
+            WatchBatch {
+                paths: vec!["src/main.rs".to_string()],
+                tree_paths: Vec::new(),
+                overflow: false,
+                git_changed: true,
+            }
+        );
+    }
+
+    #[test]
+    fn watcher_stop_signal_exits_the_event_thread() {
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            run_watch_loop(event_rx, PathBuf::from("workspace"), |_| {});
+            let _ = done_tx.send(());
+        });
+
+        event_tx.send(WatchMessage::Stop).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the watcher thread must exit when its workspace is left");
+        thread.join().unwrap();
+    }
     fn wait_for_events(stream: &EventStream, timeout: Duration) -> Vec<CoreEvent> {
         let deadline = Instant::now() + timeout;
         loop {

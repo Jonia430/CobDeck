@@ -12,7 +12,7 @@
 mod agents;
 mod error;
 mod files;
-mod git;
+pub mod git;
 mod host;
 mod manager;
 mod search;
@@ -29,5 +29,5 @@ pub use sessions::{
 };
 pub use workspace::{
     Core, CoreEvent, EVENT_LOG_LIMIT, EVENT_QUEUE_LIMIT, EventDrain, EventStream, LaggedEvents,
-    RecordPayload,
+    NativeWorkspace, RecordPayload, WatchBatch, WorkspaceWatcher,
 };
