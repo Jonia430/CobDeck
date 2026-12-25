@@ -105,6 +105,7 @@ impl PaneRecord {
         self
     }
 
+    #[cfg(test)]
     pub fn with_server_session(
         mut self,
         session_id: impl Into<String>,
@@ -118,10 +119,7 @@ impl PaneRecord {
         self.server_session = Some(ServerSessionIdentity::new(session_id, label));
     }
 
-    pub fn clear_server_session(&mut self) {
-        self.server_session = None;
-    }
-
+    #[cfg(test)]
     pub fn server_session(&self) -> Option<&ServerSessionIdentity> {
         self.server_session.as_ref()
     }
