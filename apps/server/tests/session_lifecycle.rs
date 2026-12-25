@@ -354,7 +354,7 @@ async fn shared_daemon_broadcasts_layout_and_detach_to_peer() {
     use cob_server_protocol::*;
     let state = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
-    let mut daemon = DaemonProcess::start(state.path(), 60_000).await;
+    let daemon = DaemonProcess::start(state.path(), 60_000).await;
     eprintln!("tree daemon pid {}", daemon.pid());
     let a = connect_attach(state.path(), 60_000).await;
     let b = connect_attach(state.path(), 60_000).await;

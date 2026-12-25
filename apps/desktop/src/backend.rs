@@ -475,6 +475,20 @@ mod tests {
         path
     }
 
+    #[tokio::test]
+    async fn local_search_uses_pending_backend_replies_for_both_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("example.txt"), "needle here").unwrap();
+        let backend = Backend::local(dir.path()).unwrap();
+        let timeout = Duration::from_secs(5);
+        let names = backend.find_names("example", SearchOptions::default(), timeout, None);
+        let content = backend.search_content("needle", SearchOptions::default(), timeout, None);
+        assert!(matches!(&names, FsReply::Pending(_)));
+        assert!(matches!(&content, FsReply::Pending(_)));
+        assert_eq!(names.resolve().await.unwrap().hits.len(), 1);
+        assert_eq!(content.resolve().await.unwrap().files.len(), 1);
+    }
+
     #[test]
     fn an_external_file_keeps_save_and_reload_inside_its_parent() {
         let root = temp_dir("external-file");
