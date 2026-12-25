@@ -1052,7 +1052,13 @@ async fn load_git_diff(
     if diff.text.is_empty() {
         return Ok(DiffDocument::Empty);
     }
-    Ok(remote_patch_document(diff.text.as_bytes(), false))
+    // Local patches already passed the native per-side byte and line limits.
+    // Applying the wire cap again would hide valid large replacements.
+    if fs.is_remote() {
+        Ok(remote_patch_document(diff.text.as_bytes(), false))
+    } else {
+        Ok(DiffDocument::Patch(diff.text))
+    }
 }
 
 async fn load_git_commit(fs: &Backend, revision: &str) -> Result<DiffDocument, String> {
@@ -1876,6 +1882,18 @@ mod tests {
         );
         let empty = load_git_commit(&backend, "HEAD").await.unwrap();
         assert!(matches!(empty, DiffDocument::Commit { patch, .. } if patch.is_empty()));
+        // In-process commit details never cross a protocol frame.
+        fs::write(
+            root.path().join("large.txt"),
+            "x".repeat(REMOTE_DIFF_LIMIT + 1),
+        )
+        .unwrap();
+        git(root.path(), &["add", "large.txt"]);
+        git(root.path(), &["commit", "--quiet", "-m", "large"]);
+        let large = load_git_commit(&backend, "HEAD").await.unwrap();
+        assert!(
+            matches!(large, DiffDocument::Commit { patch,.. } if patch.len()>REMOTE_DIFF_LIMIT)
+        );
     }
 
     #[tokio::test]
