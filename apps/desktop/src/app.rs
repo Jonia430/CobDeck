@@ -3645,11 +3645,12 @@ fn expand_git_section_paths(files: &[GitFileRow], paths: &[String], staged: bool
 fn git_discard_paths(targets: &[(String, Option<String>, char)]) -> Vec<String> {
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
-    for (path, orig, _) in targets {
+    for (path, orig, code) in targets {
         if seen.insert(path.clone()) {
             paths.push(path.clone());
         }
-        if let Some(orig) = orig.as_ref().filter(|orig| *orig != path)
+        if *code == 'R'
+            && let Some(orig) = orig.as_ref().filter(|orig| *orig != path)
             && seen.insert(orig.clone())
         {
             paths.push(orig.clone());
@@ -6458,6 +6459,9 @@ impl DeckApp {
         for slot in self.hosts.values_mut() {
             slot.state.kill_sessions();
         }
+        // Every space is gone; drop every cached Dock so their panels cannot
+        // pin killed terminal/editor entities while the window tears down.
+        self.pane_docks.clear();
     }
 }
 
@@ -7249,6 +7253,9 @@ impl DeckApp {
                 self.persist_layouts(cx);
                 self.cancel_search();
                 self.spaces.clear();
+                // The dead host's spaces are discarded; drop their cached
+                // Docks as well so their panels cannot pin killed panes.
+                self.drop_host_pane_docks(&host_id);
                 self.host_generation = self.host_generation.wrapping_add(1);
                 self.git_generation = self.git_generation.wrapping_add(1);
             }
@@ -7284,6 +7291,9 @@ impl DeckApp {
                     .touch_opened(&slot.state.active_ws, now);
             }
             slot.state.spaces.clear();
+            // Drop the background host's cached Docks before rebuilding its
+            // spaces against the new control.
+            self.drop_host_pane_docks(&host_id);
         }
         slot.state.remote = Some(remote);
         slot.connection = HostConnection::Connected;
@@ -7406,6 +7416,10 @@ impl DeckApp {
             slot.connection = HostConnection::Disconnected;
             slot.error = None;
         }
+        // Both the active and background branches cleared this host's spaces;
+        // release every cached Dock keyed under it so their panels cannot pin
+        // the killed terminal/editor entities.
+        self.drop_host_pane_docks(host_id);
         cx.notify();
     }
 
@@ -10267,10 +10281,16 @@ impl DeckApp {
                 .and_then(|preview_kind| space.reusable_preview_tab_id(preview_kind, cx))
         });
         if let Some(tab_id) = preview_tab_id {
-            if let Some(space) = self.spaces.get_mut(ws_id) {
-                if space.replace_preview_file_pane(&tab_id, &pane_id, &title) {
-                    return true;
-                }
+            let replaced = self
+                .spaces
+                .get_mut(ws_id)
+                .is_some_and(|space| space.replace_preview_file_pane(&tab_id, &pane_id, &title));
+            if replaced {
+                // The preview tab keeps its id while its pane is replaced;
+                // drop the cached Dock that still references the old pane.
+                let host_id = self.active_host_id().unwrap_or_else(|| "local".to_string());
+                self.drop_pane_dock(&host_id, ws_id, &tab_id);
+                return true;
             }
         }
 
@@ -19547,9 +19567,11 @@ impl Overlay {
 mod session_pane_zoom_tests {
     use super::{
         DeckApp, Layout, LayoutStore, PaneDockContent, PaneDockLab, PaneDockSeed, PaneDockSnapshot,
-        PaneNode, Prefs, SharedString, Space, SplitDirection, TabDrag, TabLayout,
+        PaneKindTag, PaneNode, Prefs, SharedString, Space, SplitDirection, TabDrag, TabLayout,
         TabLayoutDropPreview, WorkspaceSet, pane_dock_key, prefs,
     };
+    use crate::backend::FsReply;
+    use crate::editor::EditorPane;
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
     use std::{cell::RefCell, rc::Rc};
     use tempfile::TempDir;
@@ -19873,6 +19895,66 @@ mod session_pane_zoom_tests {
                 !app.pane_docks.contains_key(&key),
                 "the surviving source tab must not keep a stale Dock for the moved pane"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn replacing_a_preview_file_pane_releases_its_cached_dock(cx: &mut TestAppContext) {
+        let mut shell = open_shell(cx);
+        let workspace_id = shell.workspace_a.clone();
+        let root = shell
+            .cx
+            .update(|_, cx| shell.app.read(cx).spaces[&workspace_id].root.clone());
+        std::fs::write(root.join("one.rs"), "fn one() {}\n").expect("write one.rs");
+        std::fs::write(root.join("two.rs"), "fn two() {}\n").expect("write two.rs");
+
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("preview", "Preview", "old"));
+        set_layout(&mut shell, &workspace_id, layout.clone());
+        let key = install_dock(
+            &mut shell,
+            &workspace_id,
+            "preview",
+            snapshot_for(&layout, "preview", "old"),
+        );
+
+        shell.cx.update(|window, cx| {
+            shell.app.update(cx, |app, cx| {
+                {
+                    let space = app.spaces.get_mut(&workspace_id).expect("workspace a");
+                    let backend = space.backend.clone().expect("local backend");
+                    let FsReply::Ready(Ok(content)) = backend.read_file("one.rs") else {
+                        panic!("local read of one.rs");
+                    };
+                    let editor =
+                        cx.new(|cx| EditorPane::new(window, cx, &content, backend.clone()));
+                    DeckApp::install_editor(space, "old".to_string(), editor, window, cx);
+                    space.preview_file_tab_id = Some("preview".to_string());
+                    let FsReply::Ready(Ok(content)) = backend.read_file("two.rs") else {
+                        panic!("local read of two.rs");
+                    };
+                    let editor = cx.new(|cx| EditorPane::new(window, cx, &content, backend));
+                    DeckApp::install_editor(space, "new".to_string(), editor, window, cx);
+                }
+                assert!(app.place_file_tab(
+                    &workspace_id,
+                    "two.rs".to_string(),
+                    "new".to_string(),
+                    PaneKindTag::Editor,
+                    cx,
+                ));
+                assert!(
+                    !app.pane_docks.contains_key(&key),
+                    "replacing the preview pane must drop its cached Dock"
+                );
+            });
+        });
+
+        shell.cx.update(|_, cx| {
+            let space = &shell.app.read(cx).spaces[&workspace_id];
+            let tab = space.layout.tab("preview").expect("preview tab");
+            assert_eq!(tab.leaves(), vec!["new"]);
+            assert!(!space.panes.contains_key("old"));
         });
     }
 

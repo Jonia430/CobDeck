@@ -2282,12 +2282,14 @@ fn build_node_layout(
             DockLayout::tabs().panel_view(panel_handle(panel.clone()), cx)
         }
         PaneNode::Split { direction, .. } => {
-            // GPUI draws nested elements recursively, and every nested split
-            // level costs stack. `cob-layout` keeps splits binary, so repeated
-            // splits in one direction form a deep chain; project the whole
-            // same-axis chain as one n-ary Dock split instead. This keeps the
-            // rendered tree depth tied to direction changes rather than pane
-            // count, preserving each child's share of the 1_000 px budget.
+            // `cob-layout` keeps splits binary, so repeated splits in one
+            // direction form a deep chain. gpui-base normalizes same-axis
+            // splits before painting, but projecting the chain as one n-ary
+            // Dock split here keeps DockLayout/PaneTree construction depth
+            // and the projected shape tied to direction changes rather than
+            // pane count, while preserving each child's share of the 1_000 px
+            // budget. Alternating-direction chains still grow linearly; the
+            // larger Windows stack reserve covers those.
             let mut children = Vec::new();
             collect_layout_children(node, *direction, 1.0, &mut children);
             let total = 1_000.0;
@@ -2611,6 +2613,17 @@ mod tests {
                 PaneDockContent::Missing(index.to_string().into()),
             ));
         }
+        // Pin the projection itself: the old binary projection returned a
+        // nested DockLayout here even though gpui-base normalize would later
+        // flatten it before painting.
+        let mut children = Vec::new();
+        collect_layout_children(&root, SplitDirection::Row, 1.0, &mut children);
+        assert_eq!(children.len(), PANES);
+        assert!(
+            children
+                .iter()
+                .all(|(child, _)| matches!(child, PaneNode::Leaf { .. }))
+        );
         let snapshot = PaneDockSnapshot {
             root: Some(root),
             active: Some(format!("p{}", PANES - 1)),

@@ -736,6 +736,27 @@ _version: 2
 "提交并推送":
   en: "Commit and push"
   zh-CN: "提交并推送"
+"提交已完成，已停止等待推送。请核实远端结果后再重试。":
+  en: "Commit succeeded. Stopped waiting for push. Check the remote before retrying."
+  zh-CN: "提交已完成，已停止等待推送。请核实远端结果后再重试。"
+"推送":
+  en: "Push"
+  zh-CN: "推送"
+"推送中…":
+  en: "Pushing…"
+  zh-CN: "推送中…"
+"原路径已被占用，已停止丢弃。":
+  en: "The original path is occupied. Discard stopped."
+  zh-CN: "原路径已被占用，已停止丢弃。"
+"已推送":
+  en: "Pushed"
+  zh-CN: "已推送"
+"已停止等待推送。请核实远端结果后再重试。":
+  en: "Stopped waiting for push. Check the remote before retrying."
+  zh-CN: "已停止等待推送。请核实远端结果后再重试。"
+"推送失败：{error}":
+  en: "Push failed: {error}"
+  zh-CN: "推送失败：{error}"
 "搜索":
   en: "Search"
   zh-CN: "搜索"
@@ -1267,6 +1288,9 @@ _version: 2
 "远程 Git 命令超时（{seconds} 秒）":
   en: "The remote Git command timed out after {seconds} seconds"
   zh-CN: "远程 Git 命令超时（{seconds} 秒）"
+"远程 Git 命令已取消":
+  en: "The remote Git command was cancelled"
+  zh-CN: "远程 Git 命令已取消"
 "SSH 服务端拒绝了远程 Git 请求":
   en: "The SSH server refused the remote Git request"
   zh-CN: "SSH 服务端拒绝了远程 Git 请求"
@@ -1276,6 +1300,15 @@ _version: 2
 "远程 Git 命令失败（退出码 {code}）":
   en: "The remote Git command failed with exit code {code}"
   zh-CN: "远程 Git 命令失败（退出码 {code}）"
+"远程 Git 状态解析失败：{error}":
+  en: "Could not parse the remote Git status: {error}"
+  zh-CN: "远程 Git 状态解析失败：{error}"
+"远程 Git 推送失败":
+  en: "The remote Git push failed"
+  zh-CN: "远程 Git 推送失败"
+"已停止等待提交。请核实提交记录后再重试。":
+  en: "Stopped waiting for commit. Check the commit history before retrying."
+  zh-CN: "已停止等待提交。请核实提交记录后再重试。"
 "读取远程目录超时":
   en: "Reading the remote folder timed out"
   zh-CN: "读取远程目录超时"
@@ -1372,6 +1405,9 @@ _version: 2
 "连接失败：{error}":
   en: "Connection failed: {error}"
   zh-CN: "连接失败：{error}"
+"SSH 服务端限制：{detail}。关闭不再使用的终端后重试。":
+  en: "SSH server limit: {detail}. Close an unused terminal and retry."
+  zh-CN: "SSH 服务端限制：{detail}。关闭不再使用的终端后重试。"
 "连接超时":
   en: "Connection timed out"
   zh-CN: "连接超时"

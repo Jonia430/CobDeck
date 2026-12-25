@@ -239,6 +239,36 @@ pub fn shell_and(commands: &[GitCommand], quote: impl Fn(&str) -> String) -> Str
         .join(" && ")
 }
 
+/// Environment pinned on the remote shell for read-only Git commands.
+///
+/// The SSH exec channel has no local caller environment, so these assignments
+/// are the only place the same guarantees as the local backend's pinned
+/// environment are made: no pager, no credential prompt, no editor, literal
+/// pathspecs, a C locale for stable error text, and `GIT_OPTIONAL_LOCKS=0` so
+/// reading status or a diff never rewrites or waits on a huge index.
+pub const REMOTE_READ_ENV: &str = "LANG=C LC_ALL=C GIT_PAGER=cat GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 GIT_LITERAL_PATHSPECS=1 GIT_EDITOR=true GIT_MERGE_AUTOEDIT=no";
+
+/// Environment pinned on the remote shell for Git commands that may write.
+///
+/// A command that wants a prompt or editor must fail instead of blocking on a
+/// non-interactive SSH channel.
+pub const REMOTE_WRITE_ENV: &str = "LANG=C LC_ALL=C GIT_PAGER=cat GIT_TERMINAL_PROMPT=0 GIT_ASKPASS= GIT_OPTIONAL_LOCKS=0 GIT_LITERAL_PATHSPECS=1 GIT_EDITOR=true GIT_MERGE_AUTOEDIT=no";
+
+/// Render one remote command with pinned environment assignments.
+pub fn env_shell(command: &GitCommand, env: &str, quote: impl Fn(&str) -> String) -> String {
+    format!("env {env} {}", command.shell(quote))
+}
+
+/// Render chained remote commands with the environment applied to each one.
+/// A bare `env ... cmd1 && cmd2` prefix only reaches `cmd1`.
+pub fn env_shell_and(commands: &[GitCommand], env: &str, quote: impl Fn(&str) -> String) -> String {
+    commands
+        .iter()
+        .map(|command| env_shell(command, env, &quote))
+        .collect::<Vec<_>>()
+        .join(" && ")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CommitFlags {
     pub amend: bool,
@@ -1108,6 +1138,25 @@ mod tests {
             apply("/srv/app", true, true).shell(quote),
             "git -C '/srv/app' apply --cached --whitespace=nowarn --reverse -"
         );
+    }
+
+    #[test]
+    fn env_wrappers_apply_the_pinned_environment_to_every_command() {
+        let read = env_shell(&status("/srv/app"), REMOTE_READ_ENV, quote);
+        assert!(read.starts_with("env "), "{read}");
+        assert!(read.contains("GIT_OPTIONAL_LOCKS=0"), "{read}");
+        assert!(
+            read.ends_with("git -C '/srv/app' -c status.relativePaths=true status --porcelain=v2 --branch --untracked-files=all --ignored=matching"),
+            "{read}"
+        );
+        let chain = env_shell_and(
+            &[pull("/srv/app"), push("/srv/app")],
+            REMOTE_WRITE_ENV,
+            quote,
+        );
+        assert_eq!(chain.matches("env ").count(), 2, "{chain}");
+        assert!(chain.contains("GIT_TERMINAL_PROMPT=0"), "{chain}");
+        assert!(chain.contains("&& env "), "{chain}");
     }
 
     #[test]

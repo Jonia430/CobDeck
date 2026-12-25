@@ -2261,13 +2261,52 @@ impl GitRepo {
             self.unstage_without_head(paths)?;
             return self.discard(paths);
         }
+        // The server and local UI both send the two sides of a rename.
+        // Check every source before reset makes it look like a tracked edit.
+        let selected: HashSet<_> = paths.iter().map(String::as_str).collect();
+        let mut sources = HashSet::new();
+        for file in self.status()?.files {
+            if file.index == 'R'
+                && selected.contains(file.path.as_str())
+                && let Some(orig) = file.orig_path
+                && selected.contains(orig.as_str())
+            {
+                let raw = decode_status_path(&orig);
+                match fs::symlink_metadata(self.root.join(os_path(&raw))) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(GitError::new(error.to_string())),
+                    Ok(_) => {
+                        return Err(GitError::new(format!(
+                            "Cannot discard rename: {orig} already exists"
+                        )));
+                    }
+                }
+                sources.insert(orig);
+            }
+        }
         let root = self.root.to_string_lossy();
         for batch in arg_batches_bytes(&raw_paths) {
             let command = cob_gitcmd::unstage_paths_bytes(&root, batch, PathPlatform::host())
                 .map_err(|error| GitError::new(error.to_string()))?;
             self.run_command_bytes(&command)?;
         }
-        self.discard(paths)
+        if sources.is_empty() {
+            return self.discard(paths);
+        }
+        // checkout-index without --force also protects files created after the check.
+        for source in &sources {
+            let command = GitCommand::new(root.as_ref())
+                .literal("checkout-index")
+                .literal("--")
+                .raw_data(decode_status_path(source));
+            self.run_command_bytes(&command)?;
+        }
+        let remaining: Vec<_> = paths
+            .iter()
+            .filter(|p| !sources.contains(*p))
+            .cloned()
+            .collect();
+        self.discard(&remaining)
     }
 
     pub fn branches(&self) -> Result<Vec<String>, GitError> {
@@ -4484,6 +4523,26 @@ mod tests {
         let diff = repo.file_diff("a.txt", None, true).unwrap();
         repo.revert_index_hunk(&diff, 0).unwrap();
         assert_eq!(repo.run(&["show", ":a.txt"]).unwrap(), base);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn discard_staged_rename_protects_new_source_file() {
+        let (dir, repo) = temp_repo("discard-rename").unwrap();
+        repo.run(&["mv", "a.txt", "b.txt"]).unwrap();
+        let paths = ["b.txt".to_string(), "a.txt".to_string()];
+        std::fs::write(dir.join("a.txt"), "independent").unwrap();
+        let before = repo.run(&["status", "--porcelain"]).unwrap();
+        assert!(repo.discard_staged(&paths).is_err());
+        assert_eq!(repo.run(&["status", "--porcelain"]).unwrap(), before);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "independent"
+        );
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        repo.discard_staged(&paths).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+        assert!(repo.status().unwrap().files.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

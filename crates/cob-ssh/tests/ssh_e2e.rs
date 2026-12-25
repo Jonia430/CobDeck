@@ -104,8 +104,14 @@ struct EchoServer {
     connections: Option<Arc<AtomicUsize>>,
     active_connections: Option<Arc<AtomicUsize>>,
     active_channels: Option<Arc<AtomicUsize>>,
+    /// Global limit on concurrent session channels across all connections;
+    /// `None` means unlimited.
+    max_channels: Option<usize>,
     peak_channels: Option<Arc<AtomicUsize>>,
     reject_next_resource: Option<Arc<AtomicBool>>,
+    /// While set, every session channel open is rejected with
+    /// `ResourceShortage`.
+    always_reject_resource: Option<Arc<AtomicBool>>,
     reject_auth: Option<Arc<AtomicBool>>,
     auth_delay: Option<Duration>,
     auth_probe: Option<Arc<AuthProbe>>,
@@ -128,8 +134,10 @@ impl EchoServer {
             connections: None,
             active_connections: None,
             active_channels: None,
+            max_channels: None,
             peak_channels: None,
             reject_next_resource: None,
+            always_reject_resource: None,
             reject_auth: None,
             auth_delay: None,
             auth_probe: None,
@@ -167,8 +175,10 @@ impl russh::server::Server for EchoServer {
             max_sessions: self.max_sessions,
             active_connections: self.active_connections.clone(),
             active_channels: self.active_channels.clone(),
+            max_channels: self.max_channels,
             peak_channels: self.peak_channels.clone(),
             reject_next_resource: self.reject_next_resource.clone(),
+            always_reject_resource: self.always_reject_resource.clone(),
             reject_auth: self.reject_auth.clone(),
             auth_delay: self.auth_delay,
             auth_probe: self.auth_probe.clone(),
@@ -192,8 +202,10 @@ struct EchoHandler {
     max_sessions: usize,
     active_connections: Option<Arc<AtomicUsize>>,
     active_channels: Option<Arc<AtomicUsize>>,
+    max_channels: Option<usize>,
     peak_channels: Option<Arc<AtomicUsize>>,
     reject_next_resource: Option<Arc<AtomicBool>>,
+    always_reject_resource: Option<Arc<AtomicBool>>,
     reject_auth: Option<Arc<AtomicBool>>,
     auth_delay: Option<Duration>,
     auth_probe: Option<Arc<AuthProbe>>,
@@ -281,11 +293,29 @@ impl ServerHandler for EchoHandler {
             return Ok(());
         }
         if self
+            .always_reject_resource
+            .as_ref()
+            .is_some_and(|reject| reject.load(Ordering::SeqCst))
+        {
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
+        if self
             .reject_next_resource
             .as_ref()
             .is_some_and(|reject| reject.swap(false, Ordering::SeqCst))
         {
             reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
+        if self.max_channels.is_some_and(|max| {
+            self.active_channels
+                .as_ref()
+                .is_some_and(|active| active.load(Ordering::SeqCst) >= max)
+        }) {
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
             return Ok(());
         }
         if self.open_channels >= self.max_sessions {
@@ -1997,6 +2027,54 @@ async fn exec_cancellable_interrupts_a_pending_exec_request() {
     kill_and_shutdown(&control, vec![session]).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unbounded_exec_completes_and_cancels_a_running_command() {
+    let exec_requests = Arc::new(AtomicUsize::new(0));
+    let server = EchoServer {
+        exec_requests: Some(exec_requests.clone()),
+        ..EchoServer::new()
+    };
+    let (session, _config, _dir) = spawn_and_connect(server, |_| {}).await;
+    let control = session.control.clone();
+
+    let output = control
+        .exec_unbounded("slow-ok", 1024, None)
+        .await
+        .expect("unbounded exec returned an error");
+    assert!(output.stdout_text().contains("slow-ok"));
+    assert_eq!(output.exit_status, Some(0));
+    assert!(!output.timed_out);
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel: cob_ssh::ExecCancel = Arc::new({
+        let cancelled = cancelled.clone();
+        move || cancelled.load(Ordering::SeqCst)
+    });
+    let exec_control = control.clone();
+    let task = tokio::spawn(async move {
+        exec_control
+            .exec_unbounded("slow-ok", 1024, Some(cancel))
+            .await
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while exec_requests.load(Ordering::SeqCst) < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        exec_requests.load(Ordering::SeqCst) >= 2,
+        "server did not receive the second exec request"
+    );
+    cancelled.store(true, Ordering::SeqCst);
+    let output = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("cancelling a running unbounded exec must not wait for the command")
+        .expect("exec task panicked")
+        .expect("cancellation returned an error");
+    assert!(output.cancelled);
+
+    kill_and_shutdown(&control, vec![session]).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unhealthy_link_fails_existing_shells_and_reaps_transport() {
     let active = Arc::new(AtomicUsize::new(0));
@@ -2094,4 +2172,196 @@ async fn a_refused_sftp_subsystem_closes_its_channel() {
         "a refused SFTP subsystem must close its session channel"
     );
     session.control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_channel_limit_fails_clearly_and_frees_capacity_when_a_shell_closes() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    let active_channels = Arc::new(AtomicUsize::new(0));
+    let server = EchoServer {
+        connections: Some(connections.clone()),
+        active_connections: Some(active_connections.clone()),
+        active_channels: Some(active_channels.clone()),
+        max_channels: Some(2),
+        ..EchoServer::new()
+    };
+    let (initial, config, _dir) = spawn_and_connect(server, |_| {}).await;
+    let control = initial.control.clone();
+    let mut shells = vec![initial];
+    let second = control
+        .open_shell(&config)
+        .await
+        .expect("second shell within the server channel limit");
+    assert_eq!(active_channels.load(Ordering::SeqCst), 2);
+
+    let started = tokio::time::Instant::now();
+    let error = match tokio::time::timeout(Duration::from_secs(5), control.open_shell(&config))
+        .await
+        .expect("the server limit must fail promptly instead of hanging")
+    {
+        Ok(_) => panic!("the server channel limit must reject the third shell"),
+        Err(error) => error,
+    };
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(
+        cob_ssh::server_limit_error(&error).is_some(),
+        "expected a server-limit error, got: {error:#}"
+    );
+    assert!(
+        format!("{error:#}").contains("SSH server limit"),
+        "unexpected error: {error:#}"
+    );
+
+    // Closing the old pane closes its shell channel and leaves a single-use
+    // transport idle; opening the replacement reclaims that idle transport
+    // before growing, instead of waiting for the 30 s idle sweep.
+    second.terminal.kill();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while (active_channels.load(Ordering::SeqCst) != 1
+        || active_connections.load(Ordering::SeqCst) != 2)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        active_channels.load(Ordering::SeqCst),
+        1,
+        "closing the old pane must close its shell channel"
+    );
+    assert_eq!(
+        active_connections.load(Ordering::SeqCst),
+        2,
+        "the closed pane's transport stays pooled until the next shell open"
+    );
+
+    let replaced = tokio::time::Instant::now();
+    let replacement = control
+        .open_shell(&config)
+        .await
+        .expect("a new shell must open after the old pane freed server capacity");
+    assert!(
+        replaced.elapsed() < Duration::from_secs(3),
+        "reclaiming the closed pane's transport must not wait for the idle sweep"
+    );
+    shells.push(replacement);
+    assert_eq!(active_channels.load(Ordering::SeqCst), 2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while active_connections.load(Ordering::SeqCst) != 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        active_connections.load(Ordering::SeqCst),
+        2,
+        "opening the replacement must retire the closed pane's idle transport instead of keeping it until the idle sweep"
+    );
+    kill_and_shutdown(&control, shells).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_resource_shortage_reports_a_server_limit_promptly() {
+    let always_reject = Arc::new(AtomicBool::new(false));
+    let server = EchoServer {
+        always_reject_resource: Some(always_reject.clone()),
+        ..EchoServer::new()
+    };
+    let (initial, _config, _dir) = spawn_and_connect(server, |_| {}).await;
+    let control = initial.control.clone();
+    always_reject.store(true, Ordering::SeqCst);
+
+    let started = tokio::time::Instant::now();
+    let error = tokio::time::timeout(
+        Duration::from_secs(4),
+        control.exec("probe", Duration::from_secs(10), 4096),
+    )
+    .await
+    .expect("a persistent ResourceShortage must not wait for the full exec timeout")
+    .expect_err("the resource shortage must fail");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "resource shortage took too long: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        cob_ssh::server_limit_error(&error).is_some(),
+        "expected a server-limit error, got: {error:#}"
+    );
+    initial.terminal.kill();
+    control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_open_timeout_on_a_new_transport_reports_a_server_limit() {
+    let hung = Arc::new(Mutex::new(HashSet::new()));
+    hung.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(1);
+    let server = EchoServer {
+        hang_channel_connections: Some(hung),
+        ..EchoServer::new()
+    };
+    let (initial, config, _dir) = spawn_and_connect(server, |_| {}).await;
+    let control = initial.control.clone();
+
+    let error = match tokio::time::timeout(Duration::from_secs(8), control.open_shell(&config))
+        .await
+        .expect("a hung channel open must not wait for the 60 s shell-open deadline")
+    {
+        Ok(_) => panic!("the hung channel open must fail"),
+        Err(error) => error,
+    };
+    assert!(
+        cob_ssh::server_limit_error(&error).is_some(),
+        "expected a server-limit error, got: {error:#}"
+    );
+    initial.terminal.kill();
+    control.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_closed_shell_transport_is_replaced_on_the_next_shell_open() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    let active_channels = Arc::new(AtomicUsize::new(0));
+    let server = EchoServer {
+        connections: Some(connections.clone()),
+        active_connections: Some(active_connections.clone()),
+        active_channels: Some(active_channels.clone()),
+        ..EchoServer::new()
+    };
+    let (initial, config, _dir) = spawn_and_connect(server, |_| {}).await;
+    let control = initial.control.clone();
+    initial.terminal.kill();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while active_channels.load(Ordering::SeqCst) != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        active_channels.load(Ordering::SeqCst),
+        0,
+        "the closed shell channel must leave the server"
+    );
+    // Let the terminal task drop its channel lease after the close request.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let replacement = control
+        .open_shell(&config)
+        .await
+        .expect("a replacement shell must open after the only pane closes");
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "the replacement must authenticate a fresh transport"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while active_connections.load(Ordering::SeqCst) != 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        active_connections.load(Ordering::SeqCst),
+        1,
+        "the idle single-use transport must be retired before the replacement connects"
+    );
+    replacement.terminal.kill();
+    control.shutdown().await;
 }
