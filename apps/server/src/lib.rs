@@ -45,9 +45,9 @@ pub const HEARTBEAT_MISS_LIMIT: u32 = 3;
 pub const DEFAULT_SESSION_IDLE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Upper bound on how long a connection waits between drains while at least
-/// one background request (search or read-only Git query) runs on a worker
-/// thread. Keeping the wait short lets completed responses reach the client
-/// promptly without delaying heartbeats.
+/// one background request (search, read-only Git query or agent discovery)
+/// runs on a worker thread. Keeping the wait short lets completed responses
+/// reach the client promptly without delaying heartbeats.
 const PENDING_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Static configuration of one server process.
@@ -539,8 +539,8 @@ impl Connection {
     /// Share the cancellation table that connects a transport reader to this
     /// connection. The reader calls [`CancelRegistry::cancel`] as soon as it
     /// decodes `Cancel` so an in-flight search can stop while the connection
-    /// loop is still blocked in it, and a pending Git query is answered when
-    /// the loop processes the frame.
+    /// loop is still blocked in it, and a pending read-only query (Git query or
+    /// agent discovery) is answered when the loop processes the frame.
     pub fn set_cancel_registry(&mut self, registry: CancelRegistry) {
         self.cancel_registry = registry;
     }
@@ -679,9 +679,10 @@ impl Connection {
                     );
                 }
                 // The reader thread already flipped any active token. A
-                // pending Git query cannot be interrupted inside Core, so the
-                // loop writes `cancelled` now and drops the job; its late
-                // worker result is discarded. Other ids are a no-op here.
+                // pending read-only query (Git query or agent discovery) cannot
+                // be interrupted inside Core, so the loop writes `cancelled`
+                // now and drops the job; its late worker result is discarded.
+                // Other ids are a no-op here.
                 self.pending.cancel(id, &self.cancel_registry, out)?;
                 // The request frame for this id (if any) preceded this message
                 // in stream order, so an entry with no active job belongs to
