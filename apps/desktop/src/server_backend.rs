@@ -1507,7 +1507,7 @@ fn map_client_error(error: ClientError, path: &str) -> FsError {
     }
 }
 
-fn map_protocol_error(error: ProtocolError, fallback_path: &str) -> FsError {
+pub(crate) fn map_protocol_error(error: ProtocolError, fallback_path: &str) -> FsError {
     let path = path_from_message(&error.message)
         .unwrap_or(fallback_path)
         .to_string();

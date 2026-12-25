@@ -15,11 +15,12 @@ use std::time::{Duration, Instant};
 use cob_agent::{AgentHealth, AgentView, DiscoveryOptions, discover_local, resolve_registry};
 use cob_connections::{RecentEntry, RecentStore};
 use cob_fs::{Cancellation, DeleteOutcome, Entry, EntryKind, FindHit, FsError};
-use cob_git::{CommitOptions, GitCommit, GitRepo, GitStatus};
+use cob_git::{CommitOptions, GitCommit, GitStatus};
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use cob_search::SearchOptions;
 use cob_secret::SecretString;
 use cob_server_client::Client;
+use cob_server_core::{WatchBatch, WorkspaceWatcher};
 use cob_server_protocol::{GitLogResult, GitStatusResult};
 use cob_ssh::{ConnectionState, SshAuth, SshConfig, SshControl};
 use cob_workspace::{SidebarNode, Workspace, WorkspaceSet};
@@ -67,7 +68,6 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
-use notify::{RecursiveMode, Watcher};
 
 use crate::backend::{Backend, FsReply};
 use crate::connections::{SavedLogin, SavedLoginAuth};
@@ -3149,86 +3149,6 @@ const PTY_DRAG_HOLD_REFRESH: Duration = Duration::from_millis(500);
 const WORKSPACE_GIT_REFRESH_DELAY: Duration = Duration::from_millis(150);
 /// Quiet time after a workspace switch before `workspaces.json` is written.
 const WORKSPACE_SAVE_DELAY: Duration = Duration::from_millis(400);
-/// Wait for a quiet filesystem window before invalidating the UI. A build or
-/// checkout that keeps writing therefore produces one refresh after it settles,
-/// rather than one refresh per event burst.
-const WATCH_QUIET_DURATION: Duration = Duration::from_millis(350);
-const MAX_WATCH_PATHS: usize = 4096;
-
-enum WatchMessage {
-    Event(notify::Result<notify::Event>),
-    Stop,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct WatchBatch {
-    /// Workspace-relative paths. Path names are never filtered: visibility is
-    /// decided by the loaded tree, not by a dependency/build directory list.
-    paths: Vec<String>,
-    /// Paths from structural events. Content writes only refresh Git.
-    tree_paths: Vec<String>,
-    /// The burst exceeded the path cap and must conservatively refresh every
-    /// loaded directory once, after the filesystem becomes quiet.
-    overflow: bool,
-}
-
-impl WatchBatch {
-    fn is_empty(&self) -> bool {
-        self.paths.is_empty()
-    }
-}
-
-fn collect_watch_event(
-    result: notify::Result<notify::Event>,
-    paths: &mut HashSet<PathBuf>,
-    tree_paths: &mut HashSet<PathBuf>,
-    overflow: &mut bool,
-) {
-    if let Ok(event) = result
-        && !matches!(event.kind, notify::EventKind::Access(_))
-    {
-        let structural = !matches!(
-            event.kind,
-            notify::EventKind::Modify(notify::event::ModifyKind::Data(_))
-        );
-        for path in event.paths {
-            if paths.len() < MAX_WATCH_PATHS {
-                paths.insert(path.clone());
-                if structural && tree_paths.len() < MAX_WATCH_PATHS {
-                    tree_paths.insert(path);
-                }
-            } else {
-                *overflow = true;
-            }
-        }
-    }
-}
-
-fn prepare_watch_batch(
-    root: &Path,
-    paths: HashSet<PathBuf>,
-    tree_paths: HashSet<PathBuf>,
-    overflow: bool,
-) -> WatchBatch {
-    fn relative_paths(root: &Path, paths: HashSet<PathBuf>) -> Vec<String> {
-        let mut relative = Vec::new();
-        for path in paths {
-            let Ok(path) = path.strip_prefix(root) else {
-                continue;
-            };
-            relative.push(path.to_string_lossy().replace('\\', "/"));
-        }
-        relative.sort_unstable();
-        relative.dedup();
-        relative
-    }
-    WatchBatch {
-        paths: relative_paths(root, paths),
-        tree_paths: relative_paths(root, tree_paths),
-        overflow,
-    }
-}
-
 /// Return the loaded directories whose visible children can have changed.
 /// This is an average O(1) lookup into the tree's current directory index. A
 /// file inside a collapsed directory does not invalidate its loaded ancestor:
@@ -3306,93 +3226,10 @@ fn watcher_event_is_current(
     tool_visible && active_ws == watcher_ws && watcher_generation == current_generation
 }
 
-fn run_files_watcher_events(
-    event_rx: std::sync::mpsc::Receiver<WatchMessage>,
-    watch_root: PathBuf,
-    tx: async_channel::Sender<WatchBatch>,
-) {
-    loop {
-        let first = match event_rx.recv() {
-            Ok(WatchMessage::Event(event)) => event,
-            Ok(WatchMessage::Stop) | Err(_) => return,
-        };
-        let mut paths = HashSet::new();
-        let mut tree_paths = HashSet::new();
-        let mut overflow = false;
-        collect_watch_event(first, &mut paths, &mut tree_paths, &mut overflow);
-        loop {
-            match event_rx.recv_timeout(WATCH_QUIET_DURATION) {
-                Ok(WatchMessage::Event(event)) => {
-                    collect_watch_event(event, &mut paths, &mut tree_paths, &mut overflow);
-                }
-                Ok(WatchMessage::Stop) => return,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-            }
-        }
-        let batch = prepare_watch_batch(&watch_root, paths, tree_paths, overflow);
-        if batch.is_empty() {
-            continue;
-        }
-        if tx.send_blocking(batch).is_err() {
-            return;
-        }
-    }
-}
-
 #[cfg(test)]
 mod watch_tests {
-    use super::{
-        WatchBatch, WatchMessage, loaded_dirs_for_watch, prepare_watch_batch,
-        run_files_watcher_events, watcher_event_is_current,
-    };
+    use super::{loaded_dirs_for_watch, watcher_event_is_current};
     use std::collections::{HashMap, HashSet};
-    use std::path::{Path, PathBuf};
-    use std::time::Duration;
-
-    #[test]
-    fn watcher_batches_do_not_filter_path_names() {
-        let root = Path::new("workspace");
-        let paths = HashSet::from([
-            PathBuf::from(root.join("tmp/a.txt")),
-            PathBuf::from(root.join("target/debug/app.exe")),
-            PathBuf::from(root.join("node_modules/pkg/a.js")),
-            PathBuf::from(root.join(".git/index")),
-        ]);
-        assert_eq!(
-            prepare_watch_batch(root, paths.clone(), paths, false),
-            WatchBatch {
-                paths: vec![
-                    ".git/index".to_string(),
-                    "node_modules/pkg/a.js".to_string(),
-                    "target/debug/app.exe".to_string(),
-                    "tmp/a.txt".to_string(),
-                ],
-                tree_paths: vec![
-                    ".git/index".to_string(),
-                    "node_modules/pkg/a.js".to_string(),
-                    "target/debug/app.exe".to_string(),
-                    "tmp/a.txt".to_string(),
-                ],
-                overflow: false,
-            }
-        );
-    }
-
-    #[test]
-    fn content_only_events_refresh_git_without_invalidating_the_tree() {
-        let root = Path::new("workspace");
-        let paths = HashSet::from([PathBuf::from(root.join("src/main.rs"))]);
-        assert_eq!(
-            prepare_watch_batch(root, paths, HashSet::new(), false),
-            WatchBatch {
-                paths: vec!["src/main.rs".to_string()],
-                tree_paths: Vec::new(),
-                overflow: false,
-            }
-        );
-    }
-
     #[test]
     fn only_loaded_directories_are_invalidated() {
         let loaded = HashMap::from([
@@ -3445,23 +3282,6 @@ mod watch_tests {
         assert!(!watcher_event_is_current(true, "w2", "w2", 6, 7));
         assert!(!watcher_event_is_current(false, "w2", "w2", 7, 7));
     }
-
-    #[test]
-    fn watcher_stop_signal_exits_the_event_thread() {
-        let (event_tx, event_rx) = std::sync::mpsc::channel();
-        let (batch_tx, _batch_rx) = async_channel::bounded(1);
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            run_files_watcher_events(event_rx, PathBuf::from("workspace"), batch_tx);
-            let _ = done_tx.send(());
-        });
-
-        event_tx.send(WatchMessage::Stop).unwrap();
-        done_rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("the watcher thread must exit when its workspace is left");
-        thread.join().unwrap();
-    }
 }
 
 static LAYOUT_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -3508,26 +3328,8 @@ impl Default for GitInfo {
     }
 }
 
-fn load_git(root: &Path) -> GitInfo {
-    let repo = match GitRepo::new(root) {
-        Ok(repo) => repo,
-        Err(_) => return GitInfo::default(),
-    };
-    match repo.status() {
-        Ok(status) => {
-            let commits = repo.log(GIT_LOG_LIMIT).unwrap_or_default();
-            GitInfo::from_status(status, commits)
-        }
-        Err(error) => GitInfo {
-            repo: true,
-            error: Some(error.message().to_string().into()),
-            ..GitInfo::default()
-        },
-    }
-}
-
 impl GitInfo {
-    /// One mapping for the local `GitRepo` and the remote text status, so the
+    /// One mapping for the local and remote status results, so the
     /// GIT panel is identical on both backends.
     fn from_status(status: GitStatus, commits: Vec<GitCommit>) -> Self {
         Self {
@@ -6585,12 +6387,11 @@ pub struct DeckApp {
     tool_visible: bool,
     /// Recursive watcher for the active local workspace; present only while
     /// the right dock is visible.
-    files_watcher: Option<notify::RecommendedWatcher>,
+    files_watcher: Option<WorkspaceWatcher>,
     /// Workspace id owned by `files_watcher`; cleared with the watcher so an
     /// event cannot cross a workspace or host switch.
     files_watcher_workspace: Option<String>,
-    /// Wakes the watcher thread immediately when its workspace is left.
-    files_watcher_stop: Option<std::sync::mpsc::Sender<WatchMessage>>,
+
     /// Stop signal for the active server workspace event task; present only
     /// while the right dock is visible and the active backend is `Server`.
     server_events_stop: Option<async_channel::Sender<()>>,
@@ -8364,7 +8165,7 @@ impl DeckApp {
             tool_visible: layouts.tool.visible,
             files_watcher: None,
             files_watcher_workspace: None,
-            files_watcher_stop: None,
+
             server_events_stop: None,
             server_events_generation: 0,
             watcher_generation: 0,
@@ -12293,9 +12094,6 @@ impl DeckApp {
     /// any event already queued for the UI thread. Hiding the dock calls this
     /// immediately.
     fn stop_files_watcher(&mut self) {
-        if let Some(stop) = self.files_watcher_stop.take() {
-            let _ = stop.send(WatchMessage::Stop);
-        }
         self.files_watcher = None;
         self.files_watcher_workspace = None;
         self.watcher_generation = self.watcher_generation.wrapping_add(1);
@@ -12318,37 +12116,19 @@ impl DeckApp {
         if self.is_remote() {
             return;
         }
-        let Some(root) = self
-            .current_space()
-            .filter(|space| !space.is_remote())
-            .map(|space| space.root.clone())
-        else {
+        let Some(Backend::Local(workspace)) = self.current_space().and_then(Space::backend) else {
             return;
         };
         let (tx, rx) = async_channel::bounded(1);
-        let (event_tx, event_rx) = std::sync::mpsc::channel();
-        let stop_tx = event_tx.clone();
-        let mut watcher = match notify::recommended_watcher(move |result| {
-            let _ = event_tx.send(WatchMessage::Event(result));
-        }) {
-            Ok(watcher) => watcher,
-            Err(error) => {
-                log::warn!("1.0 file watcher: {error}");
-                return;
-            }
-        };
-        if let Err(error) = watcher.watch(&root, RecursiveMode::Recursive) {
-            log::warn!("1.0 file watcher {}: {error}", root.display());
+        let Some(watcher) = workspace.watch(move |batch| {
+            let _ = tx.send_blocking(batch);
+        }) else {
             return;
-        }
+        };
         self.files_watcher = Some(watcher);
-        self.files_watcher_stop = Some(stop_tx);
         let watcher_generation = self.watcher_generation;
         let watcher_ws = self.active_ws.clone();
         self.files_watcher_workspace = Some(watcher_ws.clone());
-
-        let watch_root = root.clone();
-        std::thread::spawn(move || run_files_watcher_events(event_rx, watch_root, tx));
 
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(batch) = rx.recv().await {
@@ -12635,7 +12415,7 @@ impl DeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !batch.tree_paths.is_empty() {
+        if batch.overflow || !batch.tree_paths.is_empty() {
             let affected = self
                 .current_space()
                 .map(|space| {
@@ -15122,75 +14902,12 @@ impl DeckApp {
     /// Reload only the status the GIT panel shows. Diff panes that emitted a
     /// change already reloaded themselves.
     fn reload_git_info(&mut self, cx: &mut Context<Self>) {
-        self.git_generation = self.git_generation.wrapping_add(1);
-        if let Some(server) = self.current_server_backend() {
-            self.refresh_server_git(server, cx);
-            return;
-        }
-        if self.is_remote() {
-            return;
-        }
-        // One `load_git` spawns several Git processes; on a slow machine that
-        // is hundreds of milliseconds, so it never runs on the UI thread. The
-        // workspace keeps its previous status until the new one lands.
-        self.load_local_git(false, cx);
+        self.load_git_info(false, cx);
     }
-
-    /// Watcher refreshes run `git status` and `git log` on the blocking pool.
-    /// A generation ticket and workspace check discard a result that lands
-    /// after another refresh or a workspace switch.
     fn refresh_git_async(&mut self, cx: &mut Context<Self>) {
-        if !self.tool_visible {
-            return;
+        if self.tool_visible {
+            self.load_git_info(true, cx);
         }
-        if let Some(server) = self.current_server_backend() {
-            self.refresh_server_git(server, cx);
-            return;
-        }
-        if self.is_remote() {
-            return;
-        }
-        self.load_local_git(true, cx);
-    }
-
-    /// Load the active local workspace's Git status on the blocking pool.
-    /// `require_visible` drops the result when the dock was hidden meanwhile.
-    fn load_local_git(&mut self, require_visible: bool, cx: &mut Context<Self>) {
-        let Some((ws_id, root)) = self
-            .current_space()
-            .filter(|space| !space.is_remote())
-            .map(|space| (self.active_ws.clone(), space.root.clone()))
-        else {
-            return;
-        };
-        let host_generation = self.host_generation;
-        self.git_generation = self.git_generation.wrapping_add(1);
-        let generation = self.git_generation;
-        let (tx, rx) = async_channel::bounded(1);
-        let _ = crate::runtime::runtime().spawn_blocking(move || {
-            let _ = tx.send_blocking(load_git(&root));
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(git) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if (require_visible && !this.tool_visible)
-                    || this.host_generation != host_generation
-                    || this.active_ws != ws_id
-                    || this.git_generation != generation
-                {
-                    return;
-                }
-                let Some(space) = this.spaces.get_mut(&ws_id) else {
-                    return;
-                };
-                space.git = git;
-                this.refresh_tool_panels(cx);
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn current_server_backend(&self) -> Option<ServerFs> {
@@ -15200,21 +14917,23 @@ impl DeckApp {
             .cloned()
     }
 
-    /// Refresh the GIT panel from the server's `git.status` and `git.log`
-    /// queries. Generation, active-workspace and host-generation tickets drop
-    /// late results the same way the local and Server refreshes do.
-    fn refresh_server_git(&mut self, server: ServerFs, cx: &mut Context<Self>) {
+    /// Both hosts deliver typed status and log results off the UI thread.
+    fn load_git_info(&mut self, require_visible: bool, cx: &mut Context<Self>) {
+        let Some(backend) = self.current_space().and_then(Space::backend).cloned() else {
+            return;
+        };
         let ws_id = self.active_ws.clone();
         let host_generation = self.host_generation;
         self.git_generation = self.git_generation.wrapping_add(1);
         let generation = self.git_generation;
-        let status = server.git_status();
-        let log = server.git_log(GIT_LOG_LIMIT as u32);
+        let status = backend.git_status();
+        let log = backend.git_log(GIT_LOG_LIMIT as u32);
         cx.spawn(async move |this, cx| {
             let status = status.resolve().await;
             let log = log.resolve().await;
             let _ = this.update(cx, |this, cx| {
-                if this.host_generation != host_generation
+                if (require_visible && !this.tool_visible)
+                    || this.host_generation != host_generation
                     || this.active_ws != ws_id
                     || this.git_generation != generation
                 {
@@ -15256,67 +14975,23 @@ impl DeckApp {
     }
 
     pub(crate) fn stage_all(&mut self, cx: &mut Context<Self>) {
-        if let Some(server) = self.current_server_backend() {
-            self.spawn_server_git_op(server, None, cx, "1.0 git: stage all failed", |server| {
-                server.git_stage(Vec::new(), true)
+        if let Some(backend) = self.current_space().and_then(Space::backend).cloned() {
+            self.spawn_git_op(backend, None, cx, "1.0 git: stage all failed", |backend| {
+                backend.git_stage(Vec::new(), true)
             });
-            return;
         }
-        if self.is_remote() {
-            log::warn!("1.0 git: stage all requires the server backend for remote workspaces");
-            return;
-        }
-        let Some(done) = self.spawn_local_git_op(|repo| repo.stage_all()) else {
-            return;
-        };
-        let host_generation = self.host_generation;
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = done.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if let Some(Err(error)) = result {
-                    log::warn!("1.0 git: stage all failed: {error}");
-                }
-                if this.host_generation == host_generation {
-                    this.refresh_git(cx);
-                }
-            });
-        })
-        .detach();
     }
-
     pub(crate) fn unstage_all(&mut self, cx: &mut Context<Self>) {
-        if let Some(server) = self.current_server_backend() {
-            self.spawn_server_git_op(server, None, cx, "1.0 git: unstage all failed", |server| {
-                server.git_unstage(Vec::new(), true)
-            });
-            return;
+        if let Some(backend) = self.current_space().and_then(Space::backend).cloned() {
+            self.spawn_git_op(
+                backend,
+                None,
+                cx,
+                "1.0 git: unstage all failed",
+                |backend| backend.git_unstage(Vec::new(), true),
+            );
         }
-        if self.is_remote() {
-            log::warn!("1.0 git: unstage all requires the server backend for remote workspaces");
-            return;
-        }
-        let Some(done) = self.spawn_local_git_op(|repo| repo.unstage_all()) else {
-            return;
-        };
-        let host_generation = self.host_generation;
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = done.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if let Some(Err(error)) = result {
-                    log::warn!("1.0 git: unstage all failed: {error}");
-                }
-                if this.host_generation == host_generation {
-                    this.refresh_git(cx);
-                }
-            });
-        })
-        .detach();
     }
-
     pub(crate) fn toggle_git_files(
         &mut self,
         ws: &str,
@@ -15335,63 +15010,22 @@ impl DeckApp {
         if paths.is_empty() {
             return;
         }
-        let is_remote = space.is_remote();
-        if let Some(server) = self.current_server_backend() {
-            self.spawn_server_git_op(
-                server,
+        if let Some(backend) = self.current_space().and_then(Space::backend).cloned() {
+            self.spawn_git_op(
+                backend,
                 Some(window),
                 cx,
                 "1.0 git: file stage toggle failed",
-                move |server| {
+                move |backend| {
                     if staged {
-                        server.git_unstage(paths, false)
+                        backend.git_unstage(paths, false)
                     } else {
-                        server.git_stage(paths, false)
+                        backend.git_stage(paths, false)
                     }
                 },
             );
-            return;
         }
-        if is_remote {
-            log::warn!(
-                "1.0 git: file stage toggle requires the server backend for remote workspaces"
-            );
-            return;
-        }
-        let Some(done) = self.spawn_local_git_op(move |repo| {
-            if staged {
-                repo.unstage(&paths)
-            } else {
-                repo.stage(&paths)
-            }
-        }) else {
-            return;
-        };
-        let host_generation = self.host_generation;
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = done.recv().await else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.host_generation != host_generation {
-                    return;
-                }
-                if let Some(Err(error)) = result {
-                    log::warn!("1.0 git: file stage toggle failed: {error}");
-                    window.push_notification(
-                        Notification::error(tr_args(
-                            "操作失败：{error}",
-                            &[("error", error.to_string())],
-                        )),
-                        cx,
-                    );
-                }
-                this.refresh_git(cx);
-            });
-        })
-        .detach();
     }
-
     /// Ask before throwing away working-tree/staged changes. Confirming is
     /// required because a discard cannot be undone.
     pub(crate) fn request_discard_git(
@@ -15488,77 +15122,30 @@ impl DeckApp {
         if targets.is_empty() {
             return;
         }
-        let is_remote = space.is_remote();
-        if let Some(server) = self.current_server_backend() {
-            // `cob-server-core`'s `git.discard` delegates to the same
-            // `GitRepo::discard` / `discard_staged` methods as the local
-            // backend, so the server takes the local target list (rename
-            // target plus its source) rather than building shell commands.
+        if let Some(backend) = self.current_space().and_then(Space::backend).cloned() {
             let op_paths = git_discard_paths(&targets);
-            self.spawn_server_git_op(
-                server,
+            self.spawn_git_op(
+                backend,
                 Some(window),
                 cx,
                 "1.0 git: discard failed",
-                move |server| server.git_discard(op_paths, staged),
+                move |backend| backend.git_discard(op_paths, staged),
             );
-            return;
         }
-        if is_remote {
-            log::warn!("1.0 git: discard requires the server backend for remote workspaces");
-            return;
-        }
-        let op_paths = git_discard_paths(&targets);
-        let Some(done) = self.spawn_local_git_op(move |repo| {
-            if staged {
-                repo.discard_staged(&op_paths)
-            } else {
-                repo.discard(&op_paths)
-            }
-        }) else {
-            return;
-        };
-        let host_generation = self.host_generation;
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = done.recv().await else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.host_generation != host_generation {
-                    return;
-                }
-                if let Some(Err(error)) = result {
-                    log::warn!("1.0 git: discard failed: {error}");
-                    window.push_notification(
-                        Notification::error(tr_args(
-                            "操作失败：{error}",
-                            &[("error", error.to_string())],
-                        )),
-                        cx,
-                    );
-                }
-                this.refresh_git(cx);
-            });
-        })
-        .detach();
     }
-
-    /// Run one fire-and-forget Git mutation on the active workspace's server
-    /// backend and reload the GIT panel when it finishes. Actions with a
-    /// window also report a failure notification; stage-all and unstage-all
-    /// keep the log-only behavior of their local counterparts.
-    fn spawn_server_git_op<F>(
+    /// Single-file actions report failures in the window. Bulk actions log them.
+    fn spawn_git_op<F>(
         &mut self,
-        server: ServerFs,
+        backend: Backend,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
         log_failure: &'static str,
         op: F,
     ) where
-        F: FnOnce(ServerFs) -> FsReply<()> + 'static,
+        F: FnOnce(Backend) -> FsReply<()> + 'static,
     {
         let host_generation = self.host_generation;
-        let reply = op(server);
+        let reply = op(backend);
         if let Some(window) = window {
             cx.spawn_in(window, async move |this, cx| {
                 let result = reply.resolve().await;
@@ -15595,29 +15182,6 @@ impl DeckApp {
         }
     }
 
-    /// Run one local Git mutation for the active workspace on the blocking
-    /// pool. Mutations are serialized so two quick clicks do not race for
-    /// `index.lock`. The reply is `None` when the root is not a work tree.
-    fn spawn_local_git_op<F>(
-        &self,
-        op: F,
-    ) -> Option<async_channel::Receiver<Option<Result<(), cob_git::GitError>>>>
-    where
-        F: FnOnce(&GitRepo) -> Result<(), cob_git::GitError> + Send + 'static,
-    {
-        static LOCAL_GIT_OPS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let root = self.current_space()?.root.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        let _ = crate::runtime::runtime().spawn_blocking(move || {
-            let _guard = LOCAL_GIT_OPS
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let result = GitRepo::new(&root).ok().map(|repo| op(&repo));
-            let _ = tx.send_blocking(result);
-        });
-        Some(rx)
-    }
-
     /// Commit the staged index with the GIT panel's message. The message is
     /// cleared only after Git accepts the commit, so a failure keeps the
     /// user's text for a retry.
@@ -15645,27 +15209,17 @@ impl DeckApp {
         }
         self.refresh_tool_panels(cx);
         cx.notify();
-        let server = self
-            .spaces
-            .get(&ws)
-            .and_then(Space::backend)
-            .and_then(Backend::server)
-            .cloned();
-        if let Some(server) = server {
-            self.commit_server_git(server, ws, message, push, window, cx);
-        } else if self.is_remote() {
-            self.finish_commit(
-                &ws,
-                Err(tr("远程 Git 需要 server 后端").into()),
-                push,
-                window,
-                cx,
-            );
+        if let Some(backend) = self.spaces.get(&ws).and_then(Space::backend).cloned() {
+            self.commit_backend_git(backend, ws, message, push, window, cx);
         } else {
-            self.commit_local_git(ws, message, push, window, cx);
+            let error = if self.is_remote() {
+                tr("远程 Git 需要 server 后端")
+            } else {
+                tr("工作区不存在")
+            };
+            self.finish_commit(&ws, Err(error), push, window, cx);
         }
     }
-
     fn finish_commit(
         &mut self,
         ws: &str,
@@ -15704,54 +15258,9 @@ impl DeckApp {
         cx.notify();
     }
 
-    fn commit_local_git(
+    fn commit_backend_git(
         &mut self,
-        ws: String,
-        message: String,
-        push: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(root) = self.spaces.get(&ws).map(|space| space.root.clone()) else {
-            self.finish_commit(&ws, Err(tr("工作区不存在")), push, window, cx);
-            return;
-        };
-        let host_generation = self.host_generation;
-        let (tx, rx) = async_channel::bounded(1);
-        crate::runtime::runtime().spawn_blocking(move || {
-            let result = (|| -> Result<(), String> {
-                let repo = GitRepo::new(&root).map_err(|error| error.to_string())?;
-                repo.commit_with(&message, CommitOptions::default())
-                    .map_err(|error| error.to_string())?;
-                if push {
-                    repo.push().map_err(|error| {
-                        tr_args(
-                            "提交已完成，推送失败：{error}",
-                            &[("error", error.to_string())],
-                        )
-                    })?;
-                }
-                Ok(())
-            })();
-            let _ = tx.send_blocking(result);
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.host_generation != host_generation {
-                    return;
-                }
-                this.finish_commit(&ws, result, push, window, cx);
-            });
-        })
-        .detach();
-    }
-
-    fn commit_server_git(
-        &mut self,
-        server: ServerFs,
+        backend: Backend,
         ws: String,
         message: String,
         push: bool,
@@ -15759,12 +15268,12 @@ impl DeckApp {
         cx: &mut Context<Self>,
     ) {
         let host_generation = self.host_generation;
-        let commit = server.git_commit(&message, CommitOptions::default());
+        let commit = backend.git_commit(&message, CommitOptions::default());
         cx.spawn_in(window, async move |this, cx| {
             let result: Result<(), String> = match commit.resolve().await {
                 Ok(_) => {
                     if push {
-                        match server.git_push().resolve().await {
+                        match backend.git_push().resolve().await {
                             Ok(()) => Ok(()),
                             Err(error) => Err(tr_args(
                                 "提交已完成，推送失败：{error}",
