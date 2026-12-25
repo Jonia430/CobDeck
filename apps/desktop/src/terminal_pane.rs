@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use cob_agent::SessionStatus;
 use cob_server_client::Client;
+use cob_server_core::SessionHost;
 use cob_server_protocol::SessionCreateParams;
-use cob_session::{ProcessActivity, SessionConfig, SessionHandle, spawn_local};
+use cob_session::{ProcessActivity, SessionConfig, SessionHandle};
 use cob_ssh::{SshConfig, SshControl};
 use cob_term_gpui::{
     ResizePolicy, TerminalCommand, TerminalConfig, TerminalMiddleClickAction,
@@ -78,6 +79,7 @@ impl EventEmitter<PaneEvent> for TerminalPane {}
 #[derive(Clone)]
 enum Transport {
     Local {
+        host: Arc<SessionHost>,
         cwd: PathBuf,
     },
     /// Remote pane created while the workspace backend was still resolving.
@@ -193,12 +195,13 @@ impl TerminalPane {
         palette: cob_term_core::Palette,
         line_timestamps: bool,
     ) -> Self {
-        let session = Self::start_session(&cwd, palette);
+        let host = Arc::new(SessionHost::new());
+        let session = Self::start_session(&host, &cwd, palette);
         let history = CommandHistoryStore::load(prefs::local_history_path());
         let base_title = SharedString::from(session.label().to_string());
         Self::with_session(
             pane_id,
-            Transport::Local { cwd },
+            Transport::Local { cwd, host },
             session,
             history,
             base_title,
@@ -377,7 +380,11 @@ impl TerminalPane {
         this
     }
 
-    fn start_session(cwd: &std::path::Path, palette: cob_term_core::Palette) -> Arc<SessionHandle> {
+    fn start_session(
+        host: &SessionHost,
+        cwd: &std::path::Path,
+        palette: cob_term_core::Palette,
+    ) -> Arc<SessionHandle> {
         let config = SessionConfig {
             cwd: Some(cwd.to_path_buf()),
             cols: 120,
@@ -386,7 +393,8 @@ impl TerminalPane {
             label: String::new(),
             ..Default::default()
         };
-        Arc::new(spawn_local(config).expect("failed to start a local shell for the 1.0 workspace"))
+        host.create_embedded(config)
+            .expect("failed to start local shell")
     }
 
     fn install_view(&mut self, cx: &mut Context<Self>) {
@@ -444,6 +452,16 @@ impl TerminalPane {
     }
 
     fn on_view_event(&mut self, event: &TerminalViewEvent, cx: &mut Context<Self>) {
+        if matches!(
+            event,
+            TerminalViewEvent::MetaChanged
+                | TerminalViewEvent::Exited(_)
+                | TerminalViewEvent::Error
+        ) && let Transport::Local { host, .. } = &self.transport
+            && let Some(session) = &self.session
+        {
+            host.sync_embedded(session.id());
+        }
         match event {
             TerminalViewEvent::MetaChanged => {
                 self.sync_finished(cx);
@@ -979,9 +997,7 @@ impl TerminalPane {
             return false;
         }
         self.capture_server_session_state();
-        if let Some(session) = self.session.take() {
-            session.kill();
-        }
+        self.release_session();
         self.server_control = None;
         self.view = None;
         self._view_subscription = None;
@@ -1048,15 +1064,24 @@ impl TerminalPane {
             .map(SharedString::from)
     }
 
+    fn release_session(&mut self) {
+        if let Some(session) = self.session.take() {
+            match &self.transport {
+                Transport::Local { host, .. } => {
+                    let _ = host.close(session.id());
+                }
+                _ => session.kill(),
+            }
+        }
+    }
+
     pub fn kill(&mut self, cx: &mut Context<Self>) {
         log::info!("1.0 SSH pane {}: kill", self.pane_id);
         self.remote_connect_generation = self.remote_connect_generation.wrapping_add(1);
         // Capture the latest resume state before dropping the handle; a
         // projection handle's Kill only detaches the remote session.
         self.capture_server_session_state();
-        if let Some(session) = self.session.take() {
-            session.kill();
-        }
+        self.release_session();
         self.server_control = None;
         self.view = None;
         self._view_subscription = None;
@@ -1175,7 +1200,7 @@ impl TerminalPane {
 
     pub fn cwd_display(&self) -> String {
         match &self.transport {
-            Transport::Local { cwd } => cwd.display().to_string(),
+            Transport::Local { cwd, .. } => cwd.display().to_string(),
             Transport::PendingRemote { start_dir, .. } | Transport::Server { start_dir, .. } => {
                 start_dir.clone().unwrap_or_default()
             }
@@ -1187,7 +1212,7 @@ impl TerminalPane {
             .as_ref()
             .and_then(|session| session.current_dir())
             .or_else(|| match &self.transport {
-                Transport::Local { cwd } => Some(cwd.clone()),
+                Transport::Local { cwd, .. } => Some(cwd.clone()),
                 Transport::PendingRemote { .. } | Transport::Server { .. } => None,
             })
     }
@@ -1317,9 +1342,7 @@ impl TerminalPane {
             .server_session
             .clone()
             .or_else(|| self.lookup_server_record());
-        if let Some(session) = self.session.take() {
-            session.kill();
-        }
+        self.release_session();
         self.server_control = None;
         self.view = None;
         self._view_subscription = None;
@@ -1331,8 +1354,8 @@ impl TerminalPane {
         self.connect_error = None;
         self.focus_on_ready = false;
         match self.transport.clone() {
-            Transport::Local { cwd } => {
-                let session = Self::start_session(&cwd, self.palette);
+            Transport::Local { cwd, host } => {
+                let session = Self::start_session(&host, &cwd, self.palette);
                 self.base_title = SharedString::from(session.label().to_string());
                 self.session = Some(session);
                 self.connecting = false;
