@@ -1,0 +1,336 @@
+# CobDeck Server API · v1
+
+适用于 M4 的默认 Session。换 UI 时，先按下表选择入口，再按方法索引和字段表编解码。文中“在用”表示有当前调用或测试覆盖，“扩展”表示能力可探测、界面可能没有入口。二者均以握手结果为准。协议版本独立于应用版本。
+
+| 操作 | 客户端与桌面入口 | 服务端实现 |
+| --- | --- | --- |
+| 登录、部署、探测 | [remote_server.rs](../apps/desktop/src/remote_server.rs)、[remote.rs](../apps/desktop/src/remote.rs)、[bootstrap](../crates/cob-server-bootstrap/src/lib.rs) | [main.rs](../apps/server/src/main.rs)、[transport.rs](../apps/server/src/transport.rs)、[host.rs](../crates/cob-server-core/src/host.rs) |
+| 文件、搜索、传输、Git、事件 | [ServerFs](../apps/desktop/src/server_backend.rs)、[Backend](../apps/desktop/src/backend.rs)、[diff_pane.rs](../apps/desktop/src/diff_pane.rs)、[app.rs](../apps/desktop/src/app.rs) | [Core::call](../crates/cob-server-core/src/workspace.rs)、[files.rs](../crates/cob-server-core/src/files.rs)、[git.rs](../crates/cob-server-core/src/git.rs)、[search.rs](../crates/cob-server-core/src/search.rs) |
+| 用户布局 | [session_tree.rs](../apps/desktop/src/app/session_tree.rs)、[layout_store.rs](../apps/desktop/src/layout_store.rs) | [SessionState](../crates/cob-server-core/src/manager.rs)、Core |
+| 终端、Agent | [terminal_pane.rs](../apps/desktop/src/terminal_pane.rs)、[server_session.rs](../apps/desktop/src/server_session.rs) | [SessionHost](../crates/cob-server-core/src/sessions.rs)、[AgentHost](../crates/cob-server-core/src/agents.rs) |
+
+## 建立连接
+
+1. 用 SSH 用户身份打开控制连接。通过 SFTP 确定部署 home，`probe_target` 识别 Linux musl 或 macOS 的 x86_64 / aarch64。桌面 `connect_server_client` 读取 `server/<target>/cobdeck-server`，调用 `ServerFs::handshake_client`。缺少目标资产会导致登录失败。
+2. `SshServerTransport` 配合 `ensure_server` 核对远端哈希，必要时上传临时文件并安装，`verify_server` 检查服务信息。`open_stdio_stream` / `open_stdio_stream_with_ttl` 经 SSH 执行 `--attach`，连接该用户的 daemon，缺失时按需拉起。直接 `--stdio` 可用于独立进程测试。远端文件和命令使用登录用户权限，信任边界为 SSH 和该用户的本地端点。工作区限制文件路径，不能用它隔离有权启动 shell 的调用方。
+3. [Client::connect](../crates/cob-server-client/src/lib.rs) 接收异步流，命令子进程可用 `connect_command`。协议为 UTF-8 NDJSON，每行一帧，最大 16 MiB。以下请求需依次等待 welcome 和 response，连接内请求 id 用 u64，不能重复使用尚未完成的 id。
+
+```jsonl
+{"type":"hello","protocol_version":1,"client_version":"ui-dev","capabilities":[]}
+{"type":"request","id":1,"method":"host.info","params":{}}
+{"type":"request","id":2,"method":"tree.attach","params":{"session_id":"default"}}
+```
+
+- welcome 返回 `protocol_version, server_version, platform, capabilities, heartbeat_interval_ms`。当前能力为 `health, echo, workspace, files, git, events, search, session, terminal, agent, host, tree`。用 `Client::welcome` 核对。首帧版本不匹配应更换兼容资产。
+- response 携带 `id` 和 `result` 或 `error`。连接级 error 携带 `error`。event 携带 `topic, seq, payload`。双向 ping / pong 回显 id，goodbye 结束连接。客户端用 `ping`、`close`、`is_closed` 管理。订阅推送先取 `event_receiver()`，再发起订阅或读取快照。
+- 通用入口为 `request`、`request_typed<P,R>`、`request_with_timeout`。cancel 携带原请求 id，仅针对已登记任务。搜索支持协作取消，Git 查询、Agent 探测等后台任务收到取消后可能继续执行并丢弃迟到结果。超时或断线后先查询状态，尤其避免重放终端输入、提交、推送和删除。具体分发见 [Connection](../apps/server/src/lib.rs)。
+- 失败按 ProtocolError.code 分支。格式、握手和能力错误检查客户端版本与字段。权限或路径错误提示用户。冲突先读最新 etag 或 revision。心跳失败后重新握手，重建订阅，重新附着会话。完整错误码见字段表。
+
+对 DTO 含 idempotency_key 的文件写入、创建、改名、复制、删除、上传 begin/chunk/finish 和 Git 写操作，重试应使用原方法、相同参数和同一个键。键长 1–200 字节，不含控制字符。Core 缓存 256 个成功结果，超出缓存或重启后无法保证去重。
+
+## RPC 索引
+
+表中 `{}` 表示可传空对象，`Value` 表示 JSON 值，其他类型名对应下方字段表。客户端专用方法通常将点换为下划线，文件、Git 和搜索可直接按表使用 request_typed。
+
+### 主机、工作区与布局
+
+[Host 客户端](../crates/cob-server-client/src/host.rs) 提供 host_info、host_list_dirs、host_canonical_dir。登录后的 home 以 host.info 为准。目录请求使用绝对路径，list_dirs 只列直接子目录，限制 2000 项。workspace.open 以规范化根目录复用工作区。外部文件可用父目录打开工作区，再使用相对文件名。
+
+| 方法 | 参数 | 结果 |
+| --- | --- | --- |
+| health | {} | HealthResult |
+| echo | Value | Value |
+| host.info | {} | HostInfoResult |
+| host.list_dirs | HostPathParams | HostListDirsResult |
+| host.canonical_dir | HostPathParams | HostDirResult |
+| workspace.open | OpenWorkspaceParams | WorkspaceInfo |
+| workspace.list | {} | ListWorkspacesResult |
+| workspace.close | CloseWorkspaceParams | CloseWorkspaceResult |
+| tree.attach | TreeAttach | SessionSnapshot |
+| tree.update | TreeUpdate | u64 |
+| tree.renameWorkspace | TreeRename | bool |
+| tree.detachWorkspace | CloseWorkspaceParams | bool |
+| tree.retention | TreeRetention | bool |
+
+树为 v1 扩展。Client 的 attach_tree、update_tree、rename_tree_workspace、detach_workspace、set_tree_retention 对应上述五项。仅支持 default。树级 session_id 表示用户 Session，session.* 使用的 session_id 则指单个终端。workspace.list 返回运行时注册表，UI 可见性取 tree.attach 中的 attached。分离后只推送工作区元数据，重新 workspace.open 恢复布局。关闭无布局工作区可释放运行时。
+
+tree.update 提交完整工作区布局和该工作区 expected_revision，返回新工作区版本。叶节点与 panes 一一对应，终端引用需存活且唯一。删除引用可能关闭终端。冲突后废弃依赖旧版本的排队保存并重新取快照。桌面遇到未保存编辑器暂缓替换。服务端持久化 default.json，清除仅当前 daemon 有效的终端编号。工作区从分离、用户 Session 从最后连接断开计时，默认 7 天，tree.retention 要求正整数。回收时终止运行态，保留布局，最后一个 Session 过期可使 daemon 退出。客户端重启可重附着，daemon 重启需重建进程。
+
+### 文件与搜索
+
+| 方法 | 参数 | 结果 |
+| --- | --- | --- |
+| files.list | ListFilesParams | FileListing |
+| files.stat | FilePathParams | FileEntry |
+| files.read | FilePathParams | FileContent |
+| files.read_bytes | FilePathParams | FileBytes |
+| files.write | WriteFileParams | FileWriteResult |
+| files.create | CreateFileParams | FileEntry |
+| files.rename | TransferFileParams | OperationResult |
+| files.copy | TransferFileParams | OperationResult |
+| files.delete | DeleteFileParams | DeleteFileResult |
+| files.restore_trash | RestoreTrashParams | OperationResult |
+| files.search | FilesSearchParams | FilesSearchResult |
+| files.find | FilesFindParams | FilesFindResult |
+
+使用工作区相对路径。files.read_bytes 内联上限 8 MiB，文本预览须检查 truncated。文本编辑保留 encoding、eol 和读入时 etag，保存传 expected_etag，仅在用户确认覆盖后用 force。回收不可用会返回 unsupported，不能静默改成永久删除。确认 recycled 为真后，撤销时传原 workspace_id 和 path。search 搜内容，find 找文件。options.limit 为 0 时不限匹配数量，另受文件数与时间预算约束，默认遵守 gitignore。
+
+### 分块传输
+
+| 方法 | 参数 | 结果 |
+| --- | --- | --- |
+| files.upload.begin | UploadBeginParams | UploadBeginResult |
+| files.upload.chunk | UploadChunkParams | UploadProgress |
+| files.upload.status | UploadStatusParams | UploadStatusResult |
+| files.upload.finish | UploadFinishParams | FileWriteResult |
+| files.upload.cancel | UploadCancelParams | OperationResult |
+| files.download.begin | DownloadBeginParams | DownloadBeginResult |
+| files.download.chunk | DownloadChunkParams | FileChunk |
+| files.download.status | DownloadStatusParams | DownloadStatusResult |
+| files.download.finish | DownloadFinishParams | OperationResult |
+| files.download.cancel | DownloadCancelParams | OperationResult |
+
+Client 使用 upload_begin 等同名后缀方法，也有 upload_bytes、resume_upload、download_bytes、resume_download、resume_download_with_progress。分块最多 4 MiB，上传最多 4 GiB。传输按字节偏移，二进制数据使用 Base64。上传 begin 可用相同 idempotency_key 与参数重试，先查 status，再从确认位置继续。finish 核对声明长度并原子替换，cancel 清理临时状态。下载方自行校验长度，finish 释放会话。传输仅保存在内存，过期或 daemon 重启后需重新 begin。下载续传属于客户端扩展能力。
+
+### Git
+
+| 方法 | 参数 | 结果 |
+| --- | --- | --- |
+| git.status | GitStatusParams | GitStatusResult |
+| git.diff | GitDiffParams | GitDiffResult |
+| git.log | GitLogParams | GitLogResult |
+| git.show | GitShowParams | GitShowResult |
+| git.branches | GitBranchesParams | GitBranchesResult |
+| git.stage | GitPathsParams | OperationResult |
+| git.unstage | GitPathsParams | OperationResult |
+| git.discard | GitDiscardParams | OperationResult |
+| git.commit | GitCommitParams | GitCommitResult |
+| git.push | GitPushParams | OperationResult |
+| git.branch.create | GitBranchParams | OperationResult |
+| git.branch.switch | GitBranchParams | OperationResult |
+| git.branch.delete | GitBranchDeleteParams | OperationResult |
+
+只读查询复用 gix 等仓库实现，必要时调用系统 Git。patch 上限 2 MiB，留意截断字段。重命名保留原路径。写操作后重读状态。push 依赖主机上的凭据环境，协议没有交互凭据流。复杂合并和变基尚无 RPC。
+
+### 终端与 Agent
+
+| 方法 | 参数 | 结果 |
+| --- | --- | --- |
+| session.create | SessionCreateParams | SessionCreateResult |
+| session.list | {} | SessionListResult |
+| session.attach | SessionAttachParams | SessionAttachResult |
+| session.detach | SessionDetachParams | OperationResult |
+| session.close | SessionCloseParams | OperationResult |
+| session.input | SessionInputParams | OperationResult |
+| session.resize | SessionResizeParams | OperationResult |
+| session.ack | SessionAckParams | OperationResult |
+| session.set_palette | SessionSetPaletteParams | OperationResult |
+| terminal.snapshot | TerminalSnapshotParams | TerminalSnapshotResult |
+| agent.discover | {} | AgentDiscoveryResult |
+| agent.list | {} | AgentListResult |
+| agent.snapshot | AgentSnapshotParams | AgentSnapshot |
+| agent.respond | AgentRespondParams | AgentRespondResult |
+| agent.seen | AgentSnapshotParams | OperationResult |
+
+[终端客户端](../crates/cob-server-client/src/session.rs) 提供 `session_*` 和 terminal_snapshot，以及 attach_session 返回的 AttachedSession。用 recv 处理更新，渲染 frame 后按已应用 seq 确认。重连传 generation、last_acked_seq，代次不符、缺少基线或超出保留窗口时以完整快照恢复。默认最多保留 256 个增量，尺寸改变可开启新代次。远端视图使用显式 resize，detach 保留 PTY，close 终止。SessionInput 按 kind 分为 bytes / pointer（data 为 Base64）和 text / paste（text 为字符串）。
+
+[Agent 客户端](../crates/cob-server-client/src/agent.rs) 提供 `agent_*` 和 watch_agent。AgentWatch 先取得基线，再按终端 id 和 seq 接受更新。discover 按注册表检查安装状态。未知 Agent 仍可使用终端。program_status 允许多条记录，pending 按 interaction_id 回复，respond 使用有序 PTY 输入，已处理或未知交互不会重复写入。seen 清除 finished_unread。桌面交互由 Agent CLI 负责，respond 是扩展接口。
+
+### 工作区订阅与全部推送
+
+| 方法 | 参数 | 结果 |
+| --- | --- | --- |
+| events.subscribe | SubscribeEventsParams | SubscribeEventsResult |
+| events.unsubscribe | UnsubscribeEventsParams | UnsubscribeEventsResult |
+| events.since | EventsSinceParams | EventsSinceResult |
+
+Client 使用 subscribe_events、unsubscribe_events 或带 _topics 后缀的方法。空 topics 订阅全部或取消该工作区全部订阅。按工作区分别保存最后应用的 seq。lagged 后用 events.since(after_seq) 回补，reset 时重列目录并重查 Git。不同工作区、树、终端和 Agent 的序号分别维护。
+
+| topic | payload | 处理 |
+| --- | --- | --- |
+| files.changed | FilesChangedPayload | 刷新变更路径，overflow 时重载已打开目录 |
+| git.changed | GitChangedPayload | 刷新 Git 状态 |
+| files.upload.progress | UploadProgressEvent | 按上传 id 更新进度 |
+| files.download.progress | DownloadProgressEvent | 按下载 id 更新进度 |
+| events.lagged | EventsLaggedPayload | 回补丢失事件 |
+| tree.changed | SessionSnapshot | tree.attach 后按整树 revision 接受完整视图 |
+| terminal.delta | TerminalDeltaEnvelope | 附着后按代次和连续序号应用 |
+| terminal.snapshot | TerminalSnapshotEnvelope | 覆盖基线，恢复同步 |
+| session.event | SessionEventEnvelope | 按 type 处理 exited、error、clipboard、bell、meta |
+| agent.changed | AgentChangedEnvelope | 较新的完整快照允许跳号 |
+
+## DTO 字段表
+
+下列类型取自协议源码。Option 允许缺值，Vec 为数组，Value 为任意 JSON 值。具体省略字段与默认值见对应 serde 注解。布局内嵌 [cob-layout](../crates/cob-layout/src/lib.rs) 的 Layout，含 tabs、active_tab。各 tab 保存 id、title、root、active_pane、zoomed_pane。root 递归使用 leaf（pane_id）或 split（split_id、direction、ratio、first、second）。
+
+### [通用、工作区、文件、传输、Git 和事件](../crates/cob-server-protocol/src/lib.rs)
+
+| 类型 | 字段及类型或枚举值 |
+| --- | --- |
+| `PlatformInfo` | `os: String`, `arch: String` |
+| `ServerInfo` | `server_version: String`, `protocol_version: u32`, `platform: PlatformInfo`, `capabilities: Vec<String>` |
+| `ProtocolError` | `code: ErrorCode`, `message: String`, `retryable: Option<bool>` |
+| `ErrorCode` | `malformed_frame`, `frame_too_large`, `unsupported_protocol`, `handshake_required`, `already_initialized`, `unknown_method`, `invalid_params`, `cancelled`, `already_running`, `heartbeat_timeout`, `not_found`, `already_exists`, `conflict`, `is_directory`, `not_a_directory`, `not_empty`, `too_large`, `permission_denied`, `unsupported`, `not_a_repository`, `internal` |
+| `HealthResult` | `status: String`, `server_version: String`, `protocol_version: u32`, `platform: PlatformInfo`, `uptime_ms: u64` |
+| `OpenWorkspaceParams` | `root: String` |
+| `WorkspaceInfo` | `id: String`, `root: String`, `name: String`, `generation: u64` |
+| `ListWorkspacesResult` | `workspaces: Vec<WorkspaceInfo>` |
+| `CloseWorkspaceParams` | `workspace_id: String` |
+| `CloseWorkspaceResult` | `closed: bool` |
+| `FileKind` | `file`, `dir`, `symlink`, `other` |
+| `FileEntry` | `name: String`, `path: String`, `kind: FileKind`, `size: Option<u64>`, `mtime: Option<u64>`, `has_children: bool` |
+| `FileListing` | `workspace_id: String`, `path: String`, `entries: Vec<FileEntry>`, `truncated: bool` |
+| `ListFilesParams` | `workspace_id: String`, `path: String`, `show_hidden: bool` |
+| `FilePathParams` | `workspace_id: String`, `path: String` |
+| `TextEncoding` | `utf8`, `utf8-bom`, `utf16-le`, `utf16-be` |
+| `LineEnding` | `lf`, `crlf`, `cr` |
+| `FileContent` | `workspace_id: String`, `path: String`, `etag: String`, `mtime: u64`, `size: u64`, `language: String`, `binary: bool`, `image: bool`, `truncated: bool`, `line_count: usize`, `encoding: TextEncoding`, `eol: LineEnding`, `text: String` |
+| `FileBytes` | `workspace_id: String`, `path: String`, `etag: String`, `mtime: u64`, `size: u64`, `data: String` |
+| `UploadBeginParams` | `workspace_id: String`, `path: String`, `size: Option<u64>`, `expected_etag: Option<String>`, `force: bool`, `idempotency_key: Option<String>` |
+| `UploadBeginResult` | `upload_id: String`, `workspace_id: String`, `path: String`, `chunk_size: u32`, `size: Option<u64>` |
+| `UploadChunkParams` | `upload_id: String`, `offset: u64`, `data: String`, `idempotency_key: Option<String>` |
+| `UploadProgress` | `upload_id: String`, `received: u64` |
+| `UploadStatusParams` | `upload_id: String` |
+| `UploadStatusResult` | `upload_id: String`, `workspace_id: String`, `path: String`, `received: u64`, `chunk_size: u32`, `size: Option<u64>` |
+| `UploadFinishParams` | `upload_id: String`, `idempotency_key: Option<String>` |
+| `UploadCancelParams` | `upload_id: String` |
+| `UploadEventState` | `started`, `progress`, `completed`, `cancelled` |
+| `UploadProgressEvent` | `workspace_id: String`, `upload_id: String`, `path: String`, `state: UploadEventState`, `received: u64`, `size: Option<u64>` |
+| `DownloadBeginParams` | `workspace_id: String`, `path: String` |
+| `DownloadBeginResult` | `download_id: String`, `workspace_id: String`, `path: String`, `size: u64`, `mtime: u64`, `etag: String`, `chunk_size: u32` |
+| `DownloadChunkParams` | `download_id: String`, `offset: u64`, `length: u32` |
+| `FileChunk` | `download_id: String`, `offset: u64`, `data: String`, `eof: bool` |
+| `DownloadStatusParams` | `download_id: String` |
+| `DownloadStatusResult` | `download_id: String`, `workspace_id: String`, `path: String`, `transferred: u64`, `size: u64`, `chunk_size: u32` |
+| `DownloadFinishParams` | `download_id: String` |
+| `DownloadCancelParams` | `download_id: String` |
+| `DownloadEventState` | `started`, `progress`, `completed`, `cancelled` |
+| `DownloadProgressEvent` | `workspace_id: String`, `download_id: String`, `path: String`, `state: DownloadEventState`, `transferred: u64`, `size: u64` |
+| `WriteFileParams` | `workspace_id: String`, `path: String`, `text: String`, `encoding: Option<TextEncoding>`, `eol: Option<LineEnding>`, `expected_etag: Option<String>`, `force: bool`, `idempotency_key: Option<String>` |
+| `FileWriteResult` | `workspace_id: String`, `path: String`, `etag: String`, `mtime: u64`, `size: u64`, `line_count: usize` |
+| `CreateKind` | `file`, `dir` |
+| `CreateFileParams` | `workspace_id: String`, `path: String`, `kind: CreateKind`, `idempotency_key: Option<String>` |
+| `TransferFileParams` | `workspace_id: String`, `from: String`, `to: String`, `idempotency_key: Option<String>` |
+| `DeleteFileParams` | `workspace_id: String`, `path: String`, `recursive: bool`, `trash: bool`, `idempotency_key: Option<String>` |
+| `DeleteFileResult` | `ok: bool`, `recycled: bool` |
+| `RestoreTrashParams` | `workspace_id: String`, `path: String` |
+| `OperationResult` | `ok: bool` |
+| `SearchOptionsParams` | `case_sensitive: bool`, `regex: bool`, `whole_word: bool`, `smart_case: bool`, `hidden: bool`, `limit: usize`, `timeout_ms: u64`, `max_files: usize`, `exclude: Vec<String>`, `include: Vec<String>`, `preserve_case: bool`, `context_lines: usize`, `multiline: bool`, `use_gitignore: bool` |
+| `FilesSearchParams` | `workspace_id: String`, `query: String`, `options: SearchOptionsParams` |
+| `FilesFindParams` | `workspace_id: String`, `query: String`, `options: SearchOptionsParams` |
+| `FileSearchHit` | `path: String`, `line: usize`, `column: usize`, `preview: String`, `match_start: usize`, `match_len: usize`, `start: usize`, `end: usize`, `context_before: Vec<String>`, `context_after: Vec<String>` |
+| `FilesSearchResult` | `workspace_id: String`, `hits: Vec<FileSearchHit>`, `truncated: bool`, `timed_out: bool`, `files_scanned: usize`, `files_skipped: usize`, `elapsed_ms: u64` |
+| `FileFindHit` | `path: String`, `name: String`, `kind: FileKind`, `score: i32` |
+| `FilesFindResult` | `workspace_id: String`, `hits: Vec<FileFindHit>`, `truncated: bool`, `timed_out: bool` |
+| `GitStatusParams` | `workspace_id: String` |
+| `GitFileEntry` | `path: String`, `orig_path: Option<String>`, `index: char`, `worktree: char`, `staged: bool`, `unstaged: bool`, `kind: String`, `label: String` |
+| `GitStatusResult` | `workspace_id: String`, `generation: u64`, `is_repo: bool`, `root: String`, `branch: String`, `upstream: Option<String>`, `ahead: u32`, `behind: u32`, `operation: String`, `files: Vec<GitFileEntry>`, `ignored: Vec<String>`, `error: Option<String>` |
+| `GitDiffParams` | `workspace_id: String`, `path: String`, `orig_path: Option<String>`, `staged: bool` |
+| `GitDiffResult` | `workspace_id: String`, `generation: u64`, `path: String`, `staged: bool`, `text: String`, `binary: bool`, `truncated: bool` |
+| `GitLogParams` | `workspace_id: String`, `limit: u32` |
+| `GitCommitEntry` | `hash: String`, `author: String`, `date: String`, `subject: String` |
+| `GitLogResult` | `workspace_id: String`, `generation: u64`, `commits: Vec<GitCommitEntry>` |
+| `GitShowParams` | `workspace_id: String`, `revision: String` |
+| `GitShowResult` | `workspace_id: String`, `generation: u64`, `hash: String`, `author: String`, `date: String`, `message: String`, `patch: String`, `truncated: bool` |
+| `GitBranchesParams` | `workspace_id: String` |
+| `GitBranchEntry` | `name: String`, `current: bool`, `upstream: Option<String>`, `ahead: u32`, `behind: u32` |
+| `GitBranchesResult` | `workspace_id: String`, `generation: u64`, `branches: Vec<GitBranchEntry>` |
+| `GitPathsParams` | `workspace_id: String`, `paths: Vec<String>`, `all: bool`, `idempotency_key: Option<String>` |
+| `GitDiscardParams` | `workspace_id: String`, `paths: Vec<String>`, `staged: bool`, `idempotency_key: Option<String>` |
+| `GitCommitParams` | `workspace_id: String`, `message: String`, `amend: bool`, `all: bool`, `sign_off: bool`, `no_verify: bool`, `allow_empty: bool`, `idempotency_key: Option<String>` |
+| `GitCommitResult` | `workspace_id: String`, `hash: String` |
+| `GitPushParams` | `workspace_id: String`, `idempotency_key: Option<String>` |
+| `GitBranchParams` | `workspace_id: String`, `name: String`, `idempotency_key: Option<String>` |
+| `GitBranchDeleteParams` | `workspace_id: String`, `name: String`, `force: bool`, `idempotency_key: Option<String>` |
+| `SubscribeEventsParams` | `workspace_id: String`, `topics: Vec<String>` |
+| `SubscribeEventsResult` | `workspace_id: String`, `generation: u64`, `seq: u64` |
+| `UnsubscribeEventsParams` | `workspace_id: String`, `topics: Vec<String>` |
+| `UnsubscribeEventsResult` | `workspace_id: String`, `unsubscribed: bool`, `removed_topics: Vec<String>` |
+| `EventsSinceParams` | `workspace_id: String`, `after_seq: u64`, `topics: Vec<String>` |
+| `EventRecord` | `topic: String`, `seq: u64`, `payload: Value` |
+| `EventsSinceResult` | `workspace_id: String`, `generation: u64`, `seq: u64`, `events: Vec<EventRecord>`, `reset: bool` |
+| `FilesChangedPayload` | `workspace_id: String`, `generation: u64`, `paths: Vec<String>`, `tree_paths: Vec<String>`, `overflow: bool`, `git_changed: bool` |
+| `GitChangedPayload` | `workspace_id: String`, `generation: u64` |
+| `EventsLaggedPayload` | `workspace_id: String`, `dropped: u64`, `seq: u64` |
+
+### [主机](../crates/cob-server-protocol/src/host.rs)
+
+| 类型 | 字段及类型或枚举值 |
+| --- | --- |
+| `HostInfoResult` | `home: String` |
+| `HostPathParams` | `path: String` |
+| `HostDirEntry` | `name: String`, `path: String` |
+| `HostListDirsResult` | `path: String`, `dirs: Vec<HostDirEntry>` |
+| `HostDirResult` | `path: String` |
+
+### [布局树](../crates/cob-server-protocol/src/tree.rs)
+
+| 类型 | 字段及类型或枚举值 |
+| --- | --- |
+| `TreeRename` | `workspace_id: String`, `name: String` |
+| `SessionSnapshot` | `session_id: String`, `revision: u64`, `idle_days: u32`, `workspaces: Vec<WorkspaceSnapshot>` |
+| `WorkspaceSnapshot` | `id: String`, `root: String`, `name: String`, `attached: bool`, `last_active_at: u64`, `revision: u64`, `layout: Option<WorkspaceLayout>` |
+| `TreeAttach` | `session_id: String` |
+| `TreeUpdate` | `workspace_id: String`, `expected_revision: u64`, `layout: WorkspaceLayout` |
+| `TreeRetention` | `idle_days: u32` |
+| `PaneKind` | `terminal`, `editor`, `diff` |
+| `ServerSessionIdentity` | `session_id: String`, `label: String` |
+| `PaneRecord` | `kind: PaneKind`, `title: String`, `path: Option<String>`, `cwd: Option<String>`, `staged: Option<bool>`, `orig_path: Option<String>`, `comparison: bool`, `commit: Option<String>`, `external: bool`, `show_line_timestamps: bool`, `server_session: Option<ServerSessionIdentity>` |
+| `WorkspaceLayout` | `layout: Layout`, `panes: BTreeMap<String, PaneRecord>` |
+
+### [终端与帧](../crates/cob-server-protocol/src/session.rs)
+
+| 类型 | 字段及类型或枚举值 |
+| --- | --- |
+| `SessionInfo` | `session_id: String`, `label: String`, `title: String`, `cwd: Option<String>`, `shell_pid: Option<u32>`, `cols: u16`, `rows: u16`, `running: bool`, `exit_code: Option<i32>`, `created_at: u64`, `attached: bool`, `last_active_at: u64`, `detached_since: Option<u64>` |
+| `SessionCreateParams` | `cwd: Option<String>`, `label: Option<String>`, `cols: u16`, `rows: u16`, `scrollback: Option<usize>` |
+| `SessionCreateResult` | `session: SessionInfo` |
+| `SessionListResult` | `sessions: Vec<SessionInfo>` |
+| `SessionAttachParams` | `session_id: String`, `last_acked_seq: Option<u64>`, `generation: Option<u64>` |
+| `SessionAttachMode` | `snapshot`, `resume` |
+| `SessionAttachResult` | `session: SessionInfo`, `mode: SessionAttachMode`, `snapshot: Option<TerminalFrame>`, `seq: u64`, `generation: u64`, `deltas: Vec<TerminalDeltaEnvelope>` |
+| `TerminalDeltaEnvelope` | `session_id: String`, `generation: u64`, `seq: u64`, `delta: TerminalFrameDelta` |
+| `SessionDetachParams` | `session_id: String` |
+| `SessionCloseParams` | `session_id: String` |
+| `SessionResizeParams` | `session_id: String`, `cols: u16`, `rows: u16` |
+| `SessionAckParams` | `session_id: String`, `seq: u64` |
+| `TerminalSnapshotParams` | `session_id: String` |
+| `TerminalSnapshotResult` | `snapshot: TerminalFrame`, `seq: u64`, `generation: u64` |
+| `TerminalSnapshotEnvelope` | `session_id: String`, `generation: u64`, `seq: u64`, `snapshot: TerminalFrame` |
+| `SessionInput` | `bytes { data: String }`, `pointer { data: String }`, `text { text: String }`, `paste { text: String }` |
+| `SessionInputParams` | `session_id: String`, `input: SessionInput` |
+| `TerminalRgb` | `r: u8`, `g: u8`, `b: u8` |
+| `TerminalPalette` | `ansi: [TerminalRgb; 16]`, `foreground: TerminalRgb`, `background: TerminalRgb`, `cursor: TerminalRgb`, `bright_foreground: TerminalRgb`, `dim_foreground: TerminalRgb`, `dim_background: TerminalRgb` |
+| `SessionSetPaletteParams` | `session_id: String`, `palette: TerminalPalette` |
+| `SessionEventEnvelope` | `session_id: String`, `event: SessionEventDto` |
+| `SessionEventDto` | `exited { code: Option<i32> }`, `error { message: String }`, `clipboard { text: String }`, `bell`, `meta { title: String, cwd: Option<String> }` |
+| `TerminalTimestamp` | `secs: i64`, `nanos: u32` |
+| `TerminalCursorShape` | `block`, `underline`, `beam` |
+| `TerminalCursor` | `col: u16`, `row: u16`, `shape: TerminalCursorShape`, `blinking: bool`, `visible: bool` |
+| `TerminalMouseMode` | `off`, `click`, `drag`, `motion` |
+| `TerminalModes` | `app_cursor: bool`, `bracketed_paste: bool`, `mouse_mode: TerminalMouseMode`, `sgr_mouse: bool`, `alternate_screen: bool`, `show_cursor: bool`, `focus_events: bool`, `kitty_keyboard: u8`, `win32_input: bool` |
+| `TerminalStyle` | `bold: bool`, `italic: bool`, `underline: bool`, `underline_color: Option<TerminalRgb>`, `underline_color_cached: bool`, `strikeout: bool` |
+| `TerminalCell` | `ch: char`, `zero: String`, `fg: TerminalRgb`, `bg: TerminalRgb`, `fg_cached: bool`, `bg_cached: bool`, `bg_default: bool`, `style: TerminalStyle`, `wide: bool`, `spacer: bool` |
+| `TerminalHyperlink` | `index: u32`, `uri: String` |
+| `TerminalFrame` | `cols: u16`, `rows: u16`, `cells: Vec<TerminalCell>`, `wrapped_rows: Vec<bool>`, `cursor: TerminalCursor`, `display_offset: usize`, `history_size: usize`, `modes: TerminalModes`, `generation: u64`, `hyperlinks: Vec<TerminalHyperlink>`, `row_timestamps: Vec<Option<TerminalTimestamp>>` |
+| `TerminalCellUpdate` | `index: usize`, `cell: TerminalCell` |
+| `TerminalFrameDelta` | `from_generation: u64`, `to_generation: u64`, `cells: Vec<TerminalCellUpdate>`, `wrapped_rows: Option<Vec<bool>>`, `cursor: Option<TerminalCursor>`, `display_offset: Option<usize>`, `history_size: Option<usize>`, `modes: Option<TerminalModes>`, `hyperlinks: Option<Vec<TerminalHyperlink>>`, `row_timestamps: Option<Vec<Option<TerminalTimestamp>>>` |
+
+### [Agent](../crates/cob-server-protocol/src/agent.rs)
+
+| 类型 | 字段及类型或枚举值 |
+| --- | --- |
+| `AgentStatusDto` | `starting`, `unknown`, `working`, `thinking`, `waiting`, `blocked`, `idle`, `exited`, `error` |
+| `ProgramStateDto` | `idle`, `working`, `done`, `blocked`, `error` |
+| `ProgramStatusRecord` | `id: String`, `state: ProgramStateDto`, `kind: Option<String>`, `progress: Option<u8>`, `app: Option<String>`, `title: Option<String>`, `msg: Option<String>` |
+| `AgentIdentity` | `id: String`, `name: Option<String>`, `version: Option<String>` |
+| `PendingInteraction` | `id: String`, `kind: String`, `prompt: String`, `created_seq: u64` |
+| `AgentSnapshot` | `session_id: String`, `seq: u64`, `status: AgentStatusDto`, `agent: Option<AgentIdentity>`, `title: Option<String>`, `task: Option<String>`, `cwd: Option<String>`, `exit_code: Option<i32>`, `running: bool`, `finished_unread: bool`, `pending: Vec<PendingInteraction>`, `program_status: Vec<ProgramStatusRecord>` |
+| `AgentListResult` | `agents: Vec<AgentSnapshot>` |
+| `AgentHealthDto` | `ok`, `missing`, `probe_failed` |
+| `AgentDiscoveryEntry` | `id: String`, `installed: bool`, `path: Option<String>`, `version: Option<String>`, `health: AgentHealthDto` |
+| `AgentDiscoveryResult` | `agents: Vec<AgentDiscoveryEntry>` |
+| `AgentSnapshotParams` | `session_id: String` |
+| `AgentRespondParams` | `session_id: String`, `interaction_id: String`, `input: SessionInput` |
+| `AgentRespondResult` | `snapshot: AgentSnapshot` |
+| `AgentChangedEnvelope` | `session_id: String`, `seq: u64`, `snapshot: AgentSnapshot` |
