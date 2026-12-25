@@ -257,15 +257,16 @@ impl Backend {
                 let root = fs.root().to_path_buf();
                 let mut options = options;
                 options.timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-                FsReply::Ready(
-                    cob_search::find_files_cancellable(&root, query, &options, cancel.as_ref())
+                let query = query.to_owned();
+                blocking(move || {
+                    cob_search::find_files_cancellable(&root, &query, &options, cancel.as_ref())
                         .map(|hits| NameSearchResult {
                             hits,
                             truncated: false,
                             timed_out: false,
                         })
-                        .map_err(|error| FsError::Io(error.to_string())),
-                )
+                        .map_err(|error| FsError::Io(error.to_string()))
+                })
             }
             Self::Server(fs) => fs.find_names(query, options, timeout, cancel),
         }
@@ -360,9 +361,22 @@ impl Backend {
         cancel: Option<Cancellation>,
     ) -> FsReply<RemoteContentResult> {
         match self {
-            Self::Local(_) => FsReply::Ready(Err(FsError::Unsupported(
-                "local content search runs on the background executor".to_string(),
-            ))),
+            Self::Local(fs) => {
+                let root = fs.root().to_path_buf();
+                let query = query.to_owned();
+                let mut options = options;
+                options.timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                blocking(move || {
+                    let result =
+                        cob_search::search_cancellable(root, &query, &options, cancel.as_ref())
+                            .map_err(|e| FsError::Io(e.to_string()))?;
+                    Ok(RemoteContentResult {
+                        files: crate::search_model::group_search_hits(&result.hits),
+                        truncated: result.truncated,
+                        timed_out: result.timed_out,
+                    })
+                })
+            }
             Self::Server(fs) => fs.search_content(query, options, timeout, cancel),
         }
     }

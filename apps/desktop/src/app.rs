@@ -90,7 +90,7 @@ use crate::pane_dock::{PaneDockContent, PaneDockLab, PaneDockSeed, PaneDockSnaps
 use crate::prefs::{self, Prefs};
 use crate::remote::{RemoteWindow, SshFormAuth, SshFormData, expand_remote_tilde};
 use crate::search_model::{
-    ContentFileRow, SearchMode, SearchQueryOptions, SearchToggle, group_search_hits, hit_count,
+    ContentFileRow, SearchMode, SearchQueryOptions, SearchToggle, hit_count,
 };
 use crate::server_backend::ServerFs;
 use crate::server_events::{
@@ -13828,114 +13828,53 @@ impl DeckApp {
         self.refresh_tool_panels(cx);
         cx.notify();
 
-        match &backend {
-            Backend::Local(fs) => {
-                let root = fs.root().to_path_buf();
-                let query_for_task = query.clone();
-                let cancel_for_task = cancel;
-                let options = if mode == SearchMode::Names {
-                    name_search_options(toggles)
-                } else {
-                    content_search_options(toggles)
-                };
-                cx.spawn(async move |this, cx| {
-                    let outcome = if mode == SearchMode::Names {
-                        match cx
-                            .background_executor()
-                            .spawn(async move {
-                                cob_search::find_files_cancellable(
-                                    &root,
-                                    &query_for_task,
-                                    &options,
-                                    Some(&cancel_for_task),
-                                )
-                            })
-                            .await
-                        {
-                            Ok(hits) => SearchOutcome::Names(hits, false, false),
-                            Err(error) => SearchOutcome::Failed(error.to_string()),
-                        }
-                    } else {
-                        match cx
-                            .background_executor()
-                            .spawn(async move {
-                                cob_search::search_cancellable(
-                                    &root,
-                                    &query_for_task,
-                                    &options,
-                                    Some(&cancel_for_task),
-                                )
-                            })
-                            .await
-                        {
-                            Ok(response) => SearchOutcome::Content(
-                                group_search_hits(&response.hits),
-                                response.truncated,
-                                response.timed_out,
-                            ),
-                            Err(error) => SearchOutcome::Failed(error.to_string()),
-                        }
-                    };
-                    let _ = this.update(cx, |this, cx| {
-                        this.apply_search_result(&ws_id, generation, mode, outcome, cx);
-                    });
-                })
-                .detach();
-            }
-            Backend::Server(_) => {
-                let ws_id_for_task = ws_id.clone();
-                let query_for_task = query.clone();
-                let cancel_for_task = cancel.clone();
-                let options = if mode == SearchMode::Names {
-                    name_search_options(toggles)
-                } else {
-                    content_search_options(toggles)
-                };
-                cx.spawn(async move |this, cx| {
-                    let outcome = if mode == SearchMode::Names {
-                        match backend
-                            .find_names(
-                                &query_for_task,
-                                options,
-                                REMOTE_NAME_SEARCH_TIMEOUT,
-                                Some(cancel_for_task.clone()),
-                            )
-                            .resolve()
-                            .await
-                        {
-                            Ok(result) => SearchOutcome::Names(
-                                result.hits,
-                                result.truncated,
-                                result.timed_out,
-                            ),
-                            Err(error) => SearchOutcome::Failed(error.to_string()),
-                        }
-                    } else {
-                        match backend
-                            .search_content(
-                                &query_for_task,
-                                options,
-                                REMOTE_CONTENT_SEARCH_TIMEOUT,
-                                Some(cancel_for_task),
-                            )
-                            .resolve()
-                            .await
-                        {
-                            Ok(result) => SearchOutcome::Content(
-                                result.files,
-                                result.truncated,
-                                result.timed_out,
-                            ),
-                            Err(error) => SearchOutcome::Failed(error.to_string()),
-                        }
-                    };
-                    let _ = this.update(cx, |this, cx| {
-                        this.apply_search_result(&ws_id_for_task, generation, mode, outcome, cx);
-                    });
-                })
-                .detach();
-            }
-        }
+        let ws_id_for_task = ws_id.clone();
+        let query_for_task = query.clone();
+        let cancel_for_task = cancel.clone();
+        let options = if mode == SearchMode::Names {
+            name_search_options(toggles)
+        } else {
+            content_search_options(toggles)
+        };
+        let timeout = match &backend {
+            Backend::Local(_) => Duration::from_millis(options.timeout_ms),
+            Backend::Server(_) if mode == SearchMode::Names => REMOTE_NAME_SEARCH_TIMEOUT,
+            Backend::Server(_) => REMOTE_CONTENT_SEARCH_TIMEOUT,
+        };
+        cx.spawn(async move |this, cx| {
+            let outcome = if mode == SearchMode::Names {
+                match backend
+                    .find_names(
+                        &query_for_task,
+                        options,
+                        timeout,
+                        Some(cancel_for_task.clone()),
+                    )
+                    .resolve()
+                    .await
+                {
+                    Ok(result) => {
+                        SearchOutcome::Names(result.hits, result.truncated, result.timed_out)
+                    }
+                    Err(error) => SearchOutcome::Failed(error.to_string()),
+                }
+            } else {
+                match backend
+                    .search_content(&query_for_task, options, timeout, Some(cancel_for_task))
+                    .resolve()
+                    .await
+                {
+                    Ok(result) => {
+                        SearchOutcome::Content(result.files, result.truncated, result.timed_out)
+                    }
+                    Err(error) => SearchOutcome::Failed(error.to_string()),
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.apply_search_result(&ws_id_for_task, generation, mode, outcome, cx);
+            });
+        })
+        .detach();
     }
 
     fn apply_search_result(

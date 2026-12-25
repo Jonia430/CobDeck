@@ -349,3 +349,62 @@ async fn daemon_session_lifecycle_survives_disconnect_and_resize() {
         wait_pid_exited(pid).await;
     }
 }
+#[tokio::test]
+async fn shared_daemon_broadcasts_layout_and_detach_to_peer() {
+    use cob_server_protocol::*;
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut daemon = DaemonProcess::start(state.path(), 60_000).await;
+    eprintln!("tree daemon pid {}", daemon.pid());
+    let a = connect_attach(state.path(), 60_000).await;
+    let b = connect_attach(state.path(), 60_000).await;
+    a.client.attach_tree().await.unwrap();
+    let mut events = b.client.event_receiver().await;
+    b.client.attach_tree().await.unwrap();
+    let info: WorkspaceInfo = a
+        .client
+        .request_typed(
+            METHOD_WORKSPACE_OPEN,
+            &OpenWorkspaceParams {
+                root: root.path().display().to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    let snapshot = b.client.attach_tree().await.unwrap();
+    let update = TreeUpdate {
+        workspace_id: info.id.clone(),
+        expected_revision: snapshot.workspaces[0].revision,
+        layout: serde_json::from_value(serde_json::json!({
+            "layout":{"tabs":[{"id":"tab","title":"file","root":{"type":"leaf","pane_id":"edit"}}]},
+            "panes":{"edit":PaneRecord::editor("main.rs","src/main.rs")}
+        }))
+        .unwrap(),
+    };
+    a.client.update_tree(&update).await.unwrap();
+    for attached in [true, false] {
+        if !attached {
+            assert!(a.client.detach_workspace(info.id.clone()).await.unwrap());
+        }
+        let received = timeout(STEP_TIMEOUT, async {
+            loop {
+                let e = events.recv().await.unwrap();
+                if e.topic == TOPIC_TREE_CHANGED && e.seq > snapshot.revision {
+                    let tree: SessionSnapshot = serde_json::from_value(e.payload).unwrap();
+                    if tree.workspaces[0].attached == attached {
+                        break tree;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            received.workspaces[0].layout.as_ref(),
+            attached.then_some(&update.layout)
+        );
+        assert!(b.client.update_tree(&update).await.is_err());
+    }
+    assert!(close_attach(a).await.success());
+    assert!(close_attach(b).await.success());
+}
