@@ -524,7 +524,7 @@ struct BridgeState {
 fn bridge_stdio(stream: IpcStream) -> anyhow::Result<()> {
     use std::sync::{Condvar, Mutex};
 
-    let writer_stream = stream
+    let mut writer_stream = stream
         .try_clone()
         .context("failed to duplicate daemon socket")?;
     let shared = Arc::new((Mutex::new(BridgeState::default()), Condvar::new()));

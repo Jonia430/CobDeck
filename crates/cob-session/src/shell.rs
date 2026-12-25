@@ -135,7 +135,6 @@ pub fn resolve(program: Option<&str>, args: &[String], label: &str) -> ShellSpec
                     path.file_name()
                         .and_then(|value| value.to_str())
                         .map(shell_label)
-                        .map(str::to_string)
                         .unwrap_or_else(|| "shell".to_string())
                 } else {
                     label.to_string()
