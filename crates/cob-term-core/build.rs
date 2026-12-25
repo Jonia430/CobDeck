@@ -61,7 +61,12 @@ fn main() {
     // linker would find. Stage a GNU-named hard link (or copy) in OUT_DIR so
     // every crate type resolves it.
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is set"));
-    let source = lib_dir.join("ghostty-vt-static.lib");
+    let source = lib_dir.join(if target_os == "windows" {
+        "ghostty-vt-static.lib"
+    } else {
+        "libghostty-vt.a"
+    });
+    println!("cargo:rerun-if-changed={}", source.display());
     if !source.is_file() {
         panic!(
             "libghostty-vt static archive not found: {}",
@@ -69,7 +74,10 @@ fn main() {
         );
     }
     let staged = out_dir.join("libghostty-vt-static.a");
-    if !staged.is_file() && std::fs::hard_link(&source, &staged).is_err() {
+    if staged.exists() {
+        std::fs::remove_file(&staged).expect("remove stale libghostty-vt link");
+    }
+    if std::fs::hard_link(&source, &staged).is_err() {
         std::fs::copy(&source, &staged).expect("stage libghostty-vt-static.a");
     }
     println!("cargo:rustc-link-search=native={}", out_dir.display());

@@ -19,7 +19,9 @@ param(
     [switch]$Run,
     [switch]$Sign,
     [switch]$SelfSigned,
-    [switch]$Package
+    [switch]$Package,
+    # Unpacked cobdeck-server-assets CI artifact, including all four targets.
+    [string]$ServerAssetsDir
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,6 +30,14 @@ Set-Location $root
 
 if ($Package -and -not $Release) {
     throw '-Package requires -Release.'
+}
+$serverAssets = Join-Path $root 'apps\desktop\resources\server'
+if ($ServerAssetsDir) {
+    if (-not $Package) { throw '-ServerAssetsDir requires -Package.' }
+    $serverAssets = (Resolve-Path -LiteralPath $ServerAssetsDir).Path
+    $verifiedAssets = & (Join-Path $PSScriptRoot 'verify-server-assets.ps1') $serverAssets -PassThru
+} elseif ($Package -and -not (Test-Path $serverAssets -PathType Container)) {
+    Write-Warning 'Packaging without server assets. Remote workspaces will be unavailable.'
 }
 if ($Release -and (-not $env:GPUI_FXC_PATH -or -not (Test-Path $env:GPUI_FXC_PATH))) {
     throw 'release builds need fxc.exe or the fxc shim at target\tools\fxc.exe. Run .\scripts\build.ps1 -Release again after fixing the shim build.'
@@ -115,11 +125,14 @@ if ($Package) {
         Copy-Item (Join-Path $conptySource $name) (Join-Path $dist $name)
     }
 
-    # Bundle the remote server assets when present; without them the desktop
-    # falls back to SFTP when connecting to a remote host.
-    $serverAssets = Join-Path $root 'apps\desktop\resources\server'
-    if (Test-Path $serverAssets -PathType Container) {
-        Copy-Item -Path $serverAssets -Destination (Join-Path $dist 'server') -Recurse -Force
+    if ($ServerAssetsDir) {
+        foreach ($asset in $verifiedAssets) {
+            $destination = Join-Path $dist "server\$($asset.Directory.Name)"
+            New-Item -ItemType Directory -Force $destination | Out-Null
+            Copy-Item -LiteralPath $asset.FullName -Destination $destination
+        }
+    } elseif (Test-Path $serverAssets -PathType Container) {
+        Copy-Item -LiteralPath $serverAssets -Destination (Join-Path $dist 'server') -Recurse -Force
     }
 
     Copy-Item (Join-Path $root 'LICENSE') (Join-Path $dist 'LICENSE')
@@ -158,7 +171,7 @@ directory.
 Optional integrations:
   - local shell: PowerShell or cmd.exe
   - Git panel: git.exe on PATH
-  - SSH: built into CobDeck
+  - SSH workspaces require a matching server/<target>/cobdeck-server asset.
 
 The executable is unsigned. Windows SmartScreen may warn when opening a newly
 downloaded copy.
